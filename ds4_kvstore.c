@@ -12,6 +12,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -369,6 +370,31 @@ static bool kv_mkdir_p(const char *path) {
     return ok;
 }
 
+/* Open an existing cache file.  Anyone who can write the directory can put
+ * other file types under a checkpoint name: refuse a symlink in the last
+ * component (writes would land outside the directory), never block on a FIFO,
+ * and accept only regular files. */
+static FILE *kv_open_regular(const char *path, int flags, const char *mode,
+                             struct stat *st_out) {
+    int fd = open(path, flags | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    struct stat st;
+    int fl = fcntl(fd, F_GETFL);
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || fl < 0 ||
+        fcntl(fd, F_SETFL, fl & ~O_NONBLOCK) != 0)
+    {
+        close(fd);
+        return NULL;
+    }
+    FILE *fp = fdopen(fd, mode);
+    if (!fp) {
+        close(fd);
+        return NULL;
+    }
+    if (st_out) *st_out = st;
+    return fp;
+}
+
 void ds4_kvstore_entry_free(ds4_kvstore_entry *e) {
     free(e->path);
     memset(e, 0, sizeof(*e));
@@ -449,11 +475,12 @@ bool ds4_kvstore_read_header(FILE *fp, ds4_kvstore_entry *e,
 bool ds4_kvstore_read_entry_file(const char *path, const char sha[41],
                                  ds4_kvstore_entry *out) {
     struct stat st;
-    if (stat(path, &st) != 0 ||
-        st.st_size < (off_t)(DS4_KVSTORE_FIXED_HEADER + 4))
-        return false;
-    FILE *fp = fopen(path, "rb");
+    FILE *fp = kv_open_regular(path, O_RDONLY, "rb", &st);
     if (!fp) return false;
+    if (st.st_size < (off_t)(DS4_KVSTORE_FIXED_HEADER + 4)) {
+        fclose(fp);
+        return false;
+    }
     ds4_kvstore_entry e = {0};
     uint32_t text_bytes = 0;
     bool ok = ds4_kvstore_read_header(fp, &e, &text_bytes);
@@ -490,7 +517,7 @@ static void kv_cache_refresh(ds4_kvstore *kc) {
 }
 
 bool ds4_kvstore_touch_file(const char *path, uint32_t hits) {
-    FILE *fp = fopen(path, "r+b");
+    FILE *fp = kv_open_regular(path, O_RDWR, "r+b", NULL);
     if (!fp) return false;
     ds4_kvstore_entry e = {0};
     uint32_t text_bytes = 0;
@@ -627,6 +654,18 @@ bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
         kv_logf(kc, DS4_KVSTORE_LOG_DEFAULT,
                 "%s: failed to create KV cache directory %s: %s",
                 kv_log_name(kc), dir, strerror(errno));
+        return false;
+    }
+    /* Checkpoints are loaded as model state and their text is matched against
+     * prompts: an existing directory someone else can write (for example one
+     * pre-created under /tmp by another user) must not be used. */
+    struct stat dst;
+    if (stat(dir, &dst) != 0 || !S_ISDIR(dst.st_mode) ||
+        dst.st_uid != geteuid() || (dst.st_mode & (S_IWGRP | S_IWOTH)))
+    {
+        kv_logf(kc, DS4_KVSTORE_LOG_DEFAULT,
+                "%s: refusing KV cache directory %s: it must be a directory owned by this user and not writable by group or others",
+                kv_log_name(kc), dir);
         return false;
     }
     kc->enabled = true;
@@ -821,7 +860,7 @@ bool ds4_kvstore_file_size_fits(const ds4_kvstore *kc,
 static bool kv_cache_file_text_matches(const char *path, const char sha[41],
                                        const char *text, size_t text_len) {
     if (text_len > UINT32_MAX) return false;
-    FILE *fp = fopen(path, "rb");
+    FILE *fp = kv_open_regular(path, O_RDONLY, "rb", NULL);
     if (!fp) return false;
 
     ds4_kvstore_entry hdr = {0};
@@ -897,7 +936,7 @@ static void kv_cache_rewrite_trailer(ds4_kvstore *kc, const char *path,
     {
         return;
     }
-    FILE *fp = fopen(path, "r+b");
+    FILE *fp = kv_open_regular(path, O_RDWR, "r+b", NULL);
     if (!fp) return;
     ds4_kvstore_entry hdr = {0};
     uint32_t text_bytes = 0;
@@ -978,10 +1017,11 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
     } else {
         text = ds4_kvstore_render_tokens_text(engine, &store_tokens, &text_len);
     }
-    if (text_len > UINT32_MAX) {
+    if (text_len == 0 || text_len > UINT32_MAX) {
         kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
-                "%s: kv cache skipped tokens=%d because rendered text is too large",
-                kv_log_name(kc), store_tokens.len);
+                "%s: kv cache skipped tokens=%d because rendered text is %s",
+                kv_log_name(kc), store_tokens.len,
+                text_len == 0 ? "empty" : "too large");
         free(text);
         ds4_tokens_free(&store_tokens);
         return false;
@@ -1062,7 +1102,13 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
     kv_buf_printf(&tmpb, "%s.tmp.%ld", path, (long)getpid());
     char *tmp = kv_buf_take(&tmpb);
     const double save_t0 = kv_now_sec();
-    FILE *fp = fopen(tmp, "wb");
+    /* The temporary name is predictable: create it fresh, never through an
+     * existing file or symlink, and private like the directory. */
+    unlink(tmp);
+    int tmp_fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                      0600);
+    FILE *fp = tmp_fd >= 0 ? fdopen(tmp_fd, "wb") : NULL;
+    if (!fp && tmp_fd >= 0) close(tmp_fd);
     if (!fp) {
         kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
                 "%s: kv cache failed to create %s: %s save=%.1f ms",
@@ -1202,6 +1248,10 @@ int ds4_kvstore_find_text_prefix(ds4_kvstore *kc, const char *prompt_text,
     int best = -1;
     for (int i = 0; i < kc->len; i++) {
         ds4_kvstore_entry *e = &kc->entry[i];
+        /* An empty text is a byte prefix of every prompt: such a file (the
+         * writer never stores one) would be loaded in front of any request.
+         * It still counts for the budget and eviction. */
+        if (e->text_bytes == 0) continue;
         if (e->text_bytes > prompt_bytes || e->text_bytes > SIZE_MAX) continue;
         if ((int)e->tokens < kc->opt.min_tokens) continue;
         if (e->model_id != (uint8_t)model_id) continue;
@@ -1241,7 +1291,7 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
     ds4_kvstore_entry e = kc->entry[idx];
     char *path = kv_xstrdup(e.path);
     const double load_t0 = kv_now_sec();
-    FILE *fp = fopen(path, "rb");
+    FILE *fp = kv_open_regular(path, O_RDONLY, "rb", NULL);
     if (!fp) {
         free(path);
         return 0;
@@ -1255,6 +1305,9 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
         if (hdr.model_id != (uint8_t)model_id) {
             header_ok = false;
             fail_reason = "cached checkpoint was written for a different model";
+        } else if (text_bytes == 0) {
+            header_ok = false;
+            fail_reason = "cached text is empty";
         } else if ((uint64_t)text_bytes > prompt_bytes) {
             header_ok = false;
             fail_reason = "cached text is longer than prompt";
