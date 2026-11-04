@@ -42340,8 +42340,17 @@ static bool ds41_moe_partial(ds41_gpu_graph *g, const ds4_model *m,
             m->map, m->size, bias->abs_offset, 0, 0, token,
             DS4_N_EXPERT, DS4_N_EXPERT_USED, DS4_EXPERT_WEIGHT_SCALE, 0, 0, true, false,
             g->route_logits)) return false;
-#ifdef DS4_ROCM_BUILD
-    if (g->streaming) {
+#if defined(__APPLE__) || defined(DS4_ROCM_BUILD)
+#ifdef __APPLE__
+    /* The true route is ready. Start demand reads before encoding the
+     * always-used shared expert so that its work overlaps the misses. */
+    const bool read_early = g->forecast_enabled && g->scalar_decode && DS4_N_EXPERT_USED == 6 &&
+        l->ffn_gate_exps->type == DS4_TENSOR_IQ2_XXS && l->ffn_down_exps->type == DS4_TENSOR_Q2_K &&
+        !getenv("DS4_METAL_DISABLE_IQ2_SELECTED_EXPERT_VIEWS");
+#else
+    const bool read_early = g->streaming;
+#endif
+    if (read_early) {
         const ds4_gpu_stream_expert_table table = {
             .model_map = m->map, .model_size = m->size, .layer = il,
             .n_total_expert = DS4_N_EXPERT,

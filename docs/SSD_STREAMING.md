@@ -80,8 +80,10 @@ During single-GPU text generation, the runtime measures how much data the
 process reads from storage per token. When those reads are substantial, it
 runs the next layer's router early and asks macOS to read ahead for up to four
 likely experts. The real router still selects and weights every expert using
-the completed layer output. As the file warms in the OS cache, the runtime
-stops making predictions to save the extra GPU work.
+the completed layer output. For the mixed-Q2 checkpoint, reads for confirmed
+cache misses start as soon as that choice is ready, while Metal runs the
+shared expert. As the file warms in the OS cache, the runtime stops making
+predictions to save the extra GPU work.
 
 For comparisons, set `DS4_METAL_V41_SSD_LOOKAHEAD=0` to disable prediction
 or `DS4_METAL_V41_SSD_LOOKAHEAD=1` to force it during streamed decode.
