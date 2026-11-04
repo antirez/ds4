@@ -35,6 +35,8 @@
 #include <sys/stat.h>
 #if defined(__APPLE__)
 #include <dispatch/dispatch.h>
+#include <libproc.h>
+#include <sys/resource.h>
 #include <sys/sysctl.h>
 #endif
 #include <stdarg.h>
@@ -41078,6 +41080,12 @@ static uint32_t ds41_carry_cap(uint32_t ctx) {
 
 typedef struct {
     uint32_t ctx, pos, prefill_cap, carry_cap;
+#ifdef __APPLE__
+    ds4_gpu_tensor *forecast_ids;
+    uint64_t forecast_last_read, forecast_read_avg;
+    uint32_t forecast_pos;
+    bool forecast_enabled;
+#endif
     /* Rows the unpruned sweep would run here; batched kernels that pick by
      * row count pick for these, so pruned rows match it. 0: the batch's own. */
     uint32_t plan_rows;
@@ -41141,6 +41149,9 @@ static bool ds41_index_bf16_on(void) { return !(ds4_gpu_v41_off() & DS4_GPU_V41_
 
 static void ds41_graph_free(ds41_gpu_graph *g) {
     if (!g) return;
+#ifdef __APPLE__
+    ds4_gpu_tensor_free(g->forecast_ids);
+#endif
     ds41_dspark_free(g->dspark);
     ds4_engram_reader_free(g->engram_reader);
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
@@ -42284,6 +42295,16 @@ static ds4_gpu_tensor *ds41_router_bf16(const ds4_model *m, const ds4_layer_weig
 #endif
 }
 
+#ifdef __APPLE__
+static bool ds41_router_logits(ds41_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l,
+                               uint32_t il, const ds4_gpu_tensor *input) {
+    ds4_gpu_tensor *bf16 = g->quality ? NULL : ds41_router_bf16(m, l, il);
+    if (!bf16) return ds41_matmul(g->route_logits, m, l->ffn_gate_inp, input, false);
+    return ds4_gpu_matmul_bf16_weights_tensor(g->route_logits, bf16,
+            l->ffn_gate_inp->dim[0], l->ffn_gate_inp->dim[1], input);
+}
+#endif
+
 /* Without shared_down the shared expert's down projection waits for
  * ds41_graph_after_moe, which folds it into the expand. */
 static bool ds41_moe_partial(ds41_gpu_graph *g, const ds4_model *m,
@@ -42302,10 +42323,7 @@ static bool ds41_moe_partial(ds41_gpu_graph *g, const ds4_model *m,
     /* A rank must never switch expert ownership on its own after binding. */
     const bool balanced = g->tp_world == 2 && g->tp_balanced_route;
     if (balanced && !ds41_tp_balanced_views(g)) return false;
-    ds4_gpu_tensor *router_bf16 = g->quality ? NULL : ds41_router_bf16(m, l, il);
-    if (router_bf16 ? !ds4_gpu_matmul_bf16_weights_tensor(g->route_logits, router_bf16,
-                                                          l->ffn_gate_inp->dim[0], l->ffn_gate_inp->dim[1], g->norm) :
-        !ds41_matmul(g->route_logits, m, l->ffn_gate_inp, g->norm, false)) return false;
+    if (!ds41_router_logits(g, m, l, il, g->norm)) return false;
 #else
     if (!ds41_matmul(g->route_logits, m, l->ffn_gate_inp, g->norm, false)) return false;
 #endif
@@ -43112,10 +43130,66 @@ static bool ds41_graph_after_moe(ds41_gpu_graph *g, const ds4_model *m,
     return !carry || ds4_gpu_tensor_copy(g->pre, 0, g->ffn_split, 0, DS4_N_HC * sizeof(float));
 }
 
+#ifdef __APPLE__
+/* The cold GGUF benefits from lookahead. Once file pages are warm the extra
+ * router dispatches cost more than the reads they hide. Measure at token
+ * boundaries so resident generation and batched prefill pay no sampling cost. */
+static bool ds41_should_forecast(ds41_gpu_graph *g) {
+    const char *policy = getenv("DS4_METAL_V41_SSD_LOOKAHEAD");
+    if (getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_READAHEAD") ||
+        (policy && !strcmp(policy, "0"))) return false;
+    if (policy && !strcmp(policy, "1")) return true;
+    struct rusage_info_v4 usage = {0};
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&usage)) return false;
+    const uint64_t total = usage.ri_diskio_bytesread;
+    if (g->forecast_last_read && g->pos == g->forecast_pos + 1 && total >= g->forecast_last_read)
+        g->forecast_read_avg = (g->forecast_read_avg * 3 + total - g->forecast_last_read) / 4;
+    else g->forecast_read_avg = 0;
+    g->forecast_last_read = total;
+    g->forecast_pos = g->pos;
+    return g->forecast_read_avg >= ((g->forecast_enabled ? 64ull : 128ull) << 20);
+}
+
+static uint64_t ds41_forecast_router(ds41_gpu_graph *g, const ds4_model *m,
+                                      const ds4_layer_weights *next, uint32_t il) {
+    /* The current collapsed FFN input is available before its experts run.
+     * Apply the next layer's norm and learned router to this estimate. */
+    if (!ds41_norm(g->routed, g->x, m, next->ffn_norm) ||
+        !ds41_router_logits(g, m, next, il, g->routed)) return 0;
+    uint64_t ready = 0;
+    if (!ds4_gpu_dsv41_router_one(g->forecast_ids, g->route_weights, g->route_probs, g->route_logits,
+            m->map, m->size, next->ffn_exp_probs_b->abs_offset, DS4_N_EXPERT, DS4_N_EXPERT_USED,
+            DS4_EXPERT_WEIGHT_SCALE) || !ds4_gpu_signal_selected_readback_ready(&ready)) return 0;
+    return ready;
+}
+#endif
+
 static bool ds41_graph_layer(ds41_gpu_graph *g, const ds4_model *m,
                             const ds4_layer_weights *l, uint32_t il, int token) {
-    return ds41_graph_before_moe(g, m, l, il) && ds41_moe(g, m, l, il, (uint32_t)token) &&
-        ds41_graph_after_moe(g, m, l, il, il + 1u == DS4_N_LAYER);
+    if (!ds41_graph_before_moe(g, m, l, il)) return false;
+#ifdef __APPLE__
+    const uint64_t ready = g->forecast_enabled && g->scalar_decode && il + 1u < DS4_N_LAYER ?
+        ds41_forecast_router(g, m, l + 1, il + 1u) : 0;
+#endif
+    if (!ds41_moe(g, m, l, il, (uint32_t)token) ||
+        !ds41_graph_after_moe(g, m, l, il, il + 1u == DS4_N_LAYER)) return false;
+#ifdef __APPLE__
+    if (ready) {
+        const ds4_layer_weights *next = l + 1;
+        uint64_t gate_row, down_row;
+        if (tensor_nbytes(next->ffn_gate_exps->type, DS4_N_EMBD, &gate_row) &&
+            tensor_nbytes(next->ffn_down_exps->type, DS4_N_FF_EXP, &down_row)) {
+            const ds4_gpu_stream_expert_table table = {
+                .model_map = m->map, .model_size = m->size, .layer = il + 1u, .n_total_expert = DS4_N_EXPERT,
+                .gate_offset = next->ffn_gate_exps->abs_offset, .up_offset = next->ffn_up_exps->abs_offset,
+                .down_offset = next->ffn_down_exps->abs_offset,
+                .gate_expert_bytes = gate_row * DS4_N_FF_EXP, .down_expert_bytes = down_row * DS4_N_EMBD,
+            };
+            ds4_gpu_dsv41_hint_experts(&table, g->forecast_ids, ready);
+        }
+    }
+#endif
+    return true;
 }
 
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
@@ -43320,6 +43394,14 @@ static uint32_t ds41_decode_flush_layers(void) {
 static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model *m,
                                              const ds4_weights *w, int token, float *logits) {
     if (!g || !g->valid || g->pos >= g->ctx || token < 0 || (uint32_t)token >= DS4_N_VOCAB) return false;
+#ifdef __APPLE__
+    g->forecast_enabled = g->streaming && logits && !g->quality && !g->imatrix &&
+        DS4_N_EXPERT_USED >= DS4_V41_LOOKAHEAD_EXPERTS && g->tp_world == 1 && !ds41_image_at(g, g->pos) && ds41_should_forecast(g);
+    if (g->forecast_enabled && !g->forecast_ids) {
+        g->forecast_ids = ds4_gpu_tensor_alloc_managed(DS4_N_EXPERT_USED * sizeof(int32_t));
+        if (!g->forecast_ids) g->forecast_enabled = false;
+    }
+#endif
     uint32_t ids[2][DS4_ENGRAM_COLS];
     ds4_engram_history next_history = g->history;
     if (!ds41_hash_tokens(g, &next_history, &token, 1, &ids[0][0])) return false;

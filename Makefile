@@ -122,6 +122,20 @@ tests/test_metal_session_batch.o: tests/test_metal_session_batch.c ds4.h
 tests/test_metal_session_batch: tests/test_metal_session_batch.o $(CORE_OBJS)
 	$(CC) $(CFLAGS) -o $@ $^ $(METAL_LDLIBS)
 
+V41_GGUF ?= gguf/DeepSeek-V4.1-Flash-Q2.gguf
+.PHONY: test-v41-ssd-lookahead
+test-v41-ssd-lookahead: ds4-bench
+	@set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
+	for mode in 0 1; do \
+	    DS4_METAL_V41_SSD_LOOKAHEAD=$$mode DS4_BENCH_DECODE_LOGITS_HASH=1 \
+	    DS4_BENCH_DECODE_LOGITS_DUMP="$$dir/$$mode.bin" ./ds4-bench --metal -m "$(V41_GGUF)" \
+	        --ssd-streaming --ssd-streaming-cache-experts 12GB --ctx-start 64 --ctx-max 64 \
+	        --gen-tokens 8 --teacher-forced-decode --prompt-file speed-bench/promessi_sposi.txt \
+	        --csv "$$dir/$$mode.csv" 2>"$$dir/$$mode.log" || { cat "$$dir/$$mode.log"; exit 1; }; \
+	    test "$$(grep -c '^ds4-bench: decode-hash ' "$$dir/$$mode.log")" = 8; \
+	done; \
+	test -s "$$dir/0.bin" && cmp "$$dir/0.bin" "$$dir/1.bin"
+
 tests/test_v41_indexer_score.o: tests/test_v41_indexer_score.c ds4_gpu.h
 	$(CC) $(CFLAGS) -I. -c -o $@ $<
 

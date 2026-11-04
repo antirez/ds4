@@ -13638,14 +13638,8 @@ static int ds4_gpu_stream_expert_readahead_enabled(void) {
            getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_READAHEAD") == NULL;
 }
 
-static void ds4_gpu_stream_expert_readahead_range(uint64_t offset, uint64_t len) {
-    if (!ds4_gpu_stream_expert_readahead_enabled() || g_model_fd < 0 || len == 0) {
-        return;
-    }
-
+static void ds4_gpu_advise_file_range(int fd, uint64_t offset, uint64_t len) {
 #if defined(F_RDADVISE)
-    const int timing = ds4_gpu_stream_expert_timing_summary_enabled();
-    const double t0 = timing ? ds4_gpu_now_ms() : 0.0;
     uint64_t pos = offset;
     uint64_t rem = len;
     while (rem > 0) {
@@ -13656,11 +13650,25 @@ static void ds4_gpu_stream_expert_readahead_range(uint64_t offset, uint64_t len)
         struct radvisory ra;
         ra.ra_offset = (off_t)pos;
         ra.ra_count = (int)chunk64;
-        (void)fcntl(g_model_fd, F_RDADVISE, &ra);
+        (void)fcntl(fd, F_RDADVISE, &ra);
 
         pos += chunk64;
         rem -= chunk64;
     }
+#else
+    (void)fd; (void)offset; (void)len;
+#endif
+}
+
+static void ds4_gpu_stream_expert_readahead_range(uint64_t offset, uint64_t len) {
+    if (!ds4_gpu_stream_expert_readahead_enabled() || g_model_fd < 0 || len == 0) {
+        return;
+    }
+
+#if defined(F_RDADVISE)
+    const int timing = ds4_gpu_stream_expert_timing_summary_enabled();
+    const double t0 = timing ? ds4_gpu_now_ms() : 0.0;
+    ds4_gpu_advise_file_range(g_model_fd, offset, len);
     if (timing) {
         g_stream_expert_timing_readahead_calls++;
         g_stream_expert_timing_readahead_bytes += len;
@@ -17007,6 +17015,49 @@ static int ds4_gpu_stream_expert_pending_load_matches(
         if (p->selected_ids[i] != selected_ids[i]) return 0;
     }
     return 1;
+}
+
+void ds4_gpu_dsv41_hint_experts(const ds4_gpu_stream_expert_table *table,
+                                 ds4_gpu_tensor *selected, uint64_t ready) {
+    if (!ds4_gpu_stream_expert_readahead_enabled() || !g_selected_readback_event ||
+        g_selected_readback_event.signaledValue < ready || !table ||
+        table->model_map != g_model_map_ptr || table->model_size != g_model_map_size ||
+        table->layer >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER ||
+        table->n_total_expert > DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT) return;
+    const int32_t *ids = ds4_gpu_tensor_contents(selected);
+    if (!ids) return;
+    struct { uint32_t count, id[DS4_V41_LOOKAHEAD_EXPERTS]; } cold = {0};
+    for (uint32_t i = 0; i < DS4_V41_LOOKAHEAD_EXPERTS; i++) {
+        const uint32_t e = (uint32_t)ids[i];
+        if (e >= table->n_total_expert) continue;
+        const uint64_t gate = table->gate_offset + e * table->gate_expert_bytes;
+        const uint64_t up = table->up_offset + e * table->gate_expert_bytes;
+        const uint64_t down = table->down_offset + e * table->down_expert_bytes;
+        if (!ds4_gpu_stream_expert_cache_entry_matches(&g_stream_expert_cache[table->layer][e],
+                table->model_map, table->model_size, gate, up, down,
+                table->gate_expert_bytes, table->down_expert_bytes)) cold.id[cold.count++] = e;
+    }
+    if (!cold.count) return;
+    /* One outstanding hint batch. The worker owns its fd and offsets even
+     * if the session closes or the next token reuses the prediction buffer. */
+    static dispatch_once_t once;
+    static dispatch_semaphore_t idle;
+    dispatch_once(&once, ^{ idle = dispatch_semaphore_create(1); });
+    if (dispatch_semaphore_wait(idle, DISPATCH_TIME_NOW) != 0) return;
+    const int fd = fcntl(g_model_fd, F_DUPFD_CLOEXEC, 0);
+    if (fd < 0) { dispatch_semaphore_signal(idle); return; }
+    const uint64_t gate = table->gate_offset, up = table->up_offset, down = table->down_offset;
+    const uint64_t gate_bytes = table->gate_expert_bytes, down_bytes = table->down_expert_bytes;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        for (uint32_t i = 0; i < cold.count; i++) {
+            const uint32_t e = cold.id[i];
+            ds4_gpu_advise_file_range(fd, gate + e * gate_bytes, gate_bytes);
+            ds4_gpu_advise_file_range(fd, up + e * gate_bytes, gate_bytes);
+            ds4_gpu_advise_file_range(fd, down + e * down_bytes, down_bytes);
+        }
+        close(fd);
+        dispatch_semaphore_signal(idle);
+    });
 }
 
 int ds4_gpu_stream_expert_cache_begin_selected_load(
