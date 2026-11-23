@@ -660,12 +660,25 @@ bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
      * prompts: an existing directory someone else can write (for example one
      * pre-created under /tmp by another user) must not be used. */
     struct stat dst;
-    if (stat(dir, &dst) != 0 || !S_ISDIR(dst.st_mode) ||
-        dst.st_uid != geteuid() || (dst.st_mode & (S_IWGRP | S_IWOTH)))
-    {
+    if (stat(dir, &dst) != 0 || !S_ISDIR(dst.st_mode)) {
         kv_logf(kc, DS4_KVSTORE_LOG_DEFAULT,
-                "%s: refusing KV cache directory %s: it must be a directory owned by this user and not writable by group or others",
+                "%s: disk KV cache disabled: %s is not a directory",
                 kv_log_name(kc), dir);
+        return false;
+    }
+    if (dst.st_uid != geteuid()) {
+        kv_logf(kc, DS4_KVSTORE_LOG_DEFAULT,
+                "%s: disk KV cache disabled: %s is owned by uid %lu, not by this user (uid %lu)",
+                kv_log_name(kc), dir, (unsigned long)dst.st_uid,
+                (unsigned long)geteuid());
+        return false;
+    }
+    if (dst.st_mode & (S_IWGRP | S_IWOTH)) {
+        /* A directory made by mkdir under umask 002 lands here: say how to
+         * fix it instead of changing the mode behind the user's back. */
+        kv_logf(kc, DS4_KVSTORE_LOG_DEFAULT,
+                "%s: disk KV cache disabled: %s is writable by group or others (mode %04o); run 'chmod go-w %s' and restart to use it",
+                kv_log_name(kc), dir, (unsigned)(dst.st_mode & 07777), dir);
         return false;
     }
     kc->enabled = true;

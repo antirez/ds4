@@ -135,7 +135,11 @@ Check `./ds4-server --help` for their defaults.
 Quantization variants may share compatible prefixes. Add
 `--kv-cache-reject-different-quant` for same-quant reuse only.
 Cache files contain prompt text and model state: treat the directory as
-private. It is disposable; stop the server before clearing it.
+private. The server creates it with mode 0700; an existing directory is used
+only if it belongs to the user running the server and is not writable by group
+or others. Otherwise the disk cache stays off and the log says why (a directory
+made by `mkdir` under umask 002 needs `chmod go-w`). It is disposable; stop the
+server before clearing it.
 
 ## Tool history and debugging
 
