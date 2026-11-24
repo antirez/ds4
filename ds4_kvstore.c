@@ -658,9 +658,25 @@ bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
     }
     /* Checkpoints are loaded as model state and their text is matched against
      * prompts: an existing directory someone else can write (for example one
-     * pre-created under /tmp by another user) must not be used. */
+     * pre-created under /tmp by another user) must not be used.  The path
+     * itself must be that directory, not a symbolic link to one: a link left
+     * at the configured name by another user would choose where the
+     * checkpoints are written.  Links earlier in the path are fine (/tmp is
+     * one on macOS). */
+    char *last = kv_xstrdup(dir);
+    size_t last_len = strlen(last);
+    /* lstat("link/") follows the link. */
+    while (last_len > 1 && last[last_len - 1] == '/') last[--last_len] = '\0';
     struct stat dst;
-    if (stat(dir, &dst) != 0 || !S_ISDIR(dst.st_mode)) {
+    int have_dst = lstat(last, &dst);
+    free(last);
+    if (have_dst == 0 && S_ISLNK(dst.st_mode)) {
+        kv_logf(kc, DS4_KVSTORE_LOG_DEFAULT,
+                "%s: disk KV cache disabled: %s is a symbolic link; use the path of a real directory",
+                kv_log_name(kc), dir);
+        return false;
+    }
+    if (have_dst != 0 || !S_ISDIR(dst.st_mode)) {
         kv_logf(kc, DS4_KVSTORE_LOG_DEFAULT,
                 "%s: disk KV cache disabled: %s is not a directory",
                 kv_log_name(kc), dir);

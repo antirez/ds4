@@ -22117,6 +22117,41 @@ static void test_kv_cache_open_requires_private_directory(void) {
         TEST_ASSERT(!test_kv_open_dir("/"));
         TEST_ASSERT(strstr(test_kv_open_log, "owned by uid 0") != NULL);
     }
+
+    /* The path itself must be the directory.  A symbolic link to a private
+     * directory is refused, with or without a trailing slash: in a shared
+     * parent such as /tmp anyone can leave one at the configured name.  A
+     * link earlier in the path is fine. */
+    char base_tmpl[] = "/tmp/ds4-kv-open-link-test.XXXXXX";
+    char *base = mkdtemp(base_tmpl);
+    TEST_ASSERT(base != NULL);
+    if (base) {
+        char *link = path_join(base, "link");
+        char *link_slash = path_join(link, "");
+        char *through = path_join(link, "sub");
+        char *sub = path_join(dir, "sub");
+        char *dir_slash = path_join(dir, "");
+        TEST_ASSERT(link_slash[strlen(link_slash) - 1] == '/');
+        TEST_ASSERT(symlink(dir, link) == 0);
+
+        TEST_ASSERT(!test_kv_open_dir(link));
+        TEST_ASSERT(strstr(test_kv_open_log, "symbolic link") != NULL);
+        TEST_ASSERT(!test_kv_open_dir(link_slash));
+        TEST_ASSERT(strstr(test_kv_open_log, "symbolic link") != NULL);
+
+        TEST_ASSERT(test_kv_open_dir(dir_slash));
+        TEST_ASSERT(test_kv_open_dir(through));
+        TEST_ASSERT(stat(sub, &st) == 0 && S_ISDIR(st.st_mode));
+
+        rmdir(sub);
+        unlink(link);
+        rmdir(base);
+        free(dir_slash);
+        free(sub);
+        free(through);
+        free(link_slash);
+        free(link);
+    }
     rmdir(dir);
 }
 
