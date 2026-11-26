@@ -10251,7 +10251,7 @@ struct server {
     pthread_cond_t model_cv;
     bool model_busy;
     /* Batched slots verify drafts together (Qwen3.8 MTP on Metal, DeepSeek
-     * V4.1 DSpark). */
+     * V4.1 DSpark and prompt lookup). */
     bool batch_speculative;
     bool model_stopping;
     int decode_pending;

@@ -98,7 +98,8 @@ DeepSeek V4.1 with DSpark puts every session's drafts into one shared verify
 step of at most eight rows. Each session takes one row for its own token. The
 spare rows are split evenly as draft budget: two sessions get three drafts
 each, eight sessions get none. The drafter runs only for sessions whose share
-is at least two rows.
+is at least two rows; a prompt-lookup match of eight tokens or more is proposed
+in any share, even a single row.
 Where the shared step is not available (SSD streaming on Metal, resident
 weights on one CUDA GPU, TP) the sessions run ordered speculative cycles
 instead. With
