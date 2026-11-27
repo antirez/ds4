@@ -76831,7 +76831,9 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
                 free(s);
                 return 1;
             }
-            s->ds41_graph.allocation_bytes += UINT64_C(64) << 20;
+            /* ds41_fixed_memory() already reserves the 64 MiB of DSpark buffers
+             * per session; adding them here again made every session after the
+             * first fail admission. */
         }
         if (e->tp.active) {
             s->ds41_graph.tp_world = 2;
