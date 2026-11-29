@@ -21847,6 +21847,23 @@ static void test_kv_cache_prune_stale(void) {
     TEST_ASSERT(access(stale_evict_path, F_OK) == 0);   /* disabled -> kept */
     kv_cache_close(&kc2);
 
+    /* Case 3: a stale EVICT whose last_used is refreshed (touched) must be
+     * kept — active-session protection. Recreate a stale EVICT, then touch it
+     * (simulating a live session reloading the prefix) and verify it survives. */
+    test_kv_stub_file(dir, stale_evict_sha, KV_REASON_EVICT, 2048, 0, old, 2048);
+    TEST_ASSERT(ds4_kvstore_touch_file(stale_evict_path, 1));   /* refresh last_used */
+
+    kv_disk_cache kc3 = {0};
+    kc3.enabled = true;
+    kc3.dir = xstrdup(dir);
+    kc3.opt = kv_cache_default_options();
+    kc3.opt.stale_evict_max_age_seconds = 3600;
+    kc3.budget_bytes = (KV_CACHE_FIXED_HEADER + 4u + 2048u) * 4u + 16u;
+    kv_cache_evict(&kc3, NULL, 0, NULL);
+
+    TEST_ASSERT(access(stale_evict_path, F_OK) == 0);   /* touched -> kept */
+    kv_cache_close(&kc3);
+
     unlink(stale_evict_path);
     unlink(fresh_evict_path);
     unlink(stale_cold_path);

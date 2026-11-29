@@ -631,7 +631,16 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
  * represents a finished session's checkpoint; COLD checkpoints are shared
  * across independent sessions and SHUTDOWN ones are needed after restart, so
  * neither is touched here. Reuses existing header fields (reason + last_used),
- * so no file-format change and full backward compatibility. */
+ * so no file-format change and full backward compatibility.
+ *
+ * Note: EVICT checkpoints can also come from a live session whose prefix was
+ * evicted by budget pressure; such a prefix is protected from pruning while it
+ * keeps being reloaded (last_used is refreshed on each hit). Only EVICT
+ * checkpoints untouched for the full window are removed, so a session that
+ * resumes within the window is never forced to a full re-prefill. Known
+ * follow-up: COLD checkpoints whose shared prefix is no longer used, and
+ * SHUTDOWN checkpoints that accumulate across many restarts, are not reclaimed
+ * here; they are left for future work rather than broadening this change. */
 void ds4_kvstore_prune_stale(ds4_kvstore *kc) {
     if (!kc->enabled || kc->opt.stale_evict_max_age_seconds <= 0) return;
     const uint64_t now = (uint64_t)time(NULL);
