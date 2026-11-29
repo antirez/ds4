@@ -15722,6 +15722,8 @@ static server_config parse_options(int argc, char **argv) {
             c.kv_cache.boundary_trim_tokens = parse_nonneg_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--kv-cache-boundary-align-tokens")) {
             c.kv_cache.boundary_align_tokens = parse_nonneg_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--kv-cache-stale-evict-max-age")) {
+            c.kv_cache.stale_evict_max_age_seconds = parse_nonneg_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--kv-cache-reject-different-quant")) {
             c.kv_cache_reject_different_quant = true;
         } else if (!strcmp(arg, "--disable-exact-dsml-tool-replay")) {
@@ -21784,6 +21786,95 @@ static void test_kv_text_stub_file(const char *dir, const char *text,
     test_kv_text_stub_file_model(dir, text, 0, reason, tokens, payload_bytes);
 }
 
+static void test_kv_cache_prune_stale(void) {
+    char tmpl[] = "/tmp/ds4-kv-prune-stale-test.XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    TEST_ASSERT(dir != NULL);
+    if (!dir) return;
+
+    const char *stale_evict_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const char *fresh_evict_sha  = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const char *stale_cold_sha   = "cccccccccccccccccccccccccccccccccccccccc";
+    const char *stale_shutdown_sha = "dddddddddddddddddddddddddddddddddddddddd";
+    uint64_t now = (uint64_t)time(NULL);
+    uint64_t old = now - 1000000;   /* well beyond any configured max age */
+    /* stale EVICT: must be pruned */
+    test_kv_stub_file(dir, stale_evict_sha, KV_REASON_EVICT, 2048, 0, old, 2048);
+    /* fresh EVICT: must be kept */
+    test_kv_stub_file(dir, fresh_evict_sha, KV_REASON_EVICT, 2048, 0, now, 2048);
+    /* stale COLD: shared across sessions, must be kept */
+    test_kv_stub_file(dir, stale_cold_sha, KV_REASON_COLD, 2048, 0, old, 2048);
+    /* stale SHUTDOWN: needed after restart, must be kept */
+    test_kv_stub_file(dir, stale_shutdown_sha, KV_REASON_SHUTDOWN, 2048, 0, old, 2048);
+
+    char name[44];
+    snprintf(name, sizeof(name), "%.40s.kv", stale_evict_sha);
+    char *stale_evict_path = path_join(dir, name);
+    snprintf(name, sizeof(name), "%.40s.kv", fresh_evict_sha);
+    char *fresh_evict_path = path_join(dir, name);
+    snprintf(name, sizeof(name), "%.40s.kv", stale_cold_sha);
+    char *stale_cold_path = path_join(dir, name);
+    snprintf(name, sizeof(name), "%.40s.kv", stale_shutdown_sha);
+    char *stale_shutdown_path = path_join(dir, name);
+
+    /* Case 1: stale evict reclamation enabled (3600s). */
+    kv_disk_cache kc = {0};
+    kc.enabled = true;
+    kc.dir = xstrdup(dir);
+    kc.opt = kv_cache_default_options();
+    kc.opt.stale_evict_max_age_seconds = 3600;
+    kc.budget_bytes = (KV_CACHE_FIXED_HEADER + 4u + 2048u) * 4u + 16u;
+    kv_cache_evict(&kc, NULL, 0, NULL);
+
+    TEST_ASSERT(access(stale_evict_path, F_OK) != 0);   /* pruned */
+    TEST_ASSERT(access(fresh_evict_path, F_OK) == 0);   /* kept */
+    TEST_ASSERT(access(stale_cold_path, F_OK) == 0);    /* kept (shared) */
+    TEST_ASSERT(access(stale_shutdown_path, F_OK) == 0);/* kept (restart) */
+    kv_cache_close(&kc);
+
+    /* Recreate the stale EVICT file that Case 1 pruned, for Case 2. */
+    test_kv_stub_file(dir, stale_evict_sha, KV_REASON_EVICT, 2048, 0, old, 2048);
+
+    /* Case 2: disabled (0), stale EVICT must be kept. */
+    kv_disk_cache kc2 = {0};
+    kc2.enabled = true;
+    kc2.dir = xstrdup(dir);
+    kc2.opt = kv_cache_default_options();
+    kc2.opt.stale_evict_max_age_seconds = 0;
+    kc2.budget_bytes = (KV_CACHE_FIXED_HEADER + 4u + 2048u) * 4u + 16u;
+    kv_cache_evict(&kc2, NULL, 0, NULL);
+
+    TEST_ASSERT(access(stale_evict_path, F_OK) == 0);   /* disabled -> kept */
+    kv_cache_close(&kc2);
+
+    /* Case 3: a stale EVICT whose last_used is refreshed (touched) must be
+     * kept — active-session protection. Recreate a stale EVICT, then touch it
+     * (simulating a live session reloading the prefix) and verify it survives. */
+    test_kv_stub_file(dir, stale_evict_sha, KV_REASON_EVICT, 2048, 0, old, 2048);
+    TEST_ASSERT(ds4_kvstore_touch_file(stale_evict_path, 1));   /* refresh last_used */
+
+    kv_disk_cache kc3 = {0};
+    kc3.enabled = true;
+    kc3.dir = xstrdup(dir);
+    kc3.opt = kv_cache_default_options();
+    kc3.opt.stale_evict_max_age_seconds = 3600;
+    kc3.budget_bytes = (KV_CACHE_FIXED_HEADER + 4u + 2048u) * 4u + 16u;
+    kv_cache_evict(&kc3, NULL, 0, NULL);
+
+    TEST_ASSERT(access(stale_evict_path, F_OK) == 0);   /* touched -> kept */
+    kv_cache_close(&kc3);
+
+    unlink(stale_evict_path);
+    unlink(fresh_evict_path);
+    unlink(stale_cold_path);
+    unlink(stale_shutdown_path);
+    free(stale_evict_path);
+    free(fresh_evict_path);
+    free(stale_cold_path);
+    free(stale_shutdown_path);
+    rmdir(dir);
+}
+
 static void test_kv_cache_lookup_uses_longest_text_prefix(void) {
     char tmpl[] = "/tmp/ds4-kv-text-prefix-test.XXXXXX";
     char *dir = mkdtemp(tmpl);
@@ -23173,6 +23264,7 @@ static void ds4_server_unit_tests_run(void) {
     test_kv_cache_continued_uses_aligned_frontiers();
     test_kv_cache_cold_store_suppresses_duplicate_continued_boundary();
     test_kv_cache_file_size_must_fit_budget();
+    test_kv_cache_prune_stale();
     test_sha1_bytes_hex_matches_known_vector();
     test_kv_cache_lookup_uses_longest_text_prefix();
     test_kv_cache_lookup_rejects_wrong_model();
