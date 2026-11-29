@@ -87,7 +87,9 @@ change floating-point reduction order slightly. V4.1 sessions containing images
 use the ordered fallback.
 
 Long prefills yield to active decoders in bounded intervals, normally 128
-tokens. `--mixed-prefill-quantum N` changes that interval for testing. While
+tokens, or 1024 with `--ssd-streaming`: below 256 tokens a streamed V4.1
+prefill runs in 8-row steps that each read the experts from disk.
+`--mixed-prefill-quantum N` changes that interval for testing. While
 nothing is decoding, a V4.1 slot prefills in the engine's own chunk.
 Session-batched serving uses ordinary target decoding, with two exceptions.
 Qwen3.8 on Metal with `--mtp` batches speculative decoding when weights are

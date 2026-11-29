@@ -15611,6 +15611,10 @@ static ds4_backend default_server_backend(void) {
 #endif
 }
 
+/* Measured on GB10, V4.1 --ssd-streaming, 4 sessions, 897-token prompts:
+ * 1024 vs 128 cut total time 33% (target) and 42% (DSpark). */
+#define SERVER_STREAMING_MIXED_PREFILL_QUANTUM 1024
+
 static server_config parse_options(int argc, char **argv) {
     server_config c = {
         .engine = {
@@ -15629,6 +15633,7 @@ static server_config parse_options(int argc, char **argv) {
     c.kv_cache = kv_cache_default_options();
 
     bool directional_steering_scale_set = false;
+    bool mixed_prefill_quantum_set = false;
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
         if (!strcmp(arg, "-h") || !strcmp(arg, "--help")) {
@@ -15720,6 +15725,7 @@ static server_config parse_options(int argc, char **argv) {
         } else if (!strcmp(arg, "--mixed-prefill-quantum")) {
             c.mixed_prefill_quantum =
                 parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+            mixed_prefill_quantum_set = true;
         } else if (!strcmp(arg, "--kv-disk-dir")) {
             c.kv_disk_dir = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--kv-disk-space-mb")) {
@@ -15834,6 +15840,11 @@ static server_config parse_options(int argc, char **argv) {
     }
     if (c.engine.directional_steering_file && !directional_steering_scale_set) {
         c.engine.directional_steering_ffn = 1.0f;
+    }
+    /* Under 256 tokens V4.1 streaming prefill takes the 8-row step path, one
+     * expert read per 8 tokens, so a 128 quantum starves queued prompts. */
+    if (c.engine.ssd_streaming && !mixed_prefill_quantum_set) {
+        c.mixed_prefill_quantum = SERVER_STREAMING_MIXED_PREFILL_QUANTUM;
     }
     char tp_err[256];
     if (!ds4_tp_adopt_distributed_options(&c.engine.tp,
@@ -16236,6 +16247,17 @@ static void test_mixed_prefill_quantum_option(void) {
     TEST_ASSERT(server_prefill_quantum_for(&s, true) == 2048);
     s.mixed_prefill_quantum = defaults.mixed_prefill_quantum;
     TEST_ASSERT(server_prefill_quantum_for(&s, true) == 128);
+
+    char *streaming_argv[] = {"ds4-server", "--ssd-streaming"};
+    server_config streaming = parse_options(2, streaming_argv);
+    TEST_ASSERT(streaming.mixed_prefill_quantum ==
+                SERVER_STREAMING_MIXED_PREFILL_QUANTUM);
+
+    char *streaming_custom_argv[] = {
+        "ds4-server", "--ssd-streaming", "--mixed-prefill-quantum", "128"
+    };
+    server_config streaming_custom = parse_options(4, streaming_custom_argv);
+    TEST_ASSERT(streaming_custom.mixed_prefill_quantum == 128);
 }
 
 /* Reuse-aware slot routing: the probe must recognize every way a request
