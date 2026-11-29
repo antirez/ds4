@@ -62,6 +62,10 @@ typedef struct {
     int continued_interval_tokens;
     int boundary_trim_tokens;
     int boundary_align_tokens;
+    /* Age in seconds beyond which an EVICT checkpoint that has not been
+     * touched is considered stale and removed proactively (not only when the
+     * disk budget fills). 0 disables proactive stale reclamation. */
+    int stale_evict_max_age_seconds;
 } ds4_kvstore_options;
 
 typedef struct {
@@ -156,6 +160,7 @@ double ds4_kvstore_entry_eviction_score(const ds4_kvstore_entry *e,
 void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
                        uint64_t extra_bytes,
                        const ds4_kvstore_eviction_context *incoming);
+void ds4_kvstore_prune_stale(ds4_kvstore *kc);
 int ds4_kvstore_find_text_prefix(ds4_kvstore *kc, const char *prompt_text,
                                  int model_id, int quant_bits, int ctx_size);
 

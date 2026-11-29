@@ -40,6 +40,13 @@
 #define KV_CACHE_DEFAULT_BOUNDARY_TRIM_TOKENS 32
 #define KV_CACHE_DEFAULT_BOUNDARY_ALIGN_TOKENS 2048
 #define KV_CACHE_DEFAULT_CONTINUED_INTERVAL_TOKENS 10000
+/* Proactive stale-EVICT reclamation is disabled by default. When enabled via
+ * ds4_kvstore_options.stale_evict_max_age_seconds, an EVICT checkpoint whose
+ * last use (created_at as fallback) is older than this is unlinked during a
+ * refresh/evict pass, without waiting for the disk budget to fill. This targets
+ * the "large budget, low eviction pressure" case where finished-session
+ * checkpoints otherwise accumulate until the quota is exhausted. */
+#define KV_CACHE_DEFAULT_STALE_EVICT_MAX_AGE_SECONDS 0
 /* Disk-hit counts are evidence that a checkpoint was useful, but only while
  * the workload still resembles the one that produced those hits. */
 #define KV_CACHE_MIN_EFFECTIVE_HITS 0.01
@@ -168,6 +175,8 @@ ds4_kvstore_options ds4_kvstore_default_options(void) {
         .continued_interval_tokens = KV_CACHE_DEFAULT_CONTINUED_INTERVAL_TOKENS,
         .boundary_trim_tokens = KV_CACHE_DEFAULT_BOUNDARY_TRIM_TOKENS,
         .boundary_align_tokens = KV_CACHE_DEFAULT_BOUNDARY_ALIGN_TOKENS,
+        .stale_evict_max_age_seconds =
+            KV_CACHE_DEFAULT_STALE_EVICT_MAX_AGE_SECONDS,
     };
 }
 
@@ -570,6 +579,7 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
     if (!kc->enabled || kc->budget_bytes == 0) return;
     if (extra_bytes > kc->budget_bytes) return;
     kv_cache_refresh(kc);
+    ds4_kvstore_prune_stale(kc);
     const uint64_t now = (uint64_t)time(NULL);
     uint64_t total = 0;
     for (int i = 0; i < kc->len; i++) total += kc->entry[i].file_size;
@@ -612,6 +622,47 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
     }
 }
 
+/* Remove EVICT checkpoints that have gone stale (not touched within
+ * opt.stale_evict_max_age_seconds). This is a proactive complement to
+ * ds4_kvstore_evict(): the budget-driven eviction only reclaims space when a
+ * new store needs it, so under a large budget with low write pressure,
+ * finished-session EVICT checkpoints can accumulate until the quota is
+ * exhausted and then crowd out newer prefixes. EVICT is the only reason that
+ * represents a finished session's checkpoint; COLD checkpoints are shared
+ * across independent sessions and SHUTDOWN ones are needed after restart, so
+ * neither is touched here. Reuses existing header fields (reason + last_used),
+ * so no file-format change and full backward compatibility. */
+void ds4_kvstore_prune_stale(ds4_kvstore *kc) {
+    if (!kc->enabled || kc->opt.stale_evict_max_age_seconds <= 0) return;
+    const uint64_t now = (uint64_t)time(NULL);
+    const uint64_t max_age = (uint64_t)kc->opt.stale_evict_max_age_seconds;
+    int i = 0;
+    while (i < kc->len) {
+        ds4_kvstore_entry *e = &kc->entry[i];
+        if (e->reason == DS4_KVSTORE_REASON_EVICT) {
+            uint64_t used_at = e->last_used ? e->last_used : e->created_at;
+            if (used_at != 0 && now > used_at + max_age) {
+                if (unlink(e->path) == 0) {
+                    kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                            "%s: kv cache pruned stale evict tokens=%u hits=%u age=%llus size=%.2f MiB file=%s",
+                            kv_log_name(kc),
+                            e->tokens,
+                            e->hits,
+                            (unsigned long long)(now - used_at),
+                            (double)e->file_size / (1024.0 * 1024.0),
+                            e->path ? e->path : "?");
+                }
+                ds4_kvstore_entry_free(e);
+                memmove(kc->entry + i, kc->entry + i + 1,
+                        (size_t)(kc->len - i - 1) * sizeof(kc->entry[0]));
+                kc->len--;
+                continue;
+            }
+        }
+        i++;
+    }
+}
+
 bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
                       bool reject_different_quant, ds4_kvstore_options opt,
                       const char *log_name,
@@ -636,7 +687,7 @@ bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
     kc->opt = opt;
     ds4_kvstore_evict(kc, NULL, 0, NULL);
     kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
-            "%s: KV disk cache %s (budget=%llu MiB, cross-quant=%s, min=%d, cold_max=%d, continued=%d, trim=%d, align=%d, hit_half_life=%llus)",
+            "%s: KV disk cache %s (budget=%llu MiB, cross-quant=%s, min=%d, cold_max=%d, continued=%d, trim=%d, align=%d, hit_half_life=%llus, stale_evict=%ds)",
             kv_log_name(kc),
             kc->dir,
             (unsigned long long)(kc->budget_bytes / (1024ull * 1024ull)),
@@ -646,7 +697,8 @@ bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
             kc->opt.continued_interval_tokens,
             kc->opt.boundary_trim_tokens,
             kc->opt.boundary_align_tokens,
-            (unsigned long long)DS4_KVSTORE_HIT_HALF_LIFE_SECONDS);
+            (unsigned long long)DS4_KVSTORE_HIT_HALF_LIFE_SECONDS,
+            kc->opt.stale_evict_max_age_seconds);
     return true;
 }
 
