@@ -75745,6 +75745,47 @@ void ds4_apply_qwen4_sampling_defaults(ds4_engine *e, ds4_think_mode mode,
     if (!options->presence_penalty_set) options->presence_penalty = thinking ? 0.0f : 1.5f;
 }
 
+/* CUDA leaves the V4.1 drafter's routed experts (about 7 GB) to be copied on
+ * first use. That copy is CPU-bound, so the first draft stalls about 25 s and
+ * blocks every other session's prefill. Copy them before serving instead; the
+ * memory budget already counts the whole drafter. ROCm makes it resident.
+ * Streaming maps the target's token spans at its first prefill; that swaps the
+ * registered host map away from the drafter's and drops every cached range,
+ * so do that swap first or the copy below is thrown away. */
+bool ds4_engine_prepare_drafter(ds4_engine *e) {
+#if defined(DS4_HAS_DEEPSEEK41_GPU) && !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+    if (!e || e->backend != DS4_BACKEND_CUDA || !e->dspark ||
+        !e->dspark_weights.v41 || !e->mtp_model.map) return true;
+    if (e->ssd_streaming && !metal_graph_stream_map_token(&e->model, &e->weights))
+        return false;
+    const ds4_dspark_weights *dw = &e->dspark_weights;
+    const uint32_t n_stages = dw->n_stages < DS4_DSPARK_MAX_STAGES ?
+        dw->n_stages : DS4_DSPARK_MAX_STAGES;
+    bool ok = true;
+    for (uint32_t s = 0; ok && s < n_stages; s++) {
+        const ds4_layer_weights *l = &dw->stage[s].block;
+        const ds4_tensor *experts[3] = {l->ffn_gate_exps, l->ffn_up_exps, l->ffn_down_exps};
+        for (int i = 0; ok && i < 3; i++) {
+            const ds4_tensor *t = experts[i];
+            if (!t) continue;
+            /* Direct file reads are fast; fall back to the mapped copy when
+             * the fd cache budget is spent. */
+            (void)ds4_gpu_set_model_fd_for_map(e->mtp_model.fd, e->mtp_model.map);
+            ok = ds4_gpu_cache_model_range(e->mtp_model.map, e->mtp_model.size,
+                                           t->abs_offset, t->bytes, "dspark routed experts") != 0;
+            (void)ds4_gpu_set_model_fd_for_map(e->model.fd, e->model.map);
+            if (!ok)
+                ok = ds4_gpu_cache_model_range(e->mtp_model.map, e->mtp_model.size,
+                                               t->abs_offset, t->bytes, "dspark routed experts") != 0;
+        }
+    }
+    return ok;
+#else
+    (void)e;
+    return true;
+#endif
+}
+
 bool ds4_engine_is_qwen4(ds4_engine *e) {
     (void)e;
     return ds4_model_is_qwen4();
