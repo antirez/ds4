@@ -3320,6 +3320,33 @@ static void find_case_answer(const eval_case *tc, const char *generated,
     }
 }
 
+/* Multiple-choice replies sometimes close reasoning and emit only the letter,
+ * with no Answer: line ("...So answer E.</think>E").  Accept that one shape:
+ * the whole visible reply after the last </think> must be a single in-range
+ * choice letter, optionally bolded or followed by a period.  Any other text
+ * after the tag is still prose and stays INCOMPLETE. */
+static bool find_bare_choice_after_think(const eval_case *tc,
+                                         const char *generated,
+                                         char *dst, size_t dstlen) {
+    if (eval_case_answer_kind(tc) != EVAL_ANSWER_CHOICE) return false;
+    int nchoices = eval_case_nchoices(tc);
+    if (nchoices <= 0) return false;
+
+    const char *reply = NULL;
+    for (const char *p = generated; (p = strstr(p, "</think>")); p += 8)
+        reply = p + 8;
+    if (!reply) return false;
+
+    while (isspace((unsigned char)*reply) || *reply == '*') reply++;
+    char letter = *reply;
+    if (letter < 'A' || letter >= (char)('A' + nchoices)) return false;
+    for (const char *p = reply + 1; *p; p++) {
+        if (!isspace((unsigned char)*p) && *p != '*' && *p != '.') return false;
+    }
+    snprintf(dst, dstlen, "%c", letter);
+    return true;
+}
+
 static bool find_case_answer_strict(const eval_case *tc, const char *generated,
                                     char *dst, size_t dstlen) {
     if (dstlen == 0) return false;
@@ -3341,7 +3368,7 @@ static bool find_case_answer_strict(const eval_case *tc, const char *generated,
     line[len] = '\0';
     if (!answer_payload(line)) {
         free(line);
-        return false;
+        return find_bare_choice_after_think(tc, generated, dst, dstlen);
     }
     find_case_answer(tc, line, dst, dstlen);
     free(line);
@@ -3866,6 +3893,24 @@ static int run_extractor_self_tests(void) {
     failed += extractor_strict_self_test_case(
         "multiple-choice strict final line",
         &mc, "</think>Option H is tempting.\nAnswer: F", true, "F");
+    failed += extractor_strict_self_test_case(
+        "strict grading accepts a bare letter glued to </think>",
+        &mc, "...So answer F.</think>F", true, "F");
+    failed += extractor_strict_self_test_case(
+        "strict grading accepts a bolded bare letter reply",
+        &mc, "So answer F.</think>\n\n**F**.\n", true, "F");
+    failed += extractor_strict_self_test_case(
+        "strict grading rejects prose after a bare letter",
+        &mc, "So answer F.</think>F is my guess", false, NULL);
+    failed += extractor_strict_self_test_case(
+        "strict grading rejects prose before a bare letter",
+        &mc, "So answer F.</think>Option H is tempting.\nF", false, NULL);
+    failed += extractor_strict_self_test_case(
+        "strict grading rejects an out-of-range bare letter",
+        &mc, "So answer K.</think>K", false, NULL);
+    failed += extractor_strict_self_test_case(
+        "strict grading rejects a bare letter without </think>",
+        &mc, "So answer F.\nF", false, NULL);
 
     const eval_case integer = {
         .source = "AIME2025",
