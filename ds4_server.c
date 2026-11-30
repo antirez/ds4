@@ -16042,6 +16042,17 @@ int main(int argc, char **argv) {
         }
     }
 
+    {
+        const double t0 = now_sec();
+        if (ds4_engine_prepare_drafter(engine)) {
+            const double dt = now_sec() - t0;
+            if (dt >= 0.5)
+                server_log(DS4_LOG_DEFAULT, "ds4-server: DSpark drafter copied to the accelerator in %.1fs", dt);
+        } else {
+            server_log(DS4_LOG_DEFAULT,
+                       "ds4-server: DSpark drafter preload failed; the first draft will load it");
+        }
+    }
     if (cfg.kv_disk_dir) {
         kv_cache_open(&s.kv, cfg.kv_disk_dir, cfg.kv_disk_space_mb,
                       cfg.kv_cache_reject_different_quant, cfg.kv_cache);
