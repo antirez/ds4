@@ -193,6 +193,11 @@ reads `reasoning_effort`), so this is a ds4 choice.
   history. A follow-up reuses the live state as far as it equals what was sampled (a client that sends
   `reasoning_content` back gets the whole conversation). A client that drops `reasoning_content` is handled by the
   prefix restore below.
+* Disk checkpoints work for this family: a session keeps a live state after every prefill chunk, so the server can stage a
+  "continued" checkpoint in the middle of a long prefill, and it finds the end of the shared system-and-tools block (the
+  chat anchor) from the model's message header tokens.
+* The chat-anchor (cold) checkpoint is only written for prompts of at most `--kv-cache-cold-max-tokens` (default 30000).
+  A longer request gets no cold checkpoint unless the flag is raised.
 * Unknown `model` ids are accepted and echoed, as for the other families.
 * Errors answer 400 with a message: empty `messages`, an unknown `reasoning_effort` string, tool-call arguments that are not a JSON
   object or are nested more than 64 levels, `tools` entries that are not objects.
