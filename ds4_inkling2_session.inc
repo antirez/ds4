@@ -86,19 +86,27 @@ static void iks_invalidate(ds4_session *s) {
 /* Feed tokens[0..n) through the GPU state in chunks.  want_last: leave the logits of the final token in s->logits.
  * progress_base/total feed the "prefill_chunk" events. */
 static int iks_run(ds4_session *s, const int *tok, int n, bool want_last, int progress_base, int progress_total,
-                   char *err, size_t errlen) {
+                   char *err, size_t errlen, bool track) {
     ik_gpu *g = s->ikg;
     for (int c0 = 0; c0 < n;) {
         const int m = n - c0 < (int)g->chunk ? n - c0 : (int)g->chunk;
         const bool last = c0 + m == n;
         const int want0 = m - 1;
         const char *ferr = NULL;
-        if (ikg_forward_chunk(g, tok + c0, m, &want0, last && want_last ? 1 : 0, last && want_last ? s->logits : NULL, &ferr)) {
+        /* track: the caller's checkpoint is the tokens before tok[0] (valid or empty); extend it by every finished chunk and keep
+         * the logits of its last token, so the server's continued checkpoint (staged from the progress callback below) sees a
+         * live state at each chunk boundary instead of "no live state to save". */
+        const bool keep = last ? want_last : track;
+        if (ikg_forward_chunk(g, tok + c0, m, &want0, keep ? 1 : 0, keep ? s->logits : NULL, &ferr)) {
             if (err && errlen) snprintf(err, errlen, "inkling2 forward failed: %s", ferr ? ferr : "unknown error");
             iks_invalidate(s);   /* the state is half written */
             return 1;
         }
         c0 += m;
+        if (track) {
+            for (int i = c0 - m; i < c0; i++) token_vec_push(&s->checkpoint, tok[i]);
+            s->checkpoint_valid = true;
+        }
         ds4_session_report_progress(s, "prefill_chunk", progress_base + c0, progress_total);
         if (s->display_progress) s->display_progress(s->display_progress_ud, "prefill_display", progress_base + c0, progress_total);
         if (c0 < n && s->cancel && s->cancel(s->cancel_ud)) {
@@ -116,7 +124,7 @@ static int iks_catch_up(ds4_session *s, char *err, size_t errlen) {
     const uint32_t kept = g->snap_pos;
     ikg_reset(g);
     if (s->checkpoint.len == 0) return 0;
-    const int rc = iks_run(s, s->checkpoint.v, s->checkpoint.len, false, 0, s->checkpoint.len, err, errlen);
+    const int rc = iks_run(s, s->checkpoint.v, s->checkpoint.len, false, 0, s->checkpoint.len, err, errlen, false);
     /* A completed replay of the same tokens rewrites the global rows with the values they already held, so the kept end state
      * stays valid if the replay covers it.  A cancelled or failed replay leaves it cleared (see ikg_reset). */
     if (rc == 0 && s->snap_valid && kept && kept == (uint32_t)s->snap_tokens.len && kept <= (uint32_t)s->checkpoint.len) {
@@ -159,7 +167,7 @@ static int iks_sync(ds4_session *s, const ds4_tokens *prompt, char *err, size_t 
         s->checkpoint_valid = false;
     }
     char tmp[200];
-    const int rc = iks_run(s, prompt->v + start, prompt->len - start, true, start, prompt->len, err ? err : tmp, err ? errlen : sizeof(tmp));
+    const int rc = iks_run(s, prompt->v + start, prompt->len - start, true, start, prompt->len, err ? err : tmp, err ? errlen : sizeof(tmp), true);
     if (rc) return rc;
     s->checkpoint.len = 0;
     for (int i = 0; i < prompt->len; i++) token_vec_push(&s->checkpoint, prompt->v[i]);
@@ -173,7 +181,7 @@ static int iks_eval(ds4_session *s, int token, char *err, size_t errlen) {
     if (token < 0 || token >= IK_VOCAB) return iks_fail(err, errlen, "token id out of range");
     if (s->checkpoint.len + 1 > s->ctx_size) return iks_fail(err, errlen, "context is full");
     if (iks_catch_up(s, err, errlen)) return 1;
-    if (iks_run(s, &token, 1, true, s->checkpoint.len, s->checkpoint.len + 1, err, errlen)) return 1;
+    if (iks_run(s, &token, 1, true, s->checkpoint.len, s->checkpoint.len + 1, err, errlen, false)) return 1;
     token_vec_push(&s->checkpoint, token);
     s->checkpoint_valid = true;
     return 0;
@@ -623,6 +631,55 @@ static int iks_payload_selftest(ds4_engine *e, const ds4_tokens *prompt, int *ch
     return fails;
 }
 
+/* The server stages a "continued" disk checkpoint from the prefill progress callback; the session must hold a live
+ * state at every chunk boundary (it used to refuse: "no live state to save").  Save at each boundary, restore the last one into a
+ * second session, finish the prompt there: logits equal the uninterrupted run bit for bit (same chunk boundaries). */
+struct iks_mid { ds4_session *s; int saves, bad; int last_tokens; FILE *f; };
+static void iks_mid_progress(void *ud, const char *event, int current, int total) {
+    struct iks_mid *m = ud;
+    if (strcmp(event, "prefill_chunk") || current >= total) return;
+    char err[200] = "";
+    if (ds4_session_payload_bytes(m->s) == 0 || (int)ds4_session_tokens(m->s)->len != current) { m->bad++; return; }
+    FILE *f = tmpfile();
+    if (!f || ds4_session_save_payload(m->s, f, err, sizeof(err))) { m->bad++; if (f) fclose(f); return; }
+    if (m->f) fclose(m->f);
+    m->f = f; m->saves++; m->last_tokens = current;
+}
+
+static int iks_midprefill_selftest(ds4_engine *e, const ds4_tokens *prompt, int *checks_out) {
+    int fails = 0, checks = 0;
+#define IKM_CHECK(cond, what) do { checks++; if (cond) fprintf(stderr, "PASS  %s\n", what); else { fails++; fprintf(stderr, "FAIL  %s\n", what); } } while (0)
+    char err[200] = "";
+    ds4_tokens P = {0};
+    for (int i = 0; i < 1300; i++) token_vec_push(&P, prompt->v[(i * 5 + i / 7) % prompt->len]);
+    ds4_session *a = NULL, *b = NULL;
+    IKM_CHECK(ds4_session_create(&a, e, 2048) == 0 && a && ds4_session_create(&b, e, 2048) == 0 && b, "mid-prefill test: two sessions");
+    if (!a || !b) { *checks_out += checks; return fails + 1; }
+    struct iks_mid m = { a, 0, 0, 0, NULL };
+    ds4_session_set_progress(a, iks_mid_progress, &m);
+    IKM_CHECK(ds4_session_sync(a, &P, err, sizeof(err)) == 0, "mid-prefill test: sync 1300 tokens");
+    ds4_session_set_progress(a, NULL, NULL);
+    IKM_CHECK(m.saves >= 1 && m.bad == 0, "a payload can be staged and saved at every chunk boundary during prefill");
+    fprintf(stderr, "      %d mid-prefill saves, last at %d tokens\n", m.saves, m.last_tokens);
+    if (m.f && m.saves) {
+        const uint64_t bytes = (uint64_t)ftello(m.f);
+        rewind(m.f);
+        IKM_CHECK(ds4_session_load_payload(b, m.f, bytes, err, sizeof(err)) == 0 && ds4_session_pos(b) == m.last_tokens, "the mid-prefill payload restores");
+        IKM_CHECK(ds4_session_sync(b, &P, err, sizeof(err)) == 0 && ds4_session_pos(b) == P.len, "restored session finishes the prompt");
+        float *la = xmalloc(IK_VOCAB * sizeof(float)), *lb = xmalloc(IK_VOCAB * sizeof(float));
+        ds4_session_copy_logits(a, la, IK_VOCAB);
+        ds4_session_copy_logits(b, lb, IK_VOCAB);
+        IKM_CHECK(memcmp(la, lb, IK_VOCAB * sizeof(float)) == 0, "logits after restore-at-boundary equal the uninterrupted run, bit for bit");
+        free(la); free(lb);
+        fclose(m.f);
+    }
+    ds4_session_free(a); ds4_session_free(b);
+    ds4_tokens_free(&P);
+#undef IKM_CHECK
+    *checks_out += checks;
+    return fails;
+}
+
 static int iks_test_cancel_calls;
 static bool iks_test_cancel_after_first(void *ud) { (void)ud; return ++iks_test_cancel_calls >= 1; }
 
@@ -731,6 +788,7 @@ static int iks_selftest(ds4_engine *e, const ds4_tokens *prompt_in) {
     { const int pf = iks_payload_selftest(e, prompt, &checks); fails += pf; }
     { const int bf = iks_batch_selftest(e, prompt, &checks); fails += bf; }
     { const int cf = iks_boundary_selftest(e, prompt, &checks); fails += cf; }
+    { const int mf = iks_midprefill_selftest(e, prompt, &checks); fails += mf; }
     int acc[4];
     IKS_CHECK(ds4_session_eval_speculative_argmax(s, 1, 4, -1, acc, 4, err, sizeof(err)) < 0 && strstr(err, "not supported"), "speculative decoding is refused");
     /* prefix reuse after the live state diverged (a client that drops reasoning_content): restore the kept end state of the earlier prompt */
