@@ -321,6 +321,8 @@ bool ds4_engine_glm_layer_payload_bytes(ds4_engine *e,
 int ds4_engine_model_id(ds4_engine *e);
 bool ds4_engine_is_glm_dsa(ds4_engine *e);
 bool ds4_engine_is_glm53(ds4_engine *e);
+/* Copy the DSpark drafter to the accelerator now instead of at the first draft. */
+bool ds4_engine_prepare_drafter(ds4_engine *e);
 bool ds4_engine_is_qwen4(ds4_engine *e);
 bool ds4_engine_is_qwen4_35b(ds4_engine *e);
 /* Qwen3.8 reasoning-effort system instruction for a think mode (NULL when none) */
