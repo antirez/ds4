@@ -46373,11 +46373,15 @@ bool ds4_token_is_stop_for_think_mode(
     return false;
 }
 
+/* Inkling has no user/assistant ids in the vocab struct (they stay -1 for the chat renderer); the server's chat-anchor checkpoint
+ * (the end of the shared system-and-tools block) needs the role markers, so answer with the message header tokens. */
 int ds4_token_user(ds4_engine *e) {
+    if (g_ds4_inkling2) return vocab_lookup_optional(&e->vocab, "<|message_user|>");
     return e->vocab.user_id;
 }
 
 int ds4_token_assistant(ds4_engine *e) {
+    if (g_ds4_inkling2) return vocab_lookup_optional(&e->vocab, "<|message_model|>");
     return e->vocab.assistant_id;
 }
 
