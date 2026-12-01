@@ -1,0 +1,261 @@
+/* One 32-lane subgroup owns one output row. Their packed block traversal is
+ * shared by the Metal and CUDA/HIP entry points, including half-aligned IQ2
+ * scale/sign words. The ggml codebooks are already in the backend library. */
+#ifdef __METAL_VERSION__
+#define ERGO_DEVICE device
+#define ERGO_INLINE inline
+#define ERGO_GRID ds4_metal_iq2xxs_grid
+#define ERGO_SIGNS ds4_metal_ksigns_iq2xs
+#define ERGO_HALF(bits) float(as_type<half>((ushort)(bits)))
+#define ERGO_FLOAT(bits) as_type<float>((uint)(bits))
+#else
+#define ERGO_DEVICE
+#define ERGO_INLINE static __device__ __forceinline__
+#define ERGO_GRID cuda_iq2xxs_grid
+#define ERGO_SIGNS cuda_ksigns_iq2xs
+#define ERGO_HALF(bits) __half2float(__ushort_as_half((unsigned short)(bits)))
+#define ERGO_FLOAT(bits) __uint_as_float((unsigned int)(bits))
+#endif
+
+ERGO_INLINE float ergo_dot(ERGO_DEVICE const unsigned char *row, ERGO_DEVICE const float *x, unsigned type,
+                           unsigned width, unsigned lane) {
+    float sum = 0;
+    if (type == 30) {
+        ERGO_DEVICE const unsigned short *w = (ERGO_DEVICE const unsigned short *)row;
+        for (unsigned i = lane; i < width; i += 32)
+            sum += ERGO_FLOAT((unsigned)w[i] << 16) * x[i];
+    } else if (type == 16) {
+        unsigned sub = lane / 4, entry = lane % 4;
+        for (unsigned base = 0; base < width; base += 256, row += 66) {
+            ERGO_DEVICE const unsigned short *words = (ERGO_DEVICE const unsigned short *)(row + 2 + 8 * sub);
+            unsigned fields = words[2] | ((unsigned)words[3] << 16);
+            unsigned signs = ERGO_SIGNS[(fields >> (7 * entry)) & 127];
+            uint64_t grid = ERGO_GRID[row[2 + 8 * sub + entry]];
+            float partial = 0;
+            for (unsigned k = 0; k < 8; ++k) {
+                float v = x[base + lane * 8 + k];
+                partial += (float)((grid >> (8 * k)) & 255) * ((signs & (1u << k)) ? -v : v);
+            }
+            float d = ERGO_HALF(*(ERGO_DEVICE const unsigned short *)row);
+            sum += partial * (d * (0.5f + (float)(fields >> 28)) * 0.25f);
+        }
+    } else {
+        unsigned group = lane / 2, offset = (lane % 2) * 8;
+        unsigned q = 16 + 32 * (group / 8) + 16 * (group % 2) + offset;
+        unsigned shift = 2 * ((group / 2) % 4);
+        for (unsigned base = 0; base < width; base += 256, row += 84) {
+            float scale = ERGO_HALF(*(ERGO_DEVICE const unsigned short *)(row + 80)) * (row[group] & 15);
+            float minval = ERGO_HALF(*(ERGO_DEVICE const unsigned short *)(row + 82)) * (row[group] >> 4);
+            for (unsigned k = 0; k < 8; ++k)
+                sum += (scale * ((row[q + k] >> shift) & 3) - minval) * x[base + lane * 8 + k];
+        }
+    }
+    return sum;
+}
+
+#ifdef __METAL_VERSION__
+kernel void kernel_ergo_project(device float *out [[buffer(0)]],
+                                device const unsigned char *weight [[buffer(1)]],
+                                device const float *x [[buffer(2)]], constant uint *p [[buffer(3)]],
+                                uint2 group [[threadgroup_position_in_grid]],
+                                uint simd [[simdgroup_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+    uint row = group.x * 4 + simd;
+    if (row >= p[2])
+        return;
+    float sum = ergo_dot(weight + (ulong)row * p[3], x + (ulong)group.y * p[1], p[0], p[1], lane);
+    sum = simd_sum(sum);
+    if (!lane)
+        out[(ulong)group.y * p[2] + row] = sum;
+}
+#else
+static __global__ void kernel_ergo_project(float *out, const unsigned char *weight, const float *x,
+                                           unsigned type, unsigned width, unsigned rows, unsigned stride) {
+    unsigned lane = threadIdx.x % 32, row = blockIdx.x * 4 + threadIdx.x / 32;
+    if (row >= rows)
+        return;
+    float sum = ergo_dot(weight + (size_t)row * stride, x + (size_t)blockIdx.y * width, type, width, lane);
+    for (unsigned d = 16; d; d /= 2) {
+#ifdef __HIPCC__
+        sum += __shfl_down(sum, d, 32);
+#else
+        sum += __shfl_down_sync(0xffffffffu, sum, d);
+#endif
+    }
+    if (!lane)
+        out[(size_t)blockIdx.y * rows + row] = sum;
+}
+#endif
+#undef ERGO_DEVICE
+#undef ERGO_INLINE
+#undef ERGO_GRID
+#undef ERGO_SIGNS
+#undef ERGO_HALF
+#undef ERGO_FLOAT
+
+#ifdef __METAL_VERSION__
+/* Keep these values in the same order as ds4_ergo_op in ds4_ergo_gpu.h. */
+enum ds4_ergo_op { ERGO_NORM, ERGO_MIX, ERGO_RELU2, ERGO_GATHER, ERGO_ROUTE, ERGO_SUM, ERGO_PREP, ERGO_ATTN };
+struct ds4_ergo_args {
+    uint op, dim, rows, heads, kv_heads, head_dim, pos, cap, window, used, expert;
+    float eps, theta;
+};
+#define ERGO_PTR device
+#define ERGO_FN inline
+#define ERGO_REDUCE(x) simd_sum(x)
+#define ERGO_BF(x)                                                                                           \
+    as_type<float>((as_type<uint>(x) + 0x7fffu + ((as_type<uint>(x) >> 16) & 1u)) & 0xffff0000u)
+#define ERGO_RSQRT(x) rsqrt(x)
+#define ERGO_ROW_PARAMS                                                                                      \
+    constant ds4_ergo_args &p, device float *out, device float *aux, device const float *x,                  \
+        device const float *w, device const float *v, device const int *map
+#else
+#define ERGO_PTR
+#define ERGO_FN static __device__ __forceinline__
+#define ERGO_BF(x)                                                                                           \
+    __uint_as_float((__float_as_uint(x) + 0x7fffu + ((__float_as_uint(x) >> 16) & 1u)) & 0xffff0000u)
+#define ERGO_RSQRT(x) rsqrtf(x)
+#define ERGO_ROW_PARAMS                                                                                      \
+    const ds4_ergo_args &p, float *out, float *aux, const float *x, const float *w, const float *v,          \
+        const int *map
+ERGO_FN float ergo_sum32(float x) {
+    for (unsigned d = 16; d; d /= 2) {
+#ifdef __HIPCC__
+        x += __shfl_xor(x, d, 32);
+#else
+        x += __shfl_xor_sync(0xffffffffu, x, d);
+#endif
+    }
+    return x;
+}
+#define ERGO_REDUCE(x) ergo_sum32(x)
+#endif
+
+ERGO_FN float ergo_bf(float x) { return ERGO_BF(x); }
+
+/* Ops 0..5 operate on residual or expert rows. Preserve the released BF16
+ * boundaries, especially each expert's output norm before weighted reduction.
+ * Residual accumulation, probabilities and vocabulary logits stay in F32. */
+ERGO_FN void ergo_row(ERGO_ROW_PARAMS, unsigned row, unsigned lane) {
+    unsigned dim = p.dim;
+    size_t off = (size_t)row * dim;
+    if (p.op == ERGO_NORM || p.op == ERGO_MIX || p.op == ERGO_ROUTE) {
+        float sum = 0;
+        for (unsigned i = lane; i < dim; i += 32) {
+            float a = x[off + i];
+            if (p.op == ERGO_MIX || p.op == ERGO_ROUTE || p.used)
+                a = ergo_bf(a);
+            sum += a * a;
+        }
+        float inv = ERGO_RSQRT(ERGO_REDUCE(sum) / dim + p.eps);
+        size_t scale = p.op == ERGO_ROUTE ? (size_t)p.expert * dim : 0;
+        for (unsigned i = lane; i < dim; i += 32) {
+            float a = x[off + i];
+            float norm = (p.op == ERGO_NORM && !p.used ? a : ergo_bf(a)) * inv * w[scale + i];
+            if (p.op == ERGO_MIX) {
+                float g = v[i], branch = 1.f / (1.f + exp(-g));
+                out[off + i] = norm * branch + aux[off + i] * sqrt((1.f + branch) / (1.f + exp(g)));
+            } else if (p.op == ERGO_ROUTE) {
+                unsigned route = map[2 * row + 1];
+                out[(size_t)route * dim + i] = ergo_bf(norm) * v[route];
+            } else
+                out[off + i] = ergo_bf(norm);
+        }
+    } else if (p.op == ERGO_RELU2 || p.op == ERGO_GATHER || p.op == ERGO_SUM) {
+        for (unsigned i = lane; i < dim; i += 32) {
+            if (p.op == ERGO_RELU2) {
+                float a = fmax(ergo_bf(x[off + i]), 0.f);
+                out[off + i] = ergo_bf(a * a);
+            } else if (p.op == ERGO_GATHER) {
+                out[off + i] = x[(size_t)map[2 * row] * dim + i];
+            } else {
+                float sum = 0;
+                for (unsigned s = 0; s < p.used; s++)
+                    sum += x[(off * p.used) + (size_t)s * dim + i];
+                out[off + i] = ergo_bf(ergo_bf(sum) + v[off + i]);
+            }
+        }
+    } else if (p.op == ERGO_PREP) {
+        unsigned heads = p.heads + 2 * p.kv_heads, token = row / heads, h = row % heads;
+        unsigned d = p.head_dim, pos = p.pos + token;
+        size_t src = (size_t)row * d;
+        bool key = h >= p.heads && h < p.heads + p.kv_heads;
+        bool value = h >= p.heads + p.kv_heads;
+        unsigned kh = h < p.heads ? 0 : (h - p.heads) % p.kv_heads;
+        size_t cached = (((size_t)value * p.cap + (pos % p.cap)) * p.kv_heads + kh) * d;
+        if (value) {
+            for (unsigned i = lane; i < d; i += 32)
+                aux[cached + i] = ergo_bf(x[src + i]);
+            return;
+        }
+        float sum = 0;
+        for (unsigned i = lane; i < d; i += 32) {
+            float a = ergo_bf(x[src + i]);
+            sum += a * a;
+        }
+        float inv = ERGO_RSQRT(ERGO_REDUCE(sum) / d + p.eps);
+        ERGO_PTR const float *scale = key ? v : w;
+        ERGO_PTR float *dest = key ? aux + cached : out + ((size_t)token * p.heads + h) * d;
+        for (unsigned i = lane; i < d / 2; i += 32) {
+            float a = ergo_bf(ergo_bf(x[src + 2 * i]) * inv * scale[2 * i]);
+            float b = ergo_bf(ergo_bf(x[src + 2 * i + 1]) * inv * scale[2 * i + 1]);
+            if (p.window) {
+                ERGO_PTR const float *cs = (ERGO_PTR const float *)map + (size_t)token * d + 2 * i;
+                float c = cs[0], s = cs[1];
+                dest[2 * i] = ergo_bf(a * c - b * s);
+                dest[2 * i + 1] = ergo_bf(b * c + a * s);
+            } else {
+                dest[2 * i] = a;
+                dest[2 * i + 1] = b;
+            }
+        }
+    } else {
+        unsigned token = row / p.heads, h = row % p.heads, d = p.head_dim, pos = p.pos + token;
+        unsigned kh = h / (p.heads / p.kv_heads),
+                 first = p.window && pos + 1 > p.window ? pos + 1 - p.window : 0;
+        size_t qoff = (size_t)row * d, span = (size_t)p.cap * p.kv_heads * d;
+        float acc[4] = {0, 0, 0, 0}, q[4] = {0, 0, 0, 0}, denom = 0, maximum = -1.e30f;
+        for (unsigned i = lane; i < d; i += 32)
+            q[i / 32] = x[qoff + i];
+        for (unsigned j = first; j <= pos; j++) {
+            size_t k = ((size_t)(j % p.cap) * p.kv_heads + kh) * d;
+            float dot = 0;
+            for (unsigned i = lane; i < d; i += 32)
+                dot += q[i / 32] * aux[k + i];
+            float score = ERGO_REDUCE(dot) * ERGO_RSQRT((float)d);
+            float next = fmax(maximum, score), a = exp(maximum - next), b = exp(score - next);
+            denom = denom * a + b;
+            for (unsigned i = lane; i < d; i += 32)
+                acc[i / 32] = acc[i / 32] * a + b * aux[span + k + i];
+            maximum = next;
+        }
+        for (unsigned i = lane; i < d; i += 32)
+            out[qoff + i] = ergo_bf(acc[i / 32] / denom);
+    }
+}
+
+#ifdef __METAL_VERSION__
+kernel void kernel_ergo_rows(constant ds4_ergo_args &p [[buffer(0)]], device float *out [[buffer(1)]],
+                             device float *aux [[buffer(2)]], device const float *x [[buffer(3)]],
+                             device const float *w [[buffer(4)]], device const float *v [[buffer(5)]],
+                             device const int *map [[buffer(6)]], uint group [[threadgroup_position_in_grid]],
+                             uint simd [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    uint row = group * 4 + simd;
+    if (row < p.rows)
+        ergo_row(p, out, aux, x, w, v, map, row, lane);
+}
+#else
+static __global__ void kernel_ergo_rows(ds4_ergo_args p, float *out, float *aux, const float *x,
+                                        const float *w, const float *v, const int *map) {
+    unsigned row = blockIdx.x * 4 + threadIdx.x / 32;
+    if (row < p.rows)
+        ergo_row(p, out, aux, x, w, v, map, row, threadIdx.x % 32);
+}
+#endif
+#undef ERGO_PTR
+#undef ERGO_FN
+#undef ERGO_REDUCE
+#undef ERGO_BF
+#undef ERGO_RSQRT
+#undef ERGO_ROW_PARAMS

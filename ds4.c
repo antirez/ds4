@@ -526,19 +526,21 @@ enum {
 
 typedef enum {
     DS4_MODEL_FAMILY_DEEPSEEK4 = 0,
-    DS4_MODEL_FAMILY_GLM_DSA   = 1,
+    DS4_MODEL_FAMILY_GLM_DSA = 1,
     DS4_MODEL_FAMILY_DEEPSEEK41 = 2,
     DS4_MODEL_FAMILY_QWEN4_EXP = 3,
+    DS4_MODEL_FAMILY_ERGO = 4,
 } ds4_model_family;
 
 typedef enum {
     DS4_VARIANT_FLASH = 0,
-    DS4_VARIANT_PRO   = 1,
+    DS4_VARIANT_PRO = 1,
     DS4_VARIANT_GLM52 = 2,
     DS4_VARIANT_GLM53 = 3,
     DS4_VARIANT_FLASH41 = 4,
     DS4_VARIANT_QWEN4_EXP = 5,
     DS4_VARIANT_QWEN4_MINI = 6,
+    DS4_VARIANT_ERGO = 7,
 } ds4_variant;
 
 typedef struct {
@@ -561,6 +563,7 @@ typedef struct {
     uint32_t n_expert_shared;
     uint32_t n_ff_exp;
     uint32_t n_ff_dense;
+    uint32_t n_ff_shared; /* Ergo shared expert intermediate width. */
     uint32_t n_hash_layer;
     uint32_t n_swa;
     uint32_t n_indexer_head;
@@ -7251,10 +7254,55 @@ static void config_validate_qwen4_model(const ds4_model *m) {
     }
 }
 
+static void config_validate_ergo(const ds4_model *m) {
+    ds4_tensor *emb = required_tensor(m, "token_embd.weight");
+    ds4_shape shape = {
+        .name = "Amazon Ergo",
+        .family = DS4_MODEL_FAMILY_ERGO,
+        .variant = DS4_VARIANT_ERGO,
+        .n_layer = required_u32(m, "ergo.block_count"),
+        .n_embd = required_u32(m, "ergo.embedding_length"),
+        .n_head = required_u32(m, "ergo.attention.head_count"),
+        .n_head_kv = required_u32(m, "ergo.attention.head_count_kv"),
+        .n_head_dim = required_u32(m, "ergo.attention.key_length"),
+        .n_expert = required_u32(m, "ergo.expert_count"),
+        .n_expert_used = required_u32(m, "ergo.expert_used_count"),
+        .n_ff_exp = required_u32(m, "ergo.expert_feed_forward_length"),
+        .n_ff_shared = required_u32(m, "ergo.expert_shared_feed_forward_length"),
+        .n_ff_dense = required_u32(m, "ergo.feed_forward_length"),
+        .n_leading_dense = required_u32(m, "ergo.leading_dense_block_count"),
+        .n_full_attn_interval = required_u32(m, "ergo.attention.global_period"),
+        .n_swa = required_u32(m, "ergo.attention.sliding_window"),
+        .rope_orig_ctx = required_u32(m, "ergo.context_length"),
+        .rms_eps = required_f32(m, "ergo.attention.layer_norm_rms_epsilon"),
+        .rope_freq_base = required_f32(m, "ergo.rope.freq_base"),
+        .expert_weight_scale = required_f32(m, "ergo.expert_weights_scale"),
+    };
+    if (emb->ndim != 2 || emb->type != 0 || !emb->dim[1] || emb->dim[1] > INT_MAX ||
+        emb->dim[0] != shape.n_embd || !shape.n_layer || shape.n_layer > 256 || !shape.n_embd ||
+        shape.n_embd > 32768 || shape.n_embd % 256 || !shape.n_head_dim || shape.n_head_dim > 128 ||
+        shape.n_head_dim % 2 || (uint64_t)shape.n_head * shape.n_head_dim != shape.n_embd ||
+        !shape.n_head_kv || shape.n_head % shape.n_head_kv || !shape.n_expert || shape.n_expert > 1024 ||
+        !shape.n_expert_used || shape.n_expert_used > shape.n_expert || !shape.n_ff_exp ||
+        shape.n_ff_exp > 65536 || shape.n_ff_exp % 256 || !shape.n_ff_dense || shape.n_ff_dense > 131072 ||
+        !shape.n_ff_shared || shape.n_ff_shared > 131072 || shape.n_leading_dense >= shape.n_layer ||
+        !shape.n_full_attn_interval || !shape.n_swa || !shape.rope_orig_ctx ||
+        shape.rope_orig_ctx > 1048576 || !(shape.rms_eps > 0) || !(shape.expert_weight_scale > 0) ||
+        !(shape.rope_freq_base > 0))
+        ds4_die("invalid Ergo model dimensions");
+    shape.n_vocab = (uint32_t)emb->dim[1];
+    shape.n_value_dim = shape.n_rot = shape.n_head_dim;
+    g_ds4_shape = shape;
+}
+
 static void config_validate_model(const ds4_model *m) {
     g_ds4_flash_vision_exp = false;
     ds4_str arch = {0};
     if (model_get_string(m, "general.architecture", &arch)) {
+        if (ds4_streq(arch, "ergo")) {
+            config_validate_ergo(m);
+            return;
+        }
         if (ds4_streq(arch, "deepseek41")) {
             config_validate_deepseek41_model(m);
             return;
@@ -40551,6 +40599,33 @@ static ds4_context_memory glm_graph_context_memory_estimate_for_compact_cap(
 static ds4_context_memory ds41_graph_memory(uint32_t ctx);
 #endif
 
+static ds4_context_memory ergo_context_memory(uint32_t ctx, uint32_t chunk) {
+    ds4_context_memory m = {0};
+    uint32_t batch = chunk ? chunk : 64;
+    if (batch > 128)
+        batch = 128;
+    if (batch > ctx)
+        batch = ctx;
+    uint64_t local_cap = (uint64_t)g_ds4_shape.n_swa + batch;
+    if (local_cap > ctx)
+        local_cap = ctx;
+    uint32_t global = DS4_N_LAYER / g_ds4_shape.n_full_attn_interval;
+    uint64_t kv_dim = (uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM;
+    uint32_t mid = g_ds4_shape.n_ff_dense;
+    if (mid < g_ds4_shape.n_ff_shared)
+        mid = g_ds4_shape.n_ff_shared;
+    if (mid < DS4_N_FF_EXP)
+        mid = DS4_N_FF_EXP;
+    m.prefill_cap = batch;
+    m.raw_cap = global ? ctx : (uint32_t)local_cap;
+    m.raw_bytes = 2 * sizeof(float) * kv_dim * ((uint64_t)global * ctx + (DS4_N_LAYER - global) * local_cap);
+    uint64_t workspace_row = (uint64_t)DS4_N_EMBD * (9 + DS4_N_EXPERT_USED) + 2 * kv_dim + mid +
+                             DS4_N_EXPERT + 3 * DS4_N_EXPERT_USED + DS4_N_HEAD_DIM;
+    m.scratch_bytes = sizeof(float) * (batch * workspace_row + DS4_N_VOCAB);
+    m.total_bytes = m.raw_bytes + m.scratch_bytes;
+    return m;
+}
+
 ds4_context_memory ds4_context_memory_estimate_with_prefill_mode(
         ds4_backend backend,
         int         ctx_size,
@@ -40558,6 +40633,8 @@ ds4_context_memory ds4_context_memory_estimate_with_prefill_mode(
         bool        ssd_streaming) {
     ds4_context_memory m = {0};
     uint32_t ctx = ctx_size > 0 ? (uint32_t)ctx_size : 1u;
+    if (ds4_backend_uses_graph(backend) && DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERGO)
+        return ergo_context_memory(ctx, prefill_chunk);
     if (ds4_backend_uses_graph(backend) && ds4_model_is_qwen4())
         return qwen4_graph_memory_estimate(ctx, prefill_chunk);
 
@@ -44582,6 +44659,9 @@ struct ds4_vocab {
     int im_start_id;
     int im_end_id;
     int endoftext_id;
+    int ergo_added_count;
+    int ergo_byte_id[256];
+    bool ergo_added_start[256];
     str_i32_table token_to_id;
     str_i32_table merge_rank;
 };
@@ -44622,6 +44702,10 @@ typedef enum {
 } ds4_vision_kind;
 
 struct ds4_engine {
+#ifndef DS4_NO_GPU
+    struct ergo_model *ergo;
+    uint64_t ergo_session_bytes;
+#endif
     char *model_path;
     uint64_t ds41_session_bytes;
     uint64_t qwen4_session_bytes;
@@ -45603,7 +45687,13 @@ static void bpe_tokenize_text_qwen35(const ds4_vocab *vocab, const char *text, t
  * word (for example ">;\n").  Splitting those newlines separately changes the
  * token stream for code prompts and produces wrong long-context logits.
  */
+#include "ds4_ergo_tokenizer.inc"
+
 static void bpe_tokenize_text(const ds4_vocab *vocab, const char *text, token_vec *out) {
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERGO) {
+        ergo_tokenize(vocab, text, out);
+        return;
+    }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA) {
         bpe_tokenize_text_glm4(vocab, text, out);
         return;
@@ -45734,6 +45824,26 @@ static void vocab_load(ds4_vocab *vocab, const ds4_model *model) {
     vocab->im_start_id = -1;
     vocab->im_end_id = -1;
     vocab->endoftext_id = -1;
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERGO) {
+        vocab->bos_id = vocab_lookup(vocab, "<bos>");
+        vocab->eos_id = vocab_lookup(vocab, "<ctrl100>");
+        vocab->endoftext_id = vocab_lookup(vocab, "<eos>");
+        vocab->im_start_id = vocab_lookup(vocab, "<ctrl0>");
+        vocab->think_start_id = vocab_lookup(vocab, "<ctrl1>");
+        vocab->think_end_id = vocab_lookup(vocab, "<ctrl2>");
+        vocab->tool_call_start_id = vocab_lookup(vocab, "<ctrl3>");
+        vocab->tool_call_end_id = vocab_lookup(vocab, "<ctrl4>");
+        for (unsigned i = 0; i < 256; i++) {
+            char byte[8];
+            snprintf(byte, sizeof(byte), "<0x%02X>", i);
+            vocab->ergo_byte_id[i] = vocab_lookup(vocab, byte);
+        }
+        vocab->ergo_added_count = vocab->ergo_byte_id[0];
+        for (int i = 0; i < vocab->ergo_added_count; i++)
+            if (vocab->token[i].len)
+                vocab->ergo_added_start[(uint8_t)vocab->token[i].ptr[0]] = true;
+        return;
+    }
 
     if (ds4_model_is_qwen4()) {
         /* ChatML without BOS; <|endoftext|> is the document separator and a
@@ -45820,6 +45930,8 @@ static void vocab_free(ds4_vocab *vocab) {
  * marker, and either <think> or </think> depending on the requested mode.  Max
  * thinking is only a prompt prefix: the model still enters through <think>. */
 static void chat_push_bos_sequence(const ds4_vocab *vocab, token_vec *out) {
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERGO)
+        return;
     if (vocab->bos_id < 0) return;
     token_vec_push(out, vocab->bos_id);
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA && vocab->sop_id >= 0)
@@ -45921,6 +46033,12 @@ static void encode_chat_prompt(
         const char      *prompt,
         ds4_think_mode   think_mode,
         token_vec       *out) {
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERGO) {
+        ergo_chat_message(vocab, out, "system", system && system[0] ? system : ergo_default_system);
+        ergo_chat_message(vocab, out, "user", prompt);
+        ergo_chat_assistant(vocab, out, think_mode);
+        return;
+    }
     if (ds4_model_is_qwen4()) {
         if (vocab->im_start_id < 0 || vocab->im_end_id < 0 ||
             vocab->think_start_id < 0 || vocab->think_end_id < 0) {
@@ -46118,6 +46236,12 @@ void ds4_chat_append_message(ds4_engine *e, ds4_tokens *tokens, const char *role
     if (!role) role = "user";
     if (!content) content = "";
 
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERGO) {
+        if (!tokens->len && strcmp(role, "system") && strcmp(role, "developer"))
+            ergo_chat_message(vocab, tokens, "system", ergo_default_system);
+        ergo_chat_message(vocab, tokens, role, content);
+        return;
+    }
     if (ds4_model_is_qwen4()) {
         if (!strcmp(role, "tool") || !strcmp(role, "function")) {
             qwen4_chat_open(vocab, "user", tokens);
@@ -46184,6 +46308,10 @@ void ds4_chat_append_message(ds4_engine *e, ds4_tokens *tokens, const char *role
 }
 
 void ds4_chat_append_assistant_prefix(ds4_engine *e, ds4_tokens *tokens, ds4_think_mode think_mode) {
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERGO) {
+        ergo_chat_assistant(&e->vocab, tokens, think_mode);
+        return;
+    }
     if (ds4_model_is_qwen4()) {
         qwen4_chat_assistant_prefix(&e->vocab, think_mode, tokens);
         return;
@@ -46285,6 +46413,25 @@ char *ds4_token_text(ds4_engine *e, int token, size_t *len) {
 
     ds4_str s = vocab->token[token];
     char *out = xmalloc((size_t)s.len + 1);
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERGO) {
+        size_t n = 0;
+        if (s.len == 6 && !memcmp(s.ptr, "<0x", 3) && s.ptr[5] == '>') {
+            char hex[3] = {s.ptr[3], s.ptr[4], 0};
+            out[n++] = (char)strtoul(hex, NULL, 16);
+        } else {
+            for (size_t i = 0; i < s.len;) {
+                if (s.len - i >= 3 && !memcmp(s.ptr + i, "▁", 3)) {
+                    out[n++] = ' ';
+                    i += 3;
+                } else
+                    out[n++] = s.ptr[i++];
+            }
+        }
+        out[n] = 0;
+        if (len)
+            *len = n;
+        return out;
+    }
     if (vocab_token_is_literal_special(s)) {
         memcpy(out, s.ptr, (size_t)s.len);
         out[s.len] = '\0';
@@ -46305,6 +46452,8 @@ char *ds4_token_text(ds4_engine *e, int token, size_t *len) {
 }
 
 static bool vocab_token_is_generation_stop(const ds4_vocab *vocab, int token) {
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERGO)
+        return token == vocab->eos_id || token == vocab->endoftext_id;
     if (!vocab || token < 0) return false;
     if (token == vocab->eos_id) return true;
     if (vocab->endoftext_id >= 0 && token == vocab->endoftext_id) return true;
@@ -63097,6 +63246,9 @@ typedef struct {
 } ds4_vision_identity;
 
 struct ds4_session {
+#ifndef DS4_NO_GPU
+    struct ergo_session *ergo;
+#endif
     ds4_engine *engine;
     ds4_dist_session *distributed;
     uint64_t tp_session_id;
@@ -65089,6 +65241,8 @@ int ds4_session_load_layer_payload(ds4_session *s, FILE *fp,
 
 int ds4_engine_routed_quant_bits(ds4_engine *e) {
     if (!e) return 0;
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERGO)
+        return 2;
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
         const ds4_tensor *gate = e->weights.layer[il].ffn_gate_exps;
         if (!gate) continue;
@@ -65099,7 +65253,7 @@ int ds4_engine_routed_quant_bits(ds4_engine *e) {
 }
 
 bool ds4_engine_has_output_head(ds4_engine *e) {
-    return e && weights_have_output_head(&e->weights);
+    return e && (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERGO || weights_have_output_head(&e->weights));
 }
 
 #ifndef DS4_NO_GPU
@@ -65441,7 +65595,18 @@ static int ds41_load_payload(ds4_session *s, FILE *fp, const uint32_t *h,
 static uint64_t qwen4_payload_tensor_bytes(uint32_t rows, uint32_t mtp_rows, bool tail);
 #endif
 
+#ifndef DS4_NO_GPU
+static uint64_t ergo_payload_bytes(ds4_session *s, uint32_t pos);
+static int ergo_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen);
+static int ergo_load_payload(ds4_session *s, FILE *fp, const uint32_t *h, uint64_t remaining, char *err,
+                             size_t errlen);
+#endif
+
 uint64_t ds4_session_payload_bytes(ds4_session *s) {
+#ifndef DS4_NO_GPU
+    if (s && s->ergo)
+        return s->checkpoint_valid ? ergo_payload_bytes(s, s->checkpoint.len) : 0;
+#endif
     if (s && !s->distributed && ds4_session_is_qwen4(s)) {
 #ifndef DS4_HAS_QWEN4_GPU
         return 0;
@@ -65865,6 +66030,10 @@ int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen)
         payload_set_err(err, errlen, "session has no valid checkpoint to save");
         return 1;
     }
+#ifndef DS4_NO_GPU
+    if (s->ergo)
+        return ergo_save_payload(s, fp, err, errlen);
+#endif
     if (s->distributed) {
         return ds4_dist_session_save_payload(s->distributed, s, fp, err, errlen);
     }
@@ -66228,6 +66397,10 @@ int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, c
         payload_set_err(err, errlen, "unsupported session payload version");
         return 1;
     }
+#ifndef DS4_NO_GPU
+    if (s->ergo)
+        return ergo_load_payload(s, fp, h, remaining, err, errlen);
+#endif
     if (s->engine && s->engine->tp.active) {
         /* A local payload cannot restore another rank's caches. Keep the exact
          * saved tokens, consume the payload (leaving trailers readable), and
@@ -73830,6 +74003,11 @@ static bool ds41_memory_admit(ds4_engine *e, uint64_t graph_bytes, bool fit_cach
 }
 #endif
 
+#ifndef DS4_NO_GPU
+static bool ds4_session_cancelled(ds4_session *s);
+#include "ds4_ergo_graph.inc"
+#endif
+
 int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
     return ds4_engine_open_internal(out, opt, NULL);
 }
@@ -73983,6 +74161,29 @@ static int ds4_engine_open_internal(ds4_engine **out,
         return 1;
     }
     config_validate_model(&e->model);
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERGO) {
+        vocab_load(&e->vocab, &e->model);
+        bool ok = opt->inspect_only;
+#ifndef DS4_NO_GPU
+        if (!opt->inspect_only) {
+            ok = graph_backend && opt->tp.role == DS4_TP_NONE && !opt->cuda_tensor_parallel &&
+                 opt->distributed.role == DS4_DISTRIBUTED_NONE && (!gpu_cfg || gpu_cfg->n_gpus <= 1) &&
+                 !opt->vision_path && !opt->mtp_path && !opt->dspark && !opt->directional_steering_file &&
+                 ds4_gpu_init();
+            e->metal_ready = ok;
+        }
+        if (ok)
+            ok = ergo_model_load(e, opt->inspect_only);
+#endif
+        if (!ok) {
+            fprintf(stderr, "ds4: Ergo requires a single Metal, CUDA or ROCm GPU and a valid Ergo GGUF\n");
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+        *out = e;
+        return 0;
+    }
 #if defined(__APPLE__) && !defined(DS4_NO_GPU)
     /* V4.1's model views are read-only to the GPU: untracked by default */
     if (e->backend == DS4_BACKEND_METAL)
@@ -76213,6 +76414,9 @@ bool ds4_engine_is_deepseek41(ds4_engine *e) {
 
 void ds4_engine_close(ds4_engine *e) {
     if (!e) return;
+#ifndef DS4_NO_GPU
+    ergo_model_free(e->ergo);
+#endif
     ds4_engine_tp_unbind(e);
 #if !defined(DS4_NO_GPU) && !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
     /* Built at open but never bound. */
@@ -76394,6 +76598,24 @@ static int ds4_session_tp_register(ds4_session *s) {
 
 int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
     if (!out || !e || ctx_size <= 0) return 1;
+#ifndef DS4_NO_GPU
+    if (e->ergo) {
+        *out = NULL;
+        if (!e->metal_ready || (uint64_t)ctx_size > g_ds4_shape.rope_orig_ctx)
+            return 1;
+        ds4_session *s = xcalloc(1, sizeof(*s));
+        s->engine = e;
+        s->ctx_size = ctx_size;
+        s->logits = xcalloc(DS4_N_VOCAB, sizeof(float));
+        if (!ergo_session_create(s, e, (uint32_t)ctx_size)) {
+            ds4_session_free(s);
+            return 1;
+        }
+        s->prefill_cap = s->ergo->batch;
+        *out = s;
+        return 0;
+    }
+#endif
     if (e->backend == DS4_BACKEND_CPU) {
         if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA) {
             fprintf(stderr, "ds4: GLM sessions currently require a graph backend\n");
@@ -76887,6 +77109,22 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
 
 void ds4_session_free(ds4_session *s) {
     if (!s) return;
+#ifndef DS4_NO_GPU
+    if (s->engine && s->engine->ergo) {
+        if (s->ergo) {
+            uint64_t reserved = s->ergo->reserved;
+            ergo_session_free(s->ergo);
+            pthread_mutex_lock(&s->engine->ergo->budget_lock);
+            s->engine->ergo_session_bytes -= reserved;
+            pthread_mutex_unlock(&s->engine->ergo->budget_lock);
+        }
+        free(s->checkpoint_images);
+        ds4_tokens_free(&s->checkpoint);
+        free(s->logits);
+        free(s);
+        return;
+    }
+#endif
     if (s->glm_reserved_graph_bytes && s->engine) {
         s->engine->glm_session_graph_bytes -= s->glm_reserved_graph_bytes;
         s->engine->glm_session_count--;
@@ -78896,6 +79134,10 @@ int ds4_session_sync_multimodal(
 }
 
 static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, char *err, size_t errlen) {
+#ifndef DS4_NO_GPU
+    if (s && s->ergo)
+        return ergo_sync(s, prompt, err, errlen);
+#endif
     if (!s || !prompt) {
         snprintf(err, errlen, "missing session or prompt");
         return 1;
@@ -81179,6 +81421,8 @@ static int ds4_session_eval_internal(ds4_session *s, int token, bool probe_mtp,
                                      char *err, size_t errlen) {
     if (!s) return 1;
 #ifndef DS4_NO_GPU
+    if (s->ergo)
+        return ergo_append(s, &token, 1, err, errlen);
     s->dspark_rewind_end = 0;
 #endif
     if (s->distributed) {
@@ -81385,6 +81629,10 @@ static int ds4_session_eval_internal(ds4_session *s, int token, bool probe_mtp,
  * the leader/worker lockstep survives every eval entry point. */
 static int ds4_session_eval_probe_tp(ds4_session *s, int token, bool probe_mtp,
                                      char *err, size_t errlen) {
+#ifndef DS4_NO_GPU
+    if (s && s->ergo && !s->checkpoint_valid && s->checkpoint.len)
+        return ergo_append(s, &token, 1, err, errlen);
+#endif
     if (!s || !s->checkpoint_valid) {
         payload_set_err(err, errlen, "decode requires a synchronized checkpoint");
         return 1;

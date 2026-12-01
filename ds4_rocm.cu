@@ -258,3 +258,5 @@ extern "C" int ds4_gpu_hc_expand_add_tensor(
     fprintf(stderr, DS4_GPU_LOG_PREFIX "tensor parallelism is Metal-only\n");
     return 0;
 }
+
+#include "ds4_ergo_gpu_impl.h"

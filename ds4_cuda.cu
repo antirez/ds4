@@ -36455,3 +36455,5 @@ extern "C" int ds4_gpu_compressor_verify_rows_tensor(
             n_rows);
     return cuda_ok(cudaGetLastError(), "compressor wide rows store launch");
 }
+
+#include "ds4_ergo_gpu_impl.h"

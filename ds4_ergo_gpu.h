@@ -1,0 +1,31 @@
+#ifndef DS4_ERGO_GPU_H
+#define DS4_ERGO_GPU_H
+#include <stdint.h>
+#ifndef DS4_GPU_TENSOR_DEFINED
+#define DS4_GPU_TENSOR_DEFINED
+typedef struct ds4_gpu_tensor ds4_gpu_tensor;
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* BF16 resident and Q2 staged expert matrices are row-major. Accumulate in
+ * F32. Branch rounding takes place between projections, never in the dot. */
+int ds4_gpu_ergo_project(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight, const ds4_gpu_tensor *input,
+                         uint32_t type, uint32_t width, uint32_t rows, uint32_t batch);
+/* Each subgroup owns a row. The graph supplies valid buffer spans and indices.
+ * For ROUTE, map[2*r:2*r+2] contains the source token and destination slot. */
+enum ds4_ergo_op { ERGO_NORM, ERGO_MIX, ERGO_RELU2, ERGO_GATHER, ERGO_ROUTE, ERGO_SUM, ERGO_PREP, ERGO_ATTN };
+typedef struct {
+    uint32_t op, dim, rows, heads, kv_heads, head_dim, pos, cap, window, used, expert;
+    float eps, theta;
+} ds4_ergo_args;
+
+int ds4_gpu_ergo_rows(const ds4_ergo_args *args, ds4_gpu_tensor *out, ds4_gpu_tensor *aux,
+                      const ds4_gpu_tensor *x, const ds4_gpu_tensor *w, const ds4_gpu_tensor *v,
+                      const ds4_gpu_tensor *map);
+#ifdef __cplusplus
+}
+#endif
+#endif

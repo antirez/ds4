@@ -1,0 +1,126 @@
+/* Run against the fixture and last-axis F32 reference written by
+ * test_ergo_reference.py. Exercise the same public APIs as CLI and server. */
+#include "../ds4.h"
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int compare(const float *out, const float *ref, int n, int pos) {
+    double dot = 0, a = 0, b = 0, worst = 0;
+    int actual = 0, expected = 0;
+    for (int i = 0; i < n; i++) {
+        dot += (double)out[i] * ref[i];
+        a += (double)out[i] * out[i];
+        b += (double)ref[i] * ref[i];
+        worst = fmax(worst, fabs((double)out[i] - ref[i]));
+        if (out[i] > out[actual])
+            actual = i;
+        if (ref[i] > ref[expected])
+            expected = i;
+    }
+    double cosine = dot / sqrt(a * b);
+    if (!(cosine > 0.9995) || worst > 0.06 || actual != expected) {
+        fprintf(stderr, "prefix %d: token %d (reference %d), cosine %.8f, max %.6f\n", pos, actual, expected,
+                cosine, worst);
+        return 0;
+    }
+    return 1;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 3) {
+        fprintf(stderr, "usage: %s model.gguf reference.f32\n", argv[0]);
+        return 2;
+    }
+#ifdef __APPLE__
+    const ds4_backend backend = DS4_BACKEND_METAL;
+#else
+    const ds4_backend backend = DS4_BACKEND_CUDA;
+#endif
+    ds4_engine_options options = {.model_path = argv[1],
+                                  .backend = backend,
+                                  .ssd_streaming = true,
+                                  .ssd_streaming_cache_experts = 2,
+                                  .prefill_chunk = 3};
+    ds4_engine *e = NULL;
+    ds4_session *s = NULL;
+    ds4_session_snapshot snap = {0};
+    ds4_tokens tokens = {0};
+    char err[256] = "";
+    float *out = NULL, *ref = NULL, *saved = NULL;
+    FILE *f = NULL;
+    int rc = 1;
+    if (ds4_engine_open(&e, &options) || ds4_session_create(&s, e, 24))
+        goto done;
+    ds4_tokenize_text(e, "ab ab xyz!?", &tokens);
+    const int ids[] = {333, 334, 328, 289, 290, 291, 331, 332};
+    const int n = ds4_engine_vocab_size(e);
+    if (tokens.len != 8 || memcmp(tokens.v, ids, sizeof(ids)) || ds4_engine_routed_quant_bits(e) != 2)
+        goto done;
+    size_t bytes = (size_t)n * sizeof(float);
+    ref = malloc(bytes * tokens.len);
+    out = malloc(bytes);
+    saved = malloc(bytes);
+    f = fopen(argv[2], "rb");
+    if (!ref || !out || !saved || !f || fread(ref, bytes, tokens.len, f) != (size_t)tokens.len ||
+        fgetc(f) != EOF)
+        goto done;
+    for (int i = 0; i < tokens.len; i++) {
+        ds4_tokens first = {.v = tokens.v, .len = 1};
+        int status =
+            i ? ds4_session_eval(s, ids[i], err, sizeof(err)) : ds4_session_sync(s, &first, err, sizeof(err));
+        if (status || ds4_session_copy_logits(s, out, n) != n || !compare(out, ref + (size_t)i * n, n, i + 1))
+            goto done;
+    }
+    /* Full prefill across multiple cache evictions and a wrapped local ring. */
+    ds4_session_invalidate(s);
+    if (ds4_session_sync(s, &tokens, err, sizeof(err)) || ds4_session_copy_logits(s, out, n) != n ||
+        !compare(out, ref + 7 * n, n, 8) || ds4_session_save_snapshot(s, &snap, err, sizeof(err)))
+        goto done;
+    if (ds4_session_eval(s, ids[0], err, sizeof(err)) || ds4_session_copy_logits(s, saved, n) != n)
+        goto done;
+    ds4_session_free(s);
+    s = NULL;
+    if (ds4_session_create(&s, e, 12) || ds4_session_load_snapshot(s, &snap, err, sizeof(err)) ||
+        ds4_session_eval(s, ids[0], err, sizeof(err)) || ds4_session_copy_logits(s, out, n) != n ||
+        memcmp(out, saved, bytes))
+        goto done;
+    ds4_session_rewind(s, 2);
+    if (ds4_session_eval(s, ids[2], err, sizeof(err)) || ds4_session_copy_logits(s, out, n) != n ||
+        !compare(out, ref + 2 * n, n, 3))
+        goto done;
+    if (ds4_session_sync(s, &tokens, err, sizeof(err)) || ds4_session_copy_logits(s, out, n) != n ||
+        !compare(out, ref + 7 * n, n, 8))
+        goto done;
+    ds4_tokens edit = {.v = tokens.v + 2, .len = tokens.len - 2};
+    if (ds4_session_sync(s, &edit, err, sizeof(err)) || ds4_session_copy_logits(s, saved, n) != n)
+        goto done;
+    ds4_session_invalidate(s);
+    if (ds4_session_sync(s, &edit, err, sizeof(err)) || ds4_session_copy_logits(s, out, n) != n ||
+        memcmp(out, saved, bytes))
+        goto done;
+    /* A corrupt payload must not appear usable. A fresh sync must still work. */
+    snap.len--;
+    if (!ds4_session_load_snapshot(s, &snap, err, sizeof(err)))
+        goto done;
+    if (ds4_session_sync(s, &tokens, err, sizeof(err)) || ds4_session_copy_logits(s, out, n) != n ||
+        !compare(out, ref + 7 * n, n, 8))
+        goto done;
+    puts("Ergo reference, SSD eviction, prefill, decode, rewind and snapshots passed");
+    rc = 0;
+done:
+    if (rc)
+        fprintf(stderr, "Ergo session check failed: %s\n", err);
+    if (f)
+        fclose(f);
+    free(out);
+    free(saved);
+    free(ref);
+    ds4_session_snapshot_free(&snap);
+    ds4_tokens_free(&tokens);
+    ds4_session_free(s);
+    if (e)
+        ds4_engine_close(e);
+    return rc;
+}

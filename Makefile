@@ -1631,3 +1631,29 @@ gguf-tools/quality-testing/score_official_verify.o: gguf-tools/quality-testing/s
 
 gguf-tools/quality-testing/score_official_verify: gguf-tools/quality-testing/score_official_verify.o ds4_verify_test_hooks.o $(filter-out ds4.o,$(CORE_OBJS)) rax.o ds4_gpu_args.o
 	$(if $(filter Darwin,$(UNAME_S)),$(CC) $(CFLAGS),$(DS4_LINK)) -o $@ $^ $(if $(filter Darwin,$(UNAME_S)),$(METAL_LDLIBS),$(DS4_LINK_LIBS))
+
+ds4.o ds4_cpu.o ds4_cpu_test_hooks.o ds4_cuda_test_hooks.o ds4_verify_test_hooks.o: ds4_ergo_graph.inc ds4_ergo_tokenizer.inc ds4_ergo_gpu.h
+
+ds4_metal.o ds4_cuda.o ds4_rocm.o: ds4_ergo_gpu.h ds4_ergo_gpu_impl.h metal/ergo.metal
+
+gguf-tools/ergo_test_quants.o: gguf-tools/quants.c gguf-tools/quants.h
+	$(CC) -O3 $(NATIVE_CPU_FLAG) -std=c11 -D_GNU_SOURCE -c -o $@ $<
+
+tests/test_ergo_gpu.o: tests/test_ergo_gpu.c ds4_gpu.h ds4_ergo_gpu.h ds4_iq2_tables_cuda.inc gguf-tools/quants.h
+	$(CC) $(CFLAGS) -fno-fast-math -c -o $@ $<
+
+tests/test_ergo_gpu: tests/test_ergo_gpu.o gguf-tools/ergo_test_quants.o $(CORE_OBJS)
+ifeq ($(UNAME_S),Darwin)
+	$(CC) $(CFLAGS) -o $@ $^ $(METAL_LDLIBS)
+else
+	$(DS4_LINK) -o $@ $^ $(DS4_LINK_LIBS)
+endif
+
+tests/test_ergo_rocm: tests/test_ergo_gpu.o gguf-tools/ergo_test_quants.o ds4_rocm.o ds4_rocm_compat.o ds4_rocm_unavailable.o ds4_image.o $(ROCM_MMQ_OBJS)
+	$(HIPCC) $(ROCM_CFLAGS) -o $@ $^ $(ROCM_LDLIBS)
+
+tests/test_ergo_session.o: tests/test_ergo_session.c ds4.h
+	$(CC) $(CFLAGS) -fno-fast-math -c -o $@ $<
+
+tests/test_ergo_session: tests/test_ergo_session.o $(CORE_OBJS) ds4_gpu_args.o
+	$(if $(filter Darwin,$(UNAME_S)),$(CC) $(CFLAGS),$(DS4_LINK)) -o $@ $^ $(if $(filter Darwin,$(UNAME_S)),$(METAL_LDLIBS),$(DS4_LINK_LIBS))
