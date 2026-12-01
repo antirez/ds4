@@ -5,6 +5,13 @@ Each case is submitted twice with the same non-zero seed. The pairs run in one
 cold concurrent wave and must return identical output, even though prompt sizes
 and output limits differ across cases. A fresh nonce avoids accidental reuse of
 an earlier run's in-memory or disk checkpoint.
+
+--cancel-during closes extra streams while the pairs are decoding, so a
+client that goes away mid-batch must not fail the requests batched with it.
+
+--save-outputs and --compare-outputs check one server configuration against
+another, e.g. DSpark speculation against DS4_MTP_SPEC_DISABLE=1: run both with
+the same --nonce; greedy cases must match the saved run.
 """
 
 import argparse
@@ -192,11 +199,25 @@ def main():
         "--cancel-first", type=int, default=0,
         help="abort this many concurrent streams before running the pair oracle",
     )
+    parser.add_argument(
+        "--cancel-during", type=int, default=0,
+        help="abort this many streams started together with the pairs",
+    )
+    parser.add_argument(
+        "--save-outputs", metavar="FILE",
+        help="write every result to FILE for a later --compare-outputs run",
+    )
+    parser.add_argument(
+        "--compare-outputs", metavar="FILE",
+        help="require greedy results to match FILE written with the same --nonce",
+    )
     args = parser.parse_args()
     if args.pairs <= 0:
         parser.error("--pairs must be positive")
-    if args.cancel_first < 0:
-        parser.error("--cancel-first must not be negative")
+    if args.cancel_first < 0 or args.cancel_during < 0:
+        parser.error("--cancel-first and --cancel-during must not be negative")
+    if args.compare_outputs and not args.nonce:
+        parser.error("--compare-outputs needs the --nonce of the saved run")
     if args.max_tokens is not None and args.max_tokens < 0:
         parser.error("--max-tokens must be non-negative")
 
@@ -243,17 +264,31 @@ def main():
             requests.append(payload)
             metadata.append((i, copy, name, filler_words))
 
+    during_payloads = []
+    for i in range(args.cancel_during):
+        _, _, payload = make_payload(CASES[0], i, nonce + "-during", True)
+        payload["max_tokens"] = max(args.max_tokens or 0, 128)
+        payload["model"] = args.model
+        during_payloads.append(payload)
+
     workers = args.workers or len(requests)
     workers = max(1, min(workers, len(requests)))
     start_event = threading.Event()
     wall_start = time.monotonic()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=workers + len(during_payloads)
+    ) as executor:
         futures = [
             executor.submit(post_chat, args.url, payload, args.timeout, start_event)
             for payload in requests
         ]
+        during = [
+            executor.submit(cancel_stream, args.url, payload, args.timeout, start_event)
+            for payload in during_payloads
+        ]
         start_event.set()
         results = [future.result() for future in futures]
+        cancelled += [future.result() for future in during]
     wall = time.monotonic() - wall_start
 
     failures = 0
@@ -297,6 +332,26 @@ def main():
                 "MISMATCH identical prompt requests=%s" % mismatches,
                 file=sys.stderr,
             )
+
+    if args.save_outputs:
+        with open(args.save_outputs, "w", encoding="utf-8") as f:
+            json.dump({"nonce": nonce, "results": results}, f, ensure_ascii=True)
+    if args.compare_outputs:
+        with open(args.compare_outputs, encoding="utf-8") as f:
+            saved = json.load(f)
+        if saved["nonce"] != nonce or len(saved["results"]) != len(results):
+            failures += 1
+            print("MISMATCH saved run: different nonce or request count", file=sys.stderr)
+        else:
+            for i, (old, new) in enumerate(zip(saved["results"], results)):
+                if requests[i]["temperature"] == 0.0 and comparable(old) != comparable(new):
+                    failures += 1
+                    print("MISMATCH saved request=%d case=%s" % (i, metadata[i][2]),
+                          file=sys.stderr)
+                    print("  saved=%s" % json.dumps(old, ensure_ascii=True)[:1000],
+                          file=sys.stderr)
+                    print("  now=%s" % json.dumps(new, ensure_ascii=True)[:1000],
+                          file=sys.stderr)
 
     latencies = [result["elapsed"] for result in results]
     known_tokens = [
