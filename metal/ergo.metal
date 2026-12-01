@@ -259,3 +259,39 @@ static __global__ void kernel_ergo_rows(ds4_ergo_args p, float *out, float *aux,
 #undef ERGO_BF
 #undef ERGO_RSQRT
 #undef ERGO_ROW_PARAMS
+
+#if defined(__METAL_VERSION__) && defined(DS4_METAL_HAS_TENSOR)
+/* A 32-token tile consumes 64 resident weight rows at once. Keep both
+ * operands in BF16 and the accumulator in F32, including large ReLU² values. */
+kernel void kernel_ergo_bf16_mm(device float *out [[buffer(0)]], device bfloat *weights [[buffer(1)]],
+                                device const float *x [[buffer(2)]], constant uint *p [[buffer(3)]],
+                                uint2 group [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]]) {
+    constexpr int M = 64, N = 32, K = 32;
+    int width = p[1], rows = p[2], batch = p[4];
+    int row = group.x * M, token = group.y * N, live = min(N, batch - token);
+    threadgroup bfloat activation[N * K];
+    auto a = tensor(activation, dextents<int32_t, 2>(K, N));
+    auto w = tensor(weights + (size_t)row * width, dextents<int32_t, 2>(width, M));
+    matmul2d<matmul2d_descriptor(N, M, K, false, true, false, matmul2d_descriptor::mode::multiply_accumulate),
+             execution_simdgroups<4>>
+        mm;
+    auto acc = mm.template get_destination_cooperative_tensor<decltype(a), decltype(w), float>();
+    for (uint16_t i = 0; i < acc.get_capacity(); i++)
+        if (acc.is_valid_element(i))
+            acc[i] = 0;
+    for (int k = 0; k < width; k += K) {
+        for (int at = tid; at < N * K; at += 128) {
+            int t = at / K;
+            activation[at] = t < live ? bfloat(x[(size_t)(token + t) * width + k + at % K]) : bfloat(0);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto tile = w.slice(k, 0);
+        mm.run(a, tile, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    auto dest =
+        tensor(out + (size_t)token * rows + row, dextents<int32_t, 2>(M, live), array<int, 2>({1, rows}));
+    acc.store(dest);
+}
+#endif

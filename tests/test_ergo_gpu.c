@@ -35,8 +35,8 @@ static float weight_at(const uint8_t *w, uint32_t type, unsigned i) {
            ds4q_f16_to_f32(*(const uint16_t *)(w + 82)) * (w[k / 16] >> 4);
 }
 
-static int check(uint32_t type) {
-    enum { W = 768, R = 7, B = 3 };
+static int check(uint32_t type, unsigned R, unsigned B) {
+    enum { W = 768 };
     float src[R * W], x[B * W], out[B * R], importance[W];
     size_t stride = ds4q_row_size((ds4q_type)type, W);
     uint8_t *packed = calloc(R, stride);
@@ -44,8 +44,17 @@ static int check(uint32_t type) {
         return 0;
     for (unsigned i = 0; i < R * W; i++)
         src[i] = sinf(i * 0.13f) * cosf(i * 0.067f);
-    for (unsigned i = 0; i < B * W; i++)
+    for (unsigned i = 0; i < B * W; i++) {
         x[i] = sinf(i * 0.03f);
+        if (type == 30 && B > 3) {
+            /* The graph stores BF16 activations in F32. An outlier above
+             * FP16 range catches accidental use of FP16 tensor operands. */
+            if (i % 997 == 0) x[i] = 131072.0f;
+            uint16_t bits;
+            ds4q_f32_to_bf16_row(&x[i], &bits, 1);
+            x[i] = ds4q_bf16_to_f32(bits);
+        }
+    }
     for (unsigned i = 0; i < W; i++)
         importance[i] = 1;
     if (type == 30)
@@ -87,7 +96,7 @@ static int check(uint32_t type) {
 int main(void) {
     if (!ds4_gpu_init())
         return 1;
-    int ok = check(30) && check(16) && check(10);
+    int ok = check(30, 7, 3) && check(16, 7, 3) && check(10, 7, 3) && check(30, 64, 17);
     ds4_gpu_cleanup();
     return !ok;
 }

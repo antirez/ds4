@@ -29839,36 +29839,13 @@ extern "C" int ds4_gpu_glm53_embedding_bf16(
     return cuda_ok(cudaGetLastError(), "GLM-5.3 BF16 embedding launch");
 }
 
-extern "C" int ds4_gpu_glm53_matmul_bf16(
-        ds4_gpu_tensor       *out,
-        const void           *model_map,
-        uint64_t              model_size,
-        uint64_t              weight_offset,
-        uint32_t              in_dim,
-        uint32_t              out_dim,
-        const ds4_gpu_tensor *x,
-        uint32_t              n_rows) {
-    if (!out || !x || !model_map || !g_cublas_ready || in_dim == 0u ||
-        out_dim == 0u || n_rows == 0u ||
-        (uint64_t)out_dim > UINT64_MAX / in_dim ||
-        weight_offset > model_size) {
-        return 0;
-    }
-    const uint64_t weight_elements = (uint64_t)out_dim * in_dim;
-    const uint64_t weight_bytes = weight_elements * sizeof(uint16_t);
+/* Both mapped and SSD-resident weights use the same BF16 matvec/GEMM. */
+static int ds4_bf16_matmul_buffer(ds4_gpu_tensor *out, const void *weights,
+                                  const ds4_gpu_tensor *x, uint32_t in_dim,
+                                  uint32_t out_dim, uint32_t n_rows, uint32_t matvec_limit) {
     const uint64_t input_elements = (uint64_t)n_rows * in_dim;
-    const uint64_t output_elements = (uint64_t)n_rows * out_dim;
-    if (weight_bytes > model_size - weight_offset ||
-        x->bytes < input_elements * sizeof(float) ||
-        out->bytes < output_elements * sizeof(float)) {
-        return 0;
-    }
     const int logical_tier = ds4_tensor_device_idx(out);
-    const char *weights = cuda_resolve_weight_ptr(
-            model_map, weight_offset, weight_bytes, logical_tier,
-            "GLM-5.3 BF16 matrix");
-    if (!weights) return 0;
-    if (n_rows <= 8u) {
+    if (n_rows <= matvec_limit) {
         const dim3 grid((out_dim + 7u) / 8u, n_rows, 1u);
         glm53_matvec_bf16_f32_kernel<<<grid, 256u, 0,
             cuda_decode_stream()>>>(
@@ -29901,6 +29878,38 @@ extern "C" int ds4_gpu_glm53_matmul_bf16(
             out->ptr, CUDA_R_32F, (int)out_dim,
             CUDA_R_32F, CUBLAS_GEMM_DEFAULT);
     return cublas_ok(status, "GLM-5.3 BF16 matmul");
+}
+
+extern "C" int ds4_gpu_glm53_matmul_bf16(
+        ds4_gpu_tensor       *out,
+        const void           *model_map,
+        uint64_t              model_size,
+        uint64_t              weight_offset,
+        uint32_t              in_dim,
+        uint32_t              out_dim,
+        const ds4_gpu_tensor *x,
+        uint32_t              n_rows) {
+    if (!out || !x || !model_map || !g_cublas_ready || in_dim == 0u ||
+        out_dim == 0u || n_rows == 0u ||
+        (uint64_t)out_dim > UINT64_MAX / in_dim ||
+        weight_offset > model_size) {
+        return 0;
+    }
+    const uint64_t weight_elements = (uint64_t)out_dim * in_dim;
+    const uint64_t weight_bytes = weight_elements * sizeof(uint16_t);
+    const uint64_t input_elements = (uint64_t)n_rows * in_dim;
+    const uint64_t output_elements = (uint64_t)n_rows * out_dim;
+    if (weight_bytes > model_size - weight_offset ||
+        x->bytes < input_elements * sizeof(float) ||
+        out->bytes < output_elements * sizeof(float)) {
+        return 0;
+    }
+    const int logical_tier = ds4_tensor_device_idx(out);
+    const char *weights = cuda_resolve_weight_ptr(
+            model_map, weight_offset, weight_bytes, logical_tier,
+            "GLM-5.3 BF16 matrix");
+    if (!weights) return 0;
+    return ds4_bf16_matmul_buffer(out, weights, x, in_dim, out_dim, n_rows, 8);
 }
 
 enum {

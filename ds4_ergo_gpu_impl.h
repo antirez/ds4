@@ -16,7 +16,10 @@ int ds4_gpu_ergo_project(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight, cons
         return 0;
 #ifdef __OBJC__
     @autoreleasepool {
-        id<MTLComputePipelineState> pipeline = ds4_gpu_get_pipeline("kernel_ergo_project");
+        bool use_matrix =
+            type == 30 && batch >= 16 && rows % 64 == 0 && width % 32 == 0 && ds4_gpu_mpp_available();
+        id<MTLComputePipelineState> pipeline =
+            ds4_gpu_get_pipeline(use_matrix ? "kernel_ergo_bf16_mm" : "kernel_ergo_project");
         if (!pipeline || pipeline.threadExecutionWidth != 32)
             return 0;
         int owned = 0;
@@ -28,14 +31,17 @@ int ds4_gpu_ergo_project(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight, cons
         [enc setBuffer:ds4_gpu_tensor_buffer(out) offset:ds4_gpu_tensor_offset(out) atIndex:0];
         [enc setBuffer:ds4_gpu_tensor_buffer(weight) offset:ds4_gpu_tensor_offset(weight) atIndex:1];
         [enc setBuffer:ds4_gpu_tensor_buffer(input) offset:ds4_gpu_tensor_offset(input) atIndex:2];
-        uint32_t p[] = {type, width, rows, stride};
+        uint32_t p[] = {type, width, rows, stride, batch};
         [enc setBytes:p length:sizeof(p) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(((uint64_t)rows + 3) / 4, batch, 1)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        MTLSize groups = use_matrix ? MTLSizeMake(rows / 64, (batch + 31) / 32, 1)
+                                    : MTLSizeMake(((uint64_t)rows + 3) / 4, batch, 1);
+        [enc dispatchThreadgroups:groups threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         ds4_gpu_end_compute_encoder(cb, enc);
         return ds4_gpu_finish_command_buffer(cb, owned, "Ergo projection");
     }
 #else
+    if (type == 30 && g_cublas_ready)
+        return ds4_bf16_matmul_buffer(out, weight->ptr, input, width, rows, batch, rows >= 256 ? 3 : 8);
     kernel_ergo_project<<<dim3(((uint64_t)rows + 3) / 4, batch), 128>>>(
         (float *)out->ptr, (const unsigned char *)weight->ptr, (const float *)input->ptr, type, width, rows,
         stride);

@@ -328,40 +328,12 @@ extern "C" int ds4_gpu_glm53_embedding_bf16(
     return cuda_ok(cudaGetLastError(), "GLM-5.3 BF16 embedding launch");
 }
 
-extern "C" int ds4_gpu_glm53_matmul_bf16(
-        ds4_gpu_tensor       *out,
-        const void           *model_map,
-        uint64_t              model_size,
-        uint64_t              weight_offset,
-        uint32_t              in_dim,
-        uint32_t              out_dim,
-        const ds4_gpu_tensor *x,
-        uint32_t              n_rows) {
-    if (!out || !x || !model_map || !g_cublas_ready || in_dim == 0u ||
-        out_dim == 0u || n_rows == 0u ||
-        weight_offset > model_size) {
-        return 0;
-    }
-    uint64_t weight_elements = 0, weight_bytes = 0;
-    uint64_t input_elements = 0, input_bytes = 0;
-    uint64_t output_elements = 0, output_bytes = 0;
-    if (!glm53_rocm_mul_u64(out_dim, in_dim, &weight_elements) ||
-        !glm53_rocm_mul_u64(weight_elements, sizeof(uint16_t), &weight_bytes) ||
-        !glm53_rocm_mul_u64(n_rows, in_dim, &input_elements) ||
-        !glm53_rocm_mul_u64(input_elements, sizeof(float), &input_bytes) ||
-        !glm53_rocm_mul_u64(n_rows, out_dim, &output_elements) ||
-        !glm53_rocm_mul_u64(output_elements, sizeof(float), &output_bytes)) {
-        return 0;
-    }
-    if (weight_bytes > model_size - weight_offset ||
-        x->bytes < input_bytes || out->bytes < output_bytes) {
-        return 0;
-    }
-    const char *weights = cuda_model_range_ptr(
-        model_map, weight_offset, weight_bytes,
-        "GLM-5.3 BF16 matrix");
-    if (!weights) return 0;
-    if (n_rows <= 8u) {
+/* Both mapped and SSD-resident weights use the same BF16 matvec/GEMM. */
+static int ds4_bf16_matmul_buffer(ds4_gpu_tensor *out, const void *weights,
+                                  const ds4_gpu_tensor *x, uint32_t in_dim,
+                                  uint32_t out_dim, uint32_t n_rows, uint32_t matvec_limit) {
+    const uint64_t input_elements = (uint64_t)n_rows * in_dim;
+    if (n_rows <= matvec_limit) {
         if (out_dim <= 128u && in_dim >= 4096u &&
             getenv("DS4_ROCM_GLM_DISABLE_BF16_ROW_MATVEC") == NULL) {
             const dim3 row_grid(out_dim, n_rows, 1u);
@@ -401,6 +373,42 @@ extern "C" int ds4_gpu_glm53_matmul_bf16(
         out->ptr, CUDA_R_32F, (int)out_dim,
         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
     return cublas_ok(status, "GLM-5.3 BF16 matmul");
+}
+
+extern "C" int ds4_gpu_glm53_matmul_bf16(
+        ds4_gpu_tensor       *out,
+        const void           *model_map,
+        uint64_t              model_size,
+        uint64_t              weight_offset,
+        uint32_t              in_dim,
+        uint32_t              out_dim,
+        const ds4_gpu_tensor *x,
+        uint32_t              n_rows) {
+    if (!out || !x || !model_map || !g_cublas_ready || in_dim == 0u ||
+        out_dim == 0u || n_rows == 0u ||
+        weight_offset > model_size) {
+        return 0;
+    }
+    uint64_t weight_elements = 0, weight_bytes = 0;
+    uint64_t input_elements = 0, input_bytes = 0;
+    uint64_t output_elements = 0, output_bytes = 0;
+    if (!glm53_rocm_mul_u64(out_dim, in_dim, &weight_elements) ||
+        !glm53_rocm_mul_u64(weight_elements, sizeof(uint16_t), &weight_bytes) ||
+        !glm53_rocm_mul_u64(n_rows, in_dim, &input_elements) ||
+        !glm53_rocm_mul_u64(input_elements, sizeof(float), &input_bytes) ||
+        !glm53_rocm_mul_u64(n_rows, out_dim, &output_elements) ||
+        !glm53_rocm_mul_u64(output_elements, sizeof(float), &output_bytes)) {
+        return 0;
+    }
+    if (weight_bytes > model_size - weight_offset ||
+        x->bytes < input_bytes || out->bytes < output_bytes) {
+        return 0;
+    }
+    const char *weights = cuda_model_range_ptr(
+        model_map, weight_offset, weight_bytes,
+        "GLM-5.3 BF16 matrix");
+    if (!weights) return 0;
+    return ds4_bf16_matmul_buffer(out, weights, x, in_dim, out_dim, n_rows, 8);
 }
 
 __global__ static void glm53_rocm_matmul_q4_K_q8_K_kernel(
