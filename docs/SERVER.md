@@ -19,6 +19,27 @@ The selected build chooses the backend. Pass `-m FILE` for an explicit model.
 Use `--chdir /path/to/ds4` when starting outside the project directory so
 relative runtime files such as Metal kernels can be found.
 
+### Qwen on Linux / Apple Silicon
+
+Build the standard programs and serve Qwen3.8 Flash Next Q2 on a 64 GB M1 Max.
+
+```sh
+make -j4 vulkan
+./ds4-server -m gguf/Qwen3.8-Flash-Next-Q2.gguf --ctx 8192
+```
+
+The Vulkan build defaults to 1024-token prefill chunks. Use the same model
+with `./ds4` or `./ds4-agent`. As on other backends, omitting `-m` uses
+`ds4flash.gguf`, which `download_model.sh qwen38-q2` links to the download.
+See the [Vulkan guide](VULKAN_PORT.md#build-and-run) for driver selection,
+memory settings and SSD streaming.
+
+```sh
+curl -N http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3.8-flash-next-chat","messages":[{"role":"user","content":"What is 2 + 2?"}],"stream":true}'
+```
+
 ## APIs
 
 | Endpoint | Use |
@@ -77,6 +98,7 @@ The startup line reports both figures.
 | Metal, GLM 5.2 | Ordered fallback |
 | Metal, GLM 5.3 | Native batching through 2051 visible tokens; ordered fallback afterward |
 | Metal, Qwen3.8 Flash Next with resident weights | Native batching of the shared work; recurrent state, caches and PLE history stay per session |
+| Vulkan, Qwen3.8 Flash Next | Sessions share a prefill workspace and decode in order on the GPU |
 | CUDA, supported multi-GPU Flash TP layout | Native grouped decode and mixed prefill/decode |
 | Metal, Qwen3.8 Flash Next with SSD expert streaming | Ordered fallback with per-session streaming workspaces |
 | Single-GPU CUDA, including Spark | Ordered fallback |
@@ -91,7 +113,8 @@ tokens. `--mixed-prefill-quantum N` changes that interval for testing. While
 nothing is decoding, a V4.1 slot prefills in the engine's own chunk.
 Session-batched serving uses ordinary target decoding, except Qwen3.8 on
 Metal, where `--mtp` also batches speculative decoding with resident weights
-and uses ordered speculative cycles with SSD expert streaming. Its
+and uses ordered speculative cycles with SSD expert streaming, and on Vulkan,
+which runs each session's speculative step in order. Its
 `--mtp-exact-sampling` mode uses ordinary batches for nonzero-temperature
 requests. Other models do not use MTP/DSpark while session batching is active.
 For the eight-L40S example, see [CUDA GPUs](CUDA_MULTI_GPU.md#serve-multiple-users).

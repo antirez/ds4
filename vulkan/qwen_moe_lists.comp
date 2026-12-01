@@ -1,0 +1,30 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 128) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I { int v[]; };
+layout(push_constant) uniform PC {
+    uint64_t selected, lists, counts;
+    uint tokens, slots, experts, capacity, invert;
+} pc;
+void main() {
+    I selected = I(pc.selected), lists = I(pc.lists), counts = I(pc.counts);
+    if (pc.invert != 0u) {
+        uint e = gl_GlobalInvocationID.x;
+        if (e >= pc.experts) return;
+        uint count = min(uint(max(counts.v[e], 0)), pc.capacity);
+        for (uint i = 0u; i < count; i++) {
+            int pair = lists.v[e * pc.capacity + i];
+            if (pair >= 0 && uint(pair) < pc.tokens * pc.slots) selected.v[pair] = int(e);
+        }
+    } else {
+        uint p = gl_GlobalInvocationID.x;
+        uint total = pc.tokens * pc.slots;
+        if (p >= total) return;
+        int e = selected.v[p];
+        if (e >= 0 && uint(e) < pc.experts) {
+            uint idx = uint(atomicAdd(counts.v[uint(e)], 1));
+            if (idx < pc.capacity) lists.v[uint(e) * pc.capacity + idx] = int(p);
+        }
+    }
+}

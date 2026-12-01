@@ -1,0 +1,46 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(local_size_x = 128) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer H { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer U16 { uint16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 1) buffer U8 { uint8_t v[]; };
+layout(push_constant) uniform PC {
+    uint64_t w, x, y;
+    uint cols, rows, row_bytes, type, tokens;
+} pc;
+shared float sums[8][128];
+float weight(uint64_t p, uint i) {
+    if (pc.type == 0u) return F(p).v[i];
+    if (pc.type == 1u) return float(H(p).v[i]);
+    if (pc.type == 30u) return uintBitsToFloat(uint(U16(p).v[i]) << 16);
+    uint64_t b = p + uint64_t(i / 32u) * (pc.type == 8u ? 34ul : 18ul);
+    uint j = i % 32u;
+    float d = float(H(b).v[0]);
+    if (pc.type == 8u) return d * float(int8_t(U8(b + 2ul).v[j]));
+    uint q = uint(U8(b + 2ul).v[j & 15u]);
+    return d * float(int((q >> (j < 16u ? 0u : 4u)) & 15u) - 8);
+}
+void main() {
+    uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * 65535u;
+    if (row >= pc.rows) return;
+    uint lane=gl_LocalInvocationID.x,t0=gl_WorkGroupID.z*8u,n=min(pc.tokens-t0,8u);
+    uint64_t w=pc.w+uint64_t(row)*pc.row_bytes;
+    float acc[8];
+    for(uint j=0u;j<n;j++) acc[j]=0.0;
+    for(uint i=lane;i<pc.cols;i+=128u) {
+        float v=weight(w,i);
+        for(uint j=0u;j<n;j++) acc[j]+=v*F(pc.x+(uint64_t(t0+j)*pc.cols+i)*4ul).v[0];
+    }
+    for(uint j=0u;j<n;j++) sums[j][lane]=acc[j];
+    barrier();
+    for(uint stride=64u;stride>0u;stride>>=1) {
+        if(lane<stride) for(uint j=0u;j<n;j++) sums[j][lane]+=sums[j][lane+stride];
+        barrier();
+    }
+    if(lane==0u) for(uint j=0u;j<n;j++) F(pc.y+(uint64_t(t0+j)*pc.rows+row)*4ul).v[0]=sums[j][0];
+}

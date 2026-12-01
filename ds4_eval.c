@@ -1568,6 +1568,7 @@ static const char *need_arg(int *i, int argc, char **argv, const char *opt) {
 
 static ds4_backend parse_backend(const char *s, const char *opt) {
     if (!strcmp(s, "metal")) return DS4_BACKEND_METAL;
+    if (!strcmp(s, "vulkan")) return DS4_BACKEND_VULKAN;
 #ifdef DS4_ROCM_BUILD
     if (!strcmp(s, "rocm")) return DS4_BACKEND_CUDA;
 #else
@@ -1576,9 +1577,9 @@ static ds4_backend parse_backend(const char *s, const char *opt) {
     if (!strcmp(s, "cpu")) return DS4_BACKEND_CPU;
     fprintf(stderr, "ds4-eval: invalid value for %s: %s\n", opt, s);
 #ifdef DS4_ROCM_BUILD
-    fprintf(stderr, "ds4-eval: valid backends are: metal, rocm, cpu\n");
+    fprintf(stderr, "ds4-eval: valid backends are: metal, rocm, vulkan, cpu\n");
 #else
-    fprintf(stderr, "ds4-eval: valid backends are: metal, cuda, cpu\n");
+    fprintf(stderr, "ds4-eval: valid backends are: metal, cuda, vulkan, cpu\n");
 #endif
     exit(2);
 }
@@ -1586,6 +1587,8 @@ static ds4_backend parse_backend(const char *s, const char *opt) {
 static ds4_backend default_backend(void) {
 #ifdef DS4_NO_GPU
     return DS4_BACKEND_CPU;
+#elif defined(DS4_VULKAN_BUILD)
+    return DS4_BACKEND_VULKAN;
 #elif defined(__APPLE__)
     return DS4_BACKEND_METAL;
 #else

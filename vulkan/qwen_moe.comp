@@ -1,0 +1,56 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "float16.glsl"
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+/* One workgroup per output row and selected expert. The physical Q2_K row
+ * includes padding, but only logical activation columns contribute. */
+layout(local_size_x = 128) in;
+#include "qwen_moe_common.glsl"
+layout(constant_id=0) const uint WEIGHT_TYPE=16u;
+layout(constant_id=1) const uint DOWN=0u;
+layout(constant_id=2) const uint SHARED_TYPE=8u;
+
+shared vec2 sums[128];
+
+void main() {
+    uint row = gl_WorkGroupID.x, slot = gl_WorkGroupID.y, t = gl_WorkGroupID.z;
+    uint lane = gl_LocalInvocationID.x;
+    uint expert;
+    bool is_shared = pc.grouped == 0u && slot == pc.n_slots;
+    expert = is_shared ? 0u : uint(I32Ref(pc.selected).v[t * pc.n_slots + slot]);
+    if (pc.grouped == 2u && expert >= pc.n_expert) return;
+    uint type = is_shared ? SHARED_TYPE : WEIGHT_TYPE;
+    uint stride = is_shared ? pc.shared_row_bytes : pc.row_bytes;
+    uint64_t offset = (uint64_t(expert) * pc.out_dim + row) * stride;
+    uint64_t g = (is_shared ? pc.shared_gate : pc.gate) + offset;
+    uint64_t u = (is_shared ? pc.shared_up : pc.up) + offset;
+    uint64_t pair = uint64_t(t) * pc.n_out + slot;
+    F32Ref x = F32Ref(pc.x + (DOWN != 0u ? pair : uint64_t(t)) * pc.in_dim * 4ul);
+    vec2 acc = vec2(0.0);
+    for (uint i = lane; i < pc.in_dim; i += 128u) {
+        float v = x.v[i];
+        float wg=weight(g,type,i);
+        if (pc.grouped!=0u) { v=half_rte(v); wg=half_rte(wg); }
+        acc.x += wg * v;
+        if (DOWN == 0u) {
+            float wu=weight(u,type,i);
+            if (pc.grouped!=0u) wu=half_rte(wu);
+            acc.y += wu * v;
+        }
+    }
+    sums[lane] = acc;
+    barrier();
+    for (uint n = 64u; n != 0u; n >>= 1) {
+        if (lane < n) sums[lane] += sums[lane + n];
+        barrier();
+    }
+    if (lane == 0u) {
+        vec2 v = sums[0];
+        F32Ref(pc.y + (pair * pc.out_dim + row) * 4ul).v[0] = DOWN != 0u
+            ? v.x : (v.x / (1.0 + exp(-v.x))) * v.y;
+    }
+}

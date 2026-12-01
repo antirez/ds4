@@ -1,0 +1,192 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 128) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I { int v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer H { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer H4 { f16vec4 v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t out_data, a, b, aux;
+    uint mode, tokens, blocks, heads, dim, pos0, ratio, topk, stride;
+} pc;
+
+shared uint s_hist[256];
+shared uint s_scan[8];
+shared uint s_found[2];
+
+void main() {
+    uint l = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint t = gl_WorkGroupID.y;
+
+    if (pc.mode == 0u) {
+        /* 1 subgroup per block -> 4 blocks per 128-thread WG, zero WG barriers. */
+        uint b = (gl_WorkGroupID.x + gl_WorkGroupID.z * 65535u) * 4u + sg;
+        if (b >= pc.blocks) return;
+        float total = -3e38;
+        if (b < (pc.pos0 + t + 1u) / pc.ratio) {
+            total = 0.0;
+            uint D = pc.dim;
+            uint64_t bk_addr = pc.b + uint64_t(b) * uint64_t(D) * 2ul;
+            uint64_t iq_t_addr = pc.a + uint64_t(t) * uint64_t(pc.heads) * uint64_t(D) * 4ul;
+            if (D == 128u && ((bk_addr & 7ul) == 0ul) && ((iq_t_addr & 15ul) == 0ul)) {
+                vec4 bkv = vec4(H4(bk_addr).v[lane]);
+                for (uint h = 0u; h < pc.heads; h++) {
+                    vec4 iqv = V4(iq_t_addr + uint64_t(h) * 512ul).v[lane];
+                    total += max(subgroupAdd(dot(iqv, bkv)), 0.0);
+                }
+            } else {
+                H bk = H(bk_addr);
+                for (uint h = 0u; h < pc.heads; h++) {
+                    F iq = F(iq_t_addr + uint64_t(h) * uint64_t(D) * 4ul);
+                    float dsum = 0.0;
+                    for (uint d = lane; d < D; d += 32u) dsum += iq.v[d] * float(bk.v[d]);
+                    total += max(subgroupAdd(dsum), 0.0);
+                }
+            }
+        }
+        if (lane == 0u) {
+            F(pc.out_data + (uint64_t(t) * uint64_t(pc.blocks) + uint64_t(b)) * 4ul).v[0] = total;
+        }
+    } else if (pc.mode == 1u) {
+        uint tile = gl_GlobalInvocationID.x, tiles = (pc.blocks + 7u) >> 3u;
+        if (tile >= tiles) return;
+        F sc = F(pc.a + uint64_t(t) * uint64_t(pc.blocks) * 4ul);
+        float mx = 0.0;
+        uint end = min(pc.blocks, tile * 8u + 8u);
+        for (uint i = tile * 8u; i < end; i++) mx = max(mx, sc.v[i]);
+        F(pc.out_data + (uint64_t(t) * uint64_t(tiles) + uint64_t(tile)) * 4ul).v[0] = mx;
+    } else if (pc.mode == 2u) {
+        /* 4-pass 8-bit radix top-k select (direct port of Metal kernel_qwen4_idx_select).
+         * Read-only on score buffer: no scratch copy needed, O(n_blocks) instead of O(topk * n_blocks). */
+        t = gl_WorkGroupID.x;
+        uint n = pc.blocks;
+        F row = F(pc.a + uint64_t(t) * uint64_t(n) * 4ul);
+        I out_i = I(pc.out_data + uint64_t(t) * uint64_t(pc.topk) * 4ul);
+
+        uint prefix = 0u, need = pc.topk;
+        for (uint pass = 0u; pass < 4u; pass++) {
+            uint shift = 24u - 8u * pass;
+            uint mask_hi = pass == 0u ? 0u : (0xffffffffu << (shift + 8u));
+            s_hist[l] = 0u;
+            s_hist[l + 128u] = 0u;
+            barrier();
+            for (uint b = l; b < n; b += 128u) {
+                uint key = floatBitsToUint(max(row.v[b], 0.0));
+                if ((key & mask_hi) == prefix) atomicAdd(s_hist[(key >> shift) & 0xffu], 1u);
+            }
+            barrier();
+            /* Suffix sums from digit 255 down to 0 across 256 buckets (2 rounds of 128 threads). */
+            uint c0 = s_hist[255u - l];
+            uint p0 = subgroupInclusiveAdd(c0);
+            if (lane == 31u) s_scan[sg] = p0;
+            uint c1 = s_hist[127u - l];
+            uint p1 = subgroupInclusiveAdd(c1);
+            if (lane == 31u) s_scan[4u + sg] = p1;
+            barrier();
+            /* Check first 128 buckets (digits 255..128) */
+            {
+                uint above = p0 - c0;
+                for (uint g = 0u; g < sg; g++) above += s_scan[g];
+                if (above < need && above + c0 >= need) {
+                    s_found[0] = prefix | ((255u - l) << shift);
+                    s_found[1] = need - above;
+                }
+            }
+            /* Check second 128 buckets (digits 127..0) */
+            {
+                uint above = p1 - c1;
+                for (uint g = 0u; g < 4u + sg; g++) above += s_scan[g];
+                if (above < need && above + c1 >= need) {
+                    s_found[0] = prefix | ((127u - l) << shift);
+                    s_found[1] = need - above;
+                }
+            }
+            barrier();
+            prefix = s_found[0];
+            need = s_found[1];
+            barrier();
+        }
+
+        /* Gather: contiguous chunk per thread, ranks by exclusive scan. */
+        uint chunk = (n + 127u) >> 7u;
+        uint b0 = min(l * chunk, n);
+        uint b1 = min(b0 + chunk, n);
+        uint n_gt = 0u, n_eq = 0u;
+        for (uint b = b0; b < b1; b++) {
+            uint key = floatBitsToUint(max(row.v[b], 0.0));
+            if (key > prefix) n_gt++;
+            else if (key == prefix) n_eq++;
+        }
+
+        uint r_gt = 0u, r_eq = 0u;
+        for (uint which = 0u; which < 2u; which++) {
+            uint v = which == 0u ? n_gt : n_eq;
+            uint p = subgroupExclusiveAdd(v);
+            if (lane == 31u) s_scan[sg] = p + v;
+            barrier();
+            if (sg == 0u) {
+                uint sv = lane < 4u ? s_scan[lane] : 0u;
+                uint sp = subgroupExclusiveAdd(sv);
+                if (lane < 4u) s_scan[lane] = sp;
+            }
+            barrier();
+            if (which == 0u) r_gt = p + s_scan[sg];
+            else r_eq = p + s_scan[sg];
+            barrier();
+        }
+
+        uint eq_base = pc.topk - need;
+        for (uint b = b0; b < b1; b++) {
+            uint key = floatBitsToUint(max(row.v[b], 0.0));
+            if (key > prefix) {
+                out_i.v[r_gt++] = int(b);
+            } else if (key == prefix) {
+                if (r_eq < need) out_i.v[eq_base + r_eq] = int(b);
+                r_eq++;
+            }
+        }
+    } else {
+        /* Parallel idx_expand: all selected blocks in [0..topk) are valid non-negative. */
+        t = gl_WorkGroupID.x;
+        uint pos = pc.pos0 + t;
+        uint tail = (pos + 1u) / pc.ratio * pc.ratio;
+        I inp = I(pc.a + uint64_t(t) * uint64_t(pc.topk) * 4ul);
+        I outp = I(pc.out_data + uint64_t(t) * uint64_t(pc.stride) * 4ul);
+        /* Fast parallel path when no negative sentinel entries exist (check with subgroup/WG). */
+        uint neg = 0u;
+        for (uint i = l; i < pc.topk; i += 128u) if (inp.v[i] < 0) neg = 1u;
+        uint any_neg = subgroupOr(neg);
+        if (lane == 0u) s_scan[sg] = any_neg;
+        barrier();
+        bool has_neg = (s_scan[0] | s_scan[1] | s_scan[2] | s_scan[3]) != 0u;
+        if (!has_neg) {
+            for (uint i = l; i < pc.topk; i += 128u) {
+                int b = inp.v[i];
+                for (uint r = 0u; r < pc.ratio; r++) outp.v[i * pc.ratio + r] = b * int(pc.ratio) + int(r);
+            }
+            uint base = pc.topk * pc.ratio;
+            uint tail_n = pos + 1u - tail;
+            for (uint i = l; i < tail_n; i += 128u) outp.v[base + i] = int(tail + i);
+            if (l == 0u) I(pc.aux).v[t] = int(base + tail_n);
+        } else if (l == 0u) {
+            uint count = 0u;
+            for (uint i = 0u; i < pc.topk; i++) {
+                int b = inp.v[i];
+                if (b < 0) continue;
+                for (uint r = 0u; r < pc.ratio; r++) outp.v[count++] = b * int(pc.ratio) + int(r);
+            }
+            for (uint p = tail; p <= pos; p++) outp.v[count++] = int(p);
+            I(pc.aux).v[t] = int(count);
+        }
+    }
+}

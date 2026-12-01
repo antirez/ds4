@@ -1,0 +1,87 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(buffer_reference, std430, buffer_reference_align=4) buffer F { float v[]; };
+layout(push_constant, std430) uniform Push {
+    uint64_t out_data,a,b,c,d,e;
+    uint mode,N,E,H,D,grid_w,activation;
+    float eps;
+} pc;
+layout(local_size_x=128) in;
+shared float red[128];
+shared float prob[128];
+float sum(float x) {
+    uint i=gl_LocalInvocationID.x; red[i]=x; barrier();
+    for(uint n=64u;n>0u;n>>=1u) { if(i<n) red[i]+=red[i+n]; barrier(); }
+    float r=red[0]; barrier(); return r;
+}
+float maximum(float x) {
+    uint i=gl_LocalInvocationID.x; red[i]=x; barrier();
+    for(uint n=64u;n>0u;n>>=1u) { if(i<n) red[i]=max(red[i],red[i+n]); barrier(); }
+    float r=red[0]; barrier(); return r;
+}
+// Abramowitz-Stegun erf approximation, absolute error < 1.5e-7.
+float erf_approx(float x) {
+    float a=abs(x),t=1.0/(1.0+0.3275911*a);
+    float p=(((((1.061405429*t-1.453152027)*t)+1.421413741)*t-0.284496736)*t+0.254829592)*t;
+    return sign(x)*(1.0-p*exp(-a*a));
+}
+void main() {
+    uint lane=gl_LocalInvocationID.x, row=gl_WorkGroupID.x;
+    uint64_t base=uint64_t(row)*pc.E;
+    if(pc.mode==0u) { // patch projections, learned position embedding
+        uint64_t i=(uint64_t(gl_WorkGroupID.y)*65535ul+row)*128ul+lane;
+        if(i<uint64_t(pc.N)*pc.E) F(pc.out_data).v[uint(i)]=F(pc.a).v[uint(i)]+F(pc.b).v[uint(i)]+F(pc.c).v[uint(i%pc.E)]+F(pc.d).v[uint(i)];
+    } else if(pc.mode==1u) { // LayerNorm (not RMSNorm)
+        float s=0.0;
+        for(uint i=lane;i<pc.E;i+=128u) s+=F(pc.a).v[uint(base+i)];
+        float mean=sum(s)/float(pc.E); s=0.0;
+        for(uint i=lane;i<pc.E;i+=128u) { float v=F(pc.a).v[uint(base+i)]-mean; s+=v*v; }
+        float inv=inversesqrt(sum(s)/float(pc.E)+pc.eps);
+        for(uint i=lane;i<pc.E;i+=128u) F(pc.out_data).v[uint(base+i)]=(F(pc.a).v[uint(base+i)]-mean)*inv*F(pc.b).v[uint(i)]+F(pc.c).v[uint(i)];
+    } else if(pc.mode==2u) { // Q/K spatial RoPE, V; patches are in 2x2 window order
+        uint hd=pc.D/2u,qd=pc.D/4u,blk=row/4u,within=row%4u,w2=pc.grid_w/2u;
+        float hp=float((blk/w2)*2u+within/2u),wp=float((blk%w2)*2u+within%2u);
+        for(uint idx=lane;idx<pc.E;idx+=128u) {
+            uint part=idx/(pc.H*hd),rem=idx%(pc.H*hd),h=rem/hd,i=rem%hd;
+            uint off=part*pc.E+h*pc.D;
+            float x=F(pc.a).v[uint(base*3ul+off+i)]+F(pc.b).v[uint(off+i)];
+            float y=F(pc.a).v[uint(base*3ul+off+i+hd)]+F(pc.b).v[uint(off+i+hd)];
+            float theta=(i<qd?hp:wp)*pow(10000.0,-2.0*float(i%qd)/float(hd));
+            uint64_t dst=part==0u?pc.out_data:pc.c;
+            F(dst).v[uint(base+h*pc.D+i)]=x*cos(theta)-y*sin(theta);
+            F(dst).v[uint(base+h*pc.D+i+hd)]=x*sin(theta)+y*cos(theta);
+        }
+        for(uint i=lane;i<pc.E;i+=128u) F(pc.d).v[uint(base+i)]=F(pc.a).v[uint(base*3ul+2u*pc.E+i)]+F(pc.b).v[uint(2u*pc.E+i)];
+    } else if(pc.mode==3u) { // full, bidirectional attention, online block softmax
+        uint h=gl_WorkGroupID.y;
+        uint64_t qb=base+h*pc.D;
+        float mx=-3.402823e38,denom=0.0,acc=0.0;
+        for(uint start=0u;start<pc.N;start+=128u) {
+            uint key=start+lane;
+            float score=-3.402823e38;
+            if(key<pc.N) {
+                score=0.0; uint64_t kb=uint64_t(key)*pc.E+h*pc.D;
+                for(uint j=0u;j<pc.D;j++) score+=F(pc.a).v[uint(qb+j)]*F(pc.b).v[uint(kb+j)];
+                score*=inversesqrt(float(pc.D));
+            }
+            float nm=max(mx,maximum(score)),old=exp(mx-nm);
+            float p=key<pc.N?exp(score-nm):0.0;
+            prob[lane]=p; barrier();
+            denom=denom*old+sum(p); acc*=old;
+            if(lane<pc.D) for(uint j=0u;j<min(128u,pc.N-start);j++)
+                acc+=prob[j]*F(pc.c).v[uint(uint64_t(start+j)*pc.E+h*pc.D+lane)];
+            barrier(); mx=nm;
+        }
+        if(lane<pc.D) F(pc.out_data).v[uint(qb+lane)]=acc/denom;
+    } else { // bias, activation, or residual
+        uint64_t i=(uint64_t(gl_WorkGroupID.y)*65535ul+row)*128ul+lane;
+        if(i>=uint64_t(pc.N)*pc.E) return;
+        float bias=F(pc.b).v[uint(i%pc.E)];
+        if(pc.a!=0ul) { F(pc.out_data).v[uint(i)]+=F(pc.a).v[uint(i)]+bias; return; }
+        float x=F(pc.out_data).v[uint(i)]+bias;
+        if(pc.activation==0u) x*=0.5*(1.0+tanh(clamp(0.7978845608*(x+0.044715*x*x*x),-30.0,30.0)));
+        else if(pc.activation==1u) x*=0.5*(1.0+erf_approx(x*0.70710678));
+        F(pc.out_data).v[uint(i)]=x;
+    }
+}

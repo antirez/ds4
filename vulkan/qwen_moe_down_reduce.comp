@@ -1,0 +1,214 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+/* Fused Q2_K MoE down + Q8_0 shared down + weighted reduce + HC combine:
+ * Replaces both qwen_moe_decode(down) and qwen_moe_reduce in a single dispatch
+ * for decode (T=1..4), eliminating 48 dispatches, 48 barriers, and intermediate
+ * part[T][n_out][out_dim] DRAM traffic per token.
+ *
+ * High-occupancy 2 rows/SG design (<= 95 GPRs -> full 1024 threads/core):
+ * Grid: ((out_dim + 7) / 8, tokens, 1), local_size_x = 128 (4 SGs, 8 rows/WG
+ * -> 320 WGs = 10.0 WGs/core on M1 Max). */
+layout(local_size_x = 128) in;
+
+layout(constant_id = 0) const uint HC_MODE = 4u;  /* 4 = hc==4 fast path, 0 = no HC */
+layout(constant_id = 1) const uint SLOTS_C = 10u; /* 10 = Qwen3.8 fast path, 0 = dynamic */
+layout(constant_id = 2) const uint HAS_SHARED = 1u;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Ref { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32Ref { int v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer V2Ref { vec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4Ref { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16Ref { float16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer F16V2Ref { f16vec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer U8Ref { uint8_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32V2Ref { uvec2 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer I8V4Ref { i8vec4 v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t down_w;
+    uint64_t sh_down_w;
+    uint64_t x;
+    uint64_t selected;
+    uint64_t weights;
+    uint64_t sh_gate;
+    uint64_t blk_out;
+    uint64_t R;
+    uint64_t inj;
+    uint in_dim, out_dim, row_bytes, sh_row_bytes;
+    uint n_slots, n_out, tokens, hc;
+} pc;
+
+shared int s_sel[32];
+shared float s_w[32];
+shared float s_sh_w;
+shared vec4 s_hc_wgt;
+
+float sigmoid(float v) { return 1.0 / (1.0 + exp(-v)); }
+
+void main() {
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint t = gl_WorkGroupID.y;
+    uint slots = SLOTS_C != 0u ? SLOTS_C : pc.n_slots;
+
+    if (sg == 0u) {
+        if (lane < slots) {
+            s_sel[lane] = I32Ref(pc.selected).v[t * pc.n_slots + lane];
+            s_w[lane] = F32Ref(pc.weights).v[t * pc.n_slots + lane];
+        }
+        if (lane == 0u) {
+            s_sh_w = (HAS_SHARED != 0u && pc.sh_gate != 0ul && pc.sh_down_w != 0ul)
+                         ? sigmoid(F32Ref(pc.sh_gate).v[t])
+                         : 0.0;
+        }
+    }
+    if (HC_MODE == 4u && sg == 1u) {
+        uint64_t ibase = pc.inj + (uint64_t(t) * 32ul + uint64_t(lane)) * 16ul;
+        vec4 iv = V4Ref(ibase).v[0];
+        float wx = 2.0 * sigmoid(subgroupAdd(iv.x) * 0.25);
+        float wy = 2.0 * sigmoid(subgroupAdd(iv.y) * 0.25);
+        float wz = 2.0 * sigmoid(subgroupAdd(iv.z) * 0.25);
+        float ww = 2.0 * sigmoid(subgroupAdd(iv.w) * 0.25);
+        if (lane == 0u) s_hc_wgt = vec4(wx, wy, wz, ww);
+    }
+    barrier();
+
+    uint row0 = (gl_WorkGroupID.x * 4u + sg) * 2u;
+    if (row0 >= pc.out_dim) return;
+    bool has_r1 = (row0 + 1u) < pc.out_dim;
+
+    uint64_t rb = uint64_t(pc.row_bytes);
+    uint64_t roff0 = uint64_t(row0) * rb;
+    uint64_t roff1 = has_r1 ? (roff0 + rb) : roff0;
+    uint64_t exp_stride = uint64_t(pc.out_dim) * rb;
+
+    uint nb_full = pc.in_dim >> 8u;
+    uint group = lane >> 1u;
+    uint l = (lane & 1u) * 8u;
+    uint64_t q_off = uint64_t(16u + 32u * (group >> 3u) + 16u * (group & 1u) + l);
+    uint shift = ((group >> 1u) & 3u) * 2u;
+    uint k_off = group * 16u + l;
+    uint n_blk = nb_full + (((pc.in_dim & 255u) != 0u && (nb_full * 256u + k_off) < pc.in_dim) ? 1u : 0u);
+
+    uint64_t x_slot_stride = uint64_t(pc.in_dim) * 4ul;
+    uint64_t x_tok_base = pc.x + uint64_t(t) * uint64_t(pc.n_out) * x_slot_stride;
+
+    float tot0 = 0.0, tot1 = 0.0;
+
+    for (uint s = 0u; s < slots; s++) {
+        uint expert = uint(s_sel[s]);
+        float ws = s_w[s];
+        uint64_t ebase = pc.down_w + uint64_t(expert) * exp_stride;
+        uint64_t w0 = ebase + roff0;
+        uint64_t w1 = ebase + roff1;
+        uint64_t xp = x_tok_base + uint64_t(s) * x_slot_stride + uint64_t(k_off) * 4ul;
+
+        float a0 = 0.0, a1 = 0.0;
+        for (uint ib = 0u; ib < n_blk; ib++) {
+            V4Ref yv = V4Ref(xp);
+            vec4 y0 = yv.v[0], y1 = yv.v[1];
+            xp += 1024ul;
+            float ys = (y0.x + y0.y) + (y0.z + y0.w) + (y1.x + y1.y) + (y1.z + y1.w);
+
+            f16vec2 dm0 = F16V2Ref(w0 + 80ul).v[0];
+            uint sc0 = uint(U8Ref(w0).v[group]);
+            uvec2 q0 = U32V2Ref(w0 + q_off).v[0];
+            f16vec2 dm1 = F16V2Ref(w1 + 80ul).v[0];
+            uint sc1 = uint(U8Ref(w1).v[group]);
+            uvec2 q1 = U32V2Ref(w1 + q_off).v[0];
+            w0 += 84ul;
+            w1 += 84ul;
+
+            uint wx0 = q0.x >> shift, wy0 = q0.y >> shift;
+            float dq0 = float(wx0 & 3u) * y0.x + float(bitfieldExtract(wx0, 8, 2)) * y0.y
+                      + float(bitfieldExtract(wx0, 16, 2)) * y0.z + float(bitfieldExtract(wx0, 24, 2)) * y0.w
+                      + float(wy0 & 3u) * y1.x + float(bitfieldExtract(wy0, 8, 2)) * y1.y
+                      + float(bitfieldExtract(wy0, 16, 2)) * y1.z + float(bitfieldExtract(wy0, 24, 2)) * y1.w;
+            a0 += (float(dm0.x) * float(sc0 & 15u)) * dq0 - (float(dm0.y) * float(sc0 >> 4u)) * ys;
+
+            uint wx1 = q1.x >> shift, wy1 = q1.y >> shift;
+            float dq1 = float(wx1 & 3u) * y0.x + float(bitfieldExtract(wx1, 8, 2)) * y0.y
+                      + float(bitfieldExtract(wx1, 16, 2)) * y0.z + float(bitfieldExtract(wx1, 24, 2)) * y0.w
+                      + float(wy1 & 3u) * y1.x + float(bitfieldExtract(wy1, 8, 2)) * y1.y
+                      + float(bitfieldExtract(wy1, 16, 2)) * y1.z + float(bitfieldExtract(wy1, 24, 2)) * y1.w;
+            a1 += (float(dm1.x) * float(sc1 & 15u)) * dq1 - (float(dm1.y) * float(sc1 >> 4u)) * ys;
+        }
+        tot0 = fma(ws, a0, tot0);
+        tot1 = fma(ws, a1, tot1);
+    }
+
+    if (HAS_SHARED != 0u && pc.sh_down_w != 0ul && pc.sh_gate != 0ul) {
+        float sh_w = s_sh_w;
+        uint ix = lane >> 2u;
+        uint il = lane & 3u;
+        uint nb8 = pc.in_dim >> 5u;
+        uint64_t srb = uint64_t(pc.sh_row_bytes);
+        uint64_t q8off = 2ul + uint64_t(8u * il);
+        uint64_t b0 = uint64_t(ix) * 34ul;
+        uint64_t sw0 = pc.sh_down_w + uint64_t(row0) * srb + b0;
+        uint64_t sw1 = has_r1 ? (sw0 + srb) : sw0;
+        V4Ref x4 = V4Ref(x_tok_base + uint64_t(slots) * x_slot_stride);
+        uint xi = ix * 8u + il * 2u;
+        float s0 = 0.0, s1 = 0.0;
+        for (uint ib = ix; ib < nb8; ib += 8u) {
+            vec4 xa = x4.v[xi];
+            vec4 xb = x4.v[xi + 1u];
+            xi += 64u;
+            float16_t d0 = F16Ref(sw0).v[0];
+            I8V4Ref qr0 = I8V4Ref(sw0 + q8off);
+            i8vec4 q0a = qr0.v[0], q0b = qr0.v[1];
+            float16_t d1 = F16Ref(sw1).v[0];
+            I8V4Ref qr1 = I8V4Ref(sw1 + q8off);
+            i8vec4 q1a = qr1.v[0], q1b = qr1.v[1];
+            sw0 += 272ul; sw1 += 272ul;
+            s0 += float(d0) * (dot(vec4(q0a), xa) + dot(vec4(q0b), xb));
+            s1 += float(d1) * (dot(vec4(q1a), xa) + dot(vec4(q1b), xb));
+        }
+        tot0 = fma(sh_w, s0, tot0);
+        tot1 = fma(sh_w, s1, tot1);
+    }
+
+    float o0 = subgroupAdd(tot0);
+    float o1 = subgroupAdd(tot1);
+
+    if (lane == 0u) {
+        uint64_t dim_b = uint64_t(pc.out_dim) * 4ul;
+        uint64_t xoff = uint64_t(row0) * 4ul;
+        uint64_t baddr = pc.blk_out + uint64_t(t) * dim_b + xoff;
+        if (has_r1 && ((baddr & 7ul) == 0ul)) {
+            vec2 acc_v = vec2(o0, o1);
+            V2Ref(baddr).v[0] = acc_v;
+            if (HC_MODE == 4u) {
+                vec4 hw = s_hc_wgt;
+                uint64_t rp = pc.R + uint64_t(t) * 4ul * dim_b + xoff;
+                V2Ref rp0 = V2Ref(rp + 0ul * dim_b);
+                V2Ref rp1 = V2Ref(rp + 1ul * dim_b);
+                V2Ref rp2 = V2Ref(rp + 2ul * dim_b);
+                V2Ref rp3 = V2Ref(rp + 3ul * dim_b);
+                vec2 rv0 = rp0.v[0], rv1 = rp1.v[0], rv2 = rp2.v[0], rv3 = rp3.v[0];
+                rp0.v[0] = fma(vec2(hw.x), acc_v, rv0);
+                rp1.v[0] = fma(vec2(hw.y), acc_v, rv1);
+                rp2.v[0] = fma(vec2(hw.z), acc_v, rv2);
+                rp3.v[0] = fma(vec2(hw.w), acc_v, rv3);
+            }
+        } else {
+            F32Ref(baddr).v[0] = o0;
+            if (HC_MODE == 4u) {
+                vec4 hw = s_hc_wgt;
+                uint64_t rp = pc.R + uint64_t(t) * 4ul * dim_b + xoff;
+                F32Ref(rp + 0ul * dim_b).v[0] = fma(hw.x, o0, F32Ref(rp + 0ul * dim_b).v[0]);
+                F32Ref(rp + 1ul * dim_b).v[0] = fma(hw.y, o0, F32Ref(rp + 1ul * dim_b).v[0]);
+                F32Ref(rp + 2ul * dim_b).v[0] = fma(hw.z, o0, F32Ref(rp + 2ul * dim_b).v[0]);
+                F32Ref(rp + 3ul * dim_b).v[0] = fma(hw.w, o0, F32Ref(rp + 3ul * dim_b).v[0]);
+            }
+        }
+    }
+}

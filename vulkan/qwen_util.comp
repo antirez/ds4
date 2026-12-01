@@ -1,0 +1,358 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 128) in;
+
+layout(constant_id = 0) const uint MODE = 99u;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I { int v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer H { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer H4 { f16vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer B { uint8_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer I8V4 { i8vec4 v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t out_data, a, b, c, d, e, f, g;
+    uint mode, rows, dim, hc, slots, stride, count;
+    float scale, eps, limit;
+} pc;
+
+shared float ssum[32], scores[1024], wgt[8], s_rw[32], s_sh_w;
+shared uint sid[32];
+
+float wg_sum(float v) {
+    float r = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) ssum[gl_SubgroupID] = r;
+    barrier();
+    float tot = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; s++) tot += ssum[s];
+    barrier();
+    return tot;
+}
+
+uint wg_argmax(float v, uint id, out float best_val) {
+    uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    float mx = subgroupMax(v);
+    uint best_id = subgroupMin(v == mx ? id : 0xffffffffu);
+    if (lane == 0u) { ssum[sg] = mx; sid[sg] = best_id; }
+    barrier();
+    float wb = ssum[0]; uint wi = sid[0];
+    for (uint s = 1u; s < gl_NumSubgroups; s++) {
+        if (ssum[s] > wb || (ssum[s] == wb && sid[s] < wi)) { wb = ssum[s]; wi = sid[s]; }
+    }
+    barrier();
+    best_val = wb;
+    return wi;
+}
+
+float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
+
+void main() {
+    uint l = gl_LocalInvocationID.x, i = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;
+    uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    uint m = MODE == 99u ? pc.mode : MODE;
+    if (m == 0u) {
+        if (i >= pc.count) return;
+        float gv = F(pc.a).v[i], uv = F(pc.b).v[i];
+        if (pc.limit > 1e-6) { gv = min(gv, pc.limit); uv = clamp(uv, -pc.limit, pc.limit); }
+        F(pc.out_data).v[i] = gv * sigmoid(gv) * uv * pc.scale;
+    } else if (m == 1u) {
+        bool emb = gl_WorkGroupID.x == 0u;
+        uint n = emb ? pc.dim : pc.dim * pc.hc;
+        F src = F(emb ? pc.a : pc.b), gamma = F(emb ? pc.c : pc.d), outv = F(pc.out_data);
+        float ss = 0.0;
+        for (uint k = l; k < n; k += 128u) ss += src.v[k] * src.v[k];
+        float inv = inversesqrt(wg_sum(ss) / float(n) + pc.eps);
+        for (uint k = l; k < n; k += 128u) {
+            uint base = emb ? 0u : (k / pc.dim + 1u) * 2u * pc.dim;
+            uint offset = k % pc.dim;
+            outv.v[base + (emb ? offset : pc.dim + offset)] = src.v[k] * inv * gamma.v[k];
+            outv.v[base + (emb ? pc.dim + offset : offset)] = 0.0;
+        }
+    } else if (m == 2u) {
+        if (i >= pc.dim * pc.hc) return;
+        F(pc.out_data).v[i] = F(pc.a).v[i % pc.dim] + F(pc.a).v[pc.dim + i];
+    } else if (m == 3u) {
+        /* Fused router_topk (+ shared_gate dot when pc.c != 0):
+         * Load scores into shared memory once with all 128 threads, then run
+         * barrier-free single-subgroup top-k from shared (zero register spills). */
+        t = gl_WorkGroupID.x;
+        if (pc.c != 0ul) {
+            uint64_t xaddr = pc.d + uint64_t(t) * uint64_t(pc.dim) * 4ul;
+            float acc = 0.0;
+            if (pc.stride == 0u && ((pc.dim & 3u) == 0u) && (((xaddr | pc.e) & 15ul) == 0ul)) {
+                V4 x4 = V4(xaddr), gw4 = V4(pc.e);
+                uint d4 = pc.dim >> 2u;
+                for (uint k = l; k < d4; k += 128u) acc += dot(gw4.v[k], x4.v[k]);
+            } else if (pc.stride == 0u) {
+                F x = F(xaddr), gw = F(pc.e);
+                for (uint k = l; k < pc.dim; k += 128u) acc += gw.v[k] * x.v[k];
+            } else if (pc.stride == 1u && ((pc.dim & 3u) == 0u) && ((xaddr & 15ul) == 0ul) && ((pc.e & 7ul) == 0ul)) {
+                V4 x4 = V4(xaddr); H4 gw4 = H4(pc.e);
+                uint d4 = pc.dim >> 2u;
+                for (uint k = l; k < d4; k += 128u) acc += dot(vec4(gw4.v[k]), x4.v[k]);
+            } else if (pc.stride == 1u) {
+                F x = F(xaddr); H gw = H(pc.e);
+                for (uint k = l; k < pc.dim; k += 128u) acc += float(gw.v[k]) * x.v[k];
+            } else if (pc.stride == 8u && ((pc.dim & 31u) == 0u) && ((xaddr & 15ul) == 0ul)) {
+                uint ix = lane >> 2u, il = lane & 3u;
+                uint nb = pc.dim >> 5u;
+                V4 x4 = V4(xaddr);
+                for (uint ib = sg * 8u + ix; ib < nb; ib += 32u) {
+                    uint64_t blk = pc.e + uint64_t(ib) * 34ul;
+                    float d = float(H(blk).v[0]);
+                    I8V4 qr = I8V4(blk + 2ul + uint64_t(8u * il));
+                    acc += d * (dot(vec4(qr.v[0]), x4.v[ib * 8u + il * 2u])
+                              + dot(vec4(qr.v[1]), x4.v[ib * 8u + il * 2u + 1u]));
+                }
+            } else if (pc.stride == 8u) {
+                F x = F(xaddr);
+                for (uint k = l; k < pc.dim; k += 128u) {
+                    uint64_t blk = pc.e + uint64_t(k >> 5u) * 34ul;
+                    acc += float(H(blk).v[0]) * float(int8_t(B(blk + 2ul).v[k & 31u])) * x.v[k];
+                }
+            }
+            float r = subgroupAdd(acc);
+            if (lane == 0u) ssum[sg] = r;
+            barrier();
+            if (l == 0u) F(pc.c).v[t] = ssum[0] + ssum[1] + ssum[2] + ssum[3];
+        }
+        uint64_t laddr = pc.a + uint64_t(t) * uint64_t(pc.count) * 4ul;
+        F logits = F(laddr);
+        if (pc.count == 512u && pc.slots <= 32u && ((laddr & 15ul) == 0ul)) {
+            if (sg != 0u) return;
+            V4 lv = V4(laddr);
+            vec4 v0 = lv.v[0u * 32u + lane];
+            vec4 v1 = lv.v[1u * 32u + lane];
+            vec4 v2 = lv.v[2u * 32u + lane];
+            vec4 v3 = lv.v[3u * 32u + lane];
+            uint used = 0u;
+            uint base0 = lane * 4u;
+            uint base1 = (32u + lane) * 4u;
+            uint base2 = (64u + lane) * 4u;
+            uint base3 = (96u + lane) * 4u;
+            float total = 0.0, mx = 0.0;
+            for (uint s = 0u; s < pc.slots; s++) {
+                float v = -1.0 / 0.0;
+                uint idx = 0xffffffffu;
+                #define CHK(BIT, VAL, ID) do { \
+                    if ((used & (1u << (BIT))) == 0u) { \
+                        float sc_ = (VAL); \
+                        if (sc_ > v || (sc_ == v && (ID) < idx)) { v = sc_; idx = (ID); } \
+                    } \
+                } while (false)
+                CHK(0u,  v0.x, base0 + 0u); CHK(1u,  v0.y, base0 + 1u);
+                CHK(2u,  v0.z, base0 + 2u); CHK(3u,  v0.w, base0 + 3u);
+                CHK(4u,  v1.x, base1 + 0u); CHK(5u,  v1.y, base1 + 1u);
+                CHK(6u,  v1.z, base1 + 2u); CHK(7u,  v1.w, base1 + 3u);
+                CHK(8u,  v2.x, base2 + 0u); CHK(9u,  v2.y, base2 + 1u);
+                CHK(10u, v2.z, base2 + 2u); CHK(11u, v2.w, base2 + 3u);
+                CHK(12u, v3.x, base3 + 0u); CHK(13u, v3.y, base3 + 1u);
+                CHK(14u, v3.z, base3 + 2u); CHK(15u, v3.w, base3 + 3u);
+                #undef CHK
+                float bval = subgroupMax(v);
+                uint best = subgroupMin(v == bval ? idx : 0xffffffffu);
+                if (s == 0u) mx = bval;
+                float w = exp(bval - mx);
+                total += w;
+                if (((best >> 2u) & 31u) == lane) {
+                    used |= (1u << (((best >> 7u) << 2u) | (best & 3u)));
+                }
+                if (lane == 0u) {
+                    I(pc.out_data).v[t * pc.slots + s] = int(best);
+                    s_rw[s] = w;
+                }
+            }
+            subgroupBarrier();
+            if (lane < pc.slots) {
+                F(pc.b).v[t * pc.slots + lane] = s_rw[lane] / total;
+            }
+            return;
+        }
+        if (pc.count <= 512u && pc.slots <= 32u) {
+            if (sg != 0u) return;
+            float sv[16];
+            for (uint j = 0u; j < 16u; j++) {
+                uint e = j * 32u + lane;
+                sv[j] = e < pc.count ? logits.v[e] : (-1.0 / 0.0);
+            }
+            uint used = 0u;
+            float total = 0.0, mx = 0.0;
+            for (uint s = 0u; s < pc.slots; s++) {
+                float v = -1.0 / 0.0;
+                uint idx = 0xffffffffu;
+                for (uint j = 0u; j < 16u; j++) {
+                    if ((used & (1u << j)) == 0u) {
+                        uint e = j * 32u + lane;
+                        float sc = sv[j];
+                        if (sc > v || (sc == v && e < idx)) { v = sc; idx = e; }
+                    }
+                }
+                float bval = subgroupMax(v);
+                uint best = subgroupMin(v == bval ? idx : 0xffffffffu);
+                if (s == 0u) mx = bval;
+                float w = exp(bval - mx);
+                total += w;
+                if ((best & 31u) == lane) used |= (1u << (best >> 5u));
+                if (lane == 0u) {
+                    I(pc.out_data).v[t * pc.slots + s] = int(best);
+                    s_rw[s] = w;
+                }
+            }
+            subgroupBarrier();
+            if (lane < pc.slots) {
+                F(pc.b).v[t * pc.slots + lane] = s_rw[lane] / total;
+            }
+            return;
+        }
+        for (uint e = l; e < pc.count; e += 128u) scores[e] = logits.v[e];
+        barrier();
+        float total = 0.0, mx = 0.0;
+        for (uint s = 0u; s < pc.slots; s++) {
+            float v = -1.0 / 0.0;
+            uint idx = 0xffffffffu;
+            for (uint e = l; e < pc.count; e += 128u) {
+                float sc = scores[e];
+                if (sc > v || (sc == v && e < idx)) { v = sc; idx = e; }
+            }
+            float best_val;
+            uint best = wg_argmax(v, idx, best_val);
+            if (s == 0u) mx = best_val;
+            float w = exp(best_val - mx);
+            total += w;
+            if (l == 0u) {
+                I(pc.out_data).v[t * pc.slots + s] = int(best);
+                F(pc.b).v[t * pc.slots + s] = w;
+                scores[best] = -1.0 / 0.0;
+            }
+            barrier();
+        }
+        for (uint s = l; s < pc.slots; s += 128u) F(pc.b).v[t * pc.slots + s] /= total;
+    } else if (m == 4u) {
+        /* Fused MoE reduce (+ shared expert + HC combine): cache router weights,
+         * shared gate sigmoid, and HC inject weights in shared memory once per WG. */
+        if (pc.hc == 4u && gl_SubgroupSize == 32u) {
+            uint64_t ibase = uint64_t(t) * 32ul;
+            float inject = F(pc.f + ((ibase + uint64_t(lane)) * 4ul + uint64_t(sg)) * 4ul).v[0];
+            inject = subgroupAdd(inject);
+            if (lane == 0u) wgt[sg] = 2.0 * sigmoid(inject * 0.25);
+        } else if (pc.hc != 0u && l < pc.hc) {
+            float inject = 0.0;
+            uint64_t ibase = uint64_t(t) * uint64_t(pc.hc * 8u);
+            for (uint j = 0u; j < pc.hc * 8u; j++) {
+                inject += F(pc.f + ((ibase + uint64_t(j)) * uint64_t(pc.hc) + uint64_t(l)) * 4ul).v[0];
+            }
+            wgt[l] = 2.0 * sigmoid(inject / float(pc.hc));
+        }
+        if (l < pc.slots && l < 32u) {
+            s_rw[l] = F(pc.b).v[t * pc.slots + l];
+        }
+        if (l == 0u) {
+            s_sh_w = (pc.c != 0ul) ? sigmoid(F(pc.c).v[t]) : 0.0;
+        }
+        barrier();
+
+        bool has_sh = pc.c != 0ul && (pc.d != 0ul || pc.stride > pc.slots);
+        if (pc.rows > 8u && pc.slots <= 32u && ((pc.dim & 3u) == 0u) &&
+            (((pc.out_data | pc.a | (pc.d != 0ul ? pc.d : 0ul) | (pc.e != 0ul ? pc.e : 0ul)) & 15ul) == 0ul)) {
+            uint d4 = pc.dim >> 2u;
+            uint idx4 = gl_WorkGroupID.x * 128u + l;
+            if (idx4 >= d4) return;
+            vec4 acc = vec4(0.0);
+            uint64_t dim_b = uint64_t(pc.dim) * 4ul;
+            uint64_t p = pc.a + uint64_t(t) * uint64_t(pc.stride) * dim_b;
+            for (uint s = 0u; s < pc.slots; s++) {
+                acc += s_rw[s] * V4(p).v[idx4];
+                p += dim_b;
+            }
+            if (has_sh) {
+                vec4 shv = pc.d != 0ul
+                    ? V4(pc.d + uint64_t(t) * dim_b).v[idx4]
+                    : V4(p).v[idx4];
+                acc += s_sh_w * shv;
+            }
+            V4(pc.out_data + uint64_t(t) * dim_b).v[idx4] = acc;
+            uint64_t rp = pc.e + uint64_t(t) * uint64_t(pc.hc) * dim_b;
+            for (uint s = 0u; s < pc.hc; s++) {
+                V4 rv = V4(rp);
+                rv.v[idx4] += wgt[s] * acc;
+                rp += dim_b;
+            }
+            return;
+        }
+        if (i >= pc.dim) return;
+        float acc = 0.0;
+        uint64_t dim_b = uint64_t(pc.dim) * 4ul;
+        uint64_t p = pc.a + (uint64_t(t) * uint64_t(pc.stride) * uint64_t(pc.dim) + uint64_t(i)) * 4ul;
+        for (uint s = 0u; s < pc.slots; s++) {
+            float rw = s < 32u ? s_rw[s] : F(pc.b).v[t * pc.slots + s];
+            acc += rw * F(p).v[0];
+            p += dim_b;
+        }
+        if (has_sh) {
+            float sharedv = pc.d != 0ul
+                ? F(pc.d + (uint64_t(t) * uint64_t(pc.dim) + uint64_t(i)) * 4ul).v[0]
+                : F(p).v[0];
+            acc += s_sh_w * sharedv;
+        }
+        F(pc.out_data + (uint64_t(t) * uint64_t(pc.dim) + uint64_t(i)) * 4ul).v[0] = acc;
+        uint64_t rp = pc.e + (uint64_t(t) * uint64_t(pc.hc) * uint64_t(pc.dim) + uint64_t(i)) * 4ul;
+        for (uint s = 0u; s < pc.hc; s++) {
+            F(rp).v[0] += wgt[s] * acc;
+            rp += dim_b;
+        }
+    } else if (m == 5u) {
+        float v = -1e30; uint idx = 0u;
+        for (uint j = l; j < pc.count; j += 128u) {
+            float z = F(pc.a).v[j];
+            if ((floatBitsToUint(z) & 0x7fffffffu) > 0x7f800000u) continue;
+            if (z > v || (z == v && j < idx)) { v = z; idx = j; }
+        }
+        float bv;
+        uint best = wg_argmax(v, idx, bv);
+        if (l == 0u) I(pc.out_data).v[0] = int(best);
+    } else if (m == 7u) {
+        /* Pass 1 of parallel argmax: each WG reduces 4096 elements into scratch[2*wg]. */
+        uint wg = gl_WorkGroupID.x;
+        uint start = wg * 4096u;
+        uint end = min(start + 4096u, pc.count);
+        float v = -1e30; uint idx = 0u;
+        for (uint j = start + l; j < end; j += 128u) {
+            float z = F(pc.a).v[j];
+            if ((floatBitsToUint(z) & 0x7fffffffu) > 0x7f800000u) continue;
+            if (z > v || (z == v && j < idx)) { v = z; idx = j; }
+        }
+        float bv;
+        uint best = wg_argmax(v, idx, bv);
+        if (l == 0u) {
+            F(pc.out_data).v[wg * 2u] = bv;
+            I(pc.out_data).v[wg * 2u + 1u] = int(best);
+        }
+    } else if (m == 8u) {
+        /* Pass 2 of parallel argmax: reduce pc.count partial (val, idx) pairs. */
+        float v = -1e30; uint idx = 0u;
+        for (uint j = l; j < pc.count; j += 128u) {
+            float z = F(pc.a).v[j * 2u];
+            if ((floatBitsToUint(z) & 0x7fffffffu) > 0x7f800000u) continue;
+            uint id = uint(I(pc.a).v[j * 2u + 1u]);
+            if (z > v || (z == v && id < idx)) { v = z; idx = id; }
+        }
+        float bv;
+        uint best = wg_argmax(v, idx, bv);
+        if (l == 0u) I(pc.out_data).v[0] = int(best);
+    } else if (m == 6u) {
+        uint base = gl_WorkGroupID.x * pc.dim;
+        float dot = 0.0;
+        for (uint j = l; j < pc.dim; j += 128u) dot += F(pc.out_data).v[base + j] * F(pc.a).v[j];
+        float coeff = pc.scale * wg_sum(dot);
+        for (uint j = l; j < pc.dim; j += 128u) F(pc.out_data).v[base + j] -= coeff * F(pc.a).v[j];
+    }
+}

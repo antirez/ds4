@@ -803,7 +803,9 @@ int main(int argc, char **argv) {
         .mtp_path = mtp_path,
         .dspark = mtp_path != NULL,
 #endif
-#ifdef __APPLE__
+#if defined(DS4_VULKAN_BUILD)
+        .backend = DS4_BACKEND_VULKAN,
+#elif defined(__APPLE__)
         .backend = DS4_BACKEND_METAL,
 #else
         .backend = DS4_BACKEND_CUDA,

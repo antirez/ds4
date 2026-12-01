@@ -1,0 +1,233 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+/* Fused GDN front for decode (conv + SiLU + L2 Q/K norm + alpha/beta GEMV +
+ * gate prep) in a SINGLE dispatch! Replaces 4 dispatches & 3 barriers per GDN
+ * layer (36 layers = 108 fewer dispatches/barriers per decode token).
+ * Grid: (hk + hv, 1, 1) where WG 0..hk-1 do conv+norm on Q/K/V slices of head h
+ * and WG hk..hk+hv-1 do alpha+beta GEMV+gate prep for v-head h!
+ * Wait: V has hv*D channels, Q has hk*D, K has hk*D. Even simpler:
+ * Grid: (max(hk, hv), 1, 1), 128 threads = 1 head_dim (128):
+ * - WG h < hk: does conv+SiLU on Q[h] and K[h] + L2 norm on Q[h], K[h]
+ * - WG h < hv: does conv+SiLU on V[h] + alpha[h] dot + beta[h] dot + softplus/exp/sigmoid!
+ * That covers 100% of Q, K, V, ga, gb in ONE single dispatch of max(hk, hv)=48 workgroups! */
+layout(local_size_x = 128) in;
+
+layout(constant_id = 0) const uint WEIGHT_TYPE = 99u;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U32V4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer H4 { f16vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer H { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16 { uint16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer I8V4 { i8vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer B { uint8_t v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t qkv, state, mixed, ga, gb;
+    uint64_t conv_w, alpha_w, beta_w, ssm_a, dt_bias;
+    uint64_t snap, snap2;
+    uint tokens, hk, hv, dim, kernel, in_dim, weight_type, row_bytes;
+    uint snap_tok, snap2_tok;
+} pc;
+
+shared float ssum[4][4];
+
+vec2 wg_sum2(float v0, float v1, uint slot, bool need_post_barrier) {
+    float r0 = subgroupAdd(v0);
+    float r1 = subgroupAdd(v1);
+    if (gl_SubgroupInvocationID == 0u) {
+        ssum[slot + 0u][gl_SubgroupID] = r0;
+        ssum[slot + 1u][gl_SubgroupID] = r1;
+    }
+    barrier();
+    vec2 tot = vec2(ssum[slot + 0u][0] + ssum[slot + 0u][1] + ssum[slot + 0u][2] + ssum[slot + 0u][3],
+                    ssum[slot + 1u][0] + ssum[slot + 1u][1] + ssum[slot + 1u][2] + ssum[slot + 1u][3]);
+    if (need_post_barrier) barrier();
+    return tot;
+}
+
+float sigmoid(float v) { return 1.0 / (1.0 + exp(-v)); }
+
+float conv_step(uint c, uint t, uint C, uint K) {
+    F x = F(pc.qkv), h = F(pc.state), w = F(pc.conv_w);
+    float raw = x.v[t * C + c];
+    if (K == 4u) {
+        vec4 wv = ((pc.conv_w & 15ul) == 0ul)
+            ? V4(pc.conv_w + uint64_t(c) * 16ul).v[0]
+            : vec4(w.v[c * 4u + 0u], w.v[c * 4u + 1u], w.v[c * 4u + 2u], w.v[c * 4u + 3u]);
+        float h0 = h.v[0u * C + c];
+        float h1 = h.v[1u * C + c];
+        float h2 = h.v[2u * C + c];
+        float acc = wv.x * h0 + wv.y * h1 + wv.z * h2 + wv.w * raw;
+        h.v[0u * C + c] = h1;
+        h.v[1u * C + c] = h2;
+        h.v[2u * C + c] = raw;
+        if (pc.snap != 0ul && t == pc.snap_tok) {
+            F sn = F(pc.snap);
+            sn.v[0u * C + c] = h1; sn.v[1u * C + c] = h2; sn.v[2u * C + c] = raw;
+        }
+        if (pc.snap2 != 0ul && t == pc.snap2_tok) {
+            F sn = F(pc.snap2);
+            sn.v[0u * C + c] = h1; sn.v[1u * C + c] = h2; sn.v[2u * C + c] = raw;
+        }
+        return acc * sigmoid(acc);
+    }
+    float acc = w.v[c * K + K - 1u] * raw;
+    for (uint k = 0u; k + 1u < K; k++) acc += w.v[c * K + k] * h.v[k * C + c];
+    for (uint k = 0u; k + 2u < K; k++) h.v[k * C + c] = h.v[(k + 1u) * C + c];
+    h.v[(K - 2u) * C + c] = raw;
+    if (pc.snap != 0ul && t == pc.snap_tok)
+        for (uint k = 0u; k + 1u < K; k++) F(pc.snap).v[k * C + c] = h.v[k * C + c];
+    if (pc.snap2 != 0ul && t == pc.snap2_tok)
+        for (uint k = 0u; k + 1u < K; k++) F(pc.snap2).v[k * C + c] = h.v[k * C + c];
+    return acc * sigmoid(acc);
+}
+
+vec2 dot_pair(uint64_t wa, uint64_t wb, uint64_t xbase, uint in_dim, uint tid, bool need_post_barrier) {
+    uint type = WEIGHT_TYPE == 99u ? pc.weight_type : WEIGHT_TYPE;
+    float aa = 0.0, ab = 0.0;
+    if (type == 0u) {
+        if (((in_dim & 3u) == 0u) && (((xbase | wa | wb) & 15ul) == 0ul)) {
+            V4 x4 = V4(xbase), a4 = V4(wa), b4 = V4(wb);
+            uint n4 = in_dim >> 2u;
+            for (uint i = tid; i < n4; i += 128u) {
+                vec4 xv = x4.v[i];
+                aa += dot(a4.v[i], xv);
+                ab += dot(b4.v[i], xv);
+            }
+        } else {
+            F a = F(wa), b = F(wb), x = F(xbase);
+            for (uint i = tid; i < in_dim; i += 128u) {
+                float xv = x.v[i];
+                aa += a.v[i] * xv;
+                ab += b.v[i] * xv;
+            }
+        }
+    } else if (type == 1u) {
+        if (((in_dim & 3u) == 0u) && ((xbase & 15ul) == 0ul) && (((wa | wb) & 7ul) == 0ul)) {
+            V4 x4 = V4(xbase); H4 a4 = H4(wa), b4 = H4(wb);
+            uint n4 = in_dim >> 2u;
+            for (uint i = tid; i < n4; i += 128u) {
+                vec4 xv = x4.v[i];
+                aa += dot(vec4(a4.v[i]), xv);
+                ab += dot(vec4(b4.v[i]), xv);
+            }
+        } else {
+            H a = H(wa), b = H(wb); F x = F(xbase);
+            for (uint i = tid; i < in_dim; i += 128u) {
+                float xv = x.v[i];
+                aa += float(a.v[i]) * xv;
+                ab += float(b.v[i]) * xv;
+            }
+        }
+    } else if (type == 8u) {
+        uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+        uint ix = lane >> 2u, il = lane & 3u;
+        uint nb = in_dim >> 5u;
+        V4 x4 = V4(xbase);
+        uint ib0 = sg * 8u + ix;
+        uint64_t qoff = 2ul + uint64_t(8u * il);
+        uint64_t b0 = uint64_t(ib0) * 34ul;
+        uint64_t ba = wa + b0, bb = wb + b0;
+        uint xi = ib0 * 8u + il * 2u;
+        for (uint ib = ib0; ib < nb; ib += 32u) {
+            vec4 xa = x4.v[xi];
+            vec4 xb = x4.v[xi + 1u];
+            float16_t da = H(ba).v[0], db = H(bb).v[0];
+            I8V4 qa = I8V4(ba + qoff);
+            I8V4 qb = I8V4(bb + qoff);
+            i8vec4 qa0 = qa.v[0], qa1 = qa.v[1];
+            i8vec4 qb0 = qb.v[0], qb1 = qb.v[1];
+            ba += 1088ul;
+            bb += 1088ul;
+            xi += 256u;
+            aa += float(da) * (dot(vec4(qa0), xa) + dot(vec4(qa1), xb));
+            ab += float(db) * (dot(vec4(qb0), xa) + dot(vec4(qb1), xb));
+        }
+    } else if (type == 30u) {
+        U16 a = U16(wa), b = U16(wb); F x = F(xbase);
+        for (uint i = tid; i < in_dim; i += 128u) {
+            float xv = x.v[i];
+            aa += uintBitsToFloat(uint(a.v[i]) << 16u) * xv;
+            ab += uintBitsToFloat(uint(b.v[i]) << 16u) * xv;
+        }
+    } else {
+        F x = F(xbase);
+        for (uint i = tid; i < in_dim; i += 128u) {
+            uint64_t bo = uint64_t(i >> 5u) * 18ul;
+            uint j = i & 31u;
+            uint sh = j < 16u ? 0u : 4u;
+            float xv = x.v[i];
+            uint64_t ba = wa + bo, bb = wb + bo;
+            aa += float(H(ba).v[0]) * float(int((uint(B(ba + 2ul).v[j & 15u]) >> sh) & 15u) - 8) * xv;
+            ab += float(H(bb).v[0]) * float(int((uint(B(bb + 2ul).v[j & 15u]) >> sh) & 15u) - 8) * xv;
+        }
+    }
+    return wg_sum2(aa, ab, 2u, need_post_barrier);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint wg = gl_WorkGroupID.x;
+    uint D = pc.dim, kd = pc.hk * D, C = (2u * pc.hk + pc.hv) * D, K = pc.kernel;
+    F qkv = F(pc.qkv);
+    bool multi_tok = pc.tokens > 1u;
+
+    if (wg < pc.hk) {
+        uint h = wg;
+        for (uint t = 0u; t < pc.tokens; t++) {
+            if (D == 128u) {
+                float q_val = conv_step(h * D + tid, t, C, K);
+                float k_val = conv_step(kd + h * D + tid, t, C, K);
+                vec2 ss = wg_sum2(q_val * q_val, k_val * k_val, 0u, multi_tok);
+                float qscale = inversesqrt(ss.x + 1e-6) * inversesqrt(128.0);
+                float kscale = inversesqrt(ss.y + 1e-6);
+                qkv.v[t * C + h * D + tid] = q_val * qscale;
+                qkv.v[t * C + kd + h * D + tid] = k_val * kscale;
+            } else {
+                float sq = 0.0, sk = 0.0;
+                for (uint d = tid; d < D; d += 128u) {
+                    float q_val = conv_step(h * D + d, t, C, K);
+                    float k_val = conv_step(kd + h * D + d, t, C, K);
+                    qkv.v[t * C + h * D + d] = q_val;
+                    qkv.v[t * C + kd + h * D + d] = k_val;
+                    sq += q_val * q_val;
+                    sk += k_val * k_val;
+                }
+                vec2 ss = wg_sum2(sq, sk, 0u, multi_tok);
+                float qscale = inversesqrt(ss.x + 1e-6) * inversesqrt(float(D));
+                float kscale = inversesqrt(ss.y + 1e-6);
+                for (uint d = tid; d < D; d += 128u) {
+                    qkv.v[t * C + h * D + d] *= qscale;
+                    qkv.v[t * C + kd + h * D + d] *= kscale;
+                }
+            }
+        }
+    } else {
+        uint h = wg - pc.hk;
+        if (h >= pc.hv) return;
+        for (uint t = 0u; t < pc.tokens; t++) {
+            for (uint d = tid; d < D; d += 128u) {
+                qkv.v[t * C + 2u * kd + h * D + d] = conv_step(2u * kd + h * D + d, t, C, K);
+            }
+            uint64_t xbase = pc.mixed + uint64_t(t) * uint64_t(pc.in_dim) * 4ul;
+            uint64_t roff = uint64_t(h) * uint64_t(pc.row_bytes);
+            vec2 ab = dot_pair(pc.alpha_w + roff, pc.beta_w + roff, xbase, pc.in_dim, tid, multi_tok);
+            if (tid == 0u) {
+                float v = ab.x + F(pc.dt_bias).v[h];
+                float sp = v > 20.0 ? v : log(1.0 + exp(v));
+                F(pc.ga).v[t * pc.hv + h] = exp(F(pc.ssm_a).v[h] * sp);
+                F(pc.gb).v[t * pc.hv + h] = sigmoid(ab.y);
+            }
+        }
+    }
+}

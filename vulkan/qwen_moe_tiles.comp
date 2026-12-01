@@ -1,0 +1,61 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "float16.glsl"
+#include "qwen_moe_common.glsl"
+layout(constant_id=0) const uint WEIGHT_TYPE=16u;
+layout(constant_id=1) const uint DOWN=0u;
+layout(constant_id=2) const uint SHARED_TYPE=8u;
+
+/* Expert-grouped token tiles reuse dequantized weights across eight rows. */
+layout(local_size_x=128) in;
+shared vec2 sums[8][128];
+void main() {
+    uint lane=gl_LocalInvocationID.x,row=gl_WorkGroupID.x,start=gl_WorkGroupID.y*8u;
+    uint expert=pc.expert;
+    if(pc.work!=0ul) {
+        uint tile=gl_WorkGroupID.y+gl_WorkGroupID.z*65535u;
+        if(tile>=uint(I32Ref(pc.work).v[3])) return;
+        expert=uint(I32Ref(pc.work).v[4u+tile*2u]);
+        start=uint(I32Ref(pc.work).v[5u+tile*2u]);
+    }
+    uint count=min(uint(max(I32Ref(pc.counts).v[expert],0)),pc.list_cap);
+    uint tile_tokens=min(count-start,8u);
+    uint64_t input_addr[8],output_addr[8];
+    bool valid[8];
+    vec2 acc[8];
+    for(uint j=0u;j<tile_tokens;j++) {
+        uint pair=uint(I32Ref(pc.lists).v[expert*pc.list_cap+start+j]);
+        uint t=pair/pc.n_slots,s=pair%pc.n_slots;
+        valid[j]=t<pc.tokens;
+        uint64_t p=uint64_t(t)*pc.n_out+s;
+        input_addr[j]=pc.x+(DOWN!=0u?p:uint64_t(t))*pc.in_dim*4ul;
+        output_addr[j]=pc.y+(p*pc.out_dim+row)*4ul;
+        acc[j]=vec2(0.0);
+    }
+    uint64_t offset=(uint64_t(pc.grouped>=3u?0u:expert)*pc.out_dim+row)*pc.row_bytes;
+    for(uint i=lane;i<pc.in_dim;i+=128u) {
+        float g=weight(pc.gate+offset,WEIGHT_TYPE,i);
+        if(pc.grouped!=3u) g=half_rte(g);
+        float u=DOWN!=0u?0.0:weight(pc.up+offset,WEIGHT_TYPE,i);
+        if(pc.grouped!=3u) u=half_rte(u);
+        for(uint j=0u;j<tile_tokens;j++) if(valid[j]) {
+            float x=F32Ref(input_addr[j]).v[i];
+            if(pc.grouped!=3u) x=half_rte(x);
+            acc[j]+=vec2(g,u)*x;
+        }
+    }
+    for(uint j=0u;j<tile_tokens;j++) sums[j][lane]=acc[j];
+    barrier();
+    for(uint n=64u;n>0u;n>>=1) {
+        if(lane<n) for(uint j=0u;j<tile_tokens;j++) sums[j][lane]+=sums[j][lane+n];
+        barrier();
+    }
+    if(lane==0u) for(uint j=0u;j<tile_tokens;j++) if(valid[j]) {
+        vec2 v=sums[j][0];
+        F32Ref(output_addr[j]).v[0]=DOWN!=0u?v.x:(v.x/(1.0+exp(-v.x)))*v.y;
+    }
+}

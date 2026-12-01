@@ -1,0 +1,103 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 128) in;
+
+layout(constant_id = 0) const uint EMB_PASS = 1u; /* 1: [emb|0] rows, 0: [0|hidden] rows */
+layout(constant_id = 1) const uint R_BATCH  = 1u; /* 1..4 active rows per WG */
+layout(constant_id = 2) const uint UNUSED2  = 0u;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Ref { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4Ref { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16Ref { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Ref { uint16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer I8V4Ref { i8vec4 v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t w, x, y;
+    uint n_embd, n_hc, n_tokens, row_bytes;
+} pc;
+
+/* Sparse-half Q8_0 MTP EH projection:
+ * Walks only the active E-wide half of each staged [T][hc+1][2E] row while
+ * verifying finite scales across the skipped zero half.
+ * 128 threads (4 subgroups), 8 lanes/row -> 16 output rows/WG, 0 B shared mem. */
+void main() {
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint r_in_sg = lane >> 3u;
+    uint k_lane = lane & 7u;
+    uint row = (gl_WorkGroupID.x * 4u + sg) * 4u + r_in_sg;
+    if (row >= pc.n_embd) return;
+
+    uint nb_half = pc.n_embd >> 5u;
+    uint k_blk0 = (EMB_PASS != 0u) ? 0u : nb_half;
+    uint k_elem0 = (EMB_PASS != 0u) ? 0u : pc.n_embd;
+    uint stride_rows = pc.n_hc + 1u;
+    uint64_t x_row_bytes = uint64_t(pc.n_embd) * 8ul; /* 2 * n_embd * 4 */
+
+    uint out_row[4];
+    uint64_t xptr[4];
+    float acc[4];
+    for (uint r = 0u; r < R_BATCH; r++) {
+        out_row[r] = (EMB_PASS != 0u)
+            ? (r * stride_rows)
+            : (gl_WorkGroupID.y * stride_rows + 1u + r);
+        xptr[r] = pc.x + uint64_t(out_row[r]) * x_row_bytes
+                + (uint64_t(k_elem0) + uint64_t(k_lane) * 32ul) * 4ul;
+        acc[r] = 0.0;
+    }
+
+    uint64_t w_row = pc.w + uint64_t(row) * uint64_t(pc.row_bytes);
+    uint64_t w_act = w_row + uint64_t(k_blk0 + k_lane) * 34ul;
+
+    for (uint b = k_lane; b < nb_half; b += 8u) {
+        float d = float(F16Ref(w_act).v[0]);
+        I8V4Ref qr = I8V4Ref(w_act + 2ul);
+        vec4 q0 = vec4(qr.v[0]) * d, q1 = vec4(qr.v[1]) * d;
+        vec4 q2 = vec4(qr.v[2]) * d, q3 = vec4(qr.v[3]) * d;
+        vec4 q4 = vec4(qr.v[4]) * d, q5 = vec4(qr.v[5]) * d;
+        vec4 q6 = vec4(qr.v[6]) * d, q7 = vec4(qr.v[7]) * d;
+        w_act += 272ul;
+        for (uint r = 0u; r < R_BATCH; r++) {
+            V4Ref xr = V4Ref(xptr[r]);
+            xptr[r] += 1024ul; /* 8 * 32 * 4 */
+            float s0 = dot(q0, xr.v[0]) + dot(q1, xr.v[1]) + dot(q2, xr.v[2]) + dot(q3, xr.v[3]);
+            float s1 = dot(q4, xr.v[4]) + dot(q5, xr.v[5]) + dot(q6, xr.v[6]) + dot(q7, xr.v[7]);
+            acc[r] += s0 + s1;
+        }
+    }
+
+    /* Check scales in the zero half so Inf/NaN * 0 preserves NaN classification. */
+    uint nonfinite = 0u;
+    uint64_t w_zero = w_row + uint64_t(((EMB_PASS != 0u) ? nb_half : 0u) + k_lane) * 34ul;
+    for (uint b = k_lane; b < nb_half; b += 8u) {
+        uint bits = uint(U16Ref(w_zero).v[0]);
+        nonfinite |= uint((bits & 0x7c00u) == 0x7c00u);
+        w_zero += 272ul;
+    }
+
+    for (uint r = 0u; r < R_BATCH; r++) {
+        acc[r] += subgroupShuffleXor(acc[r], 1u);
+        acc[r] += subgroupShuffleXor(acc[r], 2u);
+        acc[r] += subgroupShuffleXor(acc[r], 4u);
+    }
+    nonfinite |= subgroupShuffleXor(nonfinite, 1u);
+    nonfinite |= subgroupShuffleXor(nonfinite, 2u);
+    nonfinite |= subgroupShuffleXor(nonfinite, 4u);
+
+    if (k_lane == 0u) {
+        float nan_val = uintBitsToFloat(0x7fc00000u);
+        for (uint r = 0u; r < R_BATCH; r++) {
+            uint64_t dst = pc.y + (uint64_t(out_row[r]) * uint64_t(pc.n_embd) + uint64_t(row)) * 4ul;
+            F32Ref(dst).v[0] = (nonfinite != 0u) ? nan_val : acc[r];
+        }
+    }
+}

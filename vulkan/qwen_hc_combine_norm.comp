@@ -1,0 +1,194 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+/* Fused hc_combine_norm: next_R = R + wgt(old_inj) * blk, xn = rmsnorm(next_R) * gamma,
+ * and new inject partials in ONE single dispatch (replaces copy + combine + norm + inj).
+ * Vectorized with vec4 / f16vec4 loads for aligned E (e.g. 2560). */
+layout(local_size_x = 128) in;
+
+layout(constant_id = 0) const uint WEIGHT_TYPE = 99u;
+layout(constant_id = 1) const uint NINJ_C = 99u;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer H { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer H4 { f16vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer B { uint8_t v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t next_r, r, blk, old_inj, xn, inj_part, gamma, w_inject;
+    uint tokens, embd, hc, ninj, type, row_bytes;
+    float eps;
+} pc;
+
+shared float ssum[5][4];
+shared float s_wgt;
+
+float sigmoid(float v) { return 1.0 / (1.0 + exp(-v)); }
+
+float weight_elem(uint row, uint i) {
+    uint wtype = WEIGHT_TYPE == 99u ? pc.type : WEIGHT_TYPE;
+    uint64_t p = pc.w_inject + uint64_t(row) * uint64_t(pc.row_bytes);
+    if (wtype == 0u) return F(p).v[i];
+    if (wtype == 1u) return float(H(p).v[i]);
+    uint64_t b = p + uint64_t(i >> 5u) * 34ul;
+    return float(H(b).v[0]) * float(int8_t(B(b + 2ul).v[i & 31u]));
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint E = pc.embd, dim = E * pc.hc;
+    uint ninj = NINJ_C == 99u ? pc.ninj : NINJ_C;
+    uint wtype = WEIGHT_TYPE == 99u ? pc.type : WEIGHT_TYPE;
+    uint s = ninj != 0u ? (gl_WorkGroupID.x >> 3u) : gl_WorkGroupID.x;
+    uint chunk = ninj != 0u ? (gl_WorkGroupID.x & 7u) : 0u;
+    uint t = gl_WorkGroupID.y;
+
+    if (sg == 0u) {
+        uint n_inj = pc.hc * 8u;
+        uint64_t ibase = uint64_t(t) * uint64_t(n_inj);
+        float a = 0.0;
+        for (uint i = lane; i < n_inj; i += 32u) {
+            a += F(pc.old_inj + ((ibase + uint64_t(i)) * uint64_t(pc.hc) + uint64_t(s)) * 4ul).v[0];
+        }
+        a = subgroupAdd(a);
+        if (lane == 0u) s_wgt = 2.0 * sigmoid(a / float(pc.hc));
+    }
+    barrier();
+    float w = s_wgt;
+
+    uint64_t off = (uint64_t(t) * uint64_t(dim) + uint64_t(s) * uint64_t(E)) * 4ul;
+    uint64_t r_addr = pc.r + off;
+    uint64_t nr_addr = pc.next_r + off;
+    uint64_t blk_addr = pc.blk + uint64_t(t) * uint64_t(E) * 4ul;
+    uint64_t xn_addr = pc.xn + off;
+    uint64_t g_addr = pc.gamma + uint64_t(s * E) * 4ul;
+    bool vec_ok = ((E & 3u) == 0u) && (((r_addr | nr_addr | blk_addr | xn_addr | g_addr) & 15ul) == 0ul);
+
+    uint per = (E + 7u) >> 3u;
+    uint i0 = chunk * per, i1 = min(E, i0 + per);
+    bool fast_f16 = vec_ok && ninj != 0u && wtype == 1u && ((i0 & 3u) == 0u) && ((i1 & 3u) == 0u) &&
+                    (((pc.w_inject | uint64_t(pc.row_bytes)) & 7ul) == 0ul);
+    uint s4 = i0 >> 2u, e4 = i1 >> 2u;
+    bool cache_chunk = fast_f16 && s4 < e4 && (e4 - s4) <= 128u;
+    vec4 my_rv = vec4(0.0);
+
+    float ss = 0.0;
+    if (cache_chunk) {
+        V4 r4 = V4(r_addr), b4 = V4(blk_addr);
+        uint E4 = E >> 2u;
+        for (uint k = tid; k < E4; k += 128u) {
+            uint idx = s4 + k;
+            if (idx >= E4) idx -= E4;
+            vec4 v = r4.v[idx] + w * b4.v[idx];
+            if (k == tid) my_rv = v;
+            ss += dot(v, v);
+        }
+    } else if (vec_ok) {
+        V4 r4 = V4(r_addr), b4 = V4(blk_addr);
+        uint E4 = E >> 2u;
+        for (uint i = tid; i < E4; i += 128u) {
+            vec4 v = r4.v[i] + w * b4.v[i];
+            ss += dot(v, v);
+        }
+    } else {
+        F r = F(r_addr), blk = F(blk_addr);
+        for (uint i = tid; i < E; i += 128u) {
+            float v = r.v[i] + w * blk.v[i];
+            ss += v * v;
+        }
+    }
+    float rs = subgroupAdd(ss);
+    if (lane == 0u) ssum[0][sg] = rs;
+    barrier();
+    float tot_ss = ssum[0][0] + ssum[0][1] + ssum[0][2] + ssum[0][3];
+    float inv = inversesqrt(tot_ss / float(E) + pc.eps);
+
+    if (ninj == 0u) {
+        if (vec_ok) {
+            V4 r4 = V4(r_addr), nr4 = V4(nr_addr), b4 = V4(blk_addr), x4 = V4(xn_addr), g4 = V4(g_addr);
+            uint E4 = E >> 2u;
+            for (uint i = tid; i < E4; i += 128u) {
+                vec4 rv = r4.v[i] + w * b4.v[i];
+                nr4.v[i] = rv;
+                x4.v[i] = rv * inv * g4.v[i];
+            }
+        } else {
+            F r = F(r_addr), nr = F(nr_addr), blk = F(blk_addr), xn = F(xn_addr), gamma = F(g_addr);
+            for (uint i = tid; i < E; i += 128u) {
+                float rv = r.v[i] + w * blk.v[i];
+                nr.v[i] = rv;
+                xn.v[i] = rv * inv * gamma.v[i];
+            }
+        }
+        return;
+    }
+
+    float acc[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    uint base_col = s * E;
+    if (cache_chunk) {
+        uint idx = s4 + tid;
+        if (idx < e4) {
+            V4 nr4 = V4(nr_addr), x4 = V4(xn_addr), g4 = V4(g_addr);
+            nr4.v[idx] = my_rv;
+            vec4 v = my_rv * inv * g4.v[idx];
+            x4.v[idx] = v;
+            uint bc4 = base_col >> 2u;
+            for (uint j = 0u; j < ninj; j++) {
+                vec4 wv = vec4(H4(pc.w_inject + uint64_t(j) * uint64_t(pc.row_bytes)).v[bc4 + idx]);
+                acc[j] = dot(wv, v);
+            }
+        }
+    } else if (fast_f16) {
+        V4 r4 = V4(r_addr), nr4 = V4(nr_addr), b4 = V4(blk_addr), x4 = V4(xn_addr), g4 = V4(g_addr);
+        uint bc4 = base_col >> 2u;
+        for (uint i = s4 + tid; i < e4; i += 128u) {
+            vec4 rv = r4.v[i] + w * b4.v[i];
+            nr4.v[i] = rv;
+            vec4 v = rv * inv * g4.v[i];
+            x4.v[i] = v;
+            for (uint j = 0u; j < ninj; j++) {
+                vec4 wv = vec4(H4(pc.w_inject + uint64_t(j) * uint64_t(pc.row_bytes)).v[bc4 + i]);
+                acc[j] += dot(wv, v);
+            }
+        }
+    } else {
+        F r = F(r_addr), nr = F(nr_addr), blk = F(blk_addr), xn = F(xn_addr), gamma = F(g_addr);
+        for (uint i = i0 + tid; i < i1; i += 128u) {
+            float rv = r.v[i] + w * blk.v[i];
+            nr.v[i] = rv;
+            float v = rv * inv * gamma.v[i];
+            xn.v[i] = v;
+            if (wtype == 1u) {
+                for (uint j = 0u; j < ninj; j++) {
+                    acc[j] += float(H(pc.w_inject + uint64_t(j) * uint64_t(pc.row_bytes)).v[base_col + i]) * v;
+                }
+            } else if (wtype == 0u) {
+                for (uint j = 0u; j < ninj; j++) {
+                    acc[j] += F(pc.w_inject + uint64_t(j) * uint64_t(pc.row_bytes)).v[base_col + i] * v;
+                }
+            } else {
+                for (uint j = 0u; j < ninj; j++) {
+                    acc[j] += weight_elem(j, base_col + i) * v;
+                }
+            }
+        }
+    }
+    for (uint j = 0u; j < ninj; j++) {
+        float red = subgroupAdd(acc[j]);
+        if (lane == 0u) ssum[1u + j][sg] = red;
+    }
+    barrier();
+    if (tid < ninj) {
+        float tot = ssum[1u + tid][0] + ssum[1u + tid][1] + ssum[1u + tid][2] + ssum[1u + tid][3];
+        uint64_t ioff = (((uint64_t(t) * uint64_t(pc.hc) + uint64_t(s)) * 8ul + uint64_t(chunk)) * uint64_t(ninj) + uint64_t(tid)) * 4ul;
+        F(pc.inj_part + ioff).v[0] = tot;
+    }
+}
