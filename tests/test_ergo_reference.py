@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Build a small four-layer Ergo and evaluate its GGUF with the HF Ergo model.
+
+This tests the real converter plus rotary/local attention, global attention,
+expert normalization, residual gates, byte fallback, and cached decoding
+without a production checkpoint. The independent oracle uses gguf-py's
+dequantizer and Transformers' eager CPU model.
+"""
+
+import argparse
+import json
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import numpy as np
+
+TOOLS = Path(__file__).resolve().parents[1] / "gguf-tools"
+sys.path.insert(0, str(TOOLS))
+from ergo_quantize import layout
+
+
+def fixture(root):
+    from tokenizers import Tokenizer, AddedToken, models, normalizers, decoders
+
+    root.mkdir(parents=True, exist_ok=True)
+    specials = [
+        "<pad>",
+        "<eos>",
+        "<bos>",
+        "<unk>",
+        "<ctrl0>",
+        "<ctrl1>",
+        "<ctrl2>",
+        "<ctrl3>",
+        "<ctrl4>",
+        "<ctrl100>",
+    ]
+    tokens = (
+        specials
+        + [f"<0x{i:02X}>" for i in range(256)]
+        + list("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789▁.,!?")
+        + ["ab", "▁ab"]
+    )
+    tok = Tokenizer(
+        models.BPE(
+            vocab=dict(zip(tokens, range(len(tokens)))),
+            merges=[("a", "b"), ("▁", "ab")],
+            unk_token="<unk>",
+            byte_fallback=True,
+        )
+    )
+    tok.normalizer = normalizers.Replace(" ", "▁")
+    tok.decoder = decoders.Sequence(
+        [decoders.Replace("▁", " "), decoders.ByteFallback(), decoders.Fuse()]
+    )
+    tok.add_special_tokens([AddedToken(s, special=True, normalized=False) for s in specials])
+    tok.save(str(root / "tokenizer.json"))
+    (root / "chat_template.jinja").write_text("{{ messages }}")
+    c = dict(
+        model_type="ergo",
+        architectures=["ErgoForCausalLM"],
+        hidden_size=256,
+        head_dim=32,
+        num_attention_heads=8,
+        num_key_value_heads=2,
+        num_hidden_layers=4,
+        num_dense_blocks=1,
+        num_experts=6,
+        num_experts_per_tok=2,
+        first_dense_intermediate_size=512,
+        intermediate_size=256,
+        moe_intermediate_size=256,
+        shared_intermediate_size=512,
+        moe_latent_size=0,
+        moe_expert_output_rms_norm=True,
+        moe_routing_method="sigmoid_topk",
+        global_attention_scale=None,
+        global_attention_every_n_layers=4,
+        local_attention_window=4,
+        moe_routed_scaling_factor=2.82842712474619,
+        max_position_embeddings=512,
+        rope_theta=1000000.0,
+        rms_norm_eps=1e-12,
+        vocab_size=len(tokens),
+        bos_token_id=2,
+        eos_token_id=1,
+        pad_token_id=0,
+        tie_word_embeddings=False,
+        quantization_config={"quant_method": "mxfp4"},
+    )
+    (root / "config.json").write_text(json.dumps(c))
+    groups = {}
+    rng = np.random.default_rng(20261201)
+    for t in layout(c):
+        name = t.source
+        shard = int(name.split(".")[1]) + 2 if name.startswith("layers.") else 1
+        g = groups.setdefault(shard, {})
+        if t.is_expert:
+            width, rows, n = t.shape
+            g[name] = ("U8", rng.integers(0, 256, (n, rows, width // 2), dtype=np.uint8))
+            g[name + "_scale"] = (
+                "U8",
+                rng.integers(120, 124, (n, rows, width // 32), dtype=np.uint8),
+            )
+        else:
+            shape = t.shape if t.transform else tuple(reversed(t.shape))
+            a = rng.standard_normal(shape, dtype=np.float32)
+            if "norm" in name:
+                a = 1 + 0.1 * a
+            elif "residual" not in name:
+                a *= 0.04
+            if t.qtype == 30:
+                bits = a.view(np.uint32)
+                a = ((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16).astype("<u2")
+            g[name] = ("BF16" if t.qtype == 30 else "F32", a)
+    index = {}
+    for i, group in groups.items():
+        name = f"model-{i:05d}-of-00005.safetensors"
+        offset = 0
+        hdr = {}
+        for k, (dtype, a) in group.items():
+            hdr[k] = dict(
+                dtype=dtype, shape=list(a.shape), data_offsets=[offset, offset + a.nbytes]
+            )
+            offset += a.nbytes
+            index[k] = name
+        h = json.dumps(hdr).encode()
+        h += b" " * ((-len(h)) % 8)
+        with (root / name).open("wb") as f:
+            f.write(struct.pack("<Q", len(h)))
+            f.write(h)
+            for _, a in group.values():
+                f.write(a.tobytes())
+    (root / "model.safetensors.index.json").write_text(json.dumps({"weight_map": index}))
+    (root / "corpus.txt").write_text(
+        "ab test data for the experts! More words, more routes. abcdefghijklmnopqrstuvwxyz."
+    )
+    with (root / "prompt.txt").open("w") as f:
+        f.write("ab ab xyz!?")
+    subprocess.run(
+        [
+            sys.executable,
+            str(TOOLS / "ergo_calibrate.py"),
+            str(root),
+            str(root / "corpus.txt"),
+            str(root / "cal"),
+            "--device",
+            "cpu",
+            "--tokens",
+            "64",
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            sys.executable,
+            str(TOOLS / "ergo_quantize.py"),
+            str(root),
+            str(root / "cal"),
+            str(root / "model.gguf"),
+            "--threads",
+            "2",
+        ],
+        check=True,
+    )
+
+
+def oracle(root):
+    import gguf
+    import torch
+    from transformers import ErgoConfig, ErgoForCausalLM
+    from tokenizers import Tokenizer
+
+    cfg = json.loads((root / "config.json").read_text())
+    del cfg["quantization_config"]
+    cfg = ErgoConfig(**cfg)
+    cfg._attn_implementation = "eager"
+    model = ErgoForCausalLM(cfg)
+    # The release keeps the residual stream/embedding/norms F32 and projects
+    # branches in BF16. Match the parameter dtypes of the original checkpoint.
+    weights = {t.name: t for t in gguf.GGUFReader(root / "model.gguf").tensors}
+    official = model.state_dict()
+
+    def assign(key, name, transpose=False):
+        t = weights[name]
+        a = gguf.quants.dequantize(t.data, t.tensor_type)
+        v = torch.from_numpy(np.array(a, dtype=np.float32, copy=True))
+        if transpose:
+            v = v.transpose(-1, -2)
+        assert v.shape == official[key].shape, (key, v.shape, official[key].shape)
+        target = (
+            torch.bfloat16
+            if t.tensor_type
+            in (
+                gguf.GGMLQuantizationType.BF16,
+                gguf.GGMLQuantizationType.IQ2_XXS,
+                gguf.GGMLQuantizationType.Q2_K,
+            )
+            else torch.float32
+        )
+        if key.endswith("gate.linear.weight"):
+            target = torch.float32
+        official[key] = v.to(target)
+
+    assign("model.embed_tokens.weight", "token_embd.weight")
+    assign("lm_head.weight", "output.weight")
+    assign("model.norm.weight", "output_norm.weight")
+    for i in range(cfg.num_hidden_layers):
+
+        def layer(dest, src, transpose=False):
+            assign(f"model.layers.{i}.{dest}", f"blk.{i}.{src}.weight", transpose)
+
+        for dest, src in (
+            ("input_layernorm.weight", "attn_norm"),
+            ("post_attention_layernorm.weight", "post_attn_norm"),
+            ("attention_residual_gate.weight", "attn_residual"),
+            ("pre_feedforward_layernorm.weight", "ffn_norm"),
+            ("post_feedforward_layernorm.weight", "post_ffn_norm"),
+            ("feedforward_residual_gate.weight", "ffn_residual"),
+            ("self_attn.qkv_proj.weight", "attn_qkv"),
+            ("self_attn.o_proj.weight", "attn_output"),
+            ("self_attn.q_norm.weight", "attn_q_norm"),
+            ("self_attn.k_norm.weight", "attn_k_norm"),
+        ):
+            layer(dest, src)
+        if i == 0:
+            layer("mlp.up_proj.weight", "ffn_up")
+            layer("mlp.down_proj.weight", "ffn_down")
+        else:
+            for dest, src in (
+                ("mlp.gate.linear.weight", "ffn_gate_inp"),
+                ("mlp.gate.e_score_correction_bias", "exp_probs_b"),
+                ("mlp.experts.post_expert_norm.weight", "ffn_exp_norm"),
+                ("mlp.shared_experts.norm.weight", "ffn_shexp_norm"),
+                ("mlp.shared_experts.up_proj.weight", "ffn_up_shexp"),
+                ("mlp.shared_experts.down_proj.weight", "ffn_down_shexp"),
+            ):
+                layer(dest, src)
+            for part in ("up", "down"):
+                layer(f"mlp.experts.{part}_proj", f"ffn_{part}_exps", True)
+    model.load_state_dict(official, assign=True)
+    model.eval()
+    tok = Tokenizer.from_file(str(root / "tokenizer.json"))
+    ids = tok.encode((root / "prompt.txt").read_text()).ids
+    with torch.inference_mode():
+        logits = model(torch.tensor([ids]), use_cache=False).logits[0].float().numpy()
+    np.save(root / "expected-logits.npy", logits)
+    logits.astype("<f4").tofile(root / "expected-logits.f32")
+    (root / "expected-ids.json").write_text(json.dumps(ids))
+    print("HF token IDs", ids, "top tokens", logits.argmax(-1))
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("mode", choices=["fixture", "oracle"])
+    p.add_argument("root", type=Path)
+    args = p.parse_args()
+    (fixture if args.mode == "fixture" else oracle)(args.root)
