@@ -13,6 +13,9 @@
 
 #include "ds4.h"
 #include "ds4_gpu.h"
+#ifdef DS4_VULKAN_BUILD
+#include "ds4_vulkan.h"
+#endif
 
 bool ds4_log_is_tty(FILE *fp) {
     (void)fp;
@@ -929,7 +932,7 @@ static void test_attn_mm_keys(uint32_t T, uint32_t pos0, bool sparse, uint32_t k
     }
     char name[96];
     snprintf(name, sizeof(name), "attn mm T=%u H=%u pos0=%u %s%s", T, H, pos0, sparse ? "sparse" : "dense", split ? " split" : "");
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(DS4_VULKAN_BUILD)
     require_ok(worst <= 4e-3 * scale, name);
 #else
     require_ok(worst <= 3e-5 * scale, name);
@@ -978,6 +981,57 @@ static void test_attn_mm_keys(uint32_t T, uint32_t pos0, bool sparse, uint32_t k
     ds4_gpu_tensor_free(gsel); ds4_gpu_tensor_free(gcnt); ds4_gpu_tensor_free(go_ref); ds4_gpu_tensor_free(go_new);
     ds4_gpu_tensor_free(partial);
 }
+
+#ifdef DS4_VULKAN_BUILD
+/* Without a caller partial buffer the split-key fallback runs rows in bounded
+ * batches; it must match one dispatch over a full caller-provided buffer. */
+static void test_attn_part_batches(uint32_t T, uint32_t pos0, bool sparse) {
+    const uint32_t H = 24, Hkv = 2, D = 256, sel_stride = 2052, cap = pos0 + T;
+    const uint64_t qn = (uint64_t)T * H * D, kvn = (uint64_t)cap * Hkv * D;
+    float *q = rand_vec(qn, 1.0f), *gate = rand_vec(qn, 2.0f);
+    _Float16 *kc = malloc(kvn * 2), *vc = malloc(kvn * 2);
+    int32_t *sel = malloc((uint64_t)T * sel_stride * 4), *cnt = malloc(T * 4);
+    require_ok(kc && vc && sel && cnt, "attention batch setup allocation");
+    for (uint64_t i = 0; i < kvn; i++) { kc[i] = (_Float16)(frand() - 0.5f); vc[i] = (_Float16)(frand() - 0.5f); }
+    for (uint32_t t = 0; t < T; t++) {
+        const uint32_t pos = pos0 + t, n = pos + 1u < sel_stride ? pos + 1u : sel_stride;
+        for (uint32_t j = 0; j < n; j++) sel[(uint64_t)t * sel_stride + j] = (int32_t)(pos - j);
+        cnt[t] = (int32_t)n;
+    }
+    ds4_gpu_tensor *gq = upload(q, qn), *ggate = upload(gate, qn);
+    ds4_gpu_tensor *gk = ds4_gpu_tensor_alloc(kvn * 2), *gv = ds4_gpu_tensor_alloc(kvn * 2);
+    ds4_gpu_tensor *gsel = ds4_gpu_tensor_alloc((uint64_t)T * sel_stride * 4), *gcnt = ds4_gpu_tensor_alloc(T * 4);
+    ds4_gpu_tensor *go_one = upload(NULL, qn), *go_batched = upload(NULL, qn);
+    ds4_gpu_tensor *partial = ds4_gpu_tensor_alloc(ds4_gpu_qwen4_attn_part_floats(T, H, D) * 4);
+    require_ok(gk && gv && gsel && gcnt && partial && ds4_gpu_tensor_write(gk, 0, kc, kvn * 2) &&
+               ds4_gpu_tensor_write(gv, 0, vc, kvn * 2) &&
+               ds4_gpu_tensor_write(gsel, 0, sel, (uint64_t)T * sel_stride * 4) &&
+               ds4_gpu_tensor_write(gcnt, 0, cnt, T * 4), "attention batch setup");
+    setenv("DS4_QWEN4_NO_ATTN_MM", "1", 1);
+    require_ok(ds4_gpu_qwen4_attn_decode_tensor(go_one, gq, ggate, gk, gv, gsel, gcnt, partial, T, H, Hkv, D,
+                                                pos0, sparse, sel_stride, 0.0625f), "attention one dispatch");
+    require_ok(ds4_gpu_qwen4_attn_decode_tensor(go_batched, gq, ggate, gk, gv, gsel, gcnt, NULL, T, H, Hkv, D,
+                                                pos0, sparse, sel_stride, 0.0625f), "attention row batches");
+    unsetenv("DS4_QWEN4_NO_ATTN_MM");
+    float *one = download(go_one, qn), *batched = download(go_batched, qn);
+    double worst = 0.0, scale = 0.0;
+    for (uint64_t i = 0; i < qn; i++) {
+        require_ok(isfinite(one[i]) && isfinite(batched[i]), "finite batched attention output");
+        worst = fmax(worst, fabs((double)batched[i] - one[i]));
+        scale = fmax(scale, fabs((double)one[i]));
+    }
+    char name[96];
+    snprintf(name, sizeof(name), "attn batches T=%u pos0=%u %s", T, pos0, sparse ? "sparse" : "dense");
+    /* Sparse rows keep the same key split; dense batches may split keys more
+     * finely early on, which only reorders the softmax merge. */
+    require_ok(sparse ? worst == 0.0 : worst <= 1e-5 * scale, name);
+    printf("  %-44s ok  max|d|=%.2e (scale %.2e)\n", name, worst, scale);
+    free(one); free(batched); free(q); free(gate); free(kc); free(vc); free(sel); free(cnt);
+    ds4_gpu_tensor_free(gq); ds4_gpu_tensor_free(ggate); ds4_gpu_tensor_free(gk); ds4_gpu_tensor_free(gv);
+    ds4_gpu_tensor_free(gsel); ds4_gpu_tensor_free(gcnt); ds4_gpu_tensor_free(go_one);
+    ds4_gpu_tensor_free(go_batched); ds4_gpu_tensor_free(partial);
+}
+#endif
 
 static void test_attn_mm(uint32_t T, uint32_t pos0, bool sparse) {
     test_attn_mm_keys(T, pos0, sparse, 6, 24, false);
@@ -1957,6 +2011,48 @@ static void test_moe_types(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, 
         free(part_r); free(mid_r);
         ds4_gpu_tensor_free(gpart2); ds4_gpu_tensor_free(gmid2); ds4_gpu_tensor_free(gcounts); ds4_gpu_tensor_free(glists);
     }
+#ifdef DS4_VULKAN_BUILD
+    if (wtype == 16u && dtype == 10u) {
+        /* Removing the shared slot changes each token's activation stride.
+         * Views also exercise nonzero tensor offsets and output guards. */
+        const uint64_t nm = (uint64_t)T * slots * F, np = (uint64_t)T * slots * E;
+        ds4_gpu_tensor *mb = upload(NULL, nm + 2), *pb = upload(NULL, np + 2);
+        require_ok(ds4_gpu_tensor_fill_f32(mb, 17.25f, nm + 2) &&
+                   ds4_gpu_tensor_fill_f32(pb, 17.25f, np + 2), "Q2 guards");
+        ds4_gpu_tensor *mv = ds4_gpu_tensor_view(mb, 4, nm * 4);
+        ds4_gpu_tensor *pv = ds4_gpu_tensor_view(pb, 4, np * 4);
+        double *mr = malloc((nm + 2) * sizeof(double)), *pr = malloc((np + 2) * sizeof(double));
+        require_ok(mv && pv && mr && pr, "Q2 routed allocation");
+        mr[0] = mr[nm + 1] = pr[0] = pr[np + 1] = 17.25;
+        for (uint32_t t = 0; t < T; t++)
+            for (uint32_t s = 0; s < slots; s++) {
+                memcpy(mr + 1 + ((uint64_t)t * slots + s) * F,
+                       mid + ((uint64_t)t * n_out + s) * F, F * sizeof(double));
+                memcpy(pr + 1 + ((uint64_t)t * slots + s) * E,
+                       part + ((uint64_t)t * n_out + s) * E, E * sizeof(double));
+            }
+        require_ok(ds4_gpu_qwen4_moe_mid_tensor(mv, gx, gsel, a->base, a->size,
+            gate_off, up_off, wtype, NE, T, slots, E, F, 0, 0, UINT32_MAX), "Q2 routed mid");
+        require_ok(ds4_gpu_qwen4_moe_down_tensor(pv, mv, gsel, a->base, a->size,
+            down_off, dtype, NE, T, slots, F, E, 0, UINT32_MAX), "Q2 routed down");
+        check_tensor("Q2 routed mid, views and guards", mb, mr, nm + 2, 2e-5);
+        check_tensor("Q2 routed down, views and guards", pb, pr, np + 2, 2e-5);
+        const int32_t invalid[] = {-1, (int32_t)NE};
+        for (uint32_t i = 0; i < 2; i++) {
+            require_ok(ds4_gpu_tensor_write(gsel, 0, &invalid[i], 4), "invalid expert write");
+            require_ok(!ds4_gpu_qwen4_moe_mid_tensor(mv, gx, gsel, a->base, a->size,
+                gate_off, up_off, wtype, NE, T, slots, E, F, 0, 0, UINT32_MAX), "reject invalid mid expert");
+            require_ok(!ds4_gpu_qwen4_moe_down_tensor(pv, mv, gsel, a->base, a->size,
+                down_off, dtype, NE, T, slots, F, E, 0, UINT32_MAX), "reject invalid down expert");
+        }
+        require_ok(ds4_gpu_tensor_write(gsel, 0, sel, 4), "restore expert");
+        require_ok(!ds4_gpu_qwen4_moe_mid_tensor(mv, gx, gsel, a->base, gate_off,
+            gate_off, up_off, wtype, NE, T, slots, E, F, 0, 0, UINT32_MAX), "reject truncated model");
+        ds4_gpu_tensor_free(mv); ds4_gpu_tensor_free(pv);
+        ds4_gpu_tensor_free(mb); ds4_gpu_tensor_free(pb);
+        free(mr); free(pr);
+    }
+#endif
     ds4_gpu_tensor_free(gout); ds4_gpu_tensor_free(gsg); ds4_gpu_tensor_free(gpart);
     ds4_gpu_tensor_free(gmid); ds4_gpu_tensor_free(gw); ds4_gpu_tensor_free(gsel); ds4_gpu_tensor_free(gx);
     free(out); free(part); free(mid); free(w); free(sel); free(sgate); free(x);
@@ -3079,7 +3175,7 @@ static void test_moe_mm_tiles_exact(arena_t *a, uint32_t down_type) {
     ds4_gpu_tensor_free(glists); ds4_gpu_tensor_free(gsel); ds4_gpu_tensor_free(gx);
 }
 
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(DS4_VULKAN_BUILD)
 /* Cache-only and dense-prefix preparation must reproduce the outputs they
  * retain from full preparation, including half stores and three-axis RoPE,
  * without touching neighboring cache rows or a skipped indexer query. */
@@ -3256,7 +3352,11 @@ static void test_mtp_project(arena_t *a) {
                 require_ok(ds4_gpu_tensor_fill_f32(ref, 127.25f, output_n + guard) &&
                     ds4_gpu_tensor_fill_f32(out, 127.25f, output_n + guard) &&
                     ds4_gpu_begin_commands() &&
+#ifdef DS4_VULKAN_BUILD
+                    ds4_gpu_qwen4_dense_mm_tensor(ref, x, a->base, a->size, off, 8u, rows, width, E) &&
+#else
                     ds4_gpu_qwen4_matmul_q8_0_tensor(ref, a->base, a->size, off, width, E, x, rows) &&
+#endif
                     ds4_gpu_qwen4_mtp_project_tensor(out, x, a->base, a->size, off, E, hc, T) &&
                     ds4_gpu_end_commands() &&
                     ds4_gpu_tensor_read(ref, 0, want, (output_n + guard) * sizeof(float)) &&
@@ -3270,8 +3370,17 @@ static void test_mtp_project(arena_t *a) {
                         require_ok((a_bits & 0x7fffffffu) > 0x7f800000u, "EH preserves NaN classification");
                         special++;
                     } else {
+#ifdef DS4_VULKAN_BUILD
+                        if ((b_bits & 0x7fffffffu) == 0x7f800000u) {
+                            require_ok(a_bits == b_bits, "EH Inf output bits");
+                            special++;
+                        } else {
+                            require_ok(fabsf(got[i] - want[i]) <= 1e-4f, "EH finite output tolerance");
+                        }
+#else
                         require_ok(a_bits == b_bits, "EH finite/Inf output and signed-zero bits");
                         special += (b_bits & 0x7fffffffu) == 0x7f800000u;
+#endif
                     }
                 }
                 require_ok(mode == 3u ? special > 0u : special == 0u, "EH exceptional scales actually exercised");
@@ -3461,6 +3570,58 @@ static void test_mtp(arena_t *a, uint32_t E, uint32_t hc) {
     ds4_gpu_tensor_free(gout); ds4_gpu_tensor_free(gproj); ds4_gpu_tensor_free(gcat); ds4_gpu_tensor_free(gR); ds4_gpu_tensor_free(ge);
     free(R_ref); free(cat); free(proj); free(R); free(e); free(g_e); free(g_h);
 }
+
+#ifdef DS4_VULKAN_BUILD
+/* The subgroup scan changes thread ownership, not recurrent arithmetic.
+ * Compare the old workgroup reduction, including both MTP snapshots. */
+static void test_vulkan_gdn_exact(void) {
+    const uint32_t saved_rng=g_rng;
+    const uint32_t Hk=2, Hv=6, D=128, C=(2*Hk+Hv)*D, V=Hv*D, S=V*D;
+    const uint32_t lengths[]={1,2,3,9,128};
+    for (uint32_t shape=0; shape<sizeof(lengths)/sizeof(lengths[0]); shape++) {
+        uint32_t T=lengths[shape];
+        float *qkv=rand_vec((uint64_t)T*C,0.05f), *initial=rand_vec(S,0.01f);
+        ds4_gpu_tensor *q=upload(qkv,(uint64_t)T*C), *a=upload(NULL,T*Hv), *b=upload(NULL,T*Hv);
+        ds4_gpu_tensor *state=upload(initial,S), *out=upload(NULL,(uint64_t)T*V);
+        ds4_gpu_tensor *snap=upload(NULL,S), *snap2=upload(NULL,S);
+        require_ok(ds4_gpu_tensor_fill_f32(a,0.95f,T*Hv) &&
+                   ds4_gpu_tensor_fill_f32(b,0.25f,T*Hv),"Vulkan GDN gates");
+        float *reference[4]={0};
+        for (int mode=0; mode<2; mode++) {
+            if (!mode) setenv("DS4_VK_GDN_REFERENCE","1",1);
+            else unsetenv("DS4_VK_GDN_REFERENCE");
+            require_ok(ds4_gpu_tensor_write(state,0,initial,S*4),"Vulkan GDN reset");
+            require_ok(ds4_gpu_qwen4_gdn_scan_tensor(out,state,q,a,b,T,Hk,Hv,D,
+                snap,0,snap2,T>1?1:0),"Vulkan GDN exact scan");
+            ds4_gpu_tensor *buffers[]={out,state,snap,snap2};
+            for (int i=0; i<4; i++) {
+                uint64_t n=i?S:(uint64_t)T*V;
+                float *values=download(buffers[i],n);
+                if (!mode) reference[i]=values;
+                else {
+                    double worst = 0.0, scale = 1e-6;
+                    for (uint64_t j = 0; j < n; j++) {
+                        double d = fabs((double)values[j] - (double)reference[i][j]);
+                        if (d > worst) worst = d;
+                        if (fabs((double)reference[i][j]) > scale) scale = fabs((double)reference[i][j]);
+                    }
+                    if (worst > 3e-5 * scale) {
+                        fprintf(stderr,"Vulkan GDN T=%u buffer=%d worst=%.3e scale=%.3e\n",T,i,worst,scale);
+                    }
+                    require_ok(worst <= 3e-5 * scale,"Vulkan GDN subgroup scan parity");
+                    free(values); free(reference[i]);
+                }
+            }
+        }
+        free(qkv); free(initial);
+        ds4_gpu_tensor_free(q); ds4_gpu_tensor_free(a); ds4_gpu_tensor_free(b);
+        ds4_gpu_tensor_free(state); ds4_gpu_tensor_free(out);
+        ds4_gpu_tensor_free(snap); ds4_gpu_tensor_free(snap2);
+        printf("  Vulkan GDN T=%u: exact workgroup/subgroup output, state and snapshots\n",T);
+    }
+    g_rng=saved_rng;
+}
+#endif
 
 /* A split immediately below the large-prefill boundary uses the original
  * scan geometry. Compare every output and state value across that boundary,
@@ -4365,7 +4526,20 @@ static void test_dense_mm_large(arena_t *a, uint32_t wtype) {
 }
 #endif
 
+static void free_arena(arena_t *a) {
+    if (!a || !a->base) return;
+#ifdef DS4_VULKAN_BUILD
+    ds4_gpu_model_map_free(a->base);
+#else
+    munmap(a->base, a->size);
+#endif
+    a->base = NULL;
+}
+
 int main(void) {
+#ifdef DS4_VULKAN_BUILD
+    ds4_vulkan_set_power(90);
+#endif
     /* A focused path avoids the full suite's large arena and dispatch bench.
      * ONLY accepts 1 (all), iq2, q2 or hc; BENCH=1 adds paired resident timings. */
     const char *reuse_only = getenv("DS4_TEST_QWEN4_M1_REUSE_ONLY");
@@ -4385,9 +4559,13 @@ int main(void) {
 #ifdef __APPLE__
     if (run_q8_rows) arena.size = 128ull << 20;
 #endif
+#ifdef DS4_VULKAN_BUILD
+    arena.base = ds4_gpu_model_map_alloc(arena.size);
+#else
     arena.base = mmap(NULL, arena.size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+#endif
     arena.used = 0;
-    if (arena.base == MAP_FAILED) { perror("mmap"); return 1; }
+    if (arena.base == MAP_FAILED || arena.base == NULL) { perror("arena"); return 1; }
     setenv("DS4_QWEN4_ATTN_SPLIT_KEYS", "8", 1);
     require_ok(ds4_gpu_init(), "GPU initialization");
     require_ok(ds4_gpu_set_model_map(arena.base, arena.size), "model map registration");
@@ -4397,21 +4575,21 @@ int main(void) {
     if (run_q8_rows) {
         test_qwen4_q8_decode_rows(&arena);
         ds4_gpu_cleanup();
-        munmap(arena.base, arena.size);
+        free_arena(&arena);
         return 0;
     }
 #endif
     if (run_reuse || bench_reuse) {
         test_m1_reuse(&arena, bench_reuse, run_reuse ? reuse_only : NULL);
         ds4_gpu_cleanup();
-        munmap(arena.base, arena.size);
+        free_arena(&arena);
         return 0;
     }
 #ifdef __APPLE__
     if (run_prep) {
         test_attention_cache_prep(&arena);
         ds4_gpu_cleanup();
-        munmap(arena.base, arena.size);
+        free_arena(&arena);
         puts("all Qwen attention preparation kernel tests passed");
         return 0;
     }
@@ -4419,7 +4597,7 @@ int main(void) {
     if (run_prep) {
         fputs("Qwen cache-only preparation is a Metal kernel\n", stderr);
         ds4_gpu_cleanup();
-        munmap(arena.base, arena.size);
+        free_arena(&arena);
         return 2;
     }
 #endif
@@ -4431,8 +4609,188 @@ int main(void) {
         test_mtp(&arena, 2560u, 4u);
         test_mtp(&arena, 64u, 4u);
         ds4_gpu_cleanup();
-        munmap(arena.base, arena.size);
+        free_arena(&arena);
         puts("all Qwen MTP cache/projection kernel tests passed");
+        return 0;
+    }
+
+    const char *only = getenv("DS4_TEST_QWEN4_ONLY");
+#ifdef DS4_VULKAN_BUILD
+    if (!only || !strcmp(only,"gdn")) test_vulkan_gdn_exact();
+#endif
+    if (only && !strcmp(only, "argmax")) { test_qwen4_argmax(); return 0; }
+    if (only && !strcmp(only, "q2")) {
+        test_moe_types(&arena, 16, 10, 2560, 640, 1, 16u, 10u);
+        test_moe_types(&arena, 8, 6, 2560, 640, 2, 16u, 10u);
+        test_moe_types(&arena, 8, 6, 256, 256, 9, 16u, 10u);
+        test_moe_types(&arena, 8, 6, 256, 672, 3, 16u, 10u);
+#ifdef DS4_VULKAN_BUILD
+        ds4_gpu_cleanup();
+        arena.base = ds4_gpu_model_map_alloc(arena.size);
+        arena.used = 0;
+        require_ok(arena.base && ds4_gpu_set_model_map(arena.base, arena.size), "Vulkan reinit");
+        require_ok(ds4_vulkan_set_power(90)==0, "Vulkan reinit pacing");
+        test_moe_types(&arena, 8, 6, 256, 256, 2, 16u, 10u);
+        ds4_gpu_cleanup();
+#endif
+        printf("Qwen Q2 expert subset passed\n");
+        return 0;
+    }
+    if (only && !strcmp(only, "prefilter")) {
+        test_idx_prefilter();
+        printf("Qwen indexer prefilter subset passed\n");
+        return 0;
+    }
+    if (only && !strcmp(only, "hcnorm")) {
+        test_hc_norm_reuse(&arena);
+        printf("Qwen HC norm reuse subset passed\n");
+        return 0;
+    }
+    if (only && !strcmp(only, "gdnsplit")) {
+        test_gdn_prefill_dispatch();
+        printf("Qwen GDN prefill split subset passed\n");
+        return 0;
+    }
+    if (only && !strcmp(only, "dense")) {
+        test_dense_mm(&arena, 2560, 512, 37, 0u);
+        test_dense_mm(&arena, 10240, 320, 33, 1u);
+        test_dense_mm(&arena, 320, 10240, 40, 1u);
+        test_dense_mm(&arena, 2560, 100, 9, 8u);
+        test_dense_mm(&arena, 2560, 100, 37, 8u);
+        test_dense_mm(&arena, 10240, 1700, 32, 8u);
+#ifndef __APPLE__
+        test_dense_mm_large(&arena, 1u);
+        test_dense_mm_large(&arena, 8u);
+#endif
+        test_dense_mm(&arena, 67, 97, 35, 1u);
+        test_dense_mm(&arena, 96, 129, 35, 8u);
+        test_dense_mm(&arena, 32, 7, 1, 8u);
+        test_dense_mm(&arena, 96, 9, 1, 8u);
+        test_dense_mm(&arena, 68, 9, 1, 1u);
+        test_dense_mm(&arena, 67, 7, 1, 1u);
+        for (uint32_t T = 2; T <= 8; T++) {
+            test_dense_mm(&arena, 96, 9, T, 8u);
+            test_dense_mm(&arena, 68, 9, T, 1u);
+            test_dense_mm(&arena, 67, 7, T, 1u);
+        }
+        test_dense_mm(&arena, 64, 32, 70, 0u);
+        printf("Qwen dense subset passed\n");
+        return 0;
+    }
+    if (only && !strcmp(only, "tiles")) {
+#ifndef __APPLE__
+        test_half_expert_tiles(&arena,33,16,10,64);
+        test_half_expert_tiles(&arena,33,12,39,64);
+        test_half_expert_tiles(&arena,2049,16,10,192);
+        test_half_expert_tiles(&arena,2049,12,39,192);
+#endif
+        test_q4k_ordered_exact(&arena, 1, 640, true);
+        test_q4k_ordered_exact(&arena, 2, 640, false);
+        test_q4k_ordered_exact(&arena, 1, 641, false);
+        test_q4k_ordered_exact(&arena, 2, 641, true);
+        test_moe_mm_tiles_exact(&arena, 8u);
+        test_moe_mm_tiles_exact(&arena, 39u);
+        test_moe_mm_tiles_iq2(&arena);
+        printf("Qwen tile subset passed\n");
+        return 0;
+    }
+    if (only && !strcmp(only, "moe")) {
+        test_moe(&arena, 16, 10, 2560, 640, 2, 8u);
+        test_moe(&arena, 16, 10, 2560, 640, 1, 12u);
+        test_moe(&arena, 16, 10, 2560, 640, 2, 12u);
+        test_moe_types(&arena, 16, 10, 2560, 640, 2, 12u, 39u);
+        test_moe_types(&arena, 16, 10, 2560, 640, 1, 16u, 10u);
+        test_moe(&arena, 8, 6, 256, 256, 9, 16u);
+        test_moe(&arena, 8, 6, 256, 256, 2, 16u);
+        test_moe(&arena, 8, 10, 2560, 640, 1, 0u);
+        test_moe(&arena, 32, 10, 64, 32, 3, 8u);
+        test_moe(&arena, 32, 10, 64, 32, 3, 0u);
+        printf("Qwen MoE subset passed\n");
+        return 0;
+    }
+    if (only && !strcmp(only, "attention")) {
+        test_attention(&arena, 24, 2, 256, 64, 4, 128, 2, 21);
+        test_attention(&arena, 4, 2, 32, 8, 4, 32, 2, 30);
+        printf("Qwen full attention subset passed\n");
+        return 0;
+    }
+    if (only && !strcmp(only, "attn")) {
+        test_attn_mm(40, 0, false);
+        test_attn_mm(37, 3000, true);
+        test_attn_mm(3, 100, true);
+        test_attn_mm(4, 128, false);
+        test_attn_mm(8, 128, false);
+        test_attn_mm(9, 128, false);
+#ifndef __APPLE__
+        test_attn_groups();
+#endif
+#ifdef DS4_VULKAN_BUILD
+        test_attn_part_batches(150, 0, false);
+        test_attn_part_batches(133, 3000, true);
+#endif
+        printf("Qwen attention subset passed\n");
+        return 0;
+    }
+    if (only && !strcmp(only, "idx")) {
+        test_idx_score_mm(37, 3001, 11000);
+        test_idx_score_mm(3, 70, 100);
+        test_idx_select(4, 70001, 512, 69000);
+        test_idx_select(3, 600, 512, 599);
+        test_idx_select(2, 3000, 512, 520);
+        printf("Qwen indexer subset passed\n");
+        return 0;
+    }
+    if (only && !strcmp(only, "ple")) {
+        test_ple(&arena, 2560, 3);
+        test_ple(&arena, 64, 12);
+        printf("Qwen PLE subset passed\n");
+        return 0;
+    }
+    if (only && !strcmp(only, "router")) {
+        test_router(&arena, 512, 10, 3);
+        test_router(&arena, 32, 10, 5);
+        printf("Qwen router subset passed\n");
+        return 0;
+    }
+    if (only && !strcmp(only, "mtp")) {
+        test_mtp(&arena, 2560, 4);
+        test_mtp(&arena, 64, 4);
+        printf("Qwen MTP subset passed\n");
+        return 0;
+    }
+    if (only && !strcmp(only, "gemv")) {
+        test_multi_gemv(&arena, 2560, 2);
+        test_multi_gemv(&arena, 64, 3);
+        printf("Qwen multi-GEMV subset passed\n");
+        return 0;
+    }
+    if (only && !strcmp(only, "gdn")) {
+        test_gdn(&arena, 16, 48, 128, 5);
+        test_gdn(&arena, 16, 48, 128, 40);
+        test_gdn(&arena, 16, 48, 128, 200);
+        test_gdn(&arena, 2, 6, 32, 7);
+        test_gdn(&arena, 2, 6, 64, 9);
+        test_gdn(&arena, 2, 6, 96, 17);
+        printf("Qwen GDN subset passed\n");
+        return 0;
+    }
+    if (only && !strcmp(only, "hc")) {
+        test_decode_fusions(&arena);
+        test_qwen4_argmax();
+        test_hc_pair_groups(&arena);
+        test_mv_ext_groups(&arena);
+        test_hc_mix_prefetch(&arena);
+        test_hc(&arena, 2560, 320, 3, 1u);
+        test_hc(&arena, 2560, 320, 2, 1u);
+        test_hc(&arena, 2560, 320, 2, 0u);
+        test_hc(&arena, 2560, 320, 1, 0u);
+        test_hc(&arena, 2560, 320, 2, 8u);
+        test_hc(&arena, 2560, 320, 1, 8u);
+        test_hc(&arena, 64, 8, 5, 1u);
+        test_hc(&arena, 64, 8, 2, 0u);
+        test_hc(&arena, 64, 8, 1, 8u);
+        test_hc(&arena, 64, 8, 3, 8u);
+        printf("Qwen HC subset passed\n");
         return 0;
     }
 #ifndef __APPLE__
@@ -4536,6 +4894,10 @@ int main(void) {
 #else
     test_attn_groups();
 #endif
+#ifdef DS4_VULKAN_BUILD
+    test_attn_part_batches(150, 0, false);
+    test_attn_part_batches(133, 3000, true);
+#endif
     test_gdn(&arena, 2, 6, 32, 7);
     test_gdn(&arena, 2, 6, 64, 9);
     test_gdn(&arena, 2, 6, 96, 17);
@@ -4613,7 +4975,7 @@ int main(void) {
     test_multi_gemv(&arena, 2560, 2);
     test_multi_gemv(&arena, 64, 3);
     printf("mtp\n");
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(DS4_VULKAN_BUILD)
     test_attention_cache_prep(&arena);
     test_mtp_project(&arena);
 #endif

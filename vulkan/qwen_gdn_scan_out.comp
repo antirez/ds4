@@ -1,0 +1,136 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+/* Fused GDN decode scan + RMSNorm + SiLU(z) gate (head_dim == 128, T == 1..3):
+ * - 1 workgroup per V-head (grid = (1, hv, 1) -> 32 WGs = 1 WG/core on M1 Max),
+ *   local_size_x = 1024 (or 512 fallback via spec id 1): at 1024 threads
+ *   (32 subgroups/WG), each subgroup handles 4 dv rows (2 passes x 2 rows)
+ *   for full 1024 threads/core occupancy on Apple AGX.
+ * - Keeps q/k/g/beta in registers across passes and stores raw scan outputs
+ *   in 1.5 KiB shared memory so RMSNorm + SiLU(z) completes in-WG. */
+layout(local_size_x = 512, local_size_x_id = 1) in;
+
+layout(constant_id = 0) const uint T_SPEC = 1u; /* 1=decode, 2=MTP-2+snap0, 3=MTP-3+snap0+snap1 */
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer V2 { vec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t x, state, a, b, out_data, z, norm_w, snap, snap2;
+    uint tokens, hk, hv, dim, snap_tok, snap2_tok;
+    float eps;
+} pc;
+
+shared float s_o[3][128]; /* 1,536 B */
+
+float sigmoid(float v) { return 1.0 / (1.0 + exp(-v)); }
+
+void main() {
+    uint sg = gl_SubgroupID;          /* 0..15 */
+    uint lane = gl_SubgroupInvocationID;
+    uint h = gl_WorkGroupID.y;
+    uint kh = h % pc.hk;
+
+    V4 sr = V4(pc.state);
+    V4 xr = V4(pc.x);
+    V2 vr = V2(pc.x);
+    F ar = F(pc.a);
+    F br = F(pc.b);
+
+    uint q_idx = kh * 32u + lane;
+    uint k_idx = (pc.hk + kh) * 32u + lane;
+    uint x_step = (2u * pc.hk + pc.hv) * 32u;
+    uint v_step = (2u * pc.hk + pc.hv) * 64u;
+    uint v_base = (2u * pc.hk + h) * 64u;
+
+    float g0 = ar.v[h];
+    float b0 = br.v[h];
+    vec4 k0 = xr.v[k_idx];
+    vec4 q0 = xr.v[q_idx];
+
+    float g1 = 0.0, b1 = 0.0, g2 = 0.0, b2 = 0.0;
+    vec4 k1 = vec4(0.0), q1 = vec4(0.0), k2 = vec4(0.0), q2 = vec4(0.0);
+    if (T_SPEC >= 2u) {
+        uint ab1 = h + pc.hv;
+        g1 = ar.v[ab1];
+        b1 = br.v[ab1];
+        k1 = xr.v[k_idx + x_step];
+        q1 = xr.v[q_idx + x_step];
+    }
+    if (T_SPEC >= 3u) {
+        uint ab2 = h + 2u * pc.hv;
+        g2 = ar.v[ab2];
+        b2 = br.v[ab2];
+        k2 = xr.v[k_idx + 2u * x_step];
+        q2 = xr.v[q_idx + 2u * x_step];
+    }
+
+    #define GDN_STEP_R2(G, BETA, K, V, Q, TI, DV) do { \
+        s0 *= (G); \
+        s1 *= (G); \
+        float u0_ = subgroupAdd(dot(s0, (K))); \
+        float u1_ = subgroupAdd(dot(s1, (K))); \
+        s0 += (K) * (((V).x - u0_) * (BETA)); \
+        float o0_ = subgroupAdd(dot(s0, (Q))); \
+        s1 += (K) * (((V).y - u1_) * (BETA)); \
+        float o1_ = subgroupAdd(dot(s1, (Q))); \
+        if (lane == 0u) { s_o[(TI)][(DV)] = o0_; s_o[(TI)][(DV) + 1u] = o1_; } \
+    } while (false)
+
+    uint nsg = gl_WorkGroupSize.x >> 5u;
+    uint n_pass = 64u / nsg;
+    for (uint pass = 0u; pass < n_pass; pass++) {
+        uint dv0 = (pass * nsg + sg) * 2u;
+        uint s_idx = (h * 128u + dv0) * 32u + lane;
+        uint v_idx = v_base + (dv0 >> 1u);
+
+        vec4 s0 = sr.v[s_idx + 0u];
+        vec4 s1 = sr.v[s_idx + 32u];
+
+        vec2 v0 = vr.v[v_idx];
+        GDN_STEP_R2(g0, b0, k0, v0, q0, 0u, dv0);
+
+        if (T_SPEC >= 2u) {
+            if (pc.snap != 0ul) {
+                V4 spr = V4(pc.snap);
+                spr.v[s_idx + 0u]  = s0;
+                spr.v[s_idx + 32u] = s1;
+            }
+            vec2 v1 = vr.v[v_idx + v_step];
+            GDN_STEP_R2(g1, b1, k1, v1, q1, 1u, dv0);
+        }
+        if (T_SPEC >= 3u) {
+            if (pc.snap2 != 0ul) {
+                V4 spr2 = V4(pc.snap2);
+                spr2.v[s_idx + 0u]  = s0;
+                spr2.v[s_idx + 32u] = s1;
+            }
+            vec2 v2 = vr.v[v_idx + 2u * v_step];
+            GDN_STEP_R2(g2, b2, k2, v2, q2, 2u, dv0);
+        }
+
+        sr.v[s_idx + 0u]  = s0;
+        sr.v[s_idx + 32u] = s1;
+    }
+    #undef GDN_STEP_R2
+
+    barrier();
+
+    if (sg < T_SPEC) {
+        uint t_out = sg;
+        uint i4 = lane * 4u;
+        vec4 xv = vec4(s_o[t_out][i4 + 0u], s_o[t_out][i4 + 1u],
+                       s_o[t_out][i4 + 2u], s_o[t_out][i4 + 3u]);
+        float ss = subgroupAdd(dot(xv, xv));
+        float inv = inversesqrt(ss * (1.0 / 128.0) + pc.eps);
+        uint64_t off = (uint64_t(t_out) * uint64_t(pc.hv) + uint64_t(h)) * 512ul;
+        vec4 zv = V4(pc.z + off).v[lane];
+        vec4 wv = V4(pc.norm_w).v[lane];
+        vec4 sz = vec4(sigmoid(zv.x), sigmoid(zv.y), sigmoid(zv.z), sigmoid(zv.w));
+        V4(pc.out_data + off).v[lane] = xv * inv * wv * sz;
+    }
+}

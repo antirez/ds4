@@ -1,0 +1,93 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+/* Dedicated zero-barrier, 0 B shared-memory vec4 MoE reduce (+ shared expert + HC combine):
+ * - local_size_x = 32 (1 subgroup/WG) -> 20 WGs for E=2560 (640 vec4s), matching
+ *   scalar WG count while cutting load/store instructions 4x via 128-bit vec4 ops.
+ * - ZERO workgroup barriers and ZERO shared memory: HC inject weights are reduced
+ *   directly via 4 subgroupAdds across the 32 lanes (hc == 4 -> 32 chunks/stream). */
+layout(local_size_x = 32) in;
+
+layout(constant_id = 0) const uint HC_MODE = 4u;  /* 4 = hc==4 fast path, 0 = no HC */
+layout(constant_id = 1) const uint SLOTS_C = 10u; /* 10 = Qwen3.8 fast path, 0 = dynamic */
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t out_data, a, b, c, d, e, f, g;
+    uint mode, rows, dim, hc, slots, stride, count;
+    float scale, eps, limit;
+} pc;
+
+float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint idx4 = gl_WorkGroupID.x * 32u + lane;
+    uint t = gl_WorkGroupID.y;
+    uint d4 = pc.dim >> 2u;
+
+    /* Compute HC inject weights via subgroupAdd BEFORE any early return on idx4 >= d4. */
+    vec4 wgt = vec4(0.0);
+    if (HC_MODE == 4u) {
+        uint64_t ibase = pc.f + (uint64_t(t) * 32ul + uint64_t(lane)) * 16ul;
+        vec4 iv = V4(ibase).v[0];
+        wgt.x = 2.0 * sigmoid(subgroupAdd(iv.x) * 0.25);
+        wgt.y = 2.0 * sigmoid(subgroupAdd(iv.y) * 0.25);
+        wgt.z = 2.0 * sigmoid(subgroupAdd(iv.z) * 0.25);
+        wgt.w = 2.0 * sigmoid(subgroupAdd(iv.w) * 0.25);
+    }
+
+    if (idx4 >= d4) return;
+
+    uint slots = SLOTS_C != 0u ? SLOTS_C : pc.slots;
+    uint64_t dim_b = uint64_t(pc.dim) * 4ul;
+    uint64_t xoff = uint64_t(idx4) * 16ul;
+    uint64_t p = pc.a + uint64_t(t) * uint64_t(pc.stride) * dim_b + xoff;
+    F wb = F(pc.b + uint64_t(t) * uint64_t(pc.slots) * 4ul);
+
+    vec4 acc = vec4(0.0);
+    if (SLOTS_C == 10u) {
+        for (uint s = 0u; s < 10u; s += 2u) {
+            float w0 = wb.v[s], w1 = wb.v[s + 1u];
+            vec4 v0 = V4(p).v[0];
+            vec4 v1 = V4(p + dim_b).v[0];
+            acc = fma(vec4(w0), v0, acc);
+            acc = fma(vec4(w1), v1, acc);
+            p += 2ul * dim_b;
+        }
+    } else {
+        for (uint s = 0u; s < slots; s++) {
+            acc += wb.v[s] * V4(p).v[0];
+            p += dim_b;
+        }
+    }
+
+    bool has_sh = pc.c != 0ul && (pc.d != 0ul || pc.stride > pc.slots);
+    if (has_sh) {
+        float sh_w = sigmoid(F(pc.c).v[t]);
+        vec4 shv = pc.d != 0ul
+            ? V4(pc.d + uint64_t(t) * dim_b + xoff).v[0]
+            : V4(p).v[0];
+        acc = fma(vec4(sh_w), shv, acc);
+    }
+
+    V4(pc.out_data + uint64_t(t) * dim_b + xoff).v[0] = acc;
+
+    if (HC_MODE == 4u) {
+        uint64_t rp = pc.e + uint64_t(t) * 4ul * dim_b + xoff;
+        V4 rp0 = V4(rp + 0ul * dim_b);
+        V4 rp1 = V4(rp + 1ul * dim_b);
+        V4 rp2 = V4(rp + 2ul * dim_b);
+        V4 rp3 = V4(rp + 3ul * dim_b);
+        vec4 r0 = rp0.v[0], r1 = rp1.v[0], r2 = rp2.v[0], r3 = rp3.v[0];
+        rp0.v[0] = fma(vec4(wgt.x), acc, r0);
+        rp1.v[0] = fma(vec4(wgt.y), acc, r1);
+        rp2.v[0] = fma(vec4(wgt.z), acc, r2);
+        rp3.v[0] = fma(vec4(wgt.w), acc, r3);
+    }
+}

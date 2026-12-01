@@ -1,0 +1,126 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+/* Dedicated zero-barrier, 0 B shared-memory router_topk (+ parallel shared_gate):
+ * - 64 threads = 2 independent subgroups running concurrently with ZERO barriers:
+ *   - sg 0: loads logits[512] into registers (4 vec4s/lane), runs register-bitmask
+ *           top-k (zero scratch spills), accumulates my_w in a single register.
+ *   - sg 1: computes shared_gate dot(x, w_sh) in parallel with subgroupAdd (zero barriers). */
+layout(local_size_x = 64, local_size_x_id = 1) in;
+
+layout(constant_id = 0) const uint GATE_TYPE = 0u; /* 0=F32, 1=F16, 8=Q8_0, 99=none */
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer I { int v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer H { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer H4 { f16vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer I8V4 { i8vec4 v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t out_data, a, b, c, d, e, f, g;
+    uint mode, rows, dim, hc, slots, stride, count;
+    float scale, eps, limit;
+} pc;
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+
+    if (sg == 1u) {
+        if (GATE_TYPE == 99u || pc.c == 0ul) return;
+        uint64_t xaddr = pc.d + uint64_t(t) * uint64_t(pc.dim) * 4ul;
+        float acc = 0.0;
+        if (GATE_TYPE == 0u) {
+            if (((pc.dim & 3u) == 0u) && (((xaddr | pc.e) & 15ul) == 0ul)) {
+                V4 x4 = V4(xaddr), gw4 = V4(pc.e);
+                uint d4 = pc.dim >> 2u;
+                for (uint k = lane; k < d4; k += 32u) acc += dot(gw4.v[k], x4.v[k]);
+            } else {
+                F x = F(xaddr), gw = F(pc.e);
+                for (uint k = lane; k < pc.dim; k += 32u) acc += gw.v[k] * x.v[k];
+            }
+        } else if (GATE_TYPE == 1u) {
+            if (((pc.dim & 3u) == 0u) && ((xaddr & 15ul) == 0ul) && ((pc.e & 7ul) == 0ul)) {
+                V4 x4 = V4(xaddr); H4 gw4 = H4(pc.e);
+                uint d4 = pc.dim >> 2u;
+                for (uint k = lane; k < d4; k += 32u) acc += dot(vec4(gw4.v[k]), x4.v[k]);
+            } else {
+                F x = F(xaddr); H gw = H(pc.e);
+                for (uint k = lane; k < pc.dim; k += 32u) acc += float(gw.v[k]) * x.v[k];
+            }
+        } else if (GATE_TYPE == 8u) {
+            uint ix = lane >> 2u, il = lane & 3u;
+            uint nb = pc.dim >> 5u;
+            V4 x4 = V4(xaddr);
+            uint64_t blk = pc.e + uint64_t(ix) * 34ul;
+            uint64_t qoff = 2ul + uint64_t(8u * il);
+            uint xi = ix * 8u + il * 2u;
+            for (uint ib = ix; ib < nb; ib += 8u) {
+                float d = float(H(blk).v[0]);
+                I8V4 qr = I8V4(blk + qoff);
+                acc += d * (dot(vec4(qr.v[0]), x4.v[xi]) + dot(vec4(qr.v[1]), x4.v[xi + 1u]));
+                blk += 272ul;
+                xi += 64u;
+            }
+        }
+        float sg_val = subgroupAdd(acc);
+        if (lane == 0u) F(pc.c).v[t] = sg_val;
+        return;
+    }
+
+    /* sg == 0: zero-shared-memory, zero-barrier register-bitmask top-k on 512 logits. */
+    uint64_t laddr = pc.a + uint64_t(t) * 2048ul;
+    V4 lv = V4(laddr);
+    vec4 v0 = lv.v[0u * 32u + lane];
+    vec4 v1 = lv.v[1u * 32u + lane];
+    vec4 v2 = lv.v[2u * 32u + lane];
+    vec4 v3 = lv.v[3u * 32u + lane];
+    uint used = 0u;
+    uint base0 = lane * 4u;
+    uint base1 = (32u + lane) * 4u;
+    uint base2 = (64u + lane) * 4u;
+    uint base3 = (96u + lane) * 4u;
+    float total = 0.0, mx = 0.0, my_w = 0.0;
+    for (uint s = 0u; s < pc.slots; s++) {
+        float v = -1.0 / 0.0;
+        uint idx = 0xffffffffu;
+        #define CHK(BIT, VAL, ID) do { \
+            if ((used & (1u << (BIT))) == 0u) { \
+                float sc_ = (VAL); \
+                if (sc_ > v || (sc_ == v && (ID) < idx)) { v = sc_; idx = (ID); } \
+            } \
+        } while (false)
+        CHK(0u,  v0.x, base0 + 0u); CHK(1u,  v0.y, base0 + 1u);
+        CHK(2u,  v0.z, base0 + 2u); CHK(3u,  v0.w, base0 + 3u);
+        CHK(4u,  v1.x, base1 + 0u); CHK(5u,  v1.y, base1 + 1u);
+        CHK(6u,  v1.z, base1 + 2u); CHK(7u,  v1.w, base1 + 3u);
+        CHK(8u,  v2.x, base2 + 0u); CHK(9u,  v2.y, base2 + 1u);
+        CHK(10u, v2.z, base2 + 2u); CHK(11u, v2.w, base2 + 3u);
+        CHK(12u, v3.x, base3 + 0u); CHK(13u, v3.y, base3 + 1u);
+        CHK(14u, v3.z, base3 + 2u); CHK(15u, v3.w, base3 + 3u);
+        #undef CHK
+        float bval = subgroupMax(v);
+        uint best = subgroupMin(v == bval ? idx : 0xffffffffu);
+        if (s == 0u) mx = bval;
+        float w = exp(bval - mx);
+        total += w;
+        if (lane == s) my_w = w;
+        if (((best >> 2u) & 31u) == lane) {
+            used |= (1u << (((best >> 7u) << 2u) | (best & 3u)));
+        }
+        if (lane == 0u) {
+            I(pc.out_data).v[t * pc.slots + s] = int(best);
+        }
+    }
+    if (lane < pc.slots) {
+        F(pc.b).v[t * pc.slots + lane] = my_w / total;
+    }
+}
