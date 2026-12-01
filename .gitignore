@@ -108,6 +108,7 @@
 /tests/test_deepseek41_gguf
 /tests/test_qwen4_ngrams
 /tests/test_qwen4_ngram_state
+/tests/test_qwen4_prefill
 /tests/test_qwen4_mtp_prefill
 /tests/test_qwen4_mtp_policy
 /tests/test_qwen4_ple_prefetch
@@ -136,3 +137,11 @@ __pycache__/
 /tests/test_metal_q8_gemv_reference
 /tests/test_metal_qwen4_moe_half
 /tests/test_qwen4_resident_arithmetic
+
+# Vulkan tests and compiled shaders
+/tests/test_qwen4_kernels_vulkan
+/tests/test_vulkan_runtime
+/tests/test_vulkan_streaming
+/tests/test_vulkan_moe_repack
+/tests/test_qwen4_vulkan_ssd
+/vulkan/*.spv

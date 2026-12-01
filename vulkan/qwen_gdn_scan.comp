@@ -1,0 +1,283 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+/* High-occupancy GDN scan (4 subgroups/WG = 128 threads, 16 dv rows/WG,
+ * zero shared memory, zero barriers -> 4x fewer WGs than 32-thread WGs):
+ * - T_SPEC == 1: single-token decode (no snap, interleaved row reductions).
+ * - T_SPEC == 2: exact 2-token MTP verify (unrolled, direct snap after t=0).
+ * - T_SPEC == 3: exact 3-token MTP verify (unrolled, direct snap/snap2 after t=0/1).
+ * - T_SPEC == 0: general prefill / multi-token loop (HAS_SNAP specialized). */
+layout(local_size_x = 128, local_size_x_id = 1) in;
+
+layout(constant_id = 0) const uint T_SPEC = 0u;
+layout(constant_id = 2) const uint HAS_SNAP = 1u;
+const uint ROWS_PER_SG = 4u;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer V2 { vec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t x, state, a, b, out_data, snap, snap2;
+    uint mode, tokens, hk, hv, dim, kernel, snap_tok, snap2_tok;
+    float eps;
+} pc;
+
+#define GDN_STEP_R4(G, BETA, K, V, Q, OREF, OIDX) do { \
+    s0 *= (G); \
+    float u0_ = subgroupAdd(dot(s0, (K))); \
+    s1 *= (G); \
+    float u1_ = subgroupAdd(dot(s1, (K))); \
+    s0 += (K) * (((V).x - u0_) * (BETA)); \
+    float o0_ = subgroupAdd(dot(s0, (Q))); \
+    s2 *= (G); s3 *= (G); \
+    float u2_ = subgroupAdd(dot(s2, (K))); \
+    float u3_ = subgroupAdd(dot(s3, (K))); \
+    s1 += (K) * (((V).y - u1_) * (BETA)); \
+    float o1_ = subgroupAdd(dot(s1, (Q))); \
+    s2 += (K) * (((V).z - u2_) * (BETA)); \
+    s3 += (K) * (((V).w - u3_) * (BETA)); \
+    float o2_ = subgroupAdd(dot(s2, (Q))); \
+    float o3_ = subgroupAdd(dot(s3, (Q))); \
+    if (lane == 0u) (OREF).v[(OIDX)] = vec4(o0_, o1_, o2_, o3_); \
+} while (false)
+
+void main() {
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint nsg = gl_WorkGroupSize.x / 32u;
+    uint h = gl_WorkGroupID.y;
+    uint kh = h % pc.hk;
+
+    if (T_SPEC == 4u || T_SPEC == 2u || T_SPEC == 3u) {
+        /* 2 rows/subgroup decode & MTP verify fast path (half state registers -> 2x occupancy). */
+        uint dv0 = (gl_WorkGroupID.x * nsg + sg) * 2u;
+        uint s_idx = (h * 128u + dv0) * 32u + lane;
+        uint q_idx = kh * 32u + lane;
+        uint k_idx = (pc.hk + kh) * 32u + lane;
+        uint v_idx = (2u * pc.hk + h) * 64u + (dv0 >> 1u);
+        uint o_idx = h * 64u + (dv0 >> 1u);
+        V4 sr = V4(pc.state);
+        V4 xr = V4(pc.x);
+        V2 vr = V2(pc.x);
+        V2 outr = V2(pc.out_data);
+        F ar = F(pc.a);
+        F br = F(pc.b);
+        vec4 s0 = sr.v[s_idx + 0u];
+        vec4 s1 = sr.v[s_idx + 32u];
+
+        #define GDN_STEP_R2(G, BETA, K, V, Q, OIDX) do { \
+            s0 *= (G); \
+            s1 *= (G); \
+            float u0_ = subgroupAdd(dot(s0, (K))); \
+            float u1_ = subgroupAdd(dot(s1, (K))); \
+            s0 += (K) * (((V).x - u0_) * (BETA)); \
+            float o0_ = subgroupAdd(dot(s0, (Q))); \
+            s1 += (K) * (((V).y - u1_) * (BETA)); \
+            float o1_ = subgroupAdd(dot(s1, (Q))); \
+            if (lane == 0u) outr.v[(OIDX)] = vec2(o0_, o1_); \
+        } while (false)
+
+        {
+            float g = ar.v[h];
+            float beta = br.v[h];
+            vec4 k = xr.v[k_idx];
+            vec2 v = vr.v[v_idx];
+            vec4 q = xr.v[q_idx];
+            GDN_STEP_R2(g, beta, k, v, q, o_idx);
+        }
+        if (T_SPEC == 4u) {
+            sr.v[s_idx + 0u]  = s0;
+            sr.v[s_idx + 32u] = s1;
+            return;
+        }
+        V4 spr = V4(pc.snap);
+        spr.v[s_idx + 0u]  = s0;
+        spr.v[s_idx + 32u] = s1;
+
+        uint x_step = (2u * pc.hk + pc.hv) * 32u;
+        uint v_step = (2u * pc.hk + pc.hv) * 64u;
+        uint o_step = pc.hv * 64u;
+        {
+            uint ab1 = h + pc.hv;
+            float g = ar.v[ab1];
+            float beta = br.v[ab1];
+            vec4 k = xr.v[k_idx + x_step];
+            vec2 v = vr.v[v_idx + v_step];
+            vec4 q = xr.v[q_idx + x_step];
+            GDN_STEP_R2(g, beta, k, v, q, o_idx + o_step);
+        }
+        if (T_SPEC == 2u) {
+            sr.v[s_idx + 0u]  = s0;
+            sr.v[s_idx + 32u] = s1;
+            return;
+        }
+        V4 spr2 = V4(pc.snap2);
+        spr2.v[s_idx + 0u]  = s0;
+        spr2.v[s_idx + 32u] = s1;
+        {
+            uint ab2 = h + 2u * pc.hv;
+            float g = ar.v[ab2];
+            float beta = br.v[ab2];
+            vec4 k = xr.v[k_idx + 2u * x_step];
+            vec2 v = vr.v[v_idx + 2u * v_step];
+            vec4 q = xr.v[q_idx + 2u * x_step];
+            GDN_STEP_R2(g, beta, k, v, q, o_idx + 2u * o_step);
+        }
+        sr.v[s_idx + 0u]  = s0;
+        sr.v[s_idx + 32u] = s1;
+        #undef GDN_STEP_R2
+        return;
+    }
+
+    uint dv0 = (gl_WorkGroupID.x * nsg + sg) * ROWS_PER_SG;
+    /* All buffer indices fit in 32-bit uint (in units of vec4 = 16 bytes),
+     * cutting ~16 registers of uint64_t address state for higher AGX occupancy. */
+    uint s_idx = (h * 128u + dv0) * 32u + lane;
+    uint q_idx = kh * 32u + lane;
+    uint k_idx = (pc.hk + kh) * 32u + lane;
+    uint v_idx = (2u * pc.hk + h) * 32u + (dv0 >> 2u);
+    uint o_idx = h * 32u + (dv0 >> 2u);
+
+    V4 sr = V4(pc.state);
+    V4 xr = V4(pc.x);
+    V4 outr = V4(pc.out_data);
+    F ar = F(pc.a);
+    F br = F(pc.b);
+
+    vec4 s0 = sr.v[s_idx + 0u];
+    vec4 s1 = sr.v[s_idx + 32u];
+    vec4 s2 = sr.v[s_idx + 64u];
+    vec4 s3 = sr.v[s_idx + 96u];
+
+    if (T_SPEC == 1u) {
+        float g = ar.v[h];
+        float beta = br.v[h];
+        vec4 k = xr.v[k_idx];
+        vec4 v = xr.v[v_idx];
+        vec4 q = xr.v[q_idx];
+        GDN_STEP_R4(g, beta, k, v, q, outr, o_idx);
+        sr.v[s_idx + 0u]  = s0;
+        sr.v[s_idx + 32u] = s1;
+        sr.v[s_idx + 64u] = s2;
+        sr.v[s_idx + 96u] = s3;
+        return;
+    }
+
+    uint x_step = (2u * pc.hk + pc.hv) * 32u;
+    uint o_step = pc.hv * 32u;
+
+    if (T_SPEC == 2u) {
+        {
+            float g = ar.v[h];
+            float beta = br.v[h];
+            vec4 k = xr.v[k_idx];
+            vec4 v = xr.v[v_idx];
+            vec4 q = xr.v[q_idx];
+            GDN_STEP_R4(g, beta, k, v, q, outr, o_idx);
+            V4 spr = V4(pc.snap);
+            spr.v[s_idx + 0u]  = s0;
+            spr.v[s_idx + 32u] = s1;
+            spr.v[s_idx + 64u] = s2;
+            spr.v[s_idx + 96u] = s3;
+        }
+        {
+            uint ab1 = h + pc.hv;
+            float g = ar.v[ab1];
+            float beta = br.v[ab1];
+            vec4 k = xr.v[k_idx + x_step];
+            vec4 v = xr.v[v_idx + x_step];
+            vec4 q = xr.v[q_idx + x_step];
+            GDN_STEP_R4(g, beta, k, v, q, outr, o_idx + o_step);
+            sr.v[s_idx + 0u]  = s0;
+            sr.v[s_idx + 32u] = s1;
+            sr.v[s_idx + 64u] = s2;
+            sr.v[s_idx + 96u] = s3;
+        }
+        return;
+    }
+
+    if (T_SPEC == 3u) {
+        {
+            float g = ar.v[h];
+            float beta = br.v[h];
+            vec4 k = xr.v[k_idx];
+            vec4 v = xr.v[v_idx];
+            vec4 q = xr.v[q_idx];
+            GDN_STEP_R4(g, beta, k, v, q, outr, o_idx);
+            V4 spr = V4(pc.snap);
+            spr.v[s_idx + 0u]  = s0;
+            spr.v[s_idx + 32u] = s1;
+            spr.v[s_idx + 64u] = s2;
+            spr.v[s_idx + 96u] = s3;
+        }
+        {
+            uint ab1 = h + pc.hv;
+            float g = ar.v[ab1];
+            float beta = br.v[ab1];
+            vec4 k = xr.v[k_idx + x_step];
+            vec4 v = xr.v[v_idx + x_step];
+            vec4 q = xr.v[q_idx + x_step];
+            GDN_STEP_R4(g, beta, k, v, q, outr, o_idx + o_step);
+            V4 spr2 = V4(pc.snap2);
+            spr2.v[s_idx + 0u]  = s0;
+            spr2.v[s_idx + 32u] = s1;
+            spr2.v[s_idx + 64u] = s2;
+            spr2.v[s_idx + 96u] = s3;
+        }
+        {
+            uint ab2 = h + 2u * pc.hv;
+            uint xs2 = 2u * x_step;
+            float g = ar.v[ab2];
+            float beta = br.v[ab2];
+            vec4 k = xr.v[k_idx + xs2];
+            vec4 v = xr.v[v_idx + xs2];
+            vec4 q = xr.v[q_idx + xs2];
+            GDN_STEP_R4(g, beta, k, v, q, outr, o_idx + 2u * o_step);
+            sr.v[s_idx + 0u]  = s0;
+            sr.v[s_idx + 32u] = s1;
+            sr.v[s_idx + 64u] = s2;
+            sr.v[s_idx + 96u] = s3;
+        }
+        return;
+    }
+
+    uint xbase = 0u;
+    uint ab_idx = h;
+    for (uint t = 0u; t < pc.tokens; t++) {
+        float g = ar.v[ab_idx];
+        float beta = br.v[ab_idx];
+        vec4 k = xr.v[xbase + k_idx];
+        vec4 v = xr.v[xbase + v_idx];
+        vec4 q = xr.v[xbase + q_idx];
+        ab_idx += pc.hv;
+        xbase += x_step;
+
+        GDN_STEP_R4(g, beta, k, v, q, outr, o_idx);
+        o_idx += o_step;
+        if (HAS_SNAP != 0u) {
+            if (pc.snap != 0ul && t == pc.snap_tok) {
+                V4 spr = V4(pc.snap);
+                spr.v[s_idx + 0u]  = s0;
+                spr.v[s_idx + 32u] = s1;
+                spr.v[s_idx + 64u] = s2;
+                spr.v[s_idx + 96u] = s3;
+            }
+            if (pc.snap2 != 0ul && t == pc.snap2_tok) {
+                V4 spr2 = V4(pc.snap2);
+                spr2.v[s_idx + 0u]  = s0;
+                spr2.v[s_idx + 32u] = s1;
+                spr2.v[s_idx + 64u] = s2;
+                spr2.v[s_idx + 96u] = s3;
+            }
+        }
+    }
+
+    sr.v[s_idx + 0u]  = s0;
+    sr.v[s_idx + 32u] = s1;
+    sr.v[s_idx + 64u] = s2;
+    sr.v[s_idx + 96u] = s3;
+}

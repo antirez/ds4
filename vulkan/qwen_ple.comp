@@ -1,0 +1,144 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 128) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer H { float16_t v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t r, key, value, gated, normed, gk, gq, gc, history, w, snap, snap2;
+    uint mode, tokens, embd, hc, channels, kernel, dilation, type, snap_tok, snap2_tok;
+    float eps;
+} pc;
+
+shared float ssum[2][4];
+
+vec2 wg_sum2(vec2 v) {
+    float r0 = subgroupAdd(v.x);
+    float r1 = subgroupAdd(v.y);
+    if (gl_SubgroupInvocationID == 0u) {
+        ssum[0][gl_SubgroupID] = r0;
+        ssum[1][gl_SubgroupID] = r1;
+    }
+    barrier();
+    vec2 tot = vec2(ssum[0][0] + ssum[0][1] + ssum[0][2] + ssum[0][3],
+                    ssum[1][0] + ssum[1][1] + ssum[1][2] + ssum[1][3]);
+    barrier();
+    return tot;
+}
+
+float wg_sum1(float v) {
+    float r = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) ssum[0][gl_SubgroupID] = r;
+    barrier();
+    float tot = ssum[0][0] + ssum[0][1] + ssum[0][2] + ssum[0][3];
+    barrier();
+    return tot;
+}
+
+float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    if (pc.mode == 0u) {
+        uint s = gl_WorkGroupID.x, t = gl_WorkGroupID.y, E = pc.embd;
+        uint64_t base_off = uint64_t(t * pc.hc + s) * uint64_t(E) * 4ul;
+        uint64_t s_off = uint64_t(s) * uint64_t(E) * 4ul;
+        uint64_t t_off = uint64_t(t) * uint64_t(E) * 4ul;
+        uint64_t k_addr = pc.key + base_off;
+        uint64_t r_addr = pc.r + base_off;
+        uint64_t gk_addr = pc.gk + s_off;
+        uint64_t gq_addr = pc.gq + s_off;
+        uint64_t gc_addr = pc.gc + s_off;
+        uint64_t v_addr = pc.value + t_off;
+        uint64_t g_addr = pc.gated + base_off;
+        uint64_t n_addr = pc.normed + base_off;
+
+        bool vec_ok = ((E & 3u) == 0u) &&
+            (((k_addr | r_addr | gk_addr | gq_addr | gc_addr | v_addr | g_addr | n_addr) & 15ul) == 0ul);
+
+        if (vec_ok) {
+            uint E4 = E >> 2u;
+            V4 k4 = V4(k_addr), r4 = V4(r_addr);
+            V4 gk4 = V4(gk_addr), gq4 = V4(gq_addr), gc4 = V4(gc_addr);
+            V4 v4 = V4(v_addr), g4 = V4(g_addr), n4 = V4(n_addr);
+
+            vec2 ss = vec2(0.0);
+            for (uint i = tid; i < E4; i += 128u) {
+                vec4 kv = k4.v[i], rv = r4.v[i];
+                ss.x += dot(kv, kv);
+                ss.y += dot(rv, rv);
+            }
+            vec2 inv = inversesqrt(wg_sum2(ss) / float(E) + vec2(pc.eps));
+
+            float d = 0.0;
+            for (uint i = tid; i < E4; i += 128u) {
+                d += dot(k4.v[i] * inv.x * gk4.v[i], r4.v[i] * inv.y * gq4.v[i]);
+            }
+            float gt = wg_sum1(d) * inversesqrt(float(E));
+            gt = sigmoid(sign(gt) * sqrt(max(abs(gt), 1e-6)));
+
+            float sg_ss = 0.0;
+            for (uint i = tid; i < E4; i += 128u) {
+                vec4 gv = gt * v4.v[i];
+                g4.v[i] = gv;
+                sg_ss += dot(gv, gv);
+            }
+            float ig = inversesqrt(wg_sum1(sg_ss) / float(E) + pc.eps);
+            for (uint i = tid; i < E4; i += 128u) {
+                n4.v[i] = g4.v[i] * ig * gc4.v[i];
+            }
+        } else {
+            F key = F(k_addr), r = F(r_addr), gk = F(gk_addr), gq = F(gq_addr);
+            F gc = F(gc_addr), v = F(v_addr), g = F(g_addr), n = F(n_addr);
+            vec2 ss = vec2(0.0);
+            for (uint i = tid; i < E; i += 128u) {
+                vec2 kv = vec2(key.v[i], r.v[i]);
+                ss += kv * kv;
+            }
+            vec2 inv = inversesqrt(wg_sum2(ss) / float(E) + vec2(pc.eps));
+            float d = 0.0;
+            for (uint i = tid; i < E; i += 128u) {
+                d += (key.v[i] * inv.x * gk.v[i]) * (r.v[i] * inv.y * gq.v[i]);
+            }
+            float gt = wg_sum1(d) * inversesqrt(float(E));
+            gt = sigmoid(sign(gt) * sqrt(max(abs(gt), 1e-6)));
+            float sg_ss = 0.0;
+            for (uint i = tid; i < E; i += 128u) {
+                float gv = gt * v.v[i];
+                g.v[i] = gv;
+                sg_ss += gv * gv;
+            }
+            float ig = inversesqrt(wg_sum1(sg_ss) / float(E) + pc.eps);
+            for (uint i = tid; i < E; i += 128u) {
+                n.v[i] = g.v[i] * ig * gc.v[i];
+            }
+        }
+    } else {
+        uint c = gl_GlobalInvocationID.x, C = pc.channels, K = pc.kernel, history = (K - 1u) * pc.dilation;
+        if (c >= C) return;
+        F r = F(pc.r), g = F(pc.gated), n = F(pc.normed), hist = F(pc.history);
+        for (uint t = 0u; t < pc.tokens; t++) {
+            float acc = 0.0;
+            for (uint k = 0u; k < K; k++) {
+                uint back = (K - 1u - k) * pc.dilation;
+                float hv = back == 0u ? n.v[t * C + c] : hist.v[(history - back) * C + c];
+                float w = pc.type == 1u ? float(H(pc.w).v[c * K + k]) : F(pc.w).v[c * K + k];
+                acc += w * hv;
+            }
+            r.v[t * C + c] += g.v[t * C + c] + acc * sigmoid(acc);
+            for (uint h = 0u; h + 1u < history; h++) hist.v[h * C + c] = hist.v[(h + 1u) * C + c];
+            hist.v[(history - 1u) * C + c] = n.v[t * C + c];
+            if (pc.snap != 0ul && t == pc.snap_tok)
+                for (uint h = 0u; h < history; h++) F(pc.snap).v[h * C + c] = hist.v[h * C + c];
+            if (pc.snap2 != 0ul && t == pc.snap2_tok)
+                for (uint h = 0u; h < history; h++) F(pc.snap2).v[h * C + c] = hist.v[h * C + c];
+        }
+    }
+}

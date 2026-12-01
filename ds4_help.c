@@ -150,7 +150,10 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
     if (tool == DS4_HELP_DS4 || tool == DS4_HELP_AGENT || tool == DS4_HELP_SERVER) {
         opt(fp, c, "--vision FILE", "Vision encoder GGUF for the selected model.");
     }
-#ifdef DS4_ROCM_BUILD
+#ifdef DS4_VULKAN_BUILD
+    opt(fp, c, "--backend vulkan | --cpu", "Select the backend explicitly.");
+    opt(fp, c, "--backend NAME", "Backend name: vulkan or cpu.");
+#elif defined(DS4_ROCM_BUILD)
     opt(fp, c, "--metal | --rocm | --cpu", "Select the backend explicitly.");
     opt(fp, c, "--backend NAME", "Backend name: metal, rocm, or cpu.");
 #else
@@ -171,13 +174,21 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
     opt(fp, c, "-t, --threads N", "CPU helper threads for host-side/reference work.");
     opt(fp, c, "--power N", "GPU duty-cycle target, 1..100. Default: 100");
     opt(fp, c, "--ngrams-in-ram", "Preload Qwen BF16 n-grams into host RAM. The default reads selected rows from disk.");
+#ifdef DS4_VULKAN_BUILD
+    opt(fp, c, "--ssd-streaming", "Metal/CUDA/ROCm/Vulkan: stream routed experts from SSD.");
+#else
     opt(fp, c, "--ssd-streaming", "Metal/CUDA/ROCm: opt in to SSD-backed model streaming instead of full residency.");
+#endif
     opt(fp, c, "--ssd-streaming-cold", "SSD streaming: skip default popularity-based expert-cache preload.");
-    opt(fp, c, "--ssd-streaming-cache-experts N|NGB", "SSD streaming cache target. N requests dynamic expert slots; NGB also reserves two full prefill layers. Either may be reduced to fit the model, graph, context, and backend working set.");
+    opt(fp, c, "--ssd-streaming-cache-experts N|NGB", "SSD streaming cache target. N requests dynamic expert slots; NGB also reserves two full prefill layers outside Qwen Vulkan. Either may be reduced to fit the model, graph, context, and backend working set.");
     opt(fp, c, "--ssd-streaming-full-layers N", "GLM Metal streaming: keep the first N routed layers fully resident. Default: auto from NGB expert budget; use 0 to disable.");
-    opt(fp, c, "--ssd-streaming-preload-experts N", "SSD streaming: upfront popularity preload count. DeepSeek auto-seeds by default; GLM demand-fills unless N is explicit.");
+    opt(fp, c, "--ssd-streaming-preload-experts N", "SSD streaming: upfront expert preload count. Qwen Vulkan seeds across layers; DeepSeek uses popularity.");
     opt(fp, c, "--simulate-used-memory NGB", "Diagnostic: lock N GiB before model load to simulate a smaller-memory machine.");
+#ifdef DS4_VULKAN_BUILD
+    opt(fp, c, "--prefill-chunk N", "Graph prefill chunk size. Qwen Vulkan default: 1024.");
+#else
     opt(fp, c, "--prefill-chunk N", "Graph prefill chunk size. Default: CUDA TP 2048; PRO long prompts 8192; others 4096.");
+#endif
     if (full) {
         if (tool == DS4_HELP_EVAL || tool == DS4_HELP_BENCH) {
             opt(fp, c, "--mtp-model FILE", "External MTP or DSpark support GGUF.");
@@ -355,7 +366,7 @@ static void print_server_api(FILE *fp, const help_colors *c) {
     opt(fp, c, "--batched-session N", "Keep N resident sessions and batch decode-ready requests.");
     opt(fp, c, "--mixed-prefill-quantum N", "Prefill chunk while generations are active. Default: 128; GLM-5.3 minimum: 1024");
     para(fp, c, "Endpoints: /v1/chat/completions, /v1/responses, /v1/completions, and /v1/messages.");
-    para(fp, c, "Model endpoint aliases include deepseek-v4-flash and deepseek-v4-pro; both serve the loaded GGUF.");
+    para(fp, c, "GET /v1/models lists the aliases for the loaded GGUF.");
     fputc('\n', fp);
 }
 
@@ -495,10 +506,19 @@ static void print_examples(FILE *fp, const help_colors *c, ds4_help_tool tool, c
         opt(fp, c, "coordinator", "./ds4 --role coordinator --layers 0:20 --listen 0.0.0.0 9000 -p \"Hello\" -m ds4flash.gguf");
     } else if (topic_is(topic, "runtime")) {
         if (tool == DS4_HELP_SERVER) {
+#ifdef DS4_VULKAN_BUILD
+            opt(fp, c, "Qwen API", "./ds4-server -m gguf/Qwen3.8-Flash-Next-Q2.gguf --ctx 8192");
+            opt(fp, c, "quiet API", "./ds4-server -m gguf/Qwen3.8-Flash-Next-Q2.gguf --ctx 8192 --power 90 --prefill-chunk 128");
+#else
             opt(fp, c, "Metal API", "./ds4-server -m ds4flash.gguf --metal --ctx 100000");
             opt(fp, c, "quiet API", "./ds4-server --power 60 --host 127.0.0.1 --port 8000");
+#endif
         } else if (tool == DS4_HELP_AGENT) {
+#ifdef DS4_VULKAN_BUILD
+            opt(fp, c, "agent", "./ds4-agent -m gguf/Qwen3.8-Flash-Next-Q2.gguf --ctx 8192");
+#else
             opt(fp, c, "agent", "./ds4-agent -m ds4flash.gguf --ctx 100000");
+#endif
             opt(fp, c, "quiet agent", "./ds4-agent --power 50");
         } else if (tool == DS4_HELP_BENCH) {
             opt(fp, c, "bench", "./ds4-bench --prompt-file long.txt --ctx-max 32768");
@@ -507,13 +527,21 @@ static void print_examples(FILE *fp, const help_colors *c, ds4_help_tool tool, c
             opt(fp, c, "eval", "./ds4-eval --questions 10 --ctx 100000");
             opt(fp, c, "CPU debug", "./ds4-eval --cpu --questions 1 --tokens 32");
         } else {
+#ifdef DS4_VULKAN_BUILD
+            opt(fp, c, "Qwen", "./ds4 -m gguf/Qwen3.8-Flash-Next-Q2.gguf --ctx 8192");
+#else
             opt(fp, c, "Metal", "./ds4 -m ds4flash.gguf --metal -c 100000");
+#endif
             opt(fp, c, "quiet thermals", "./ds4 -p \"Summarize README\" --power 50");
         }
     } else if (topic_is(topic, "steering")) {
         opt(fp, c, "steer FFN", "./ds4 -p \"Write tersely\" --dir-steering-file dir.bin --dir-steering-ffn 0.8");
     } else if (tool == DS4_HELP_SERVER || topic_is(topic, "api") || topic_is(topic, "kv-cache")) {
+#ifdef DS4_VULKAN_BUILD
+        opt(fp, c, "local Qwen API", "./ds4-server -m gguf/Qwen3.8-Flash-Next-Q2.gguf --ctx 8192");
+#else
         opt(fp, c, "local API", "./ds4-server --ctx 100000 --kv-disk-dir ~/.ds4/server-kv --kv-disk-space-mb 8192");
+#endif
         opt(fp, c, "curl", "curl http://127.0.0.1:8000/v1/models");
     } else if (tool == DS4_HELP_AGENT || topic_is(topic, "sessions") || topic_is(topic, "tools")) {
         opt(fp, c, "interactive", "./ds4-agent");

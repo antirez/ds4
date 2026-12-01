@@ -347,7 +347,7 @@ the responses and diagnostics for inspection; it does not grade image content.
 The GPU graphs accept Q8_0, Q4_0, F16, BF16 and F32
 dense weights, Q8_0/MXFP4/Q4_0/Q4_K/Q2_K/IQ2_XXS experts, F16/F32/Q8_0
 hyper-connection mixers and the original BF16 n-gram table.
-Metal supports SSD expert streaming. Native multi-session decode batching currently runs on Metal. ROCm keeps separate session state and decodes ready sessions in order. Tensor parallelism and pipeline execution are unavailable for this model. CPU code provides a correctness reference.
+Metal and Vulkan support SSD expert streaming. Vulkan on Linux/Apple Silicon supports Q2 text, vision and optional SSD expert streaming, including embedded MTP; see the [Vulkan guide](VULKAN_PORT.md). Native multi-session decode batching currently runs on Metal. ROCm keeps separate session state and decodes ready sessions in order. Tensor parallelism and pipeline execution are unavailable for this model. CPU code provides a correctness reference.
 
 
 M6 uses the same Metal dispatch defaults as M5, including the Qwen indexer,

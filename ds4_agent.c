@@ -676,6 +676,7 @@ static float parse_float_range(const char *s, const char *opt, float min, float 
 
 static ds4_backend parse_backend(const char *s) {
     if (!strcmp(s, "metal")) return DS4_BACKEND_METAL;
+    if (!strcmp(s, "vulkan")) return DS4_BACKEND_VULKAN;
 #ifdef DS4_ROCM_BUILD
     if (!strcmp(s, "rocm")) return DS4_BACKEND_CUDA;
 #else
@@ -684,9 +685,9 @@ static ds4_backend parse_backend(const char *s) {
     if (!strcmp(s, "cpu")) return DS4_BACKEND_CPU;
     fprintf(stderr, "ds4-agent: invalid backend: %s\n", s);
 #ifdef DS4_ROCM_BUILD
-    fprintf(stderr, "ds4-agent: valid backends are: metal, rocm, cpu\n");
+    fprintf(stderr, "ds4-agent: valid backends are: metal, rocm, vulkan, cpu\n");
 #else
-    fprintf(stderr, "ds4-agent: valid backends are: metal, cuda, cpu\n");
+    fprintf(stderr, "ds4-agent: valid backends are: metal, cuda, vulkan, cpu\n");
 #endif
     exit(2);
 }
@@ -694,6 +695,8 @@ static ds4_backend parse_backend(const char *s) {
 static ds4_backend default_backend(void) {
 #ifdef DS4_NO_GPU
     return DS4_BACKEND_CPU;
+#elif defined(DS4_VULKAN_BUILD)
+    return DS4_BACKEND_VULKAN;
 #elif defined(__APPLE__)
     return DS4_BACKEND_METAL;
 #else
@@ -10627,7 +10630,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
     agent_wake_locked(w);
     pthread_mutex_unlock(&w->mu);
 
-    char compact_err[160] = {0};
+    char compact_err[256] = {0};
     if (!agent_worker_compact_if_needed(w, "soft limit before user turn",
                                         compact_err, sizeof(compact_err)))
     {
@@ -10731,7 +10734,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         agent_wake_locked(w);
         pthread_mutex_unlock(&w->mu);
 
-        char err[160];
+        char err[256];
         ds4_session_set_progress(w->session, worker_progress_cb, w);
         ds4_session_set_display_progress(w->session, worker_progress_cb, w);
         ds4_session_set_cancel(w->session, worker_cancel_session_cb, w);
@@ -11209,7 +11212,7 @@ static int worker_run_raw_prompt(agent_worker *w, const char *user_text) {
                      user_text ? strlen(user_text) : 0);
     agent_trace_tokens(w, "raw_prompt_tokens", &prompt, 0);
 
-    char err[160] = {0};
+    char err[256] = {0};
     int sync_rc = agent_worker_sync_tokens(w, &prompt, true, err, sizeof(err));
     if (sync_rc == DS4_SESSION_SYNC_INTERRUPTED) {
         worker_clear_interrupt(w);
@@ -11455,7 +11458,7 @@ static void worker_apply_pending_power(agent_worker *w) {
 static void worker_run_deferred_save(agent_worker *w) {
     if (!worker_take_save_requested(w)) return;
     agent_set_status(w, AGENT_WORKER_SAVING);
-    char err[160] = {0};
+    char err[256] = {0};
     char sha[41];
     int tokens = 0;
     if (agent_worker_save_session_now(w, sha, &tokens, err, sizeof(err)))
@@ -11473,7 +11476,7 @@ static void worker_run_deferred_compact(agent_worker *w) {
     }
 
     int before = w->transcript.len;
-    char err[160] = {0};
+    char err[256] = {0};
     if (agent_worker_compact(w, "user requested compaction", err, sizeof(err))) {
         if (w->transcript.len != before) {
             pthread_mutex_lock(&w->mu);
@@ -13188,7 +13191,7 @@ static bool agent_prompt_yes_no(const char *prompt) {
 static bool agent_maybe_save_before_leaving_session(agent_worker *w) {
     if (!agent_worker_needs_save(w)) return true;
     if (!agent_prompt_yes_no("Save current session? (y/n) ")) return true;
-    char err[160] = {0};
+    char err[256] = {0};
     if (agent_worker_save_session(w, err, sizeof(err))) return true;
     printf("save failed: %s\n", err);
     return agent_prompt_yes_no("Continue anyway? (y/n) ");
@@ -13206,7 +13209,7 @@ typedef enum {
 static agent_exit_save_result agent_maybe_save_before_exiting(agent_worker *w) {
     if (!agent_worker_needs_save(w)) return AGENT_EXIT_CLEAN;
     if (!agent_prompt_yes_no("Save current session? (y/n) ")) return AGENT_EXIT_NOW;
-    char err[160] = {0};
+    char err[256] = {0};
     if (agent_worker_save_session(w, err, sizeof(err))) return AGENT_EXIT_CLEAN;
     printf("save failed: %s\n", err);
     return agent_prompt_yes_no("Continue anyway? (y/n) ") ?
