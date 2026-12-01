@@ -234,8 +234,11 @@ static float ds4q_make_qkx3_quants(int n, int nmax, const float *x, const float 
         iscale = (rmin + rdelta * is + nmax) / (max - min);
         float sum_l = 0, sum_l2 = 0, sum_xl = 0;
         for (int i = 0; i < n; i++) {
-            int l = ds4q_nearest_int(iscale * (x[i] - min));
-            l = DS4Q_MAX(0, DS4Q_MIN(nmax, l));
+            /* A fitted minimum can be arbitrarily close to max when
+             * calibration assigns almost all weight to one coordinate. Clamp
+             * the code before rounding, while it is still representable. */
+            float code = iscale * (x[i] - min);
+            int l = ds4q_nearest_int(fminf((float)nmax, fmaxf(0.0f, code)));
             Laux[i] = l;
             float w = weights ? weights[i] : x[i] * x[i];
             sum_l += w * l;
@@ -250,6 +253,10 @@ static float ds4q_make_qkx3_quants(int n, int nmax, const float *x, const float 
                 this_min = 0;
                 this_scale = sum_xl / sum_l2;
             }
+            /* Q2_K stores unsigned sub-block scales. A heavily skewed
+             * importance matrix can make the origin-constrained fit negative.
+             * Keep the previous representable candidate in that case. */
+            if (!(this_scale >= 0.0f)) continue;
             float mad = 0;
             for (int i = 0; i < n; i++) {
                 float diff = this_scale * Laux[i] + this_min - x[i];
