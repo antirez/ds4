@@ -33,6 +33,62 @@ static void sync_prefix(ds4_session *s, ds4_tokens *tokens, int n) {
     assert(rc == 0 && ds4_session_pos(s) == n);
 }
 
+/* Linear-cost long-context coverage for slower devices. Restore every saved
+ * frontier into a second session, then require identical decode logits. The
+ * default exhaustive fresh-prefill replay below remains available. */
+static void checkpoint_sweep(ds4_engine *engine, ds4_tokens *tokens, int max) {
+    ds4_session *live = NULL, *restored = NULL;
+    assert(ds4_session_create(&live, engine, max+8) == 0);
+    assert(ds4_session_create(&restored, engine, max+8) == 0);
+    int vocab = ds4_engine_vocab_size(engine);
+    float *a = malloc((size_t)vocab*4), *b = malloc((size_t)vocab*4);
+    assert(a && b);
+    char error[256] = {0};
+    int previous = 0;
+    for (int boundary = 1024; ; boundary = boundary+1024 < max ? boundary+1024 : max) {
+        /* Include both sides of a pooled-key block boundary near the
+         * dense-to-sparse attention transition. */
+        int frontiers[2] = {boundary-1, boundary};
+        int count = boundary == 2048 ? 2 : 1;
+        for (int j = 0; j < count; j++) {
+            int n = frontiers[j];
+            progress p = {.last = previous, .total = n};
+            double start = now();
+            if (n > previous) {
+                ds4_session_set_progress(live, report, &p);
+                sync_prefix(live, tokens, n);
+                ds4_session_set_progress(live, NULL, NULL);
+                assert(p.calls > 0 && p.last == n);
+            }
+            ds4_session_payload_file payload = {0};
+            assert(ds4_session_stage_payload(live, &payload, error, sizeof(error)) == 0);
+            FILE *fp = fopen(payload.path, "rb");
+            assert(fp);
+            ds4_session_invalidate(restored);
+            assert(ds4_session_load_payload(restored, fp, payload.bytes, error, sizeof(error)) == 0);
+            fclose(fp);
+            ds4_session_payload_file_free(&payload);
+            for (int step = 0; step < 2; step++) {
+                assert(ds4_session_copy_logits(live, a, vocab) == vocab);
+                assert(ds4_session_copy_logits(restored, b, vocab) == vocab);
+                for (int i = 0; i < vocab; i++) assert(isfinite(a[i]) && a[i] == b[i]);
+                if (step == 0) {
+                    assert(ds4_session_eval(live, tokens->v[n], error, sizeof(error)) == 0);
+                    assert(ds4_session_eval(restored, tokens->v[n], error, sizeof(error)) == 0);
+                }
+            }
+            printf("checkpoint ctx=%d restored and continued: exact logits, %.2f s\n", n, now()-start);
+            fflush(stdout);
+            previous = n+1;
+        }
+        if (boundary == max) break;
+    }
+    free(a); free(b);
+    ds4_session_free(restored);
+    ds4_session_free(live);
+    puts("Qwen long-context checkpoint sweep: OK");
+}
+
 int main(int argc, char **argv) {
     if (argc < 3 || argc > 5) {
         fprintf(stderr, "Usage: %s MODEL PROMPT [MAX_CONTEXT [DUMP_DIRECTORY]]\n", argv[0]);
@@ -50,7 +106,10 @@ int main(int argc, char **argv) {
     fclose(fp);
     ds4_engine_options opt = {.model_path = argv[1], .context_size = (int)max+8,
         .prefill_chunk = 1024, .glm_mtp = true, .dspark_exact_sampling = true,
-#ifdef __APPLE__
+#if defined(DS4_VULKAN_BUILD)
+        .backend = DS4_BACKEND_VULKAN,
+        .share_session_prefill_workspace = true
+#elif defined(__APPLE__)
         .backend = DS4_BACKEND_METAL
 #else
         .backend = DS4_BACKEND_CUDA
@@ -64,6 +123,12 @@ int main(int argc, char **argv) {
     assert(tokens.len > 0);
     const int original = tokens.len;
     while (tokens.len < max) ds4_tokens_push(&tokens, tokens.v[tokens.len % original]);
+    if (getenv("DS4_TEST_QWEN4_CHECKPOINT_SWEEP")) {
+        checkpoint_sweep(engine, &tokens, (int)max);
+        ds4_tokens_free(&tokens);
+        ds4_engine_close(engine);
+        return 0;
+    }
     ds4_session *live = NULL, *control = NULL;
     assert(ds4_session_create(&live, engine, (int)max+8) == 0);
     assert(ds4_session_create(&control, engine, (int)max+8) == 0);

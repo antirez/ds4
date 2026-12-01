@@ -8,8 +8,12 @@ experts from the GGUF. It trades speed for capacity; it does not remove the
 memory needed for other weights, activations, scratch, and the context.
 
 Metal supports streaming for DeepSeek, GLM and [Qwen3.8](QWEN38_FLASH_NEXT.md).
-CUDA has streaming paths too, and ROCm supports GLM 5.2/5.3 streaming.
-Do not infer support for every model
+CUDA has streaming paths too, and ROCm supports GLM 5.2/5.3 streaming. Vulkan
+supports Qwen3.8 Flash Next Q2, including vision and embedded MTP; its cache
+defaults to an 8 GiB ceiling and uses selected-expert reads rather than
+full-layer staging. See the
+[Vulkan guide](VULKAN_PORT.md#vision-and-ssd-expert-streaming) for its budget
+and preload behavior. Do not infer support for every model
 and tensor layout from the existence of the flag.
 
 ## Start with the automatic budget

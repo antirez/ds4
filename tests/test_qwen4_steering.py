@@ -45,7 +45,7 @@ def main():
         for result in (plain, mtp):
             assert b"Qwen3.8 directional steering enabled:" in result.stderr, result.stderr.decode()
         assert plain.stdout == mtp.stdout, component + " MTP changed greedy output"
-        match = re.search(rb"(\d+) verify cycles, (\d+) drafts accepted", mtp.stderr)
+        match = re.search(rb"(\d+) verify cycles, (\d+) (?:first )?drafts accepted", mtp.stderr)
         assert match and int(match[1]) > 0 and int(match[2]) > 0, mtp.stderr.decode()
 
     spec = importlib.util.spec_from_file_location("build_direction", root / "dir-steering/tools/build_direction.py")

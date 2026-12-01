@@ -1,0 +1,103 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "float16.glsl"
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 128) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer H { float16_t v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t qo, gate, kc, vc, iqo, ikc, qg, kp, vp, iq, ik, pos3, gq, gk, giq, freq;
+    uint mode, heads, kv_heads, dim, rot, idx_heads, idx_dim, pos0, block0, ratio;
+    float base, eps, mscale;
+} pc;
+
+shared float row[512];
+shared float ssum[32];
+
+float wg_sum(float v) {
+    float r = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) ssum[gl_SubgroupID] = r;
+    barrier();
+    float tot = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; s++) tot += ssum[s];
+    barrier();
+    return tot;
+}
+
+void rotate(uint pos) {
+    uint l = gl_LocalInvocationID.x, npairs = pc.rot >> 1u;
+    for (uint i = l; i < npairs; i += 128u) {
+        uint p = pc.pos3 != 0ul ? U(pc.pos3).v[pos * 4u + i % 3u] : pos;
+        float f = pc.freq != 0ul ? F(pc.freq).v[i] : pow(pc.base, -2.0 * float(i) / float(pc.rot));
+        float theta = float(p) * f, c = cos(theta) * pc.mscale, s = sin(theta) * pc.mscale;
+        float a = row[i], b = row[i + npairs];
+        row[i] = a * c - b * s;
+        row[i + npairs] = a * s + b * c;
+    }
+    barrier();
+}
+
+void main() {
+    uint l = gl_LocalInvocationID.x, slot = gl_WorkGroupID.x, t = gl_WorkGroupID.y, pos = pc.pos0 + t;
+    if (pc.mode == 1u) {
+        uint b = pc.block0 + slot, D = pc.idx_dim;
+        float ss = 0.0;
+        for (uint d = l; d < D; d += 128u) {
+            float v = 0.0;
+            for (uint r = 0u; r < pc.ratio; r++) v += F(pc.ikc).v[(b * pc.ratio + r) * D + d];
+            row[d] = v / float(pc.ratio);
+            ss += row[d] * row[d];
+        }
+        float inv = inversesqrt(wg_sum(ss) / float(D) + pc.eps);
+        for (uint d = l; d < D; d += 128u) row[d] *= inv * F(pc.giq).v[d];
+        barrier();
+        rotate(b * pc.ratio);
+        for (uint d = l; d < D; d += 128u) H(pc.iqo).v[b * D + d] = float16_t(half_rte(row[d]));
+        return;
+    }
+    if (slot == pc.heads + pc.kv_heads + pc.idx_heads) {
+        uint D = pc.idx_dim;
+        uint64_t dst = pc.ikc + uint64_t(pos) * uint64_t(D) * 4ul;
+        uint64_t src = pc.ik + uint64_t(t) * uint64_t(D) * 4ul;
+        if (((D & 3u) == 0u) && (((dst | src) & 15ul) == 0ul)) {
+            uint D4 = D >> 2u;
+            for (uint d = l; d < D4; d += 128u) V4(dst).v[d] = V4(src).v[d];
+        } else {
+            for (uint d = l; d < D; d += 128u) F(dst).v[d] = F(src).v[d];
+        }
+        return;
+    }
+    bool isq = slot < pc.heads, isk = !isq && slot < pc.heads + pc.kv_heads;
+    uint h = isq ? slot : isk ? slot - pc.heads : slot - pc.heads - pc.kv_heads;
+    uint D = isq || isk ? pc.dim : pc.idx_dim;
+    uint64_t src = isq ? pc.qg + uint64_t(t * pc.heads + h) * 2ul * uint64_t(D) * 4ul :
+        isk ? pc.kp + uint64_t(t * pc.kv_heads + h) * uint64_t(D) * 4ul :
+              pc.iq + uint64_t(t * pc.idx_heads + h) * uint64_t(D) * 4ul;
+    F x = F(src), gamma = F(isq ? pc.gq : isk ? pc.gk : pc.giq);
+    float ss = 0.0;
+    for (uint d = l; d < D; d += 128u) { float v = x.v[d]; row[d] = v; ss += v * v; }
+    float inv = inversesqrt(wg_sum(ss) / float(D) + pc.eps);
+    for (uint d = l; d < D; d += 128u) row[d] *= inv * gamma.v[d];
+    barrier();
+    rotate(pos);
+    for (uint d = l; d < D; d += 128u) {
+        if (isq) {
+            F(pc.qo).v[(t * pc.heads + h) * D + d] = row[d];
+            F(pc.gate).v[(t * pc.heads + h) * D + d] = x.v[D + d];
+        } else if (isk) {
+            H(pc.kc).v[(pos * pc.kv_heads + h) * D + d] = float16_t(half_rte(row[d]));
+            H(pc.vc).v[(pos * pc.kv_heads + h) * D + d] = float16_t(half_rte(F(pc.vp).v[(t * pc.kv_heads + h) * D + d]));
+        } else {
+            F(pc.iqo).v[(t * pc.idx_heads + h) * D + d] = row[d];
+        }
+    }
+}

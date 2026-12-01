@@ -130,7 +130,7 @@ static void check_arena_resize(ds4_engine *engine, const ds4_tokens *prompt) {
     assert(ds4_session_sync(small, prompt, error, sizeof(error)) == 0);
     assert(ds4_session_create(&large, engine, 512) == 0);
     assert(ds4_session_sync(large, prompt, error, sizeof(error)) == 0);
-    if (engine->backend == DS4_BACKEND_METAL) {
+    if (engine->backend == DS4_BACKEND_METAL || engine->backend == DS4_BACKEND_VULKAN) {
         assert(!small->qwen4_graph.owns_scratch);
         assert(large->qwen4_graph.owns_scratch);
     }
@@ -138,10 +138,37 @@ static void check_arena_resize(ds4_engine *engine, const ds4_tokens *prompt) {
     ds4_session_free(small);
     assert(ds4_session_create(&large, engine, 1024) == 0);
     assert(ds4_session_sync(large, prompt, error, sizeof(error)) == 0);
-    if (engine->backend == DS4_BACKEND_METAL) assert(!large->qwen4_graph.owns_scratch);
+    if (engine->backend == DS4_BACKEND_METAL || engine->backend == DS4_BACKEND_VULKAN)
+        assert(!large->qwen4_graph.owns_scratch);
     ds4_session_free(large);
     assert(engine->qwen4_arena_users == 0);
     puts("Qwen shared arena: live growth fallback and idle replacement OK");
+}
+
+static void check_disk_payload(ds4_engine *engine, const ds4_tokens *prompt) {
+    ds4_session *source = NULL, *restored = NULL;
+    ds4_session_payload_file payload = {0};
+    char error[256] = {0};
+    assert(ds4_session_create(&source, engine, 256) == 0);
+    assert(ds4_session_sync(source, prompt, error, sizeof(error)) == 0);
+    assert(ds4_session_stage_payload(source, &payload, error, sizeof(error)) == 0);
+    assert(payload.bytes == ds4_session_payload_bytes(source));
+    assert(ds4_session_create(&restored, engine, 256) == 0);
+    FILE *file = fopen(payload.path, "rb");
+    assert(file && ds4_session_load_payload(restored, file, payload.bytes, error, sizeof(error)) == 0);
+    fclose(file);
+    ds4_session_payload_file_free(&payload);
+    assert(restored->checkpoint.len == source->checkpoint.len);
+    assert(!memcmp(restored->logits, source->logits, DS4_N_VOCAB * sizeof(float)));
+    for (int i = 0; i < 3; i++) {
+        int token = ds4_session_argmax(source);
+        assert(ds4_session_eval(source, token, error, sizeof(error)) == 0);
+        assert(ds4_session_eval(restored, token, error, sizeof(error)) == 0);
+        assert(!memcmp(restored->logits, source->logits, DS4_N_VOCAB * sizeof(float)));
+    }
+    ds4_session_free(restored);
+    ds4_session_free(source);
+    puts("Qwen staged disk payload: exact logits and continuation OK");
 }
 
 /* A failed disk lookup must invalidate the recurrent frontier, including
@@ -154,7 +181,9 @@ int main(int argc, char **argv) {
     }
     ds4_engine *engine = NULL;
     ds4_engine_options opt = {.model_path = argv[1],
-#ifdef __APPLE__
+#if defined(DS4_VULKAN_BUILD)
+        .backend = DS4_BACKEND_VULKAN,
+#elif defined(__APPLE__)
         .backend = DS4_BACKEND_METAL,
 #else
         .backend = DS4_BACKEND_CUDA,
@@ -260,6 +289,7 @@ int main(int argc, char **argv) {
         check_batch(engine, &prompt, true);
         check_arena_resize(engine, &prompt);
     }
+    check_disk_payload(engine, &prompt);
     ds4_tokens_free(&prompt);
     ds4_engine_close(engine);
     return 0;
