@@ -40601,9 +40601,9 @@ static ds4_context_memory ds41_graph_memory(uint32_t ctx);
 
 static ds4_context_memory ergo_context_memory(uint32_t ctx, uint32_t chunk) {
     ds4_context_memory m = {0};
-    uint32_t batch = chunk ? chunk : 1024;
-    if (batch > 2048)
-        batch = 2048;
+    uint32_t batch = chunk ? chunk : 2048;
+    if (batch > 8192)
+        batch = 8192;
     if (batch > ctx)
         batch = ctx;
     uint64_t local_cap = (uint64_t)g_ds4_shape.n_swa + batch;

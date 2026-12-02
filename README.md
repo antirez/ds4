@@ -231,8 +231,9 @@ Each pair occupies 18.75 MiB. `--ssd-streaming-preload-experts N` reads up to
 N of the most frequently routed pairs at startup using the ranking in the
 GGUF. `--ssd-streaming-cold` skips this preload.
 
-Prefill uses chunks of up to 1024 tokens by default. `--prefill-chunk 2048`
-raises the limit for longer prompts. On Metal, large batches can stream the
+Prefill uses up to 2,048 tokens per chunk by default and selects a smaller
+chunk when GPU memory is tight. For long prompts, `--prefill-chunk 8192`
+reads each active expert fewer times at the cost of more temporary memory. On Metal, large batches can stream the
 next layer into a second buffer while the GPU evaluates the current one.
 Both buffers count toward the configured expert cache. CUDA and ROCm read the
 experts selected by each batch and start evaluating them as reads finish.
