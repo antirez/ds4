@@ -38,9 +38,11 @@ int ds4_gpu_ergo_project(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight, cons
 #ifdef __OBJC__
     @autoreleasepool {
         bool use_matrix =
-            type == 30 && batch >= 16 && rows % 64 == 0 && width % 32 == 0 && ds4_gpu_mpp_available();
-        id<MTLComputePipelineState> pipeline =
-            ds4_gpu_get_pipeline(use_matrix ? "kernel_ergo_bf16_mm" : "kernel_ergo_project");
+            batch >= 16 && rows % 64 == 0 && width % 32 == 0 && ds4_gpu_mpp_available();
+        const char *name = "kernel_ergo_project";
+        if (use_matrix)
+            name = type == 30 ? "kernel_ergo_bf16_mm" : "kernel_ergo_quant_mm";
+        id<MTLComputePipelineState> pipeline = ds4_gpu_get_pipeline(name);
         if (!pipeline || pipeline.threadExecutionWidth != 32)
             return 0;
         int owned = 0;

@@ -98,7 +98,8 @@ int main(void) {
         return 1;
     int ok = check(30, 7, 3) && check(16, 7, 3) && check(10, 7, 3) && check(30, 64, 17) &&
              check(16, 11, 7) && check(10, 11, 7) && check(16, 8, 16) && check(10, 8, 16) &&
-             check(16, 11, 33) && check(10, 11, 33);
+             check(16, 11, 33) && check(10, 11, 33) && check(16, 64, 17) && check(10, 64, 17) &&
+             check(16, 128, 33) && check(10, 128, 33);
     ds4_gpu_cleanup();
     return !ok;
 }

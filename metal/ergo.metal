@@ -327,4 +327,60 @@ kernel void kernel_ergo_bf16_mm(device float *out [[buffer(0)]], device bfloat *
         tensor(out + (size_t)token * rows + row, dextents<int32_t, 2>(M, live), array<int, 2>({1, rows}));
     acc.store(dest);
 }
+
+/* Decode 64 rows of packed weights once for up to 32 tokens. The input
+ * tensor view bounds the last tile. Both operands and the sum are F32. */
+kernel void kernel_ergo_quant_mm(device float *out [[buffer(0)]], device const uchar *weights [[buffer(1)]],
+                                 device float *x [[buffer(2)]], constant uint *p [[buffer(3)]],
+                                 uint2 group [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]]) {
+    constexpr int M = 64, N = 32, K = 32;
+    int width = p[1], rows = p[2], batch = p[4], stride = p[3];
+    int row = group.x * M, token = group.y * N, live = min(N, batch - token);
+    threadgroup float tile[M * K];
+    auto a = tensor(x + (size_t)token * width, dextents<int32_t, 2>(width, live));
+    auto w = tensor(tile, dextents<int32_t, 2>(K, M));
+    matmul2d<matmul2d_descriptor(N, M, K, false, true, false, matmul2d_descriptor::mode::multiply_accumulate),
+             execution_simdgroups<4>>
+        mm;
+    auto acc = mm.template get_destination_cooperative_tensor<decltype(a), decltype(w), float>();
+    for (uint16_t i = 0; i < acc.get_capacity(); i++)
+        if (acc.is_valid_element(i))
+            acc[i] = 0;
+    for (int k = 0; k < width; k += K) {
+        for (unsigned at = tid; at < M * K / 8; at += 128) {
+            unsigned r = at / (K / 8), col = k + (at % (K / 8)) * 8, lane = (col / 8) % 32;
+            device const uchar *packed = weights + (size_t)(row + r) * stride;
+            threadgroup float *dst = tile + at * 8;
+            if (p[0] == 16) {
+                unsigned sub = lane / 4, entry = lane % 4;
+                device const uchar *q = packed + (col / 256) * 66;
+                device const ushort *code = (device const ushort *)(q + 2 + 8 * sub);
+                unsigned fields = code[2] | ((unsigned)code[3] << 16);
+                ulong grid = ds4_metal_iq2xxs_grid[q[2 + 8 * sub + entry]];
+                unsigned signs = ds4_metal_ksigns_iq2xs[(fields >> (7 * entry)) & 127];
+                float d = float(as_type<half>(*(device const ushort *)q)) * ((fields >> 28) + 0.5f) * 0.25f;
+                for (unsigned j = 0; j < 8; j++) {
+                    float v = d * ((grid >> (8 * j)) & 255);
+                    dst[j] = signs & (1u << j) ? -v : v;
+                }
+            } else {
+                device const uchar *q = packed + (col / 256) * 84;
+                unsigned g = lane / 2, start = 16 + 32 * (g / 8) + 16 * (g % 2) + 8 * (lane % 2);
+                unsigned shift = 2 * ((g / 2) % 4);
+                float ds = float(as_type<half>(*(device const ushort *)(q + 80))) * (q[g] & 15);
+                float dm = float(as_type<half>(*(device const ushort *)(q + 82))) * (q[g] >> 4);
+                for (unsigned j = 0; j < 8; j++)
+                    dst[j] = ds * ((q[start + j] >> shift) & 3) - dm;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto current = a.slice(k, 0);
+        mm.run(current, w, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    auto dest =
+        tensor(out + (size_t)token * rows + row, dextents<int32_t, 2>(M, live), array<int, 2>({1, rows}));
+    acc.store(dest);
+}
 #endif
