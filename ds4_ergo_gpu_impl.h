@@ -4,24 +4,17 @@
 #include "metal/ergo.metal"
 #endif
 
-#ifdef __HIPCC__
-/* Expand one selected matrix into reusable stream-ordered scratch. Each work
- * group decodes a ggml block to contiguous F32, also the SGEMM input type. */
-static __global__ void ergo_expand_iq2(float *out, const unsigned char *packed) {
-    unsigned lane = threadIdx.x;
-    const unsigned char *block = packed + (size_t)blockIdx.x * 66;
-    float *dst = out + (size_t)blockIdx.x * 256;
-    unsigned entry = lane & 3, sub = lane / 4;
-    const unsigned short *q = (const unsigned short *)(block + 2 + 8 * sub);
-    unsigned fields = q[2] | ((unsigned)q[3] << 16);
-    uint64_t grid = cuda_iq2xxs_grid[block[2 + 8 * sub + entry]];
-    unsigned signs = cuda_ksigns_iq2xs[(fields >> (7 * entry)) & 127];
-    float d =
-        __half2float(__ushort_as_half(*(const unsigned short *)block)) * ((fields >> 28) + 0.5f) * 0.25f;
-    for (unsigned j = 0; j < 8; j++) {
-        float v = d * ((grid >> (8 * j)) & 255);
-        dst[8 * lane + j] = signs & (1u << j) ? -v : v;
-    }
+#ifndef __OBJC__
+template <unsigned TYPE>
+static int ergo_project_tiled(float *out, const unsigned char *weight, const float *input, unsigned width,
+                              unsigned rows, unsigned batch) {
+    unsigned tile = batch <= 16 ? 16 : 32;
+    dim3 grid(rows / 32, (batch + tile - 1) / tile);
+    if (tile == 16)
+        ergo_tiled_projection<TYPE, 16><<<grid, 128>>>(out, weight, input, width, rows, batch);
+    else
+        ergo_tiled_projection<TYPE, 32><<<grid, 128>>>(out, weight, input, width, rows, batch);
+    return cuda_ok(cudaGetLastError(), "Ergo tiled expert projection");
 }
 #endif
 
@@ -71,22 +64,13 @@ int ds4_gpu_ergo_project(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight, cons
         return ds4_gpu_finish_command_buffer(cb, owned, "Ergo projection");
     }
 #else
-#ifdef __HIPCC__
-    if (type == 16 && batch >= 32 && g_cublas_ready && (uint64_t)rows * width / 256 <= UINT_MAX) {
-        const uint64_t elements = (uint64_t)rows * width;
-        float *expanded = (float *)cuda_tmp_alloc(elements * sizeof(float), "Ergo F32 expert");
-        if (!expanded)
-            return 0;
-        ergo_expand_iq2<<<(unsigned)(elements / 256), 32>>>(expanded, (const unsigned char *)weight->ptr);
-        if (!cuda_ok(cudaGetLastError(), "Ergo expert expansion"))
-            return 0;
-        const float alpha = 1.f, beta = 0.f;
-        return cublas_ok(cublasGemmEx(g_cublas, CUBLAS_OP_T, CUBLAS_OP_N, rows, batch, width, &alpha,
-                                      expanded, CUDA_R_32F, width, input->ptr, CUDA_R_32F, width, &beta,
-                                      out->ptr, CUDA_R_32F, rows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
-                         "Ergo expert SGEMM");
+    if (type != 30 && batch >= 8 && rows % 32 == 0) {
+        float *y = (float *)out->ptr;
+        const unsigned char *w = (const unsigned char *)weight->ptr;
+        const float *x = (const float *)input->ptr;
+        return type == 16 ? ergo_project_tiled<16>(y, w, x, width, rows, batch)
+                          : ergo_project_tiled<10>(y, w, x, width, rows, batch);
     }
-#endif
     if (type == 30 && g_cublas_ready)
         return ds4_bf16_matmul_buffer(out, weight->ptr, input, width, rows, batch, rows >= 256 ? 3 : 8);
 #ifndef __HIPCC__

@@ -46,6 +46,9 @@ static int check(uint32_t type, unsigned R, unsigned B) {
         src[i] = sinf(i * 0.13f) * cosf(i * 0.067f);
     for (unsigned i = 0; i < B * W; i++) {
         x[i] = sinf(i * 0.03f);
+        /* This partial token tile also checks the exponent range of the
+         * activation operand in both packed expert projections. */
+        if (B == 13 && i % W == W - 1) x[i] = 131072.0f;
         if (type == 30 && B > 3) {
             /* The graph stores BF16 activations in F32. An outlier above
              * FP16 range catches accidental use of FP16 tensor operands. */
@@ -99,7 +102,7 @@ int main(void) {
     int ok = check(30, 7, 3) && check(16, 7, 3) && check(10, 7, 3) && check(30, 64, 17) &&
              check(16, 11, 7) && check(10, 11, 7) && check(16, 8, 16) && check(10, 8, 16) &&
              check(16, 11, 33) && check(10, 11, 33) && check(16, 64, 17) && check(10, 64, 17) &&
-             check(16, 128, 33) && check(10, 128, 33);
+             check(16, 32, 13) && check(10, 32, 13) && check(16, 128, 33) && check(10, 128, 33);
     ds4_gpu_cleanup();
     return !ok;
 }

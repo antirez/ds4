@@ -3,6 +3,7 @@
  * codebook lookups. The trailing 1–3 tokens use independent scalar groups. */
 #ifdef __METAL_VERSION__
 #define ERGO_DEVICE device
+#define ERGO_SHARED threadgroup
 #define ERGO_INLINE inline
 #define ERGO_GRID ds4_metal_iq2xxs_grid
 #define ERGO_SIGNS ds4_metal_ksigns_iq2xs
@@ -10,12 +11,40 @@
 #define ERGO_FLOAT(bits) as_type<float>((uint)(bits))
 #else
 #define ERGO_DEVICE
+#define ERGO_SHARED
 #define ERGO_INLINE static __device__ __forceinline__
 #define ERGO_GRID cuda_iq2xxs_grid
 #define ERGO_SIGNS cuda_ksigns_iq2xs
 #define ERGO_HALF(bits) __half2float(__ushort_as_half((unsigned short)(bits)))
 #define ERGO_FLOAT(bits) __uint_as_float((unsigned int)(bits))
 #endif
+
+/* One codebook lookup produces eight adjacent coefficients. Metal matrix
+ * tiles are row-major. CUDA and HIP transpose into padded shared memory
+ * so each group of lanes can read neighboring output rows together. */
+template <unsigned STRIDE>
+ERGO_INLINE void ergo_unpack_eight(ERGO_SHARED float *dst, ERGO_DEVICE const unsigned char *block,
+                                   unsigned type, unsigned lane) {
+    if (type == 16) {
+        unsigned sub = lane / 4, entry = lane % 4;
+        ERGO_DEVICE const unsigned short *q = (ERGO_DEVICE const unsigned short *)(block + 2 + 8 * sub);
+        unsigned fields = q[2] | ((unsigned)q[3] << 16);
+        uint64_t grid = ERGO_GRID[block[2 + 8 * sub + entry]];
+        unsigned signs = ERGO_SIGNS[(fields >> (7 * entry)) & 127];
+        float scale = ERGO_HALF(*(ERGO_DEVICE const unsigned short *)block) * ((fields >> 28) + 0.5f) * 0.25f;
+        for (unsigned j = 0; j < 8; j++) {
+            float v = scale * ((grid >> (8 * j)) & 255);
+            dst[j * STRIDE] = signs & (1u << j) ? -v : v;
+        }
+    } else {
+        unsigned g = lane / 2, start = 16 + 32 * (g / 8) + 16 * (g % 2) + 8 * (lane % 2);
+        unsigned shift = 2 * ((g / 2) % 4);
+        float scale = ERGO_HALF(*(ERGO_DEVICE const unsigned short *)(block + 80)) * (block[g] & 15);
+        float bias = ERGO_HALF(*(ERGO_DEVICE const unsigned short *)(block + 82)) * (block[g] >> 4);
+        for (unsigned j = 0; j < 8; j++)
+            dst[j * STRIDE] = scale * ((block[start + j] >> shift) & 3) - bias;
+    }
+}
 
 ERGO_INLINE float ergo_dot_reduce(float sum) {
 #ifdef __METAL_VERSION__
@@ -118,8 +147,49 @@ static __global__ void kernel_ergo_project4(float *out, const unsigned char *wei
                     x + (size_t)token * width, type, width, rows, lane);
 }
 #endif
+/* Each block shares a 32-row weight tile across 16 or 32 routed tokens.
+ * Decode directly to F32. Only the valid token tail is written. */
+template <unsigned TYPE, unsigned T>
+static __global__ void ergo_tiled_projection(float *out, const unsigned char *weights, const float *x,
+                                             unsigned width, unsigned rows, unsigned batch) {
+    constexpr unsigned R = 32, K = 32;
+    __shared__ float wtile[K * (R + 1)], xtile[T][K];
+    float sum[T / 8][2] = {};
+    unsigned tid = threadIdx.x, r = tid / 4, entry = tid % 4;
+    unsigned row_base = blockIdx.x * R, token_base = blockIdx.y * T;
+    const unsigned stride = width / 256 * (TYPE == 16 ? 66 : 84);
+    const unsigned char *row = weights + (size_t)(row_base + r) * stride;
+    for (unsigned k = 0; k < width; k += K) {
+        const unsigned char *block = row + (k / 256) * (TYPE == 16 ? 66 : 84);
+        ergo_unpack_eight<R + 1>(wtile + entry * 8 * (R + 1) + r, block, TYPE, (k % 256) / 8 + entry);
+        for (unsigned i = tid; i < T * K; i += 128) {
+            unsigned t = token_base + i / K;
+            xtile[i / K][i % K] = t < batch ? x[(size_t)t * width + k + i % K] : 0;
+        }
+        __syncthreads();
+#pragma unroll
+        for (unsigned j = 0; j < K; j++) {
+            float a = wtile[j * (R + 1) + tid % 16], b = wtile[j * (R + 1) + tid % 16 + 16];
+#pragma unroll
+            for (unsigned q = 0; q < T / 8; q++) {
+                float v = xtile[q * 8 + tid / 16][j];
+                sum[q][0] = fmaf(a, v, sum[q][0]);
+                sum[q][1] = fmaf(b, v, sum[q][1]);
+            }
+        }
+        __syncthreads();
+    }
+    for (unsigned q = 0; q < T / 8; q++) {
+        unsigned t = token_base + q * 8 + tid / 16;
+        if (t < batch) {
+            out[(size_t)t * rows + row_base + tid % 16] = sum[q][0];
+            out[(size_t)t * rows + row_base + tid % 16 + 16] = sum[q][1];
+        }
+    }
+}
 #endif
 #undef ERGO_DEVICE
+#undef ERGO_SHARED
 #undef ERGO_INLINE
 #undef ERGO_GRID
 #undef ERGO_SIGNS
@@ -351,28 +421,8 @@ kernel void kernel_ergo_quant_mm(device float *out [[buffer(0)]], device const u
         for (unsigned at = tid; at < M * K / 8; at += 128) {
             unsigned r = at / (K / 8), col = k + (at % (K / 8)) * 8, lane = (col / 8) % 32;
             device const uchar *packed = weights + (size_t)(row + r) * stride;
-            threadgroup float *dst = tile + at * 8;
-            if (p[0] == 16) {
-                unsigned sub = lane / 4, entry = lane % 4;
-                device const uchar *q = packed + (col / 256) * 66;
-                device const ushort *code = (device const ushort *)(q + 2 + 8 * sub);
-                unsigned fields = code[2] | ((unsigned)code[3] << 16);
-                ulong grid = ds4_metal_iq2xxs_grid[q[2 + 8 * sub + entry]];
-                unsigned signs = ds4_metal_ksigns_iq2xs[(fields >> (7 * entry)) & 127];
-                float d = float(as_type<half>(*(device const ushort *)q)) * ((fields >> 28) + 0.5f) * 0.25f;
-                for (unsigned j = 0; j < 8; j++) {
-                    float v = d * ((grid >> (8 * j)) & 255);
-                    dst[j] = signs & (1u << j) ? -v : v;
-                }
-            } else {
-                device const uchar *q = packed + (col / 256) * 84;
-                unsigned g = lane / 2, start = 16 + 32 * (g / 8) + 16 * (g % 2) + 8 * (lane % 2);
-                unsigned shift = 2 * ((g / 2) % 4);
-                float ds = float(as_type<half>(*(device const ushort *)(q + 80))) * (q[g] & 15);
-                float dm = float(as_type<half>(*(device const ushort *)(q + 82))) * (q[g] >> 4);
-                for (unsigned j = 0; j < 8; j++)
-                    dst[j] = ds * ((q[start + j] >> shift) & 3) - dm;
-            }
+            unsigned block_size = p[0] == 16 ? 66 : 84;
+            ergo_unpack_eight<1>(tile + at * 8, packed + (col / 256) * block_size, p[0], lane);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         auto current = a.slice(k, 0);
