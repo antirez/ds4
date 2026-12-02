@@ -181,9 +181,9 @@ def oracle(
     from glm53_manifest import load_index, load_safetensors_header
     from ergo_quantize import source_array
 
-    weights = {
-        t.name: t for t in gguf.GGUFReader(model_path or root / "model.gguf", mode="c").tensors
-    }
+    # All checkpoint weights are immutable. Linux can reject a private
+    # writable mapping of the full 343 GiB model at commit-accounting time.
+    weights = {t.name: t for t in gguf.GGUFReader(model_path or root / "model.gguf").tensors}
     cfg = json.loads((root / "config.json").read_text())
     cfg["num_hidden_layers"] = sum(k.endswith(".attn_qkv.weight") for k in weights)
     del cfg["quantization_config"]
