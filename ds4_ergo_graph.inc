@@ -1150,17 +1150,59 @@ static uint32_t ergo_live_rows(uint32_t layer, uint32_t pos) {
     return pos;
 }
 
-static uint64_t ergo_payload_bytes(ds4_session *s, uint32_t pos) {
-    if (!s->ergo || !pos)
-        return 0;
-    uint64_t words = DS4_SESSION_PAYLOAD_U32_FIELDS + (uint64_t)pos + DS4_N_VOCAB;
+static uint64_t ergo_payload_size(uint32_t pos, size_t kv_word) {
+    uint64_t rows = 0;
     for (uint32_t l = 0; l < DS4_N_LAYER; l++)
-        words += 2ull * ergo_live_rows(l, pos) * DS4_N_HEAD_KV * DS4_N_HEAD_DIM;
-    return words * sizeof(float) + 64; /* ASCII calibration SHA-256 */
+        rows += ergo_live_rows(l, pos);
+    uint64_t words = DS4_SESSION_PAYLOAD_U32_FIELDS + (uint64_t)pos + DS4_N_VOCAB;
+    return words * sizeof(uint32_t) + 64 + 2 * rows * DS4_N_HEAD_KV * DS4_N_HEAD_DIM * kv_word;
 }
 
-static int ergo_transfer_kv(ds4_session *s, FILE *fp, uint32_t pos, uint64_t *remaining, char *err,
-                            size_t errlen) {
+static uint64_t ergo_payload_bytes(ds4_session *s, uint32_t pos) {
+    return s->ergo && pos ? ergo_payload_size(pos, sizeof(uint16_t)) : 0;
+}
+
+/* The GPU stores BF16 keys and values in F32 words. Only the upper half
+ * carries information. Expand backwards on restore so one buffer suffices. */
+static int ergo_packed_span(FILE *fp, ds4_gpu_tensor *kv, uint64_t offset, uint64_t bytes, uint8_t *buf,
+                            uint64_t *remaining, char *err, size_t errlen) {
+    while (bytes) {
+        size_t n = bytes < DS4_SESSION_IO_CHUNK ? (size_t)bytes : DS4_SESSION_IO_CHUNK;
+        if (remaining) {
+            if (payload_read_bytes(fp, buf, n / 2, remaining, err, errlen))
+                return 1;
+            for (size_t j = n / sizeof(uint32_t); j > 0; j--) {
+                uint16_t hi;
+                memcpy(&hi, buf + (j - 1) * sizeof(hi), sizeof(hi));
+                uint32_t word = (uint32_t)hi << 16;
+                memcpy(buf + (j - 1) * sizeof(word), &word, sizeof(word));
+            }
+            if (!ds4_gpu_tensor_write(kv, offset, buf, n)) {
+                payload_set_err(err, errlen, "cannot restore Ergo KV cache");
+                return 1;
+            }
+        } else {
+            if (!ds4_gpu_tensor_read(kv, offset, buf, n)) {
+                payload_set_err(err, errlen, "cannot read Ergo KV cache");
+                return 1;
+            }
+            for (size_t j = 0; j < n / sizeof(uint32_t); j++) {
+                uint32_t word;
+                memcpy(&word, buf + j * sizeof(word), sizeof(word));
+                uint16_t hi = (uint16_t)(word >> 16);
+                memcpy(buf + j * sizeof(hi), &hi, sizeof(hi));
+            }
+            if (payload_write_bytes(fp, buf, n / 2, err, errlen))
+                return 1;
+        }
+        offset += n;
+        bytes -= n;
+    }
+    return 0;
+}
+
+static int ergo_transfer_kv(ds4_session *s, FILE *fp, uint32_t pos, bool packed, uint64_t *remaining,
+                            char *err, size_t errlen) {
     if (!ds4_gpu_ergo_bind_device(s->engine->gpu_cfg.device_indices[0])) {
         snprintf(err, errlen, "cannot select Ergo GPU for KV transfer");
         return 1;
@@ -1177,12 +1219,11 @@ static int ergo_transfer_kv(ds4_session *s, FILE *fp, uint32_t pos, uint64_t *re
                     n = pos - first;
                 uint64_t offset = ((uint64_t)plane * cap + row) * stride;
                 ds4_gpu_tensor *kv = s->ergo->kv[l];
-                if (remaining)
+                if (packed)
+                    rc = ergo_packed_span(fp, kv, offset, n * stride, buf, remaining, err, errlen);
+                else
                     rc = payload_read_tensor_span(fp, kv, offset, n * stride, buf, DS4_SESSION_IO_CHUNK,
                                                   remaining, err, errlen);
-                else
-                    rc = payload_write_tensor_span(fp, kv, offset, n * stride, buf, DS4_SESSION_IO_CHUNK, err,
-                                                   errlen);
                 first += n;
             }
         }
@@ -1204,7 +1245,7 @@ static int ergo_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen)
                                                         pos,
                                                         DS4_N_EMBD,
                                                         g_ds4_shape.n_full_attn_interval,
-                                                        0,
+                                                        1, /* BF16 KV on disk */
                                                         DS4_N_VOCAB,
                                                         ERGO_PAYLOAD_TAG};
     ds4_str id = {0};
@@ -1221,7 +1262,7 @@ static int ergo_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen)
     if (payload_write_bytes(fp, id.ptr, 64, err, errlen) ||
         payload_write_bytes(fp, s->logits, (uint64_t)DS4_N_VOCAB * sizeof(float), err, errlen))
         return 1;
-    return ergo_transfer_kv(s, fp, pos, NULL, err, errlen);
+    return ergo_transfer_kv(s, fp, pos, true, NULL, err, errlen);
 }
 
 static int ergo_load_payload(ds4_session *s, FILE *fp, const uint32_t *h, uint64_t remaining, char *err,
@@ -1229,8 +1270,9 @@ static int ergo_load_payload(ds4_session *s, FILE *fp, const uint32_t *h, uint64
     const uint32_t pos = h[7];
     if (s->ergo->failed || h[12] != ERGO_PAYLOAD_TAG || !pos || pos > h[2] || pos > s->ergo->ctx ||
         h[3] != DS4_N_LAYER || h[4] != DS4_N_HEAD_KV || h[5] != DS4_N_HEAD_DIM || h[6] != g_ds4_shape.n_swa ||
-        h[8] != DS4_N_EMBD || h[9] != g_ds4_shape.n_full_attn_interval || h[11] != DS4_N_VOCAB ||
-        remaining != ergo_payload_bytes(s, pos) - 4 * DS4_SESSION_PAYLOAD_U32_FIELDS) {
+        h[8] != DS4_N_EMBD || h[9] != g_ds4_shape.n_full_attn_interval || h[10] > 1 ||
+        h[11] != DS4_N_VOCAB || remaining != ergo_payload_size(pos, h[10] ? sizeof(uint16_t) : sizeof(float)) -
+                                                 sizeof(uint32_t) * DS4_SESSION_PAYLOAD_U32_FIELDS) {
         payload_set_err(err, errlen, "incompatible Ergo checkpoint");
         return 1;
     }
@@ -1257,7 +1299,7 @@ static int ergo_load_payload(ds4_session *s, FILE *fp, const uint32_t *h, uint64
     }
     s->checkpoint_valid = false;
     if (payload_read_bytes(fp, s->logits, (uint64_t)DS4_N_VOCAB * sizeof(float), &remaining, err, errlen) ||
-        ergo_transfer_kv(s, fp, pos, &remaining, err, errlen))
+        ergo_transfer_kv(s, fp, pos, h[10] == 1, &remaining, err, errlen))
         goto done;
     ds4_tokens_free(&s->checkpoint);
     s->checkpoint = tokens;

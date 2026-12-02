@@ -55,6 +55,29 @@ static int check_batch(ds4_engine *e, const int *ids, const float *ref, int n) {
     return ok;
 }
 
+/* Older Ergo payloads serialized the same BF16 values as 32-bit words. */
+static bool load_legacy_snapshot(ds4_session *s, const ds4_session_snapshot *snap, int pos, int vocab,
+                                 char *err, size_t errlen) {
+    size_t base = (DS4_SESSION_PAYLOAD_U32_FIELDS + (size_t)pos + vocab) * sizeof(uint32_t) + 64;
+    if (snap->len <= base || (snap->len - base) % 2 || snap->ptr[10 * sizeof(uint32_t)] != 1)
+        return false;
+    ds4_session_snapshot old = {.len = base + 2 * (snap->len - base)};
+    old.ptr = malloc(old.len);
+    if (!old.ptr)
+        return false;
+    memcpy(old.ptr, snap->ptr, base);
+    memset(old.ptr + 10 * sizeof(uint32_t), 0, sizeof(uint32_t));
+    for (size_t j = 0; j < snap->len - base; j += sizeof(uint16_t)) {
+        uint16_t half;
+        memcpy(&half, snap->ptr + base + j, sizeof(half));
+        uint32_t word = (uint32_t)half << 16;
+        memcpy(old.ptr + base + 2 * j, &word, sizeof(word));
+    }
+    bool ok = ds4_session_load_snapshot(s, &old, err, errlen) == 0;
+    ds4_session_snapshot_free(&old);
+    return ok;
+}
+
 typedef struct {
     ds4_session *session;
     const float *ref;
@@ -231,6 +254,10 @@ int main(int argc, char **argv) {
     ds4_session_free(s);
     s = NULL;
     if (ds4_session_create(&s, e, 12) || ds4_session_load_snapshot(s, &snap, err, sizeof(err)) ||
+        ds4_session_eval(s, ids[0], err, sizeof(err)) || ds4_session_copy_logits(s, out, n) != n ||
+        memcmp(out, saved, bytes))
+        goto done;
+    if (!load_legacy_snapshot(s, &snap, tokens.len, n, err, sizeof(err)) ||
         ds4_session_eval(s, ids[0], err, sizeof(err)) || ds4_session_copy_logits(s, out, n) != n ||
         memcmp(out, saved, bytes))
         goto done;
