@@ -9,6 +9,7 @@ memory needed for other weights, activations, scratch, and the context.
 
 Metal supports streaming for DeepSeek, GLM and [Qwen3.8](QWEN38_FLASH_NEXT.md).
 CUDA has streaming paths too, and ROCm supports GLM 5.2/5.3 streaming.
+Amazon Ergo streams on Metal, CUDA and ROCm. [Ergo setup](../README.md#amazon-ergo)
 Do not infer support for every model
 and tensor layout from the existence of the flag.
 

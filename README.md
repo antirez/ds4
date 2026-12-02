@@ -9,7 +9,8 @@ a small native inference engine optimized first for
 **DeepSeek V4 Flash** (including the experimental vision model),
 **DeepSeek V4.1 Flash** (Metal, and text inference on CUDA),
 and additionally **GLM 5.2 and 5.3**, **GLM 5.3 Flash** and
-**DeepSeek V4 PRO**, and **Qwen3.8 Flash Next** (Metal and CUDA). The code is self-contained and
+**DeepSeek V4 PRO**, **Qwen3.8 Flash Next** (Metal and CUDA), and
+**Amazon Ergo** (Metal, CUDA and ROCm). The code is self-contained and
 deliberately narrow, not a general GGUF runner: you need to use the
 GGUF files the project produces, that are part of the project
 itself.
@@ -194,6 +195,61 @@ Speculative decoding is opt-in. GLM and Qwen use `--mtp`; V4 Flash DSpark needs 
 support GGUF. It can improve generation, but not every workload benefits.
 Read [speculative decoding](docs/SPECULATIVE_DECODING.md) for setup and the
 difference between default opportunistic sampling and `--mtp-exact-sampling`.
+
+### Amazon Ergo
+
+Run the 342.83 GiB Ergo GGUF from a local SSD on Metal, CUDA or ROCm.
+The engine keeps attention, shared experts,
+and the output projection in GPU-accessible memory. It reads embedding rows and
+routed expert pairs on demand. The 64-layer model uses 8 of 256 experts per
+routed layer. Its up projections use calibrated IQ2_XXS and its down
+projections use Q2_K. Ergo uses squared ReLU and has no routed gate projection.
+The router and all other tensors retain their released BF16 or F32 precision.
+
+```sh
+./ds4 -m /path/to/Ergo-IQ2_XXS-Q2_K.gguf --ssd-streaming --ctx 8192 --nothink -p 'What is the capital of Portugal?'
+./ds4-server -m /path/to/Ergo-IQ2_XXS-Q2_K.gguf --ssd-streaming --ctx 8192
+```
+
+The server advertises `amazon-ergo`. The default cache size accounts for the
+device memory budget and the requested context. Use
+`--ssd-streaming-cache-experts N` to set the number of cached expert pairs.
+Each pair occupies 18.75 MiB. `--ssd-streaming-preload-experts N` reads up to
+N of the most frequently routed pairs at startup using the ranking in the
+GGUF. `--ssd-streaming-cold` skips this preload.
+
+Prefill uses chunks of up to 1024 tokens by default. `--prefill-chunk 2048`
+raises the limit for longer prompts. On Metal, large batches can stream the
+next layer into a second buffer while the GPU evaluates the current one.
+Both buffers count toward the configured expert cache. CUDA and ROCm read the
+experts selected by each batch and start evaluating them as reads finish.
+
+Conversion requires Python with PyTorch, NumPy and `tokenizers`. Calibration
+runs one layer at a time on Amazon's original MXFP4 weights. Set
+`--device mps` on Apple Silicon or `--device cuda` with CUDA or ROCm PyTorch.
+[Source checkpoint](https://huggingface.co/Amazon-FMR/Ergo/tree/5700ec7df58ec686f71aff5705e640c03aa530f9)
+
+```sh
+make -C gguf-tools quants-shared
+python3 gguf-tools/ergo_calibrate.py /path/to/Ergo /path/to/calibration.txt ./ergo-cal --device mps
+python3 gguf-tools/ergo_quantize.py /path/to/Ergo ./ergo-cal ./Ergo-IQ2_XXS-Q2_K.gguf --threads 12
+```
+
+The calibration command accepts plain text or DwarfStar's rendered imatrix
+prompts. The converter records the calibration identity in the GGUF and
+resumes interrupted conversions at completed source shards.
+
+To compare the native engine against Hugging Face without the full checkpoint,
+use the four-layer fixture. Install `gguf` and a `transformers` version with
+`ErgoForCausalLM` in the same Python environment.
+
+```sh
+python3 tests/test_ergo_reference.py fixture /tmp/ergo-fixture
+python3 tests/test_ergo_reference.py oracle /tmp/ergo-fixture
+make test-ergo-session ERGO_FIXTURE=/tmp/ergo-fixture                   # Metal
+make test-ergo-session CUDA_ARCH=sm_121a ERGO_FIXTURE=/tmp/ergo-fixture # DGX Spark
+make test-ergo-session-rocm ERGO_FIXTURE=/tmp/ergo-fixture              # Strix Halo
+```
 
 ### Output and power
 
