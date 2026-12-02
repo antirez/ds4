@@ -74201,17 +74201,32 @@ static int ds4_engine_open_internal(ds4_engine **out,
     config_validate_model(&e->model);
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERGO) {
         vocab_load(&e->vocab, &e->model);
+        if (opt->dspark && (!opt->mtp_path || !opt->mtp_path[0])) {
+            fprintf(stderr, "ds4: Ergo DSpark requires --mtp-model FILE\n");
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+        if (opt->mtp_path && opt->mtp_path[0]) {
+            model_open(&e->mtp_model, opt->mtp_path, false, false);
+            e->dspark = true;
+            e->support_kind = DS4_SUPPORT_DSPARK;
+            if (!opt->dspark_confidence_threshold_set)
+                e->dspark_confidence_threshold = 0.0f;
+        }
         bool ok = opt->inspect_only;
 #ifndef DS4_NO_GPU
         if (!opt->inspect_only) {
             ok = graph_backend && opt->tp.role == DS4_TP_NONE && !opt->cuda_tensor_parallel &&
                  opt->distributed.role == DS4_DISTRIBUTED_NONE && !load_slice &&
-                 !opt->vision_path && !opt->mtp_path && !opt->dspark && !opt->directional_steering_file &&
+                 !opt->vision_path && !opt->directional_steering_file &&
                  ergo_gpu_open(e, gpu_cfg);
             e->metal_ready = ok;
         }
         if (ok)
             ok = ergo_model_load(e, opt->inspect_only);
+        if (ok && e->ergo && e->ergo->dspark)
+            e->dspark_weights.block_size = e->ergo->dspark->block_size;
 #endif
         if (!ok) {
             fprintf(stderr, "ds4: Ergo requires a single Metal, CUDA or ROCm GPU and a valid Ergo GGUF\n");
@@ -76649,6 +76664,7 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
         s->engine = e;
         s->ctx_size = ctx_size;
         s->logits = xcalloc(DS4_N_VOCAB, sizeof(float));
+        s->sample_probs = xcalloc(DS4_N_VOCAB, sizeof(float));
         if (!ergo_session_create(s, e, (uint32_t)ctx_size)) {
             ds4_session_free(s);
             return 1;
@@ -77153,6 +77169,7 @@ void ds4_session_free(ds4_session *s) {
     if (!s) return;
 #ifndef DS4_NO_GPU
     if (s->engine && s->engine->ergo) {
+        ds4_session_print_dspark_stats(s);
         if (s->ergo) {
             uint64_t reserved = s->ergo->reserved;
             ergo_session_free(s->ergo);
@@ -77162,6 +77179,7 @@ void ds4_session_free(ds4_session *s) {
         }
         free(s->checkpoint_images);
         ds4_tokens_free(&s->checkpoint);
+        free(s->sample_probs);
         free(s->logits);
         free(s);
         return;
@@ -88830,6 +88848,11 @@ static int ds4_session_eval_speculative_argmax_impl(
         return ds41_session_speculate(s, first_token, accepted_cap, eos_token, ignore_eos,
             think_mode, 0, 0, 1, 0, NULL, accepted, err, errlen);
 #endif
+#ifndef DS4_NO_GPU
+    if (s->ergo)
+        return ergo_session_speculate(s, first_token, accepted_cap, eos_token, ignore_eos,
+            think_mode, 0, 0, 1, 0, NULL, accepted, err, errlen);
+#endif
     if (s->distributed) {
         if (!accepted) return 0;
         if (ds4_session_eval(s, first_token, err, errlen) != 0) return -1;
@@ -89712,6 +89735,11 @@ int ds4_session_eval_speculative(ds4_session *s, int first_token,
         return ds41_session_speculate(s, first_token, accepted_cap, eos_token, false,
             DS4_THINK_HIGH, temperature, top_k, top_p, min_p, rng, accepted, err, errlen);
 #endif
+#ifndef DS4_NO_GPU
+    if (s->ergo)
+        return ergo_session_speculate(s, first_token, accepted_cap, eos_token, false,
+            DS4_THINK_HIGH, temperature, top_k, top_p, min_p, rng, accepted, err, errlen);
+#endif
     if (s->distributed || ds4_session_is_cpu(s)) {
         if (ds4_session_eval(s, first_token, err, errlen) != 0) return -1;
         accepted[0] = first_token;
@@ -89856,6 +89884,10 @@ void ds4_session_invalidate(ds4_session *s) {
     if (s->ds41_graph_ready) ds41_graph_reset(&s->ds41_graph);
 #endif
     ds4_session_glm_reset_dense_cache(s);
+    if (s->ergo && s->ergo->dspark) {
+        s->ergo->dspark->kv_pos = 0;
+        s->ergo->dspark->rewind_end = 0;
+    }
 #endif
 }
 
@@ -89994,6 +90026,8 @@ bool ds4_session_rewind_speculative(ds4_session *s, int pos) {
         return true;
     }
 #endif
+    if (s && s->ergo)
+        return ergo_session_rewind_speculative(s, pos);
     return s && s->engine && pos >= 0 && dspark_rewind_recent(s, pos);
 #endif
 }
@@ -90056,6 +90090,10 @@ void ds4_session_rewind(ds4_session *s, int pos) {
     s->glm_mtp_have = 0;
     s->glm_mtp_rollback_valid = false;
     ds4_session_glm_cap_dense_cache(s);
+    if (s->ergo && s->ergo->dspark) {
+        s->ergo->dspark->kv_pos = pos ? UINT32_MAX : 0u;
+        s->ergo->dspark->rewind_end = 0;
+    }
 #endif
 }
 

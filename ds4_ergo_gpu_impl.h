@@ -96,9 +96,11 @@ int ds4_gpu_ergo_project(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight, cons
 int ds4_gpu_ergo_rows(const ds4_ergo_args *p, ds4_gpu_tensor *out, ds4_gpu_tensor *aux,
                       const ds4_gpu_tensor *x, const ds4_gpu_tensor *w, const ds4_gpu_tensor *v,
                       const ds4_gpu_tensor *map) {
-    if (!p || p->op > ERGO_ATTN || !out || !x || !p->rows || !p->dim ||
-        (p->op >= ERGO_PREP && (!p->cap || !p->head_dim || p->head_dim > 128 || !p->kv_heads || !p->heads ||
-                                p->heads % p->kv_heads)))
+    if (!p || p->op > ERGO_DSPARK_PREP || !out || !x || !p->rows || !p->dim ||
+        ((p->op == ERGO_PREP || p->op == ERGO_ATTN || p->op == ERGO_DSPARK_PREP) &&
+         (!p->cap || !p->head_dim || p->head_dim > 128 || !p->kv_heads || !p->heads ||
+          p->heads % p->kv_heads)) ||
+        (p->op == ERGO_CAPTURE && (!p->used || p->expert >= p->used)))
         return 0;
     /* Bind every argument even on validation-enabled Metal devices. Kernels
      * only dereference the buffers their operation uses. */
