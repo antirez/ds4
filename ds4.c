@@ -46145,6 +46145,13 @@ static void tokenize_span(const ds4_vocab *vocab, const char *p, size_t n, token
 static void tokenize_rendered_chat_vocab(const ds4_vocab *vocab, const char *text,
                                          token_vec *out) {
     if (!text) text = "";
+    /* Ergo's tokenizer recognizes its own added tokens in both ordinary and
+     * rendered text. Markers from other chat templates are literal input. */
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERGO) {
+        ergo_tokenize(vocab, text, out);
+        return;
+    }
+
 
     const char *span = text;
     const char *p = text;

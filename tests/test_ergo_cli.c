@@ -9,8 +9,9 @@ int main(int argc, char **argv) {
     ds4_engine *e = NULL;
     ds4_engine_options options = {.model_path = argv[1], .inspect_only = true};
     assert(ds4_engine_open(&e, &options) == 0 && ds4_engine_is_ergo(e));
-    const char *rendered = "System<ctrl0>ab<ctrl100>\nUser<ctrl0>xyz<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>";
-    cli_generation_options gen = {.system = "ab", .prompt = "xyz", .think_mode = DS4_THINK_NONE};
+    const char *rendered = "System<ctrl0>ab<ctrl100>\nUser<ctrl0>xyz <think>literal</think> [gMASK] <|im_start|>"
+                           "<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>";
+    cli_generation_options gen = {.system = "ab", .prompt = "xyz <think>literal</think> [gMASK] <|im_start|>", .think_mode = DS4_THINK_NONE};
     ds4_tokens chat = {0}, from_text = {0};
     build_prompt(e, &gen, &chat);
     gen.prompt = rendered;
