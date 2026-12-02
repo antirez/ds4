@@ -938,10 +938,15 @@ static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsig
     }
     unsigned d = DS4_N_EMBD, heads = DS4_N_HEAD, kv = DS4_N_HEAD_KV, hd = DS4_N_HEAD_DIM;
     for (unsigned i = 0; i < b; i++) {
-        if ((unsigned)ids[i] >= DS4_N_VOCAB ||
-            !ergo_read(s->io.fd, s->m->embedding->abs_offset + (uint64_t)(unsigned)ids[i] * d * 4,
-                       (uint64_t)d * 4, s->emb_host + (size_t)i * d))
+        if ((unsigned)ids[i] >= DS4_N_VOCAB)
             return false;
+        if (!ergo_read(s->io.fd, s->m->embedding->abs_offset + (uint64_t)(unsigned)ids[i] * d * 4,
+                       (uint64_t)d * 4, s->emb_host + (size_t)i * d)) {
+            pthread_mutex_lock(&s->io.lock);
+            s->io.error = true;
+            pthread_mutex_unlock(&s->io.lock);
+            return false;
+        }
     }
     if (!ds4_gpu_tensor_write(s->state, 0, s->emb_host, (uint64_t)b * d * 4))
         return false;
@@ -1045,11 +1050,27 @@ static int ergo_extend(ds4_session *s, const int *ids, unsigned count, char *err
             b = g->batch;
         bool last = at + b == count;
         if (!ergo_forward(s, ids + at, b, (unsigned)s->checkpoint.len, last)) {
-            (void)ds4_gpu_end_commands();
-            (void)ds4_gpu_synchronize();
-            g->failed = true;
+            bool gpu_ok = ds4_gpu_synchronize();
+            bool reads_ok = ergo_wait_reads(&g->io, g->io.end, NULL);
+            if (gpu_ok && !reads_ok) {
+                /* A failed read can leave a published cache key pointing to
+                 * partial weights. All workers and GPU commands have drained.
+                 * Drop cached keys and replay the retained tokens on retry. */
+                for (uint32_t j = 0; j < g->nslots; j++) {
+                    ergo_slot *slot = &g->io.slots[j];
+                    if (slot->key >= 0)
+                        g->directory[slot->key] = -1;
+                    slot->key = -1;
+                    slot->age = 0;
+                }
+                pthread_mutex_lock(&g->io.lock);
+                g->io.error = false;
+                pthread_mutex_unlock(&g->io.lock);
+            } else {
+                g->failed = true;
+            }
             s->checkpoint_valid = false;
-            snprintf(err, errlen, "Ergo GPU execution or SSD read failed");
+            snprintf(err, errlen, reads_ok ? "Ergo GPU execution failed" : "Ergo SSD read failed");
             return 1;
         }
         for (unsigned j = 0; j < b; j++)
@@ -1069,9 +1090,13 @@ static int ergo_append(ds4_session *s, const int *ids, unsigned count, char *err
         ds4_tokens previous = s->checkpoint;
         s->checkpoint = (ds4_tokens){0};
         int rc = ergo_extend(s, previous.v, (unsigned)previous.len, err, errlen);
-        ds4_tokens_free(&previous);
-        if (rc)
+        if (rc) {
+            ds4_tokens_free(&s->checkpoint);
+            s->checkpoint = previous;
+            s->checkpoint_valid = false;
             return rc;
+        }
+        ds4_tokens_free(&previous);
     }
     return ergo_extend(s, ids, count, err, errlen);
 }

@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static int compare(const float *out, const float *ref, int n, int pos) {
     double dot = 0, a = 0, b = 0, worst = 0;
@@ -51,6 +52,54 @@ static int check_batch(ds4_engine *e, const int *ids, const float *ref, int n) {
     ds4_session_free(b);
     ds4_session_free(a);
     free(out);
+    return ok;
+}
+
+/* Remove the last routed down projection from a private copy of the fixture.
+ * A short SSD read must fail the current request. Once the file is restored,
+ * retrying the token in the same session must reproduce every original logit. */
+static bool check_read_retry(ds4_engine_options options, const int *ids, int n) {
+    char path[] = "/tmp/ds4-ergo-read-XXXXXX", err[160] = "";
+    FILE *src = fopen(options.model_path, "rb");
+    int fd = mkstemp(path);
+    ds4_engine *e = NULL;
+    ds4_session *s = NULL;
+    ds4_session_snapshot snap = {0};
+    unsigned char *data = NULL;
+    size_t logits_bytes = (size_t)n * sizeof(float);
+    float *expected = malloc(logits_bytes), *got = malloc(logits_bytes);
+    bool ok = false;
+    /* Six 256x256 Q2_K matrices rounded to the fixture's 16 KiB alignment. */
+    const long tail = 128 * 1024;
+    if (!src || fd < 0 || !expected || !got || fseek(src, 0, SEEK_END)) goto done;
+    long size = ftell(src);
+    if (size <= tail || size > 16 * 1024 * 1024 || fseek(src, 0, SEEK_SET)) goto done;
+    data = malloc((size_t)size);
+    if (!data || fread(data, 1, (size_t)size, src) != (size_t)size ||
+        write(fd, data, (size_t)size) != size) goto done;
+    options.model_path = path;
+    options.ssd_streaming_cache_experts = 1;
+    options.ssd_streaming_cold = true;
+    ds4_tokens first = {.v = (int *)ids, .len = 1};
+    if (ds4_engine_open(&e, &options) || ds4_session_create(&s, e, 24) ||
+        ds4_session_sync(s, &first, err, sizeof(err)) || ds4_session_save_snapshot(s, &snap, err, sizeof(err)) ||
+        ds4_session_eval(s, ids[1], err, sizeof(err)) || ds4_session_copy_logits(s, expected, n) != n ||
+        ds4_session_load_snapshot(s, &snap, err, sizeof(err)) || ftruncate(fd, size - tail)) goto done;
+    if (!ds4_session_eval(s, ids[1], err, sizeof(err)) ||
+        !ds4_session_eval(s, ids[1], err, sizeof(err)) ||
+        pwrite(fd, data + size - tail, (size_t)tail, size - tail) != tail ||
+        ds4_session_eval(s, ids[1], err, sizeof(err)) || ds4_session_copy_logits(s, got, n) != n) goto done;
+    ok = memcmp(got, expected, logits_bytes) == 0;
+done:
+    if (!ok) fprintf(stderr, "Ergo SSD read retry failed: %s\n", err);
+    ds4_session_snapshot_free(&snap);
+    ds4_session_free(s);
+    ds4_engine_close(e);
+    free(expected);
+    free(got);
+    free(data);
+    if (src) fclose(src);
+    if (fd >= 0) { close(fd); unlink(path); }
     return ok;
 }
 
@@ -176,7 +225,10 @@ int main(int argc, char **argv) {
     }
     ds4_tokens_free(&long_prompt);
     if (!match || memcmp(out, saved, bytes)) goto done;
-    puts("Ergo reference, SSD eviction, prefill, decode, rewind and snapshots passed");
+    ds4_session_free(s); s = NULL;
+    ds4_engine_close(e); e = NULL;
+    if (!check_read_retry(options, ids, n)) goto done;
+    puts("Ergo reference, SSD eviction and retry, prefill, decode, rewind and snapshots passed");
     rc = 0;
 done:
     if (rc)
