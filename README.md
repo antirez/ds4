@@ -208,14 +208,18 @@ The router and all other tensors retain their released BF16 or F32 precision.
 
 The reference GGUF is 368,112,467,968 bytes. Its SHA-256 is
 `5458f08f965cbdb78a3b891db497e603f266ba306b818567966c8cf4b3c74e72`.
-Calibration used 8,192 tokens from 39 prompts. All 1,023 non-expert tensors
-match Amazon's checkpoint byte for byte after accounting for matrix layout.
+Calibration used 8,192 tokens from 39 prompts and reached 16,076 of the
+16,128 routed experts across all layers. For the other 52, the converter used
+its weight-based IQ2_XXS and ordinary Q2_K fits. All 1,023 tensors outside
+the routed experts match Amazon's checkpoint byte for byte after accounting
+for matrix layout.
 
 On a held-out 190-token comparison with Hugging Face Transformers, the original
-MXFP4 checkpoint scored 4.563 perplexity and the GGUF scored 4.753.
-Across 191 prefixes, DwarfStar's highest-scoring token matched the independent
-GGUF reference at 188 positions on Metal, 186 on CUDA and 188 on ROCm.
-At every position, all three selected a token in the reference's top five.
+MXFP4 checkpoint scored 4.563 perplexity and the GGUF scored 4.753. In
+single-token decode across 191 prefixes, DwarfStar's top token matched the
+independent GGUF reference at 188 positions on Metal, 186 on CUDA and 188 on
+ROCm. At every position, all three selected a token in the reference's top
+five.
 
 ```sh
 ./ds4 -m /path/to/Ergo-IQ2_XXS-Q2_K.gguf --ssd-streaming --ctx 8192 --nothink -p 'What is the capital of Portugal?'
@@ -232,11 +236,38 @@ N of the most frequently routed pairs at startup using the ranking in the
 GGUF. `--ssd-streaming-cold` skips this preload.
 
 Prefill uses up to 2,048 tokens per chunk by default and selects a smaller
-chunk when GPU memory is tight. For long prompts, `--prefill-chunk 8192`
-reads each active expert fewer times at the cost of more temporary memory. On Metal, large batches can stream the
-next layer into a second buffer while the GPU evaluates the current one.
-Both buffers count toward the configured expert cache. CUDA and ROCm read the
-experts selected by each batch and start evaluating them as reads finish.
+chunk when GPU memory is tight. For long prompts, `--prefill-chunk 8192` reads
+each active expert fewer times at the cost of more temporary memory. On Metal,
+large batches can stream the next layer into a second buffer while the GPU
+evaluates the current one. Both buffers count toward the configured expert
+cache. CUDA and ROCm read the experts selected by each batch and start
+evaluating them as reads finish. On Metal, a residency set holds the budgeted
+dense weights while SSD workers read through bounded CPU buffers.
+
+Each 128 GB machine ran the full GGUF from its local SSD with automatic cache
+sizing. Rates are tokens per second. The prefill columns give the prompt
+lengths. The 8,000-token run used `--prefill-chunk 8192`. Decode used 190
+teacher-forced tokens after a one-token prompt.
+
+| Machine | 128 | 512 | 2,048 | 8,000 | Decode |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| M5 Max · Metal | 9.13 | 21.68 | 68.78 | 70.11 | 1.66 |
+| DGX Spark GB10 · CUDA | 8.01 | 23.93 | 46.87 | 55.61 | 1.60 |
+| Strix Halo Radeon 8060S · ROCm | 3.16 | 9.98 | 18.92 | 19.83 | 1.02 |
+
+With the default chunk size, the same 8,000-token prompt ran at 56.95, 44.44
+and 18.07 tokens/s on the M5 Max, Spark and Strix Halo respectively.
+
+On an 8,000-token prompt followed by four decode steps, all three backends
+selected a token in the Hugging Face GGUF reference's top five at every one
+of 130 sampled positions. Top-one agreement was 126–128 of 130 across chunk
+sizes 1,024, 2,048, 4,096 and 8,000.
+
+On macOS 26.5.2, two earlier stress runs using uncached reads into Metal
+buffers ended in watchdog resets. The final M5 Max build streamed 8.03 TiB
+through the expert cache with normal macOS memory pressure. Its last
+8,000-token pass reproduced the saved logits while another process verified
+the full GGUF checksum.
 
 Conversion requires Python with PyTorch, NumPy and `tokenizers`. Calibration
 runs one layer at a time on Amazon's original MXFP4 weights. Set
