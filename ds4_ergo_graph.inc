@@ -927,7 +927,8 @@ static void ergo_hint_next(const ergo_session *s, unsigned layer, unsigned b) {
     }
 }
 
-static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsigned pos, bool logits) {
+static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsigned pos, unsigned total_tokens,
+                         bool logits, bool *interrupted) {
     ergo_session *s = session->ergo;
     if (!ds4_gpu_ergo_bind_device(session->engine->gpu_cfg.device_indices[0]))
         return false;
@@ -969,7 +970,12 @@ static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsig
     if (staged)
         ergo_stage_layer(s, g_ds4_shape.n_leading_dense);
     uint32_t power = session->engine->power_percent;
+    unsigned displayed = pos;
     for (unsigned il = 0; il < DS4_N_LAYER; il++) {
+        if (ds4_session_cancelled(session)) {
+            *interrupted = true;
+            return false;
+        }
         double started = power < 100 ? now_sec() : 0;
         ergo_layer *l = s->m->layers + il;
         unsigned total = heads + 2 * kv;
@@ -1015,6 +1021,13 @@ static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsig
             if (!ds4_gpu_begin_commands())
                 return false;
         }
+        if (b > 1 && session->display_progress && il + 1 < DS4_N_LAYER) {
+            unsigned current = pos + (uint64_t)b * (il + 1) / DS4_N_LAYER;
+            if (current > displayed) {
+                session->display_progress(session->display_progress_ud, "prefill_display", current, total_tokens);
+                displayed = current;
+            }
+        }
     }
     if (logits) {
         ds4_gpu_tensor *last = ds4_gpu_tensor_view(s->state, (uint64_t)(b - 1) * d * 4, (uint64_t)d * 4);
@@ -1039,19 +1052,29 @@ static int ergo_extend(ds4_session *s, const int *ids, unsigned count, char *err
             snprintf(err, errlen, "invalid Ergo token ID");
             return 1;
         }
-    unsigned at = 0;
+    unsigned at = 0, target = (unsigned)s->checkpoint.len + count;
+    if (count > 1 && s->display_progress)
+        s->display_progress(s->display_progress_ud, "prefill_display", s->checkpoint.len, target);
     while (at < count) {
         if (ds4_session_cancelled(s)) {
             snprintf(err, errlen, "Ergo request cancelled");
-            return 1;
+            return DS4_SESSION_SYNC_INTERRUPTED;
         }
         unsigned b = count - at;
         if (b > g->batch)
             b = g->batch;
-        bool last = at + b == count;
-        if (!ergo_forward(s, ids + at, b, (unsigned)s->checkpoint.len, last)) {
+        /* A progress callback may save the checkpoint at a chunk boundary.
+         * Produce its logits before publishing the durable token position. */
+        bool logits = at + b == count || s->progress;
+        bool interrupted = false;
+        if (!ergo_forward(s, ids + at, b, (unsigned)s->checkpoint.len, target, logits, &interrupted)) {
             bool gpu_ok = ds4_gpu_synchronize();
             bool reads_ok = ergo_wait_reads(&g->io, g->io.end, NULL);
+            s->checkpoint_valid = false;
+            if (interrupted && gpu_ok && reads_ok) {
+                snprintf(err, errlen, "Ergo request cancelled");
+                return DS4_SESSION_SYNC_INTERRUPTED;
+            }
             if (gpu_ok && !reads_ok) {
                 /* A failed read can leave a published cache key pointing to
                  * partial weights. All workers and GPU commands have drained.
@@ -1069,16 +1092,15 @@ static int ergo_extend(ds4_session *s, const int *ids, unsigned count, char *err
             } else {
                 g->failed = true;
             }
-            s->checkpoint_valid = false;
             snprintf(err, errlen, reads_ok ? "Ergo GPU execution failed" : "Ergo SSD read failed");
             return 1;
         }
         for (unsigned j = 0; j < b; j++)
             token_vec_push(&s->checkpoint, ids[at + j]);
-        s->checkpoint_valid = last;
+        s->checkpoint_valid = logits;
         at += b;
         if (count > 1)
-            ds4_session_report_progress(s, "prefill", at, count);
+            ds4_session_report_progress(s, "prefill_chunk", s->checkpoint.len, target);
     }
     return 0;
 }

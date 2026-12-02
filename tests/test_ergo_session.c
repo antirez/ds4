@@ -55,6 +55,55 @@ static int check_batch(ds4_engine *e, const int *ids, const float *ref, int n) {
     return ok;
 }
 
+typedef struct {
+    ds4_session *session;
+    const float *ref;
+    float *out;
+    int vocab, target, shown, chunks;
+    bool stop, bad;
+} progress_check;
+
+static void check_progress(void *arg, const char *event, int current, int total) {
+    progress_check *p = arg;
+    if (total != p->target || current < p->shown || current > total)
+        p->bad = true;
+    p->shown = current;
+    if (!strcmp(event, "prefill_chunk")) {
+        p->chunks++;
+        if (current < 1 || ds4_session_pos(p->session) != current ||
+            ds4_session_copy_logits(p->session, p->out, p->vocab) != p->vocab ||
+            !compare(p->out, p->ref + (size_t)(current - 1) * p->vocab, p->vocab, current))
+            p->bad = true;
+    } else if (strcmp(event, "prefill_display")) {
+        p->bad = true;
+    }
+}
+
+static bool stop_mid_chunk(void *arg) {
+    progress_check *p = arg;
+    return p->stop && p->shown > 1;
+}
+
+static bool check_interrupt(ds4_session *s, ds4_tokens *tokens, float *out, const float *ref, int vocab) {
+    progress_check p = {.session = s, .target = tokens->len, .ref = ref, .out = out, .vocab = vocab, .stop = true};
+    char err[160] = "";
+    ds4_tokens first = {.v = tokens->v, .len = 1};
+    ds4_session_invalidate(s);
+    if (ds4_session_sync(s, &first, err, sizeof(err))) return false;
+    ds4_session_set_progress(s, check_progress, &p);
+    ds4_session_set_display_progress(s, check_progress, &p);
+    ds4_session_set_cancel(s, stop_mid_chunk, &p);
+    bool ok = ds4_session_sync(s, tokens, err, sizeof(err)) == DS4_SESSION_SYNC_INTERRUPTED &&
+              !p.bad && !p.chunks && p.shown > 1;
+    p.stop = false;
+    p.shown = 0;
+    ok = ok && !ds4_session_sync(s, tokens, err, sizeof(err)) && !p.bad && p.chunks > 1 && p.shown == tokens->len;
+    ds4_session_set_cancel(s, NULL, NULL);
+    ds4_session_set_progress(s, NULL, NULL);
+    ds4_session_set_display_progress(s, NULL, NULL);
+    return ok;
+}
+
 /* Remove the last routed down projection from a private copy of the fixture.
  * A short SSD read must fail the current request. Once the file is restored,
  * retrying the token in the same session must reproduce every original logit. */
@@ -163,7 +212,7 @@ int main(int argc, char **argv) {
     if (!ref || !out || !saved || !f || fread(ref, bytes, tokens.len, f) != (size_t)tokens.len ||
         fgetc(f) != EOF)
         goto done;
-    if (!check_batch(e, ids, ref, n))
+    if (!check_interrupt(s, &tokens, out, ref, n) || !check_batch(e, ids, ref, n))
         goto done;
     for (int i = 0; i < tokens.len; i++) {
         ds4_tokens first = {.v = tokens.v, .len = 1};
