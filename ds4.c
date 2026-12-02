@@ -70040,6 +70040,10 @@ static int glm_metal_graph_test(ds4_engine *e, const ds4_tokens *prompt) {
 #endif
 
 static bool engine_legacy_graph_test_supported(ds4_engine *e) {
+    if (ds4_engine_is_ergo(e)) {
+        fprintf(stderr, "ds4: use --dump-logits FILE to inspect Ergo's native graph\n");
+        return false;
+    }
     if (!ds4_engine_is_deepseek41(e)) return true;
     fprintf(stderr, "ds4: legacy graph diagnostics do not implement DeepSeek V4.1; use session logits instead\n");
     return false;

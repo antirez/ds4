@@ -248,6 +248,8 @@ int main(int argc, char **argv) {
     const int n = ds4_engine_vocab_size(e);
     if (tokens.len != 8 || memcmp(tokens.v, ids, sizeof(ids)) || ds4_engine_routed_quant_bits(e) != 2)
         goto done;
+    if (ds4_engine_head_test(e, &tokens) == 0 || ds4_engine_metal_graph_full_test(e, &tokens) == 0)
+        goto done;
     size_t bytes = (size_t)n * sizeof(float);
     ref = malloc(bytes * tokens.len);
     out = malloc(bytes);
