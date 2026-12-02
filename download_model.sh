@@ -555,7 +555,9 @@ artifact_identity() {
 
 verify_download() {
     artifact_identity "$1" || return 0
-    if [ "$(wc -c < "$2")" -ne "$expected_bytes" ]; then
+    # Read the file size from metadata on GNU and BSD systems.
+    actual_bytes=$(stat -Lc %s "$2" 2>/dev/null || stat -Lf %z "$2") || exit 1
+    if [ "$actual_bytes" -ne "$expected_bytes" ]; then
         echo "Incorrect file size: $2. Move the incomplete file aside and retry." >&2
         exit 1
     fi
