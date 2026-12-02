@@ -132,3 +132,7 @@ __pycache__/
 /tests/test_metal_q8_gemv_reference
 /tests/test_metal_qwen4_moe_half
 /tests/test_qwen4_resident_arithmetic
+/tests/test_ergo_gpu
+/tests/test_ergo_rocm
+/tests/test_ergo_session
+/gguf-tools/tests/test_q2_sparse_importance

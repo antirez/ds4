@@ -1479,7 +1479,7 @@ test-web-recovery: tests/test_web_recovery
 tests/test_web_recovery: tests/test_web_recovery.c ds4_web.c ds4_web.h
 	$(CC) $(CFLAGS) -Wno-unused-function -o $@ tests/test_web_recovery.c
 
-test: ds4_test ds4_agent_test ds4-eval q4k-dot-test mxfp4-dot-test test-session-state test-linux-memory test-engram test-web-recovery \
+test: ds4_test ds4_agent_test ds4-eval q4k-dot-test mxfp4-dot-test test-ergo-quant test-session-state test-linux-memory test-engram test-web-recovery \
 	tests/test_layer_pack tests/test_engine_mgpu_placement tests/test_gpu_args \
 	tests/test_deepseek4_vision_image tests/test_image_decode tests/test_prompt_prefix $(SAMPLING_TEST) ds4 ds4-server ds4-bench ds4-agent
 	./ds4-eval --validate-cases
@@ -1620,6 +1620,8 @@ clean:
 	rm -f tests/test_metal_qwen4_moe_down
 	rm -f tests/test_metal_qwen4_mxfp4_stage
 
+	rm -f tests/test_ergo_gpu tests/test_ergo_rocm tests/test_ergo_session gguf-tools/tests/test_q2_sparse_importance
+
 # The active tokenizer includes generated Unicode classes.
 ds4.o ds4_cpu.o ds4_cpu_test_hooks.o: ds4_qwen4_unicode.inc
 
@@ -1657,3 +1659,16 @@ tests/test_ergo_session.o: tests/test_ergo_session.c ds4.h
 
 tests/test_ergo_session: tests/test_ergo_session.o $(CORE_OBJS) ds4_gpu_args.o
 	$(if $(filter Darwin,$(UNAME_S)),$(CC) $(CFLAGS),$(DS4_LINK)) -o $@ $^ $(if $(filter Darwin,$(UNAME_S)),$(METAL_LDLIBS),$(DS4_LINK_LIBS))
+
+.PHONY: test-ergo-quant test-ergo-gpu test-ergo-rocm
+test-ergo-quant: gguf-tools/tests/test_q2_sparse_importance
+	./gguf-tools/tests/test_q2_sparse_importance
+
+gguf-tools/tests/test_q2_sparse_importance: gguf-tools/tests/test_q2_sparse_importance.c gguf-tools/quants.c gguf-tools/quants.h
+	$(CC) -O3 $(NATIVE_CPU_FLAG) -std=c11 -D_GNU_SOURCE -o $@ $< -lm -pthread
+
+test-ergo-gpu: test-ergo-quant tests/test_ergo_gpu
+	./tests/test_ergo_gpu
+
+test-ergo-rocm: test-ergo-quant tests/test_ergo_rocm
+	./tests/test_ergo_rocm
