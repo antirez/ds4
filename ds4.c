@@ -74211,6 +74211,8 @@ static int ds4_engine_open_internal(ds4_engine **out,
             model_open(&e->mtp_model, opt->mtp_path, false, false);
             e->dspark = true;
             e->support_kind = DS4_SUPPORT_DSPARK;
+            if (!opt->dspark_confidence_threshold_set)
+                e->dspark_confidence_threshold = 0.0f;
         }
         bool ok = opt->inspect_only;
 #ifndef DS4_NO_GPU
@@ -90089,7 +90091,7 @@ void ds4_session_rewind(ds4_session *s, int pos) {
     s->glm_mtp_rollback_valid = false;
     ds4_session_glm_cap_dense_cache(s);
     if (s->ergo && s->ergo->dspark) {
-        s->ergo->dspark->kv_pos = 0;
+        s->ergo->dspark->kv_pos = pos ? UINT32_MAX : 0u;
         s->ergo->dspark->rewind_end = 0;
     }
 #endif

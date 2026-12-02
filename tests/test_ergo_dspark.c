@@ -1,14 +1,17 @@
 /* End-to-end tests for Amazon Ergo DSpark speculative decoding.
- * Usage: test_ergo_dspark <target.gguf> <dspark.gguf> [oracle_dir] */
+ * Usage: test_ergo_dspark <target.gguf> <dspark.gguf> [oracle_dir] [--expect-accept] */
 #include "../ds4.h"
 #include "../ds4_gpu_mgpu.h"
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 extern int ds4_session_ergo_dspark_probe(ds4_session *s, int first_token, int *out_tokens,
                                          float *out_step_logits, float *out_conf_probs, int max_steps);
+extern void ds4_session_ergo_dspark_get_stats(const ds4_session *s, uint64_t *proposed_out,
+                                              uint64_t *accepted_out, uint64_t *cycles_out);
 
 static bool parse_int_array_json(const char *path, int *out, int max_n, int *out_n) {
     FILE *f = fopen(path, "rb");
@@ -196,7 +199,8 @@ done:
     return ok;
 }
 
-static bool test_greedy_identity(const char *target_path, const char *dspark_path, bool ssd_streaming) {
+static bool test_greedy_identity(const char *target_path, const char *dspark_path, bool ssd_streaming,
+                                 bool require_accept) {
     ds4_engine_options opt = {0};
     opt.backend = DS4_BACKEND_CUDA;
     opt.model_path = target_path;
@@ -226,9 +230,11 @@ static bool test_greedy_identity(const char *target_path, const char *dspark_pat
     int prompt_arr[] = {2, 10, 11, 12, 13, 14};
     ds4_tokens prompt = {.v = prompt_arr, .len = 6};
     int baseline[24] = {0}, speculative[24] = {0};
+    int vocab = ds4_engine_vocab_size(e);
+    float *logits = malloc((size_t)vocab * sizeof(float));
     bool ok = false;
 
-    if (ds4_session_create(&base, e, 128) || ds4_session_create(&spec, e, 128) ||
+    if (!logits || ds4_session_create(&base, e, 128) || ds4_session_create(&spec, e, 128) ||
         ds4_session_sync(base, &prompt, err, sizeof(err)) ||
         ds4_session_sync(spec, &prompt, err, sizeof(err))) {
         fprintf(stderr, "greedy: session init/sync failed: %s\n", err);
@@ -254,8 +260,25 @@ static bool test_greedy_identity(const char *target_path, const char *dspark_pat
             fprintf(stderr, "greedy: speculative eval failed at %d: %s\n", pos, err);
             goto done;
         }
+        if (ds4_session_copy_logits(spec, logits, vocab) != vocab || !check_logits_finite(logits, vocab)) {
+            fprintf(stderr, "greedy: non-finite logits at %d (ssd=%d)\n", pos, (int)ssd_streaming);
+            goto done;
+        }
         for (int j = 0; j < n && pos < 24; j++)
             speculative[pos++] = accepted[j];
+    }
+
+    uint64_t proposed = 0, accepted_cnt = 0, cycles = 0;
+    ds4_session_ergo_dspark_get_stats(spec, &proposed, &accepted_cnt, &cycles);
+    if (proposed == 0) {
+        fprintf(stderr, "greedy: expected proposed > 0, got 0 (ssd=%d, cycles=%llu)\n",
+                (int)ssd_streaming, (unsigned long long)cycles);
+        goto done;
+    }
+    if (require_accept && accepted_cnt == 0) {
+        fprintf(stderr, "greedy: --expect-accept set but accepted == 0 (ssd=%d, proposed=%llu)\n",
+                (int)ssd_streaming, (unsigned long long)proposed);
+        goto done;
     }
 
     ok = memcmp(baseline, speculative, sizeof(baseline)) == 0;
@@ -268,10 +291,12 @@ static bool test_greedy_identity(const char *target_path, const char *dspark_pat
             }
         }
     } else {
-        printf("PASS: greedy identity 24 tokens (ssd=%d)\n", (int)ssd_streaming);
+        printf("PASS: greedy identity 24 tokens (ssd=%d, proposed=%llu, accepted=%llu)\n",
+               (int)ssd_streaming, (unsigned long long)proposed, (unsigned long long)accepted_cnt);
     }
 
 done:
+    free(logits);
     ds4_session_free(spec);
     ds4_session_free(base);
     ds4_engine_close(e);
@@ -298,9 +323,10 @@ static bool test_exact_sampling_and_rewind(const char *target_path, const char *
     ds4_tokens prompt = {.v = prompt_arr, .len = 6};
     int vocab = ds4_engine_vocab_size(e);
     float *logits = malloc((size_t)vocab * sizeof(float));
+    float *logits_before = malloc((size_t)vocab * sizeof(float));
     bool ok = false;
 
-    if (!logits || ds4_session_create(&s, e, 128) ||
+    if (!logits || !logits_before || ds4_session_create(&s, e, 128) ||
         ds4_session_sync(s, &prompt, err, sizeof(err))) {
         fprintf(stderr, "exact: setup failed: %s\n", err);
         goto done;
@@ -308,14 +334,20 @@ static bool test_exact_sampling_and_rewind(const char *target_path, const char *
 
     uint64_t rng = 0x123456789abcdef0ULL;
     int total = 0;
-    int last_pos_before = 6;
+    bool tested_mid_rewind = false;
     while (total < 24) {
         int first = ds4_session_sample(s, 0.8f, 0, 0.95f, 0.0f, &rng);
         if (first < 0 || first >= vocab) {
             fprintf(stderr, "exact: invalid sampled first token %d\n", first);
             goto done;
         }
-        last_pos_before = ds4_session_pos(s);
+        int pos_before = ds4_session_pos(s);
+        uint64_t prop_before = 0;
+        ds4_session_ergo_dspark_get_stats(s, &prop_before, NULL, NULL);
+        if (ds4_session_copy_logits(s, logits_before, vocab) != vocab) {
+            fprintf(stderr, "exact: failed to copy logits before step\n");
+            goto done;
+        }
         int accepted[32] = {0};
         int n = ds4_session_eval_speculative(s, first, 24 - total, -1, 0.8f, 0, 0.95f, 0.0f, &rng,
                                              accepted, 32, err, sizeof(err));
@@ -338,22 +370,96 @@ static bool test_exact_sampling_and_rewind(const char *target_path, const char *
             fprintf(stderr, "exact: pos mismatch %d != %d\n", ds4_session_pos(s), 6 + total);
             goto done;
         }
+        uint64_t prop_after = 0;
+        ds4_session_ergo_dspark_get_stats(s, &prop_after, NULL, NULL);
+        if (!tested_mid_rewind && n >= 2 && prop_after > prop_before &&
+            pos_before + 1 < ds4_session_pos(s)) {
+            if (!ds4_session_rewind_speculative(s, pos_before + 1) ||
+                ds4_session_pos(s) != pos_before + 1 ||
+                ds4_session_copy_logits(s, logits, vocab) != vocab ||
+                !check_logits_finite(logits, vocab)) {
+                fprintf(stderr, "exact: mid-block rewind(%d) failed\n", pos_before + 1);
+                goto done;
+            }
+            if (!ds4_session_rewind_speculative(s, pos_before) ||
+                ds4_session_pos(s) != pos_before ||
+                ds4_session_copy_logits(s, logits, vocab) != vocab ||
+                memcmp(logits, logits_before, (size_t)vocab * sizeof(float)) != 0) {
+                fprintf(stderr, "exact: rewind(%d) after mid-block failed\n", pos_before);
+                goto done;
+            }
+            total -= n;
+            tested_mid_rewind = true;
+        }
     }
 
-    if (!ds4_session_rewind_speculative(s, last_pos_before)) {
-        fprintf(stderr, "exact: ds4_session_rewind_speculative(%d) failed\n", last_pos_before);
+    uint64_t proposed_total = 0;
+    ds4_session_ergo_dspark_get_stats(s, &proposed_total, NULL, NULL);
+    if (proposed_total == 0) {
+        fprintf(stderr, "exact: expected proposed > 0 over 24 tokens\n");
         goto done;
     }
-    if (ds4_session_pos(s) != last_pos_before ||
-        ds4_session_copy_logits(s, logits, vocab) != vocab || !check_logits_finite(logits, vocab)) {
-        fprintf(stderr, "exact: post-rewind state invalid\n");
+
+    /* Dedicated speculative rewind check immediately after a cap=8 speculative step */
+    int pos_before = ds4_session_pos(s);
+    if (ds4_session_copy_logits(s, logits_before, vocab) != vocab) {
+        fprintf(stderr, "exact: copy logits_before failed\n");
         goto done;
+    }
+    int first = ds4_session_sample(s, 0.8f, 0, 0.95f, 0.0f, &rng);
+    uint64_t prop_before = 0, prop_after = 0;
+    ds4_session_ergo_dspark_get_stats(s, &prop_before, NULL, NULL);
+    int accepted[32] = {0};
+    int n = ds4_session_eval_speculative(s, first, 8, -1, 0.8f, 0, 0.95f, 0.0f, &rng,
+                                         accepted, 32, err, sizeof(err));
+    if (n <= 0) {
+        fprintf(stderr, "exact: cap=8 speculative eval failed: %s\n", err);
+        goto done;
+    }
+    ds4_session_ergo_dspark_get_stats(s, &prop_after, NULL, NULL);
+    if (prop_after <= prop_before) {
+        fprintf(stderr, "exact: cap=8 step did not propose drafts (before=%llu after=%llu)\n",
+                (unsigned long long)prop_before, (unsigned long long)prop_after);
+        goto done;
+    }
+    if (n >= 2 && pos_before + 1 < ds4_session_pos(s)) {
+        if (!ds4_session_rewind_speculative(s, pos_before + 1) ||
+            ds4_session_pos(s) != pos_before + 1 ||
+            ds4_session_copy_logits(s, logits, vocab) != vocab ||
+            !check_logits_finite(logits, vocab)) {
+            fprintf(stderr, "exact: ds4_session_rewind_speculative(%d) failed\n", pos_before + 1);
+            goto done;
+        }
+    }
+    if (!ds4_session_rewind_speculative(s, pos_before)) {
+        fprintf(stderr, "exact: ds4_session_rewind_speculative(%d) failed\n", pos_before);
+        goto done;
+    }
+    if (ds4_session_pos(s) != pos_before ||
+        ds4_session_copy_logits(s, logits, vocab) != vocab ||
+        memcmp(logits, logits_before, (size_t)vocab * sizeof(float)) != 0) {
+        fprintf(stderr, "exact: post-rewind state/logits mismatch\n");
+        goto done;
+    }
+
+    /* Continue decoding cleanly after rewind and verify zero NaN/Inf */
+    for (int step = 0; step < 4; step++) {
+        int next_first = ds4_session_sample(s, 0.8f, 0, 0.95f, 0.0f, &rng);
+        int next_n = ds4_session_eval_speculative(s, next_first, 8, -1, 0.8f, 0, 0.95f, 0.0f, &rng,
+                                                  accepted, 32, err, sizeof(err));
+        if (next_n <= 0 || ds4_session_copy_logits(s, logits, vocab) != vocab ||
+            !check_logits_finite(logits, vocab)) {
+            fprintf(stderr, "exact: post-rewind decode failed at step %d: %s\n", step, err);
+            goto done;
+        }
     }
 
     ok = true;
-    printf("PASS: exact sampling + speculative rewind\n");
+    printf("PASS: exact sampling + speculative rewind (proposed=%llu)\n",
+           (unsigned long long)prop_after);
 
 done:
+    free(logits_before);
     free(logits);
     ds4_session_free(s);
     ds4_engine_close(e);
@@ -361,6 +467,42 @@ done:
 }
 
 static bool test_confidence_pruning(const char *target_path, const char *dspark_path) {
+    char err[160] = "";
+    int prompt_arr[] = {2, 10, 11, 12};
+    ds4_tokens prompt = {.v = prompt_arr, .len = 4};
+    bool ok = false;
+
+    /* 1. Default threshold (0.0f) must propose drafts */
+    ds4_engine_options opt_def = {0};
+    opt_def.backend = DS4_BACKEND_CUDA;
+    opt_def.model_path = target_path;
+    opt_def.mtp_path = dspark_path;
+    opt_def.dspark = true;
+
+    ds4_engine *e_def = NULL;
+    ds4_session *s_def = NULL;
+    if (ds4_engine_open(&e_def, &opt_def) || ds4_session_create(&s_def, e_def, 64) ||
+        ds4_session_sync(s_def, &prompt, err, sizeof(err))) {
+        fprintf(stderr, "conf: default setup failed: %s\n", err);
+        ds4_session_free(s_def);
+        ds4_engine_close(e_def);
+        return false;
+    }
+    int first_def = ds4_session_argmax(s_def);
+    int accepted_def[32] = {0};
+    int n_def = ds4_session_eval_speculative_argmax(s_def, first_def, 16, -1, accepted_def, 32, err,
+                                                    sizeof(err));
+    uint64_t prop_def = 0;
+    ds4_session_ergo_dspark_get_stats(s_def, &prop_def, NULL, NULL);
+    ds4_session_free(s_def);
+    ds4_engine_close(e_def);
+    if (n_def <= 0 || prop_def == 0) {
+        fprintf(stderr, "conf: expected proposed > 0 under default threshold, got prop=%llu n=%d\n",
+                (unsigned long long)prop_def, n_def);
+        return false;
+    }
+
+    /* 2. High threshold (0.9999f) must prune all drafts (proposed == 0, n == 1) */
     ds4_engine_options opt = {0};
     opt.backend = DS4_BACKEND_CUDA;
     opt.model_path = target_path;
@@ -371,25 +513,24 @@ static bool test_confidence_pruning(const char *target_path, const char *dspark_
 
     ds4_engine *e = NULL;
     ds4_session *s = NULL;
-    char err[160] = "";
-    int prompt_arr[] = {2, 10, 11, 12};
-    ds4_tokens prompt = {.v = prompt_arr, .len = 4};
-    bool ok = false;
-
     if (ds4_engine_open(&e, &opt) || ds4_session_create(&s, e, 64) ||
         ds4_session_sync(s, &prompt, err, sizeof(err))) {
-        fprintf(stderr, "conf: setup failed: %s\n", err);
+        fprintf(stderr, "conf: pruned setup failed: %s\n", err);
         goto done;
     }
     int first = ds4_session_argmax(s);
     int accepted[32] = {0};
     int n = ds4_session_eval_speculative_argmax(s, first, 16, -1, accepted, 32, err, sizeof(err));
-    if (n != 1 || accepted[0] != first) {
-        fprintf(stderr, "conf: expected n=1 under threshold=0.9999, got n=%d\n", n);
+    uint64_t prop_pruned = 0;
+    ds4_session_ergo_dspark_get_stats(s, &prop_pruned, NULL, NULL);
+    if (n != 1 || accepted[0] != first || prop_pruned != 0) {
+        fprintf(stderr, "conf: expected n=1, prop=0 under threshold=0.9999, got n=%d prop=%llu\n",
+                n, (unsigned long long)prop_pruned);
         goto done;
     }
     ok = true;
-    printf("PASS: confidence pruning fallback\n");
+    printf("PASS: confidence pruning fallback (default proposed=%llu, pruned proposed=0)\n",
+           (unsigned long long)prop_def);
 
 done:
     ds4_session_free(s);
@@ -405,11 +546,11 @@ static bool test_long_context_wrap_and_snapshot(const char *target_path, const c
     opt.dspark = true;
 
     ds4_engine *e = NULL;
-    ds4_session *s = NULL;
+    ds4_session *base = NULL, *spec = NULL;
     ds4_session_snapshot snap = {0};
     char err[160] = "";
     int vocab = 0;
-    float *expected = NULL, *got = NULL;
+    float *expected1 = NULL, *expected2 = NULL, *got = NULL;
     bool ok = false;
 
     if (ds4_engine_open(&e, &opt)) {
@@ -417,9 +558,11 @@ static bool test_long_context_wrap_and_snapshot(const char *target_path, const c
         return false;
     }
     vocab = ds4_engine_vocab_size(e);
-    expected = malloc((size_t)vocab * sizeof(float));
+    expected1 = malloc((size_t)vocab * sizeof(float));
+    expected2 = malloc((size_t)vocab * sizeof(float));
     got = malloc((size_t)vocab * sizeof(float));
-    if (!expected || !got || ds4_session_create(&s, e, 1280)) {
+    if (!expected1 || !expected2 || !got ||
+        ds4_session_create(&base, e, 1280) || ds4_session_create(&spec, e, 1280)) {
         fprintf(stderr, "wrap: session create failed\n");
         goto done;
     }
@@ -429,62 +572,131 @@ static bool test_long_context_wrap_and_snapshot(const char *target_path, const c
         long_arr[i] = 2 + (i % 15);
     ds4_tokens long_prompt = {.v = long_arr, .len = 1100};
 
-    if (ds4_session_sync(s, &long_prompt, err, sizeof(err))) {
+    if (ds4_session_sync(base, &long_prompt, err, sizeof(err)) ||
+        ds4_session_sync(spec, &long_prompt, err, sizeof(err))) {
         fprintf(stderr, "wrap: long sync failed: %s\n", err);
         goto done;
     }
 
-    int accepted[32] = {0};
-    int first = ds4_session_argmax(s);
-    int n = ds4_session_eval_speculative_argmax(s, first, 16, -1, accepted, 32, err, sizeof(err));
-    if (n <= 0) {
-        fprintf(stderr, "wrap: speculative eval after wrap failed: %s\n", err);
+    int baseline[16] = {0}, speculative[16] = {0};
+    for (int i = 0; i < 16; i++) {
+        int tok = ds4_session_argmax(base);
+        baseline[i] = tok;
+        if (ds4_session_eval(base, tok, err, sizeof(err))) {
+            fprintf(stderr, "wrap: baseline eval failed at %d: %s\n", i, err);
+            goto done;
+        }
+    }
+
+    int pos = 0;
+    while (pos < 16) {
+        int accepted[32] = {0};
+        int first = ds4_session_argmax(spec);
+        int n = ds4_session_eval_speculative_argmax(spec, first, 16 - pos, -1, accepted, 32, err,
+                                                    sizeof(err));
+        if (n <= 0) {
+            fprintf(stderr, "wrap: speculative eval after wrap failed: %s\n", err);
+            goto done;
+        }
+        for (int j = 0; j < n && pos < 16; j++)
+            speculative[pos++] = accepted[j];
+    }
+
+    uint64_t wrap_proposed = 0;
+    ds4_session_ergo_dspark_get_stats(spec, &wrap_proposed, NULL, NULL);
+    if (wrap_proposed == 0) {
+        fprintf(stderr, "wrap: expected proposed > 0 after long-context wrap-around\n");
+        goto done;
+    }
+    if (memcmp(baseline, speculative, sizeof(baseline)) != 0) {
+        fprintf(stderr, "wrap: greedy token mismatch after long-context wrap-around\n");
         goto done;
     }
 
-    if (ds4_session_save_snapshot(s, &snap, err, sizeof(err))) {
+    if (ds4_session_save_snapshot(spec, &snap, err, sizeof(err))) {
         fprintf(stderr, "snapshot: save failed: %s\n", err);
         goto done;
     }
-    int tok_after = ds4_session_argmax(s);
-    if (ds4_session_eval(s, tok_after, err, sizeof(err)) ||
-        ds4_session_copy_logits(s, expected, vocab) != vocab) {
-        fprintf(stderr, "snapshot: reference eval failed: %s\n", err);
+    int tok1 = ds4_session_argmax(spec);
+    if (ds4_session_eval(spec, tok1, err, sizeof(err)) ||
+        ds4_session_copy_logits(spec, expected1, vocab) != vocab) {
+        fprintf(stderr, "snapshot: reference eval 1 failed: %s\n", err);
         goto done;
     }
-    if (ds4_session_load_snapshot(s, &snap, err, sizeof(err))) {
+    int tok2 = ds4_session_argmax(spec);
+    if (ds4_session_eval(spec, tok2, err, sizeof(err)) ||
+        ds4_session_copy_logits(spec, expected2, vocab) != vocab) {
+        fprintf(stderr, "snapshot: reference eval 2 failed: %s\n", err);
+        goto done;
+    }
+
+    if (ds4_session_load_snapshot(spec, &snap, err, sizeof(err))) {
         fprintf(stderr, "snapshot: load failed: %s\n", err);
         goto done;
     }
-    int snap_acc[32] = {0};
-    int snap_n = ds4_session_eval_speculative_argmax(s, tok_after, 16, -1, snap_acc, 32, err, sizeof(err));
-    if (snap_n != 1 || snap_acc[0] != tok_after ||
-        ds4_session_copy_logits(s, got, vocab) != vocab ||
-        memcmp(expected, got, (size_t)vocab * sizeof(float)) != 0) {
-        fprintf(stderr, "snapshot: post-load fallback/logits mismatch (snap_n=%d)\n", snap_n);
+
+    uint64_t prop_before_snap = 0, prop_after_snap = 0;
+    ds4_session_ergo_dspark_get_stats(spec, &prop_before_snap, NULL, NULL);
+
+    int snap_acc1[32] = {0};
+    int snap_n1 = ds4_session_eval_speculative_argmax(spec, tok1, 16, -1, snap_acc1, 32, err, sizeof(err));
+    if (snap_n1 != 1 || snap_acc1[0] != tok1 ||
+        ds4_session_copy_logits(spec, got, vocab) != vocab ||
+        memcmp(expected1, got, (size_t)vocab * sizeof(float)) != 0) {
+        fprintf(stderr, "snapshot: post-load step 1 fallback/logits mismatch (snap_n1=%d)\n", snap_n1);
+        goto done;
+    }
+
+    int snap_acc2[32] = {0};
+    int snap_n2 = ds4_session_eval_speculative_argmax(spec, tok2, 16, -1, snap_acc2, 32, err, sizeof(err));
+    if (snap_n2 != 1 || snap_acc2[0] != tok2 ||
+        ds4_session_copy_logits(spec, got, vocab) != vocab ||
+        memcmp(expected2, got, (size_t)vocab * sizeof(float)) != 0) {
+        fprintf(stderr, "snapshot: post-load step 2 fallback/logits mismatch (snap_n2=%d)\n", snap_n2);
+        goto done;
+    }
+
+    ds4_session_ergo_dspark_get_stats(spec, &prop_after_snap, NULL, NULL);
+    if (prop_after_snap != prop_before_snap) {
+        fprintf(stderr, "snapshot: drafter unexpectedly proposed after snapshot load (%llu -> %llu)\n",
+                (unsigned long long)prop_before_snap, (unsigned long long)prop_after_snap);
         goto done;
     }
 
     ok = true;
-    printf("PASS: long-context wrap-around + snapshot fallback\n");
+    printf("PASS: long-context wrap-around + snapshot fallback (proposed=%llu)\n",
+           (unsigned long long)wrap_proposed);
 
 done:
-    free(expected);
+    free(expected1);
+    free(expected2);
     free(got);
     ds4_session_snapshot_free(&snap);
-    ds4_session_free(s);
+    ds4_session_free(spec);
+    ds4_session_free(base);
     ds4_engine_close(e);
     return ok;
 }
 
 int main(int argc, char **argv) {
-    if (argc < 3 || argc > 4) {
-        fprintf(stderr, "usage: %s <target.gguf> <dspark.gguf> [oracle_dir]\n", argv[0]);
+    if (argc < 3 || argc > 5) {
+        fprintf(stderr, "usage: %s <target.gguf> <dspark.gguf> [oracle_dir] [--expect-accept]\n", argv[0]);
         return 1;
     }
     const char *target_path = argv[1];
     const char *dspark_path = argv[2];
-    const char *oracle_dir = argc == 4 ? argv[3] : NULL;
+    const char *oracle_dir = NULL;
+    bool require_accept = false;
+    for (int i = 3; i < argc; i++) {
+        if (strcmp(argv[i], "--expect-accept") == 0) {
+            require_accept = true;
+        } else if (!oracle_dir) {
+            oracle_dir = argv[i];
+        } else {
+            fprintf(stderr, "usage: %s <target.gguf> <dspark.gguf> [oracle_dir] [--expect-accept]\n", argv[0]);
+            return 1;
+        }
+    }
 
     if (oracle_dir) {
         ds4_engine_options opt = {0};
@@ -503,9 +715,9 @@ int main(int argc, char **argv) {
             return 1;
     }
 
-    if (!test_greedy_identity(target_path, dspark_path, false))
+    if (!test_greedy_identity(target_path, dspark_path, false, require_accept))
         return 1;
-    if (!test_greedy_identity(target_path, dspark_path, true))
+    if (!test_greedy_identity(target_path, dspark_path, true, require_accept))
         return 1;
     if (!test_exact_sampling_and_rewind(target_path, dspark_path))
         return 1;

@@ -393,7 +393,7 @@ static void ergo_dspark_fill_rope(float *dst, uint32_t hd, float theta, uint32_t
 
 static bool ergo_dspark_ingest_kv(ergo_session *s, uint32_t pos, uint32_t count) {
     ergo_dspark_session *d = s->dspark;
-    if (!d || !count)
+    if (!d || !count || pos != d->kv_pos)
         return true;
     const ergo_dspark_model *dm = d->m;
     const uint32_t dim = dm->dim, nq = dm->nq, nkv = dm->nkv, hd = dm->hd;
@@ -585,10 +585,8 @@ static int ergo_session_speculate(ds4_session *s, int first_token, int cap, int 
         cap = (int)draft_cap + 1;
 
     const bool stats = ds4_dspark_stats_enabled();
-    if (stats) {
-        s->dspark_stats.cycles++;
-        s->dspark_stats.first_tokens++;
-    }
+    s->dspark_stats.cycles++;
+    s->dspark_stats.first_tokens++;
 
     bool ready = d && !e->quality && !e->dspark_strict && cap > 1 && first_token != eos &&
                  pos > 0 && d->kv_pos == pos;
@@ -598,8 +596,7 @@ static int ergo_session_speculate(ds4_session *s, int first_token, int cap, int 
     }
     ready = ready && !ds4_session_dspark_scheduler_should_skip(s);
     if (!ready) {
-        if (stats)
-            s->dspark_stats.no_draft++;
+        s->dspark_stats.no_draft++;
         if (ds4_session_eval(s, first_token, err, errlen))
             return -1;
         accepted[0] = first_token;
@@ -652,10 +649,9 @@ static int ergo_session_speculate(ds4_session *s, int first_token, int cap, int 
     }
 
     if (count == 1) {
-        if (stats) {
-            s->dspark_stats.no_draft++;
+        s->dspark_stats.no_draft++;
+        if (stats)
             s->dspark_stats.propose_ms += (now_sec() - started) * 1000.0;
-        }
         ds4_session_dspark_scheduler_note(s, 0, true, 0.0);
         if (ds4_session_eval(s, first_token, err, errlen))
             return -1;
@@ -669,9 +665,9 @@ static int ergo_session_speculate(ds4_session *s, int first_token, int cap, int 
     }
 
     const double proposed = now_sec();
+    s->dspark_stats.proposed_tokens += count - 1u;
     if (stats) {
         s->dspark_stats.propose_ms += (proposed - started) * 1000.0;
-        s->dspark_stats.proposed_tokens += count - 1u;
         ds4_dspark_stats_note_len(s->dspark_stats.draft_len_hist, count - 1u);
     }
 
@@ -725,15 +721,17 @@ static int ergo_session_speculate(ds4_session *s, int first_token, int cap, int 
 
     const uint32_t accepted_drafts = keep - 1u;
     ds4_session_dspark_scheduler_note(s, accepted_drafts, false, 0.0);
+    s->dspark_stats.accepted_draft_tokens += accepted_drafts;
+    if (keep == count)
+        s->dspark_stats.full_accepts++;
+    else
+        s->dspark_stats.partial_accepts++;
     if (stats) {
         s->dspark_stats.verify_ms += (now_sec() - proposed) * 1000.0;
-        s->dspark_stats.accepted_draft_tokens += accepted_drafts;
         ds4_dspark_stats_note_len(s->dspark_stats.accepted_len_hist, accepted_drafts);
         if (keep == count) {
-            s->dspark_stats.full_accepts++;
             s->dspark_stats.direct_full_commits++;
         } else {
-            s->dspark_stats.partial_accepts++;
             s->dspark_stats.direct_partial_commits++;
         }
     }
@@ -820,4 +818,14 @@ int ds4_session_ergo_dspark_probe(ds4_session *s, int first_token, int *out_toke
     }
     s->engine->dspark_confidence_threshold = saved_thresh;
     return (int)steps;
+}
+
+void ds4_session_ergo_dspark_get_stats(const ds4_session *s, uint64_t *proposed_out,
+                                       uint64_t *accepted_out, uint64_t *cycles_out) {
+    if (proposed_out)
+        *proposed_out = s ? s->dspark_stats.proposed_tokens : 0;
+    if (accepted_out)
+        *accepted_out = s ? s->dspark_stats.accepted_draft_tokens : 0;
+    if (cycles_out)
+        *cycles_out = s ? s->dspark_stats.cycles : 0;
 }

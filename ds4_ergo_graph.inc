@@ -1156,6 +1156,7 @@ static bool ergo_forward_ex(ds4_session *session, const int *ids, unsigned b, un
         ergo_stage_layer(s, g_ds4_shape.n_leading_dense);
     uint32_t power = session->engine->power_percent;
     unsigned displayed = pos;
+    const bool capture_dspark = s->dspark && pos == s->dspark->kv_pos;
     for (unsigned il = 0; il < DS4_N_LAYER; il++) {
         if (ds4_session_cancelled(session)) {
             *interrupted = true;
@@ -1200,7 +1201,7 @@ static bool ergo_forward_ex(ds4_session *session, const int *ids, unsigned b, un
         }
         if (!ergo_rows(s, ERGO_MIX, b, d, s->state, s->state, s->branch, l->w[E_FP], l->w[E_FR], NULL, 0, 0))
             return false;
-        if (s->dspark) {
+        if (capture_dspark) {
             const ergo_dspark_model *dm = s->dspark->m;
             for (uint32_t slot = 0; slot < dm->n_targets; slot++) {
                 if (il != dm->target_layer_ids[slot])
@@ -1256,7 +1257,7 @@ static bool ergo_forward_ex(ds4_session *session, const int *ids, unsigned b, un
         if (!ds4_gpu_tensor_read(s->head, 0, session->logits, (uint64_t)DS4_N_VOCAB * 4))
             return false;
     }
-    if (s->dspark && ingest_dspark_kv && !ergo_dspark_ingest_kv(s, pos, b))
+    if (capture_dspark && ingest_dspark_kv && !ergo_dspark_ingest_kv(s, pos, b))
         return false;
     return true;
 }
@@ -1538,7 +1539,7 @@ static int ergo_load_payload(ds4_session *s, FILE *fp, const uint32_t *h, uint64
     tokens = (ds4_tokens){0};
     s->checkpoint_valid = true;
     if (s->ergo->dspark) {
-        s->ergo->dspark->kv_pos = 0;
+        s->ergo->dspark->kv_pos = pos ? UINT32_MAX : 0u;
         s->ergo->dspark->rewind_end = 0;
     }
     rc = 0;
