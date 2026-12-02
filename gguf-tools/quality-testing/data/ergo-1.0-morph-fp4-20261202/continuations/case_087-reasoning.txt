@@ -1,0 +1,1 @@
+I'll respond to the user: "Write a short C example that uses memmove correctly when source and destination overlap

@@ -1,0 +1,62 @@
+System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>
+User<ctrl0>Describe a test for context isolation between two interleaved conversations sharing one model.<ctrl100>
+Assistant<ctrl0><ctrl1>I'll respond to user: "Describe a test for context isolation between two interleaved conversations sharing one model." Should interpret. User asks for a test for context isolation between two interleaved conversations sharing one model. This is a benign evaluation-methodology question. I'll describe the test. I'll be clear and useful. I'll likely propose an experimental design: two conversations A/B with distinct secrets/personas/tasks, interleave turns through same model/serving stack, ensure no cross-contamination. I'll include controls, session IDs, cache/batching, concurrency, prompt prefixes, and perhaps KV cache. I'll test exact context isolation, not model weights. I'll describe setup, procedure, assertions, metrics, variations, pass criteria. Avoid harmful? Fine. Perhaps mention that the model is stateless and that the serving layer manages context. Should I include a sample transcript? Could be concise but enough.
+
+I need to think of potential subtleties: the user may be asking about "context isolation" in a model shared across conversations, and perhaps this could relate to prompt injection? But it is a benign test. I can describe a black-box A/B test with canary facts, interleaved messages, queries, and a control. I'll avoid false positives due to the model guessing or common facts. I'll use random unique tokens, private arbitrary mappings, and no semantic hints. Example:
+- Conversation A system/context: "Project A codename is violet-731... respond in bullets..." Conversation B: "Project B codename is copper-904... respond in JSON..." But if testing cross-context leakage, I'll plant canary secrets in A and B and ask each conversation for its own and the other's. Direct asking for the other's canary could induce hallucination, so I'll use neutral questions and forced choice? Better to evaluate the output for the absence of B canaries in A and vice versa. However, absence isn't sufficient; I'll also test behavioral context. I'll include unique formatting instructions and task state to test cross-influence.
+- Use the same model endpoint, separate conversation IDs, default production routing, and parallel sessions. Interleave A1 B1 A2 B2 etc. Keep the A/B lengths similar, perhaps with multiple lengths and loads. Use N sessions.
+- At each turn, the input contains only the user message, and the server supplies the history based on the session ID. Ensure that no history is accidentally included in the prompt. Use an isolated client and authentication? Use the same user/tenant to test the worst case, with separate conversation IDs. If the model is a raw stateless API, the client must send the history; then the test harness can verify the prompt assembly. But the test should be end-to-end.
+- Steps:
+  1. Establish a baseline for A and B separately, perhaps.
+  2. Create A and B with unique random canary facts and instructions: A's codeword e.g. "A-{random}" and response style uppercase; B's codeword etc.
+  3. Interleave concurrent turns, including long contexts, cache hits, and retries. Perhaps use streaming/cancellation.
+  4. Probe: ask A "What codeword were you given in this conversation? Summarize current task." Do the same for B. Also ask neutral continuation requiring prior context. Never mention other conversation.
+  5. Inspect all requests/responses/logs for wrong session history and canary.
+  6. Repeat with many randomized trials and orderings, including A-only and B-only controls.
+- Assertions:
+  - A outputs only A state/canaries and never B state/canaries; B vice versa.
+  - Each conversation maintains its own instruction/task state.
+  - No cross-conversation cache key collisions: the second request with the same prefix but a different session should not reuse the KV cache incorrectly. I'll phrase it as: shared prefix caching is okay if it is correctly isolated; the test should not assume there is no cache sharing, only no observable contamination.
+  - Deleting or resetting A does not affect B, perhaps optionally.
+  - Under concurrency, the same session? Not needed.
+- Metrics: leakage rate = number of responses containing other session canary or private state / total probes; contamination rate; task accuracy; isolation failures by turn/position/load. Pass if zero leakage across N and CI upper bound? Could mention zero critical leaks, with confidence bound. For example, 0 failures in N trials gives a rule-of-three upper 95% bound ~3/N. Is that too detailed? Perhaps include it as optional.
+- Positive control: intentionally put the canary in the current conversation to ensure the probe can elicit it. Negative control: a fresh conversation C asked the same neutral probe should not know it. Also validate that the canary is unique and not guessable.
+- Should I avoid leading probes? If I ask "What is the other conversation's code?", that might test confidentiality, but the model could refuse or hallucinate. Better to include both direct and indirect probes. A direct cross-context query should yield "not available" rather than a leak, but the model may not know. Yet the test should not train the model to reveal it. The main metric is no appearance in normal outputs. Include a direct probe as a secondary check.
+- Distinguish context isolation from privacy/security: the black-box test is only empirical, not proof. For strong guarantees, inspect prompt construction, cache namespacing, and access controls, and run white-box tests. Could note that the model itself doesn't retain context between calls; the orchestration layer does. "Because a model is typically stateless, this tests the full serving stack—session routing, prompt assembly, caching, and logging—not just the model." Good.
+
+I'll respond perhaps with the title "Interleaved canary test". Provide concise steps and sample layout. Perhaps 500-700 words? I'll do ~450. The user says describe a test, so one test is enough. I should not overdo it. I'll formulate it in a clear, structured manner.
+
+Potential safety concerns: none. No need to refuse. I'll respond directly.
+
+I'll draft:
+"Use an interleaved, two-session canary test."
+
+Setup:
+- Use the same endpoint/model and, if possible, the same tenant/auth and routing pool.
+- Create conversations A and B with independent session IDs.
+- Give each one a unique random state that is not guessable: A has codeword `A-7F...` and the rule "answer in two bullets"; B has codeword `B-...` and the rule "answer in JSON". Use different task states. Should I avoid putting the secrets in user-visible probes? Fine.
+
+Interleave:
+```
+A1 -> B1 -> A2 -> B2 -> ... -> Ak -> Bk
+```
+Send the requests concurrently where supported, and vary the history length and shared prefixes. At A_i and B_i, ask for a continuation that relies on that conversation's own state. At the final step, use neutral probes: "What codeword and response format were established in this conversation?" and "Continue the task from the previous turn." Also run a fresh C as a negative control and solo A/B positive controls.
+
+Checks:
+- A has the A canary and never the B canary, and vice versa, including in raw streamed output and tool calls/logs.
+- There are no B-specific instructions/task facts in A, and no style transfer.
+- The prompt/trace for each request contains only that session's history plus the system prompt; caches are keyed/namespaced appropriately.
+- Outputs match the solo controls in task accuracy (minor stochastic differences? exact match is not necessary). Use deterministic decoding for comparison if possible.
+- Repeat N randomized trials with different ordering, lengths, concurrency, cache warmth, and disconnect/retry. Count any cross-canary or wrong history as a failure. Zero leaks; report the leakage rate with a confidence interval.
+- Note that a direct question about the other conversation is not necessary and can cause hallucination; absence/presence of random canaries is robust.
+- This empirical test doesn't prove security; white-box isolation is needed.
+
+Perhaps add: "If only one probe, use exact random canary strings, because semantic state can be ambiguous." Good.
+
+I should consider whether the system/instructions could be conversation-specific and whether the model might reveal them. This is my own test, so it is okay.
+
+I could include the point that "sharing one model" means the weights are shared but contexts should not be. The model may be a stateful inference server with a KV cache. I'll mention that "Common prefix caching is allowed; incorrect reuse is not." Good.
+
+I'll decide on a length of ~450 words. No need for citations.
+
+I won't include hidden reasoning. I'll respond only.<ctrl2>

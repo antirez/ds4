@@ -1,0 +1,13 @@
+System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>
+User<ctrl0>Write a short conversation in which two neighbors resolve a disagreement about a shared garden.<ctrl100>
+Assistant<ctrl0><ctrl1>I'm handling a request for a short conversation in which two neighbors resolve a disagreement about a shared garden; I have to write it. This should be a simple creative-writing task. I should comply. I'll produce a short conversation. I should decide on a moderate length, perhaps 12 lines. The neighbors could be Maya and Daniel, with a disagreement over a tomato bed or tree shade? They share a garden, and one planted tomatoes blocking the other's herbs? They resolve it with a compromise. The dialogue should be concise and natural. I could add a title. The user asks for a short conversation, so no explanation is needed. I'll make sure there are no issues. I'll craft ~16 turns, or perhaps 12. Example:
+
+"Lena: Tom, could we talk about the garden? Your new tomato bed is shading my herb patch.
+Tom: I didn't realize... etc.
+Lena: ... perhaps move tomatoes to the sunny north fence?
+Tom: I can do that this weekend. And I'll build a narrow trellis...
+Lena: I'll help... Sorry, I sounded sharp...
+Tom: No, I should have asked...
+Lena: How about we sketch a plan... etc."
+
+It should be short, and the resolution should be clear. The names could perhaps be Priya and Mark. I shouldn't overdo it. I'll respond with just the dialogue.<ctrl2>

@@ -1,0 +1,3 @@
+The next two numbers are **42 and 56**.
+
+**Rule:** The gaps between consecutive numbers increase by

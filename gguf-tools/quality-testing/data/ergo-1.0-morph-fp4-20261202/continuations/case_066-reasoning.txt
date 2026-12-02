@@ -1,0 +1,1 @@
+I'll respond in Italian. User: "Scrivi una breve funzione Python che verifica se due parole sono anagram

@@ -1,0 +1,1 @@
+The question to answer is: "Explain why checking access permissions before opening a path can introduce a race." I'll

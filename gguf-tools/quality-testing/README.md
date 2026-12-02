@@ -13,6 +13,7 @@ sampled answer.
 Curated fixtures are kept in the repository so release QA can run without
 calling hosted APIs:
 
+- The [Amazon Ergo suite](data/ergo-1.0-morph-fp4-20261202/README.md) scores reasoning and answer continuations from Morph on OpenRouter using the same 112 prompts as DeepSeek V4.1 Flash.
 - `data/glm52-openrouter-100`: 100 GLM 5.2 continuations collected through
   OpenRouter `z-ai/glm-5.2` with `top_logprobs=20`.
 - `data/glm53-flash-openrouter-zai-fp8-100`: 100 GLM 5.3 Flash continuations

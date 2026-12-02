@@ -1,0 +1,29 @@
+System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>
+User<ctrl0>Explain how a condition variable should be used with a predicate and a mutex.<ctrl100>
+Assistant<ctrl0><ctrl1>I'll respond by explaining the condition variable predicate mutex pattern. I should provide correct, concise, perhaps moderate, detail. I should describe the shared state protected by a mutex, the predicate, the wait atomically unlocking and blocking, the loop to recheck for spurious wakeups and stolen state, the notifier locking, modifying, and unlocking before notifying (or notifying while holding the lock, which is valid but has a performance cost), the fact that notify does not transfer the lock, that the mutex must be the same for the predicate and the condition variable, that one must not check the predicate without the lock, and a C++ example with unique_lock, wait(lock, pred), notify_one/all. I could include producer-consumer code. I should explain the standard requirements, perhaps including the destruction requirement that there be no waiters. I should avoid pitfalls. This is a general question. I can respond with the canonical explanation.
+
+I need to make sure I use C++ condition-variable semantics. The code:
+
+std::mutex m;
+std::condition_variable cv;
+bool ready = false;
+
+// consumer:
+{
+ std::unique_lock<std::mutex> lock(m);
+ cv.wait(lock, [] { return ready; });
+ // ready true; mutex locked, consume
+}
+
+// producer:
+{
+ std::lock_guard<std::mutex> lock(m);
+ ready = true;
+}
+cv.notify_one();
+
+For the ordering of notify outside the lock: the state is modified and then the lock is unlocked. The consumer could check that the predicate is false and then atomically wait and release, so there is no lost wake. I should be precise about why the loop is necessary: wakeups can be spurious, multiple consumers can exist, and the state can change between the wake and the reacquisition of the lock. wait atomically releases the mutex and blocks; upon return the mutex is reacquired. The notifier should generally lock the same mutex to update the shared predicate; notifying after unlocking avoids the awakened thread immediately blocking, but there is a subtle lost-wake concern if the notification happens after unlocking. The standard pattern works: the waiting thread holds the lock and checks the predicate under the lock; the notifier cannot modify the state until the unlock; wait atomically enqueues and unlocks; the notifier then changes the state and notifies. Is there a race if the notifier modifies after the consumer's initial predicate check but before wait? It cannot, because the consumer holds the mutex. The wait atomically releases and blocks. Good. If the state was already true before the wait, the predicate prevents waiting. If the notify happens after the unlock, the waiter is either blocked or about to be? The atomic sleep/unlock ensures the notifier can acquire after the unlock only once the waiter is registered, so the notification sees it. Fine.
+
+I can explain `cv.wait(lock, pred)` as equivalent to `while (!pred()) cv.wait(lock);`. Use `notify_all` when multiple waiters may proceed or when different predicates are involved; use `notify_one` when only one can proceed and all waiters are equivalent. An additional pitfall is not to use `if`; do not access the predicate without the mutex, do not manually unlock and then wait, and do not assume that notify locks the mutex. I should mention that the condition variable itself does not store the condition; the predicate state does.
+
+Perhaps I should include pseudocode to be language-neutral plus a C++ example. I'll keep the response clear. The question is how it should be used. I can provide the core pattern and example. No specific language is specified, so I'll use pseudocode or C++. C++ standard terms are likely. I could do generic pseudocode with wait(cv,m), etc., but C++ illustrates the idea.<ctrl2>

@@ -1,0 +1,1 @@
+I'll write a Python function that counts balanced pairs of parentheses and rejects malformed input. I should interpret the request.

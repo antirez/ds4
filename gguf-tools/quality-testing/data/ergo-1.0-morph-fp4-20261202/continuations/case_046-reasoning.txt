@@ -1,0 +1,3 @@
+I have a rectangle with perimeter 34 and width 5.
+
+Perimeter = 2(length + width)

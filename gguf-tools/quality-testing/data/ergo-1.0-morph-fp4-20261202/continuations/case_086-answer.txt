@@ -1,0 +1,3 @@
+Use **exhaustive, deterministic truncation tests** over a representative corpus of valid messages.
+
+1. **Build the corpus**

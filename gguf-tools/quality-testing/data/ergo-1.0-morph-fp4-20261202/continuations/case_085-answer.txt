@@ -1,0 +1,1 @@
+**Rounding an intermediate result** means approximating a value partway through a calculation and using that approximation in later steps. **

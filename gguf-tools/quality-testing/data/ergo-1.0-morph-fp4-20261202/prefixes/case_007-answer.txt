@@ -1,0 +1,56 @@
+System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>
+User<ctrl0>Explain what happens when a TCP sender successfully writes bytes but the receiver then crashes before processing them.<ctrl100>
+Assistant<ctrl0><ctrl1>I'll respond with a technical explanation. I should think carefully. The question is: "Explain what happens when a TCP sender successfully writes bytes but the receiver then crashes before processing them." I should explain the semantics of a TCP successful write: it only means the data was copied to the kernel send buffer, not that the application processed it. The receiver may ACK data at the TCP level once it is received into the kernel buffer, even if the application has not read it. If the receiver application crashes but the OS stays up, the socket is closed; unread received data may cause an RST, and what about data in flight? I should be precise. If the receiver host crashes or the network connection is lost, the sender may get an ACK for data that was received and buffered but not processed. A TCP sender's successful write and ACKs do not guarantee delivery to the application. Data can be lost on a crash. I should cover the scenarios:
+
+- The send() call returns a byte count: those bytes are accepted by the local TCP stack. They could still be in the send buffer awaiting transmission or retransmission. A successful write is not even a network send, much less an application-level receipt.
+- TCP transmits segments, and the receiver's kernel ACKs them when they are received (in order, etc.) and places them in the socket receive buffer. The ACK means the TCP endpoint received the bytes, not that the application called read or processed them. The sender's kernel removes ACKed data from the retransmit queue. The sender application sees no error necessarily.
+- The receiver application crashes before reading: if the OS remains running, closing the socket with unread data typically causes an RST rather than a graceful FIN (this is common implementation behavior; what does the RFC say? I should avoid overclaiming; it "often"). If the data has already been read into the application's user-space buffer but not processed, it is lost with the process. If the data is still in the kernel receive buffer, closing may discard it and send an RST. The sender may see the connection reset, possibly only on a subsequent operation; data written before the crash can be acknowledged and then lost. If the application had read the data and then crashes before processing it, the same applies.
+- If the entire receiver host crashes or restarts, or there is a power loss: no RST/FIN is necessarily sent. The sender may continue believing the connection is open until a retransmission timeout, a keepalive, or its own traffic elicits an RST, etc. Data that was ACKed is gone if it was not persisted; unacknowledged data may be retransmitted and then fail. If the host reboots, its TCP state is lost, and it will usually send an RST in response to old segments. The sender will eventually get ETIMEDOUT/ECONNRESET or no notification if the connection is idle.
+- If the process crashes but the host stays alive and the data has already been ACKed, a close with unread data may cause an RST. Could the sender's pending write succeed? What if the sender has unacknowledged data? It may get an RST and an error. But there is no end-to-end processing guarantee.
+- If the application protocol has a response, e.g. the receiver sends an application-level ack only after durable processing, the sender can know. To guarantee this, use application-level acknowledgments, transactions/idempotency, persistence/WAL/fsync before the ack, and recovery protocols. TLS? Not needed. TCP provides a reliable ordered byte stream between endpoints while the connection is healthy, not durable execution. A "successfully writes bytes" result does not guarantee that the receiver application got them. If I need exactly-once processing, that is impossible with just TCP; design idempotent retries, unique IDs, etc.
+- I could discuss half-close: if the receiver process crashes after the data is processed? It crashes before processing. If data is in the receive buffer and the socket closes, an RST may cause the sender's subsequent send to fail with ECONNRESET/EPIPE SIGPIPE. The first send may still report success. This is important.
+- Perhaps I should distinguish a sender write that returns success vs data that is ACKed. "successfully writes bytes" may mean that the send() call was successful. The receiver then crashes. The question is likely conceptual from distributed systems: two generals / FLP? I should explain the fundamental uncertainty: the sender cannot distinguish data that was unprocessed, a lost response, etc. TCP ACK is not an application ack. I could include an example sequence.
+
+I need to make sure the technical details are accurate about TCP ACK and the receive buffer, and about a crash after an ACK but before the application reads the data. The receiving TCP acknowledges data, perhaps when it is queued, even if the application has not read it. May the TCP delay the ACK? But once the ACK is sent, the sender sees the data as delivered. RFC 793? ACK means the receiver takes responsibility? I should add nuance: an ACK does not strictly guarantee that data will never be lost even without a crash? TCP checksum, etc. But okay.
+
+If the receiver application crashes after the sender successfully writes but before the receiver TCP gets the data? If data is in flight and the host stays up: the process crash closes the socket, and incoming data to the closed socket triggers an RST. The sender may have written successfully. If the receiver host crashes, unacknowledged data is lost and the sender retransmits. ACKed data may sit in the kernel but be lost on power failure. If the application process crashes but the OS survives, and data has not yet arrived, the socket is closed and an RST is sent. What if the connection had been duplicated or the fd inherited? I could ignore that. If the socket remains open in another process, the connection may persist. That is not necessary here, but I could note "assuming no other process keeps the socket open."
+
+The question likely wants a concise, clear response. I could do 4 paragraphs or bullets and cover reliability design. Perhaps 500-700 words? No need for it to be too long. I should avoid claiming that the receiver TCP ACKs only after the application reads the data. I should emphasize that it does not.
+
+I'll formulate it this way: A successful `send()`/`write()` is only a local handoff. It means the kernel accepted N bytes, not that the peer application received or processed them.
+
+Then the stages are:
+1. Sender kernel buffer.
+2. Network/retransmit.
+3. Receiver kernel buffer; the TCP ACK is generated independently of the application read. The ACK lets the sender discard its retransmit copy.
+4. Application reads/processes.
+
+Failure outcomes:
+- If the application crashes and the OS stays alive: the OS closes the socket. Unread kernel data is discarded, and data already read dies with the process. Pending or in-flight data to a now-closed socket often elicits an RST. The sender may later get ECONNRESET/EPIPE or a peer close; writes already reported successful are not rolled back. If unread data is present at the close, an RST is common. (If there is a graceful FIN? If the receive buffer has unread data, Linux sends an RST. Use "typically" or "often".)
+- If the host crashes or power is lost: there is no close notification. ACKed bytes can vanish. The sender may not learn until it sends more, retransmissions time out, or keepalive fires. Unacknowledged bytes may be retransmitted until failure. On reboot, an RST may be sent.
+- Therefore the sender can see a fully successful write and even all TCP ACKs while the receiver processed zero bytes. TCP does not expose application processing.
+
+Application protocol: the receiver sends an ack after processing and after a durable commit if needed. The sender uses timeouts/retries and idempotency keys/dedup/transactions. A TCP connection alone cannot guarantee exactly once or processing.
+
+Potential nuance: "all TCP ACKs" does not mean the sender application can see ACKs directly, but can infer? It may see send buffer drained via ioctl? Simpler: "even if every byte was ACKed by receiver's TCP". Good.
+
+Should I mention that an application-level ack can be lost, so the sender remains uncertain and must retry? That is nice: "That ack can itself be lost, so protocols still need timeouts, retries, and idempotent/deduplicated processing." This shows distributed systems. Perhaps no code.
+
+Perhaps distinguish "receiver then crashes before processing them" if the receiver application's TCP ACK can happen even if the application has not processed the data. Example:
+- The sender writes 1 MB, and send returns.
+- The receiver kernel receives/ACKs 1 MB, and the application crashes before reading.
+- The sender sees no send error.
+- The data is lost.
+I could include that.
+
+I'll respond directly.
+
+Check possible edge cases: If the receiving application crashes, the TCP socket closes, but if data is in the receive buffer, on Linux closing the socket with unread data sends an RST. However, what if the receive buffer is empty and data is in flight? The close may send a FIN, and then when data arrives after the FIN? TCP can still ACK data after a FIN? If the socket is fully closed, an RST is sent. This is not necessary.
+
+One subtlety: If the sender application writes bytes, a successful write does not necessarily mean the receiver got any of them. If the receiver crashes before processing, the sender might get SIGPIPE? The first write after an RST may fail, but an asynchronous error can be reported on a later call. I could mention "depending on timing, earlier or later calls may report an error; there is no rollback of a completed write." Good.
+
+Should I discuss the TCP urgent pointer? No.
+
+I don't need tools.
+
+I can respond in around 450 words, perhaps. I'll use the headers "What a successful write means" and "What the crash does". The user didn't request a short answer. 350-500. I'll produce something concise but complete.<ctrl2>

@@ -1,0 +1,1 @@
+Per dare precedenza alle richieste più vecchie, usa una coda **FIFO** (*First In

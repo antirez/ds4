@@ -1,0 +1,3 @@
+The smallest positive integer is **7**.
+
+- Divided by 5: \(7 = 1\cdot 

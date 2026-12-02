@@ -1,0 +1,73 @@
+System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>
+User<ctrl0>Explain why a failed compare-and-swap operation must update or reload the expected value.<ctrl100>
+Assistant<ctrl0><ctrl1>I'll craft a response explaining why a failed CAS must update or reload the expected value. I should think precisely. I should probably include concurrency and atomics. I should explain CAS semantics: it compares the memory value with the expected value; if they are equal, it writes the desired value, and otherwise it fails and typically writes the current memory value into expected (as in C++ compare_exchange) or I must reload. If I retry without updating expected, expected remains the old stale value, and the comparison will keep failing if the memory has changed, unless the value happens to revert to expected (ABA etc.). I should distinguish a weak CAS that can fail spuriously even when the values are equal: on a spurious failure, may expected be set? What do the C++ weak compare_exchange failure semantics say? I should be careful. I should mention that a strong CAS fails only on a mismatch; a weak CAS may fail spuriously, and I should not blindly treat expected as the current value after a weak failure? I'll recall the standards. C++ atomic compare_exchange_weak/strong: if success or failure is weak? Effects: if *this equals expected, ...; otherwise, assigns *this to expected. For weak: may fail spuriously; is expected updated? cppreference: "If the comparison is false or the exchange is not performed, ... copies actual value into expected". Weak: "fail spuriously, that is, acts as if *this != expected even if they are equal." When spuriously fails, is expected modified? Standard [atomics.types.operations]: if weak, may fail spuriously; failure is as if *this != expected; assigns value of *this to expected? I'll recall the exact wording. cppreference: "If the exchange is not performed, ... loads the actual value ... into expected" (until C++20?) "If the comparison is false or the exchange is not performed, ... copies the value ... into expected". Weak can fail spuriously: "expected is not updated" perhaps special. I'll recall from the cppreference std::atomic<T>::compare_exchange_weak page: 
+"Atomically compares the object representation ... of *this with that of expected ... and if those are bitwise-equal, replaces ... with desired ... and returns true. Otherwise, loads the actual value ... into expected and returns false."
+"The comparison and copying ... bitwise..."
+"If the exchange is successful ... "
+"If the exchange is not successful ..."
+
+"If the failure is spurious, expected may be left unchanged" maybe.
+I remember C++ gotchas: compare_exchange_weak can fail spuriously, expected updated to current value; on a spurious failure, expected may be overwritten with the same value. This is not a major issue.
+
+The question wording is: "Explain why a failed compare-and-swap operation must update or reload the expected value." The question may call for generic conceptual explanation. I'll be concise but sufficient. I should include an example with initial x=1, expected=1, and desired=2; another thread changes x to 3; the CAS fails because expected is 1 and x is 3. If I retry the CAS with expected still 1, it will fail forever because x is not 1. On failure, I should set expected=3 (or reload x into expected); then decide on a new desired value based on 3 and retry. This ensures that the next attempt's precondition matches the latest observed state and preserves atomicity and the absence of lost updates. It does not guarantee success, since there is a competing race. Also, a CAS failure means that no write occurred. The update is not for hardware; it is for the algorithm's logical consistency. I could mention that an LL/SC or transactional retry re-reads the state. Should I distinguish the C++ compare_exchange output parameter, which automatically reloads expected on failure, from Java AtomicInteger, which does not? In Java there are compareAndSet(expected, new) and get; on false, I must reread. What about C++ weak spurious failures? I could include the note "For a weak CAS, failure can also be spurious, so follow the API's semantics rather than assuming every failure observed a particular value." But that might be extraneous. I can respond in around 3-5 paragraphs with code.
+
+I should be accurate about ABA: updating expected alone doesn't prevent ABA; that is not necessary unless I mention it. I could say that failure normally means the current value differed at that instant and that there was no modification; leaving expected stale means retrying the same failed precondition. In a CAS loop, I would write something like:
+```
+do {
+  old = x.load();
+  new = f(old);
+} while (!x.compare_exchange_weak(old,new)); // old updated on failure
+```
+In C++, old is an in/out parameter. Alternatively, I can describe it generically:
+```
+expected = load(x)
+repeat:
+ desired = f(expected)
+ if CAS(x, expected, desired): break
+ expected = load(x)  // or use failure's observed value
+```
+I should avoid a code bug where the CAS pseudocode's expected value is updated. It is better to use a C++ snippet or a generic explanation. I'll respond directly.
+
+I'll formulate it as follows: CAS(x, expected, desired) atomically writes only if x==expected. On failure, x was not equal to expected (ignoring weak spurious failure), and x was not changed by the CAS. The expected variable still contains the old value. If another thread changed x 1→3, retrying with expected 1 cannot succeed while x remains 3. Worse, if the code computes desired from a stale expected, could it overwrite? Actually, the CAS won't succeed while the value is stale, so there is no overwrite. But if x returns to the old value (ABA), it could succeed based on stale assumptions, so failure and reload are not just about liveness. On failure, I should update expected to the actual value observed by the CAS, or reload before retrying, and recompute desired from fresh state. This turns the retry into "install my new state only if the state is still what I based it on." Updating expected doesn't force success or guarantee fairness; others can race. Some APIs do it automatically (C++ compare_exchange takes expected by reference), while others just return false and require a reload.
+
+There is a weak CAS caveat: "A weak CAS may also fail spuriously; consult its contract. The key is that before any retry, expected and desired must reflect a freshly valid observed state." Does a weak spurious failure require a reload? The C++ weak form updates expected to the current x; if x is unchanged, that is the same old value and is valid, so it can retry. So yes. But the wording "must update or reload expected" is perhaps not literally always true: if the failure is spurious and x is the same, there is no need. The general statement is okay. I should not overcomplicate.
+
+I could mention that the C++ standard only updates expected on failure when the comparison is false, but if the failure is spurious, what happens to expected? I'll investigate my memory to avoid an error. I can just say, "APIs such as C++ compare_exchange report the observed value through expected on an ordinary failure," which is perhaps safe.
+
+The question may come from a C++ context and perhaps wants to know why the expected value must be updated or reloaded. I should include that C++ compare_exchange automatically modifies expected on failure; if using Java compareAndSet with a bool return, I must call get. There is a weak CAS issue: in C++, does compare_exchange_weak on spurious failure set expected? I recall the cppreference notes: "The weak forms (2,4) of the functions are allowed to fail spuriously, that is, act as if *this != expected even if they are equal. When a compare-and-exchange is in a loop, the weak version will yield better performance on some platforms. When a weak compare-and-exchange would require a loop and a strong one would not, the strong one is preferable."
+"For a weak compare-exchange, expected may be modified even if the comparison succeeds?" No, it cannot if the operation succeeds. On failure, perhaps yes.
+I could avoid these details.
+
+I should use no tools. I'll respond in perhaps 300 words, or it could be 200. I'll think about whether there is a hidden nuance: a failed CAS "must update or reload expected value" because the CAS expected parameter is input-output; the hardware returns the current value. If I don't, there is an infinite loop. It is not strictly "must" if I am not retrying or aborting. I could say "if you intend to retry." If the failure is due to concurrency, the current expected value is stale. If I retry with the same expected and desired values, I might fail repeatedly. Reloading allows the desired value to be recalculated. For lock-free algorithms, failing means another thread made progress, so the operation should retry with a new snapshot. It preserves correctness by ensuring that the state transition is based on the current value. The atomic operation itself remains correct even without the update; it just won't succeed. Also, the expected value may be updated automatically to the actual value at the moment of failure, saving a load and avoiding another race? If I reload, I could see a newer value; that is okay. If the CAS reports the actual value, I can use that. If the value changes between the failure and the reload, the next CAS fails again and repeats.
+
+One subtlety: suppose x=1, expected=1, and desired=2; the CAS fails because x=3, and expected is updated to 3. If I simply retry the same desired=2 with expected=3, the CAS can succeed and overwrite 3 with 2, potentially losing an update if desired was not recomputed. So I should emphasize recomputing desired from the new expected value. Some might interpret "update expected and retry" as sufficient. I should say to update or reload expected *and re-derive desired state as needed*. This is key. If the operation is just an atomic max or something like that, desired needs to be recalculated. If the operation semantically means "set 2 regardless," then it could retry.
+
+ABA is optional: "This also avoids acting on an obsolete snapshot; it is not, by itself, an ABA defense." That is not needed.
+
+I could give pseudocode:
+```
+expected = x.load()
+loop:
+    desired = make_desired(expected)
+    if CAS(x, expected, desired):   # on failure may set expected=x
+        break
+    # expected now holds observed value, or reload it
+    expected = x.load()
+```
+But if the CAS pseudocode updates `expected` on failure and then immediately reloads it, that is redundant. It is better to show two alternatives in prose, or in C++:
+```
+T expected = x.load();
+T desired;
+do {
+    desired = f(expected);
+} while (!x.compare_exchange_weak(expected, desired));
+// on failure, compare_exchange stores current x in expected
+```
+I should check the loop sequencing: `desired=f(expected)` runs each iteration; on failure, expected is updated. Good. But weak spurious failures are possible and are handled. This is idiomatic. I could use strong for simplicity. C++ `compare_exchange_strong(expected, desired)` takes expected by reference. Good.
+
+Perhaps no code is needed. I'll respond directly.
+
+Response:
+"A CAS failure is information about the precondition, not just a boolean. ..."
+
+I'll craft around 250 words.<ctrl2>

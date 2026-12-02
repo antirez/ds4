@@ -1,0 +1,1 @@
+The job here is to craft a response to the user's request to explain shallow vs deep copy using a nested list

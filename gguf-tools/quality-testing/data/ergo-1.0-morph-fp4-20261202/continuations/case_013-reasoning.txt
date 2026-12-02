@@ -1,0 +1,1 @@
+What I'll do is analyze the C problem. I'll respond that likely unsigned n=0; n-

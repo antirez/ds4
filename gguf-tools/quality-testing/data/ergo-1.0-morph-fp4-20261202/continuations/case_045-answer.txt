@@ -1,0 +1,3 @@
+Let \(P\) be the statement “\(n\) is divisible by \(4\).”
+
+- **Necessary condition

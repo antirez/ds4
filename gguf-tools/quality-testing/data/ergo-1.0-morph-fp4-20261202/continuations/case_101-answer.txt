@@ -1,0 +1,1 @@
+The only memory-unsafe function is `checked_get`. Assuming `n` is the number of elements in `a

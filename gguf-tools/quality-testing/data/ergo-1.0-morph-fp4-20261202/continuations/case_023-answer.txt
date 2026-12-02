@@ -1,0 +1,1 @@
+**Terminating a process** ends its execution; **reaping a child** collects the record of a child that has

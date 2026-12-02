@@ -1,0 +1,1 @@
+Because floating-point addition is **not associative**: rounding means that different groupings of the same numbers can produce different results.

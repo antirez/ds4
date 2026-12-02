@@ -1,0 +1,1 @@
+I need to respond to the user: "Explain why a cache entry needs both a key and validation of the state that

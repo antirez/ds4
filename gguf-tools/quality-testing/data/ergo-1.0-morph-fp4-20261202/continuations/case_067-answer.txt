@@ -1,0 +1,1 @@
+Perché **una scrittura su file può fallire o essere incompleta**, anche se l’apertura del file è riusc

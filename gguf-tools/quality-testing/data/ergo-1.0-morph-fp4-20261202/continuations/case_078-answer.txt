@@ -1,0 +1,1 @@
+Perché la modalità append garantisce, nel migliore dei casi, l’atomicità **della singola scrittura**, non

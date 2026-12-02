@@ -1,0 +1,5 @@
+```regex
+^-?[0-9]+$
+```
+
+- `^` and `$` require the entire string to

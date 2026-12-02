@@ -1,0 +1,1 @@
+I'll answer with the simple interval merge overlap. I'll be concise but include an explanation. Intervals sorted

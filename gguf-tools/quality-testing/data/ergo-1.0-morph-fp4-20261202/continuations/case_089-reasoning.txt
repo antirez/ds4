@@ -1,0 +1,1 @@
+I'm handling a Python coding request; my job is to respond to the user asking for a Python function that returns

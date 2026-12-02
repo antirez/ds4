@@ -1,0 +1,62 @@
+System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>
+User<ctrl0>Explain how a server should handle a client that sends a valid header but never finishes its request body.<ctrl100>
+Assistant<ctrl0><ctrl1>I need to respond to the user: "Explain how a server should handle a client that sends a valid header but never finishes its request body." Should interpret. Likely Slowloris-like slow request body attack / incomplete HTTP request. Should explain robust server handling: timeouts, limits, connection management, not block worker, async I/O, Content-Length/chunked validation, interim 100 Continue perhaps, idle/read timeout, absolute deadline, max body size, per-IP limits, resource cleanup, 408 Request Timeout perhaps 400/413/431? Valid headers but incomplete body. Should be careful with protocol semantics. This is benign defensive network server. User asks "Explain how a server should handle a client that sends a valid header but never finishes its request body." Could be in context slowloris? Should discuss Slowloris usually headers never finish; slow body attack R.U.D.Y. Should mention slow-body DoS. I'll provide concise but thorough explanation.
+
+I need to reason about the exact expected response: perhaps the server should wait? I need to cover how a server should handle this: it must not wait indefinitely; set timeouts; use a maximum request body size; read asynchronously; return 408 and close; free resources; and avoid trusting Content-Length? If the header is valid and the body is not finished, the server cannot process the request as complete. It can continue reading until the timeout. If the client sends bytes slowly, an idle timeout alone is insufficient; an absolute body deadline and a minimum throughput are needed. Use event-driven I/O or limited threads. Apply per-client connection limits and rate limiting at a reverse proxy. On timeout, send 408 Request Timeout with Connection: close if feasible, then close the socket and release buffers. For TLS? Not needed. If the body exceeds the maximum, return 413 Content Too Large (modern) or 413 Payload Too Large, and close or drain. If the request is malformed or the chunking is invalid, return 400. If the length is valid and the request is incomplete but the client is still active, keep waiting within the limits. For `Expect: 100-continue`, the server can avoid sending 100 Continue until it is ready, and reject with a final status; but the headers are already valid, and perhaps the body has not been sent because the server is waiting? Perhaps I should mention this only if relevant. What about HTTP/2? The situation is similar, but with stream reset and connection management; it is not necessary here. Could I include pseudocode? The user just asks for an explanation. I can respond with a structured bullet list, perhaps with the distinction that a valid header does not make an incomplete request valid. Should I avoid making it overly long? I can do ~450 words. I won't include code unless it is helpful. I could include a state machine.
+
+I'll parse the wording: "Explain how a server should handle a client that sends a valid header but never finishes its request body." It might be a security interview question. Should I cover slowloris? "A client sends valid HTTP headers including Content-Length but trickles or never sends body." The server must not leave the connection open indefinitely. Use read timeouts and asynchronous processing, a request size limit, 408 and close, resource cleanup, and DoS protection. Also, there should be no request execution until the full body is received and validated. Should I not use a single total timeout that is too aggressive for large uploads? Use configurable timeouts based on the route. "Valid header" includes, for example, Content-Length: 1000000, with only partial body data. Should I mention not relying only on Content-Length? For requests with no body or with chunked encoding, etc., determine body framing according to the protocol. Reject ambiguous framing (both Content-Length and Transfer-Encoding) to avoid request smuggling. But that is perhaps too detailed, yet useful. I should make sure to say that a server can respond before the body is complete in HTTP (e.g., 413/408) and close. "If the server has an early reject reason, it may respond without reading the rest; otherwise, it must not treat the request as complete."
+
+I could mention that a 408 response is not guaranteed to be seen if the client is not sending; set `Connection: close`, then close. Don't abruptly reset before the response? Best effort. Ensure logs and metrics do not include sensitive body data.
+
+Potential response:
+
+"A valid header only means the request can be parsed so far; it does not entitle the client to hold resources indefinitely. The server should:
+1. Create bounded request state. Validate framing, allocate a small buffer, and do not dispatch to the app or block a worker while waiting.
+2. Read the body using nonblocking/async I/O. Enforce the route's max body size and spool large bodies to disk/temp with quotas rather than RAM.
+3. Apply two clocks: an idle read timeout (no progress) and an absolute/minimum-progress deadline (which prevents one byte every few seconds). The limits can differ for an upload endpoint.
+4. On incomplete body at deadline: stop reading, discard partial state, best-effort send `408 Request Timeout` (or just close if a response is impractical), `Connection: close`, close socket, release resources. If size limit exceeded use 413; malformed chunk/framing 400.
+5. Protect service globally with per-IP/per-connection concurrency caps, header/body timeouts, bounded connections, reverse proxy etc.
+
+Don't keep extending timeout merely because occasional bytes arrive; don't allocate body based solely on declared Content-Length; don't pass partial body to application as complete. A slow but legitimate client may be allowed until configured limits, then terminated."
+
+I could mention that `408` may cause the client to retry, and that this should happen only if the request is idempotent? Not needed. `408` spec: the server did not receive a complete request within the time it was prepared to wait; the client MAY repeat. Should I include `Connection: close` because 408? RFC says the server SHOULD send Close? I'll verify. 408 Request Timeout: the server did not receive a complete request message within the time that it was prepared to wait. The client MAY repeat the request without modifications at any later time. Is that 504? Fine.
+
+Nginx returns 408 for a body timeout? Yes. Apache returns 408. Some just close. If the server is sending 408 after the header read timed out. Good.
+
+I could distinguish a proxy: if the server is behind a reverse proxy, the proxy handles slow clients and the backend only gets complete buffered requests, but that is not necessary.
+
+It is not a cyber safety issue. No disclaimer is needed. I'll respond directly. I should not overdo the security. I'll explain at both the protocol and operational levels.
+
+I could include a small state flow:
+`READING_HEADERS -> READING_BODY -> COMPLETE -> dispatch`, with `READING_BODY -> TIMEOUT/TOO_LARGE -> error/close`.
+That may be useful but not needed.
+
+Should I mention that the server may respond early without a timeout? e.g., authentication rejection? If the header is valid but application-level auth can reject, the server can respond 401/403 and close without the body. Not necessary.
+
+The question is singular and could be asking about "What HTTP status code?" I can make 408 explicit. Perhaps `408 Request Timeout`, then close. If there are no bytes at all after the headers, it is an idle timeout. If the trickle is indefinite, it is a total deadline or minimum rate.
+
+Should I avoid saying the server must always send 408 because of HTTP/2? The user likely means HTTP/1.1. Fine.
+
+I'll formulate ~350-450 words? It could be 300. I'll use bullets and bold. There is no need for citations. I'll include one sentence on Slowloris-style slow-body attacks.
+
+Potential response:
+
+"Treat it as an incomplete request with a bounded lifetime, not as work that can wait forever.
+
+- Parse/validate body framing ... determine expected length or chunked; reject ambiguous/invalid.
+- Keep connection in body-reading state and use async/nonblocking I/O so a worker/thread and large buffers aren't pinned. Do not invoke app handler as though complete.
+- Enforce max body size and timeouts...
+...
+When timer expires, discard partial body, release state, best effort write 408 with Connection: close and close. If response can't be sent, just close. 413 for too large, 400 malformed.
+...
+"
+
+Should I say "valid header" and body size limit. "Do not preallocate memory based only on Content-Length" is good security. "spool to disk" is optional.
+
+I can also state "A timeout should be configurable and appropriate to endpoint; a large upload may need longer than a login POST." Nice.
+
+Do I need to explain why not just leave the connection open? Slow-body DoS exhausts sockets/workers/memory. I'll mention that.
+
+No need to ask for clarification.
+
+I'll produce a polished, concise response.<ctrl2>

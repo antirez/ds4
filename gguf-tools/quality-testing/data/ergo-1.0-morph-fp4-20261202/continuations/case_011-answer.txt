@@ -1,0 +1,1 @@
+For a typical **zero-based array**, `length` is the number of elements, not the largest valid index.

@@ -1,0 +1,1 @@
+I'm working on a conceptual question about why an array index check written as i <= length is usually wrong, so

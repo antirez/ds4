@@ -1,0 +1,3 @@
+System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>
+User<ctrl0>Show a minimal example where deleting items from a list while iterating skips an item, then fix it.<ctrl100>
+Assistant<ctrl0><ctrl1>

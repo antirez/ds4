@@ -1,0 +1,1 @@
+My aim is to answer a request for a simple SQL query returning customers who have no orders, using tables customers(id

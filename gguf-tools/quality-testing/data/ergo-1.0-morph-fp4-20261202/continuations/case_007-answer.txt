@@ -1,0 +1,1 @@
+A successful TCP `write()`/`send()` only means that the **sender’s operating system accepted the bytes** into

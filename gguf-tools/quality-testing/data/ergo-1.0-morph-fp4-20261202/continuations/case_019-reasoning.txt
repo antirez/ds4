@@ -1,0 +1,1 @@
+I'll respond to the user: "Explain how a server should handle a client that sends a valid header but never

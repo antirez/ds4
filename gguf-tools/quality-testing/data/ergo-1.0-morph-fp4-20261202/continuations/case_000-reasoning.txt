@@ -1,0 +1,1 @@
+I'm working on a Python generator task; I need to write a generator that yields adjacent pairs from an iterable without

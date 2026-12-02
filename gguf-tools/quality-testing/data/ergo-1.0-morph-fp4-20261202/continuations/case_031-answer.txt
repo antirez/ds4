@@ -1,0 +1,1 @@
+UTF-8 uses **one to four bytes per Unicode code point**, so a byte offset does not necessarily correspond to a

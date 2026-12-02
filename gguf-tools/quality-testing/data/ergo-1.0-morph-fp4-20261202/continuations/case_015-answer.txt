@@ -1,0 +1,5 @@
+```sql
+WITH ranked_events AS (
+    SELECT
+        e.*,
+        ROW_NUMBER() OVER (

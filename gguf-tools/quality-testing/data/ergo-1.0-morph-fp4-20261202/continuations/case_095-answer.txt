@@ -1,0 +1,1 @@
+The server should **reject the request as early as possible**, after reading the headers but before buffering or processing the body:

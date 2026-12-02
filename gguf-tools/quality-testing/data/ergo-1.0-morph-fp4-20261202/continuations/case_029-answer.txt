@@ -1,0 +1,1 @@
+In HTTP/1.x, the client decides **after parsing the response headers**, using the protocol’s message-

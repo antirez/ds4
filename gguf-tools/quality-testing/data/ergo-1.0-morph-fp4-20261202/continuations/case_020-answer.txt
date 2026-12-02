@@ -1,0 +1,5 @@
+```c
+#include <stddef.h>
+
+typedef enum {
+    STR_COPY_OK,

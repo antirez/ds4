@@ -1,0 +1,3 @@
+A **bounded work queue** separates *how quickly requests arrive* from *how many requests execute concurrently*.
+
+In a

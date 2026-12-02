@@ -1,0 +1,19 @@
+System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>
+User<ctrl0>Write a small C loop that frees every element of a linked list without reading freed memory.<ctrl100>
+Assistant<ctrl0><ctrl1>I'll respond with a simple C loop that frees every element of a linked list without reading freed memory. I should provide code, perhaps struct Node { int data; struct Node *next; }; void free_list(struct Node *head) { while (head != NULL) { struct Node *next = head->next; free(head); head = next; } }. I'll explain that it caches next before free. I'll include stdlib.h and stddef.h; perhaps NULL comes from stddef or stdlib, and stdlib defines NULL. It's a small C loop. I'll make sure there is no read of freed memory. I could use for? while. I'll mention that the caller's head remains dangling but is not dereferenced; should I set the caller's pointer to NULL if needed? The user just wants the loop. I could show the function. It should be concise but adequate. No safety complications. It should compile as C. #include <stdlib.h>
+
+typedef struct Node {
+    int data;
+    struct Node *next;
+} Node;
+
+void free_list(Node *head)
+{
+    while (head != NULL) {
+        Node *next = head->next;
+        free(head);
+        head = next;
+    }
+}
+
+The next pointer is saved before free; the loop never accesses the node after free. If the caller wants head to be null, that isn't reflected because of pass-by-value; perhaps it's optional and not needed. Could I avoid the data field? Fine. I could use struct Node. The user asked "Write a small C loop", so I'll respond directly. Perhaps a code block plus one sentence. I'll ensure the code frees every element. Done.<ctrl2>

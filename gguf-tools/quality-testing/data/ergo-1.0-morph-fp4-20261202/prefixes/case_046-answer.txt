@@ -1,0 +1,12 @@
+System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>
+User<ctrl0>A rectangle has perimeter 34 and width 5. Find its area and show the steps.<ctrl100>
+Assistant<ctrl0><ctrl1>I have a rectangle with perimeter 34 and width 5.
+
+Perimeter = 2(length + width) = 34
+So length + width = 17
+length = 17 - 5 = 12
+Area = length × width = 12 × 5 = 60
+
+I'll show the steps clearly. I'll just answer the math directly. I'll provide the steps. Perhaps I'll also verify: perimeter 2(12+5) = 34 ✓, area 60 square units.
+
+For the format, I'll show the steps concisely with formulas. I'll use a few lines and include the answer. There's no need for excessive detail.<ctrl2>

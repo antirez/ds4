@@ -1,0 +1,3 @@
+A cache entry needs both because **finding an entry** and **trusting its result** are different problems.
+
+-

@@ -1,0 +1,1 @@
+Use a **repeated cancellation test with weak references**, checking both that the worker stops and that its per-job state becomes

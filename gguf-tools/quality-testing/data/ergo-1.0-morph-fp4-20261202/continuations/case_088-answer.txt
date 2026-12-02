@@ -1,0 +1,2 @@
+A **monotonic clock** is preferable because a request timeout depends on **elapsed time**, not the current calendar time.
+

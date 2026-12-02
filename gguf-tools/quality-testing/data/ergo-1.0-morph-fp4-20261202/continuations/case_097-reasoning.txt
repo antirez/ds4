@@ -1,0 +1,1 @@
+I'll respond by explaining why a checksum does not authenticate the sender. I should consider the context: the user asks

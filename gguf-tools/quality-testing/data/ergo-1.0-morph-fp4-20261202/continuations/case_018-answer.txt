@@ -1,0 +1,4 @@
+In Python, using IEEE-754 double-precision floats:
+
+```python
+a, b, c =

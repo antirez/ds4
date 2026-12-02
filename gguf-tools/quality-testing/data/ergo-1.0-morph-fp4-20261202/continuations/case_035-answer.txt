@@ -1,0 +1,2 @@
+A comparison that stops at the first difference takes a different amount of time depending on **how many leading characters match**.
+

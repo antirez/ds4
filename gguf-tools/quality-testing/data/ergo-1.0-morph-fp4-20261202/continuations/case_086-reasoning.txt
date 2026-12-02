@@ -1,0 +1,1 @@
+I need to respond to the user: "Describe how to test a parser against truncated messages without depending on random failures."

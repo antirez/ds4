@@ -1,0 +1,101 @@
+System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>
+User<ctrl0>Write a Python function rotating a sequence to the right by k positions, handling negative k and empty input.<ctrl100>
+Assistant<ctrl0><ctrl1>I'll respond with a code function rotating sequence right by k, handling negative k and empty. I should decide the details: type hints, sequence, returns list? I can provide straightforward. Make sure empty avoids modulo zero. Could I use collections.abc Sequence, TypeVar? Simplicity. Function:
+
+def rotate_right(items: list[int], k:int) -> list[int]:
+    if not items: return []
+    k %= len(items)
+    return items[-k:] + items[:-k] if k else items.copy()
+
+But generic sequence? User says a sequence. Could I use TypeVar bound? list slice returns list. If it is a string, should it return the same type? Simpler list generic:
+
+from collections.abc import Sequence
+from typing import TypeVar
+
+T = TypeVar("T")
+
+def rotate_right(seq: Sequence[T], k: int) -> Sequence[T]:
+    if not seq:
+       return seq
+    k %= len(seq)
+    return seq[-k:] + seq[:-k] if k else seq
+
+But concatenation of Sequence[T] not necessarily supported typing? It is at runtime for list, tuple, string, but custom sequence maybe. Returning seq[:0]? A list is easiest. "Write a Python function rotating a sequence to the right by k positions, handling negative k and empty input." I can give list type and examples. Should negative k: Python modulo gives e.g n=5 k=-1 => -1 % 5 =4, right rotate 4 = left 1. Correct. For k=0, items[-0:] + items[:-0] duplicates the whole list (items[0:] + items[:0]) and actually yields a copy of the same list? items[-0:] = items[0:] full, items[:-0] = items[:0] empty => full, so it works actually. I could avoid that conditional. Empty: if not items return [] or items.copy. Generic:
+
+from collections.abc import Sequence
+from typing import TypeVar
+
+T = TypeVar("T")
+
+def rotate_right(seq: Sequence[T], k: int) -> list[T]:
+    """Return a new list with seq rotated right by k positions."""
+    if not seq:
+        return []
+    k %= len(seq)
+    return list(seq[-k:]) + list(seq[:-k]) if k else list(seq)
+
+This handles all. But can seq[-k:] + seq[:-k] only if it is a list? seq is Sequence and slices Sequence, plus is not defined. Converting to list is robust but unnecessary. I could state that it accepts a sequence and returns a list. Using n and if k==0 return list(seq). Good.
+
+I could just use:
+def rotate_right(seq, k):
+    if not seq:
+        return []
+    k %= len(seq)
+    return list(seq[-k:] + seq[:-k])
+As above, generic custom? list and tuple: seq[-k:] + seq[:-k] works for the same type, but does list(seq) work for a string? seq[-k:] + seq[:-k] is a string, and then list gives chars, which is okay. If k is 0, it works as noted: seq[-0:] + seq[:-0] = full + empty. For an empty input, it is handled. This returns a list for a tuple. But type issues. I could return type(seq)?? No.
+
+The best response is concise with TypeVar and an overload? That is overkill. The user likely expects a coding snippet. Use list[T], and it handles empty, negative, and k larger. Should I preserve the list type?
+def rotate_right(items: list[int], k: int) -> list[int]:
+    if not items:
+        return []
+    k %= len(items)
+    return items[-k:] + items[:-k]
+Even k=0 is fine as above. Should I return items.copy for k=0? It could be clearer:
+if not items:
+ return []
+k %= len(items)
+if k == 0:
+ return items.copy()
+return items[-k:] + items[:-k]
+
+A generic list of T. Perhaps use Sequence and return list:
+from collections.abc import Sequence
+from typing import TypeVar
+
+T = TypeVar("T")
+
+def rotate_right(items: Sequence[T], k: int) -> list[T]:
+    """Return items rotated right by k positions as a new list."""
+    values = list(items)
+    if not values:
+        return values
+    k %= len(values)
+    return values[-k:] + values[:-k] if k else values
+
+This converts once, handles empties, negative, and k>len. Good. Examples:
+rotate_right([1,2,3,4,5], 2) # [4,5,1,2,3]
+rotate_right([1,2,3,4,5], -1) # [2,3,4,5,1]
+rotate_right([], 3) # []
+Could I use Python 3.12 type syntax? TypeVar is broadly compatible.
+
+I'll explain that negative k is equivalent to a left rotation, and that modulo normalizes it. This is sufficient. There is no need to ask. Ensure that if k=0 it returns the values as a new list. Good.
+
+I could simplify to list only for readability. Perhaps the desired response is:
+
+from collections.abc import Sequence
+from typing import TypeVar
+
+T = TypeVar("T")
+
+def rotate_right(seq: Sequence[T], k: int) -> list[T]:
+    """Return a new list containing seq rotated right by k positions."""
+    items = list(seq)
+    if not items:
+        return items
+
+    k %= len(items)  # Handles negative k and k >= len(items)
+    return items[-k:] + items[:-k] if k else items
+
+Examples. That's the response. I should consider empty input if seq is a generator? Sequence is not a generator, so list is fine. Negative k modulo. Good.
+
+I should not overexplain. Use code and examples, and one sentence.<ctrl2>

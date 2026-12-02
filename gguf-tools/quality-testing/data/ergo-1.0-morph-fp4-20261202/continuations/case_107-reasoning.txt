@@ -1,0 +1,1 @@
+I'll respond with an audit of the C source. I should identify that checked_get is unsafe. I should

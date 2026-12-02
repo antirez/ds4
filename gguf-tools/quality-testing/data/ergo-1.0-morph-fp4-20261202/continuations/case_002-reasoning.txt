@@ -1,0 +1,1 @@
+The goal here is to respond to the request: "Write a C function to check whether a size_t addition would

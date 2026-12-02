@@ -1,0 +1,3 @@
+```python
+def remove_duplicates(strings: list[str]) -> list[str]:
+    seen = set

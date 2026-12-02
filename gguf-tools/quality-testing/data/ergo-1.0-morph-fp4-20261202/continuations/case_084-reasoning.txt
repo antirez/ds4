@@ -1,0 +1,1 @@
+I'm handling a coding task; I need to respond with a coding solution. I should write a Python function that

@@ -1,0 +1,1 @@
+I'm going to craft a response explaining parallel sum floating point non-associativity, order, and non-determin

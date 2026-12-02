@@ -1,0 +1,1 @@
+A first-token test only checks the initial step of autoregressive generation: encoding the prompt, running the first forward pass,

@@ -1,0 +1,1 @@
+My plan is to respond to a simple coding request. I'll write a Python function rotating a sequence to the right

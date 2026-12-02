@@ -1,0 +1,74 @@
+System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>
+User<ctrl0>Write a Python function that splits a sequence into chunks of size n and rejects nonpositive n.<ctrl100>
+Assistant<ctrl0><ctrl1>What I'll do is respond to the request: "Write a Python function that splits a sequence into chunks of size n and rejects nonpositive n."
+
+This is a simple coding request. I'll provide a function, likely using a typing overload? I should decide on something concise and robust. I should reject n <= 0, perhaps with a ValueError, and return a list of chunks? The sequence is sized, and it should be split into chunks of size n. Could I use list slicing that returns a list of sequences? For strings, that would be a list of strings; for tuples, a list of tuples. The function is:
+
+def chunked(seq: Sequence[T], n: int) -> list[Sequence[T]]:
+    if n <= 0:
+        raise ValueError("n must be positive")
+    return [seq[i:i+n] for i in range(0, len(seq), n)]
+
+But what about bool? bool is int; n=True => 1; that is acceptable. What about a non-int? The user only asks about nonpositive values. The type hints are for Python 3.9. I could use TypeVar and overload to preserve the type. Perhaps it is simple enough. I could mention examples. Is there a potential issue if n is not an int, e.g. a float, where range fails with TypeError after the n <=0 check? That is fine. Should "rejects nonpositive n" perhaps assert? ValueError is better.
+
+What about an empty sequence? It returns [].
+
+For a generic sequence:
+from collections.abc import Sequence
+from typing import TypeVar
+
+T = TypeVar("T")
+
+def chunks(seq: Sequence[T], n: int) -> list[Sequence[T]]:
+    if n <= 0:
+        raise ValueError("chunk size n must be positive")
+    return [seq[i:i + n] for i in range(0, len(seq), n)]
+
+The return type list[Sequence[T]] loses the specific type, but at runtime it is okay. I could use `list[tuple[T,...]]`, but no. Simpler:
+
+from typing import TypeVar
+T = TypeVar("T")
+
+def chunk(seq: T, n: int) -> list[T]:
+    if n <= 0: raise ValueError
+    return [seq[i:i+n] for i in range(0, len(seq), n)]  # type: ignore
+
+That is not ideal.
+
+I could use collections.abc Sequence and TypeVar:
+def chunked(seq: Sequence[T], n: int) -> list[Sequence[T]]:
+...
+Examples with chunked([1,2,3,4,5],2) -> [[1,2],[3,4],[5]]; chunked("abcde",2) -> ['ab','cd','e']; and chunked(...,0) raises ValueError.
+
+If the sequence is a list, slicing it gives a list. The type annotation list[Sequence[T]] is okay. If this is Python <3.9, use List. I can target 3.9+. I could also return an iterator to avoid memory use:
+from collections.abc import Iterator, Sequence
+def chunks(seq: Sequence[T], n: int) -> Iterator[Sequence[T]]:
+  if n <= 0: raise ValueError
+  for i ... yield seq[i:i+n]
+This validates only on iteration if the function is a generator, because the code does not execute until next is called. The user may expect immediate rejection. Returning a list avoids that nuance. It is simpler to return a list.
+
+Perhaps use `operator.index` to validate an integer n? That is overkill. The user likely wants a direct implementation. I should not discuss it. Code plus an example is enough. I need to ensure no tool is needed.
+
+Should I consider hidden tests? This is not a code execution environment. I will just respond.
+
+Perhaps:
+```python
+from collections.abc import Sequence
+from typing import TypeVar
+
+T = TypeVar("T")
+
+def chunked(seq: Sequence[T], size: int) -> list[Sequence[T]]:
+    """Split seq into consecutive chunks of at most size elements."""
+    if size <= 0:
+        raise ValueError("size must be a positive integer")
+    return [seq[i:i + size] for i in range(0, len(seq), size)]
+```
+The example comes next. Note that the error says positive integer, but only nonpositive values are checked; a positive float leads to a range TypeError. That is fine. I could say "size must be positive" instead. That is simpler. The user says n; I should use n. The output type issue is not important. Could I use `list[list[T]]`? For a generic Sequence, slicing returns the same type. `list[Sequence[T]]`.
+
+I could avoid imports:
+def chunk(sequence, n):
+    if n <= 0:
+       raise ValueError("n must be positive")
+    return [sequence[i:i+n] for i in range(0, len(sequence), n)]
+This is clear and likely desired. Type hints are helpful. I could show an example. I'll formulate it concisely.<ctrl2>

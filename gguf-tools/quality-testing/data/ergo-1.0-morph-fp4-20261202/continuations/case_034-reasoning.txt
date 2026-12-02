@@ -1,0 +1,1 @@
+What I'll do is respond to the user: "Write a Python function returning the index of the first value greater

@@ -18,3 +18,5 @@ quality-testing/data/*
 !quality-testing/data/qwen38-flash-alibaba-100/**
 !quality-testing/data/qwen38-flash-alibaba-long/
 !quality-testing/data/qwen38-flash-alibaba-long/**
+!quality-testing/data/ergo-1.0-morph-fp4-20261202/
+!quality-testing/data/ergo-1.0-morph-fp4-20261202/**

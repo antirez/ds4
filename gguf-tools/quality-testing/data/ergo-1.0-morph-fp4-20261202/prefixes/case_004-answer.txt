@@ -1,0 +1,13 @@
+System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>
+User<ctrl0>Write a SQL query returning customers who have no orders, using tables customers(id) and orders(customer_id).<ctrl100>
+Assistant<ctrl0><ctrl1>My aim is to answer a request for a simple SQL query returning customers who have no orders, using tables customers(id) and orders(customer_id). I should decide on a concise query, likely SELECT c.id FROM customers c WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id); Could I include an alternative using a left join? The request asks me to write a SQL query, so I'll just provide the code, perhaps briefly. I need to make sure the SQL is correct. I could use LEFT JOIN WHERE o.customer_id IS NULL, but NOT EXISTS is best because it is null-safe. I'll return customers, maybe id. I should output a code block with only the query, or a short one. I'll avoid anything unnecessary. Query:
+
+SELECT c.id
+FROM customers AS c
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM orders AS o
+    WHERE o.customer_id = c.id
+);
+
+That's it. Perhaps return c.* if the table only has id; it is the same. Using c.* might be more general for "customers". Since the schema only has id, I'll use c.id. Good.<ctrl2>

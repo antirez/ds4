@@ -1,0 +1,1 @@
+A **deterministic** algorithm guarantees the same output for the same input, but the input includes the **order of items**.

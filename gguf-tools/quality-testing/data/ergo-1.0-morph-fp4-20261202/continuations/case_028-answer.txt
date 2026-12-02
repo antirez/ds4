@@ -1,0 +1,4 @@
+### Bug: an item is skipped
+
+```python
+letters = ["a", "b", "b", "c

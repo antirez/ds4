@@ -1,0 +1,1 @@
+The default list is created **once when the function is defined**, so calls that omit `items` share the same list

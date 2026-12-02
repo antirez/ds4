@@ -1,0 +1,19 @@
+System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>
+User<ctrl0>Write a C function to check whether a size_t addition would overflow, without performing the overflowing addition.<ctrl100>
+Assistant<ctrl0><ctrl1>I'll respond to the user with a C function that checks whether a size_t addition would overflow without performing the overflowing addition. I should consider the includes: stdint/stdint? size_t is in stddef.h, and SIZE_MAX is in stdint.h orstdint? Does C99 stdint.h define SIZE_MAX since C99? Has SIZE_MAX been in stdint.h since C99? Has SIZE_MAX been in stdint.h since C99? Yes, C99 7.18.3 limit of size_t SIZE_MAX was added in C99? stdint.h. I could use if (b > SIZE_MAX - a) return 0; return 1; this is safe because a <= SIZE_MAX and the subtraction does not underflow. Function bool checked_add_size? The user asks "Write a C function to check whether a size_t addition would overflow, without performing the overflowing addition." I could give int size_add_would_overflow(size_t a, size_t b) { return b > SIZE_MAX - a; } and include <stdint.h> for SIZE_MAX and <stddef.h> for size_t. Or I could avoid SIZE_MAX via `(size_t)-1`, with no include besides size_t. I should mention that the unsigned subtraction is safe because a <= SIZE_MAX. I could provide a variant that also returns the sum optionally? Keep it concise. I should make sure there is no hidden issue: evaluating SIZE_MAX - a does not overflow. Then I compare b. If b > max-a, then there is overflow. There is no overflowing addition. I could use `bool size_add_overflows(size_t a, size_t b) { return b > SIZE_MAX - a; }`. I'll include <stdbool.h>, <stddef.h>, <stdint.h>. `SIZE_MAX` might require an implementation to define it? Fine. Or `if (a > SIZE_MAX - b)` similarly. Should I show usage, maybe a safe-sum example? The user only wants the function. I'll respond with the code and a brief explanation. I could name it `add_overflows`. Is the C function overloaded? No.
+
+A potential concern is that `SIZE_MAX` is in `<stdint.h>` only if the implementation defines size_t? It is the limit of size_t, since C99? To be exact: does C99 stdint.h define SIZE_MAX? Does C99 have PTRDIFF_MAX, SIG_ATOMIC_MAX, SIZE_MAX, WCHAR_MAX, WINT_MAX? I think they were added in C99? Let me recall cppreference: SIZE_MAX (C99?) in <stdint.h>. Yes.
+
+Code:
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+bool size_add_would_overflow(size_t a, size_t b)
+{
+    return b > SIZE_MAX - a;
+}
+
+`SIZE_MAX - a` is well-defined because size_t is unsigned and a <= SIZE_MAX. If b exceeds the remaining headroom, a+b would exceed SIZE_MAX; otherwise it is safe, and only then should the addition be computed. Perhaps I should note: if using C23, `stdc_add_overflow`? It is not needed. Could I add optional safe addition usage? No.
+
+I'll respond directly.<ctrl2>

@@ -1,0 +1,1 @@
+A map’s **scale** tells you how a distance on the map relates to the actual distance on the ground.

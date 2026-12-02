@@ -1,0 +1,6 @@
+```sql
+SELECT c.id
+FROM customers AS c
+WHERE NOT EXISTS (
+    SELECT 1
+    

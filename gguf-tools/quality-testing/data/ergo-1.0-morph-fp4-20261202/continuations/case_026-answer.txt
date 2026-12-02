@@ -1,0 +1,4 @@
+```python
+class RunningMean:
+    def __init__(self) -> None:
+        self.count =

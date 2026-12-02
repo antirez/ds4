@@ -1,0 +1,4 @@
+Since the trains travel in opposite directions, their speeds add:
+
+\[
+\text{Relative speed} = 4

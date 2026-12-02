@@ -1,0 +1,4 @@
+```python
+from collections.abc import Iterable
+
+def second_largest_distinct(numbers: Iterable[int | float

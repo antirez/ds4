@@ -1,0 +1,2 @@
+LRU assumes that data not accessed recently is unlikely to be needed soon. A long sequential scan violates that assumption.
+

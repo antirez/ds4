@@ -1,0 +1,3 @@
+Let \(H\) be a hypothesis and \(E\) an observed piece of evidence.
+
+- **\(P(E

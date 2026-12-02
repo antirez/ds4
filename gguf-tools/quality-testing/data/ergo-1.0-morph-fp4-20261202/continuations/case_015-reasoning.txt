@@ -1,0 +1,1 @@
+I'll write a SQL query that selects the newest event per account, including a deterministic tie-break on event id

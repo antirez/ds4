@@ -1,0 +1,1 @@
+I'll respond with an audit of the C source. I should carefully inspect it. Many limit functions are straightforward clamps

@@ -1,0 +1,1 @@
+Each sequence of four tosses has probability \(\left(\frac12\right)^4=\frac1{16}\).

@@ -1,0 +1,1 @@
+I'll respond to explain the difference between rounding an intermediate result vs only the final result. The response should be helpful

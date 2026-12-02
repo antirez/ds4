@@ -1,0 +1,21 @@
+{
+  "model": "amazon/ergo-1.0",
+  "provider": "Morph",
+  "provider_route": "morph/fp4",
+  "via": "https://openrouter.ai/api/v1/chat/completions",
+  "date": "2026-12-02",
+  "allow_fallbacks": false,
+  "require_parameters": true,
+  "reasoning_effort": "low",
+  "temperature": 1,
+  "logprobs": true,
+  "top_logprobs": 5,
+  "system": "You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.",
+  "initial_max_tokens": 512,
+  "extended_max_tokens": 3072,
+  "last_max_tokens": 8192,
+  "scored_tokens_per_slice": 24,
+  "requests": 180,
+  "prompt_source": "gguf-tools/quality-testing/deepseek-v4.1-flash-20260919-router/prompts",
+  "tokenizer_source": "Amazon-FMR/Ergo@5700ec7df58ec686f71aff5705e640c03aa530f9"
+}

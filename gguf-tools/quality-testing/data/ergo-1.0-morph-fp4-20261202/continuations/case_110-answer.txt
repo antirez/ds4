@@ -1,0 +1,3 @@
+## Unsafe function
+
+All `limit_*` functions are memory-safe: they perform no pointer operations or memory accesses.

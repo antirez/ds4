@@ -1,0 +1,1 @@
+La **media riassume tutti i tempi in un solo numero**, ma così perde informazioni sulla distribuzione: non mostra quanti utenti

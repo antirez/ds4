@@ -1,0 +1,1 @@
+I need to respond to the user: "Describe a simple way to test whether cancellation releases a worker and its memory."

@@ -1,0 +1,2 @@
+```c
+/* Returns: bytes read (> 0), 0 for EOF, or -1 for a real error

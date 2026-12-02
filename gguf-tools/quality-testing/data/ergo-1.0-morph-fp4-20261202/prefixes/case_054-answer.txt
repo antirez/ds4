@@ -1,0 +1,7 @@
+System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>
+User<ctrl0>Write a short description of a quiet railway platform immediately after rain, without using the word quiet.<ctrl100>
+Assistant<ctrl0><ctrl1>I'll respond with a short description of a quiet railway platform immediately after rain, and I must not use the word quiet. This should be creative. I'll make sure 'quiet' does not appear anywhere; perhaps I'll provide only the description. The scene should include a quiet railway platform after rain, with sensory details and no use of the word quiet. It should be short. I could say: "Rain had just lifted. The platform gleamed..." I want to imply quiet: "No train...". Should I avoid claiming there is no sound? Good. Something like:
+
+"The rain had just passed, leaving the platform slick and silver beneath the lamps. Water ticked from the shelter roof and threaded along the rails. A lone bench held a scatter of droplets; beyond the empty track, the timetable fluttered once, then stilled."
+
+This evokes quiet. The word quiet is not there. It is short. "No train..." is fine. There should be no extra explanation. I need to ensure "immediately after rain" comes through clearly as "just passed". Perhaps "puddles trembled..." works well. I could use "The last drops..."; that's nice. I'll respond with the description only.<ctrl2>

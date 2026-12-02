@@ -1,0 +1,1 @@
+Un backup è davvero affidabile solo quando **una prova di ripristino dimostra che i dati tornano disponibili,

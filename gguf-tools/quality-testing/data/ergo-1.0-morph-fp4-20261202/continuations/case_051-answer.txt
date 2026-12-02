@@ -1,0 +1,3 @@
+To compare two fractions exactly, use **cross-multiplication**.
+
+For fractions \(\frac{a}{b}\) and

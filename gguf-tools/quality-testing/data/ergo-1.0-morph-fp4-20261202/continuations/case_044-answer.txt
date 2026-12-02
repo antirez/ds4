@@ -1,0 +1,4 @@
+The scaling factor is:
+
+\[
+\frac{14\text{ servings}}{6\text{ servings}}=\

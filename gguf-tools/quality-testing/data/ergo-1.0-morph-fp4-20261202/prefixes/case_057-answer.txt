@@ -1,0 +1,16 @@
+System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>
+User<ctrl0>Write a polite email declining a meeting because the proposed time conflicts with an existing commitment.<ctrl100>
+Assistant<ctrl0><ctrl1>My aim is to respond to the user's request to write a polite email declining a meeting because of a conflict. Should comply. Just provide email template concise. Perhaps subject, greeting, thanks, decline due conflict, optional suggest alternative? User says declining a meeting because proposed time conflicts existing commitment. I can write polite email with perhaps offer to reschedule, but "declining" not necessarily proposing. I'll include optional offer. Should not overdo. I should produce ready-to-use email. I'll say:
+
+Subject: Re: [Meeting Name]
+
+Hi [Name],
+
+Thank you for the invitation. Unfortunately, I won’t be able to attend the meeting at [proposed time] due to a prior commitment. I’m sorry for any inconvenience.
+
+If helpful, I’d be happy to find another time or catch up on any notes or outcomes afterward.
+
+Best,
+[Your Name]
+
+This is polite. Should I say decline meeting not just attend? Fine. Perhaps "Please accept my apologies". No need. Ensure no hidden deliberation. Respond only.<ctrl2>

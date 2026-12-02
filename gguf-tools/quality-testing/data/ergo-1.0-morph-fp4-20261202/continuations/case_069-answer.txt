@@ -1,0 +1,2 @@
+```python
+def trova_posizioni(testo: str, sottostringa: str) -> list[int

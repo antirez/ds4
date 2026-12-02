@@ -1,0 +1,34 @@
+System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>
+User<ctrl0>Explain the distinction between the probability of evidence given a hypothesis and the probability of the hypothesis given evidence.<ctrl100>
+Assistant<ctrl0><ctrl1>I'm handling an educational explanation task; I need to respond with a clear educational explanation of the distinction between P(E|H) and P(P(H|E), the prosecutor's fallacy, base rates, and Bayes' theorem, with an example perhaps a medical test or a coin. I should think about the best response. User asks "Explain distinction between probability of evidence given a hypothesis and probability of hypothesis given evidence." Should articulate likelihood vs posterior, conditional probabilities not symmetric, base rates and P(E), Bayes. Example medical testing: disease 1 in 1000, sensitivity 99%, false positive 1%? Compute easy. H disease, E positive. P(E|H)=0.99. If prevalence .001, false positive .01, P(H|E)= .00099/(.00099 + .00999) = .00099/.01098 = 0.0901639 ~9%. This illustrates. Or use 1% prevalence, sensitivity 99%, false positive 1% gives 50%; less stark. 0.1% yields 9%. I'll make sure numbers are accurate: 100,000 people, 100 diseased, 99 test positive; 99,900 non-diseased, 999 false positives (1%); total positives 1098; 99/1098=9.016%. Good. P(E|H)=99% probability positive if disease. P(H|E)=~9% probability disease if positive. Include P(H) base rate and P(E|not H). Formula:
+
+P(H|E)=P(E|H)P(H)/P(E)
+P(E)=P(E|H)P(H)+P(E|¬H)P(¬H).
+
+Interpretation:
+- P(E|H): forward/likelihood: assume H true, how expected E is. Used in hypothesis testing/likelihoods.
+- P(H|E): inverse/posterior: after observing E, how plausible H is.
+They coincide only special cases e.g. base rates/likelihoods arrangement? Don't need to say except not generally equal. Mention P(E|H) high doesn't mean P(H|E) high; rare H can still be unlikely after evidence. Conversely. "P(E|H) is not probability H is true; it holds H fixed." Also perhaps note likelihood technically P(E|H) as function of H is likelihood, but avoid pedantic. Could mention "likelihood" in stats has specific technical use but fine. "In Bayesian terms, likelihood" perhaps.
+
+Should be concise but enough. Perhaps use simple non-medical courtroom example? Medical standard and clear. Should I mention base rate fallacy/prosecutor's fallacy? Could say confusing them is called inverse fallacy, in legal contexts prosecutor's fallacy. User didn't ask but useful. Avoid too long. Could be 350 words. I'll respond straightforwardly. No safety issues. I can provide formula, example, takeaway. Make sure "probability of evidence given hypothesis" vs "probability hypothesis given evidence." Use consistent notation.
+
+I'll formulate:
+
+Let H be hypothesis and E observed evidence.
+
+- P(E|H): start by supposing H true; probability E would occur. It evaluates how well H predicts evidence. Does not by itself tell how probable H is.
+- P(H|E): start with observed E; probability H is true in light of E. Depends also on prior P(H) and how likely E is under alternatives.
+
+Bayes formula.
+
+Example rare disease:
+1 in 1000 has H. Test positive for 99% with disease, false positive 1% without. If random person tests positive:
+P(E|H)=.99.
+Per 100,000: 100 H, about 99 true positives; 99,900 no H, about 999 false positives. So P(H|E)=99/(99+999)≈.09. Despite positive result, only ~9% under assumptions because disease rare and false positives numerous.
+Check rounding 99/1098 = 0.09016. Good.
+
+"High P(E|H) means evidence is expected if H true; it does not mean H is probable once E appears. To go from former to latter, account for base rate and alternative explanations." Could note P(H|E) also depends on prior and test properties. Perhaps "assuming random person and ignoring other info." Good.
+
+No need to discuss likelihood function nuance. Could perhaps distinguish "P(E|H) can be high for many incompatible hypotheses" but unnecessary.
+
+I'll explain this directly. Respond with equations in markdown. Use LaTex. Good.<ctrl2>

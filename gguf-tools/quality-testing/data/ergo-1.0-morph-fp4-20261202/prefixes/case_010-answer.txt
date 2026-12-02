@@ -1,0 +1,65 @@
+System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>
+User<ctrl0>Write C pseudocode that retries read after EINTR but handles EOF and real errors separately.<ctrl100>
+Assistant<ctrl0><ctrl1>I'll respond with C pseudocode that retries read after EINTR but handles EOF and real errors separately. The code should be concise but clear. Perhaps ssize_t read_retry? I need to provide pseudocode. I can provide C-like pseudocode. Should distinguish read return >0 data, 0 EOF, -1 errno EINTR retry, else error. Perhaps function read_some or read_with_eintr. Avoid subtle issues: EINTR handling, EOF and errors separately, preserve errno. Could use enum result? I'll write:
+
+/* Returns: >0 bytes read, 0 EOF, -1 error (errno set, not EINTR). */
+ssize_t read_retry(int fd, void *buf, size_t count) {
+    for (;;) {
+       ssize_t n = read(fd, buf, count);
+       if (n > 0) return n;
+       if (n == 0) return 0;
+       if (errno == EINTR) continue;
+       return -1;
+    }
+}
+
+But the comment should say it returns a byte count or -1. If count == 0, read returns 0, which is indistinguishable from EOF; perhaps I should mention that it requires count>0. Caller snippet:
+for (;;) {
+ n = read_retry...
+ if n>0 process
+ else if n==0 { handle_eof(); break;}
+ else { saved_errno=errno; handle_error(saved_errno); break;}
+}
+Specifically, I need to write C pseudocode that retries read after EINTR but handles EOF and real errors separately. I can just provide code with a caller. It should not be overly detailed. I should ensure that "real errors separately" perhaps means a switch. I could use pseudocode with a result enum to avoid conflating them. Since read's -1 return and errno are involved, I'll craft:
+
+```c
+/* Precondition: count > 0. Returns bytes read (>0), 0 for EOF, -1 for error. */
+ssize_t read_retry(int fd, void *buf, size_t count)
+{
+    for (;;) {
+        ssize_t n = read(fd, buf, count);
+
+        if (n > 0)
+            return n;          /* data available */
+        if (n == 0)
+            return 0;          /* EOF */
+        if (errno == EINTR)
+            continue;          /* interrupted: retry */
+        return -1;             /* real error; errno preserved */
+    }
+}
+```
+
+Usage:
+```
+n = read_retry(...);
+if (n > 0) ...
+else if (n == 0) ...
+else { int e=errno; ...}
+```
+I could combine everything into one pseudocode function that handles EOF and errors via callbacks, but the usage example is enough. I should note that errno is only meaningful immediately after -1 and should be saved before other calls. Perhaps it is good to mention count>0. I'll keep it concise. There is no need for safety disclaimers. I should ensure that including headers is not necessary for pseudocode. Should I handle EAGAIN? The requirement is specifically about real errors; for nonblocking EAGAIN, that is not exactly an error, but there is no need to handle it here. Could I mention that it should be handled according to the design if the descriptor is nonblocking? That is probably unnecessary. I should not retry all errors. I'll respond straightforwardly.
+
+I should think about whether assigning read's return value to n and testing errno is safe: yes, it is. If n<0 and errno is EINTR, retry. If there is an error, return -1, which preserves errno unless the function return itself changes it. The caller should save errno. Good.
+
+Perhaps I should provide pseudocode only, so I could avoid full compile concerns. I could provide a result enum:
+```
+loop:
+ n=read
+ case n>0 ...
+ case n==0: eof
+ case errno==EINTR: continue
+ default: error(errno)
+```
+My response is likely enough.
+
+I'll respond with the code and a caller snippet, with a brief note.<ctrl2>

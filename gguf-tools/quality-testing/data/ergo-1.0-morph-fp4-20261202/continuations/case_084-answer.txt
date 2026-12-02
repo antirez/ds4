@@ -1,0 +1,3 @@
+```python
+def longest_common_prefix(strings: list[str]) -> str:
+    """Return the

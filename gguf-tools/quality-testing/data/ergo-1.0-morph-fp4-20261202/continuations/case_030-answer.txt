@@ -1,0 +1,4 @@
+```python
+from collections import Counter
+
+def first_non_repeated(text: str) -> str | None:

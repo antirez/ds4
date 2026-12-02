@@ -1,0 +1,1 @@
+Reference counting tracks **how many references point to an object**, not whether those references come from objects the program can still reach

@@ -1,0 +1,1 @@
+A **condition variable** lets threads sleep until some shared state changes. The state is represented by a **predicate**, and

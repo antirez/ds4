@@ -1,0 +1,1 @@
+I'll respond with a simple regex. I should think about the requirements: a decimal integer with an optional minus sign

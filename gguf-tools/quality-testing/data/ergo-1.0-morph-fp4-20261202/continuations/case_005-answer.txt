@@ -1,0 +1,3 @@
+Use a **temporary file in the same directory**, then make `rename` the commit point:
+
+1. **Create

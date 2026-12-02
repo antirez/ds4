@@ -1,0 +1,14 @@
+System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>
+User<ctrl0>A fair coin is tossed four times. What is the probability of exactly three heads? Show the calculation.<ctrl100>
+Assistant<ctrl0><ctrl1>My aim is to respond with the math probability for exactly 3 heads in four fair coin tosses. I should show the calculation. I should be concise but adequate. Binomial: C(4,3)(1/2)^3(1/2)=4/16=1/4=0.25, 25%. I could enumerate HHHT, HHTH, HTHH, THHH, each with probability 1/16. I should make sure that "fair coin tossed four times" means independent tosses. I should show the calculation. I can present the binomial coefficient and the result. Perhaps I should explain the 4 sequences. This is a simple request, so I should be concise. I should include nothing extraneous. I should produce the final response with the formula and perhaps an enumeration. I'll craft:
+
+There are 2^4=16 equally likely outcomes. Favorable sequences with exactly three heads: HHHT, HHTH, HTHH, THHH (4). P=4/16=1/4=0.25=25%.
+
+Equivalently binomial... Perhaps one calculation is enough. The user asks to show the calculation, and enumeration is clear. I could show the binomial formula. Using both might be redundant. I'll respond:
+
+\[
+\binom43 (1/2)^3(1/2)^1 = \frac{4}{16}=\frac14=0.25.
+\]
+Here the binomial coefficient counts the 4 positions for the tail... So the probability is 25%. That's good. I need to ensure that (1/2)^3(1/2) = 4/16? Since \binom43=4, times 1/16 = 4/16, yes. I could write 4/16? That is fine.
+
+I'll respond concisely.<ctrl2>

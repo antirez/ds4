@@ -1,0 +1,37 @@
+System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>
+User<ctrl0>Write a small JavaScript function that groups an array of objects by their category property.<ctrl100>
+Assistant<ctrl0><ctrl1>This is a small JavaScript coding task: write a function that groups an array of objects by their category property. I'll keep the answer concise. I should provide the function, perhaps using reduce, and an example. Make sure it is correct. I could write:
+
+function groupByCategory(items) {
+  return items.reduce((groups, item) => {
+    const key = item.category;
+    (groups[key] ??= []).push(item);
+    return groups;
+  }, {});
+}
+
+Example...
+Could I consider a missing category or prototype pollution? It is a small function. Perhaps Object.create(null) would be better? But I'll favor simplicity. If categories are arbitrary strings such as "__proto__", using a plain object has an issue, but that is not necessary here. Could I use Map? The request is to group an array of objects by category, and returning an object is typical. Should I add handling for an undefined key? That is not needed. Should I use const category = item.category ?? "uncategorized";? Would that change the semantics? A straightforward approach is better.
+
+I'll respond with only the answer. Perhaps:
+
+```js
+function groupByCategory(items) {
+  return items.reduce((groups, item) => {
+    const category = item.category;
+    if (!groups[category]) groups[category] = [];
+    groups[category].push(item);
+    return groups;
+  }, {});
+}
+```
+I'll include example output. I could use nullish assignment, which is shorter and modern. Example:
+
+const products = [
+ { name: "Apple", category: "fruit" },
+ ...
+];
+console.log(groupByCategory(products));
+// { fruit: [...], vegetables: [...] }
+
+Do I need to include a detailed output? Perhaps not; a brief example is enough. I'll respond concisely.<ctrl2>

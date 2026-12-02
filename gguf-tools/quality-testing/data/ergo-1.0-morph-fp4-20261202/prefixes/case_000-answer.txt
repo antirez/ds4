@@ -1,0 +1,28 @@
+System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>
+User<ctrl0>Write a Python generator that yields adjacent pairs from an iterable without storing the whole iterable.<ctrl100>
+Assistant<ctrl0><ctrl1>I'll respond with code for a generator that yields adjacent pairs from an iterable without storing the whole iterable. I'll provide a concise explanation and perhaps type hints. I need to make sure it handles the empty and single-item cases, and that it works with any iterable, including an iterator. I'll use iter(), sentinel, prev=next, and a loop of the form for x in it: yield prev,x; prev=x. I could use itertools.pairwise from Python 3.10. Since the task asks for a generator, I likely need a custom implementation. Perhaps code with a generic type variable. I shouldn't overdo it. I could say:
+
+from collections.abc import Iterable, Iterator
+from typing import TypeVar
+T=TypeVar("T")
+def adjacent_pairs(iterable: Iterable[T]) -> Iterator[tuple[T,T]]:
+    it=iter(iterable)
+    try:
+       previous=next(it)
+    except StopIteration:
+       return
+    for current in it:
+       yield previous,current
+       previous=current
+
+For example, I could mention the built-in itertools.pairwise for Python 3.10+. The generator uses O(1) extra space and yields nothing if there are fewer than 2 elements. Should I handle PEP 479? The try/except StopIteration around next is fine; the return triggers StopIteration, which is converted to RuntimeError? Wait, this is important: in a generator function, catching StopIteration and `return` is fine. `next(it)` is inside try, and except returns. Good.
+
+A simpler sentinel alternative would avoid the type issue:
+iterator=iter(iterable)
+try: prev=next(iterator)
+except StopIteration: return
+yield from zip(...) no.
+
+I'll respond straightforwardly. Perhaps I'll mention pairwise. I need to make sure it doesn't store the whole iterable. The output pairs overlap: (a,b), (b,c). I'll use O(1) space. Should I include from __future__? No. Could I use a `_T` TypeVar and `Iterable` from typing for older Python? Built-in tuple[T,T] generics require Python 3.9+. I can present Python 3.9+. Perhaps the simplest approach with no types would be universally understandable. But the desired quality suggests including type hints. I'll include a runnable example.
+
+I shouldn't overthink here. I'll respond with code and brief notes, plus the stdlib alternative.<ctrl2>

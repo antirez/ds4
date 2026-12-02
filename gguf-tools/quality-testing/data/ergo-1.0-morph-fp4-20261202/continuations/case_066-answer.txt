@@ -1,0 +1,3 @@
+```python
+def sono_anagrammi(a: str, b: str) -> bool:
+    a

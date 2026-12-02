@@ -1,0 +1,1 @@
+`n - 1` uses **unsigned arithmetic**, so it cannot produce `-1`. With `n == 0

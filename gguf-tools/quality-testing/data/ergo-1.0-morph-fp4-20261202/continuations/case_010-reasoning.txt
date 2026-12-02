@@ -1,0 +1,1 @@
+The job here is to respond to the user asking for C pseudocode that retries read after EINTR but handles EOF and

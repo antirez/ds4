@@ -1,0 +1,1 @@
+I'll respond by explaining timing side channels in password comparison and early exit. Should be concise but useful, conceptual,

@@ -1,0 +1,3 @@
+A **lost update** happens when both clients read the same value and then overwrite each other’s changes:
+
+1

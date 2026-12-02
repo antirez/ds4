@@ -1,0 +1,7 @@
+System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>
+User<ctrl0>A jar contains three red and two blue balls. Two are drawn without replacement. What is the probability both are red?<ctrl100>
+Assistant<ctrl0><ctrl1>I have a jar with 3 red and 2 blue balls, for a total of 5 balls. I draw two without replacement. The probability that both are red is (3/5)(2/4) = 6/20 = 3/10 = 0.3.
+
+Alternatively, C(3,2)/C(5,2) = 3/10.
+
+I'll respond concisely with brief working. I'll provide a clear, short solution.<ctrl2>

@@ -1,0 +1,1 @@
+I'll respond with a simple coding answer. I should provide a function that finds the first non-repeated character in

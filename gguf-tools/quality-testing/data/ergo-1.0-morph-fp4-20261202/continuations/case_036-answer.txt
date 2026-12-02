@@ -1,0 +1,3 @@
+The final price is **4% lower** than the original price.
+
+For example, starting at **$100

@@ -1,0 +1,1 @@
+My plan is to respond to the user, who asks for a small example showing that floating-point addition is not associative

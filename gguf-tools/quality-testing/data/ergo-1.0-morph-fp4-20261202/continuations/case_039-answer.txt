@@ -1,0 +1,1 @@
+A simple average treats the two percentages as equally important, regardless of how many observations each one represents. When the denominators

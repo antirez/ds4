@@ -1,0 +1,1 @@
+I'll respond by explaining how a condition variable should be used with a predicate and a mutex. I should provide a

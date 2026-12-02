@@ -1,0 +1,1 @@
+I'm handling a C memory-safety audit. I'll analyze the code carefully. I'll respond to

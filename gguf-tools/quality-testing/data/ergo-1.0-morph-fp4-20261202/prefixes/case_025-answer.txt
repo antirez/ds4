@@ -1,0 +1,16 @@
+System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>
+User<ctrl0>Explain why blindly retrying a payment request after a timeout can charge a customer twice.<ctrl100>
+Assistant<ctrl0><ctrl1>I'll respond with an explanation of payment timeout retries and duplicate charges. I can explain it clearly. I'll explain why a blind retry after a timeout can charge twice: a timeout doesn't mean the payment failed; the request may have reached the processor and succeeded, but the response was lost or delayed. A retry is treated as a new payment instruction and can authorize/capture again. The customer sees two pending/posted charges. If using idempotency keys, the same key returns the original result and avoids a duplicate; I should also check status before retrying, use unique keys per logical payment, and retry safely with the same key and exponential backoff, etc. I'll be precise: an authorization hold vs an actual capture; two auth holds may not both settle, but they can. I'll mention that merchant/processor behavior varies. Since the question only asks for an explanation, I'll be concise, perhaps with an example flow. No tools are needed. I'll make sure not to overdo it. I could say:
+
+A timeout only means the merchant didn't receive a response in time, not that the payment wasn't processed.
+
+1. The first request reaches the processor, which approves the payment and debits/reserves funds.
+2. The response is delayed or lost, so the merchant sees a timeout.
+3. A blind retry sends what looks like a new payment request.
+4. The processor approves it again, creating a second authorization/charge.
+
+For example, two $50 requests can lead to $100 held/charged. Sometimes the first is only an authorization hold and drops off, but if both are captured, the customer is charged twice.
+
+To prevent this, use idempotency keys: retries of the same logical payment reuse the same key, so the processor returns the original outcome instead of creating a new charge; also query the payment status and avoid creating a new payment until the outcome is known. A new key is only for an intentional new purchase. Perhaps I should note that retries should use the same request parameters. This is enough.
+
+I'll respond directly. I'll use no hidden deliberation. Fine.<ctrl2>

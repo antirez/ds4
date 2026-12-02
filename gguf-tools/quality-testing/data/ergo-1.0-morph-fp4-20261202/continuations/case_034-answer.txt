@@ -1,0 +1,5 @@
+```python
+from bisect import bisect_right
+from typing import Sequence
+
+def first_greater(sorted_values

@@ -1,0 +1,16 @@
+System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.<ctrl100>
+User<ctrl0>Write a Python function that removes duplicate strings while preserving their first-occurrence order.<ctrl100>
+Assistant<ctrl0><ctrl1>I'll respond to a simple coding request. I'll provide a Python function `remove_duplicates` that preserves first-occurrence order. I could use a `set` and a loop. I'll include type hints `Iterable[str]` and `list[str]`. Should I mention the complexity? I should just solve it. I could provide:
+
+```
+def remove_duplicates(items: list[str]) -> list[str]:
+    seen = set()
+    result = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            result.append(item)
+    return result
+```
+
+For example, I could mention that it takes `O(n)` time and `O(n)` space on average. I could accept `Iterable` for more generality. The user specifically asks about strings. I'll keep it concise. I'll ensure there are no issues with `dict.fromkeys`; the strings are hashable. Using `dict.fromkeys` is elegant, but the loop is more instructive. I could include an example and the output. I should not include anything excessive. I'll respond with the code, an example, and the complexity.<ctrl2>

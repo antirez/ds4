@@ -1,0 +1,1 @@
+1. **Sort by start time:** The intervals are already sorted: \([1,4], [3,6],

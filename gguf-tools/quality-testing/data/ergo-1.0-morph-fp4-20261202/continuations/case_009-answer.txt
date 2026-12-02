@@ -1,0 +1,1 @@
+In Python, a **shallow copy** copies the outer list but keeps references to the same nested objects. A **deep

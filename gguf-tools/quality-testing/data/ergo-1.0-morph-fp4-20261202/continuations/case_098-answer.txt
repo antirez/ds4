@@ -1,0 +1,1 @@
+Use an **interleaved two-conversation canary test**. It should exercise the entire serving stack—session routing, prompt assembly

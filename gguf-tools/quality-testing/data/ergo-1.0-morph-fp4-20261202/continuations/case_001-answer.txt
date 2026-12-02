@@ -1,0 +1,7 @@
+A compare-and-swap operation:
+
+```text
+CAS(x, expected, desired)
+```
+
+atom
