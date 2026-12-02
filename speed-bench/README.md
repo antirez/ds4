@@ -160,3 +160,21 @@ Start the server separately with an appropriate model, context and
 `--batched-session 8`. The report includes first-token and inter-token
 latency, request latency and throughput. Prompts use fresh nonces;
 `--shared-prefix` tests cache reuse instead.
+
+`copy_edit_bench.py` measures speculation on output that copies the context,
+where draft sources pay off: N concurrent greedy requests rewrite
+`copy_edit_prompt.txt` with one rename. One untimed warmup batch, then
+`--reps` timed batches on the same server; each request is tagged so no batch
+reuses another's prefix. Save the target-only answers and compare the
+speculative run against them:
+
+```sh
+DS4_MTP_SPEC_DISABLE=1 ./ds4-server -m MODEL --dspark --mtp-model DSPARK \
+  --ctx 16384 --batched-session 2 &
+python3 speed-bench/copy_edit_bench.py --sessions 2 --save /tmp/copy-off.json
+# restart the server without DS4_MTP_SPEC_DISABLE
+python3 speed-bench/copy_edit_bench.py --sessions 2 --compare /tmp/copy-off.json
+```
+
+`--compare` fails when any answer differs: greedy speculation must not change
+the text.
