@@ -212,7 +212,9 @@ The router and all other tensors retain their released BF16 or F32 precision.
 ```
 
 The server advertises `amazon-ergo`. The default cache size accounts for the
-device memory budget and the requested context. Use
+device memory budget and the requested context. When the model exceeds the
+Metal working set, the automatic cache leaves memory for macOS to cache SSD
+reads and keep frequently used weights resident. Use
 `--ssd-streaming-cache-experts N` to set the number of cached expert pairs.
 Each pair occupies 18.75 MiB. `--ssd-streaming-preload-experts N` reads up to
 N of the most frequently routed pairs at startup using the ranking in the

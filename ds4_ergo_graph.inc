@@ -480,6 +480,12 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
             }
         } else if (e->ssd_streaming_cache_experts) {
             wanted = e->ssd_streaming_cache_experts;
+        } else if (e->backend == DS4_BACKEND_METAL && e->model.size > budget) {
+            /* Buffered expert reads also populate the macOS file cache. Filling
+             * the entire remaining working set with private Metal buffers can
+             * force the weights used every token into the VM compressor. On a
+             * 128 GiB M5 Max, about 14 GiB of expert pairs sustains decode. */
+            wanted = (available + 4) / 5;
         }
         if (wanted > logical_slots)
             wanted = logical_slots;
