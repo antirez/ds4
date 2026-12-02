@@ -18,3 +18,5 @@ gguf-tools/quality-testing/score_official "$model" "$suite/manifest-long.tsv" /t
 ```
 
 The checked-in manifests, prefixes, continuations and log-probability slices work offline with the GGUF. The compressed JSONL archive retains every reference request's returned completion, provider, usage and finish reason. To reproduce the scorer inputs from the archive, run `python3 "$suite/render.py" /path/to/Ergo/tokenizer.json` with the Python `tokenizers` package installed. The checkpoint revision is recorded in `collection.json`.
+
+The [release comparison](results/README.md) records the Metal, CUDA and ROCm results for this fixture.

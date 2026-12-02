@@ -1,0 +1,506 @@
+{
+  "all": {
+    "reasoning": {
+      "slices": 112,
+      "tokens": 2688,
+      "nll_per_token": 0.586587164391369,
+      "perplexity": 1.79784219348438
+    },
+    "answer": {
+      "slices": 111,
+      "tokens": 2591,
+      "nll_per_token": 0.256396310857198,
+      "perplexity": 1.2922647650268282,
+      "aligned_tokens": 2591,
+      "hosted_ppl": 1.0395928019174272,
+      "local_ppl_on_aligned": 1.2922647650268282,
+      "extra_nll": 0.21756721099225015,
+      "top1_matches": 2429,
+      "top1_positions": 2591,
+      "top5_hits": 9901,
+      "top5_items": 12954,
+      "api_mapped": 12954,
+      "api_top_items": 12955
+    }
+  },
+  "short": {
+    "reasoning": {
+      "slices": 100,
+      "tokens": 2400,
+      "nll_per_token": 0.5954941700870833,
+      "perplexity": 1.8139271120313547
+    },
+    "answer": {
+      "slices": 99,
+      "tokens": 2303,
+      "nll_per_token": 0.27356148667737734,
+      "perplexity": 1.3146381894612647,
+      "aligned_tokens": 2303,
+      "hosted_ppl": 1.0406788762793406,
+      "local_ppl_on_aligned": 1.3146381894612647,
+      "extra_nll": 0.23368822082971316,
+      "top1_matches": 2148,
+      "top1_positions": 2303,
+      "top5_hits": 8812,
+      "top5_items": 11514,
+      "api_mapped": 11514,
+      "api_top_items": 11515
+    }
+  },
+  "long": {
+    "reasoning": {
+      "slices": 12,
+      "tokens": 288,
+      "nll_per_token": 0.5123621169270833,
+      "perplexity": 1.6692294569525061
+    },
+    "answer": {
+      "slices": 12,
+      "tokens": 288,
+      "nll_per_token": 0.11913450560069444,
+      "perplexity": 1.1265214315402785,
+      "aligned_tokens": 288,
+      "hosted_ppl": 1.0309486497924307,
+      "local_ppl_on_aligned": 1.1265214315402785,
+      "extra_nll": 0.08865510802114934,
+      "top1_matches": 281,
+      "top1_positions": 288,
+      "top5_hits": 1089,
+      "top5_items": 1440,
+      "api_mapped": 1440,
+      "api_top_items": 1440
+    }
+  },
+  "shared_ids": [
+    "case_000-answer",
+    "case_000-reasoning",
+    "case_003-answer",
+    "case_003-reasoning",
+    "case_100-answer",
+    "case_100-reasoning"
+  ],
+  "shared": {
+    "metal": {
+      "reasoning": {
+        "slices": 3,
+        "tokens": 72,
+        "nll_per_token": 0.35290570101388885,
+        "perplexity": 1.4231969310780197
+      },
+      "answer": {
+        "slices": 3,
+        "tokens": 72,
+        "nll_per_token": 0.18314811486111113,
+        "perplexity": 1.2009922797124948,
+        "aligned_tokens": 72,
+        "hosted_ppl": 1.0028490746082752,
+        "local_ppl_on_aligned": 1.2009922797124948,
+        "extra_nll": 0.18030309117347168,
+        "top1_matches": 70,
+        "top1_positions": 72,
+        "top5_hits": 284,
+        "top5_items": 360,
+        "api_mapped": 360,
+        "api_top_items": 360
+      }
+    },
+    "cuda": {
+      "reasoning": {
+        "slices": 3,
+        "tokens": 72,
+        "nll_per_token": 0.34701232662500003,
+        "perplexity": 1.4148341653931342
+      },
+      "answer": {
+        "slices": 3,
+        "tokens": 72,
+        "nll_per_token": 0.19627157459722222,
+        "perplexity": 1.2168573280038133,
+        "aligned_tokens": 72,
+        "hosted_ppl": 1.0028490746082752,
+        "local_ppl_on_aligned": 1.2168573280038133,
+        "extra_nll": 0.19342655090958277,
+        "top1_matches": 70,
+        "top1_positions": 72,
+        "top5_hits": 286,
+        "top5_items": 360,
+        "api_mapped": 360,
+        "api_top_items": 360
+      }
+    },
+    "rocm": {
+      "reasoning": {
+        "slices": 3,
+        "tokens": 72,
+        "nll_per_token": 0.3666911987777778,
+        "perplexity": 1.4429522648864288
+      },
+      "answer": {
+        "slices": 3,
+        "tokens": 72,
+        "nll_per_token": 0.17779092681944444,
+        "perplexity": 1.1945755414167223,
+        "aligned_tokens": 72,
+        "hosted_ppl": 1.0028490746082752,
+        "local_ppl_on_aligned": 1.1945755414167223,
+        "extra_nll": 0.174945903131805,
+        "top1_matches": 70,
+        "top1_positions": 72,
+        "top5_hits": 287,
+        "top5_items": 360,
+        "api_mapped": 360,
+        "api_top_items": 360
+      }
+    }
+  },
+  "runs": {
+    "metal": [
+      {
+        "batch": "cross",
+        "ctx": 4096,
+        "ids": [
+          "case_100-reasoning",
+          "case_100-answer"
+        ]
+      },
+      {
+        "batch": "long",
+        "ctx": 26624,
+        "ids": [
+          "case_104-reasoning",
+          "case_104-answer",
+          "case_107-reasoning",
+          "case_107-answer",
+          "case_109-reasoning",
+          "case_109-answer",
+          "case_111-reasoning",
+          "case_111-answer"
+        ]
+      },
+      {
+        "batch": "pilot",
+        "ctx": 4096,
+        "ids": [
+          "case_000-reasoning",
+          "case_000-answer",
+          "case_003-reasoning",
+          "case_003-answer"
+        ]
+      },
+      {
+        "batch": "shorta",
+        "ctx": 2816,
+        "ids": [
+          "case_002-reasoning",
+          "case_002-answer",
+          "case_005-reasoning",
+          "case_005-answer",
+          "case_008-reasoning",
+          "case_008-answer",
+          "case_010-reasoning",
+          "case_010-answer",
+          "case_013-reasoning",
+          "case_013-answer",
+          "case_016-reasoning",
+          "case_016-answer",
+          "case_018-reasoning",
+          "case_018-answer",
+          "case_021-reasoning",
+          "case_021-answer",
+          "case_024-reasoning",
+          "case_024-answer",
+          "case_026-reasoning",
+          "case_026-answer",
+          "case_029-reasoning",
+          "case_029-answer"
+        ]
+      },
+      {
+        "batch": "shortb",
+        "ctx": 2048,
+        "ids": [
+          "case_032-reasoning",
+          "case_032-answer",
+          "case_034-reasoning",
+          "case_034-answer",
+          "case_037-reasoning",
+          "case_037-answer",
+          "case_040-reasoning",
+          "case_040-answer",
+          "case_042-reasoning",
+          "case_042-answer",
+          "case_045-reasoning",
+          "case_045-answer",
+          "case_048-reasoning",
+          "case_048-answer",
+          "case_050-reasoning",
+          "case_050-answer",
+          "case_053-reasoning",
+          "case_053-answer",
+          "case_056-reasoning",
+          "case_056-answer",
+          "case_058-reasoning",
+          "case_058-answer",
+          "case_061-reasoning",
+          "case_061-answer",
+          "case_064-reasoning",
+          "case_064-answer",
+          "case_066-reasoning",
+          "case_066-answer",
+          "case_069-reasoning",
+          "case_069-answer",
+          "case_072-reasoning",
+          "case_072-answer",
+          "case_074-reasoning",
+          "case_074-answer"
+        ]
+      },
+      {
+        "batch": "shortc",
+        "ctx": 2560,
+        "ids": [
+          "case_077-reasoning",
+          "case_077-answer",
+          "case_080-reasoning",
+          "case_080-answer",
+          "case_082-reasoning",
+          "case_082-answer",
+          "case_085-reasoning",
+          "case_085-answer",
+          "case_088-reasoning",
+          "case_088-answer",
+          "case_090-reasoning",
+          "case_090-answer",
+          "case_093-reasoning",
+          "case_093-answer",
+          "case_096-reasoning",
+          "case_096-answer",
+          "case_098-reasoning",
+          "case_098-answer"
+        ]
+      }
+    ],
+    "cuda": [
+      {
+        "batch": "cross",
+        "ctx": 4096,
+        "ids": [
+          "case_086-answer",
+          "case_100-reasoning",
+          "case_100-answer"
+        ]
+      },
+      {
+        "batch": "long",
+        "ctx": 24576,
+        "ids": [
+          "case_102-reasoning",
+          "case_102-answer",
+          "case_106-reasoning",
+          "case_106-answer",
+          "case_108-reasoning",
+          "case_108-answer",
+          "case_110-reasoning",
+          "case_110-answer"
+        ]
+      },
+      {
+        "batch": "pilot",
+        "ctx": 4096,
+        "ids": [
+          "case_000-reasoning",
+          "case_000-answer",
+          "case_003-reasoning",
+          "case_003-answer"
+        ]
+      },
+      {
+        "batch": "shorta",
+        "ctx": 2816,
+        "ids": [
+          "case_001-reasoning",
+          "case_001-answer",
+          "case_006-reasoning",
+          "case_006-answer",
+          "case_009-reasoning",
+          "case_009-answer",
+          "case_011-reasoning",
+          "case_011-answer",
+          "case_014-reasoning",
+          "case_014-answer",
+          "case_017-reasoning",
+          "case_017-answer",
+          "case_019-reasoning",
+          "case_019-answer",
+          "case_022-reasoning",
+          "case_022-answer",
+          "case_025-reasoning",
+          "case_025-answer",
+          "case_027-reasoning",
+          "case_027-answer"
+        ]
+      },
+      {
+        "batch": "shortb",
+        "ctx": 1280,
+        "ids": [
+          "case_030-reasoning",
+          "case_030-answer",
+          "case_033-reasoning",
+          "case_033-answer",
+          "case_035-reasoning",
+          "case_035-answer",
+          "case_038-reasoning",
+          "case_038-answer",
+          "case_041-reasoning",
+          "case_041-answer",
+          "case_043-reasoning",
+          "case_043-answer",
+          "case_046-reasoning",
+          "case_046-answer",
+          "case_049-reasoning",
+          "case_049-answer",
+          "case_051-reasoning",
+          "case_051-answer",
+          "case_054-reasoning",
+          "case_054-answer",
+          "case_057-reasoning",
+          "case_057-answer",
+          "case_059-reasoning",
+          "case_059-answer",
+          "case_062-reasoning",
+          "case_062-answer",
+          "case_065-reasoning",
+          "case_067-reasoning",
+          "case_067-answer",
+          "case_070-reasoning",
+          "case_070-answer",
+          "case_073-reasoning",
+          "case_073-answer"
+        ]
+      },
+      {
+        "batch": "shortc",
+        "ctx": 3072,
+        "ids": [
+          "case_075-reasoning",
+          "case_075-answer",
+          "case_078-reasoning",
+          "case_078-answer",
+          "case_081-reasoning",
+          "case_081-answer",
+          "case_083-reasoning",
+          "case_083-answer",
+          "case_086-reasoning",
+          "case_089-reasoning",
+          "case_089-answer",
+          "case_091-reasoning",
+          "case_091-answer",
+          "case_094-reasoning",
+          "case_094-answer",
+          "case_097-reasoning",
+          "case_097-answer",
+          "case_099-reasoning",
+          "case_099-answer"
+        ]
+      }
+    ],
+    "rocm": [
+      {
+        "batch": "long",
+        "ctx": 8704,
+        "ids": [
+          "case_100-reasoning",
+          "case_100-answer",
+          "case_101-reasoning",
+          "case_101-answer",
+          "case_103-reasoning",
+          "case_103-answer",
+          "case_105-reasoning",
+          "case_105-answer"
+        ]
+      },
+      {
+        "batch": "pilot",
+        "ctx": 4096,
+        "ids": [
+          "case_000-reasoning",
+          "case_000-answer",
+          "case_003-reasoning",
+          "case_003-answer"
+        ]
+      },
+      {
+        "batch": "shorta",
+        "ctx": 2816,
+        "ids": [
+          "case_004-reasoning",
+          "case_004-answer",
+          "case_007-reasoning",
+          "case_007-answer",
+          "case_012-reasoning",
+          "case_012-answer",
+          "case_015-reasoning",
+          "case_015-answer",
+          "case_020-reasoning",
+          "case_020-answer",
+          "case_023-reasoning",
+          "case_023-answer",
+          "case_028-reasoning",
+          "case_028-answer"
+        ]
+      },
+      {
+        "batch": "shortb",
+        "ctx": 1536,
+        "ids": [
+          "case_031-reasoning",
+          "case_031-answer",
+          "case_036-reasoning",
+          "case_036-answer",
+          "case_039-reasoning",
+          "case_039-answer",
+          "case_044-reasoning",
+          "case_044-answer",
+          "case_047-reasoning",
+          "case_047-answer",
+          "case_052-reasoning",
+          "case_052-answer",
+          "case_055-reasoning",
+          "case_055-answer",
+          "case_060-reasoning",
+          "case_060-answer",
+          "case_063-reasoning",
+          "case_063-answer",
+          "case_068-reasoning",
+          "case_068-answer",
+          "case_071-reasoning",
+          "case_071-answer"
+        ]
+      },
+      {
+        "batch": "shortc",
+        "ctx": 2304,
+        "ids": [
+          "case_076-reasoning",
+          "case_076-answer",
+          "case_079-reasoning",
+          "case_079-answer",
+          "case_084-reasoning",
+          "case_084-answer",
+          "case_087-reasoning",
+          "case_087-answer",
+          "case_092-reasoning",
+          "case_092-answer",
+          "case_095-reasoning",
+          "case_095-answer"
+        ]
+      }
+    ]
+  },
+  "backend_scored_slices": {
+    "metal": 88,
+    "cuda": 87,
+    "rocm": 60
+  }
+}

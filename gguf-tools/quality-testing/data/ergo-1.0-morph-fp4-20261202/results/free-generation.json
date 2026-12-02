@@ -1,0 +1,92 @@
+{
+  "commit": "70570674a5f02e6e2add7f8ad2d265ae34ca6f95",
+  "settings": {
+    "ssd_streaming": true,
+    "context": 4096,
+    "reasoning": "default",
+    "temperature": 0,
+    "max_completion_tokens": {
+      "Metal": 512,
+      "ROCm": 256,
+      "CUDA": 900
+    }
+  },
+  "expected": {
+    "Metal": "437",
+    "ROCm": "Lisbon",
+    "CUDA": [
+      {
+        "record": 17,
+        "owner": "R323",
+        "bin": "629"
+      },
+      {
+        "record": 48,
+        "owner": "R912",
+        "bin": "785"
+      },
+      {
+        "record": 93,
+        "owner": "R770",
+        "bin": "468"
+      }
+    ]
+  },
+  "archive_prompt_file": "gguf-tools/quality-testing/deepseek-v4.1-flash-20260919-router/prompts/case_100.txt",
+  "responses": {
+    "Metal": {
+      "model": "amazon-ergo",
+      "temperature": 0,
+      "prompt": "What is 19 times 23? Answer with the number only.",
+      "finish_reason": "stop",
+      "reasoning_chars": 108,
+      "visible": "437",
+      "usage": {
+        "prompt_tokens": 64,
+        "completion_tokens": 53,
+        "total_tokens": 117,
+        "prompt_tokens_details": {
+          "cached_tokens": 0,
+          "cache_write_tokens": 64
+        }
+      },
+      "expected_answer_found": true
+    },
+    "ROCm": {
+      "model": "amazon-ergo",
+      "temperature": 0,
+      "prompt": "What is the capital of Portugal? Answer with the city name only.",
+      "finish_reason": "stop",
+      "reasoning_chars": 231,
+      "visible": "Lisbon",
+      "usage": {
+        "prompt_tokens": 62,
+        "completion_tokens": 62,
+        "total_tokens": 124,
+        "prompt_tokens_details": {
+          "cached_tokens": 0,
+          "cache_write_tokens": 62
+        }
+      },
+      "expected_answer_found": true
+    },
+    "CUDA": {
+      "model": "amazon-ergo",
+      "temperature": 0,
+      "prompt": "case_100",
+      "finish_reason": "stop",
+      "reasoning_chars": 906,
+      "visible": "- **Record 17:** owner **R323**, bin **629**\n- **Record 48:** owner **R912**, bin **785**\n- **Record 93:** owner **R770**, bin **468**\n\nI located each entry by its explicit “Record 17,” “Record 48,” and “Record 93” label, then read the owner and bin values directly from that entry.",
+      "usage": {
+        "prompt_tokens": 2191,
+        "completion_tokens": 375,
+        "total_tokens": 2566,
+        "prompt_tokens_details": {
+          "cached_tokens": 0,
+          "cache_write_tokens": 2191
+        }
+      },
+      "expected_answer_found": true
+    }
+  }
+}

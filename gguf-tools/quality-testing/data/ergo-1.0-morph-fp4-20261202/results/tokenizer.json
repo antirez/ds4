@@ -1,0 +1,23 @@
+{
+  "compared": {
+    "vocabulary-text": 262144,
+    "edge-text": 275,
+    "edge-rendered": 275,
+    "random-text": 1500,
+    "random-rendered": 1500,
+    "reference-prefix": 223,
+    "reference-target": 223,
+    "hosted-text": 360,
+    "empty-history": 2,
+    "chat-prompt": 208,
+    "rendered-chat": 208,
+    "incremental-chat": 156,
+    "decoded-vocabulary": 261888,
+    "fallback-byte": 256,
+    "decoded-sequences": 2109,
+    "streamed-byte-fallback": 1213
+  },
+  "mismatches": {},
+  "encoded_cases": 267074,
+  "native_token_ids": 1141172
+}

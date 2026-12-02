@@ -1,0 +1,55 @@
+{
+  "commit": "70570674a5f02e6e2add7f8ad2d265ae34ca6f95",
+  "native_builds_and_tests": [
+    "Italian M5 Max",
+    "US M5 Max",
+    "DGX Spark 1",
+    "DGX Spark 2",
+    "Strix Halo",
+    "Gorgon Halo"
+  ],
+  "full_gguf_checks": {
+    "Metal": {
+      "tokenizer": {
+        "batches": 92,
+        "ids": 527141,
+        "vocabulary": 262144,
+        "cli_chats": 60,
+        "nul_rejected": true
+      },
+      "hosted_score_rerun": {
+        "cases": 4,
+        "tokens": 96,
+        "different_fields": []
+      }
+    },
+    "CUDA": {
+      "tokenizer": {
+        "batches": 92,
+        "ids": 527141,
+        "vocabulary": 262144,
+        "cli_chats": 60,
+        "nul_rejected": true
+      },
+      "hosted_score_rerun": {
+        "cases": 4,
+        "tokens": 96,
+        "different_fields": []
+      }
+    },
+    "ROCm": {
+      "tokenizer": {
+        "batches": 92,
+        "ids": 527141,
+        "vocabulary": 262144,
+        "cli_chats": 60,
+        "nul_rejected": true
+      },
+      "hosted_score_rerun": {
+        "cases": 4,
+        "tokens": 96,
+        "different_fields": []
+      }
+    }
+  }
+}
