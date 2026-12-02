@@ -380,3 +380,23 @@ pre-tokenizer from a current `regex` release.
 `make test-qwen4-kernels` runs the Metal kernel tests and
 `make test-qwen4-vision` checks the vision tower against the HF implementation
 (`tests/qwen4_vision_ref.py`).
+
+## Convert Ergo DSpark
+
+`gguf-tools/ergo_dspark_convert.py` converts `Amazon-FMR/Ergo-dspark`
+safetensors into the standalone Ergo DSpark support GGUF:
+
+```sh
+python3 gguf-tools/ergo_dspark_convert.py \
+  --hf /path/to/Amazon-FMR-Ergo-dspark \
+  --out gguf/Ergo-DSpark.gguf
+python3 gguf-tools/ergo_dspark_convert.py \
+  --hf /path/to/Amazon-FMR-Ergo-dspark \
+  --out gguf/Ergo-DSpark.gguf --verify
+```
+
+The converter preserves BF16 projections and Markov weights and F32 norms and
+confidence head losslessly, and packs Q/K/V projections into a fused
+`attn_qkv.weight` layout. Use `--dry-run` to inspect the planned tensors and
+sizes without writing, and `--verify` to check an existing output against the
+source. Unit tests live in `tests/test_ergo_dspark_convert.py`.
