@@ -222,11 +222,15 @@ ROCm. At every position, all three selected a token in the reference's top
 five.
 
 ```sh
-./ds4 -m /path/to/Ergo-IQ2_XXS-Q2_K.gguf --ssd-streaming --ctx 8192 --nothink -p 'What is the capital of Portugal?'
-./ds4-server -m /path/to/Ergo-IQ2_XXS-Q2_K.gguf --ssd-streaming --ctx 8192
+hf download antirez/ergo-gguf Ergo-IQ2_XXS-Q2_K.gguf --local-dir gguf
+./ds4 -m gguf/Ergo-IQ2_XXS-Q2_K.gguf --ssd-streaming --ctx 8192 -p 'What is the capital of Portugal?'
+./ds4-server -m gguf/Ergo-IQ2_XXS-Q2_K.gguf --ssd-streaming --ctx 8192
 ```
 
-The server advertises `amazon-ergo`. The default cache size accounts for the
+The CLI and server enable reasoning by default. The server advertises
+`amazon-ergo`. [Published GGUF and license](https://huggingface.co/antirez/ergo-gguf)
+
+The default cache size accounts for the
 device memory budget and the requested context. When the model exceeds the
 Metal working set, the automatic cache leaves memory for macOS to cache SSD
 reads and keep frequently used weights resident. Use
