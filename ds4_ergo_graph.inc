@@ -39,10 +39,16 @@ typedef struct ergo_model {
 typedef struct {
     ds4_gpu_tensor *up, *down;
     void *up_ptr, *down_ptr;
-    uint64_t age, up_off, down_off;
-    int key, ready;
-    unsigned batch_index;
+    uint64_t age;
+    int key;
 } ergo_slot;
+/* A normal miss reads one pair. Layer prefill partitions contiguous pairs
+ * between the same readers without another copy or another worker pool. */
+typedef struct {
+    uint64_t up_off, down_off;
+    void *up_ptr, *down_ptr;
+    uint32_t pairs, index;
+} ergo_job;
 typedef struct {
     pthread_mutex_t lock;
     pthread_cond_t work, finished;
@@ -50,8 +56,9 @@ typedef struct {
     int started, fd, direct_fd;
     bool use_direct, direct_decode, direct_failed;
     uint64_t direct_bytes;
-    bool stop;
-    uint32_t *jobs, head, end, completed;
+    bool stop, error;
+    ergo_job *jobs;
+    uint32_t *done, head, end, completed;
     uint64_t up_bytes, down_bytes;
     ergo_slot *slots;
 } ergo_io;
@@ -61,12 +68,13 @@ typedef struct ergo_session {
     ds4_gpu_tensor *rope, *state, *norm, *qkv, *q, *attn, *branch, *mid, *shared, *expert_x, *expert_y;
     ds4_gpu_tensor *routes, *map, *scores, *prob, *head;
     ergo_io io;
+    ergo_slot banks[2]; /* Last 2*n cache entries are views when allocated. */
     uint32_t batch, nslots, ctx;
     bool failed;
     uint64_t reserved;
     int *directory, *map_host;
     float *scores_host, *prob_host, *emb_host;
-    uint64_t epoch, read_bytes, hits, misses;
+    uint64_t epoch, read_bytes, hits, misses, staged_reads, staged_used;
 } ergo_session;
 
 static bool ergo_read(int fd, uint64_t off, uint64_t bytes, void *target) {
@@ -109,24 +117,44 @@ static void *ergo_reader(void *arg) {
             pthread_mutex_unlock(&io->lock);
             return NULL;
         }
-        ergo_slot *slot = io->slots + io->jobs[io->head++];
+        ergo_job job = io->jobs[io->head++];
         uint64_t from_direct = 0;
         int preferred = io->use_direct && !io->direct_failed ? io->direct_fd : -1;
         int direct = preferred;
         pthread_mutex_unlock(&io->lock);
-        bool ok = ergo_read_expert(io->fd, &direct, slot->up_off, io->up_bytes, slot->up_ptr, &from_direct) &&
-                  ergo_read_expert(io->fd, &direct, slot->down_off, io->down_bytes, slot->down_ptr, &from_direct);
+        bool ok = ergo_read_expert(io->fd, &direct, job.up_off, job.pairs * io->up_bytes, job.up_ptr, &from_direct) &&
+                  ergo_read_expert(io->fd, &direct, job.down_off, job.pairs * io->down_bytes, job.down_ptr, &from_direct);
         pthread_mutex_lock(&io->lock);
         io->direct_bytes += from_direct;
         if (preferred >= 0 && direct < 0)
             io->direct_failed = true;
-        slot->ready = ok ? 1 : -1;
-        /* The first completed entries of the queue have already been claimed
-         * by readers. Reuse that space to return work in completion order. */
-        io->jobs[io->completed++] = slot->batch_index;
+        io->error |= !ok;
+        io->done[io->completed++] = job.index;
         pthread_cond_broadcast(&io->finished);
         pthread_mutex_unlock(&io->lock);
     }
+}
+
+/* A new batch is published only after every previous read has completed.
+ * A worker owns its destination until it reports the completion under lock. */
+static void ergo_start_reads(ergo_io *io, unsigned count) {
+    pthread_mutex_lock(&io->lock);
+    io->head = io->completed = 0;
+    io->end = count;
+    io->error = false;
+    pthread_cond_broadcast(&io->work);
+    pthread_mutex_unlock(&io->lock);
+}
+
+static bool ergo_wait_reads(ergo_io *io, unsigned count, unsigned *index) {
+    pthread_mutex_lock(&io->lock);
+    while (io->completed < count)
+        pthread_cond_wait(&io->finished, &io->lock);
+    if (index)
+        *index = io->done[count - 1];
+    bool ok = !io->error;
+    pthread_mutex_unlock(&io->lock);
+    return ok;
 }
 
 static ds4_gpu_tensor *ergo_load_tensor(const ds4_model *model, const ds4_tensor *t) {
@@ -286,6 +314,10 @@ static uint32_t ergo_kv_capacity(const ergo_session *s, uint32_t layer) {
 static void ergo_session_free(ergo_session *s) {
     if (!s)
         return;
+    if (getenv("DS4_ERGO_SSD_STATS"))
+        fprintf(stderr, "ds4: Ergo expert I/O %.2f GiB, %" PRIu64 " cache hits, %" PRIu64
+                        " misses, %" PRIu64 "/%" PRIu64 " staged pairs used\n",
+                ds4_bytes_to_gib(s->read_bytes), s->hits, s->misses, s->staged_used, s->staged_reads);
     ergo_io *io = &s->io;
     pthread_mutex_lock(&io->lock);
     io->stop = true;
@@ -314,7 +346,12 @@ static void ergo_session_free(ergo_session *s) {
     for (size_t j = 0; j < sizeof(buffers) / sizeof(*buffers); j++)
         ds4_gpu_tensor_free(buffers[j]);
     free(s->directory);
+    for (unsigned j = 0; j < 2; j++) {
+        ds4_gpu_tensor_free(s->banks[j].up);
+        ds4_gpu_tensor_free(s->banks[j].down);
+    }
     free(io->slots);
+    free(io->done);
     free(io->jobs);
     free(s->kv);
     free(s->map_host);
@@ -345,9 +382,23 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
     io->down_bytes = s->m->down_bytes;
     io->fd = e->model.fd;
     io->direct_fd = -1;
-#if defined(__linux__) && defined(O_DIRECT)
     if (e->ssd_streaming && e->model.size > ergo_memory_budget(e) &&
         !((io->up_bytes | io->down_bytes) & 4095)) {
+#if defined(__APPLE__)
+        /* F_NOCACHE is per open file description. Keep small reads on the
+         * original descriptor, even if the model path is renamed or replaced. */
+        char path[PATH_MAX];
+        int fd = fcntl(io->fd, F_GETPATH, path) == 0 ? open(path, O_RDONLY | O_CLOEXEC) : -1;
+        if (fd >= 0) {
+            struct stat model_st, opened_st;
+            if (!fstat(io->fd, &model_st) && !fstat(fd, &opened_st) &&
+                model_st.st_dev == opened_st.st_dev && model_st.st_ino == opened_st.st_ino &&
+                !fcntl(fd, F_NOCACHE, 1))
+                io->direct_fd = fd;
+            else
+                close(fd);
+        }
+#elif defined(__linux__) && defined(O_DIRECT)
         char file[64];
         snprintf(file, sizeof(file), "/proc/self/fd/%d", io->fd);
         io->direct_fd = open(file, O_RDONLY | O_DIRECT | O_CLOEXEC);
@@ -355,8 +406,8 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
         io->direct_decode = ds4_gpu_device_is_spark() != 0;
         io->use_direct = io->direct_decode;
 #endif
-    }
 #endif
+    }
     ds4_context_memory memory = ergo_context_memory(ctx, e->prefill_chunk);
     s->batch = memory.prefill_cap;
     uint64_t b = s->batch, d = DS4_N_EMBD, k = DS4_N_EXPERT_USED, n = DS4_N_EXPERT;
@@ -408,10 +459,11 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
     pthread_mutex_unlock(&s->m->budget_lock);
     s->nslots = (uint32_t)wanted;
     io->jobs = calloc(n, sizeof(*io->jobs));
+    io->done = calloc(n, sizeof(*io->done));
     io->slots = calloc(wanted, sizeof(*io->slots));
     s->directory = malloc(DS4_N_LAYER * n * sizeof(*s->directory));
     s->kv = calloc(DS4_N_LAYER, sizeof(*s->kv));
-    if (!io->jobs || !io->slots || !s->directory || !s->kv)
+    if (!io->jobs || !io->done || !io->slots || !s->directory || !s->kv)
         return false;
     memset(s->directory, -1, DS4_N_LAYER * n * sizeof(*s->directory));
     for (uint32_t j = 0; j < wanted; j++)
@@ -544,6 +596,7 @@ static bool ergo_reserve(ergo_session *s, ergo_layer *l, unsigned layer, const u
             s->hits++;
         }
     }
+    unsigned missing = 0;
     for (unsigned j = 0; j < count; j++)
         if (!hit[j]) {
             unsigned best = 0;
@@ -565,22 +618,19 @@ static bool ergo_reserve(ergo_session *s, ergo_layer *l, unsigned layer, const u
                 s->directory[slot->key] = -1;
             slot->key = (int)(layer * n + experts[j]);
             slot->age = s->epoch;
-            slot->ready = 0;
-            slot->batch_index = j;
-            slot->up_off = l->up->abs_offset + (uint64_t)experts[j] * io->up_bytes;
-            slot->down_off = l->down->abs_offset + (uint64_t)experts[j] * io->down_bytes;
+            io->jobs[missing++] =
+                (ergo_job){.up_off = l->up->abs_offset + (uint64_t)experts[j] * io->up_bytes,
+                           .down_off = l->down->abs_offset + (uint64_t)experts[j] * io->down_bytes,
+                           .up_ptr = slot->up_ptr,
+                           .down_ptr = slot->down_ptr,
+                           .pairs = 1,
+                           .index = j};
             slots[j] = (int)best;
             s->directory[slot->key] = (int)best;
             s->misses++;
             s->read_bytes += io->up_bytes + io->down_bytes;
         }
-    pthread_mutex_lock(&io->lock);
-    io->head = io->end = io->completed = 0;
-    for (unsigned j = 0; j < count; j++)
-        if (!hit[j])
-            io->jobs[io->end++] = (uint32_t)slots[j];
-    pthread_cond_broadcast(&io->work);
-    pthread_mutex_unlock(&io->lock);
+    ergo_start_reads(io, missing);
     return true;
 }
 
@@ -629,17 +679,8 @@ static bool ergo_preload(ergo_session *s, const ds4_engine *e) {
         if (!count)
             continue;
         ok = ergo_reserve(s, s->m->layers + l, l, experts, count, slots, hit);
-        if (ok) {
-            pthread_mutex_lock(&s->io.lock);
-            for (unsigned j = 0; j < count; j++) {
-                ergo_slot *slot = s->io.slots + slots[j];
-                while (!slot->ready)
-                    pthread_cond_wait(&s->io.finished, &s->io.lock);
-                if (slot->ready < 0)
-                    ok = false;
-            }
-            pthread_mutex_unlock(&s->io.lock);
-        }
+        if (ok)
+            ok = ergo_wait_reads(&s->io, s->io.end, NULL);
     }
     free(selected);
     if (ok)
@@ -672,11 +713,100 @@ static bool ergo_submit(void) {
 
 static bool ergo_fence(void) { return ds4_gpu_end_commands() && ds4_gpu_synchronize(); }
 
-/* The caller has completed the router. Read misses are submitted as one
- * batch, then shared and cache-hit experts run while four disk readers fill
- * distinct slots. Each route is scattered to its original token/slot, so
- * scheduling cannot affect the final reduction order. */
-static bool ergo_moe(ergo_session *s, unsigned layer, unsigned b) {
+/* Replace the last two layers' worth of independent allocations with views
+ * into two contiguous pairs of buffers. These slots remain normal LRU cache
+ * entries during decode. Both modes use the same configured memory budget. */
+static bool ergo_banks(ergo_session *s) {
+    if (s->banks[0].up)
+        return true;
+    unsigned n = DS4_N_EXPERT, first = s->nslots - 2 * n;
+    ergo_io *io = &s->io;
+    for (unsigned i = first; i < s->nslots; i++) {
+        ergo_slot *slot = &io->slots[i];
+        if (slot->key >= 0)
+            s->directory[slot->key] = -1;
+        ds4_gpu_tensor_free(slot->up);
+        ds4_gpu_tensor_free(slot->down);
+        *slot = (ergo_slot){.key = -1};
+    }
+    for (unsigned j = 0; j < 2; j++) {
+        ergo_slot *bank = &s->banks[j];
+        bank->up = ds4_gpu_tensor_alloc_managed(n * io->up_bytes);
+        bank->down = ds4_gpu_tensor_alloc_managed(n * io->down_bytes);
+        bank->up_ptr = bank->up ? ds4_gpu_tensor_contents(bank->up) : NULL;
+        bank->down_ptr = bank->down ? ds4_gpu_tensor_contents(bank->down) : NULL;
+        if (!bank->up_ptr || !bank->down_ptr)
+            goto fail;
+        for (unsigned i = 0; i < n; i++) {
+            ergo_slot *slot = &io->slots[first + j * n + i];
+            slot->up = ds4_gpu_tensor_view(bank->up, i * io->up_bytes, io->up_bytes);
+            slot->down = ds4_gpu_tensor_view(bank->down, i * io->down_bytes, io->down_bytes);
+            if (!slot->up || !slot->down)
+                goto fail;
+            slot->up_ptr = (char *)bank->up_ptr + i * io->up_bytes;
+            slot->down_ptr = (char *)bank->down_ptr + i * io->down_bytes;
+        }
+    }
+    return true;
+fail:
+    for (unsigned i = first; i < s->nslots; i++) {
+        ds4_gpu_tensor_free(io->slots[i].up);
+        ds4_gpu_tensor_free(io->slots[i].down);
+        io->slots[i] = (ergo_slot){.key = -1};
+    }
+    for (unsigned j = 0; j < 2; j++) {
+        ds4_gpu_tensor_free(s->banks[j].up);
+        ds4_gpu_tensor_free(s->banks[j].down);
+        s->banks[j] = (ergo_slot){0};
+    }
+    return false;
+}
+
+static void ergo_stage_layer(ergo_session *s, unsigned layer) {
+    ergo_io *io = &s->io;
+    unsigned n = DS4_N_EXPERT, first = s->nslots - 2 * n + (layer % 2) * n;
+    ergo_layer *l = &s->m->layers[layer];
+    /* Each reader owns a contiguous stripe. The active GPU bank never changes
+     * until its final fence, and later decode can find the staged experts. */
+    unsigned jobs = n < 4 ? n : 4;
+    ++s->epoch;
+    for (unsigned i = 0; i < n; i++) {
+        ergo_slot *slot = &io->slots[first + i];
+        if (slot->key >= 0)
+            s->directory[slot->key] = -1;
+        slot->key = -1;
+    }
+    for (unsigned i = 0; i < n; i++) {
+        unsigned key = layer * n + i;
+        ergo_slot *slot = &io->slots[first + i];
+        /* The GPU reads this bank by position. Keep a preloaded hot expert's
+         * independent LRU entry for subsequent generation. */
+        if (s->directory[key] < 0) {
+            slot->key = (int)key;
+            slot->age = s->epoch;
+            s->directory[key] = (int)(first + i);
+        } else {
+            slot->age = 0;
+        }
+    }
+    for (unsigned j = 0; j < jobs; j++) {
+        unsigned start = n * j / jobs, end = n * (j + 1) / jobs;
+        ergo_slot *slot = &io->slots[first + start];
+        io->jobs[j] = (ergo_job){.up_off = l->up->abs_offset + start * io->up_bytes,
+                                 .down_off = l->down->abs_offset + start * io->down_bytes,
+                                 .up_ptr = slot->up_ptr,
+                                 .down_ptr = slot->down_ptr,
+                                 .pairs = end - start,
+                                 .index = j};
+    }
+    s->read_bytes += n * (io->up_bytes + io->down_bytes);
+    s->staged_reads += n;
+    ergo_start_reads(io, jobs);
+}
+
+/* Scatter each result to the original token and top-k slot. This preserves
+ * reduction order when cached experts run ahead of outstanding disk reads. */
+static bool ergo_moe(ergo_session *s, unsigned layer, unsigned b, bool staged) {
     unsigned n = DS4_N_EXPERT, d = DS4_N_EMBD;
     ergo_layer *l = s->m->layers + layer;
     uint32_t offsets[1025], experts[1024], ne = 0;
@@ -688,7 +818,23 @@ static bool ergo_moe(ergo_session *s, unsigned layer, unsigned b) {
     for (unsigned i = 0; i < n; i++)
         if (offsets[i + 1] != offsets[i])
             experts[ne++] = i;
-    for (unsigned base = 0; base < ne;) {
+    if (staged) {
+        s->staged_used += ne;
+        /* The router fence has completed all GPU work from the previous
+         * layer, so its bank can now receive the following layer. */
+        if (!ergo_wait_reads(&s->io, s->io.end, NULL))
+            return false;
+        if (layer + 1 < DS4_N_LAYER)
+            ergo_stage_layer(s, layer + 1);
+        if (!ds4_gpu_begin_commands() || !ergo_shared(s, l, b, s->m->shared, true))
+            return false;
+        for (unsigned j = 0; j < ne; j++) {
+            unsigned e = experts[j], slot = s->nslots - 2 * n + (layer % 2) * n + e;
+            if (!ergo_expert(s, l, e, slot, offsets[e], offsets[e + 1] - offsets[e]))
+                return false;
+        }
+    }
+    for (unsigned base = 0; !staged && base < ne;) {
         unsigned count = ne - base;
         if (count > s->nslots)
             count = s->nslots;
@@ -706,12 +852,8 @@ static bool ergo_moe(ergo_session *s, unsigned layer, unsigned b) {
             return false;
         ergo_io *io = &s->io;
         for (unsigned done = 0; done < io->end; done++) {
-            pthread_mutex_lock(&io->lock);
-            while (done == io->completed)
-                pthread_cond_wait(&io->finished, &io->lock);
-            unsigned j = io->jobs[done];
-            bool ok = io->slots[slots[j]].ready > 0;
-            pthread_mutex_unlock(&io->lock);
+            unsigned j;
+            bool ok = ergo_wait_reads(io, done + 1, &j);
             unsigned e = experts[base + j];
             if (!ok || !ergo_expert(s, l, e, (unsigned)slots[j], offsets[e], offsets[e + 1] - offsets[e]))
                 return false;
@@ -773,6 +915,14 @@ static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsig
     }
     if (!ds4_gpu_tensor_write(s->rope, 0, s->emb_host, (uint64_t)b * hd * 4) || !ds4_gpu_begin_commands())
         return false;
+    uint32_t n = DS4_N_EXPERT;
+    /* Apple SSDs benefit from sequentially reading entire expert matrices
+     * at high route density. CUDA and ROCm keep reading the exact miss set. */
+    bool staged = session->engine->backend == DS4_BACKEND_METAL && session->engine->ssd_streaming &&
+                  b * DS4_N_EXPERT_USED >= 8 * n && s->nslots >= 2 * n + DS4_N_EXPERT_USED &&
+                  s->nslots < (DS4_N_LAYER - g_ds4_shape.n_leading_dense) * n && ergo_banks(s);
+    if (staged)
+        ergo_stage_layer(s, g_ds4_shape.n_leading_dense);
     for (unsigned il = 0; il < DS4_N_LAYER; il++) {
         ergo_layer *l = s->m->layers + il;
         unsigned total = heads + 2 * kv;
@@ -787,7 +937,8 @@ static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsig
                            .window = (il + 1) % g_ds4_shape.n_full_attn_interval ? g_ds4_shape.n_swa : 0,
                            .eps = g_ds4_shape.rms_eps,
                            .theta = g_ds4_shape.rope_freq_base};
-        ergo_hint_next(s, il + 1, b);
+        if (!staged)
+            ergo_hint_next(s, il + 1, b);
         if (!ergo_rows(s, ERGO_NORM, b, d, s->norm, NULL, s->state, l->w[E_AN], NULL, NULL, 0, 0) ||
             !ds4_gpu_ergo_project(s->qkv, l->w[E_QKV], s->norm, 30, d, total * hd, b) ||
             !ds4_gpu_ergo_rows(&p, s->q, s->kv[il], s->qkv, l->w[E_QN], l->w[E_KN], s->rope))
@@ -805,7 +956,7 @@ static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsig
                 return false;
         } else {
             if (!ds4_gpu_ergo_project(s->scores, l->w[E_ROUTER], s->norm, 30, d, DS4_N_EXPERT, b) ||
-                !ergo_fence() || !ergo_moe(s, il, b))
+                !ergo_fence() || !ergo_moe(s, il, b, staged))
                 return false;
         }
         if (!ergo_rows(s, ERGO_MIX, b, d, s->state, s->state, s->branch, l->w[E_FP], l->w[E_FR], NULL, 0, 0))

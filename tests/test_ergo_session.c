@@ -144,6 +144,25 @@ int main(int argc, char **argv) {
     if (ds4_session_sync(s, &tokens, err, sizeof(err)) || ds4_session_copy_logits(s, out, n) != n ||
         !compare(out, ref + 7 * n, n, 8))
         goto done;
+    /* The fixture has three routed layers of six experts each. Fourteen
+     * slots can stage two layers and retain two independent LRU entries. */
+    ds4_tokens long_prompt = {0};
+    for (int j = 0; j < 96; j++)
+        ds4_tokens_push(&long_prompt, ids[j % 8]);
+    bool match = true;
+    for (int pass = 0; pass < 2 && match; pass++) {
+        ds4_session_free(s); s = NULL;
+        ds4_engine_close(e); e = NULL;
+        options.ssd_streaming_cache_experts = pass ? 14 : 2;
+        options.prefill_chunk = 48;
+        if (ds4_engine_open(&e, &options) || ds4_session_create(&s, e, 112) ||
+            ds4_session_sync(s, &long_prompt, err, sizeof(err)) ||
+            ds4_session_eval(s, ids[0], err, sizeof(err)) ||
+            ds4_session_copy_logits(s, pass ? out : saved, n) != n)
+            match = false;
+    }
+    ds4_tokens_free(&long_prompt);
+    if (!match || memcmp(out, saved, bytes)) goto done;
     puts("Ergo reference, SSD eviction, prefill, decode, rewind and snapshots passed");
     rc = 0;
 done:
