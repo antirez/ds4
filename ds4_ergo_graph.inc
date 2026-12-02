@@ -47,7 +47,9 @@ typedef struct {
     pthread_mutex_t lock;
     pthread_cond_t work, finished;
     pthread_t workers[4];
-    int started, fd;
+    int started, fd, direct_fd;
+    bool use_direct, direct_decode, direct_failed;
+    uint64_t direct_bytes;
     bool stop;
     uint32_t *jobs, head, end, completed;
     uint64_t up_bytes, down_bytes;
@@ -83,6 +85,20 @@ static bool ergo_read(int fd, uint64_t off, uint64_t bytes, void *target) {
     return true;
 }
 
+/* An aligned pread can fill the GPU-visible expert slot directly. Filesystems
+ * and allocations that decline direct I/O still use the ordinary model fd. */
+static bool ergo_read_expert(int fd, int *direct, uint64_t off, uint64_t bytes, void *target,
+                             uint64_t *from_direct) {
+    if (*direct >= 0 && !((off | bytes | (uintptr_t)target) & 4095)) {
+        if (ergo_read(*direct, off, bytes, target)) {
+            *from_direct += bytes;
+            return true;
+        }
+        *direct = -1;
+    }
+    return ergo_read(fd, off, bytes, target);
+}
+
 static void *ergo_reader(void *arg) {
     ergo_io *io = arg;
     for (;;) {
@@ -94,10 +110,16 @@ static void *ergo_reader(void *arg) {
             return NULL;
         }
         ergo_slot *slot = io->slots + io->jobs[io->head++];
+        uint64_t from_direct = 0;
+        int preferred = io->use_direct && !io->direct_failed ? io->direct_fd : -1;
+        int direct = preferred;
         pthread_mutex_unlock(&io->lock);
-        bool ok = ergo_read(io->fd, slot->up_off, io->up_bytes, slot->up_ptr) &&
-                  ergo_read(io->fd, slot->down_off, io->down_bytes, slot->down_ptr);
+        bool ok = ergo_read_expert(io->fd, &direct, slot->up_off, io->up_bytes, slot->up_ptr, &from_direct) &&
+                  ergo_read_expert(io->fd, &direct, slot->down_off, io->down_bytes, slot->down_ptr, &from_direct);
         pthread_mutex_lock(&io->lock);
+        io->direct_bytes += from_direct;
+        if (preferred >= 0 && direct < 0)
+            io->direct_failed = true;
         slot->ready = ok ? 1 : -1;
         /* The first completed entries of the queue have already been claimed
          * by readers. Reuse that space to return work in completion order. */
@@ -271,6 +293,12 @@ static void ergo_session_free(ergo_session *s) {
     pthread_mutex_unlock(&io->lock);
     for (int i = 0; i < io->started; i++)
         pthread_join(io->workers[i], NULL);
+    if (io->direct_fd >= 0) {
+        if (getenv("DS4_ERGO_SSD_STATS"))
+            fprintf(stderr, "ds4: Ergo direct SSD reads %.2f GiB%s\n", ds4_bytes_to_gib(io->direct_bytes),
+                    io->direct_failed ? " (buffered fallback)" : "");
+        close(io->direct_fd);
+    }
     pthread_cond_destroy(&io->finished);
     pthread_cond_destroy(&io->work);
     pthread_mutex_destroy(&io->lock);
@@ -316,6 +344,19 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
     io->up_bytes = s->m->up_bytes;
     io->down_bytes = s->m->down_bytes;
     io->fd = e->model.fd;
+    io->direct_fd = -1;
+#if defined(__linux__) && defined(O_DIRECT)
+    if (e->ssd_streaming && e->model.size > ergo_memory_budget(e) &&
+        !((io->up_bytes | io->down_bytes) & 4095)) {
+        char file[64];
+        snprintf(file, sizeof(file), "/proc/self/fd/%d", io->fd);
+        io->direct_fd = open(file, O_RDONLY | O_DIRECT | O_CLOEXEC);
+#ifndef DS4_ROCM_BUILD
+        io->direct_decode = ds4_gpu_device_is_spark() != 0;
+        io->use_direct = io->direct_decode;
+#endif
+    }
+#endif
     ds4_context_memory memory = ergo_context_memory(ctx, e->prefill_chunk);
     s->batch = memory.prefill_cap;
     uint64_t b = s->batch, d = DS4_N_EMBD, k = DS4_N_EXPERT_USED, n = DS4_N_EXPERT;
@@ -708,6 +749,11 @@ static void ergo_hint_next(const ergo_session *s, unsigned layer, unsigned b) {
 
 static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsigned pos, bool logits) {
     ergo_session *s = session->ergo;
+    if (s->io.direct_fd >= 0) {
+        pthread_mutex_lock(&s->io.lock);
+        s->io.use_direct = s->io.direct_decode || b * DS4_N_EXPERT_USED >= 3 * DS4_N_EXPERT;
+        pthread_mutex_unlock(&s->io.lock);
+    }
     unsigned d = DS4_N_EMBD, heads = DS4_N_HEAD, kv = DS4_N_HEAD_KV, hd = DS4_N_HEAD_DIM;
     for (unsigned i = 0; i < b; i++) {
         if ((unsigned)ids[i] >= DS4_N_VOCAB ||
