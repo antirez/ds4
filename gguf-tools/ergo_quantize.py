@@ -246,6 +246,32 @@ def write_tensor(fp, t, source, infos, quant, calibration, threads):
                 fp.write(data)
 
 
+def build_header(plan, records):
+    return (
+        struct.pack("<4sIQQ", b"GGUF", 3, len(plan), len(records))
+        + b"".join(records)
+        + b"".join(tensor_header(t) for t in plan)
+    )
+
+
+def expert_preload_order(cal, config, calibration_id, limit):
+    import numpy as np
+
+    n = config["num_experts"]
+    counts = []
+    for layer in range(config["num_dense_blocks"], config["num_hidden_layers"]):
+        with np.load(cal / f"layer-{layer:03d}.npz", allow_pickle=False) as data:
+            if str(data["manifest"]) != calibration_id or data["count"].shape != (n,):
+                raise ValueError(f"invalid calibration counts at layer {layer}")
+            counts.extend(
+                (int(count), layer * n + expert)
+                for expert, count in enumerate(data["count"])
+                if count > 0
+            )
+    counts.sort(key=lambda item: (-item[0], item[1]))
+    return [key for _, key in counts[:limit]]
+
+
 def convert(args):
     import numpy as np
 
@@ -258,12 +284,16 @@ def convert(args):
         raise ValueError("source index does not match the Ergo tensor layout")
     cal_id = hashlib.sha256((cal / "manifest.json").read_bytes()).hexdigest()
     records = metadata(root, config, cal_id)
-    header = (
-        struct.pack("<4sIQQ", b"GGUF", 3, len(plan), len(records))
-        + b"".join(records)
-        + b"".join(tensor_header(t) for t in plan)
+    header = build_header(plan, records)
+    # Reserve the record without waiting for later calibration layers. Finalize
+    # it only after every shard has been durably written to the single GGUF.
+    preload_key = "ergo.expert_preload_order"
+    capacity = min(
+        2048, config["num_experts"] * (config["num_hidden_layers"] - config["num_dense_blocks"])
     )
-    base = align(len(header), ALIGNMENT)
+    reserve = len(array_record(preload_key, 4, [0] * capacity))
+    base = align(len(header) + reserve, ALIGNMENT)
+    shards = set(index.values())
     size = base + plan[-1].offset + plan[-1].nbytes
     print(
         f"{len(plan)} tensors, {size} bytes, dense extent {base + next(t.offset for t in plan if t.is_expert)}",
@@ -283,13 +313,14 @@ def convert(args):
         fcntl.flock(fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if journal.exists():
             lines = journal.read_text().splitlines()
+            done = set(lines[1:])
             if (
                 lines[:1] != [signature]
+                or not done.issubset(shards)
                 or fp.seek(0, 2) != size
-                or os.pread(fp.fileno(), len(header), 0) != header
+                or (done != shards and os.pread(fp.fileno(), len(header), 0) != header)
             ):
                 raise ValueError("partial GGUF does not match the current build")
-            done = set(lines[1:])
         else:
             fp.seek(0)
             fp.write(header)
@@ -298,7 +329,7 @@ def convert(args):
             os.fsync(fp.fileno())
             journal.write_text(signature + "\n")
             done = set()
-        for shard in sorted(set(index.values())):
+        for shard in sorted(shards):
             items = [t for t in plan if index[t.source] == shard]
             if shard in done:
                 continue
@@ -309,9 +340,13 @@ def convert(args):
             if set(infos) != {k for k, v in index.items() if v == shard}:
                 raise ValueError(f"unindexed weights in {shard}")
             layercal = None
+            current_layer = None
             try:
                 for t in items:
-                    if t.is_expert and layercal is None:
+                    if t.is_expert and t.expert_layer != current_layer:
+                        if layercal is not None:
+                            layercal.close()
+                        current_layer = t.expert_layer
                         calfile = cal / f"layer-{t.expert_layer:03d}.npz"
                         while args.wait and not calfile.is_file():
                             time.sleep(10)
@@ -332,6 +367,17 @@ def convert(args):
                 out.flush()
                 os.fsync(out.fileno())
             print(f"completed {shard}", flush=True)
+        order = expert_preload_order(cal, config, cal_id, capacity)
+        # Pad to the reserved record length so a build with very few observed
+        # experts cannot move tensor_data_pos across an alignment boundary.
+        order += [0xFFFFFFFF] * (capacity - len(order))
+        final_header = build_header(plan, [*records, array_record(preload_key, 4, order)])
+        if align(len(final_header), ALIGNMENT) != base:
+            raise ValueError("final GGUF tensor alignment changed")
+        fp.seek(0)
+        fp.write(final_header)
+        fp.flush()
+        os.fsync(fp.fileno())
         os.link(partial, output)
         partial.unlink()
         journal.unlink()

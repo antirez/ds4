@@ -296,6 +296,8 @@ static ds4_gpu_tensor *ergo_alloc(uint64_t elements) {
     return ds4_gpu_tensor_alloc(elements * sizeof(float));
 }
 
+static bool ergo_preload(ergo_session *s, const ds4_engine *e);
+
 static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ctx) {
     ergo_session *s = calloc(1, sizeof(*s));
     if (!s)
@@ -336,7 +338,7 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
         wanted = e->ssd_streaming_cache_bytes ? e->ssd_streaming_cache_bytes / per
                                               : e->ssd_streaming_cache_experts;
         if (!wanted)
-            wanted = e->ssd_streaming_cold ? k : available;
+            wanted = available;
         if (wanted < k)
             wanted = k;
         if (wanted > logical_slots)
@@ -398,7 +400,7 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
     }
     fprintf(stderr, "ds4: Ergo SSD capacity %u expert pairs (%.2f GiB), KV %.2f GiB, prefill chunk %u\n",
             s->nslots, (double)(wanted * per) / (1ull << 30), (double)kv_bytes / (1ull << 30), s->batch);
-    return true;
+    return ergo_preload(s, e);
 }
 
 static float ergo_bf_host(float x) {
@@ -528,6 +530,69 @@ static bool ergo_reserve(ergo_session *s, ergo_layer *l, unsigned layer, const u
     pthread_cond_broadcast(&io->work);
     pthread_mutex_unlock(&io->lock);
     return true;
+}
+
+/* Select by measured routing frequency, then read the selected pairs in disk
+ * order. Older files without calibration counts keep demand-filling. */
+static bool ergo_preload(ergo_session *s, const ds4_engine *e) {
+    uint32_t limit = e->ssd_streaming_preload_experts;
+    if (!e->ssd_streaming || e->ssd_streaming_cold || !limit)
+        return true;
+    ds4_array_ref order = {0};
+    if (!model_get_array(&e->model, "ergo.expert_preload_order", &order))
+        return true;
+    if (order.type != GGUF_VALUE_UINT32)
+        return false;
+    if (limit > s->nslots)
+        limit = s->nslots;
+    const unsigned n = DS4_N_EXPERT, layers = DS4_N_LAYER;
+    bool *selected = calloc((size_t)layers * n, sizeof(*selected));
+    if (!selected)
+        return false;
+    ds4_cursor c = cursor_at(&e->model, order.data_pos);
+    uint32_t loaded = 0;
+    bool ok = true;
+    for (uint64_t i = 0; i < order.len && loaded < limit; i++) {
+        uint32_t key;
+        if (!cursor_u32(&c, &key)) {
+            ok = false;
+            break;
+        }
+        if (key == UINT32_MAX)
+            break;
+        if (key / n >= layers || key / n < g_ds4_shape.n_leading_dense || selected[key]) {
+            ok = false;
+            break;
+        }
+        selected[key] = true;
+        loaded++;
+    }
+    for (unsigned l = g_ds4_shape.n_leading_dense; ok && l < layers; l++) {
+        uint32_t experts[1024], count = 0;
+        int slots[1024];
+        bool hit[1024];
+        for (unsigned j = 0; j < n; j++)
+            if (selected[l * n + j])
+                experts[count++] = j;
+        if (!count)
+            continue;
+        ok = ergo_reserve(s, s->m->layers + l, l, experts, count, slots, hit);
+        if (ok) {
+            pthread_mutex_lock(&s->io.lock);
+            for (unsigned j = 0; j < count; j++) {
+                ergo_slot *slot = s->io.slots + slots[j];
+                while (!slot->ready)
+                    pthread_cond_wait(&s->io.finished, &s->io.lock);
+                if (slot->ready < 0)
+                    ok = false;
+            }
+            pthread_mutex_unlock(&s->io.lock);
+        }
+    }
+    free(selected);
+    if (ok)
+        fprintf(stderr, "ds4: preloaded %u calibrated Ergo expert pairs\n", loaded);
+    return ok;
 }
 
 static bool ergo_expert(ergo_session *s, ergo_layer *l, unsigned expert, unsigned slot, unsigned first,

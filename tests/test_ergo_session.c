@@ -42,6 +42,7 @@ int main(int argc, char **argv) {
                                   .backend = backend,
                                   .ssd_streaming = true,
                                   .ssd_streaming_cache_experts = 2,
+                                  .ssd_streaming_preload_experts = 2,
                                   .prefill_chunk = 3};
     ds4_engine *e = NULL;
     ds4_session *s = NULL;
