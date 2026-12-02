@@ -222,7 +222,7 @@ ROCm. At every position, all three selected a token in the reference's top
 five.
 
 ```sh
-hf download antirez/ergo-gguf Ergo-IQ2_XXS-Q2_K.gguf --local-dir gguf
+./download_model.sh ergo-q2
 ./ds4 -m gguf/Ergo-IQ2_XXS-Q2_K.gguf --ssd-streaming --ctx 8192 -p 'What is the capital of Portugal?'
 ./ds4-server -m gguf/Ergo-IQ2_XXS-Q2_K.gguf --ssd-streaming --ctx 8192
 ```

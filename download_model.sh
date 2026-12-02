@@ -1,6 +1,8 @@
 #!/bin/sh
 set -e
 
+ERGO_REPO="antirez/ergo-gguf"
+ERGO_Q2_FILE="Ergo-IQ2_XXS-Q2_K.gguf"
 GLM_UNSLOTH_REPO="unsloth/GLM-5.2-GGUF"
 GLM_ANTIREZ_REPO="antirez/GLM-5.2-GGUF"
 GLM53_REPO="antirez/glm-5.3-flash-gguf"
@@ -84,6 +86,7 @@ Usage:
   ./download_model.sh qwen38-q2 [--token TOKEN]
   ./download_model.sh qwen38-q4k [--token TOKEN]
   ./download_model.sh qwen38-vision [--token TOKEN]
+  ./download_model.sh ergo-q2 [--token TOKEN]
 
 Targets:
 
@@ -224,6 +227,10 @@ Targets:
        Qwen3.8-Flash-Next vision encoder, about 0.6 GB on disk. Load it
        with --vision; this target does not update ./ds4flash.gguf.
 
+  ergo-q2 (alias: ergo)
+       Amazon Ergo with IQ2_XXS up and Q2_K down routed experts, 342.83 GiB.
+       Keep the file on a local SSD and run with --ssd-streaming.
+
 Options:
   --token TOKEN  Hugging Face token. Otherwise HF_TOKEN or the local HF token
                  cache is used if present.
@@ -245,7 +252,7 @@ Qwen3.8 includes its n-grams and MTP; add --mtp to enable speculation:
 After downloading DSpark support, enable it explicitly:
   ./ds4 --dspark --mtp-model <download directory>/$DS4F_DSPARK_FILE
 
-PRO, V4.1, GLM and Qwen files use the official Hugging Face downloader
+PRO, V4.1, GLM, Qwen and Ergo files use the official Hugging Face downloader
 because they are too large, sharded, or nested for the curl path used by the
 smaller DeepSeek Flash GGUF files.
 EOF
@@ -393,6 +400,11 @@ case "$MODEL" in
         FORCE_HF_DOWNLOAD=1
         LINK_MODEL=0
         ;;
+    ergo-q2|ergo)
+        REPO=$ERGO_REPO
+        MODEL_FILE=$ERGO_Q2_FILE
+        FORCE_HF_DOWNLOAD=1
+        ;;
     -h|--help|help)
         usage
         exit 0
@@ -465,6 +477,10 @@ local_download_name() {
 
 artifact_identity() {
     case "$1" in
+        "$ERGO_Q2_FILE")
+            expected_bytes=368112467968
+            expected_sha=
+            ;;
         "$QWEN38_Q2_FILE")
             expected_bytes=147207127040
             expected_sha=b1b93fa69aca5f187b0fb813aca8f3ec1beb5cf8cf0bd38cf041b93e0b6ccac9
@@ -543,6 +559,7 @@ verify_download() {
         echo "Incorrect file size: $2. Move the incomplete file aside and retry." >&2
         exit 1
     fi
+    [ -n "$expected_sha" ] || return 0
     echo "Verifying SHA-256: $2"
     if command -v sha256sum >/dev/null 2>&1; then
         actual_sha=$(sha256sum < "$2")
@@ -813,6 +830,8 @@ if [ "$MODEL" = qwen38-q2 ] || [ "$MODEL" = qwen38-iq2 ]; then
     echo "Add --mtp to enable speculation."
 elif [ "$MODEL" = qwen38-q4k ]; then
     echo "Run ./ds4. Add --mtp to enable speculation."
+elif [ "$MODEL_FILE" = "$ERGO_Q2_FILE" ]; then
+    echo "Run ./ds4 --ssd-streaming --ctx 8192"
 fi
 if [ "$MODEL" = qwen38-vision ]; then
     echo

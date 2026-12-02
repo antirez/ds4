@@ -14,8 +14,8 @@ Some downloads require the Hugging Face CLI; the script prints installation
 instructions when needed. Authentication is optional for public weights;
 your cached Hugging Face token or `HF_TOKEN` is used when present.
 
-Amazon Ergo uses a locally converted 342.83 GiB GGUF and supports SSD streaming
-on all three GPU backends. [Conversion and setup](../README.md#amazon-ergo)
+Download the 342.83 GiB Amazon Ergo GGUF with `./download_model.sh ergo-q2`.
+Run it with `./ds4 --ssd-streaming` on Metal, CUDA or ROCm. [Conversion and setup](../README.md#amazon-ergo)
 
 ## DeepSeek V4
 

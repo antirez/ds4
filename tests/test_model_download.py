@@ -19,7 +19,9 @@ PART1, PART2 = Q4 + ".part1", Q4 + ".part2"
 VISION = "DeepSeek-V4.1-Flash-Vision.gguf"
 QWEN_Q2 = "Qwen3.8-Flash-Next-Q2.gguf"
 QWEN_Q4 = "Qwen3.8-Flash-Next-Q4.gguf"
+ERGO = "Ergo-IQ2_XXS-Q2_K.gguf"
 ARTIFACTS = {
+    ERGO: (368112467968, None),
     MX: (501609136128, "79608a69cd5bb919d8140c37105edc3a33419692d4e6caf4e68c901e4b359141"),
     MX_SHARDS[0]: (49353784544, "636918b09de6253bf41af29f06aac3ceeda220e46379d8a2058ef92c4e433ed8"),
     MX_SHARDS[1]: (49412635712, "b26d3fc1e6ae1be6c52665542f3c1fee6a33791478f26e6cd90b5a75940a9f96"),
@@ -106,9 +108,10 @@ class DownloadTests(unittest.TestCase):
         for name, (size, sha) in ARTIFACTS.items():
             data = payload(name)
             self.assertIn("expected_bytes=" + str(size), text)
-            self.assertIn("expected_sha=" + sha, text)
             text = text.replace("expected_bytes=" + str(size), "expected_bytes=" + str(len(data)))
-            text = text.replace("expected_sha=" + sha, "expected_sha=" + hashlib.sha256(data).hexdigest())
+            if sha is not None:
+                self.assertIn("expected_sha=" + sha, text)
+                text = text.replace("expected_sha=" + sha, "expected_sha=" + hashlib.sha256(data).hexdigest())
         self.script.write_text(text)
         (self.root / "gguf-tools").mkdir()
         shutil.copy2(ROOT / "gguf-tools/merge_deepseek41_shards.py",
@@ -120,8 +123,9 @@ from pathlib import Path
 import sys
 args = sys.argv[1:]
 assert args[0] == 'download'
-assert args[1] == ('antirez/qwen3.8-flash-next-gguf' if args[2].startswith('Qwen')
-                   else 'antirez/deepseek-v4.1-flash-gguf')
+repos = {'Qwen': 'antirez/qwen3.8-flash-next-gguf', 'Ergo': 'antirez/ergo-gguf',
+         'Deep': 'antirez/deepseek-v4.1-flash-gguf'}
+assert args[1] == repos[args[2][:4]]
 if os.environ.get('FAIL_DOWNLOAD') or os.environ.get('FAIL_FILE') == args[2]:
     sys.exit(7)
 out = Path(args[args.index('--local-dir') + 1])
@@ -176,6 +180,25 @@ payloads = PAYLOADS
         self.assertIn("Already downloaded", self.run_download("qwen38-iq2"))
         self.assertEqual((self.root / "ds4flash.gguf").resolve(), self.out / QWEN_Q2)
         self.assertNotIn("--ple", self.run_download("--help"))
+
+    def test_ergo_download_and_existing_file(self):
+        self.assertIn("ergo-q2", self.run_download("--help"))
+        self.run_download("ds41f-q2")
+        link = self.root / "ds4flash.gguf"
+        self.env["FAIL_DOWNLOAD"] = "1"
+        self.run_download("ergo-q2", ok=False)
+        self.assertEqual(link.resolve(), self.out / Q2)
+        path = self.out / ERGO
+        path.write_bytes(b"partial")
+        self.assertIn("Incorrect file size", self.run_download("ergo", ok=False))
+        self.assertEqual(link.resolve(), self.out / Q2)
+        path.unlink()
+        del self.env["FAIL_DOWNLOAD"]
+        self.assertIn("--ssd-streaming", self.run_download("ergo-q2"))
+        self.assertEqual(path.read_bytes(), payload(ERGO))
+        self.assertEqual(link.resolve(), path)
+        self.env["FAIL_DOWNLOAD"] = "1"
+        self.assertIn("Already downloaded", self.run_download("ergo"))
 
     def test_failure_does_not_replace_link(self):
         self.run_download("ds41f-q2")
