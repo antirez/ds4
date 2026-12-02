@@ -9427,9 +9427,10 @@ static void ds4_gpu_weight_residency_clear(void) {
 #endif
     g_weight_residency_added_to_queue = 0;
 }
-int ds4_gpu_weight_residency(ds4_gpu_tensor *const *tensors, uint32_t n) {
+static int ds4_gpu_set_weight_residency(ds4_gpu_tensor *const *tensors, uint32_t n, bool bounded) {
     ds4_gpu_weight_residency_clear();
-    if (!n || !g_device || g_ssd_streaming_mode || g_model_residency_skipped || getenv("DS4_METAL_NO_RESIDENCY")) return 1;
+    if (!n || !g_device || (!bounded && (g_ssd_streaming_mode || g_model_residency_skipped)) ||
+        getenv("DS4_METAL_NO_RESIDENCY")) return 1;
 #if TARGET_OS_OSX
     if (@available(macOS 15.0, *)) {
         MTLResidencySetDescriptor *desc = [[MTLResidencySetDescriptor alloc] init];
@@ -9454,6 +9455,16 @@ int ds4_gpu_weight_residency(ds4_gpu_tensor *const *tensors, uint32_t n) {
     }
 #endif
     return 1;
+}
+
+int ds4_gpu_weight_residency(ds4_gpu_tensor *const *tensors, uint32_t n) {
+    return ds4_gpu_set_weight_residency(tensors, n, false);
+}
+
+/* In out-of-core graphs the caller has budgeted these permanently reused
+ * allocations separately from the mapped file and the evictable experts. */
+int ds4_gpu_streaming_weight_residency(ds4_gpu_tensor *const *tensors, uint32_t n) {
+    return ds4_gpu_set_weight_residency(tensors, n, true);
 }
 
 int ds4_gpu_should_use_managed_kv_cache(uint64_t kv_cache_bytes, uint64_t context_bytes) {

@@ -34,6 +34,7 @@ typedef struct ergo_model {
     ds4_gpu_tensor *output, *norm;
     const ds4_tensor *embedding;
     uint32_t shared;
+    bool dense_resident;
     uint64_t budget, resident, up_bytes, down_bytes;
 } ergo_model;
 typedef struct {
@@ -93,10 +94,42 @@ static bool ergo_read(int fd, uint64_t off, uint64_t bytes, void *target) {
     return true;
 }
 
+/* Keep macOS file reads in ordinary pageable memory. Each SSD worker
+ * reuses one bounded buffer, then publishes the completed Metal allocation.
+ * The resident weights are copied once before inference starts. */
+enum { ERGO_FILE_BUFFER = 2 * 1024 * 1024 };
+static bool ergo_read_weights(int fd, uint64_t off, uint64_t bytes, void *target, void *staging) {
+#ifdef __APPLE__
+    size_t cap = bytes < ERGO_FILE_BUFFER ? (size_t)bytes : ERGO_FILE_BUFFER;
+    void *buffer = staging ? staging : malloc(cap);
+    if (!buffer)
+        return false;
+    unsigned char *dst = target;
+    bool ok = true;
+    while (bytes) {
+        size_t n = bytes < cap ? (size_t)bytes : cap;
+        if (!ergo_read(fd, off, n, buffer)) {
+            ok = false;
+            break;
+        }
+        memcpy(dst, buffer, n);
+        dst += n;
+        off += n;
+        bytes -= n;
+    }
+    if (!staging)
+        free(buffer);
+    return ok;
+#else
+    (void)staging;
+    return ergo_read(fd, off, bytes, target);
+#endif
+}
+
 /* An aligned pread can fill the GPU-visible expert slot directly. Filesystems
  * and allocations that decline direct I/O still use the ordinary model fd. */
 static bool ergo_read_expert(int fd, int *direct, uint64_t off, uint64_t bytes, void *target,
-                             uint64_t *from_direct) {
+                             uint64_t *from_direct, void *staging) {
     if (*direct >= 0 && !((off | bytes | (uintptr_t)target) & 4095)) {
         if (ergo_read(*direct, off, bytes, target)) {
             *from_direct += bytes;
@@ -104,17 +137,22 @@ static bool ergo_read_expert(int fd, int *direct, uint64_t off, uint64_t bytes, 
         }
         *direct = -1;
     }
-    return ergo_read(fd, off, bytes, target);
+    return ergo_read_weights(fd, off, bytes, target, staging);
 }
 
 static void *ergo_reader(void *arg) {
     ergo_io *io = arg;
+    void *staging = NULL;
+#ifdef __APPLE__
+    staging = malloc(ERGO_FILE_BUFFER);
+#endif
     for (;;) {
         pthread_mutex_lock(&io->lock);
         while (io->head == io->end && !io->stop)
             pthread_cond_wait(&io->work, &io->lock);
         if (io->stop) {
             pthread_mutex_unlock(&io->lock);
+            free(staging);
             return NULL;
         }
         ergo_job job = io->jobs[io->head++];
@@ -122,8 +160,10 @@ static void *ergo_reader(void *arg) {
         int preferred = io->use_direct && !io->direct_failed ? io->direct_fd : -1;
         int direct = preferred;
         pthread_mutex_unlock(&io->lock);
-        bool ok = ergo_read_expert(io->fd, &direct, job.up_off, job.pairs * io->up_bytes, job.up_ptr, &from_direct) &&
-                  ergo_read_expert(io->fd, &direct, job.down_off, job.pairs * io->down_bytes, job.down_ptr, &from_direct);
+        bool ok = ergo_read_expert(io->fd, &direct, job.up_off, job.pairs * io->up_bytes,
+                                   job.up_ptr, &from_direct, staging) &&
+                  ergo_read_expert(io->fd, &direct, job.down_off, job.pairs * io->down_bytes,
+                                   job.down_ptr, &from_direct, staging);
         pthread_mutex_lock(&io->lock);
         io->direct_bytes += from_direct;
         if (preferred >= 0 && direct < 0)
@@ -160,7 +200,7 @@ static bool ergo_wait_reads(ergo_io *io, unsigned count, unsigned *index) {
 static ds4_gpu_tensor *ergo_load_tensor(const ds4_model *model, const ds4_tensor *t) {
     ds4_gpu_tensor *buf = ds4_gpu_tensor_alloc_managed(t->bytes);
     void *ptr = buf ? ds4_gpu_tensor_contents(buf) : NULL;
-    if (ptr && ergo_read(model->fd, t->abs_offset, t->bytes, ptr))
+    if (ptr && ergo_read_weights(model->fd, t->abs_offset, t->bytes, ptr, NULL))
         return buf;
     ds4_gpu_tensor_free(buf);
     return NULL;
@@ -183,6 +223,10 @@ static const ds4_tensor *ergo_weight_desc(const ds4_model *m, const char *name, 
 static void ergo_model_free(ergo_model *m) {
     if (!m)
         return;
+#ifdef __APPLE__
+    if (m->dense_resident)
+        ds4_gpu_weight_residency(NULL, 0);
+#endif
     if (m->layers)
         for (uint32_t l = 0; l < DS4_N_LAYER; l++)
             for (int i = 0; i < E_WEIGHT_COUNT; i++)
@@ -339,6 +383,26 @@ static bool ergo_model_load(ds4_engine *e, bool inspect) {
                 return false;
         }
     }
+#ifdef __APPLE__
+    if (!inspect && e->ssd_streaming && e->model.size > m->budget) {
+        /* These weights are needed on every token. Keeping them resident also
+         * bounds the GPU working set while the SSD readers turn over pages. */
+        ds4_gpu_tensor **resident = calloc(2 + DS4_N_LAYER * E_WEIGHT_COUNT, sizeof(*resident));
+        if (!resident)
+            return false;
+        uint32_t nresident = 0;
+        resident[nresident++] = m->norm;
+        resident[nresident++] = m->output;
+        for (uint32_t l = 0; l < DS4_N_LAYER; l++)
+            for (int w = 0; w < E_WEIGHT_COUNT; w++)
+                if (m->layers[l].w[w])
+                    resident[nresident++] = m->layers[l].w[w];
+        m->dense_resident = ds4_gpu_streaming_weight_residency(resident, nresident);
+        free(resident);
+        if (!m->dense_resident)
+            return false;
+    }
+#endif
     return true;
 }
 
@@ -420,23 +484,9 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
     io->down_bytes = s->m->down_bytes;
     io->fd = e->model.fd;
     io->direct_fd = -1;
+#if defined(__linux__) && defined(O_DIRECT)
     if (e->ssd_streaming && e->model.size > s->m->budget &&
         !((io->up_bytes | io->down_bytes) & 4095)) {
-#if defined(__APPLE__)
-        /* F_NOCACHE is per open file description. Keep small reads on the
-         * original descriptor, even if the model path is renamed or replaced. */
-        char path[PATH_MAX];
-        int fd = fcntl(io->fd, F_GETPATH, path) == 0 ? open(path, O_RDONLY | O_CLOEXEC) : -1;
-        if (fd >= 0) {
-            struct stat model_st, opened_st;
-            if (!fstat(io->fd, &model_st) && !fstat(fd, &opened_st) &&
-                model_st.st_dev == opened_st.st_dev && model_st.st_ino == opened_st.st_ino &&
-                !fcntl(fd, F_NOCACHE, 1))
-                io->direct_fd = fd;
-            else
-                close(fd);
-        }
-#elif defined(__linux__) && defined(O_DIRECT)
         char file[64];
         snprintf(file, sizeof(file), "/proc/self/fd/%d", io->fd);
         io->direct_fd = open(file, O_RDONLY | O_DIRECT | O_CLOEXEC);
@@ -444,8 +494,8 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
         io->direct_decode = ds4_gpu_device_is_spark() != 0;
         io->use_direct = io->direct_decode;
 #endif
-#endif
     }
+#endif
     ds4_context_memory memory = ergo_context_memory(ctx, e->prefill_chunk);
     uint64_t d = DS4_N_EMBD, k = DS4_N_EXPERT_USED, n = DS4_N_EXPERT;
     uint64_t kvd = (uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM;
@@ -919,6 +969,7 @@ static bool ergo_moe(ergo_session *s, unsigned layer, unsigned b, bool staged) {
                      DS4_N_EXPERT_USED);
 }
 
+#ifndef __APPLE__
 static void ergo_hint_next(const ergo_session *s, unsigned layer, unsigned b) {
     if (layer >= DS4_N_LAYER || layer < g_ds4_shape.n_leading_dense ||
         b * DS4_N_EXPERT_USED < 3 * DS4_N_EXPERT)
@@ -927,18 +978,10 @@ static void ergo_hint_next(const ergo_session *s, unsigned layer, unsigned b) {
     const ds4_tensor *tensors[] = {l->up, l->down};
     for (unsigned j = 0; j < 2; j++) {
         const ds4_tensor *t = tensors[j];
-#ifdef __APPLE__
-        for (uint64_t i = 0; i < t->bytes; i += UINT64_C(1) << 28) {
-            uint64_t len = t->bytes - i;
-            struct radvisory ra = {.ra_offset = (off_t)(t->abs_offset + i),
-                                   .ra_count = (int)(len < (1u << 28) ? len : (1u << 28))};
-            (void)fcntl(s->io.fd, F_RDADVISE, &ra);
-        }
-#else
         (void)posix_fadvise(s->io.fd, (off_t)t->abs_offset, (off_t)t->bytes, POSIX_FADV_WILLNEED);
-#endif
     }
 }
+#endif
 
 static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsigned pos, unsigned total_tokens,
                          bool logits, bool *interrupted) {
@@ -1003,8 +1046,9 @@ static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsig
                            .window = (il + 1) % g_ds4_shape.n_full_attn_interval ? g_ds4_shape.n_swa : 0,
                            .eps = g_ds4_shape.rms_eps,
                            .theta = g_ds4_shape.rope_freq_base};
-        if (!staged)
-            ergo_hint_next(s, il + 1, b);
+#ifndef __APPLE__
+        ergo_hint_next(s, il + 1, b);
+#endif
         if (!ergo_rows(s, ERGO_NORM, b, d, s->norm, NULL, s->state, l->w[E_AN], NULL, NULL, 0, 0) ||
             !ds4_gpu_ergo_project(s->qkv, l->w[E_QKV], s->norm, 30, d, total * hd, b) ||
             !ds4_gpu_ergo_rows(&p, s->q, s->kv[il], s->qkv, l->w[E_QN], l->w[E_KN], s->rope))
