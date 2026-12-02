@@ -60,7 +60,7 @@ HIPCC ?= $(shell command -v hipcc 2>/dev/null || echo /opt/rocm/bin/hipcc)
 ROCM_ARCH ?= gfx1151
 ROCM_HOST_CFLAGS ?= -fPIC
 ROCM_CFLAGS ?= -O3 -ffast-math -g -fno-finite-math-only -pthread -D__HIP_PLATFORM_AMD__ -Wno-unused-command-line-argument --offload-arch=$(ROCM_ARCH)
-ROCM_LDLIBS ?= -lm -pthread -lhipblas -lhipblaslt -lrocblas
+ROCM_LDLIBS ?= -lm -pthread -lhipblas -lhipblaslt -lrocblas -lamdhip64
 ROCM_MMQ_Y ?= 64
 ROCM_MMQ_FLAGS := $(ROCM_CFLAGS) -std=c++17 -DGGML_USE_HIP -DDS4_HIP_MMQ_Y=$(ROCM_MMQ_Y) $(MMQ_INCLUDES)
 ROCM_MMQ_OBJS := cuda/mmq/ds4_ggml_stubs.rocm.o cuda/mmq/ds4_mmq.rocm.o cuda/mmq/quantize.rocm.o cuda/mmq/mmid.rocm.o cuda/mmq/mmvq.rocm.o cuda/mmq/d2r_stubs.rocm.o
@@ -1637,7 +1637,7 @@ ds4.o ds4_cpu.o ds4_cpu_test_hooks.o ds4_cuda_test_hooks.o ds4_verify_test_hooks
 ds4_metal.o ds4_cuda.o ds4_rocm.o: ds4_ergo_gpu.h ds4_ergo_gpu_impl.h metal/ergo.metal
 
 gguf-tools/ergo_test_quants.o: gguf-tools/quants.c gguf-tools/quants.h
-	$(CC) -O3 $(NATIVE_CPU_FLAG) -std=c11 -D_GNU_SOURCE -c -o $@ $<
+	$(CC) -O3 -fPIC $(NATIVE_CPU_FLAG) -std=c11 -D_GNU_SOURCE -c -o $@ $<
 
 tests/test_ergo_gpu.o: tests/test_ergo_gpu.c ds4_gpu.h ds4_ergo_gpu.h ds4_iq2_tables_cuda.inc gguf-tools/quants.h
 	$(CC) $(CFLAGS) -fno-fast-math -c -o $@ $<
