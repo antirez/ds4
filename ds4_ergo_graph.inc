@@ -447,15 +447,13 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
 #endif
     }
     ds4_context_memory memory = ergo_context_memory(ctx, e->prefill_chunk);
-    s->batch = memory.prefill_cap;
-    uint64_t b = s->batch, d = DS4_N_EMBD, k = DS4_N_EXPERT_USED, n = DS4_N_EXPERT;
+    uint64_t d = DS4_N_EMBD, k = DS4_N_EXPERT_USED, n = DS4_N_EXPERT;
     uint64_t kvd = (uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM;
     uint64_t maxmid = g_ds4_shape.n_ff_dense;
     if (maxmid < s->m->shared)
         maxmid = s->m->shared;
     if (maxmid < DS4_N_FF_EXP)
         maxmid = DS4_N_FF_EXP;
-    uint64_t kv_bytes = memory.raw_bytes, scratch = memory.scratch_bytes;
     uint64_t logical_slots = (DS4_N_LAYER - g_ds4_shape.n_leading_dense) * n;
     uint64_t per = s->m->up_bytes + s->m->down_bytes;
     uint64_t budget = s->m->budget;
@@ -466,6 +464,13 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
     current = current > e->ergo_session_bytes ? current - e->ergo_session_bytes : 0;
     if (share < current)
         current = share;
+    /* The default chunk is a throughput target. Fit its temporary buffers
+     * after reserving the permanent KV history and at least one expert pair. */
+    uint64_t minimum_cache = e->ssd_streaming ? per : logical_slots * per;
+    if (!e->prefill_chunk && current >= minimum_cache) {
+        while (memory.prefill_cap > 1 && memory.total_bytes > current - minimum_cache)
+            memory = ergo_context_memory(ctx, memory.prefill_cap / 2);
+    }
     uint64_t available = current > memory.total_bytes ? (current - memory.total_bytes) / per : 0;
     uint64_t wanted = logical_slots;
     if (e->ssd_streaming) {
@@ -498,9 +503,11 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
                         "reduce --ctx\n");
         return false;
     }
-    s->reserved = wanted * per + kv_bytes + scratch;
+    s->reserved = wanted * per + memory.total_bytes;
     e->ergo_session_bytes += s->reserved;
     pthread_mutex_unlock(&s->m->budget_lock);
+    s->batch = memory.prefill_cap;
+    uint64_t b = s->batch;
     s->nslots = (uint32_t)wanted;
     io->jobs = calloc(n, sizeof(*io->jobs));
     io->done = calloc(n, sizeof(*io->done));
@@ -546,7 +553,7 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
         io->started++;
     }
     fprintf(stderr, "ds4: Ergo SSD capacity %u expert pairs (%.2f GiB), KV %.2f GiB, prefill chunk %u\n",
-            s->nslots, (double)(wanted * per) / (1ull << 30), (double)kv_bytes / (1ull << 30), s->batch);
+            s->nslots, (double)(wanted * per) / (1ull << 30), (double)memory.raw_bytes / (1ull << 30), s->batch);
     return ergo_preload(s, e);
 }
 

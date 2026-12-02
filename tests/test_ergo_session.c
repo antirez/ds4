@@ -196,6 +196,33 @@ done:
     return ok;
 }
 
+/* A smaller GPU allocation can still run the same context by prefilling in
+ * shorter chunks. Explicit chunk sizes retain their admission semantics. */
+static bool check_prefill_budget(ds4_engine_options options) {
+    ds4_gpu_config gpu = {.n_gpus = 1, .vram_bytes = {6u << 20}};
+    ds4_engine *e = NULL;
+    ds4_session *s = NULL;
+    ds4_tokens prompt = {0};
+    char err[160] = "";
+    options.prefill_chunk = 512;
+    bool ok = !ds4_engine_create_with_gpu_config(&e, &options, &gpu) && ds4_session_create(&s, e, 512);
+    ds4_session_free(s);
+    ds4_engine_close(e);
+    e = NULL;
+    s = NULL;
+    options.prefill_chunk = 0;
+    ok = ok && !ds4_engine_create_with_gpu_config(&e, &options, &gpu) && !ds4_session_create(&s, e, 512);
+    if (ok) {
+        ds4_tokenize_text(e, "ab ab xyz!?", &prompt);
+        ok = ds4_session_prefill_cap(s) > 0 && ds4_session_prefill_cap(s) < 512 &&
+             !ds4_session_sync(s, &prompt, err, sizeof(err));
+    }
+    ds4_tokens_free(&prompt);
+    ds4_session_free(s);
+    ds4_engine_close(e);
+    return ok;
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) {
         fprintf(stderr, "usage: %s model.gguf reference.f32\n", argv[0]);
@@ -220,6 +247,7 @@ int main(int argc, char **argv) {
     float *out = NULL, *ref = NULL, *saved = NULL;
     FILE *f = NULL;
     int rc = 1;
+    if (!check_prefill_budget(options)) goto done;
     ds4_engine_options wrong = options;
     wrong.backend = backend == DS4_BACKEND_METAL ? DS4_BACKEND_CUDA : DS4_BACKEND_METAL;
     if (!ds4_engine_open(&e, &wrong))
