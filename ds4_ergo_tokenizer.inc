@@ -150,6 +150,8 @@ static void ergo_chat_message(const ds4_vocab *v, token_vec *out, const char *ro
 }
 
 static void ergo_chat_assistant(const ds4_vocab *v, token_vec *out, ds4_think_mode mode) {
+    if (!out->len)
+        ergo_chat_message(v, out, "system", ds4_ergo_default_system);
     ergo_tokenize(v, "\nAssistant<ctrl0><ctrl1>", out);
     if (!ds4_think_mode_enabled(mode))
         token_vec_push(out, v->think_end_id);

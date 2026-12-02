@@ -17935,8 +17935,9 @@ static void test_ergo_chat_protocol(void) {
         r.model_syntax = syntax; r.stream = true; r.has_tools = true;
         r.api = api == 0 ? API_OPENAI : api == 1 ? API_ANTHROPIC : API_RESPONSES;
         r.think_mode = DS4_THINK_HIGH; r.reasoning_summary_emit = true;
-        const char *chunks[] = {"why<ctr", "why<ctrl2>Visible. ", "why<ctrl2>Visible. <ctrl",
-                                "why<ctrl2>Visible. <ctrl3>{\"name\":\"A\",\"arguments\":{}}<ctrl4>"};
+        const char *chunks[] = {"why<ctr", "why<ctrl2>Visible. ", "why<ctrl2>Visible. \xe2",
+                                "why<ctrl2>Visible. \xe2\x82", "why<ctrl2>Visible. €<ctrl",
+                                "why<ctrl2>Visible. €<ctrl3>{\"name\":\"A\",\"arguments\":{}}<ctrl4>"};
         openai_stream oa; anthropic_stream an; responses_stream rs;
         if (api == 0) openai_stream_start(&r, &oa);
         else if (api == 1) TEST_ASSERT(anthropic_sse_start_live(sv[0], &r, "msg_ergo", 1, &an));
@@ -17949,7 +17950,8 @@ static void test_ergo_chat_protocol(void) {
         }
         shutdown(sv[0],SHUT_WR);
         char *events=read_socket_text(sv[1]);
-        TEST_ASSERT(strstr(events,"Visible. ") && !strstr(events,"<ctrl"));
+        TEST_ASSERT(strstr(events,"Visible. ") && strstr(events,"€") &&
+                    !strstr(events,"�") && !strstr(events,"<ctrl"));
         free(events);
         if (api == 0) openai_stream_free(&oa);
         else if (api == 1) anthropic_stream_free(&an);

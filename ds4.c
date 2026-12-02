@@ -46034,7 +46034,7 @@ static void encode_chat_prompt(
         ds4_think_mode   think_mode,
         token_vec       *out) {
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERGO) {
-        ergo_chat_message(vocab, out, "system", system && system[0] ? system : ds4_ergo_default_system);
+        ergo_chat_message(vocab, out, "system", system ? system : ds4_ergo_default_system);
         ergo_chat_message(vocab, out, "user", prompt);
         ergo_chat_assistant(vocab, out, think_mode);
         return;
@@ -67103,53 +67103,79 @@ void ds4_engine_dump_tokens(ds4_engine *e, const ds4_tokens *tokens) {
     dump_tokens(&e->vocab, tokens);
 }
 
-int ds4_dump_text_tokenization(const char *model_path, const char *text, FILE *fp) {
+bool ds4_cli_prompt_is_rendered(const char *prompt) {
+    if (!prompt) return false;
+    static const char *const ergo[] = {
+        "System<ctrl0>", "User<ctrl0>", "Assistant<ctrl0>", "CodeExecutor<ctrl0>", NULL,
+    };
+    static const char *const other[] = {
+        "<｜begin▁of▁sentence｜>", "<｜User｜>", "[gMASK]", "<sop>", "<|system|>",
+        "<|user|>", "<|assistant|>", "<|observation|>", NULL,
+    };
+    const char *const *prefix = DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERGO ? ergo : other;
+    for (; *prefix; prefix++) {
+        if (!strncmp(prompt, *prefix, strlen(*prefix))) return true;
+    }
+    return false;
+}
+
+const char *ds4_cli_default_system_prompt(void) {
+    return DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERGO ?
+        ds4_ergo_default_system : "You are a helpful assistant";
+}
+
+typedef enum {
+    DUMP_TOKENIZE_RAW, DUMP_TOKENIZE_RENDERED, DUMP_TOKENIZE_CHAT, DUMP_TOKENIZE_CLI,
+} dump_tokenize_mode;
+
+static int dump_model_tokenization(const char *model_path, const char *system, const char *prompt,
+                                   ds4_think_mode think_mode, int ctx_size, FILE *fp,
+                                   dump_tokenize_mode mode) {
     ds4_model model;
     ds4_vocab vocab;
     token_vec tokens = {0};
-
-    if (!fp) fp = stdout;
     model_open(&model, model_path, false, false);
     config_validate_model(&model);
+    if (!prompt) prompt = "";
+    if (mode == DUMP_TOKENIZE_CLI) {
+        mode = ds4_cli_prompt_is_rendered(prompt) ? DUMP_TOKENIZE_RENDERED : DUMP_TOKENIZE_CHAT;
+        if (!system) system = ds4_cli_default_system_prompt();
+    }
+    if (mode == DUMP_TOKENIZE_CHAT && ds4_think_mode_level(think_mode) >= 0 &&
+        DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK41) {
+        fprintf(stderr, "ds4: --think-level requires a DeepSeek V4.1 model\n");
+        model_close(&model);
+        return 2;
+    }
     vocab_load(&vocab, &model);
-    tokenize_rendered_chat_vocab(&vocab, text ? text : "", &tokens);
-
-    dump_tokens_fp(fp, &vocab, &tokens);
+    if (mode == DUMP_TOKENIZE_RAW) {
+        bpe_tokenize_text(&vocab, prompt, &tokens);
+    } else if (mode == DUMP_TOKENIZE_RENDERED) {
+        tokenize_rendered_chat_vocab(&vocab, prompt, &tokens);
+    } else {
+        think_mode = ds4_think_mode_for_context(think_mode, ctx_size);
+        encode_chat_prompt(&vocab, system, prompt, think_mode, &tokens);
+    }
+    dump_tokens_fp(fp ? fp : stdout, &vocab, &tokens);
     token_vec_free(&tokens);
     vocab_free(&vocab);
     model_close(&model);
     return 0;
 }
 
-int ds4_dump_chat_tokenization(const char *model_path,
-                               const char *system,
-                               const char *prompt,
-                               ds4_think_mode think_mode,
-                               int ctx_size,
-                               FILE *fp) {
-    ds4_model model;
-    ds4_vocab vocab;
-    token_vec tokens = {0};
+int ds4_dump_text_tokenization(const char *model_path, const char *text, FILE *fp) {
+    return dump_model_tokenization(model_path, NULL, text, DS4_THINK_NONE, 0, fp, DUMP_TOKENIZE_RENDERED);
+}
 
-    if (!fp) fp = stdout;
-    model_open(&model, model_path, false, false);
-    config_validate_model(&model);
-    if (ds4_think_mode_level(think_mode) >= 0 &&
-        DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK41) {
-        fprintf(stderr, "ds4: --think-level requires a DeepSeek V4.1 model\n");
-        model_close(&model);
-        return 2;
-    }
-    think_mode = ds4_think_mode_for_context(think_mode, ctx_size);
-    vocab_load(&vocab, &model);
-    encode_chat_prompt(&vocab, system, prompt ? prompt : "", think_mode,
-                       &tokens);
+int ds4_dump_chat_tokenization(const char *model_path, const char *system, const char *prompt,
+                               ds4_think_mode think_mode, int ctx_size, FILE *fp) {
+    return dump_model_tokenization(model_path, system, prompt, think_mode, ctx_size, fp, DUMP_TOKENIZE_CHAT);
+}
 
-    dump_tokens_fp(fp, &vocab, &tokens);
-    token_vec_free(&tokens);
-    vocab_free(&vocab);
-    model_close(&model);
-    return 0;
+int ds4_dump_cli_tokenization(const char *model_path, const char *system, const char *prompt,
+                              bool raw, ds4_think_mode think_mode, int ctx_size, FILE *fp) {
+    return dump_model_tokenization(model_path, system, prompt, think_mode, ctx_size, fp,
+                                   raw ? DUMP_TOKENIZE_RAW : DUMP_TOKENIZE_CLI);
 }
 
 #ifndef DS4_NO_GPU
