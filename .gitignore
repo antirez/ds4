@@ -135,4 +135,5 @@ __pycache__/
 /tests/test_ergo_gpu
 /tests/test_ergo_rocm
 /tests/test_ergo_session
+/tests/test_ergo_cli
 /gguf-tools/tests/test_q2_sparse_importance

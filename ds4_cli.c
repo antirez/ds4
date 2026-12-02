@@ -367,6 +367,10 @@ static bool is_rendered_chat_prompt(const char *prompt) {
         "<|user|>",
         "<|assistant|>",
         "<|observation|>",
+        "System<ctrl0>",
+        "User<ctrl0>",
+        "Assistant<ctrl0>",
+        "CodeExecutor<ctrl0>",
     };
     if (!prompt) return false;
     for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
@@ -419,8 +423,9 @@ static void token_printer_write_char(token_printer *p, char c) {
 }
 
 static void token_printer_process(token_printer *p, const char *text, size_t len, bool finish) {
-    const char *think_open = "<think>";
-    const char *think_close = "</think>";
+    bool ergo = ds4_engine_is_ergo(p->engine);
+    const char *think_open = ergo ? "<ctrl1>" : "<think>";
+    const char *think_close = ergo ? "<ctrl2>" : "</think>";
     size_t total = p->pending_len + len;
     char *buf = malloc(total ? total : 1);
     if (!buf) return;

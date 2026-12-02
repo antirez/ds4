@@ -1618,7 +1618,7 @@ clean:
 	rm -f tests/test_metal_qwen4_moe_down
 	rm -f tests/test_metal_qwen4_mxfp4_stage
 
-	rm -f tests/test_ergo_gpu tests/test_ergo_rocm tests/test_ergo_session gguf-tools/tests/test_q2_sparse_importance
+	rm -f tests/test_ergo_gpu tests/test_ergo_rocm tests/test_ergo_session tests/test_ergo_cli gguf-tools/tests/test_q2_sparse_importance
 
 # The active tokenizer includes generated Unicode classes.
 ds4.o ds4_cpu.o ds4_cpu_test_hooks.o: ds4_qwen4_unicode.inc
@@ -1658,6 +1658,12 @@ tests/test_ergo_session.o: tests/test_ergo_session.c ds4.h ds4_gpu_mgpu.h
 tests/test_ergo_session: tests/test_ergo_session.o $(CORE_OBJS) ds4_gpu_args.o
 	$(if $(filter Darwin,$(UNAME_S)),$(CC) $(CFLAGS),$(DS4_LINK)) -o $@ $^ $(if $(filter Darwin,$(UNAME_S)),$(METAL_LDLIBS),$(DS4_LINK_LIBS))
 
+tests/test_ergo_cli.o: tests/test_ergo_cli.c ds4_cli.c ds4.h
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+tests/test_ergo_cli: tests/test_ergo_cli.o ds4_help.o ds4_prompt_prefix.o linenoise.o ds4_gpu_args.o $(CORE_OBJS)
+	$(if $(filter Darwin,$(UNAME_S)),$(CC) $(CFLAGS),$(DS4_LINK)) -o $@ $^ $(if $(filter Darwin,$(UNAME_S)),$(METAL_LDLIBS),$(DS4_LINK_LIBS))
+
 .PHONY: test-ergo-quant test-ergo-gpu test-ergo-rocm
 test-ergo-quant: gguf-tools/tests/test_q2_sparse_importance
 	./gguf-tools/tests/test_q2_sparse_importance
@@ -1673,9 +1679,10 @@ test-ergo-rocm: test-ergo-quant tests/test_ergo_rocm
 
 # The same generated GGUF and independent Transformers logits work on all GPUs.
 .PHONY: test-ergo-session test-ergo-session-rocm
-test-ergo-session: tests/test_ergo_session
+test-ergo-session: tests/test_ergo_session tests/test_ergo_cli
 	@test -n "$(ERGO_FIXTURE)" || { echo "set ERGO_FIXTURE to the generated fixture directory" >&2; exit 1; }
 	./tests/test_ergo_session "$(ERGO_FIXTURE)/model.gguf" "$(ERGO_FIXTURE)/expected-logits.f32"
+	./tests/test_ergo_cli "$(ERGO_FIXTURE)/model.gguf"
 
 test-ergo-session-rocm:
 	$(MAKE) -B test-ergo-session $(ROCM_BUILD_OPTIONS)
