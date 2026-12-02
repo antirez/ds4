@@ -4,7 +4,7 @@
 This tests the real converter plus rotary/local attention, global attention,
 expert normalization, residual gates, byte fallback, and cached decoding
 without a production checkpoint. The independent oracle uses gguf-py's
-dequantizer and Transformers' eager CPU model.
+dequantizer and Transformers' eager model.
 """
 
 import argparse
@@ -166,7 +166,9 @@ def fixture(root):
     )
 
 
-def oracle(root, model_path=None, prompt=None, output=None, stream=False, native=None):
+def oracle(
+    root, model_path=None, prompt=None, output=None, stream=False, native=None, device="cpu"
+):
     """Use the unmodified HF blocks. In streaming mode furnish one expert per
     call to ErgoExperts so the released full-width model also fits in RAM."""
     from contextlib import nullcontext
@@ -177,7 +179,7 @@ def oracle(root, model_path=None, prompt=None, output=None, stream=False, native
 
     from transformers.models.ergo.modeling_ergo import ErgoRotaryEmbedding
     from glm53_manifest import load_index, load_safetensors_header
-    from ergo_quantize import source_array, unpack
+    from ergo_quantize import source_array
 
     weights = {
         t.name: t for t in gguf.GGUFReader(model_path or root / "model.gguf", mode="c").tensors
@@ -190,7 +192,18 @@ def oracle(root, model_path=None, prompt=None, output=None, stream=False, native
     with torch.device("meta") if stream else nullcontext():
         model = ErgoForCausalLM(cfg)
     if stream:
-        model.model.rotary_emb = ErgoRotaryEmbedding(cfg)
+
+        class HostRotary(ErgoRotaryEmbedding):
+            # The official RoPE computes phases in F64, including on machines
+            # whose GPU has no F64. Only the small sine/cosine tables move.
+            def forward(self, x, position_ids, layer_type):
+                dummy = torch.empty(0, dtype=x.dtype)
+                cos, sin = super().forward(dummy, position_ids.cpu(), layer_type)
+                return cos.to(x.device), sin.to(x.device)
+
+        model.model.rotary_emb = (
+            HostRotary(cfg) if device == "mps" else ErgoRotaryEmbedding(cfg).to(device)
+        )
         torch.set_num_threads(3)
     # The release keeps the residual stream/embedding/norms F32 and projects
     # branches in BF16. Match the parameter dtypes of the original checkpoint.
@@ -202,7 +215,7 @@ def oracle(root, model_path=None, prompt=None, output=None, stream=False, native
             gguf.GGMLQuantizationType.F32,
             gguf.GGMLQuantizationType.BF16,
         ):
-            # The CPU model only reads these file-backed weights.
+            # Use file-backed tensors for CPU weights and as the GPU copy source.
             if t.tensor_type == gguf.GGMLQuantizationType.BF16:
                 v = torch.from_numpy(t.data.view("<u2")).view(torch.bfloat16)
             else:
@@ -225,7 +238,8 @@ def oracle(root, model_path=None, prompt=None, output=None, stream=False, native
         )
         if key.endswith("gate.linear.weight"):
             target = torch.float32
-        official[key] = v.to(target)
+        location = "cpu" if key in ("model.embed_tokens.weight", "lm_head.weight") else device
+        official[key] = v.to(device=location, dtype=target)
 
     assign("model.embed_tokens.weight", "token_embd.weight")
     assign("lm_head.weight", "output.weight")
@@ -283,18 +297,27 @@ def oracle(root, model_path=None, prompt=None, output=None, stream=False, native
                         source_array(path, header, k, header[k]["shape"], "U8", np)[expert]
                         for k in (key, key + "_scale")
                     ]
-                    values = unpack(*arrays, np)
+                    from transformers.integrations.mxfp4 import convert_moe_packed_tensors
+
+                    codes, scales = [torch.from_numpy(a.copy()).to(device) for a in arrays]
+                    # Transformers expects an expert axis and 16 bytes per
+                    # MXFP4 block, and returns [expert, input, output].
+                    blocks = codes.reshape(1, *scales.shape, 16)
+                    w = convert_moe_packed_tensors(blocks, scales.unsqueeze(0))
                 else:
                     t = weights[f"blk.{self.layer}.ffn_{part}_exps.weight"]
                     values = gguf.quants.dequantize(t.data[expert], t.tensor_type)
-                return torch.nn.Parameter(
-                    torch.from_numpy(values).to(torch.bfloat16).T.unsqueeze(0), requires_grad=False
-                )
+                    w = (
+                        torch.from_numpy(values)
+                        .to(device=device, dtype=torch.bfloat16)
+                        .T.unsqueeze(0)
+                    )
+                return torch.nn.Parameter(w, requires_grad=False)
 
             def forward(self, x, ids, prob):
                 # Apply the released projection and normalization independently
                 # for each route, then sum in the router's original slot order.
-                routes = torch.empty((*ids.shape, x.shape[-1]), dtype=x.dtype)
+                routes = x.new_empty((*ids.shape, x.shape[-1]))
                 self.inner.num_experts = 1
                 for expert in ids.unique().tolist():
                     rows, slots = torch.where(ids == expert)
@@ -303,8 +326,8 @@ def oracle(root, model_path=None, prompt=None, output=None, stream=False, native
                     self.inner.post_expert_norm.weight = torch.nn.Parameter(
                         self.norms[expert : expert + 1], requires_grad=False
                     )
-                    indices = torch.zeros((len(rows), 1), dtype=ids.dtype)
-                    unit = torch.ones((len(rows), 1), dtype=prob.dtype)
+                    indices = ids.new_zeros((len(rows), 1))
+                    unit = prob.new_ones((len(rows), 1))
                     routes[rows, slots] = self.inner(x[rows], indices, unit)
                     self.inner.up_proj = self.inner.down_proj = None
                 return (routes.float() * prob[..., None]).sum(1).to(x.dtype)
@@ -316,7 +339,23 @@ def oracle(root, model_path=None, prompt=None, output=None, stream=False, native
     tok = Tokenizer.from_file(str(root / "tokenizer.json"))
     ids = tok.encode((prompt or root / "prompt.txt").read_text()).ids
     with torch.inference_mode():
-        logits = model(torch.tensor([ids]), use_cache=False).logits[0].float().numpy()
+        token_ids = torch.tensor([ids])
+        if device == "cpu":
+            logits = model(token_ids, use_cache=False).logits[0].float().numpy()
+        else:
+            embeds = model.model.embed_tokens(token_ids).to(device)
+            hidden = model.model(inputs_embeds=embeds, use_cache=False).last_hidden_state
+            # Keep the 8 GiB embedding and 4 GiB vocabulary head file-backed.
+            # The official projection still controls its rounding boundaries.
+            head = model.lm_head
+            head_weights = head.weight
+            logits = np.empty((len(ids), cfg.vocab_size), dtype=np.float32)
+            for start in range(0, cfg.vocab_size, 4096):
+                end = min(start + 4096, cfg.vocab_size)
+                head.weight = torch.nn.Parameter(
+                    head_weights[start:end].to(device), requires_grad=False
+                )
+                logits[:, start:end] = head(hidden)[0].float().cpu().numpy()
     out = output or root
     out.mkdir(exist_ok=True, parents=True)
     np.save(out / "expected-logits.npy", logits)
@@ -330,6 +369,7 @@ if __name__ == "__main__":
     p.add_argument("mode", choices=["fixture", "oracle"])
     p.add_argument("root", type=Path)
     p.add_argument("--gguf", type=Path)
+    p.add_argument("--device", choices=["cpu", "mps", "cuda"], default="cpu")
     p.add_argument("--prompt", type=Path)
     p.add_argument("--output", type=Path)
     p.add_argument("--stream-experts", action="store_true")
@@ -345,6 +385,7 @@ if __name__ == "__main__":
             args.gguf,
             args.prompt,
             args.output,
-            args.stream_experts or bool(args.native_experts),
+            args.stream_experts or bool(args.native_experts) or args.device != "cpu",
             args.native_experts,
+            args.device,
         )
