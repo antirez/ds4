@@ -97,7 +97,8 @@ static bool ergo_read(int fd, uint64_t off, uint64_t bytes, void *target) {
 /* Keep macOS file reads in ordinary pageable memory. Each SSD worker
  * reuses one bounded buffer, then publishes the completed Metal allocation.
  * The resident weights are copied once before inference starts. */
-enum { ERGO_FILE_BUFFER = 2 * 1024 * 1024 };
+/* A complete routed projection fits in one buffered read on the production model. */
+enum { ERGO_FILE_BUFFER = 16 * 1024 * 1024 };
 static bool ergo_read_weights(int fd, uint64_t off, uint64_t bytes, void *target, void *staging) {
 #ifdef __APPLE__
     size_t cap = bytes < ERGO_FILE_BUFFER ? (size_t)bytes : ERGO_FILE_BUFFER;
