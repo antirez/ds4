@@ -2,6 +2,8 @@
  * are copied to the accelerator. The two routed matrices come from explicit
  * pread calls into host-accessible GPU buffers owned by the expert cache. */
 #include "ds4_ergo_gpu.h"
+typedef struct ergo_dspark_model ergo_dspark_model;
+typedef struct ergo_dspark_session ergo_dspark_session;
 enum ergo_weight {
     E_AN,
     E_QKV,
@@ -33,6 +35,7 @@ typedef struct ergo_model {
     ergo_layer *layers;
     ds4_gpu_tensor *output, *norm;
     const ds4_tensor *embedding;
+    ergo_dspark_model *dspark;
     uint32_t shared;
     bool dense_resident;
     uint64_t budget, resident, up_bytes, down_bytes;
@@ -76,7 +79,94 @@ typedef struct ergo_session {
     int *directory, *map_host;
     float *scores_host, *prob_host, *emb_host;
     uint64_t epoch, read_bytes, hits, misses, staged_reads, staged_used;
+    ergo_dspark_session *dspark;
 } ergo_session;
+
+typedef struct {
+    ds4_gpu_tensor *attn_norm;
+    ds4_gpu_tensor *ffn_norm;
+    ds4_gpu_tensor *attn_q_norm;
+    ds4_gpu_tensor *attn_k_norm;
+    ds4_gpu_tensor *attn_qkv;
+    ds4_gpu_tensor *attn_kv_view;
+    ds4_gpu_tensor *attn_output;
+    ds4_gpu_tensor *ffn_gate;
+    ds4_gpu_tensor *ffn_up;
+    ds4_gpu_tensor *ffn_down;
+} ergo_dspark_layer;
+
+struct ergo_dspark_model {
+    uint32_t block_size;
+    uint32_t markov_rank;
+    uint32_t mask_token_id;
+    uint32_t n_targets;
+    uint32_t n_layers;
+    uint32_t dim;
+    uint32_t inter;
+    uint32_t vocab_size;
+    uint32_t nq;
+    uint32_t nkv;
+    uint32_t hd;
+    uint32_t sliding_window;
+    bool is_causal;
+    bool enable_confidence_head;
+    bool confidence_head_with_markov;
+    float rope_theta;
+    float rms_eps;
+    uint32_t target_layer_ids[16];
+    ds4_gpu_tensor *fc_part[16];
+    ds4_gpu_tensor *hidden_norm;
+    ds4_gpu_tensor *norm;
+    ds4_gpu_tensor *markov_w2;
+    ergo_dspark_layer *layers;
+    uint16_t *markov_w1_host;
+    float *conf_weight_host;
+    float conf_bias;
+};
+
+struct ergo_dspark_session {
+    ergo_dspark_model *m;
+    uint32_t kv_cap;
+    uint32_t ctx_slice;
+    ds4_gpu_tensor **kv;
+    ds4_gpu_tensor *ctx_acc;
+    ds4_gpu_tensor *ctx_norm_slice;
+    ds4_gpu_tensor *kv_buf;
+    ds4_gpu_tensor *state;
+    ds4_gpu_tensor *norm;
+    ds4_gpu_tensor *qkv;
+    ds4_gpu_tensor *q;
+    ds4_gpu_tensor *attn;
+    ds4_gpu_tensor *branch;
+    ds4_gpu_tensor *gate;
+    ds4_gpu_tensor *up;
+    ds4_gpu_tensor *rope;
+    ds4_gpu_tensor *base_logits;
+    ds4_gpu_tensor *verify_logits_gpu;
+    ds4_gpu_tensor *markov_emb;
+    ds4_gpu_tensor *markov_bias;
+    float *emb_host;
+    float *rope_host;
+    float *hidden_host;
+    float *logits_host;
+    float *verify_logits_host;
+    float *draft_probs_host;
+    float *markov_emb_host;
+    float *pre_verify_logits_host;
+    float *mask_emb_host;
+    bool mask_emb_loaded;
+    uint32_t kv_pos;
+    uint32_t verify_start;
+    uint32_t verify_count;
+    uint32_t rewind_end;
+};
+
+static void ergo_dspark_model_free(ergo_dspark_model *dm);
+static bool ergo_dspark_model_load(ds4_engine *e, bool inspect);
+static uint64_t ergo_dspark_session_bytes(const ergo_dspark_model *dm, uint32_t ctx, uint32_t batch);
+static void ergo_dspark_session_free(ergo_dspark_session *d);
+static bool ergo_dspark_session_create(ergo_session *s, ds4_engine *e, uint32_t ctx);
+static bool ergo_dspark_ingest_kv(ergo_session *s, uint32_t pos, uint32_t count);
 
 static bool ergo_read(int fd, uint64_t off, uint64_t bytes, void *target) {
     char *p = target;
@@ -234,6 +324,7 @@ static void ergo_model_free(ergo_model *m) {
                 ds4_gpu_tensor_free(m->layers[l].w[i]);
     ds4_gpu_tensor_free(m->norm);
     ds4_gpu_tensor_free(m->output);
+    ergo_dspark_model_free(m->dspark);
     pthread_mutex_destroy(&m->budget_lock);
     free(m->layers);
     free(m);
@@ -384,11 +475,16 @@ static bool ergo_model_load(ds4_engine *e, bool inspect) {
                 return false;
         }
     }
+    if (e->dspark && !ergo_dspark_model_load(e, inspect))
+        return false;
 #ifdef __APPLE__
     if (!inspect && e->ssd_streaming && e->model.size > m->budget) {
         /* These weights are needed on every token. Keeping them resident also
          * bounds the GPU working set while the SSD readers turn over pages. */
-        ds4_gpu_tensor **resident = calloc(2 + DS4_N_LAYER * E_WEIGHT_COUNT, sizeof(*resident));
+        size_t cap = 2 + DS4_N_LAYER * E_WEIGHT_COUNT;
+        if (m->dspark)
+            cap += 3 + m->dspark->n_targets + m->dspark->n_layers * 9;
+        ds4_gpu_tensor **resident = calloc(cap, sizeof(*resident));
         if (!resident)
             return false;
         uint32_t nresident = 0;
@@ -398,6 +494,26 @@ static bool ergo_model_load(ds4_engine *e, bool inspect) {
             for (int w = 0; w < E_WEIGHT_COUNT; w++)
                 if (m->layers[l].w[w])
                     resident[nresident++] = m->layers[l].w[w];
+        if (m->dspark) {
+            ergo_dspark_model *dm = m->dspark;
+            resident[nresident++] = dm->hidden_norm;
+            resident[nresident++] = dm->norm;
+            resident[nresident++] = dm->markov_w2;
+            for (uint32_t k = 0; k < dm->n_targets; k++)
+                resident[nresident++] = dm->fc_part[k];
+            for (uint32_t l = 0; l < dm->n_layers; l++) {
+                ergo_dspark_layer *dl = &dm->layers[l];
+                resident[nresident++] = dl->attn_norm;
+                resident[nresident++] = dl->ffn_norm;
+                resident[nresident++] = dl->attn_q_norm;
+                resident[nresident++] = dl->attn_k_norm;
+                resident[nresident++] = dl->attn_qkv;
+                resident[nresident++] = dl->attn_output;
+                resident[nresident++] = dl->ffn_gate;
+                resident[nresident++] = dl->ffn_up;
+                resident[nresident++] = dl->ffn_down;
+            }
+        }
         m->dense_resident = ds4_gpu_streaming_weight_residency(resident, nresident);
         free(resident);
         if (!m->dense_resident)
@@ -408,7 +524,10 @@ static bool ergo_model_load(ds4_engine *e, bool inspect) {
 }
 
 static uint32_t ergo_kv_capacity(const ergo_session *s, uint32_t layer) {
-    uint64_t limit = (uint64_t)g_ds4_shape.n_swa + s->batch;
+    uint32_t min_batch = s->batch;
+    if (s->m->dspark && s->m->dspark->block_size + 1u > min_batch)
+        min_batch = s->m->dspark->block_size + 1u;
+    uint64_t limit = (uint64_t)g_ds4_shape.n_swa + min_batch;
     return (layer + 1) % g_ds4_shape.n_full_attn_interval && limit < s->ctx ? (uint32_t)limit : s->ctx;
 }
 
@@ -459,6 +578,7 @@ static void ergo_session_free(ergo_session *s) {
     free(s->prob_host);
     free(s->scores_host);
     free(s->emb_host);
+    ergo_dspark_session_free(s->dspark);
     free(s);
 }
 
@@ -518,11 +638,16 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
     /* The default chunk is a throughput target. Fit its temporary buffers
      * after reserving the permanent KV history and at least one expert pair. */
     uint64_t minimum_cache = e->ssd_streaming ? per : logical_slots * per;
+    uint64_t dspark_bytes = ergo_dspark_session_bytes(s->m->dspark, ctx, memory.prefill_cap);
     if (!e->prefill_chunk && current >= minimum_cache) {
-        while (memory.prefill_cap > 1 && memory.total_bytes > current - minimum_cache)
+        while (memory.prefill_cap > 1 &&
+               memory.total_bytes + dspark_bytes > current - minimum_cache) {
             memory = ergo_context_memory(ctx, memory.prefill_cap / 2);
+            dspark_bytes = ergo_dspark_session_bytes(s->m->dspark, ctx, memory.prefill_cap);
+        }
     }
-    uint64_t available = current > memory.total_bytes ? (current - memory.total_bytes) / per : 0;
+    uint64_t total_mem = memory.total_bytes + dspark_bytes;
+    uint64_t available = current > total_mem ? (current - total_mem) / per : 0;
     uint64_t wanted = logical_slots;
     if (e->ssd_streaming) {
         wanted = available;
@@ -554,7 +679,7 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
                         "reduce --ctx\n");
         return false;
     }
-    s->reserved = wanted * per + memory.total_bytes;
+    s->reserved = wanted * per + total_mem;
     e->ergo_session_bytes += s->reserved;
     pthread_mutex_unlock(&s->m->budget_lock);
     s->batch = memory.prefill_cap;
@@ -597,6 +722,8 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
     if (!s->rope || !s->state || !s->norm || !s->qkv || !s->q || !s->attn || !s->branch || !s->mid ||
         !s->shared || !s->expert_x || !s->expert_y || !s->routes || !s->map || !s->prob || !s->scores ||
         !s->head || !s->map_host || !s->scores_host || !s->prob_host || !s->emb_host)
+        return false;
+    if (!ergo_dspark_session_create(s, e, ctx))
         return false;
     for (int t = 0; t < 4; t++) {
         if (pthread_create(io->workers + t, NULL, ergo_reader, io) != 0)
@@ -984,8 +1111,9 @@ static void ergo_hint_next(const ergo_session *s, unsigned layer, unsigned b) {
 }
 #endif
 
-static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsigned pos, unsigned total_tokens,
-                         bool logits, bool *interrupted) {
+static bool ergo_forward_ex(ds4_session *session, const int *ids, unsigned b, unsigned pos,
+                            unsigned total_tokens, bool logits, float *all_logits_out,
+                            bool ingest_dspark_kv, bool *interrupted) {
     ergo_session *s = session->ergo;
     if (!ds4_gpu_ergo_bind_device(session->engine->gpu_cfg.device_indices[0]))
         return false;
@@ -1072,6 +1200,24 @@ static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsig
         }
         if (!ergo_rows(s, ERGO_MIX, b, d, s->state, s->state, s->branch, l->w[E_FP], l->w[E_FR], NULL, 0, 0))
             return false;
+        if (s->dspark) {
+            const ergo_dspark_model *dm = s->dspark->m;
+            for (uint32_t slot = 0; slot < dm->n_targets; slot++) {
+                if (il != dm->target_layer_ids[slot])
+                    continue;
+                if (!ergo_rows(s, ERGO_CAPTURE, b, d, s->norm, NULL, s->state, NULL, NULL, NULL, 0, 1))
+                    return false;
+                if (slot == 0) {
+                    if (!ds4_gpu_ergo_project(s->dspark->ctx_acc, dm->fc_part[0], s->norm, 30, d, d, b))
+                        return false;
+                } else {
+                    if (!ds4_gpu_ergo_project(s->branch, dm->fc_part[slot], s->norm, 30, d, d, b) ||
+                        !ergo_rows(s, ERGO_ADD, b, d, s->dspark->ctx_acc, s->dspark->ctx_acc, s->branch,
+                                   NULL, NULL, NULL, 0, 0))
+                        return false;
+                }
+            }
+        }
         if (power < 100) {
             if (!ergo_fence())
                 return false;
@@ -1087,7 +1233,12 @@ static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsig
             }
         }
     }
-    if (logits) {
+    if (all_logits_out) {
+        if (!ergo_rows(s, ERGO_NORM, b, d, s->norm, NULL, s->state, s->m->norm, NULL, NULL, 0, 0) ||
+            !ds4_gpu_ergo_project(s->dspark->verify_logits_gpu, s->m->output, s->norm, 30, d,
+                                  DS4_N_VOCAB, b))
+            return false;
+    } else if (logits) {
         ds4_gpu_tensor *last = ds4_gpu_tensor_view(s->state, (uint64_t)(b - 1) * d * 4, (uint64_t)d * 4);
         bool ok = last && ergo_rows(s, ERGO_NORM, 1, d, s->norm, NULL, last, s->m->norm, NULL, NULL, 0, 0) &&
                   ds4_gpu_ergo_project(s->head, s->m->output, s->norm, 30, d, DS4_N_VOCAB, 1);
@@ -1095,9 +1246,28 @@ static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsig
         if (!ok)
             return false;
     }
-    return ergo_fence() &&
-           (!logits || ds4_gpu_tensor_read(s->head, 0, session->logits, (uint64_t)DS4_N_VOCAB * 4));
+    if (!ergo_fence())
+        return false;
+    if (all_logits_out) {
+        if (!ds4_gpu_tensor_read(s->dspark->verify_logits_gpu, 0, all_logits_out,
+                                 (uint64_t)b * DS4_N_VOCAB * sizeof(float)))
+            return false;
+    } else if (logits) {
+        if (!ds4_gpu_tensor_read(s->head, 0, session->logits, (uint64_t)DS4_N_VOCAB * 4))
+            return false;
+    }
+    if (s->dspark && ingest_dspark_kv && !ergo_dspark_ingest_kv(s, pos, b))
+        return false;
+    return true;
 }
+
+static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsigned pos,
+                         unsigned total_tokens, bool logits, bool *interrupted) {
+    return ergo_forward_ex(session, ids, b, pos, total_tokens, logits, NULL,
+                           session->ergo->dspark != NULL, interrupted);
+}
+
+#include "ds4_ergo_dspark.inc"
 
 static int ergo_extend(ds4_session *s, const int *ids, unsigned count, char *err, size_t errlen) {
     ergo_session *g = s->ergo;
@@ -1192,6 +1362,10 @@ static int ergo_sync(ds4_session *s, const ds4_tokens *prompt, char *err, size_t
         (s->checkpoint.len && memcmp(s->checkpoint.v, prompt->v, s->checkpoint.len * sizeof(int)))) {
         s->checkpoint.len = 0;
         s->checkpoint_valid = false;
+        if (s->ergo->dspark) {
+            s->ergo->dspark->kv_pos = 0;
+            s->ergo->dspark->rewind_end = 0;
+        }
     }
     int start = s->checkpoint.len;
     if (start == prompt->len)
@@ -1363,6 +1537,10 @@ static int ergo_load_payload(ds4_session *s, FILE *fp, const uint32_t *h, uint64
     s->checkpoint = tokens;
     tokens = (ds4_tokens){0};
     s->checkpoint_valid = true;
+    if (s->ergo->dspark) {
+        s->ergo->dspark->kv_pos = 0;
+        s->ergo->dspark->rewind_end = 0;
+    }
     rc = 0;
 done:
     ds4_tokens_free(&tokens);
