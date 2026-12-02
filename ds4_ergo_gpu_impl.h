@@ -42,6 +42,15 @@ int ds4_gpu_ergo_project(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight, cons
 #else
     if (type == 30 && g_cublas_ready)
         return ds4_bf16_matmul_buffer(out, weight->ptr, input, width, rows, batch, rows >= 256 ? 3 : 8);
+#ifndef __HIPCC__
+    if (type != 30 && batch >= 4) {
+        unsigned quads = batch / 4;
+        kernel_ergo_project4<<<dim3(((uint64_t)rows + 3) / 4, batch - 3 * quads), 128>>>(
+            (float *)out->ptr, (const unsigned char *)weight->ptr, (const float *)input->ptr, type, width,
+            rows, stride, quads);
+        return cudaGetLastError() == cudaSuccess;
+    }
+#endif
     kernel_ergo_project<<<dim3(((uint64_t)rows + 3) / 4, batch), 128>>>(
         (float *)out->ptr, (const unsigned char *)weight->ptr, (const float *)input->ptr, type, width, rows,
         stride);

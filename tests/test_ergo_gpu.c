@@ -85,7 +85,7 @@ static int check(uint32_t type, unsigned R, unsigned B) {
             if (error > worst)
                 worst = error;
         }
-    printf("type %u maximum absolute error %.6g: %s\n", type, worst, ok ? "pass" : "FAIL");
+    printf("type %u, batch %u maximum absolute error %.6g: %s\n", type, B, worst, ok ? "pass" : "FAIL");
     ds4_gpu_tensor_free(result);
     ds4_gpu_tensor_free(input);
     ds4_gpu_tensor_free(w);
@@ -96,7 +96,8 @@ static int check(uint32_t type, unsigned R, unsigned B) {
 int main(void) {
     if (!ds4_gpu_init())
         return 1;
-    int ok = check(30, 7, 3) && check(16, 7, 3) && check(10, 7, 3) && check(30, 64, 17);
+    int ok = check(30, 7, 3) && check(16, 7, 3) && check(10, 7, 3) && check(30, 64, 17) &&
+             check(16, 11, 7) && check(10, 11, 7) && check(16, 8, 16) && check(10, 8, 16);
     ds4_gpu_cleanup();
     return !ok;
 }

@@ -1,6 +1,6 @@
-/* One 32-lane subgroup owns one output row. Their packed block traversal is
- * shared by the Metal and CUDA/HIP entry points, including half-aligned IQ2
- * scale/sign words. The ggml codebooks are already in the backend library. */
+/* Each subgroup owns one output row. Sharing one weight decode across four
+ * tokens preserves the per-token accumulation order and amortizes the IQ2
+ * codebook lookups. The trailing 1–3 tokens use independent scalar groups. */
 #ifdef __METAL_VERSION__
 #define ERGO_DEVICE device
 #define ERGO_INLINE inline
@@ -17,13 +17,30 @@
 #define ERGO_FLOAT(bits) __uint_as_float((unsigned int)(bits))
 #endif
 
-ERGO_INLINE float ergo_dot(ERGO_DEVICE const unsigned char *row, ERGO_DEVICE const float *x, unsigned type,
-                           unsigned width, unsigned lane) {
-    float sum = 0;
+ERGO_INLINE float ergo_dot_reduce(float sum) {
+#ifdef __METAL_VERSION__
+    return simd_sum(sum);
+#else
+    for (unsigned d = 16; d; d /= 2) {
+#ifdef __HIPCC__
+        sum += __shfl_down(sum, d, 32);
+#else
+        sum += __shfl_down_sync(0xffffffffu, sum, d);
+#endif
+    }
+    return sum;
+#endif
+}
+
+template <unsigned T>
+ERGO_INLINE void ergo_dot(ERGO_DEVICE float *out, ERGO_DEVICE const unsigned char *row,
+                          ERGO_DEVICE const float *x, unsigned type, unsigned width, unsigned rows,
+                          unsigned lane) {
+    float sum[T] = {};
     if (type == 30) {
         ERGO_DEVICE const unsigned short *w = (ERGO_DEVICE const unsigned short *)row;
         for (unsigned i = lane; i < width; i += 32)
-            sum += ERGO_FLOAT((unsigned)w[i] << 16) * x[i];
+            sum[0] += ERGO_FLOAT((unsigned)w[i] << 16) * x[i];
     } else if (type == 16) {
         unsigned sub = lane / 4, entry = lane % 4;
         for (unsigned base = 0; base < width; base += 256, row += 66) {
@@ -31,13 +48,18 @@ ERGO_INLINE float ergo_dot(ERGO_DEVICE const unsigned char *row, ERGO_DEVICE con
             unsigned fields = words[2] | ((unsigned)words[3] << 16);
             unsigned signs = ERGO_SIGNS[(fields >> (7 * entry)) & 127];
             uint64_t grid = ERGO_GRID[row[2 + 8 * sub + entry]];
-            float partial = 0;
-            for (unsigned k = 0; k < 8; ++k) {
-                float v = x[base + lane * 8 + k];
-                partial += (float)((grid >> (8 * k)) & 255) * ((signs & (1u << k)) ? -v : v);
+            float partial[T] = {};
+            for (unsigned k = 0; k < 8; k++) {
+                float v = (float)((grid >> (8 * k)) & 255);
+                if (signs & (1u << k))
+                    v = -v;
+                for (unsigned t = 0; t < T; t++)
+                    partial[t] += v * x[t * width + base + lane * 8 + k];
             }
-            float d = ERGO_HALF(*(ERGO_DEVICE const unsigned short *)row);
-            sum += partial * (d * (0.5f + (float)(fields >> 28)) * 0.25f);
+            float d =
+                ERGO_HALF(*(ERGO_DEVICE const unsigned short *)row) * (0.5f + (float)(fields >> 28)) * 0.25f;
+            for (unsigned t = 0; t < T; t++)
+                sum[t] += partial[t] * d;
         }
     } else {
         unsigned group = lane / 2, offset = (lane % 2) * 8;
@@ -46,11 +68,18 @@ ERGO_INLINE float ergo_dot(ERGO_DEVICE const unsigned char *row, ERGO_DEVICE con
         for (unsigned base = 0; base < width; base += 256, row += 84) {
             float scale = ERGO_HALF(*(ERGO_DEVICE const unsigned short *)(row + 80)) * (row[group] & 15);
             float minval = ERGO_HALF(*(ERGO_DEVICE const unsigned short *)(row + 82)) * (row[group] >> 4);
-            for (unsigned k = 0; k < 8; ++k)
-                sum += (scale * ((row[q + k] >> shift) & 3) - minval) * x[base + lane * 8 + k];
+            for (unsigned k = 0; k < 8; k++) {
+                float v = scale * ((row[q + k] >> shift) & 3) - minval;
+                for (unsigned t = 0; t < T; t++)
+                    sum[t] += v * x[t * width + base + lane * 8 + k];
+            }
         }
     }
-    return sum;
+    for (unsigned t = 0; t < T; t++) {
+        float value = ergo_dot_reduce(sum[t]);
+        if (!lane)
+            out[t * rows] = value;
+    }
 }
 
 #ifdef __METAL_VERSION__
@@ -60,31 +89,35 @@ kernel void kernel_ergo_project(device float *out [[buffer(0)]],
                                 uint2 group [[threadgroup_position_in_grid]],
                                 uint simd [[simdgroup_index_in_threadgroup]],
                                 uint lane [[thread_index_in_simdgroup]]) {
-    uint row = group.x * 4 + simd;
-    if (row >= p[2])
-        return;
-    float sum = ergo_dot(weight + (ulong)row * p[3], x + (ulong)group.y * p[1], p[0], p[1], lane);
-    sum = simd_sum(sum);
-    if (!lane)
-        out[(ulong)group.y * p[2] + row] = sum;
+    unsigned row = group.x * 4 + simd;
+    if (row < p[2])
+        ergo_dot<1>(out + (ulong)group.y * p[2] + row, weight + (ulong)row * p[3], x + (ulong)group.y * p[1],
+                    p[0], p[1], p[2], lane);
 }
 #else
 static __global__ void kernel_ergo_project(float *out, const unsigned char *weight, const float *x,
                                            unsigned type, unsigned width, unsigned rows, unsigned stride) {
     unsigned lane = threadIdx.x % 32, row = blockIdx.x * 4 + threadIdx.x / 32;
+    if (row < rows)
+        ergo_dot<1>(out + (size_t)blockIdx.y * rows + row, weight + (size_t)row * stride,
+                    x + (size_t)blockIdx.y * width, type, width, rows, lane);
+}
+#ifndef __HIPCC__
+static __global__ void kernel_ergo_project4(float *out, const unsigned char *weight, const float *x,
+                                            unsigned type, unsigned width, unsigned rows, unsigned stride,
+                                            unsigned quads) {
+    unsigned lane = threadIdx.x % 32, row = blockIdx.x * 4 + threadIdx.x / 32;
     if (row >= rows)
         return;
-    float sum = ergo_dot(weight + (size_t)row * stride, x + (size_t)blockIdx.y * width, type, width, lane);
-    for (unsigned d = 16; d; d /= 2) {
-#ifdef __HIPCC__
-        sum += __shfl_down(sum, d, 32);
-#else
-        sum += __shfl_down_sync(0xffffffffu, sum, d);
-#endif
-    }
-    if (!lane)
-        out[(size_t)blockIdx.y * rows + row] = sum;
+    unsigned token = blockIdx.y < quads ? blockIdx.y * 4 : blockIdx.y + 3 * quads;
+    if (blockIdx.y < quads)
+        ergo_dot<4>(out + (size_t)token * rows + row, weight + (size_t)row * stride,
+                    x + (size_t)token * width, type, width, rows, lane);
+    else
+        ergo_dot<1>(out + (size_t)token * rows + row, weight + (size_t)row * stride,
+                    x + (size_t)token * width, type, width, rows, lane);
 }
+#endif
 #endif
 #undef ERGO_DEVICE
 #undef ERGO_INLINE
