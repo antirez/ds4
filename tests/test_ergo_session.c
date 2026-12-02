@@ -77,6 +77,15 @@ int main(int argc, char **argv) {
     float *out = NULL, *ref = NULL, *saved = NULL;
     FILE *f = NULL;
     int rc = 1;
+    /* A byte budget smaller than a pair must fail without reserving the
+     * device. A one-pair cache then exercises routing in multiple waves. */
+    options.ssd_streaming_cache_bytes = 1;
+    if (ds4_engine_open(&e, &options) || !ds4_session_create(&s, e, 24))
+        goto done;
+    ds4_engine_close(e);
+    e = NULL;
+    options.ssd_streaming_cache_bytes = 0;
+    options.ssd_streaming_cache_experts = 1;
     if (ds4_engine_open(&e, &options) || ds4_session_create(&s, e, 24))
         goto done;
     ds4_tokenize_text(e, "ab ab xyz!?", &tokens);

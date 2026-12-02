@@ -257,8 +257,8 @@ static bool ergo_model_load(ds4_engine *e, bool inspect) {
 }
 
 static uint32_t ergo_kv_capacity(const ergo_session *s, uint32_t layer) {
-    uint32_t limit = g_ds4_shape.n_swa + s->batch;
-    return (layer + 1) % g_ds4_shape.n_full_attn_interval && limit < s->ctx ? limit : s->ctx;
+    uint64_t limit = (uint64_t)g_ds4_shape.n_swa + s->batch;
+    return (layer + 1) % g_ds4_shape.n_full_attn_interval && limit < s->ctx ? (uint32_t)limit : s->ctx;
 }
 
 static void ergo_session_free(ergo_session *s) {
@@ -339,18 +339,24 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
     uint64_t available = current > memory.total_bytes ? (current - memory.total_bytes) / per : 0;
     uint64_t wanted = logical_slots;
     if (e->ssd_streaming) {
-        wanted = e->ssd_streaming_cache_bytes ? e->ssd_streaming_cache_bytes / per
-                                              : e->ssd_streaming_cache_experts;
-        if (!wanted)
-            wanted = available;
-        if (wanted < k)
-            wanted = k;
+        wanted = available;
+        if (e->ssd_streaming_cache_bytes) {
+            wanted = e->ssd_streaming_cache_bytes / per;
+            if (!wanted) {
+                pthread_mutex_unlock(&s->m->budget_lock);
+                fprintf(stderr, "ds4: the Ergo SSD cache needs at least one expert pair (%" PRIu64 " bytes)\n",
+                        per);
+                return false;
+            }
+        } else if (e->ssd_streaming_cache_experts) {
+            wanted = e->ssd_streaming_cache_experts;
+        }
         if (wanted > logical_slots)
             wanted = logical_slots;
         if (wanted > available)
             wanted = available;
     }
-    if (!wanted || wanted < k || wanted > available) {
+    if (!wanted || wanted > available) {
         pthread_mutex_unlock(&s->m->budget_lock);
         fprintf(stderr, "ds4: Ergo context and expert cache exceed the GPU budget; use --ssd-streaming or "
                         "reduce --ctx\n");
