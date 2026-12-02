@@ -2746,26 +2746,27 @@ static int cublas_ok(cublasStatus_t st, const char *what) {
 
 extern "C" int ds4_gpu_init_multi(const ds4_gpu_config *cfg) {
     if (!cfg || cfg->n_gpus < 1 || cfg->n_gpus > DS4_MAX_GPUS) return 0;
+    int visible = 0;
+    if (!cuda_ok(cudaGetDeviceCount(&visible), "enumerate devices")) return 0;
+    for (int i = 0; i < cfg->n_gpus; i++) {
+        const int device = cfg->device_indices[i];
+        if (device < 0 || device >= visible) {
+            fprintf(stderr, "ds4: CUDA device %d is unavailable (%d visible GPUs)\n", device, visible);
+            return 0;
+        }
+    }
     cuda_xdev_env_refresh();
     cuda_decode_dispatch_env_refresh();
     g_current_logical_tier = -1;
 
-    /* g_n_gpus is published incrementally so ds4_gpu_cleanup() can unwind
-     * partial state on failure. We publish `i + 1` BEFORE allocating any
-     * resources for context `i`, so even if (e.g.) stream creation
-     * succeeds but event creation fails, cleanup still walks device `i`
-     * and destroys the stream. ds4_gpu_cleanup is null-safe per field —
-     * partial state is OK. */
+    /* Cleanup can unwind a partly initialized tier once its device has
+     * been selected. Publish it before allocating streams or handles. */
     for (int i = 0; i < cfg->n_gpus; i++) {
+        const int device = cfg->device_indices[i];
+        if (!cuda_ok(cudaSetDevice(device), "init set device")) return 0;
         ds4_gpu_ctx *c = &g_gpu[i];
-        c->device_id = cfg->device_indices[i];
-        if (c->device_id < 0) return 0;
-        /* Publish the in-progress device id so cleanup can target it on
-         * any later failure. cudaSetDevice is also required before
-         * cleanup's cudaEventDestroy / cudaStreamDestroy / cublasDestroy
-         * calls hit the right context. */
+        c->device_id = device;
         g_n_gpus = i + 1;
-        if (!cuda_ok(cudaSetDevice(c->device_id), "init set device")) return 0;
         cuda_scratch_retention_init(i);
         cudaDeviceProp prop;
         if (cudaGetDeviceProperties(&prop, c->device_id) == cudaSuccess) {
