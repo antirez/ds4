@@ -41,6 +41,7 @@ typedef struct {
     void *up_ptr, *down_ptr;
     uint64_t age, up_off, down_off;
     int key, ready;
+    unsigned batch_index;
 } ergo_slot;
 typedef struct {
     pthread_mutex_t lock;
@@ -48,7 +49,7 @@ typedef struct {
     pthread_t workers[4];
     int started, fd;
     bool stop;
-    uint32_t *jobs, head, end;
+    uint32_t *jobs, head, end, completed;
     uint64_t up_bytes, down_bytes;
     ergo_slot *slots;
 } ergo_io;
@@ -98,6 +99,9 @@ static void *ergo_reader(void *arg) {
                   ergo_read(io->fd, slot->down_off, io->down_bytes, slot->down_ptr);
         pthread_mutex_lock(&io->lock);
         slot->ready = ok ? 1 : -1;
+        /* The first completed entries of the queue have already been claimed
+         * by readers. Reuse that space to return work in completion order. */
+        io->jobs[io->completed++] = slot->batch_index;
         pthread_cond_broadcast(&io->finished);
         pthread_mutex_unlock(&io->lock);
     }
@@ -515,6 +519,7 @@ static bool ergo_reserve(ergo_session *s, ergo_layer *l, unsigned layer, const u
             slot->key = (int)(layer * n + experts[j]);
             slot->age = s->epoch;
             slot->ready = 0;
+            slot->batch_index = j;
             slot->up_off = l->up->abs_offset + (uint64_t)experts[j] * io->up_bytes;
             slot->down_off = l->down->abs_offset + (uint64_t)experts[j] * io->down_bytes;
             slots[j] = (int)best;
@@ -523,7 +528,7 @@ static bool ergo_reserve(ergo_session *s, ergo_layer *l, unsigned layer, const u
             s->read_bytes += io->up_bytes + io->down_bytes;
         }
     pthread_mutex_lock(&io->lock);
-    io->head = io->end = 0;
+    io->head = io->end = io->completed = 0;
     for (unsigned j = 0; j < count; j++)
         if (!hit[j])
             io->jobs[io->end++] = (uint32_t)slots[j];
@@ -652,21 +657,20 @@ static bool ergo_moe(ergo_session *s, unsigned layer, unsigned b) {
             }
         if (!ergo_submit())
             return false;
-        for (unsigned j = 0; j < count; j++)
-            if (!hit[j]) {
-                ergo_io *io = &s->io;
-                pthread_mutex_lock(&io->lock);
-                while (!io->slots[slots[j]].ready)
-                    pthread_cond_wait(&io->finished, &io->lock);
-                bool ok = io->slots[slots[j]].ready > 0;
-                pthread_mutex_unlock(&io->lock);
-                unsigned e = experts[base + j];
-                if (!ok || !ergo_expert(s, l, e, (unsigned)slots[j], offsets[e], offsets[e + 1] - offsets[e]))
-                    return false;
-                /* On Metal, submit filled slots progressively while reads run. */
-                if (j + 1 < count && (j & 3u) == 3u && !ergo_submit())
-                    return false;
-            }
+        ergo_io *io = &s->io;
+        for (unsigned done = 0; done < io->end; done++) {
+            pthread_mutex_lock(&io->lock);
+            while (done == io->completed)
+                pthread_cond_wait(&io->finished, &io->lock);
+            unsigned j = io->jobs[done];
+            bool ok = io->slots[slots[j]].ready > 0;
+            pthread_mutex_unlock(&io->lock);
+            unsigned e = experts[base + j];
+            if (!ok || !ergo_expert(s, l, e, (unsigned)slots[j], offsets[e], offsets[e + 1] - offsets[e]))
+                return false;
+            if (done + 1 < io->end && (done == 0 || (done & 3u) == 3u) && !ergo_submit())
+                return false;
+        }
         base += count;
         if (base < ne && !ergo_fence())
             return false;
