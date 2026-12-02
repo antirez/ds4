@@ -206,6 +206,17 @@ routed layer. Its up projections use calibrated IQ2_XXS and its down
 projections use Q2_K. Ergo uses squared ReLU and has no routed gate projection.
 The router and all other tensors retain their released BF16 or F32 precision.
 
+The reference GGUF is 368,112,467,968 bytes. Its SHA-256 is
+`5458f08f965cbdb78a3b891db497e603f266ba306b818567966c8cf4b3c74e72`.
+Calibration used 8,192 tokens from 39 prompts. All 1,023 non-expert tensors
+match Amazon's checkpoint byte for byte after accounting for matrix layout.
+
+On a held-out 190-token comparison with Hugging Face Transformers, the original
+MXFP4 checkpoint scored 4.563 perplexity and the GGUF scored 4.753.
+Across 191 prefixes, DwarfStar's highest-scoring token matched the independent
+GGUF reference at 188 positions on Metal, 186 on CUDA and 188 on ROCm.
+At every position, all three selected a token in the reference's top five.
+
 ```sh
 ./ds4 -m /path/to/Ergo-IQ2_XXS-Q2_K.gguf --ssd-streaming --ctx 8192 --nothink -p 'What is the capital of Portugal?'
 ./ds4-server -m /path/to/Ergo-IQ2_XXS-Q2_K.gguf --ssd-streaming --ctx 8192
