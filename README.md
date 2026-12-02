@@ -284,6 +284,14 @@ The calibration command accepts plain text or DwarfStar's rendered imatrix
 prompts. The converter records the calibration identity in the GGUF and
 resumes interrupted conversions at completed source shards.
 
+Compare the GGUF vocabulary and CLI chat prompts with the released tokenizer using
+only the checkpoint’s `tokenizer.json` and `chat_template.jinja` files. This test uses
+the Python `tokenizers` and `jinja2` packages.
+
+```sh
+python3 tests/test_ergo_tokenizer.py gguf/Ergo-IQ2_XXS-Q2_K.gguf /path/to/Ergo
+```
+
 To compare the native engine against Hugging Face without the full checkpoint,
 use the four-layer fixture. Install `gguf` and a `transformers` version with
 `ErgoForCausalLM` in the same Python environment.
