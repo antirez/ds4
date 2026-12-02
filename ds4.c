@@ -83194,6 +83194,8 @@ static bool ds4_sessions_eval_batch_metal_supported(
     if (items[0].session && ds4_session_is_qwen4(items[0].session))
         return qwen4_graph_native_session_batch_supported(items, count, e);
 #endif
+    if (DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK4 && DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_GLM_DSA)
+        return false;
     for (int i = 0; i < count; i++) {
         ds4_session *s = items[i].session;
         if (!s || s->engine != e || s->distributed ||
@@ -83815,7 +83817,7 @@ static bool ds4_sessions_eval_batch_with_prefill_metal_supported(
     }
     ds4_engine *e = prefill_session->engine;
     const char *tp_batch = getenv("DS4_METAL_TP_SESSION_BATCH");
-    if (e->backend != DS4_BACKEND_METAL ||
+    if (DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK4 || e->backend != DS4_BACKEND_METAL ||
         e->support_kind != DS4_SUPPORT_NONE ||
         (e->tp.active && tp_batch && strcmp(tp_batch, "0") == 0) ||
         ds4_session_is_cpu(prefill_session) ||
@@ -88428,8 +88430,7 @@ static int ds4_sessions_eval_batch_cuda(ds4_decode_item *items, int count,
 #endif
     if (e->backend == DS4_BACKEND_CUDA &&
         !e->tp.active &&
-        !ds4_session_is_glm(first) && !ds4_session_is_ds41(first) &&
-        !ds4_session_is_qwen4(first) &&
+        DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK4 &&
         e->support_kind == DS4_SUPPORT_NONE) {
         bool ok = ds4_gpu_begin_commands() != 0;
         for (int i = 0; ok && i < count; i++) {
@@ -88559,8 +88560,7 @@ static int ds4_sessions_eval_batch_with_prefill_cuda(
         native_requested &&
         e->backend == DS4_BACKEND_CUDA &&
         !e->tp.active &&
-        !ds4_session_is_glm(prefill_session) && !ds4_session_is_ds41(prefill_session) &&
-        !ds4_session_is_qwen4(prefill_session) &&
+        DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK4 &&
         e->support_kind == DS4_SUPPORT_NONE &&
         metal_graph_mixed_prefill_decode_supported(
                 prefill_session, prefill_prompt, start, prefill_rows,

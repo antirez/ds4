@@ -28,6 +28,31 @@ static int compare(const float *out, const float *ref, int n, int pos) {
     return 1;
 }
 
+static int check_batch(ds4_engine *e, const int *ids, const float *ref, int n) {
+    ds4_session *a = NULL, *b = NULL;
+    float *out = malloc((size_t)n * sizeof(float));
+    char err[160] = "";
+    ds4_tokens two = {.v = (int *)ids, .len = 2}, three = {.v = (int *)ids, .len = 3};
+    ds4_tokens six = {.v = (int *)ids, .len = 6};
+    int ok = out && !ds4_session_create(&a, e, 12) && !ds4_session_create(&b, e, 12) &&
+             !ds4_session_sync(a, &two, err, sizeof(err)) && !ds4_session_sync(b, &three, err, sizeof(err));
+    ds4_decode_item items[] = {{a, ids[2]}, {b, ids[3]}};
+    if (ok)
+        ok = !ds4_sessions_eval_batch(items, 2, err, sizeof(err)) &&
+             ds4_session_copy_logits(a, out, n) == n && compare(out, ref + 2 * n, n, 3) &&
+             ds4_session_copy_logits(b, out, n) == n && compare(out, ref + 3 * n, n, 4);
+    items[0].token = ids[3];
+    if (ok)
+        ok = !ds4_sessions_eval_batch_with_prefill(items, 1, b, &six, err, sizeof(err)) &&
+             ds4_session_copy_logits(a, out, n) == n && compare(out, ref + 3 * n, n, 4) &&
+             ds4_session_copy_logits(b, out, n) == n && compare(out, ref + 5 * n, n, 6);
+    if (!ok) fprintf(stderr, "Ergo batched sessions failed: %s\n", err);
+    ds4_session_free(b);
+    ds4_session_free(a);
+    free(out);
+    return ok;
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) {
         fprintf(stderr, "usage: %s model.gguf reference.f32\n", argv[0]);
@@ -66,6 +91,8 @@ int main(int argc, char **argv) {
     f = fopen(argv[2], "rb");
     if (!ref || !out || !saved || !f || fread(ref, bytes, tokens.len, f) != (size_t)tokens.len ||
         fgetc(f) != EOF)
+        goto done;
+    if (!check_batch(e, ids, ref, n))
         goto done;
     for (int i = 0; i < tokens.len; i++) {
         ds4_tokens first = {.v = tokens.v, .len = 1};
