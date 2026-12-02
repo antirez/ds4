@@ -1897,6 +1897,12 @@ static char *read_prompt_file(const char *path, bool fatal) {
         if (fatal) exit(2);
         return NULL;
     }
+    if (memchr(buf, '\0', nread)) {
+        fprintf(stderr, "ds4: prompt file contains a NUL byte: %s\n", path);
+        free(buf);
+        if (fatal) exit(2);
+        return NULL;
+    }
     buf[len] = '\0';
     return buf;
 }

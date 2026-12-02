@@ -38,6 +38,15 @@ int main(int argc, char **argv) {
     ds4_tokens_free(&literal);
     ds4_tokens_free(&expected);
 
+    char path[] = "/tmp/ds4-ergo-prompt-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    const char with_nul[] = "before\0after";
+    assert(write(fd, with_nul, sizeof(with_nul) - 1) == (ssize_t)(sizeof(with_nul) - 1));
+    assert(close(fd) == 0);
+    assert(read_prompt_file(path, false) == NULL);
+    assert(unlink(path) == 0);
+
     FILE *output = tmpfile();
     assert(output);
     token_printer printer = {.engine = e, .fp = output, .format_thinking = true, .last_output_newline = true};

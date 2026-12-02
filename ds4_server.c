@@ -257,7 +257,8 @@ static bool json_string(const char **p, char **out) {
         case 'u': {
             *p -= 2;
             uint32_t cp = 0, lo = 0;
-            if (!json_u16(p, &cp)) goto fail;
+            /* Request text and JSON field names are held in C strings. */
+            if (!json_u16(p, &cp) || cp == 0) goto fail;
             if (cp >= 0xd800 && cp <= 0xdbff) {
                 const char *low_start = *p;
                 if (json_u16(p, &lo) && lo >= 0xdc00 && lo <= 0xdfff) {
@@ -21457,6 +21458,8 @@ static void test_json_string_handles_surrogates(void) {
     TEST_ASSERT(strstr(s, "badlow \xef\xbf\xbd" "A") != NULL);
     TEST_ASSERT(*p == '\0');
     free(s);
+    p = "\"before\\u0000after\"";
+    TEST_ASSERT(!json_string(&p, &s) && s == NULL);
 }
 
 static void test_json_int_handles_non_finite_values(void) {
