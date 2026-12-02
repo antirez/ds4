@@ -166,26 +166,50 @@ def fixture(root):
     )
 
 
-def oracle(root):
+def oracle(root, model_path=None, prompt=None, output=None, stream=False, native=None):
+    """Use the unmodified HF blocks. In streaming mode furnish one expert per
+    call to ErgoExperts so the released full-width model also fits in RAM."""
+    from contextlib import nullcontext
     import gguf
     import torch
     from transformers import ErgoConfig, ErgoForCausalLM
     from tokenizers import Tokenizer
 
+    from transformers.models.ergo.modeling_ergo import ErgoRotaryEmbedding
+    from glm53_manifest import load_index, load_safetensors_header
+    from ergo_quantize import source_array, unpack
+
+    weights = {
+        t.name: t for t in gguf.GGUFReader(model_path or root / "model.gguf", mode="c").tensors
+    }
     cfg = json.loads((root / "config.json").read_text())
+    cfg["num_hidden_layers"] = sum(k.endswith(".attn_qkv.weight") for k in weights)
     del cfg["quantization_config"]
     cfg = ErgoConfig(**cfg)
     cfg._attn_implementation = "eager"
-    model = ErgoForCausalLM(cfg)
+    with torch.device("meta") if stream else nullcontext():
+        model = ErgoForCausalLM(cfg)
+    if stream:
+        model.model.rotary_emb = ErgoRotaryEmbedding(cfg)
+        torch.set_num_threads(3)
     # The release keeps the residual stream/embedding/norms F32 and projects
     # branches in BF16. Match the parameter dtypes of the original checkpoint.
-    weights = {t.name: t for t in gguf.GGUFReader(root / "model.gguf").tensors}
     official = model.state_dict()
 
     def assign(key, name, transpose=False):
         t = weights[name]
-        a = gguf.quants.dequantize(t.data, t.tensor_type)
-        v = torch.from_numpy(np.array(a, dtype=np.float32, copy=True))
+        if stream and t.tensor_type in (
+            gguf.GGMLQuantizationType.F32,
+            gguf.GGMLQuantizationType.BF16,
+        ):
+            # The CPU model only reads these file-backed weights.
+            if t.tensor_type == gguf.GGMLQuantizationType.BF16:
+                v = torch.from_numpy(t.data.view("<u2")).view(torch.bfloat16)
+            else:
+                v = torch.from_numpy(t.data)
+        else:
+            a = gguf.quants.dequantize(t.data, t.tensor_type)
+            v = torch.from_numpy(np.array(a, dtype=np.float32, copy=True))
         if transpose:
             v = v.transpose(-1, -2)
         assert v.shape == official[key].shape, (key, v.shape, official[key].shape)
@@ -237,17 +261,67 @@ def oracle(root):
                 ("mlp.shared_experts.down_proj.weight", "ffn_down_shexp"),
             ):
                 layer(dest, src)
-            for part in ("up", "down"):
+            for part in () if stream else ("up", "down"):
                 layer(f"mlp.experts.{part}_proj", f"ffn_{part}_exps", True)
     model.load_state_dict(official, assign=True)
+    if stream:
+        native_index = load_index(native / "model.safetensors.index.json")[1] if native else {}
+
+        class StreamedExperts(torch.nn.Module):
+            def __init__(self, layer, inner):
+                super().__init__()
+                self.layer = layer
+                self.inner = inner
+                self.norms = inner.post_expert_norm.weight
+
+            def weight(self, part, expert):
+                if native:
+                    key = f"layers.{self.layer}.feed_forward.{part}_proj"
+                    path = native / native_index[key]
+                    header = load_safetensors_header(path)
+                    arrays = [
+                        source_array(path, header, k, header[k]["shape"], "U8", np)[expert]
+                        for k in (key, key + "_scale")
+                    ]
+                    values = unpack(*arrays, np)
+                else:
+                    t = weights[f"blk.{self.layer}.ffn_{part}_exps.weight"]
+                    values = gguf.quants.dequantize(t.data[expert], t.tensor_type)
+                return torch.nn.Parameter(
+                    torch.from_numpy(values).to(torch.bfloat16).T.unsqueeze(0), requires_grad=False
+                )
+
+            def forward(self, x, ids, prob):
+                # Apply the released projection and normalization independently
+                # for each route, then sum in the router's original slot order.
+                routes = torch.empty((*ids.shape, x.shape[-1]), dtype=x.dtype)
+                self.inner.num_experts = 1
+                for expert in ids.unique().tolist():
+                    rows, slots = torch.where(ids == expert)
+                    self.inner.up_proj = self.weight("up", expert)
+                    self.inner.down_proj = self.weight("down", expert)
+                    self.inner.post_expert_norm.weight = torch.nn.Parameter(
+                        self.norms[expert : expert + 1], requires_grad=False
+                    )
+                    indices = torch.zeros((len(rows), 1), dtype=ids.dtype)
+                    unit = torch.ones((len(rows), 1), dtype=prob.dtype)
+                    routes[rows, slots] = self.inner(x[rows], indices, unit)
+                    self.inner.up_proj = self.inner.down_proj = None
+                return (routes.float() * prob[..., None]).sum(1).to(x.dtype)
+
+        for i, block in enumerate(model.model.layers):
+            if hasattr(block.mlp, "experts"):
+                block.mlp.experts = StreamedExperts(i, block.mlp.experts)
     model.eval()
     tok = Tokenizer.from_file(str(root / "tokenizer.json"))
-    ids = tok.encode((root / "prompt.txt").read_text()).ids
+    ids = tok.encode((prompt or root / "prompt.txt").read_text()).ids
     with torch.inference_mode():
         logits = model(torch.tensor([ids]), use_cache=False).logits[0].float().numpy()
-    np.save(root / "expected-logits.npy", logits)
-    logits.astype("<f4").tofile(root / "expected-logits.f32")
-    (root / "expected-ids.json").write_text(json.dumps(ids))
+    out = output or root
+    out.mkdir(exist_ok=True, parents=True)
+    np.save(out / "expected-logits.npy", logits)
+    logits.astype("<f4").tofile(out / "expected-logits.f32")
+    (out / "expected-ids.json").write_text(json.dumps(ids))
     print("HF token IDs", ids, "top tokens", logits.argmax(-1))
 
 
@@ -255,5 +329,22 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("mode", choices=["fixture", "oracle"])
     p.add_argument("root", type=Path)
+    p.add_argument("--gguf", type=Path)
+    p.add_argument("--prompt", type=Path)
+    p.add_argument("--output", type=Path)
+    p.add_argument("--stream-experts", action="store_true")
+    p.add_argument(
+        "--native-experts", type=Path, help="read original MXFP4 experts for a quality comparison"
+    )
     args = p.parse_args()
-    (fixture if args.mode == "fixture" else oracle)(args.root)
+    if args.mode == "fixture":
+        fixture(args.root)
+    else:
+        oracle(
+            args.root,
+            args.gguf,
+            args.prompt,
+            args.output,
+            args.stream_experts or bool(args.native_experts),
+            args.native_experts,
+        )
