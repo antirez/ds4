@@ -46,22 +46,59 @@ static void ergo_dspark_model_free(ergo_dspark_model *dm) {
     free(dm);
 }
 
+static ds4_gpu_tensor *ergo_dspark_load_tensor(const ds4_model *model, const ds4_tensor *t) {
+    if (!model || !t)
+        return NULL;
+    ds4_gpu_tensor *buf = ds4_gpu_tensor_alloc(t->bytes);
+    if (!buf)
+        return NULL;
+    if (t->bytes == 0)
+        return buf;
+    const uint64_t max_chunk = 16u << 20;
+    const uint64_t chunk_cap = t->bytes < max_chunk ? t->bytes : max_chunk;
+    void *staging = malloc((size_t)chunk_cap);
+    if (!staging) {
+        ds4_gpu_tensor_free(buf);
+        return NULL;
+    }
+    bool ok = true;
+    for (uint64_t off = 0; off < t->bytes;) {
+        uint64_t n = t->bytes - off;
+        if (n > chunk_cap)
+            n = chunk_cap;
+        if (!ergo_read_weights(model->fd, t->abs_offset + off, n, staging, NULL) ||
+            !ds4_gpu_tensor_write(buf, off, staging, n)) {
+            ok = false;
+            break;
+        }
+        off += n;
+    }
+    free(staging);
+    if (!ok) {
+        ds4_gpu_tensor_free(buf);
+        return NULL;
+    }
+    return buf;
+}
+
 static bool ergo_dspark_load_fc_split(const ds4_model *mtp, const ds4_tensor *fc_t, ergo_dspark_model *dm) {
     const uint32_t d = dm->dim;
     const uint32_t nt = dm->n_targets;
     const uint64_t part_bytes = (uint64_t)d * d * sizeof(uint16_t);
-    uint16_t *part_ptrs[16] = {0};
     for (uint32_t k = 0; k < nt; k++) {
-        dm->fc_part[k] = ds4_gpu_tensor_alloc_managed(part_bytes);
-        part_ptrs[k] = dm->fc_part[k] ? (uint16_t *)ds4_gpu_tensor_contents(dm->fc_part[k]) : NULL;
-        if (!part_ptrs[k])
+        dm->fc_part[k] = ds4_gpu_tensor_alloc(part_bytes);
+        if (!dm->fc_part[k])
             return false;
     }
     const uint32_t chunk_rows = 64;
     const size_t row_elems = (size_t)nt * d;
     uint16_t *buf = malloc((size_t)chunk_rows * row_elems * sizeof(uint16_t));
-    if (!buf)
+    uint16_t *part_buf = malloc((size_t)chunk_rows * d * sizeof(uint16_t));
+    if (!buf || !part_buf) {
+        free(buf);
+        free(part_buf);
         return false;
+    }
     bool ok = true;
     for (uint32_t r0 = 0; r0 < d; r0 += chunk_rows) {
         uint32_t nr = d - r0;
@@ -73,14 +110,23 @@ static bool ergo_dspark_load_fc_split(const ds4_model *mtp, const ds4_tensor *fc
             ok = false;
             break;
         }
-        for (uint32_t rr = 0; rr < nr; rr++) {
-            const uint16_t *src_row = buf + (size_t)rr * row_elems;
-            for (uint32_t k = 0; k < nt; k++)
-                memcpy(part_ptrs[k] + (size_t)(r0 + rr) * d, src_row + (size_t)k * d,
+        for (uint32_t k = 0; k < nt; k++) {
+            for (uint32_t rr = 0; rr < nr; rr++) {
+                const uint16_t *src_row = buf + (size_t)rr * row_elems;
+                memcpy(part_buf + (size_t)rr * d, src_row + (size_t)k * d,
                        (size_t)d * sizeof(uint16_t));
+            }
+            if (!ds4_gpu_tensor_write(dm->fc_part[k], (uint64_t)r0 * d * sizeof(uint16_t), part_buf,
+                                      (uint64_t)nr * d * sizeof(uint16_t))) {
+                ok = false;
+                break;
+            }
         }
+        if (!ok)
+            break;
     }
     free(buf);
+    free(part_buf);
     return ok;
 }
 
@@ -216,36 +262,36 @@ static bool ergo_dspark_model_load(ds4_engine *e, bool inspect) {
         return true;
 
     if (!ergo_dspark_load_fc_split(mtp, fc_t, dm) ||
-        !(dm->hidden_norm = ergo_load_tensor(mtp, hn_t)) ||
-        !(dm->norm = ergo_load_tensor(mtp, nm_t)) ||
-        !(dm->markov_w2 = ergo_load_tensor(mtp, w2_t)))
+        !(dm->hidden_norm = ergo_dspark_load_tensor(mtp, hn_t)) ||
+        !(dm->norm = ergo_dspark_load_tensor(mtp, nm_t)) ||
+        !(dm->markov_w2 = ergo_dspark_load_tensor(mtp, w2_t)))
         return false;
 
     for (uint32_t l = 0; l < dm->n_layers; l++) {
         ergo_dspark_layer *dl = &dm->layers[l];
         char name[96];
         snprintf(name, sizeof(name), "dspark.blk.%u.attn_norm.weight", l);
-        if (!(dl->attn_norm = ergo_load_tensor(mtp, model_find_tensor(mtp, name)))) return false;
+        if (!(dl->attn_norm = ergo_dspark_load_tensor(mtp, model_find_tensor(mtp, name)))) return false;
         snprintf(name, sizeof(name), "dspark.blk.%u.ffn_norm.weight", l);
-        if (!(dl->ffn_norm = ergo_load_tensor(mtp, model_find_tensor(mtp, name)))) return false;
+        if (!(dl->ffn_norm = ergo_dspark_load_tensor(mtp, model_find_tensor(mtp, name)))) return false;
         snprintf(name, sizeof(name), "dspark.blk.%u.attn_q_norm.weight", l);
-        if (!(dl->attn_q_norm = ergo_load_tensor(mtp, model_find_tensor(mtp, name)))) return false;
+        if (!(dl->attn_q_norm = ergo_dspark_load_tensor(mtp, model_find_tensor(mtp, name)))) return false;
         snprintf(name, sizeof(name), "dspark.blk.%u.attn_k_norm.weight", l);
-        if (!(dl->attn_k_norm = ergo_load_tensor(mtp, model_find_tensor(mtp, name)))) return false;
+        if (!(dl->attn_k_norm = ergo_dspark_load_tensor(mtp, model_find_tensor(mtp, name)))) return false;
         snprintf(name, sizeof(name), "dspark.blk.%u.attn_qkv.weight", l);
-        if (!(dl->attn_qkv = ergo_load_tensor(mtp, model_find_tensor(mtp, name)))) return false;
+        if (!(dl->attn_qkv = ergo_dspark_load_tensor(mtp, model_find_tensor(mtp, name)))) return false;
         dl->attn_kv_view = ds4_gpu_tensor_view(dl->attn_qkv,
                                                (uint64_t)nq * hd * d * sizeof(uint16_t),
                                                (uint64_t)2 * nkv * hd * d * sizeof(uint16_t));
         if (!dl->attn_kv_view) return false;
         snprintf(name, sizeof(name), "dspark.blk.%u.attn_output.weight", l);
-        if (!(dl->attn_output = ergo_load_tensor(mtp, model_find_tensor(mtp, name)))) return false;
+        if (!(dl->attn_output = ergo_dspark_load_tensor(mtp, model_find_tensor(mtp, name)))) return false;
         snprintf(name, sizeof(name), "dspark.blk.%u.ffn_gate.weight", l);
-        if (!(dl->ffn_gate = ergo_load_tensor(mtp, model_find_tensor(mtp, name)))) return false;
+        if (!(dl->ffn_gate = ergo_dspark_load_tensor(mtp, model_find_tensor(mtp, name)))) return false;
         snprintf(name, sizeof(name), "dspark.blk.%u.ffn_up.weight", l);
-        if (!(dl->ffn_up = ergo_load_tensor(mtp, model_find_tensor(mtp, name)))) return false;
+        if (!(dl->ffn_up = ergo_dspark_load_tensor(mtp, model_find_tensor(mtp, name)))) return false;
         snprintf(name, sizeof(name), "dspark.blk.%u.ffn_down.weight", l);
-        if (!(dl->ffn_down = ergo_load_tensor(mtp, model_find_tensor(mtp, name)))) return false;
+        if (!(dl->ffn_down = ergo_dspark_load_tensor(mtp, model_find_tensor(mtp, name)))) return false;
     }
 
     dm->markov_w1_host = malloc((size_t)w1_t->bytes);
@@ -442,11 +488,13 @@ static bool ergo_dspark_ingest_kv(ergo_session *s, uint32_t pos, uint32_t count)
     return true;
 }
 
-static bool ergo_dspark_draft(ds4_session *session, int first_token, uint32_t pos) {
+static bool ergo_dspark_draft(ds4_session *session, int first_token, uint32_t pos, uint32_t n_logits) {
     ergo_session *s = session->ergo;
     ergo_dspark_session *d = s->dspark;
     const ergo_dspark_model *dm = d->m;
     const uint32_t B = dm->block_size;
+    if (n_logits == 0 || n_logits > B)
+        n_logits = B;
     const uint32_t dim = dm->dim, nq = dm->nq, nkv = dm->nkv, hd = dm->hd, inter = dm->inter;
 
     if ((uint32_t)first_token >= dm->vocab_size)
@@ -504,10 +552,10 @@ static bool ergo_dspark_draft(ds4_session *session, int first_token, uint32_t po
             return false;
     }
 
-    if (!ergo_dspark_rows(dm, ERGO_NORM, B, dim, d->norm, NULL, d->state, dm->norm, NULL, NULL, 0, 1) ||
-        !ds4_gpu_ergo_project(d->base_logits, s->m->output, d->norm, 30, dim, dm->vocab_size, B) ||
+    if (!ergo_dspark_rows(dm, ERGO_NORM, n_logits, dim, d->norm, NULL, d->state, dm->norm, NULL, NULL, 0, 1) ||
+        !ds4_gpu_ergo_project(d->base_logits, s->m->output, d->norm, 30, dim, dm->vocab_size, n_logits) ||
         !ergo_fence() ||
-        !ds4_gpu_tensor_read(d->norm, 0, d->hidden_host, (uint64_t)B * dim * sizeof(float)))
+        !ds4_gpu_tensor_read(d->norm, 0, d->hidden_host, (uint64_t)n_logits * dim * sizeof(float)))
         return false;
 
     return true;
@@ -618,7 +666,7 @@ static int ergo_session_speculate(ds4_session *s, int first_token, int cap, int 
     }
 
     const double started = now_sec();
-    if (!ergo_dspark_draft(s, first_token, pos))
+    if (!ergo_dspark_draft(s, first_token, pos, (uint32_t)(cap - 1)))
         goto fail;
 
     int tokens[DS4_DSPARK_MAX_BLOCK_SIZE + 1];
@@ -791,12 +839,11 @@ int ds4_session_ergo_dspark_probe(ds4_session *s, int first_token, int *out_toke
         return -1;
     if (!ds4_gpu_ergo_bind_device(s->engine->gpu_cfg.device_indices[0]))
         return -1;
-    if (!ergo_dspark_draft(s, first_token, pos))
-        return -1;
-
     uint32_t steps = d->m->block_size;
     if ((uint32_t)max_steps < steps)
         steps = (uint32_t)max_steps;
+    if (!ergo_dspark_draft(s, first_token, pos, steps))
+        return -1;
     int prev = first_token;
     const float saved_thresh = s->engine->dspark_confidence_threshold;
     s->engine->dspark_confidence_threshold = 0.0f;
