@@ -30,6 +30,27 @@ static int compare(const float *out, const float *ref, int n, int pos) {
     return 1;
 }
 
+static void collect_token(void *arg, int token) {
+    ds4_tokens_push(arg, token);
+}
+
+/* The CLI's --temp 0 path uses the public one-shot generator. Exercise both
+ * its prefill and subsequent greedy steps against ordinary session decode. */
+static bool check_greedy(ds4_engine *e, ds4_session *s, const ds4_tokens *prompt) {
+    ds4_tokens emitted = {0};
+    ds4_tokens first = {.v = prompt->v, .len = 2};
+    char err[160] = {0};
+    bool ok = ds4_engine_generate_argmax(e, &first, 3, 24, collect_token, NULL, &emitted, NULL, NULL) == 0 &&
+              emitted.len == 3 && ds4_session_sync(s, &first, err, sizeof(err)) == 0;
+    for (int i = 0; ok && i < emitted.len; i++) {
+        int token = ds4_session_argmax(s);
+        ok = token == emitted.v[i] && ds4_session_eval(s, token, err, sizeof(err)) == 0;
+    }
+    ds4_tokens_free(&emitted);
+    ds4_session_invalidate(s);
+    return ok;
+}
+
 static int check_batch(ds4_engine *e, const int *ids, const float *ref, int n) {
     ds4_session *a = NULL, *b = NULL;
     float *out = malloc((size_t)n * sizeof(float));
@@ -235,7 +256,8 @@ int main(int argc, char **argv) {
     if (!ref || !out || !saved || !f || fread(ref, bytes, tokens.len, f) != (size_t)tokens.len ||
         fgetc(f) != EOF)
         goto done;
-    if (!check_interrupt(s, &tokens, out, ref, n) || !check_batch(e, ids, ref, n))
+    if (!check_interrupt(s, &tokens, out, ref, n) || !check_batch(e, ids, ref, n) ||
+        !check_greedy(e, s, &tokens))
         goto done;
     for (int i = 0; i < tokens.len; i++) {
         ds4_tokens first = {.v = tokens.v, .len = 1};
