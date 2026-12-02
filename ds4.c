@@ -46034,7 +46034,7 @@ static void encode_chat_prompt(
         ds4_think_mode   think_mode,
         token_vec       *out) {
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERGO) {
-        ergo_chat_message(vocab, out, "system", system && system[0] ? system : ergo_default_system);
+        ergo_chat_message(vocab, out, "system", system && system[0] ? system : ds4_ergo_default_system);
         ergo_chat_message(vocab, out, "user", prompt);
         ergo_chat_assistant(vocab, out, think_mode);
         return;
@@ -46238,7 +46238,7 @@ void ds4_chat_append_message(ds4_engine *e, ds4_tokens *tokens, const char *role
 
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERGO) {
         if (!tokens->len && strcmp(role, "system") && strcmp(role, "developer"))
-            ergo_chat_message(vocab, tokens, "system", ergo_default_system);
+            ergo_chat_message(vocab, tokens, "system", ds4_ergo_default_system);
         ergo_chat_message(vocab, tokens, role, content);
         return;
     }
@@ -75567,6 +75567,10 @@ int ds4_engine_model_id(ds4_engine *e) {
 bool ds4_engine_is_glm53(ds4_engine *e) {
     (void)e;
     return ds4_model_is_glm53();
+}
+
+bool ds4_engine_is_ergo(ds4_engine *e) {
+    return e && DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_ERGO;
 }
 
 bool ds4_engine_is_qwen4(ds4_engine *e) {

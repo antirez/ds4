@@ -673,6 +673,7 @@ typedef enum {
     SERVER_MODEL_SYNTAX_GLM,
     SERVER_MODEL_SYNTAX_DEEPSEEK41,
     SERVER_MODEL_SYNTAX_QWEN,
+    SERVER_MODEL_SYNTAX_ERGO,
 } server_model_syntax;
 
 #define DS41_TOOL_CALLS_START "<｜DSML｜ calls>"
@@ -1213,6 +1214,7 @@ static bool model_alias_enables_thinking(const char *model) {
 }
 
 static server_model_syntax server_model_syntax_for_engine(ds4_engine *engine) {
+    if (ds4_engine_is_ergo(engine)) return SERVER_MODEL_SYNTAX_ERGO;
     if (ds4_engine_is_qwen4(engine)) return SERVER_MODEL_SYNTAX_QWEN;
     return ds4_engine_is_glm_dsa(engine) ?
            SERVER_MODEL_SYNTAX_GLM : ds4_engine_is_deepseek41(engine) ?
@@ -1221,6 +1223,7 @@ static server_model_syntax server_model_syntax_for_engine(ds4_engine *engine) {
 
 static const char *server_model_id_from_engine(ds4_engine *engine) {
     if (ds4_engine_is_deepseek41(engine)) return "deepseek-v4.1-flash";
+    if (ds4_engine_is_ergo(engine)) return "amazon-ergo";
     if (ds4_engine_is_qwen4(engine)) return "qwen3.8-flash-next";
     if (ds4_engine_is_glm53(engine)) return "glm-5.3-flash";
     if (ds4_engine_is_glm_dsa(engine)) return "glm-5.2";
@@ -1230,7 +1233,8 @@ static const char *server_model_id_from_engine(ds4_engine *engine) {
 
 static bool server_model_alias_known(const char *id) {
     return id &&
-           (!strcmp(id, "deepseek-v4-flash") ||
+           (!strcmp(id, "amazon-ergo") ||
+            !strcmp(id, "deepseek-v4-flash") ||
             !strcmp(id, "deepseek-v4.1-flash") ||
             !strcmp(id, "qwen3.8-flash-next") ||
             !strcmp(id, "qwen3.8-flash-next-chat") ||
@@ -3072,6 +3076,21 @@ static void append_tool_calls_text_for_syntax(buf *b,
                                               server_model_syntax syntax,
                                               const tool_calls *calls,
                                               const tool_schema_orders *tool_orders) {
+    if (syntax == SERVER_MODEL_SYNTAX_ERGO) {
+        if (calls && calls->raw_tool_text) {
+            buf_puts(b, calls->raw_tool_text);
+            return;
+        }
+        for (int i = 0; calls && i < calls->len; i++) {
+            const tool_call *tc = &calls->v[i];
+            buf_puts(b, "<ctrl3>{\"name\":");
+            json_escape(b, tc->name);
+            buf_puts(b, ",\"arguments\":");
+            buf_puts(b, tc->arguments && tc->arguments[0] ? tc->arguments : "{}");
+            buf_puts(b, "}<ctrl4>");
+        }
+        return;
+    }
     if (syntax == SERVER_MODEL_SYNTAX_GLM) {
         append_glm_tool_calls_text(b, calls, tool_orders);
     } else if (syntax == SERVER_MODEL_SYNTAX_QWEN) {
@@ -3629,11 +3648,139 @@ static char *render_qwen_chat_prompt_text(const chat_msgs *msgs,
     return buf_take(&out);
 }
 
+/* The published Ergo template fills missing schema root defaults and keeps the
+ * key order inside parameters. It wraps every assistant turn, including a
+ * non-thinking answer, in an explicit reasoning block. */
+static void append_ergo_tools(buf *out, const char *schemas) {
+    if (!schemas || !*schemas) return;
+    buf_puts(out, "\nThe tool definition is:\n\n```json\n[");
+    bool wrote = false;
+    const char *p = schemas;
+    json_ws(&p);
+    while (*p) {
+        char *raw = NULL;
+        json_args fn = {0}, params = {0};
+        if (!json_raw_value(&p, &raw)) break;
+        bool valid = json_args_parse(raw, &fn);
+        free(raw);
+        int name = json_args_find_unused(&fn, "name");
+        int desc = json_args_find_unused(&fn, "description");
+        int parameters = json_args_find_unused(&fn, "parameters");
+        if (valid && name >= 0 && fn.v[name].is_string) {
+            if (parameters >= 0) (void)json_args_parse(fn.v[parameters].value, &params);
+            if (wrote) buf_putc(out, ',');
+            buf_puts(out, "{\"type\":\"function\",\"function\":{\"name\":");
+            json_escape(out, fn.v[name].value);
+            buf_puts(out, ",\"description\":");
+            json_escape(out, desc >= 0 && fn.v[desc].is_string ? fn.v[desc].value : "");
+            buf_puts(out, ",\"parameters\":{");
+            const int type = json_args_find_unused(&params, "type");
+            bool need_props = json_args_find_unused(&params, "properties") < 0;
+            if (type < 0) {
+                buf_puts(out, "\"type\":\"object\"");
+                if (need_props) buf_puts(out, ",\"properties\":{}");
+            }
+            for (int j = 0; j < params.len; j++) {
+                if (j || type < 0) buf_putc(out, ',');
+                append_json_arg_pair(out, &params.v[j]);
+                if (j == type && need_props) buf_puts(out, ",\"properties\":{}");
+            }
+            buf_puts(out, "}}}");
+            wrote = true;
+        }
+        json_args_free(&params);
+        json_args_free(&fn);
+        json_ws(&p);
+    }
+    buf_puts(out, "]\n```");
+}
+
+/* Match results to calls because the rendered CodeExecutor turns carry no IDs. */
+static int append_ergo_results(buf *out, const chat_msgs *msgs, int start,
+                               const tool_calls *calls, const stop_list *ids) {
+    int end = start;
+    while (end < msgs->len && chat_msg_is_glm_tool_result(&msgs->v[end])) end++;
+    int n = end - start;
+    if (!n) return end;
+    int count = calls ? calls->len : ids ? ids->len : 0;
+    ds41_tool_result_order *results = xmalloc((size_t)n * sizeof(*results));
+    for (int i = 0; i < n; i++) {
+        const chat_msg *r = &msgs->v[start+i];
+        int rank = 0;
+        for (; rank < count; rank++) {
+            const char *id = calls ? calls->v[rank].id : ids->v[rank];
+            if (r->tool_call_id && id && !strcmp(r->tool_call_id, id)) break;
+        }
+        results[i] = (ds41_tool_result_order){.msg=r, .position=(size_t)i, .order=(size_t)rank};
+    }
+    qsort(results, n, sizeof(*results), ds41_compare_tool_results);
+    for (int i = 0; i < n; i++) {
+        buf_puts(out, "\nCodeExecutor<ctrl0>");
+        buf_puts(out, results[i].msg->content ? results[i].msg->content : "");
+        buf_puts(out, "<ctrl100>");
+    }
+    free(results);
+    return end;
+}
+
+static char *render_ergo_chat(const chat_msgs *msgs, int start, const char *schemas,
+                              ds4_think_mode mode, bool tail, const stop_list *ids) {
+    chat_msgs fragments = {0};
+    chat_msgs views = ds41_message_views(msgs, &fragments, &start);
+    buf out = {0};
+    if (tail) {
+        buf_puts(&out, "<ctrl100>");
+        const tool_calls *calls = start && !strcmp(views.v[start-1].role, "assistant")
+                                ? &views.v[start-1].calls : NULL;
+        start = append_ergo_results(&out, &views, start, calls, ids);
+    }
+    bool system = false;
+    for (int i = 0; i < views.len; i++) system |= role_is_system(views.v[i].role);
+    if (!tail && !system) {
+        buf_puts(&out, "System<ctrl0>");
+        buf_puts(&out, ds4_ergo_default_system);
+        append_ergo_tools(&out, schemas);
+        schemas = NULL;
+        buf_puts(&out, "<ctrl100>");
+    }
+    /* Ergo's tool results have no wire IDs. Order the consecutive results
+     * following an assistant by its calls, appending unmatched IDs last. */
+    for (int i = start; i < views.len; i++) {
+        const chat_msg *m = &views.v[i];
+        if (out.len) buf_putc(&out, '\n');
+        bool assistant = !strcmp(m->role, "assistant");
+        const char *label = role_is_system(m->role) ? "System" : assistant ? "Assistant" :
+                            !strcmp(m->role, "user") ? "User" : "CodeExecutor";
+        buf_puts(&out, label);
+        buf_puts(&out, "<ctrl0>");
+        if (assistant) {
+            buf_puts(&out, "<ctrl1>");
+            buf_puts(&out, m->reasoning ? m->reasoning : "");
+            buf_puts(&out, "<ctrl2>");
+        }
+        buf_puts(&out, m->content ? m->content : "");
+        if (role_is_system(m->role)) {
+            append_ergo_tools(&out, schemas);
+            schemas = NULL;
+        }
+        if (assistant) append_tool_calls_text_for_syntax(&out, SERVER_MODEL_SYNTAX_ERGO, &m->calls, NULL);
+        buf_puts(&out, "<ctrl100>");
+        if (assistant && m->calls.len)
+            i = append_ergo_results(&out, &views, i+1, &m->calls, NULL) - 1;
+    }
+    buf_puts(&out, "\nAssistant<ctrl0><ctrl1>");
+    if (!ds4_think_mode_enabled(mode)) buf_puts(&out, "<ctrl2>");
+    free(views.v);
+    chat_msgs_free(&fragments);
+    return buf_take(&out);
+}
+
 static char *render_chat_prompt_text_for_syntax(server_model_syntax syntax,
                                                 const chat_msgs *msgs,
                                                 const char *tool_schemas,
                                                 const tool_schema_orders *tool_orders,
                                                 ds4_think_mode think_mode) {
+    if (syntax == SERVER_MODEL_SYNTAX_ERGO) return render_ergo_chat(msgs, 0, tool_schemas, think_mode, false, NULL);
     if (syntax == SERVER_MODEL_SYNTAX_GLM) {
         return render_glm_chat_prompt_text(msgs, tool_schemas,
                                            tool_orders, think_mode);
@@ -3864,6 +4011,7 @@ static char *render_live_tool_tail_for_syntax(server_model_syntax syntax,
                                               const chat_msgs *msgs, int start,
                                               const tool_schema_orders *tool_orders,
                                               ds4_think_mode think_mode) {
+    if (syntax == SERVER_MODEL_SYNTAX_ERGO) return render_ergo_chat(msgs, start, NULL, think_mode, true, NULL);
     if (syntax == SERVER_MODEL_SYNTAX_GLM) {
         return render_glm_live_tool_tail(msgs, start, tool_orders, think_mode);
     }
@@ -3885,13 +4033,15 @@ static DS4_SERVER_MAYBE_UNUSED char *render_live_tool_tail(
 static char *render_request_live_tool_tail(server *s, const request *r,
                                            const chat_msgs *msgs, int start,
                                            const stop_list *ids) {
-    if (r->model_syntax != SERVER_MODEL_SYNTAX_DEEPSEEK41)
+    if (r->model_syntax != SERVER_MODEL_SYNTAX_DEEPSEEK41 && r->model_syntax != SERVER_MODEL_SYNTAX_ERGO)
         return render_live_tool_tail_for_syntax(r->model_syntax, msgs, start,
                                                  &r->tool_orders, r->think_mode);
     /* Output-only requests omit the assistant message which declares order.
      * Copy the remembered order under its mutex, never borrow mutable IDs. */
     stop_list order = live_tool_call_order(s, r->api, ids);
-    char *text = render_deepseek41_chat_ordered(msgs, start, NULL, r->think_mode, true, &order);
+    char *text = r->model_syntax == SERVER_MODEL_SYNTAX_ERGO ?
+                 render_ergo_chat(msgs, start, NULL, r->think_mode, true, &order) :
+                 render_deepseek41_chat_ordered(msgs, start, NULL, r->think_mode, true, &order);
     id_list_free(&order);
     return text;
 }
@@ -5795,34 +5945,6 @@ static bool send_all(int fd, const void *p, size_t n) {
     return true;
 }
 
-static void json_escape(buf *b, const char *s) {
-    buf_putc(b, '"');
-    for (; *s; s++) {
-        unsigned char c = (unsigned char)*s;
-        if (c == '"' || c == '\\') {
-            buf_putc(b, '\\');
-            buf_putc(b, (char)c);
-        } else if (c == '\n') {
-            buf_puts(b, "\\n");
-        } else if (c == '\r') {
-            buf_puts(b, "\\r");
-        } else if (c == '\t') {
-            buf_puts(b, "\\t");
-        } else if (c < 0x20) {
-            buf_printf(b, "\\u%04x", (unsigned)c);
-        } else {
-            buf_putc(b, (char)c);
-        }
-    }
-    buf_putc(b, '"');
-}
-
-static void json_escape_n(buf *b, const char *s, size_t n) {
-    char *tmp = xstrndup(s ? s : "", n);
-    json_escape(b, tmp);
-    free(tmp);
-}
-
 static void json_escape_fragment_n(buf *b, const char *s, size_t n) {
     for (size_t i = 0; i < n; i++) {
         unsigned char c = (unsigned char)s[i];
@@ -5837,10 +5959,34 @@ static void json_escape_fragment_n(buf *b, const char *s, size_t n) {
             buf_puts(b, "\\t");
         } else if (c < 0x20) {
             buf_printf(b, "\\u%04x", (unsigned)c);
+        } else if (c >= 0x80) {
+            /* A byte-fallback token can be invalid even after the next token
+             * arrives. Keep valid Unicode and replace each malformed subpart. */
+            size_t need = (size_t)utf8_expected_len(c), used = 1;
+            while (used < need && i + used < n) {
+                unsigned char v = (unsigned char)s[i + used];
+                if ((v & 0xc0) != 0x80 ||
+                    (used == 1 && ((c == 0xe0 && v < 0xa0) || (c == 0xed && v >= 0xa0) ||
+                                   (c == 0xf0 && v < 0x90) || (c == 0xf4 && v >= 0x90)))) break;
+                used++;
+            }
+            if (need > 1 && used == need) buf_append(b, s + i, used);
+            else utf8_put(b, 0xfffd);
+            i += used - 1;
         } else {
             buf_putc(b, (char)c);
         }
     }
+}
+
+static void json_escape_n(buf *b, const char *s, size_t n) {
+    buf_putc(b, '"');
+    if (s) json_escape_fragment_n(b, s, n);
+    buf_putc(b, '"');
+}
+
+static void json_escape(buf *b, const char *s) {
+    json_escape_n(b, s, strlen(s));
 }
 
 #define DS4_DSML "｜DSML｜"
@@ -5886,6 +6032,18 @@ static const char *find_any_tool_end(const char *s) {
         if (candidates[i] && (!best || candidates[i] < best)) best = candidates[i];
     }
     return best;
+}
+
+static const char *syntax_think_open(server_model_syntax syntax) {
+    return syntax == SERVER_MODEL_SYNTAX_ERGO ? "<ctrl1>" : "<think>";
+}
+
+static const char *syntax_think_close(server_model_syntax syntax) {
+    return syntax == SERVER_MODEL_SYNTAX_ERGO ? "<ctrl2>" : "</think>";
+}
+
+static const char *syntax_tool_start(server_model_syntax syntax, const char *text) {
+    return syntax == SERVER_MODEL_SYNTAX_ERGO ? strstr(text, "<ctrl3>") : find_any_tool_start(text);
 }
 
 static size_t trim_tool_separator_ws(const char *raw, size_t start, size_t limit) {
@@ -6690,12 +6848,53 @@ static bool parse_qwen_generated_message_ex(const char *text,
     return true;
 }
 
+static bool parse_ergo_generated(const char *text, bool thinking, char **content, char **reasoning,
+                                 tool_calls *calls) {
+    const char *body = text ? text : "";
+    if (!strncmp(body, "<ctrl1>", 7)) { body += 7; thinking = true; }
+    *reasoning = NULL;
+    if (thinking) {
+        const char *end = strstr(body, "<ctrl2>");
+        *reasoning = end ? xstrndup(body, (size_t)(end - body)) : xstrdup(body);
+        if (!end) { *content = xstrdup(""); return true; }
+        body = end + 7;
+    }
+    const char *start = strstr(body, "<ctrl3>");
+    *content = start ? xstrndup(body, (size_t)(start - body)) : xstrdup(body);
+    if (!start) return true;
+    const char *p = start;
+    while (*p) {
+        if (strncmp(p, "<ctrl3>", 7)) return false;
+        p += 7;
+        tool_call tc = {0};
+        const char *object = p;
+        if (!json_skip_value(&p) || !parse_function_call(&object, &tc) || object != p ||
+            !tc.name || !tc.name[0] || !tc.arguments) {
+            tool_call_free(&tc);
+            return false;
+        }
+        const char *args = skip_ascii_ws(tc.arguments);
+        if (*args != '{' || !json_skip_value(&args) || *skip_ascii_ws(args)) {
+            tool_call_free(&tc);
+            return false;
+        }
+        p = skip_ascii_ws(p);
+        if (strncmp(p, "<ctrl4>", 7)) { tool_call_free(&tc); return false; }
+        tool_calls_push(calls, tc);
+        p = skip_ascii_ws(p + 7);
+    }
+    calls->raw_tool_text = xstrdup(start);
+    return true;
+}
+
 static bool parse_generated_message_ex_for_syntax(server_model_syntax syntax,
                                                   const char *text,
                                                   bool require_thinking_closed,
                                                   char **content_out,
                                                   char **reasoning_out,
                                                   tool_calls *calls) {
+    if (syntax == SERVER_MODEL_SYNTAX_ERGO)
+        return parse_ergo_generated(text, require_thinking_closed, content_out, reasoning_out, calls);
     if (syntax == SERVER_MODEL_SYNTAX_GLM) {
         return parse_glm_generated_message_ex(text, require_thinking_closed,
                                               content_out, reasoning_out,
@@ -7211,7 +7410,7 @@ typedef struct {
 
 static bool stream_needs_second_reasoning_guard(const request *r) {
     return ds4_think_mode_enabled(r->think_mode) && r->has_tools &&
-           r->model_syntax != SERVER_MODEL_SYNTAX_QWEN;
+           r->model_syntax != SERVER_MODEL_SYNTAX_QWEN && r->model_syntax != SERVER_MODEL_SYNTAX_ERGO;
 }
 
 static void openai_stream_start(const request *r, openai_stream *st) {
@@ -7267,7 +7466,7 @@ static const char *openai_tool_stream_id(server *s, openai_tool_stream *ts,
     return ts->ids[index];
 }
 
-static size_t text_stream_safe_limit(const char *raw, size_t start,
+static size_t text_stream_safe_limit(server_model_syntax syntax, const char *raw, size_t start,
                                      size_t raw_len, bool has_tools,
                                      bool final);
 
@@ -7602,6 +7801,31 @@ static void dsml_decode_tracker_init(dsml_decode_tracker *dt) {
     dt->decode = DSML_DECODE_OUTSIDE;
 }
 
+/* Each Ergo call is a JSON object in its own pair of control tokens. Quoted
+ * markers in argument strings are data. More calls can follow the close. */
+static void ergo_track_call(dsml_decode_tracker *dt, const char *raw, size_t len) {
+    static const dsml_syntax tags = {.tool_calls_start = "<ctrl3>", .tool_calls_end = "<ctrl4>"};
+    while (dt->pos < len) {
+        bool payload = dt->mode == DSML_TRACK_JSON_PARAM;
+        const char *tag = payload ? tags.tool_calls_end : tags.tool_calls_start;
+        if (!dt->json_in_string && raw_partial_lit(raw, len, dt->pos, tag)) return;
+        if (!dt->json_in_string && raw_full_lit(raw, len, dt->pos, tag)) {
+            dt->syn = &tags;
+            dt->mode = payload ? DSML_TRACK_DONE : DSML_TRACK_JSON_PARAM;
+            dt->decode = payload ? DSML_DECODE_OUTSIDE : DSML_DECODE_JSON_STRUCTURAL;
+            dt->pos += strlen(tag);
+            continue;
+        }
+        char c = raw[dt->pos++];
+        if (payload) {
+            if (dt->json_escaped) dt->json_escaped = false;
+            else if (dt->json_in_string && c == '\\') dt->json_escaped = true;
+            else if (c == '"') dt->json_in_string = !dt->json_in_string;
+            dt->decode = dt->json_in_string ? DSML_DECODE_JSON_STRING : DSML_DECODE_JSON_STRUCTURAL;
+        }
+    }
+}
+
 /* Track where generation is inside a DSML tool call.  This is intentionally a
  * forgiving recognizer, not a validator: malformed DSML still gets parsed later
  * by the normal tool-call parser.  Here we only need enough state to decide
@@ -7610,6 +7834,10 @@ static void dsml_decode_tracker_update(dsml_decode_tracker *dt,
                                        const char *raw, size_t raw_len) {
     if (!dt || !raw) return;
 
+    if (dt->model_syntax == SERVER_MODEL_SYNTAX_ERGO) {
+        ergo_track_call(dt, raw, raw_len);
+        return;
+    }
     for (;;) {
         if (dt->mode == DSML_TRACK_DONE) {
             dt->decode = DSML_DECODE_OUTSIDE;
@@ -7775,6 +8003,11 @@ structural:
 static void observe_tool_markers(const dsml_decode_tracker *tracker,
                                  const char *scan, bool *saw_start,
                                  bool *saw_end, bool *orphan_end) {
+    if (tracker->model_syntax == SERVER_MODEL_SYNTAX_ERGO) {
+        *saw_start = tracker->syn != NULL;
+        *saw_end = tracker->mode == DSML_TRACK_DONE;
+        return;
+    }
     if (tracker->syn) *saw_start = true;
     if (tracker->mode == DSML_TRACK_DONE) *saw_end = true;
     else if (!*saw_start && scan && find_any_tool_end(scan) && orphan_end)
@@ -8040,7 +8273,7 @@ static bool openai_sse_stream_update(int fd, server *s, const request *r, const 
 
     if (st->mode == OPENAI_STREAM_THINKING) {
         if (!st->checked_think_prefix) {
-            const char *open = "<think>";
+            const char *open = syntax_think_open(r->model_syntax);
             const size_t open_len = strlen(open);
             if (raw_len < open_len && !strncmp(raw, open, raw_len) && !final) {
                 return true;
@@ -8051,10 +8284,10 @@ static bool openai_sse_stream_update(int fd, server *s, const request *r, const 
             st->checked_think_prefix = true;
         }
 
-        const char *close = strstr(raw + st->emit_pos, "</think>");
+        const char *close = strstr(raw + st->emit_pos, syntax_think_close(r->model_syntax));
         const char *tool = r->has_tools ?
-            find_any_tool_start(raw + st->emit_pos) : NULL;
-        const bool tool_before_close = tool && (!close || tool < close);
+            syntax_tool_start(r->model_syntax, raw + st->emit_pos) : NULL;
+        const bool tool_before_close = r->model_syntax != SERVER_MODEL_SYNTAX_ERGO && tool && (!close || tool < close);
         const bool complete_tool =
             tool_before_close && find_any_tool_end(tool) != NULL;
         size_t limit;
@@ -8066,7 +8299,7 @@ static bool openai_sse_stream_update(int fd, server *s, const request *r, const 
         } else if (final) {
             limit = raw_len;
         } else {
-            const size_t hold = strlen("</think>") - 1;
+            const size_t hold = strlen(syntax_think_close(r->model_syntax)) - 1;
             limit = raw_len > hold ? raw_len - hold : st->emit_pos;
             limit = utf8_stream_safe_len(raw, st->emit_pos, limit, false);
         }
@@ -8088,7 +8321,7 @@ static bool openai_sse_stream_update(int fd, server *s, const request *r, const 
         }
 
         if (close) {
-            st->emit_pos = (size_t)(close - raw) + strlen("</think>");
+            st->emit_pos = (size_t)(close - raw) + strlen(syntax_think_close(r->model_syntax));
             st->mode = OPENAI_STREAM_TEXT;
         } else if (final) {
             st->mode = OPENAI_STREAM_SUPPRESS;
@@ -8100,9 +8333,9 @@ static bool openai_sse_stream_update(int fd, server *s, const request *r, const 
 
     if (st->mode == OPENAI_STREAM_TEXT) {
         if (st->guard_second_reasoning) {
-            const char *close = strstr(raw + st->emit_pos, "</think>");
+            const char *close = strstr(raw + st->emit_pos, syntax_think_close(r->model_syntax));
             const char *tool = r->has_tools ?
-                find_any_tool_start(raw + st->emit_pos) : NULL;
+                syntax_tool_start(r->model_syntax, raw + st->emit_pos) : NULL;
             if (close && (!tool || close < tool)) {
                 const size_t limit = (size_t)(close - raw);
                 if (limit > st->emit_pos &&
@@ -8110,7 +8343,7 @@ static bool openai_sse_stream_update(int fd, server *s, const request *r, const 
                                       raw + st->emit_pos,
                                       limit - st->emit_pos)) return false;
                 if (limit > st->emit_pos) st->sent_reasoning = true;
-                st->emit_pos = limit + strlen("</think>");
+                st->emit_pos = limit + strlen(syntax_think_close(r->model_syntax));
                 st->guard_second_reasoning = false;
             } else if (!tool && !final) {
                 return true;
@@ -8119,8 +8352,8 @@ static bool openai_sse_stream_update(int fd, server *s, const request *r, const 
             }
         }
 
-        const char *tool = r->has_tools ? find_any_tool_start(raw + st->emit_pos) : NULL;
-        size_t limit = text_stream_safe_limit(raw, st->emit_pos, raw_len,
+        const char *tool = r->has_tools ? syntax_tool_start(r->model_syntax, raw + st->emit_pos) : NULL;
+        size_t limit = text_stream_safe_limit(r->model_syntax, raw, st->emit_pos, raw_len,
                                               r->has_tools, final);
 
         if (limit > st->emit_pos) {
@@ -8773,7 +9006,7 @@ static bool responses_sse_stream_update(int fd, const request *r,
              * regular output_text because the model was already inside the
              * think block when it produced its first token. The actual
              * mode change to TEXT happens only when `</think>` is observed. */
-            const char *open = "<think>";
+            const char *open = syntax_think_open(r->model_syntax);
             const size_t open_len = strlen(open);
             if (raw_len < open_len && !strncmp(raw, open, raw_len) && !final) {
                 return true;
@@ -8784,10 +9017,10 @@ static bool responses_sse_stream_update(int fd, const request *r,
             st->checked_think_prefix = true;
         }
 
-        const char *close = strstr(raw + st->emit_pos, "</think>");
+        const char *close = strstr(raw + st->emit_pos, syntax_think_close(r->model_syntax));
         const char *tool = r->has_tools ?
-            find_any_tool_start(raw + st->emit_pos) : NULL;
-        const bool tool_before_close = tool && (!close || tool < close);
+            syntax_tool_start(r->model_syntax, raw + st->emit_pos) : NULL;
+        const bool tool_before_close = r->model_syntax != SERVER_MODEL_SYNTAX_ERGO && tool && (!close || tool < close);
         const bool complete_tool =
             tool_before_close && find_any_tool_end(tool) != NULL;
         size_t limit;
@@ -8799,7 +9032,7 @@ static bool responses_sse_stream_update(int fd, const request *r,
         } else if (final) {
             limit = raw_len;
         } else {
-            const size_t hold = strlen("</think>") - 1;
+            const size_t hold = strlen(syntax_think_close(r->model_syntax)) - 1;
             limit = raw_len > hold ? raw_len - hold : st->emit_pos;
             limit = utf8_stream_safe_len(raw, st->emit_pos, limit, false);
         }
@@ -8833,7 +9066,7 @@ static bool responses_sse_stream_update(int fd, const request *r,
         }
 
         if (close) {
-            st->emit_pos = (size_t)(close - raw) + strlen("</think>");
+            st->emit_pos = (size_t)(close - raw) + strlen(syntax_think_close(r->model_syntax));
             st->mode = RESP_STREAM_TEXT;
             st->reasoning_closed_naturally = true;
         } else if (final) {
@@ -8845,8 +9078,8 @@ static bool responses_sse_stream_update(int fd, const request *r,
     }
 
     if (st->mode == RESP_STREAM_TEXT) {
-        const char *tool = r->has_tools ? find_any_tool_start(raw + st->emit_pos) : NULL;
-        size_t limit = text_stream_safe_limit(raw, st->emit_pos, raw_len,
+        const char *tool = r->has_tools ? syntax_tool_start(r->model_syntax, raw + st->emit_pos) : NULL;
+        size_t limit = text_stream_safe_limit(r->model_syntax, raw, st->emit_pos, raw_len,
                                               r->has_tools, final);
 
         if (limit > st->emit_pos) {
@@ -9618,12 +9851,22 @@ static bool anthropic_tool_stream_update(int fd, server *s, const char *id,
     return true;
 }
 
-static size_t text_stream_safe_limit(const char *raw, size_t start,
+static size_t text_stream_safe_limit(server_model_syntax syntax, const char *raw, size_t start,
                                      size_t raw_len, bool has_tools,
                                      bool final) {
     if (raw_len <= start) return raw_len;
 
     size_t limit = raw_len;
+    if (has_tools && syntax == SERVER_MODEL_SYNTAX_ERGO) {
+        const char *tag = "<ctrl3>";
+        const char *tool = strstr(raw + start, tag);
+        if (tool) limit = (size_t)(tool - raw);
+        else if (!final) {
+            for (size_t n = 1; n < strlen(tag) && n <= raw_len - start; n++)
+                if (!memcmp(raw + raw_len - n, tag, n)) limit = raw_len - n;
+        }
+        return utf8_stream_safe_len(raw, start, limit, final);
+    }
     if (has_tools) {
         const char *tool = find_any_tool_start(raw + start);
         if (tool) {
@@ -9667,7 +9910,7 @@ static bool anthropic_sse_stream_update(int fd, server *s, const request *r, con
 
     if (st->mode == ANTH_STREAM_THINKING) {
         if (!st->checked_think_prefix) {
-            const char *open = "<think>";
+            const char *open = syntax_think_open(r->model_syntax);
             const size_t open_len = strlen(open);
             if (raw_len < open_len && !strncmp(raw, open, raw_len) && !final) {
                 return true;
@@ -9678,10 +9921,10 @@ static bool anthropic_sse_stream_update(int fd, server *s, const request *r, con
             st->checked_think_prefix = true;
         }
 
-        const char *close = strstr(raw + st->emit_pos, "</think>");
+        const char *close = strstr(raw + st->emit_pos, syntax_think_close(r->model_syntax));
         const char *tool = r->has_tools ?
-            find_any_tool_start(raw + st->emit_pos) : NULL;
-        const bool tool_before_close = tool && (!close || tool < close);
+            syntax_tool_start(r->model_syntax, raw + st->emit_pos) : NULL;
+        const bool tool_before_close = r->model_syntax != SERVER_MODEL_SYNTAX_ERGO && tool && (!close || tool < close);
         const bool complete_tool =
             tool_before_close && find_any_tool_end(tool) != NULL;
         size_t limit;
@@ -9693,7 +9936,7 @@ static bool anthropic_sse_stream_update(int fd, server *s, const request *r, con
         } else if (final) {
             limit = raw_len;
         } else {
-            const size_t hold = strlen("</think>") - 1;
+            const size_t hold = strlen(syntax_think_close(r->model_syntax)) - 1;
             limit = raw_len > hold ? raw_len - hold : st->emit_pos;
             limit = utf8_stream_safe_len(raw, st->emit_pos, limit, false);
         }
@@ -9719,7 +9962,7 @@ static bool anthropic_sse_stream_update(int fd, server *s, const request *r, con
         if (close || final) {
             if (!anthropic_sse_close_block_live(fd, id, st)) return false;
             if (close) {
-                st->emit_pos = (size_t)(close - raw) + strlen("</think>");
+                st->emit_pos = (size_t)(close - raw) + strlen(syntax_think_close(r->model_syntax));
                 st->mode = ANTH_STREAM_TEXT;
             } else {
                 st->mode = ANTH_STREAM_SUPPRESS;
@@ -9732,9 +9975,9 @@ static bool anthropic_sse_stream_update(int fd, server *s, const request *r, con
 
     if (st->mode == ANTH_STREAM_TEXT) {
         if (st->guard_second_reasoning) {
-            const char *close = strstr(raw + st->emit_pos, "</think>");
+            const char *close = strstr(raw + st->emit_pos, syntax_think_close(r->model_syntax));
             const char *tool = r->has_tools ?
-                find_any_tool_start(raw + st->emit_pos) : NULL;
+                syntax_tool_start(r->model_syntax, raw + st->emit_pos) : NULL;
             if (close && (!tool || close < tool)) {
                 const size_t limit = (size_t)(close - raw);
                 if (limit > st->emit_pos) {
@@ -9745,7 +9988,7 @@ static bool anthropic_sse_stream_update(int fd, server *s, const request *r, con
                     st->sent_thinking = true;
                 }
                 if (!anthropic_sse_close_block_live(fd, id, st)) return false;
-                st->emit_pos = limit + strlen("</think>");
+                st->emit_pos = limit + strlen(syntax_think_close(r->model_syntax));
                 st->guard_second_reasoning = false;
             } else if (!tool && !final) {
                 return true;
@@ -9754,8 +9997,8 @@ static bool anthropic_sse_stream_update(int fd, server *s, const request *r, con
             }
         }
 
-        const char *tool = r->has_tools ? find_any_tool_start(raw + st->emit_pos) : NULL;
-        size_t limit = text_stream_safe_limit(raw, st->emit_pos, raw_len,
+        const char *tool = r->has_tools ? syntax_tool_start(r->model_syntax, raw + st->emit_pos) : NULL;
+        size_t limit = text_stream_safe_limit(r->model_syntax, raw, st->emit_pos, raw_len,
                                               r->has_tools, final);
 
         if (limit > st->emit_pos) {
@@ -12194,7 +12437,8 @@ static void log_decode_progress(req_kind kind, int prompt_tokens, int completion
 
 typedef struct {
     bool inside;
-    char tail[8]; /* Long enough for "</think>". */
+    server_model_syntax syntax;
+    char tail[8]; /* Longest reasoning delimiter. */
     int tail_len;
 } thinking_state;
 
@@ -12211,13 +12455,13 @@ static void thinking_state_feed(thinking_state *st, const char *p, size_t len) {
             st->tail_len--;
         }
         st->tail[st->tail_len++] = p[i];
-        if (thinking_tail_ends_with(st, "<think>")) st->inside = true;
-        else if (thinking_tail_ends_with(st, "</think>")) st->inside = false;
+        if (thinking_tail_ends_with(st, syntax_think_open(st->syntax))) st->inside = true;
+        else if (thinking_tail_ends_with(st, syntax_think_close(st->syntax))) st->inside = false;
     }
 }
 
 static thinking_state thinking_state_from_prompt(const request *r) {
-    thinking_state st = {0};
+    thinking_state st = {.syntax = r ? r->model_syntax : SERVER_MODEL_SYNTAX_DEEPSEEK};
     if (r && r->prompt_text) {
         thinking_state_feed(&st, r->prompt_text, strlen(r->prompt_text));
     } else if (r && ds4_think_mode_enabled(r->think_mode)) {
@@ -12232,7 +12476,7 @@ static thinking_state thinking_state_from_prompt(const request *r) {
 static bool complete_tool_call_inside_thinking(server_model_syntax syntax,
                                                const char *text, size_t len,
                                                size_t *scan_from) {
-    if (!text || !scan_from) return false;
+    if (!text || !scan_from || syntax == SERVER_MODEL_SYNTAX_ERGO) return false;
     if (*scan_from > len) *scan_from = len;
     const char *start = find_any_tool_start(text + *scan_from);
     if (!start) {
@@ -12367,6 +12611,15 @@ static char *build_invalid_qwen_tool_error_suffix(const request *r,
 static char *build_invalid_tool_call_error_suffix(const request *r,
                                                   const thinking_state *thinking,
                                                   const char *detail) {
+    if (r && r->model_syntax == SERVER_MODEL_SYNTAX_ERGO) {
+        buf suffix = {0};
+        if (thinking && thinking->inside) buf_puts(&suffix, "<ctrl2>");
+        buf_puts(&suffix, "<ctrl100>\nCodeExecutor<ctrl0>The tool call was malformed. ");
+        buf_puts(&suffix, "Emit a JSON object with name and arguments between <ctrl3> and <ctrl4>.");
+        buf_puts(&suffix, "<ctrl100>\nAssistant<ctrl0><ctrl1>");
+        if (!ds4_think_mode_enabled(r->think_mode)) buf_puts(&suffix, "<ctrl2>");
+        return buf_take(&suffix);
+    }
     if (r && r->model_syntax == SERVER_MODEL_SYNTAX_GLM) {
         return build_invalid_glm_tool_error_suffix(r, thinking, detail);
     }
@@ -12829,13 +13082,13 @@ static char *build_tool_checkpoint_suffix(const request *r, const char *content,
     buf suffix = {0};
     if (r && ds4_think_mode_enabled(r->think_mode)) {
         buf_puts(&suffix, reasoning ? reasoning : "");
-        buf_puts(&suffix, "</think>");
+        buf_puts(&suffix, syntax_think_close(syntax));
     }
     buf_puts(&suffix, content ? content : "");
     append_tool_calls_text_for_syntax(&suffix, syntax, calls,
                                       r ? &r->tool_orders : NULL);
     if (syntax != SERVER_MODEL_SYNTAX_GLM) {
-        buf_puts(&suffix, "<｜end▁of▁sentence｜>");
+        buf_puts(&suffix, syntax == SERVER_MODEL_SYNTAX_ERGO ? "<ctrl100>" : "<｜end▁of▁sentence｜>");
     }
     return buf_take(&suffix);
 }
@@ -12863,13 +13116,13 @@ static char *build_responses_visible_assistant_suffix(const request *r,
         if (r->reasoning_summary_emit && calls && calls->len > 0) {
             buf_puts(&suffix, reasoning ? reasoning : "");
         }
-        buf_puts(&suffix, "</think>");
+        buf_puts(&suffix, syntax_think_close(syntax));
     }
     buf_puts(&suffix, content ? content : "");
     append_tool_calls_text_for_syntax(&suffix, syntax, calls,
                                       r ? &r->tool_orders : NULL);
     if (syntax != SERVER_MODEL_SYNTAX_GLM) {
-        buf_puts(&suffix, "<｜end▁of▁sentence｜>");
+        buf_puts(&suffix, syntax == SERVER_MODEL_SYNTAX_ERGO ? "<ctrl100>" : "<｜end▁of▁sentence｜>");
     }
     return buf_take(&suffix);
 }
@@ -12906,7 +13159,7 @@ static char *build_thinking_visible_text(const request *r,
         buf_puts(&visible, "<|im_end|>\n");
         return buf_take(&visible);
     }
-    const char *think_tag = "<think>";
+    const char *think_tag = syntax_think_open(r->model_syntax);
     size_t tag_len = strlen(think_tag);
     if (pt_len < tag_len ||
         memcmp(r->prompt_text + pt_len - tag_len, think_tag, tag_len) != 0) {
@@ -12915,6 +13168,12 @@ static char *build_thinking_visible_text(const request *r,
 
     buf visible = {0};
     buf_append(&visible, r->prompt_text, pt_len - tag_len);
+    if (r->model_syntax == SERVER_MODEL_SYNTAX_ERGO) {
+        buf_puts(&visible, "<ctrl1><ctrl2>");
+        buf_puts(&visible, content ? content : "");
+        buf_puts(&visible, "<ctrl100>");
+        return buf_take(&visible);
+    }
     if (r->model_syntax == SERVER_MODEL_SYNTAX_GLM) {
         buf_puts(&visible, "<think></think>");
         append_trimmed_text(&visible, content);
@@ -14088,8 +14347,8 @@ decode_again:
                     dsml_tracker.pos = text.len;
                 } else {
                     if (was_thinking) {
-                        const char *end = find_last_substr(text.ptr, "</think>");
-                        dsml_tracker.pos = end ? (size_t)(end + 8 - text.ptr) : text.len;
+                        const char *end = find_last_substr(text.ptr, syntax_think_close(j->req.model_syntax));
+                        dsml_tracker.pos = end ? (size_t)(end + strlen(syntax_think_close(j->req.model_syntax)) - text.ptr) : text.len;
                     }
                     dsml_decode_tracker_update(&dsml_tracker, text.ptr, text.len);
                 }
@@ -14185,8 +14444,8 @@ decode_again:
                     tool_scan_from = text.len;
                 } else {
                     if (tool_scan_waiting_for_think_close) {
-                        const char *think_end = find_last_substr(text.ptr, "</think>");
-                        tool_scan_from = think_end ? (size_t)((think_end + 8) - text.ptr) : text.len;
+                        const char *think_end = find_last_substr(text.ptr, syntax_think_close(j->req.model_syntax));
+                        tool_scan_from = think_end ? (size_t)(think_end + strlen(syntax_think_close(j->req.model_syntax)) - text.ptr) : text.len;
                         if (tool_scan_from > text.len) tool_scan_from = text.len;
                         tool_scan_waiting_for_think_close = false;
                     }
@@ -14255,7 +14514,8 @@ decode_again:
                 break;
             }
 
-            if (j->req.kind == REQ_CHAT && j->req.has_tools && saw_tool_end) {
+            if (j->req.kind == REQ_CHAT && j->req.has_tools && saw_tool_end &&
+                j->req.model_syntax != SERVER_MODEL_SYNTAX_ERGO) {
                 finish = "tool_calls";
                 stop_decode = true;
                 break;
@@ -15173,7 +15433,7 @@ static bool send_model(server *s, int fd, const char *id) {
 static bool send_models(server *s, int fd) {
     buf b = {0};
     buf_puts(&b, "{\"object\":\"list\",\"data\":[");
-    if (ds4_engine_is_deepseek41(s->engine)) {
+    if (ds4_engine_is_deepseek41(s->engine) || ds4_engine_is_ergo(s->engine)) {
         append_model_json(&b, s, server_model_id_from_engine(s->engine));
     } else if (ds4_engine_is_qwen4(s->engine)) {
         append_model_json(&b, s, "qwen3.8-flash-next");
@@ -17613,6 +17873,89 @@ static void test_openai_stream_usage_reports_cache_details(void) {
     request_free(&r);
     close(sv[0]);
     close(sv[1]);
+}
+
+static void test_ergo_chat_protocol(void) {
+    buf escaped = {0};
+    const char bytes[] = {0xc3, 0xa9, 0xa0, 0xe2, 0x82, '!', 0};
+    json_escape_n(&escaped, bytes, sizeof(bytes));
+    TEST_ASSERT(!strcmp(escaped.ptr, "\"é��!\\u0000\""));
+    buf_free(&escaped);
+    const server_model_syntax syntax = SERVER_MODEL_SYNTAX_ERGO;
+    tool_call wire[] = {{.id="a", .name="A", .arguments="{}"}, {.id="b", .name="B", .arguments="{}"}};
+    chat_msg turns[] = {
+        {.role="developer", .content="Use tools."}, {.role="user", .content="Go"},
+        {.role="assistant", .content="", .reasoning="Check", .calls={.v=wire, .len=2}},
+        {.role="tool", .content="two", .tool_call_id="b"}, {.role="tool", .content="one", .tool_call_id="a"},
+        {.role="tool", .content="other", .tool_call_id="c"}
+    };
+    chat_msgs msgs = {.v=turns, .len=6};
+    const char *schema = "{\"name\":\"A\",\"parameters\":{\"additionalProperties\":false}}";
+    char *prompt = render_chat_prompt_text_for_syntax(syntax, &msgs, schema, NULL, DS4_THINK_NONE);
+    TEST_ASSERT(!strcmp(prompt, "System<ctrl0>Use tools.\nThe tool definition is:\n\n```json\n"
+        "[{\"type\":\"function\",\"function\":{\"name\":\"A\",\"description\":\"\",\"parameters\":"
+        "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}}}]\n```<ctrl100>\n"
+        "User<ctrl0>Go<ctrl100>\nAssistant<ctrl0><ctrl1>Check<ctrl2>"
+        "<ctrl3>{\"name\":\"A\",\"arguments\":{}}<ctrl4><ctrl3>{\"name\":\"B\",\"arguments\":{}}<ctrl4>"
+        "<ctrl100>\nCodeExecutor<ctrl0>one<ctrl100>\nCodeExecutor<ctrl0>two<ctrl100>\n"
+        "CodeExecutor<ctrl0>other<ctrl100>\nAssistant<ctrl0><ctrl1><ctrl2>"));
+    free(prompt);
+    msgs = (chat_msgs){.v=turns+1, .len=1};
+    prompt = render_chat_prompt_text_for_syntax(syntax, &msgs, NULL, NULL, DS4_THINK_HIGH);
+    TEST_ASSERT(strstr(prompt, ds4_ergo_default_system));
+    TEST_ASSERT(strstr(prompt, "User<ctrl0>Go<ctrl100>\nAssistant<ctrl0><ctrl1>"));
+    free(prompt);
+
+    const char *raw = "think <ctrl3>ignored<ctrl4><ctrl2>Visible. "
+        "<ctrl3>{\"name\":\"A\",\"arguments\":{\"message\":\"<ctrl4>\"}}<ctrl4>"
+        "<ctrl3>{\"name\":\"B\",\"arguments\":{}}<ctrl4>";
+    char *content = NULL, *reason = NULL;
+    tool_calls calls = {0};
+    TEST_ASSERT(parse_generated_message_ex_for_syntax(syntax, raw, true, &content, &reason, &calls));
+    TEST_ASSERT(content && !strcmp(content, "Visible. "));
+    TEST_ASSERT(reason && !strcmp(reason, "think <ctrl3>ignored<ctrl4>"));
+    TEST_ASSERT(calls.len == 2 && !strcmp(calls.v[0].arguments, "{\"message\":\"<ctrl4>\"}"));
+    free(content); free(reason); tool_calls_free(&calls);
+    TEST_ASSERT(!parse_generated_message_ex_for_syntax(syntax,
+        "<ctrl3>{\"name\":\"A\",\"arguments\":{}}", false, &content, &reason, &calls));
+    free(content); free(reason); tool_calls_free(&calls);
+    TEST_ASSERT(parse_generated_message_ex_for_syntax(syntax, "<ctrl3>unfinished", true, &content,&reason,&calls));
+    TEST_ASSERT(calls.len == 0 && !strcmp(content,"") && !strcmp(reason,"<ctrl3>unfinished"));
+    free(content); free(reason); tool_calls_free(&calls);
+
+    dsml_decode_tracker dt = {.model_syntax = syntax};
+    const char *answer = strstr(raw, "Visible");
+    for (size_t n = 1; n <= strlen(answer); n++) dsml_decode_tracker_update(&dt, answer, n);
+    TEST_ASSERT(dt.mode == DSML_TRACK_DONE);
+    for (int api = 0; api < 3; api++) {
+        int sv[2];
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        request r;
+        request_init(&r, REQ_CHAT, 128);
+        r.model_syntax = syntax; r.stream = true; r.has_tools = true;
+        r.api = api == 0 ? API_OPENAI : api == 1 ? API_ANTHROPIC : API_RESPONSES;
+        r.think_mode = DS4_THINK_HIGH; r.reasoning_summary_emit = true;
+        const char *chunks[] = {"why<ctr", "why<ctrl2>Visible. ", "why<ctrl2>Visible. <ctrl",
+                                "why<ctrl2>Visible. <ctrl3>{\"name\":\"A\",\"arguments\":{}}<ctrl4>"};
+        openai_stream oa; anthropic_stream an; responses_stream rs;
+        if (api == 0) openai_stream_start(&r, &oa);
+        else if (api == 1) TEST_ASSERT(anthropic_sse_start_live(sv[0], &r, "msg_ergo", 1, &an));
+        else { responses_stream_init(&r, &rs); rs.active = true; }
+        for (size_t j=0; j < sizeof(chunks)/sizeof(*chunks); j++) {
+            const char *v=chunks[j]; size_t n=strlen(v);
+            if (api == 0) TEST_ASSERT(openai_sse_stream_update(sv[0],NULL,&r,"ergo",&oa,v,n,false));
+            else if (api == 1) TEST_ASSERT(anthropic_sse_stream_update(sv[0],NULL,&r,"ergo",&an,v,n,false));
+            else TEST_ASSERT(responses_sse_stream_update(sv[0],&r,&rs,v,n,false));
+        }
+        shutdown(sv[0],SHUT_WR);
+        char *events=read_socket_text(sv[1]);
+        TEST_ASSERT(strstr(events,"Visible. ") && !strstr(events,"<ctrl"));
+        free(events);
+        if (api == 0) openai_stream_free(&oa);
+        else if (api == 1) anthropic_stream_free(&an);
+        else responses_stream_free(&rs);
+        request_free(&r); close(sv[0]); close(sv[1]);
+    }
 }
 
 static void test_qwen_stream_split_reasoning_close(void) {
@@ -23086,6 +23429,7 @@ static void ds4_server_unit_tests_run(void) {
     test_openai_tool_stream_sends_incremental_text();
     test_openai_stream_reroutes_second_reasoning_pass();
     test_openai_qwen_tool_stream_sends_answer_before_finish();
+    test_ergo_chat_protocol();
     test_qwen_stream_split_reasoning_close();
     test_openai_stream_usage_reports_cache_details();
     test_responses_usage_reports_cache_details();

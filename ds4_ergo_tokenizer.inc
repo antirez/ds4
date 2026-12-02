@@ -128,7 +128,7 @@ static void ergo_tokenize(const ds4_vocab *v, const char *text, token_vec *out) 
     free(buf);
 }
 
-static const char ergo_default_system[] =
+const char ds4_ergo_default_system[] =
     "You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. "
     "Do not present yourself as a real human being; act as a helpful assistant.";
 
