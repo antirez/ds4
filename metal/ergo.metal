@@ -198,7 +198,20 @@ static __global__ void ergo_tiled_projection(float *out, const unsigned char *we
 
 #ifdef __METAL_VERSION__
 /* Keep these values in the same order as ds4_ergo_op in ds4_ergo_gpu.h. */
-enum ds4_ergo_op { ERGO_NORM, ERGO_MIX, ERGO_RELU2, ERGO_GATHER, ERGO_ROUTE, ERGO_SUM, ERGO_PREP, ERGO_ATTN };
+enum ds4_ergo_op {
+    ERGO_NORM,
+    ERGO_MIX,
+    ERGO_RELU2,
+    ERGO_GATHER,
+    ERGO_ROUTE,
+    ERGO_SUM,
+    ERGO_PREP,
+    ERGO_ATTN,
+    ERGO_SILU_MUL,
+    ERGO_ADD,
+    ERGO_CAPTURE,
+    ERGO_DSPARK_PREP
+};
 struct ds4_ergo_args {
     uint op, dim, rows, heads, kv_heads, head_dim, pos, cap, window, used, expert;
     float eps, theta;
@@ -312,15 +325,16 @@ ERGO_FN void ergo_row(ERGO_ROW_PARAMS, unsigned row, unsigned lane) {
                 dest[2 * i + 1] = b;
             }
         }
-    } else {
+    } else if (p.op == ERGO_ATTN) {
         unsigned token = row / p.heads, h = row % p.heads, d = p.head_dim, pos = p.pos + token;
+        unsigned last = p.used ? p.pos + p.used - 1 : pos;
         unsigned kh = h / (p.heads / p.kv_heads),
-                 first = p.window && pos + 1 > p.window ? pos + 1 - p.window : 0;
+                 first = p.window && last + 1 > p.window ? last + 1 - p.window : 0;
         size_t qoff = (size_t)row * d, span = (size_t)p.cap * p.kv_heads * d;
         float acc[4] = {0, 0, 0, 0}, q[4] = {0, 0, 0, 0}, denom = 0, maximum = -1.e30f;
         for (unsigned i = lane; i < d; i += 32)
             q[i / 32] = x[qoff + i];
-        for (unsigned j = first; j <= pos; j++) {
+        for (unsigned j = first; j <= last; j++) {
             size_t k = ((size_t)(j % p.cap) * p.kv_heads + kh) * d;
             float dot = 0;
             for (unsigned i = lane; i < d; i += 32)
@@ -334,6 +348,51 @@ ERGO_FN void ergo_row(ERGO_ROW_PARAMS, unsigned row, unsigned lane) {
         }
         for (unsigned i = lane; i < d; i += 32)
             out[qoff + i] = ergo_bf(acc[i / 32] / denom);
+    } else if (p.op == ERGO_SILU_MUL) {
+        for (unsigned i = lane; i < dim; i += 32) {
+            float g = ergo_bf(x[off + i]);
+            float u = ergo_bf(v[off + i]);
+            float s = g / (1.f + exp(-g));
+            out[off + i] = ergo_bf(s * u);
+        }
+    } else if (p.op == ERGO_ADD) {
+        for (unsigned i = lane; i < dim; i += 32)
+            out[off + i] = aux[off + i] + x[off + i];
+    } else if (p.op == ERGO_CAPTURE) {
+        for (unsigned i = lane; i < dim; i += 32)
+            out[((size_t)row * p.used + p.expert) * dim + i] = ergo_bf(x[off + i]);
+    } else if (p.op == ERGO_DSPARK_PREP) {
+        unsigned d = p.head_dim;
+        unsigned total = p.used ? 2 * p.kv_heads : p.heads + 2 * p.kv_heads;
+        unsigned token = row / total, h = row % total;
+        unsigned pos = p.pos + token;
+        bool key = p.used ? (h < p.kv_heads) : (h >= p.heads && h < p.heads + p.kv_heads);
+        bool value = p.used ? (h >= p.kv_heads) : (h >= p.heads + p.kv_heads);
+        unsigned kh = p.used ? (h % p.kv_heads) : (h < p.heads ? 0 : (h - p.heads) % p.kv_heads);
+        size_t src = (size_t)row * d;
+        size_t cached = (((size_t)value * p.cap + (pos % p.cap)) * p.kv_heads + kh) * d;
+        if (value) {
+            for (unsigned i = lane; i < d; i += 32)
+                aux[cached + i] = ergo_bf(x[src + i]);
+            return;
+        }
+        float sum = 0;
+        for (unsigned i = lane; i < d; i += 32) {
+            float a = ergo_bf(x[src + i]);
+            sum += a * a;
+        }
+        float inv = ERGO_RSQRT(ERGO_REDUCE(sum) / d + p.eps);
+        ERGO_PTR const float *scale = key ? v : w;
+        ERGO_PTR float *dest = key ? aux + cached : out + ((size_t)token * p.heads + h) * d;
+        unsigned half_d = d / 2;
+        for (unsigned i = lane; i < half_d; i += 32) {
+            float a = ergo_bf(ergo_bf(x[src + i]) * inv * scale[i]);
+            float b = ergo_bf(ergo_bf(x[src + i + half_d]) * inv * scale[i + half_d]);
+            ERGO_PTR const float *cs = (ERGO_PTR const float *)map + (size_t)token * d + 2 * i;
+            float c = cs[0], s = cs[1];
+            dest[i] = ergo_bf(a * c - b * s);
+            dest[i + half_d] = ergo_bf(b * c + a * s);
+        }
     }
 }
 
