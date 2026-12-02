@@ -74167,9 +74167,9 @@ static int ds4_engine_open_internal(ds4_engine **out,
 #ifndef DS4_NO_GPU
         if (!opt->inspect_only) {
             ok = graph_backend && opt->tp.role == DS4_TP_NONE && !opt->cuda_tensor_parallel &&
-                 opt->distributed.role == DS4_DISTRIBUTED_NONE && (!gpu_cfg || gpu_cfg->n_gpus <= 1) &&
+                 opt->distributed.role == DS4_DISTRIBUTED_NONE && !load_slice &&
                  !opt->vision_path && !opt->mtp_path && !opt->dspark && !opt->directional_steering_file &&
-                 ds4_gpu_init();
+                 ergo_gpu_open(e, gpu_cfg);
             e->metal_ready = ok;
         }
         if (ok)

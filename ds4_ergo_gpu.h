@@ -10,6 +10,10 @@ typedef struct ds4_gpu_tensor ds4_gpu_tensor;
 extern "C" {
 #endif
 
+/* GPU selection is thread-local on CUDA and HIP. The server may allocate a
+ * session and execute it on different threads. */
+int ds4_gpu_ergo_bind_device(int device);
+
 /* BF16 resident and Q2 staged expert matrices are row-major. Accumulate in
  * F32. Branch rounding takes place between projections, never in the dot. */
 int ds4_gpu_ergo_project(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight, const ds4_gpu_tensor *input,

@@ -34,7 +34,7 @@ typedef struct ergo_model {
     ds4_gpu_tensor *output, *norm;
     const ds4_tensor *embedding;
     uint32_t shared;
-    uint64_t resident, up_bytes, down_bytes;
+    uint64_t budget, resident, up_bytes, down_bytes;
 } ergo_model;
 typedef struct {
     ds4_gpu_tensor *up, *down;
@@ -194,8 +194,37 @@ static void ergo_model_free(ergo_model *m) {
     free(m);
 }
 
+static bool ergo_gpu_open(ds4_engine *e, const ds4_gpu_config *cfg) {
+    if (cfg) {
+        if (cfg->n_gpus != 1 || cfg->device_indices[0] < 0 || cfg->vram_bytes[0] <= cfg->safety_margin_bytes)
+            return false;
+        e->gpu_cfg = *cfg;
+    }
+#ifdef __APPLE__
+    if (e->backend != DS4_BACKEND_METAL || (cfg && cfg->device_indices[0] != 0) || !ds4_gpu_init())
+        return false;
+#else
+    if (e->backend != DS4_BACKEND_CUDA || !(cfg ? ds4_gpu_init_multi(cfg) : ds4_gpu_init()))
+        return false;
+#endif
+    ds4_gpu_set_quality(e->quality);
+    ds4_gpu_set_glm_model(false);
+    ds4_gpu_set_ssd_streaming(e->ssd_streaming);
+    return true;
+}
+
 static uint64_t ergo_memory_budget(const ds4_engine *e) {
     uint64_t recommended = ds4_gpu_recommended_working_set_size();
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+    /* The general CUDA recommendation sums all visible devices. Ergo uses
+     * one GPU. Take its free VRAM before allocating any resident weights.
+     * On a Spark the OS page cache is reclaimable unified memory. */
+    if (!ds4_gpu_device_is_spark()) {
+        recommended = ds4_gpu_tier_free_vram(0);
+        if (!recommended)
+            return 0;
+    }
+#endif
     uint64_t host = glm_graph_host_memory_bytes();
 #ifdef __linux__
     if (!host) {
@@ -210,7 +239,13 @@ static uint64_t ergo_memory_budget(const ds4_engine *e) {
         recommended = host;
     uint64_t budget = qwen4_streaming_memory_budget(host, recommended);
     uint64_t used = e->simulated_memory.bytes + (UINT64_C(2) << 30);
-    return budget > used ? budget - used : 0;
+    budget = budget > used ? budget - used : 0;
+    if (e->gpu_cfg.n_gpus == 1) {
+        uint64_t limit = e->gpu_cfg.vram_bytes[0] - e->gpu_cfg.safety_margin_bytes;
+        if (limit < budget)
+            budget = limit;
+    }
+    return budget;
 }
 
 static bool ergo_model_load(ds4_engine *e, bool inspect) {
@@ -241,7 +276,8 @@ static bool ergo_model_load(ds4_engine *e, bool inspect) {
             if (t != m->embedding && (t->type == 0 || t->type == 30))
                 minimum += t->bytes;
         }
-        if (minimum > ergo_memory_budget(e)) {
+        m->budget = ergo_memory_budget(e);
+        if (minimum > m->budget) {
             fprintf(stderr, "ds4: Ergo needs %.2f GiB for resident weights before the expert cache\n",
                     ds4_bytes_to_gib(minimum));
             return false;
@@ -368,6 +404,8 @@ static ds4_gpu_tensor *ergo_alloc(uint64_t elements) {
 static bool ergo_preload(ergo_session *s, const ds4_engine *e);
 
 static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ctx) {
+    if (!ds4_gpu_ergo_bind_device(e->gpu_cfg.device_indices[0]))
+        return false;
     ergo_session *s = calloc(1, sizeof(*s));
     if (!s)
         return false;
@@ -382,7 +420,7 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
     io->down_bytes = s->m->down_bytes;
     io->fd = e->model.fd;
     io->direct_fd = -1;
-    if (e->ssd_streaming && e->model.size > ergo_memory_budget(e) &&
+    if (e->ssd_streaming && e->model.size > s->m->budget &&
         !((io->up_bytes | io->down_bytes) & 4095)) {
 #if defined(__APPLE__)
         /* F_NOCACHE is per open file description. Keep small reads on the
@@ -420,7 +458,7 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
     uint64_t kv_bytes = memory.raw_bytes, scratch = memory.scratch_bytes;
     uint64_t logical_slots = (DS4_N_LAYER - g_ds4_shape.n_leading_dense) * n;
     uint64_t per = s->m->up_bytes + s->m->down_bytes;
-    uint64_t budget = ergo_memory_budget(e);
+    uint64_t budget = s->m->budget;
     pthread_mutex_lock(&s->m->budget_lock);
     uint64_t current = budget > s->m->resident ? budget - s->m->resident : 0;
     uint64_t share =
@@ -891,6 +929,8 @@ static void ergo_hint_next(const ergo_session *s, unsigned layer, unsigned b) {
 
 static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsigned pos, bool logits) {
     ergo_session *s = session->ergo;
+    if (!ds4_gpu_ergo_bind_device(session->engine->gpu_cfg.device_indices[0]))
+        return false;
     if (s->io.direct_fd >= 0) {
         pthread_mutex_lock(&s->io.lock);
         s->io.use_direct = s->io.direct_decode || b * DS4_N_EXPERT_USED >= 3 * DS4_N_EXPERT;
@@ -923,7 +963,9 @@ static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsig
                   s->nslots < (DS4_N_LAYER - g_ds4_shape.n_leading_dense) * n && ergo_banks(s);
     if (staged)
         ergo_stage_layer(s, g_ds4_shape.n_leading_dense);
+    uint32_t power = session->engine->power_percent;
     for (unsigned il = 0; il < DS4_N_LAYER; il++) {
+        double started = power < 100 ? now_sec() : 0;
         ergo_layer *l = s->m->layers + il;
         unsigned total = heads + 2 * kv;
         ds4_ergo_args p = {.op = ERGO_PREP,
@@ -961,6 +1003,13 @@ static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsig
         }
         if (!ergo_rows(s, ERGO_MIX, b, d, s->state, s->state, s->branch, l->w[E_FP], l->w[E_FR], NULL, 0, 0))
             return false;
+        if (power < 100) {
+            if (!ergo_fence())
+                return false;
+            graph_power_sleep(now_sec() - started, power);
+            if (!ds4_gpu_begin_commands())
+                return false;
+        }
     }
     if (logits) {
         ds4_gpu_tensor *last = ds4_gpu_tensor_view(s->state, (uint64_t)(b - 1) * d * 4, (uint64_t)d * 4);
@@ -1065,6 +1114,10 @@ static uint64_t ergo_payload_bytes(ds4_session *s, uint32_t pos) {
 
 static int ergo_transfer_kv(ds4_session *s, FILE *fp, uint32_t pos, uint64_t *remaining, char *err,
                             size_t errlen) {
+    if (!ds4_gpu_ergo_bind_device(s->engine->gpu_cfg.device_indices[0])) {
+        snprintf(err, errlen, "cannot select Ergo GPU for KV transfer");
+        return 1;
+    }
     uint8_t *buf = xmalloc(DS4_SESSION_IO_CHUNK);
     uint64_t stride = (uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM * sizeof(float);
     int rc = 0;

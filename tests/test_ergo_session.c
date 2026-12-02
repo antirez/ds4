@@ -1,6 +1,7 @@
 /* Run against the fixture and last-axis F32 reference written by
  * test_ergo_reference.py. Exercise the same public APIs as CLI and server. */
 #include "../ds4.h"
+#include "../ds4_gpu_mgpu.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -77,6 +78,18 @@ int main(int argc, char **argv) {
     float *out = NULL, *ref = NULL, *saved = NULL;
     FILE *f = NULL;
     int rc = 1;
+    ds4_engine_options wrong = options;
+    wrong.backend = backend == DS4_BACKEND_METAL ? DS4_BACKEND_CUDA : DS4_BACKEND_METAL;
+    if (!ds4_engine_open(&e, &wrong))
+        goto done;
+    ds4_gpu_config gpu = {.n_gpus = 1, .vram_bytes = {1}};
+    if (!ds4_engine_create_with_gpu_config(&e, &options, &gpu))
+        goto done;
+    gpu.vram_bytes[0] = UINT64_C(1) << 30;
+    gpu.device_indices[0] = 1000;
+    if (!ds4_engine_create_with_gpu_config(&e, &options, &gpu))
+        goto done;
+    gpu.device_indices[0] = 0;
     /* A byte budget smaller than a pair must fail without reserving the
      * device. A one-pair cache then exercises routing in multiple waves. */
     options.ssd_streaming_cache_bytes = 1;
@@ -86,7 +99,7 @@ int main(int argc, char **argv) {
     e = NULL;
     options.ssd_streaming_cache_bytes = 0;
     options.ssd_streaming_cache_experts = 1;
-    if (ds4_engine_open(&e, &options) || ds4_session_create(&s, e, 24))
+    if (ds4_engine_create_with_gpu_config(&e, &options, &gpu) || ds4_session_create(&s, e, 24))
         goto done;
     ds4_tokenize_text(e, "ab ab xyz!?", &tokens);
     const int ids[] = {333, 334, 328, 289, 290, 291, 331, 332};

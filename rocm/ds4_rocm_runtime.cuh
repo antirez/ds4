@@ -2025,9 +2025,11 @@ static int cuda_stream_read_job_upload(
     return 1;
 }
 
+static int g_rocm_primary_device;
+
 static void *cuda_stream_read_worker(void *arg) {
     const uint32_t worker_id = arg ? *(const uint32_t *)arg : 0u;
-    (void)cudaSetDevice(0);
+    (void)cudaSetDevice(g_rocm_primary_device);
     for (;;) {
         pthread_mutex_lock(&g_stream_read_mutex);
         while (!g_stream_read_pool_stop &&
@@ -5816,9 +5818,9 @@ static int cublas_ok(cublasStatus_t st, const char *what) {
 }
 
 
-extern "C" int ds4_gpu_init(void) {
-    int dev = 0;
+extern "C" int ds4_rocm_init_device(int dev) {
     if (!cuda_ok(cudaSetDevice(dev), "set device")) return 0;
+    g_rocm_primary_device = dev;
     cudaDeviceProp prop;
     if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
         fprintf(stderr, DS4_GPU_LOG_PREFIX "backend initialized on %s (sm_%d%d)\n",

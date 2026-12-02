@@ -34,14 +34,28 @@ extern "C" int ds4_gpu_decode_graph_end(const ds4_decode_graph_key *key) { (void
 extern "C" void ds4_gpu_decode_graph_abort(const ds4_decode_graph_key *key) { (void)key; }
 extern "C" void ds4_gpu_decode_graphs_invalidate(void) {}
 
+extern "C" int ds4_rocm_init_device(int dev);
+
 extern "C" int ds4_gpu_init_multi(const ds4_gpu_config *cfg) {
     if (!cfg || cfg->n_gpus != 1) {
         fprintf(stderr, "ds4: ROCm supports one GPU per process\n");
         return 0;
     }
-    g_gpu[0].device_id = cfg->device_indices[0];
-    if (hipSetDevice(g_gpu[0].device_id) != hipSuccess) return 0;
-    return ds4_gpu_init();
+    const int device = cfg->device_indices[0];
+    int count = 0;
+    if (hipGetDeviceCount(&count) != hipSuccess || device < 0 || device >= count) {
+        fprintf(stderr, "ds4: ROCm device %d is unavailable (%d visible GPUs)\n", device, count);
+        return 0;
+    }
+    if (!ds4_rocm_init_device(device)) return 0;
+    g_gpu[0].device_id = device;
+    return 1;
+}
+
+extern "C" int ds4_gpu_init(void) {
+    ds4_gpu_config cfg = {};
+    cfg.n_gpus = 1;
+    return ds4_gpu_init_multi(&cfg);
 }
 
 extern "C" int ds4_gpu_set_current_device(int tier) {

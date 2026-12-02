@@ -25,6 +25,14 @@ static __global__ void ergo_expand_iq2(float *out, const unsigned char *packed) 
 }
 #endif
 
+int ds4_gpu_ergo_bind_device(int device) {
+#ifdef __OBJC__
+    return device == 0;
+#else
+    return cuda_ok(cudaSetDevice(device), "select Ergo GPU");
+#endif
+}
+
 int ds4_gpu_ergo_project(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight, const ds4_gpu_tensor *input,
                          uint32_t type, uint32_t width, uint32_t rows, uint32_t batch) {
     if (!width || !rows || !batch || width > UINT32_MAX / 2 || (type != 30 && type != 16 && type != 10) ||

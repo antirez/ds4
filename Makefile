@@ -1652,7 +1652,7 @@ endif
 tests/test_ergo_rocm: tests/test_ergo_gpu.o gguf-tools/ergo_test_quants.o ds4_rocm.o ds4_rocm_compat.o ds4_rocm_unavailable.o ds4_image.o $(ROCM_MMQ_OBJS)
 	$(HIPCC) $(ROCM_CFLAGS) -o $@ $^ $(ROCM_LDLIBS)
 
-tests/test_ergo_session.o: tests/test_ergo_session.c ds4.h
+tests/test_ergo_session.o: tests/test_ergo_session.c ds4.h ds4_gpu_mgpu.h
 	$(CC) $(CFLAGS) -fno-fast-math -c -o $@ $<
 
 tests/test_ergo_session: tests/test_ergo_session.o $(CORE_OBJS) ds4_gpu_args.o
