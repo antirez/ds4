@@ -13,6 +13,23 @@ typedef struct ds4_gpu_tensor ds4_gpu_tensor;
 extern "C" {
 #endif
 
+/* Recurrent decoder operations (Metal). */
+int ds4_gpu_dsv41_loop_lora(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+                            const ds4_gpu_tensor *weights, ds4_gpu_tensor *low,
+                            uint32_t input, uint32_t output, uint32_t rank,
+                            uint32_t groups, uint32_t factor_groups, float scale, bool add);
+int ds4_gpu_dsv41_loop_lora_pair(ds4_gpu_tensor *out0, ds4_gpu_tensor *out1,
+                                const ds4_gpu_tensor *x, const ds4_gpu_tensor *weights0,
+                                const ds4_gpu_tensor *weights1, ds4_gpu_tensor *low,
+                                uint32_t input, uint32_t rank, uint32_t output0,
+                                uint32_t output1, float scale);
+int ds4_gpu_dsv41_loop_normalize(ds4_gpu_tensor *normalized, ds4_gpu_tensor *metrics,
+                                 const ds4_gpu_tensor *anchor, const ds4_gpu_tensor *first);
+int ds4_gpu_dsv41_loop_entry(ds4_gpu_tensor *hidden, const ds4_gpu_tensor *anchor,
+                             const ds4_gpu_tensor *normalized, const ds4_gpu_tensor *metrics,
+                             const ds4_gpu_tensor *delta, const ds4_gpu_tensor *gates);
+int ds4_gpu_dsv41_loop_contrast(ds4_gpu_tensor *hidden, const ds4_gpu_tensor *first, float omega);
+
 /* V4.1 activation/cache formats. Buffers are float-addressable but the
  * rounded values follow the released BF16/FP8/FP4 inference graph. */
 typedef enum {

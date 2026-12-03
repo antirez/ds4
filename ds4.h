@@ -648,6 +648,9 @@ int ds4_session_eval_output_head_from_hc(ds4_session *s,
 #define DS4_SESSION_LAYER_PAYLOAD_VERSION UINT32_C(1)
 #define DS4_SESSION_LAYER_PAYLOAD_U32_FIELDS 14u
 
+/* Optional disk namespace for sessions whose frontiers depend on extra weights. */
+#define DS4_SESSION_CACHE_NAMESPACE_SIZE 74
+bool ds4_session_cache_namespace(const ds4_session *s, char out[DS4_SESSION_CACHE_NAMESPACE_SIZE]);
 uint64_t ds4_session_payload_bytes(ds4_session *s);
 int ds4_session_stage_payload(ds4_session *s, ds4_session_payload_file *out,
                               char *err, size_t errlen);

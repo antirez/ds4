@@ -1,4 +1,7 @@
 #include "ds4_gpu.h"
+#ifdef __APPLE__
+#include "ds4_deepseek41_gpu.h"
+#endif
 
 #include <math.h>
 #include <stdint.h>
@@ -52,6 +55,175 @@ static ds4_gpu_tensor *upload(const void *data, size_t bytes) {
     }
     return t;
 }
+
+#ifdef __APPLE__
+static int check_loop_lora(void) {
+    enum { INPUT = 64, OUTPUT = 17, RANK = 16, GROUPS = 2 };
+    const size_t stride = (INPUT + OUTPUT) * RANK;
+    float weights[GROUPS * (INPUT + OUTPUT) * RANK], input[GROUPS * INPUT], output[GROUPS * OUTPUT];
+    for (size_t i = 0; i < sizeof(weights) / sizeof(float); i++) weights[i] = random_value() * 0.03125f;
+    for (size_t i = 0; i < sizeof(input) / sizeof(float); i++) input[i] = bf16(random_value());
+    for (size_t i = 0; i < sizeof(output) / sizeof(float); i++) output[i] = bf16(random_value());
+    ds4_gpu_tensor *w = upload(weights, sizeof(weights)), *x = upload(input, sizeof(input));
+    ds4_gpu_tensor *out = upload(output, sizeof(output)), *low = upload(NULL, GROUPS * RANK * sizeof(float));
+    CHECK(w && x && out && low);
+    CHECK(ds4_gpu_dsv41_loop_lora(out, x, w, low, INPUT, OUTPUT, RANK, GROUPS, GROUPS, 2.0f, true));
+    const float *actual = ds4_gpu_tensor_contents(out);
+    CHECK(actual);
+    for (size_t g = 0; g < GROUPS; g++) {
+        const float *a = weights + g * stride, *b = a + RANK * INPUT;
+        double projected[RANK] = {0};
+        for (size_t r = 0; r < RANK; r++)
+            for (size_t i = 0; i < INPUT; i++)
+                projected[r] += (double)input[g * INPUT + i] * a[r * INPUT + i];
+        for (size_t o = 0; o < OUTPUT; o++) {
+            double delta = 0.0;
+            for (size_t r = 0; r < RANK; r++) delta += projected[r] * b[r * OUTPUT + o];
+            const size_t i = g * OUTPUT + o;
+            CHECK(actual[i] == bf16(output[i] + (float)(2.0 * delta)));
+        }
+    }
+    ds4_gpu_tensor_free(low);
+    ds4_gpu_tensor_free(out);
+    ds4_gpu_tensor_free(x);
+    ds4_gpu_tensor_free(w);
+    return 1;
+}
+
+static int check_loop_lora_pair(void) {
+    enum { INPUT = 64, RANK = 16, OUT0 = 17, OUT1 = 139 };
+    float input[INPUT], weights0[(INPUT + OUT0) * RANK], weights1[(INPUT + OUT1) * RANK];
+    float initial[OUT0 + OUT1];
+    for (size_t i = 0; i < INPUT; i++) input[i] = bf16(random_value());
+    for (size_t i = 0; i < sizeof(weights0) / sizeof(float); i++) weights0[i] = random_value() / 32.0f;
+    for (size_t i = 0; i < sizeof(weights1) / sizeof(float); i++) weights1[i] = random_value() / 32.0f;
+    for (size_t i = 0; i < OUT0 + OUT1; i++) initial[i] = bf16(random_value());
+    ds4_gpu_tensor *x = upload(input, sizeof(input));
+    ds4_gpu_tensor *w0 = upload(weights0, sizeof(weights0)), *w1 = upload(weights1, sizeof(weights1));
+    ds4_gpu_tensor *out0 = upload(initial, OUT0 * sizeof(float));
+    ds4_gpu_tensor *out1 = upload(initial + OUT0, OUT1 * sizeof(float));
+    ds4_gpu_tensor *ref0 = upload(initial, OUT0 * sizeof(float));
+    ds4_gpu_tensor *ref1 = upload(initial + OUT0, OUT1 * sizeof(float));
+    ds4_gpu_tensor *low = upload(NULL, 2 * RANK * sizeof(float));
+    CHECK(x && w0 && w1 && out0 && out1 && ref0 && ref1 && low);
+    CHECK(ds4_gpu_dsv41_loop_lora(ref0, x, w0, low, INPUT, OUT0, RANK, 1, 1, 2.0f, true));
+    CHECK(ds4_gpu_dsv41_loop_lora(ref1, x, w1, low, INPUT, OUT1, RANK, 1, 1, 2.0f, true));
+    CHECK(ds4_gpu_dsv41_loop_lora_pair(out0, out1, x, w0, w1, low, INPUT, RANK, OUT0, OUT1, 2.0f));
+    CHECK(!memcmp(ds4_gpu_tensor_contents(out0), ds4_gpu_tensor_contents(ref0), OUT0 * sizeof(float)));
+    CHECK(!memcmp(ds4_gpu_tensor_contents(out1), ds4_gpu_tensor_contents(ref1), OUT1 * sizeof(float)));
+    ds4_gpu_tensor_free(low);
+    ds4_gpu_tensor_free(ref1);
+    ds4_gpu_tensor_free(ref0);
+    ds4_gpu_tensor_free(out1);
+    ds4_gpu_tensor_free(out0);
+    ds4_gpu_tensor_free(w1);
+    ds4_gpu_tensor_free(w0);
+    ds4_gpu_tensor_free(x);
+    return 1;
+}
+
+static float loop_test_rms(const float *x, size_t count) {
+    double sum = 0;
+    for (size_t i = 0; i < count; i++) sum += (double)x[i] * x[i];
+    return (float)sqrt(sum / count + 1e-6);
+}
+
+static int check_loop_workspace(void) {
+    enum { WIDTH = 5120, STREAMS = 4, HIDDEN = WIDTH * STREAMS };
+    const float omega = 0.3f;
+    float anchor[HIDDEN], first[HIDDEN], gates[2 * HIDDEN], delta[HIDDEN];
+    float expected[HIDDEN], pushed[WIDTH];
+    for (size_t i = 0; i < HIDDEN; i++) {
+        anchor[i] = bf16(random_value());
+        first[i] = bf16(random_value());
+        gates[i] = random_value() / 16.0f;
+        gates[HIDDEN + i] = random_value() / 8.0f;
+        delta[i] = random_value();
+    }
+    ds4_gpu_tensor *a = upload(anchor, sizeof(anchor)), *s = upload(first, sizeof(first));
+    ds4_gpu_tensor *g = upload(gates, sizeof(gates)), *d = upload(delta, sizeof(delta));
+    ds4_gpu_tensor *n = upload(NULL, sizeof(gates)), *out = upload(NULL, sizeof(anchor));
+    ds4_gpu_tensor *metrics = upload(NULL, STREAMS * sizeof(float));
+    CHECK(a && s && g && d && n && out && metrics);
+    CHECK(ds4_gpu_begin_commands());
+    CHECK(ds4_gpu_dsv41_loop_normalize(n, metrics, a, s));
+    CHECK(ds4_gpu_dsv41_loop_entry(out, a, n, metrics, d, g));
+    CHECK(ds4_gpu_end_commands());
+    const float *actual = ds4_gpu_tensor_contents(out);
+    CHECK(actual);
+    for (size_t stream = 0; stream < STREAMS; stream++) {
+        const size_t start = stream * WIDTH;
+        const float ar = loop_test_rms(anchor + start, WIDTH), sr = loop_test_rms(first + start, WIDTH);
+        for (size_t i = 0; i < WIDTH; i++) pushed[i] = first[start + i] / sr;
+        const float match = ar / loop_test_rms(pushed, WIDTH);
+        for (size_t i = 0; i < WIDTH; i++) {
+            const size_t j = start + i;
+            const float ref = bf16(anchor[j] + tanhf(gates[j]) * (pushed[i] * match - anchor[j]) +
+                                  gates[HIDDEN + j] * delta[j]);
+            CHECK(fabsf(actual[j] - ref) <= fmaxf(1e-5f, fabsf(ref) / 128.0f));
+            expected[j] = actual[j];
+            pushed[i] = expected[j] + omega * (expected[j] - first[j]);
+        }
+        const float scale = loop_test_rms(expected + start, WIDTH) / loop_test_rms(pushed, WIDTH);
+        for (size_t i = 0; i < WIDTH; i++) expected[start + i] = bf16(scale * pushed[i]);
+    }
+    CHECK(ds4_gpu_dsv41_loop_contrast(out, s, omega));
+    for (size_t i = 0; i < HIDDEN; i++)
+        CHECK(fabsf(actual[i] - expected[i]) <= fmaxf(1e-5f, fabsf(expected[i]) / 128.0f));
+    ds4_gpu_tensor_free(metrics);
+    ds4_gpu_tensor_free(out);
+    ds4_gpu_tensor_free(n);
+    ds4_gpu_tensor_free(d);
+    ds4_gpu_tensor_free(g);
+    ds4_gpu_tensor_free(s);
+    ds4_gpu_tensor_free(a);
+    return 1;
+}
+
+/* The kforge 64-wide trainer fixture is tiled to the model's width. Its entry
+ * A reads one tile and B repeats the result, preserving the original RMS. */
+static int check_loop_reference(const char *path) {
+    enum { WIDTH = 5120, STREAMS = 4, HIDDEN = WIDTH * STREAMS, RANK = 128,
+           ENTRY_WEIGHTS = 3 * WIDTH * RANK, LOW_INPUT = 64, LOW_OUTPUT = 32,
+           LOW_RANK = 8, LOW_GROUPS = 2, LOW_WEIGHTS = LOW_GROUPS * (LOW_INPUT + LOW_OUTPUT) * LOW_RANK };
+    const size_t count = 5 * HIDDEN + ENTRY_WEIGHTS + LOW_GROUPS * (LOW_INPUT + 2 * LOW_OUTPUT) + LOW_WEIGHTS;
+    float *fixture = malloc(count * sizeof(float));
+    CHECK(fixture);
+    FILE *fp = fopen(path, "rb");
+    CHECK(fp);
+    const size_t read = fread(fixture, sizeof(float), count, fp);
+    const int extra = fgetc(fp);
+    fclose(fp);
+    CHECK(read == count && extra == EOF);
+    const float *anchor = fixture, *first = anchor + HIDDEN, *gates = first + HIDDEN;
+    const float *entry = gates + 2 * HIDDEN, *entry_expected = entry + ENTRY_WEIGHTS;
+    const float *low_x = entry_expected + HIDDEN, *low_base = low_x + LOW_GROUPS * LOW_INPUT;
+    const float *low_weights = low_base + LOW_GROUPS * LOW_OUTPUT;
+    const float *low_expected = low_weights + LOW_WEIGHTS;
+    ds4_gpu_tensor *a = upload(anchor, HIDDEN * sizeof(float)), *s = upload(first, HIDDEN * sizeof(float));
+    ds4_gpu_tensor *g = upload(gates, 2 * HIDDEN * sizeof(float)), *w = upload(entry, ENTRY_WEIGHTS * sizeof(float));
+    ds4_gpu_tensor *normalized = upload(NULL, 2 * HIDDEN * sizeof(float)), *hidden = upload(NULL, HIDDEN * sizeof(float));
+    ds4_gpu_tensor *metrics = upload(NULL, STREAMS * sizeof(float)), *delta = upload(NULL, HIDDEN * sizeof(float));
+    ds4_gpu_tensor *rank = upload(NULL, STREAMS * RANK * sizeof(float));
+    ds4_gpu_tensor *lx = upload(low_x, LOW_GROUPS * LOW_INPUT * sizeof(float));
+    ds4_gpu_tensor *lb = upload(low_base, LOW_GROUPS * LOW_OUTPUT * sizeof(float));
+    ds4_gpu_tensor *lw = upload(low_weights, LOW_WEIGHTS * sizeof(float));
+    CHECK(a && s && g && w && normalized && hidden && metrics && delta && rank && lx && lb && lw);
+    CHECK(ds4_gpu_begin_commands());
+    CHECK(ds4_gpu_dsv41_loop_normalize(normalized, metrics, a, s));
+    CHECK(ds4_gpu_dsv41_loop_lora(delta, normalized, w, rank, 2 * WIDTH, WIDTH, RANK, STREAMS, 1, 1.0f, false));
+    CHECK(ds4_gpu_dsv41_loop_entry(hidden, a, normalized, metrics, delta, g));
+    CHECK(ds4_gpu_dsv41_loop_lora(lb, lx, lw, rank, LOW_INPUT, LOW_OUTPUT, LOW_RANK, LOW_GROUPS, LOW_GROUPS, 2.0f, true));
+    CHECK(ds4_gpu_end_commands());
+    CHECK(!memcmp(ds4_gpu_tensor_contents(hidden), entry_expected, HIDDEN * sizeof(float)));
+    CHECK(!memcmp(ds4_gpu_tensor_contents(lb), low_expected, LOW_GROUPS * LOW_OUTPUT * sizeof(float)));
+    ds4_gpu_tensor *owned[] = {lw, lb, lx, rank, delta, metrics, hidden, normalized, w, g, s, a};
+    for (size_t i = 0; i < sizeof(owned) / sizeof(*owned); i++) ds4_gpu_tensor_free(owned[i]);
+    free(fixture);
+    puts("V4.1 loop WorkspaceEntry and grouped trainer LoRA reference: bitwise PASS");
+    return 1;
+}
+#endif
 
 static int check_router(void) {
     enum { ROWS = 129, MAX_EXPERTS = 384, USED = 6 };
@@ -2388,6 +2560,18 @@ int main(int argc, char **argv) {
         ds4_gpu_cleanup();
         return ok ? 0 : 1;
     }
+#ifdef __APPLE__
+    if (argc == 3 && !strcmp(argv[1], "--loop-reference")) {
+        const int ok = ds4_gpu_init() && check_loop_reference(argv[2]);
+        ds4_gpu_cleanup();
+        return ok ? 0 : 1;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--loop")) {
+        const int ok = ds4_gpu_init() && check_loop_lora() && check_loop_lora_pair() && check_loop_workspace();
+        ds4_gpu_cleanup();
+        return ok ? 0 : 1;
+    }
+#endif
     if (argc != 1) return 2;
     int ok = ds4_gpu_init() && check_router() && check_quantization() && check_engram() && check_rope_stride() &&
              check_rope_quantize() && check_deferred_hc() && check_pool() && check_candidates() && check_candidates_batch(16449, 17, 16400) &&
@@ -2401,6 +2585,9 @@ int main(int argc, char **argv) {
     ok = ok && check_split_collapse();
     ok = ok && check_index_score_bf16();
     ok = ok && check_decode_topk();
+#ifdef __APPLE__
+    ok = ok && check_loop_lora() && check_loop_lora_pair() && check_loop_workspace();
+#endif
     ds4_gpu_cleanup();
     return ok ? 0 : 1;
 }

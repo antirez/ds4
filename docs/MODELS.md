@@ -83,6 +83,10 @@ about 81 GiB of main weights, plus context and runtime buffers. Both machines
 need the complete GGUF on disk. A 256 GB or larger Mac can instead hold all
 main weights; full residency has been tested on an M3 Ultra with 512 GB.
 
+The [V4.1 recurrent-depth adapter](DEEPSEEK41_LOOP.md) is available as an
+opt-in mode for one resident Metal text session with the 1017 Q2 GGUF. It
+supports CLI and server inference with a separate disk KV namespace.
+
 Q4 needs SSD streaming on smaller Macs, or a 512 GB Mac for full residency.
 It does not fit resident TP across two 128 GB Macs. Download it with
 `./download_model.sh ds41f-q4` and select `gguf/DeepSeek-V4.1-Flash-Q4.gguf`.
