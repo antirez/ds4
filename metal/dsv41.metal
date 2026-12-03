@@ -848,6 +848,20 @@ struct ds41_loop_lora_args {
     uint add;
 };
 
+static inline float ds41_loop_lora_dot(device const float *x, device const float *a,
+                                      uint input, uint lane) {
+    float sum = 0.0f;
+    for (uint i = lane; i < input; i += 32u) sum = fma(x[i], a[i], sum);
+    return simd_sum(sum);
+}
+
+static inline float ds41_loop_lora_delta(device const float *low, device const float *b,
+                                        uint rank, uint output, uint pos) {
+    float sum = 0.0f;
+    for (uint j = 0; j < rank; j++) sum = fma(low[j], b[j * output + pos], sum);
+    return sum;
+}
+
 kernel void kernel_dsv41_loop_lora_a(
         constant ds41_loop_lora_args &args [[buffer(0)]],
         device const float *x [[buffer(1)]],
@@ -858,9 +872,7 @@ kernel void kernel_dsv41_loop_lora_a(
     const uint n = (args.input + args.output) * args.rank;
     device const float *a = weights + (group.y % args.factor_groups) * n + group.x * args.input;
     x += group.y * args.input;
-    float sum = 0.0f;
-    for (uint i = lane; i < args.input; i += 32u) sum = fma(x[i], a[i], sum);
-    sum = simd_sum(sum);
+    const float sum = ds41_loop_lora_dot(x, a, args.input, lane);
     if (lane == 0) low[group.y * args.rank + group.x] = sum;
 }
 
@@ -874,8 +886,7 @@ kernel void kernel_dsv41_loop_lora_b(
     const uint n = (args.input + args.output) * args.rank;
     device const float *b = weights + (pos.y % args.factor_groups) * n + args.input * args.rank;
     low += pos.y * args.rank;
-    float sum = 0.0f;
-    for (uint j = 0; j < args.rank; j++) sum = fma(low[j], b[j * args.output + pos.x], sum);
+    const float sum = ds41_loop_lora_delta(low, b, args.rank, args.output, pos.x);
     const uint index = pos.y * args.output + pos.x;
     if (!args.add) {
         out[index] = sum;
@@ -883,6 +894,43 @@ kernel void kernel_dsv41_loop_lora_b(
         // The trainer adds both projections in F32 before BF16 rounding.
         out[index] = dsv41_bf16(out[index] + args.scale * sum);
     }
+}
+
+// The Q/KV and shared gate/up pairs consume the same input. Both low-rank
+// projections fit in one launch for each factor, with separate scratch rows.
+struct ds41_loop_lora_pair_args {
+    uint input, rank, output0, output1;
+    float scale;
+};
+
+kernel void kernel_dsv41_loop_lora_pair_a(
+        constant ds41_loop_lora_pair_args &args [[buffer(0)]],
+        device const float *x [[buffer(1)]],
+        device const float *weights0 [[buffer(2)]],
+        device const float *weights1 [[buffer(3)]],
+        device float *low [[buffer(4)]],
+        uint2 group [[threadgroup_position_in_grid]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    device const float *weights = group.y == 0 ? weights0 : weights1;
+    const float sum = ds41_loop_lora_dot(x, weights + group.x * args.input, args.input, lane);
+    if (lane == 0) low[group.y * args.rank + group.x] = sum;
+}
+
+kernel void kernel_dsv41_loop_lora_pair_b(
+        constant ds41_loop_lora_pair_args &args [[buffer(0)]],
+        device float *out0 [[buffer(1)]],
+        device const float *weights0 [[buffer(2)]],
+        device const float *weights1 [[buffer(3)]],
+        device const float *low [[buffer(4)]],
+        device float *out1 [[buffer(5)]],
+        uint2 pos [[thread_position_in_grid]]) {
+    const uint output = pos.y == 0 ? args.output0 : args.output1;
+    if (pos.x >= output) return;
+    device float *out = pos.y == 0 ? out0 : out1;
+    device const float *weights = pos.y == 0 ? weights0 : weights1;
+    const float delta = ds41_loop_lora_delta(low + pos.y * args.rank,
+        weights + args.input * args.rank, args.rank, output, pos.x);
+    out[pos.x] = dsv41_bf16(out[pos.x] + args.scale * delta);
 }
 
 constant uint ds41_loop_width = 5120u;

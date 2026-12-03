@@ -187,3 +187,12 @@ static bool ds41_loop_delta(ds41_gpu_graph *g, int target, ds4_gpu_tensor *out,
         g->loop->rank, ds41_loop_shape[site].input, ds41_loop_shape[site].output,
         DS41_LOOP_RANK, ds41_loop_shape[site].groups, ds41_loop_shape[site].groups, 2.0f, true) != 0;
 }
+
+static bool ds41_loop_delta_pair(ds41_gpu_graph *g, int site0, int site1,
+                                ds4_gpu_tensor *out0, ds4_gpu_tensor *out1,
+                                const ds4_gpu_tensor *in) {
+    ds4_gpu_tensor **factor = g->loop->factor[g->loop_layer - DS41_LOOP_FIRST];
+    return ds4_gpu_dsv41_loop_lora_pair(out0, out1, in, factor[site0], factor[site1], g->loop->rank,
+        ds41_loop_shape[site0].input, DS41_LOOP_RANK, ds41_loop_shape[site0].output,
+        ds41_loop_shape[site1].output, 2.0f) != 0;
+}

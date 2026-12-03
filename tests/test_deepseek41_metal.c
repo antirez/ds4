@@ -90,6 +90,38 @@ static int check_loop_lora(void) {
     return 1;
 }
 
+static int check_loop_lora_pair(void) {
+    enum { INPUT = 64, RANK = 16, OUT0 = 17, OUT1 = 139 };
+    float input[INPUT], weights0[(INPUT + OUT0) * RANK], weights1[(INPUT + OUT1) * RANK];
+    float initial[OUT0 + OUT1];
+    for (size_t i = 0; i < INPUT; i++) input[i] = bf16(random_value());
+    for (size_t i = 0; i < sizeof(weights0) / sizeof(float); i++) weights0[i] = random_value() / 32.0f;
+    for (size_t i = 0; i < sizeof(weights1) / sizeof(float); i++) weights1[i] = random_value() / 32.0f;
+    for (size_t i = 0; i < OUT0 + OUT1; i++) initial[i] = bf16(random_value());
+    ds4_gpu_tensor *x = upload(input, sizeof(input));
+    ds4_gpu_tensor *w0 = upload(weights0, sizeof(weights0)), *w1 = upload(weights1, sizeof(weights1));
+    ds4_gpu_tensor *out0 = upload(initial, OUT0 * sizeof(float));
+    ds4_gpu_tensor *out1 = upload(initial + OUT0, OUT1 * sizeof(float));
+    ds4_gpu_tensor *ref0 = upload(initial, OUT0 * sizeof(float));
+    ds4_gpu_tensor *ref1 = upload(initial + OUT0, OUT1 * sizeof(float));
+    ds4_gpu_tensor *low = upload(NULL, 2 * RANK * sizeof(float));
+    CHECK(x && w0 && w1 && out0 && out1 && ref0 && ref1 && low);
+    CHECK(ds4_gpu_dsv41_loop_lora(ref0, x, w0, low, INPUT, OUT0, RANK, 1, 1, 2.0f, true));
+    CHECK(ds4_gpu_dsv41_loop_lora(ref1, x, w1, low, INPUT, OUT1, RANK, 1, 1, 2.0f, true));
+    CHECK(ds4_gpu_dsv41_loop_lora_pair(out0, out1, x, w0, w1, low, INPUT, RANK, OUT0, OUT1, 2.0f));
+    CHECK(!memcmp(ds4_gpu_tensor_contents(out0), ds4_gpu_tensor_contents(ref0), OUT0 * sizeof(float)));
+    CHECK(!memcmp(ds4_gpu_tensor_contents(out1), ds4_gpu_tensor_contents(ref1), OUT1 * sizeof(float)));
+    ds4_gpu_tensor_free(low);
+    ds4_gpu_tensor_free(ref1);
+    ds4_gpu_tensor_free(ref0);
+    ds4_gpu_tensor_free(out1);
+    ds4_gpu_tensor_free(out0);
+    ds4_gpu_tensor_free(w1);
+    ds4_gpu_tensor_free(w0);
+    ds4_gpu_tensor_free(x);
+    return 1;
+}
+
 static float loop_test_rms(const float *x, size_t count) {
     double sum = 0;
     for (size_t i = 0; i < count; i++) sum += (double)x[i] * x[i];
@@ -2535,7 +2567,7 @@ int main(int argc, char **argv) {
         return ok ? 0 : 1;
     }
     if (argc == 2 && !strcmp(argv[1], "--loop")) {
-        const int ok = ds4_gpu_init() && check_loop_lora() && check_loop_workspace();
+        const int ok = ds4_gpu_init() && check_loop_lora() && check_loop_lora_pair() && check_loop_workspace();
         ds4_gpu_cleanup();
         return ok ? 0 : 1;
     }
@@ -2554,7 +2586,7 @@ int main(int argc, char **argv) {
     ok = ok && check_index_score_bf16();
     ok = ok && check_decode_topk();
 #ifdef __APPLE__
-    ok = ok && check_loop_lora() && check_loop_workspace();
+    ok = ok && check_loop_lora() && check_loop_lora_pair() && check_loop_workspace();
 #endif
     ds4_gpu_cleanup();
     return ok ? 0 : 1;

@@ -42111,9 +42111,8 @@ static bool ds41_attention_project(ds41_gpu_graph *g, const ds4_model *m,
     if (!(paired || (ds41_matmul(g->qr, m, l->attn_q_a, g->norm, !g->loop_layer) &&
                      ds41_matmul(g->kv, m, l->attn_kv, g->norm, !g->loop_layer)))) return false;
 #ifdef __APPLE__
-    if (g->loop_layer &&
-        (!ds41_loop_delta(g, DS41_LOOP_WQA, g->qr, g->norm) ||
-         !ds41_loop_delta(g, DS41_LOOP_WKV, g->kv, g->norm))) return false;
+    if (g->loop_layer && !ds41_loop_delta_pair(g, DS41_LOOP_WQA, DS41_LOOP_WKV,
+                                              g->qr, g->kv, g->norm)) return false;
 #endif
     if (!ds4_gpu_dsv41_norm_pair_rows(g->qr, g->qr, l->attn_q_a_norm->abs_offset, DS4_N_LORA_Q,
                                       g->kv, g->kv, l->attn_kv_a_norm->abs_offset, DS4_N_HEAD_DIM,
@@ -42453,9 +42452,8 @@ static bool ds41_moe_partial(ds41_gpu_graph *g, const ds4_model *m,
            !ds41_matmul(g->shared_gate, m, l->ffn_gate_shexp, g->norm, !g->loop_layer) ||
            !ds41_matmul(g->shared_up, m, l->ffn_up_shexp, g->norm, !g->loop_layer) ||
 #ifdef __APPLE__
-           (g->loop_layer &&
-            (!ds41_loop_delta(g, DS41_LOOP_W1, g->shared_gate, g->norm) ||
-             !ds41_loop_delta(g, DS41_LOOP_W3, g->shared_up, g->norm))) ||
+           (g->loop_layer && !ds41_loop_delta_pair(g, DS41_LOOP_W1, DS41_LOOP_W3,
+                                                   g->shared_gate, g->shared_up, g->norm)) ||
 #endif
            !ds4_gpu_swiglu_tensor(g->shared_mid, g->shared_gate, g->shared_up,
                                  DS4_N_FF_EXP, DS4_SWIGLU_CLAMP_EXP, 1.0f))) ||
