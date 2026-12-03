@@ -635,7 +635,7 @@ static int check_candidates(void) {
             CHECK(ds4_gpu_dsv41_candidate_blocks(b, s, n, rows, start, ratio));
             CHECK(ds4_gpu_indexer_topk_tensor(t, b, blocks, rows, top));
             CHECK(ds4_gpu_dsv4_topk_mask_tensor(m, t, blocks, rows, top));
-            CHECK(ds4_gpu_dsv41_candidate_filter(s, m, n, rows, start, ratio, 0));
+            CHECK(ds4_gpu_dsv41_candidate_filter(s, m, n, rows, start, ratio, 0, false));
             CHECK(ds4_gpu_end_commands());
             CHECK(ds4_gpu_tensor_read(b, 0, maxima, (size_t)blocks * rows * 4));
             CHECK(ds4_gpu_tensor_read(s, 0, got, (size_t)n * rows * 4));
@@ -662,8 +662,8 @@ static int check_candidates(void) {
         }
         CHECK(!ds4_gpu_dsv41_candidate_blocks(b, s, n, rows, UINT32_MAX, 1));
         CHECK(!ds4_gpu_dsv41_candidate_blocks(b, s, n, rows, 0, 0));
-        CHECK(!ds4_gpu_dsv41_candidate_filter(s, m, n, rows + 1, 0, 1, 0));
-        CHECK(blocks == 1 || !ds4_gpu_dsv41_candidate_filter(s, m, n, rows, 0, 1, blocks - 1));
+        CHECK(!ds4_gpu_dsv41_candidate_filter(s, m, n, rows + 1, 0, 1, 0, false));
+        CHECK(blocks == 1 || !ds4_gpu_dsv41_candidate_filter(s, m, n, rows, 0, 1, blocks - 1, false));
         ds4_gpu_tensor_free(s); ds4_gpu_tensor_free(b); ds4_gpu_tensor_free(t); ds4_gpu_tensor_free(m);
         free(scores); free(got); free(maxima); free(sorted); free(kept);
     }
@@ -674,6 +674,7 @@ static int check_candidates(void) {
 /* Batched block top-k, strided masks and filtering against the per-row calls. */
 static int check_candidates_batch(uint32_t n, uint32_t rows, uint32_t start) {
     const uint32_t blocks = (n + 7) / 8, stride = blocks + 3;
+    const uint32_t packed_stride = (blocks + 31) / 32 + 3;
     float *scores = malloc((size_t)n * rows * 4), *got = malloc((size_t)n * rows * 4);
     float *mask = malloc((size_t)stride * rows * 4);
     CHECK(scores && got && mask);
@@ -685,7 +686,11 @@ static int check_candidates_batch(uint32_t n, uint32_t rows, uint32_t start) {
     ds4_gpu_tensor *t = upload(NULL, (size_t)2048 * rows * 4);
     ds4_gpu_tensor *ref = upload(NULL, (size_t)2048 * rows * 4);
     ds4_gpu_tensor *m = upload(mask, (size_t)stride * rows * 4);
-    CHECK(s && b && t && ref && m);
+    ds4_gpu_tensor *packed = upload(NULL, (size_t)packed_stride * rows * 4);
+    ds4_gpu_tensor *packed_scores = upload(scores, (size_t)n * rows * 4);
+    ds4_gpu_tensor *dense_ids = upload(NULL, (size_t)512 * rows * 4);
+    ds4_gpu_tensor *packed_ids = upload(NULL, (size_t)512 * rows * 4);
+    CHECK(s && b && t && ref && m && packed && packed_scores && dense_ids && packed_ids);
     CHECK(ds4_gpu_begin_commands());
     CHECK(ds4_gpu_dsv41_candidate_blocks(b, s, n, rows, start, 1));
     for (uint32_t r = 0; r < rows; r++) {
@@ -697,13 +702,19 @@ static int check_candidates_batch(uint32_t n, uint32_t rows, uint32_t start) {
         ds4_gpu_tensor_free(out); ds4_gpu_tensor_free(br);
     }
     CHECK(ds4_gpu_dsv41_candidate_topk_batch(t, b, blocks, rows, start));
-    CHECK(ds4_gpu_dsv41_candidate_mask_batch(m, t, blocks, rows, stride));
-    CHECK(ds4_gpu_dsv41_candidate_filter(s, m, n, rows, start, 1, stride));
+    CHECK(ds4_gpu_dsv41_candidate_mask_batch(m, t, blocks, rows, stride, false));
+    CHECK(ds4_gpu_dsv41_candidate_filter(s, m, n, rows, start, 1, stride, false));
+    CHECK(ds4_gpu_dsv41_candidate_mask_batch(packed, t, blocks, rows, packed_stride, true));
+    CHECK(ds4_gpu_dsv41_candidate_filter(packed_scores, packed, n, rows, start, 1, packed_stride, true));
+    CHECK(ds4_gpu_dsv41_indexer_topk_batch(dense_ids, s, n, rows, start, 1));
+    CHECK(ds4_gpu_dsv41_indexer_topk_batch(packed_ids, packed_scores, n, rows, start, 1));
     CHECK(ds4_gpu_end_commands() && ds4_gpu_synchronize());
     const int32_t *ids = ds4_gpu_tensor_contents(t), *expected = ds4_gpu_tensor_contents(ref);
     CHECK(ids && expected && !memcmp(ids, expected, (size_t)2048 * rows * 4));
     CHECK(ds4_gpu_tensor_read(m, 0, mask, (size_t)stride * rows * 4));
     CHECK(ds4_gpu_tensor_read(s, 0, got, (size_t)n * rows * 4));
+    CHECK(!memcmp(got, ds4_gpu_tensor_contents(packed_scores), (size_t)n * rows * 4));
+    CHECK(!memcmp(ds4_gpu_tensor_contents(dense_ids), ds4_gpu_tensor_contents(packed_ids), (size_t)512 * rows * 4));
     for (uint32_t r = 0; r < rows; r++) {
         uint32_t visible = start + r + 1;
         if (visible > n) visible = n;
@@ -720,7 +731,10 @@ static int check_candidates_batch(uint32_t n, uint32_t rows, uint32_t start) {
         }
     }
     CHECK(!ds4_gpu_dsv41_candidate_topk_batch(t, b, blocks, rows, 16376));
-    CHECK(!ds4_gpu_dsv41_candidate_mask_batch(m, t, blocks, rows, blocks - 1));
+    CHECK(!ds4_gpu_dsv41_candidate_mask_batch(m, t, blocks, rows, blocks - 1, false));
+    CHECK(!ds4_gpu_dsv41_candidate_mask_batch(packed, t, blocks, rows, (blocks + 31) / 32 - 1, true));
+    ds4_gpu_tensor_free(packed_ids); ds4_gpu_tensor_free(dense_ids);
+    ds4_gpu_tensor_free(packed_scores); ds4_gpu_tensor_free(packed);
     ds4_gpu_tensor_free(m); ds4_gpu_tensor_free(ref); ds4_gpu_tensor_free(t);
     ds4_gpu_tensor_free(b); ds4_gpu_tensor_free(s);
     free(scores); free(got); free(mask);
@@ -1184,7 +1198,7 @@ static int check_indexer_batch(void) {
             mask[i] = (i + range) % 3u ? -INFINITY : 0.0f;
         ds4_gpu_tensor *mt = upload(mask, sizeof(mask));
         CHECK(mt && ds4_gpu_dsv41_indexer_scores_batch(reference, qt, wt, kt, KEYS, 1, KEYS - 1, 1));
-        CHECK(ds4_gpu_dsv41_candidate_filter(reference, mt, KEYS, 1, KEYS - 1, 1, 0));
+        CHECK(ds4_gpu_dsv41_candidate_filter(reference, mt, KEYS, 1, KEYS - 1, 1, 0, false));
         s[KEYS] = 12345;
         CHECK(ds4_gpu_dsv41_indexer_scores_masked_one(st, qt, wt, kt, mt, KEYS));
         CHECK(ds4_gpu_synchronize() && s[KEYS] == 12345);
@@ -1819,8 +1833,9 @@ static int check_index_candidates(void) {
     ds4_gpu_tensor *source = upload(NULL, (size_t)max_keys * 4), *cand = upload(NULL, 16384 * 4);
     ds4_gpu_tensor *list = upload(NULL, 2048 * 4), *blocks_t = upload(NULL, (size_t)max_blocks * 4);
     ds4_gpu_tensor *picked = upload(NULL, 2048 * 4), *mask = upload(NULL, (size_t)max_blocks * 4);
+    ds4_gpu_tensor *packed_mask = upload(NULL, ((size_t)max_blocks + 31) / 32 * 4);
     ds4_gpu_tensor *old_sel = upload(NULL, TOP * 4), *new_sel = upload(NULL, TOP * 4);
-    CHECK(qt && wt && kt && full && plain && source && cand && list && blocks_t && picked && mask &&
+    CHECK(qt && wt && kt && full && plain && source && cand && list && blocks_t && picked && mask && packed_mask &&
           old_sel && new_sel);
     float *q = ds4_gpu_tensor_contents(qt), *w = ds4_gpu_tensor_contents(wt);
     float *k = ds4_gpu_tensor_contents(kt), *s = ds4_gpu_tensor_contents(source);
@@ -1857,6 +1872,7 @@ static int check_index_candidates(void) {
             CHECK(ds4_gpu_dsv41_candidate_blocks(blocks_t, source, n, 1, n - 1, 1));
             CHECK(ds4_gpu_dsv41_indexer_topk_tensor(picked, blocks_t, blocks, 1, 2048));
             CHECK(ds4_gpu_dsv4_topk_mask_tensor(mask, picked, blocks, 1, 2048));
+            CHECK(ds4_gpu_dsv41_candidate_mask_batch(packed_mask, picked, blocks, 1, (blocks + 31) / 32, true));
             CHECK(ds4_gpu_dsv41_indexer_score_one_tensor(plain, qt, wt, kt, n, HEADS, DIM, 1.0f / 64.0f, false));
             CHECK(ds4_gpu_end_commands());
             ds4_gpu_test_set_flags(DS4_GPU_TEST_COUNT_KERNELS);
@@ -1869,12 +1885,12 @@ static int check_index_candidates(void) {
                     const double t0 = monotonic_seconds();
                     CHECK(ds4_gpu_begin_commands());
                     if (path) {
-                        CHECK(ds4_gpu_dsv41_indexer_candidates_tensor(new_sel, cand, list, qt, wt, kt, mask,
-                            n, 1.0f / 64.0f, TOP, path >= 2));
+                        CHECK(ds4_gpu_dsv41_indexer_candidates_tensor(new_sel, cand, list, qt, wt, kt, packed_mask,
+                            n, 1.0f / 64.0f, TOP, path >= 2, true));
                     } else {
                         CHECK(ds4_gpu_dsv41_indexer_score_one_tensor(full, qt, wt, kt, n, HEADS, DIM,
                             1.0f / 64.0f, false));
-                        CHECK(ds4_gpu_dsv41_candidate_filter(full, mask, n, 1, n - 1, 1, 0));
+                        CHECK(ds4_gpu_dsv41_candidate_filter(full, mask, n, 1, n - 1, 1, 0, false));
                         CHECK(ds4_gpu_dsv41_indexer_topk_tensor(old_sel, full, n, 1, TOP));
                     }
                     CHECK(ds4_gpu_end_commands() && ds4_gpu_synchronize());
@@ -1910,7 +1926,7 @@ static int check_index_candidates(void) {
             CHECK(ds4_gpu_dsv41_indexer_topk_tensor(picked, blocks_t, blocks, 1, 2048));
             CHECK(ds4_gpu_dsv4_topk_mask_tensor(masks[i], picked, blocks, 1, 2048));
             CHECK(ds4_gpu_dsv41_indexer_score_one_tensor(full, qt, wt, kt, n, HEADS, DIM, 1.0f / 64.0f, false));
-            CHECK(ds4_gpu_dsv41_candidate_filter(full, masks[i], n, 1, n - 1, 1, 0));
+            CHECK(ds4_gpu_dsv41_candidate_filter(full, masks[i], n, 1, n - 1, 1, 0, false));
             CHECK(ds4_gpu_dsv41_indexer_topk_tensor(old_sel, full, n, 1, TOP));
             CHECK(ds4_gpu_end_commands() && ds4_gpu_synchronize());
             memcpy(ref[i], a, sizeof(ref[i]));
@@ -1923,7 +1939,7 @@ static int check_index_candidates(void) {
             const uint64_t reused = ds4_gpu_test_kernel_runs("candidate list reused");
             CHECK(ds4_gpu_begin_commands());
             CHECK(ds4_gpu_dsv41_indexer_candidates_tensor(new_sel, cand, list, qt, wt, kt, m_i, n, 1.0f / 64.0f, TOP,
-                record == m_i));
+                record == m_i, false));
             CHECK(ds4_gpu_end_commands() && ds4_gpu_synchronize());
             CHECK(ds4_gpu_test_kernel_runs("candidate list reused") == reused + (record == m_i));
             CHECK(!memcmp(b, ref[steps[i]], sizeof(ref[0])));
@@ -1932,9 +1948,9 @@ static int check_index_candidates(void) {
         ds4_gpu_tensor_free(masks[1]);
     }
     CHECK(!ds4_gpu_dsv41_indexer_candidates_tensor(new_sel, cand, list, qt, wt, kt, mask,
-        16384, 1.0f / 64.0f, TOP, 0));
+        16384, 1.0f / 64.0f, TOP, 0, false));
     ds4_gpu_tensor *tensors[] = {qt, wt, kt, full, plain, source, cand, list, blocks_t, picked, mask,
-                                 old_sel, new_sel};
+                                 packed_mask, old_sel, new_sel};
     for (size_t i = 0; i < sizeof(tensors) / sizeof(*tensors); i++) ds4_gpu_tensor_free(tensors[i]);
     return 1;
 }

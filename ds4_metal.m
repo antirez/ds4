@@ -50728,23 +50728,24 @@ int ds4_gpu_dsv41_pool2(ds4_gpu_tensor *out,
 static int dsv41_candidates(ds4_gpu_tensor *out, const ds4_gpu_tensor *scores,
                             const ds4_gpu_tensor *mask, uint32_t width,
                             uint32_t rows, uint32_t start, uint32_t ratio,
-                            uint32_t mask_stride) {
+                            uint32_t mask_stride, bool packed) {
     if (!width || width > UINT32_MAX - 7u || !rows || !ratio ||
         rows > UINT32_MAX - start) return 0;
     const uint32_t blocks = (width + 7u) / 8u;
+    const uint32_t mask_words = packed ? (blocks + 31u) / 32u : blocks;
     const uint32_t output_width = mask ? width : blocks;
-    if (!mask_stride) mask_stride = blocks;
-    if (mask_stride < blocks ||
+    if (!mask_stride) mask_stride = mask_words;
+    if (mask_stride < mask_words ||
         !dsv41_tensor_has_floats(scores, (uint64_t)width * rows) ||
         !dsv41_tensor_has_floats(out, (uint64_t)output_width * rows) ||
-        (mask && !dsv41_tensor_has_floats(mask, (uint64_t)mask_stride * (rows - 1u) + blocks)))
+        (mask && !dsv41_tensor_has_floats(mask, (uint64_t)mask_stride * (rows - 1u) + mask_words)))
         return 0;
     if (!g_initialized && !ds4_gpu_init()) return 0;
     @autoreleasepool {
         id<MTLComputePipelineState> pipeline = ds4_gpu_get_pipeline(mask ?
             "kernel_dsv41_candidate_filter" : "kernel_dsv41_candidate_blocks");
         if (!pipeline) return 0;
-        const uint32_t args[] = {width, rows, start, ratio, mask_stride};
+        const uint32_t args[] = {width, rows, start, ratio, mask_stride, packed};
         int owned = 0;
         id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
         id<MTLComputeCommandEncoder> enc = cb ? ds4_gpu_compute_encoder(cb) : nil;
@@ -50766,16 +50767,16 @@ int ds4_gpu_dsv41_candidate_blocks(ds4_gpu_tensor *blocks,
                                   const ds4_gpu_tensor *scores,
                                   uint32_t width, uint32_t rows,
                                   uint32_t start, uint32_t ratio) {
-    return dsv41_candidates(blocks, scores, NULL, width, rows, start, ratio, 0);
+    return dsv41_candidates(blocks, scores, NULL, width, rows, start, ratio, 0, false);
 }
 
 int ds4_gpu_dsv41_candidate_filter(ds4_gpu_tensor *scores,
                                   const ds4_gpu_tensor *block_mask,
                                   uint32_t width, uint32_t rows,
                                   uint32_t start, uint32_t ratio,
-                                  uint32_t mask_stride) {
+                                  uint32_t mask_stride, bool packed) {
     if (!block_mask) return 0;
-    return dsv41_candidates(scores, scores, block_mask, width, rows, start, ratio, mask_stride);
+    return dsv41_candidates(scores, scores, block_mask, width, rows, start, ratio, mask_stride, packed);
 }
 
 /* Row t sees (start + t + 8) / 8 blocks: the causal sort with start + 7 and
@@ -50792,8 +50793,30 @@ int ds4_gpu_dsv41_candidate_topk_batch(ds4_gpu_tensor *selected,
 int ds4_gpu_dsv41_candidate_mask_batch(ds4_gpu_tensor *mask,
                                       const ds4_gpu_tensor *selected,
                                       uint32_t width, uint32_t rows,
-                                      uint32_t mask_stride) {
-    return ds4_gpu_dsv4_topk_mask_tensor_impl(mask, selected, width, rows, 2048u, mask_stride);
+                                      uint32_t mask_stride, bool packed) {
+    if (!packed)
+        return ds4_gpu_dsv4_topk_mask_tensor_impl(mask, selected, width, rows, 2048u, mask_stride);
+    const uint32_t words = ((uint64_t)width + 31u) / 32u;
+    const uint64_t count = (uint64_t)mask_stride * rows;
+    if (!width || !rows || mask_stride < words || !dsv41_tensor_has_floats(mask, count) ||
+        !dsv41_tensor_has_floats(selected, (uint64_t)rows * 2048u) ||
+        !ds4_gpu_tensor_fill_f32(mask, 0, count)) return 0;
+    @autoreleasepool {
+        id<MTLComputePipelineState> pipeline = ds4_gpu_get_pipeline("kernel_dsv41_candidate_mask_scatter");
+        if (!pipeline) return 0;
+        const uint32_t args[] = {width, mask_stride};
+        int owned = 0;
+        id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
+        id<MTLComputeCommandEncoder> enc = cb ? ds4_gpu_compute_encoder(cb) : nil;
+        if (!enc) return 0;
+        [enc setComputePipelineState:pipeline];
+        [enc setBytes:args length:sizeof(args) atIndex:0];
+        [enc setBuffer:ds4_gpu_tensor_buffer(selected) offset:ds4_gpu_tensor_offset(selected) atIndex:1];
+        [enc setBuffer:ds4_gpu_tensor_buffer(mask) offset:ds4_gpu_tensor_offset(mask) atIndex:2];
+        [enc dispatchThreads:MTLSizeMake(2048, rows, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        ds4_gpu_end_compute_encoder(cb, enc);
+        return ds4_gpu_finish_command_buffer(cb, owned, "V4.1 packed candidate mask");
+    }
 }
 
 /* The wide scorer and radix select of a filtered row, over its candidates
@@ -50804,19 +50827,20 @@ int ds4_gpu_dsv41_indexer_candidates_tensor(ds4_gpu_tensor *selected, ds4_gpu_te
                                            ds4_gpu_tensor *list, const ds4_gpu_tensor *q,
                                            const ds4_gpu_tensor *weights, const ds4_gpu_tensor *keys,
                                            const ds4_gpu_tensor *block_mask, uint32_t n_comp,
-                                           float scale, uint32_t top_k, int list_ready) {
+                                           float scale, uint32_t top_k, int list_ready, bool packed) {
     static id<MTLComputePipelineState> list_pipeline, score_pipeline, ids_pipeline;
     static int env = -1;
     if (env < 0) env = !getenv("DS4_METAL_DISABLE_V41_INDEX_CANDIDATES");
     /* the decode top-k reuses a ready list and maps the ids in the winners' sort */
     const bool once = ds4_gpu_v41_on(DS4_GPU_V41_DECODE_TOPK);
     const uint32_t blocks = n_comp <= (1u << 23) ? (n_comp + 7u) / 8u : 0u;
+    const uint32_t mask_words = packed ? (blocks + 31u) / 32u : blocks;
     const uint32_t count = 16384u - (blocks * 8u - n_comp);
     if (!env || blocks <= 2048u || !top_k || top_k > 2048u || ds4_gpu_v41_index_score_wide_off() ||
         getenv("DS4_METAL_DISABLE_V41_TOPK_SELECT") ||
         (g_test_flags & DS4_GPU_TEST_INDEX_SCORE_DIRECT) != 0u ||
         !dsv41_tensor_has_floats(selected, top_k) || !dsv41_tensor_has_floats(scores, count) ||
-        !dsv41_tensor_has_floats(list, 2048u) || !dsv41_tensor_has_floats(block_mask, blocks) ||
+        !dsv41_tensor_has_floats(list, 2048u) || !dsv41_tensor_has_floats(block_mask, mask_words) ||
         !dsv41_tensor_has_floats(q, 4096u) || !dsv41_tensor_has_floats(weights, 32u) ||
         !dsv41_tensor_has_floats(keys, (uint64_t)n_comp * 128u)) return 0;
     if (!g_initialized && !ds4_gpu_init()) return 0;
@@ -50840,8 +50864,9 @@ int ds4_gpu_dsv41_indexer_candidates_tensor(ds4_gpu_tensor *selected, ds4_gpu_te
         if (!enc) return 0;
         if (once && list_ready) DS4_TEST_NOTE("candidate list reused");
         else {
+            const uint32_t mask_args[] = {blocks, packed};
             [enc setComputePipelineState:list_pipeline];
-            [enc setBytes:&blocks length:sizeof(blocks) atIndex:0];
+            [enc setBytes:mask_args length:sizeof(mask_args) atIndex:0];
             [enc setBuffer:ds4_gpu_tensor_buffer(block_mask) offset:ds4_gpu_tensor_offset(block_mask) atIndex:1];
             [enc setBuffer:ds4_gpu_tensor_buffer(list) offset:ds4_gpu_tensor_offset(list) atIndex:2];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];

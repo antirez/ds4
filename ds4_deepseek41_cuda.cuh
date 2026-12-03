@@ -497,8 +497,8 @@ extern "C" int ds4_gpu_dsv41_candidate_blocks(ds4_gpu_tensor *out, const ds4_gpu
 
 extern "C" int ds4_gpu_dsv41_candidate_filter(ds4_gpu_tensor *scores, const ds4_gpu_tensor *mask,
                                               uint32_t width, uint32_t rows, uint32_t start, uint32_t ratio,
-                                              uint32_t mask_stride) {
-    return mask && dsv41_candidates(scores, scores, mask, width, rows, start, ratio, mask_stride);
+                                              uint32_t mask_stride, bool packed) {
+    return !packed && mask && dsv41_candidates(scores, scores, mask, width, rows, start, ratio, mask_stride);
 }
 
 extern "C" int ds4_gpu_dsv41_candidate_topk_batch(ds4_gpu_tensor *selected, const ds4_gpu_tensor *blocks,
@@ -520,8 +520,8 @@ extern "C" int ds4_gpu_dsv41_candidate_topk_batch(ds4_gpu_tensor *selected, cons
 }
 
 extern "C" int ds4_gpu_dsv41_candidate_mask_batch(ds4_gpu_tensor *mask, const ds4_gpu_tensor *selected,
-                                                  uint32_t width, uint32_t rows, uint32_t mask_stride) {
-    if (!rows || mask_stride < width ||
+                                                  uint32_t width, uint32_t rows, uint32_t mask_stride, bool packed) {
+    if (packed || !rows || mask_stride < width ||
         !dsv41_has_floats(selected, (uint64_t)rows * 2048u) ||
         !dsv41_has_floats(mask, (uint64_t)mask_stride * (rows - 1u) + width)) return 0;
     for (uint32_t row = 0; row < rows; row++) {
