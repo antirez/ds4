@@ -54438,3 +54438,77 @@ int ds4_gpu_qwen4_hc_mix_rows_tensor(ds4_gpu_tensor *mixed, const ds4_gpu_tensor
     return qwen4_dispatch(QWEN4_K_HC_MIX_ROWS, &args, sizeof(args), b, 3,
                           MTLSizeMake((n_embd + 255) / 256, n_tokens, 1), MTLSizeMake(256, 1, 1), 0);
 }
+
+int ds4_gpu_dsv41_loop_lora(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+                            const ds4_gpu_tensor *weights, ds4_gpu_tensor *low,
+                            uint32_t input, uint32_t output, uint32_t rank,
+                            uint32_t groups, uint32_t factor_groups, float scale, bool add) {
+    if (!input || !output || !rank || !groups || !factor_groups || groups % factor_groups ||
+        !dsv41_tensor_has_floats(out, (uint64_t)output * groups) ||
+        !dsv41_tensor_has_floats(x, (uint64_t)input * groups) ||
+        !dsv41_tensor_has_floats(low, (uint64_t)rank * groups) ||
+        !dsv41_tensor_has_floats(weights, ((uint64_t)input + output) * rank * factor_groups)) return 0;
+    @autoreleasepool {
+        id<MTLComputePipelineState> a = ds4_gpu_get_pipeline("kernel_dsv41_loop_lora_a");
+        id<MTLComputePipelineState> b = ds4_gpu_get_pipeline("kernel_dsv41_loop_lora_b");
+        if (!a || !b) return 0;
+        const struct { uint32_t input, output, rank, factor_groups; float scale; uint32_t add; } args =
+            {input, output, rank, factor_groups, scale, add};
+        int owned = 0;
+        id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
+        id<MTLComputeCommandEncoder> enc = cb ? ds4_gpu_compute_encoder(cb) : nil;
+        if (!enc) return 0;
+        [enc setComputePipelineState:a];
+        [enc setBytes:&args length:sizeof(args) atIndex:0];
+        [enc setBuffer:ds4_gpu_tensor_buffer(x) offset:ds4_gpu_tensor_offset(x) atIndex:1];
+        [enc setBuffer:ds4_gpu_tensor_buffer(weights) offset:ds4_gpu_tensor_offset(weights) atIndex:2];
+        [enc setBuffer:ds4_gpu_tensor_buffer(low) offset:ds4_gpu_tensor_offset(low) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(rank, groups, 1)
+             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc setComputePipelineState:b];
+        [enc setBuffer:ds4_gpu_tensor_buffer(out) offset:ds4_gpu_tensor_offset(out) atIndex:1];
+        [enc dispatchThreadgroups:MTLSizeMake((output + 127u) / 128u, groups, 1)
+             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        ds4_gpu_end_compute_encoder(cb, enc);
+        return ds4_gpu_finish_command_buffer(cb, owned, "V4.1 loop low-rank projection");
+    }
+}
+
+static int ds4_gpu_dsv41_loop_dispatch(const char *name, const ds4_gpu_tensor *const *inputs,
+                                       NSUInteger count, NSUInteger groups, NSUInteger threads,
+                                       const float *omega) {
+    @autoreleasepool {
+        id<MTLComputePipelineState> pipeline = ds4_gpu_get_pipeline(name);
+        if (!pipeline) return 0;
+        int owned = 0;
+        id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
+        id<MTLComputeCommandEncoder> enc = cb ? ds4_gpu_compute_encoder(cb) : nil;
+        if (!enc) return 0;
+        [enc setComputePipelineState:pipeline];
+        for (NSUInteger i = 0; i < count; i++)
+            [enc setBuffer:ds4_gpu_tensor_buffer(inputs[i]) offset:ds4_gpu_tensor_offset(inputs[i]) atIndex:i];
+        if (omega) [enc setBytes:omega length:sizeof(*omega) atIndex:count];
+        [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        ds4_gpu_end_compute_encoder(cb, enc);
+        return ds4_gpu_finish_command_buffer(cb, owned, "V4.1 loop workspace");
+    }
+}
+
+int ds4_gpu_dsv41_loop_normalize(ds4_gpu_tensor *normalized, ds4_gpu_tensor *metrics,
+                                 const ds4_gpu_tensor *anchor, const ds4_gpu_tensor *first) {
+    const ds4_gpu_tensor *inputs[] = {normalized, metrics, anchor, first};
+    return ds4_gpu_dsv41_loop_dispatch("kernel_dsv41_loop_normalize", inputs, 4, 4, 32, NULL);
+}
+
+int ds4_gpu_dsv41_loop_entry(ds4_gpu_tensor *hidden, const ds4_gpu_tensor *anchor,
+                             const ds4_gpu_tensor *normalized, const ds4_gpu_tensor *metrics,
+                             const ds4_gpu_tensor *delta, const ds4_gpu_tensor *gates) {
+    const ds4_gpu_tensor *inputs[] = {hidden, anchor, normalized, metrics, delta, gates};
+    return ds4_gpu_dsv41_loop_dispatch("kernel_dsv41_loop_entry", inputs, 6, 160, 128, NULL);
+}
+
+int ds4_gpu_dsv41_loop_contrast(ds4_gpu_tensor *hidden, const ds4_gpu_tensor *first, float omega) {
+    const ds4_gpu_tensor *inputs[] = {hidden, first};
+    return ds4_gpu_dsv41_loop_dispatch("kernel_dsv41_loop_contrast", inputs, 2, 4, 32, &omega);
+}

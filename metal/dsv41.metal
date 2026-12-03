@@ -839,3 +839,113 @@ kernel void kernel_dsv41_flash_attn_vec_reduce_heads(
                                         (short)FC_flash_attn_ext_vec_reduce_NWG,
                                         (short)FC_flash_attn_ext_vec_reduce_DV);
 }
+
+/* The packed adapter stores each group's A transposed and B input-major.
+ * Groups of the workspace entry share the same factors. */
+struct ds41_loop_lora_args {
+    uint input, output, rank, factor_groups;
+    float scale;
+    uint add;
+};
+
+kernel void kernel_dsv41_loop_lora_a(
+        constant ds41_loop_lora_args &args [[buffer(0)]],
+        device const float *x [[buffer(1)]],
+        device const float *weights [[buffer(2)]],
+        device float *low [[buffer(3)]],
+        uint2 group [[threadgroup_position_in_grid]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    const uint n = (args.input + args.output) * args.rank;
+    device const float *a = weights + (group.y % args.factor_groups) * n + group.x * args.input;
+    x += group.y * args.input;
+    float sum = 0.0f;
+    for (uint i = lane; i < args.input; i += 32u) sum = fma(x[i], a[i], sum);
+    sum = simd_sum(sum);
+    if (lane == 0) low[group.y * args.rank + group.x] = sum;
+}
+
+kernel void kernel_dsv41_loop_lora_b(
+        constant ds41_loop_lora_args &args [[buffer(0)]],
+        device float *out [[buffer(1)]],
+        device const float *weights [[buffer(2)]],
+        device const float *low [[buffer(3)]],
+        uint2 pos [[thread_position_in_grid]]) {
+    if (pos.x >= args.output) return;
+    const uint n = (args.input + args.output) * args.rank;
+    device const float *b = weights + (pos.y % args.factor_groups) * n + args.input * args.rank;
+    low += pos.y * args.rank;
+    float sum = 0.0f;
+    for (uint j = 0; j < args.rank; j++) sum = fma(low[j], b[j * args.output + pos.x], sum);
+    const uint index = pos.y * args.output + pos.x;
+    if (!args.add) {
+        out[index] = sum;
+    } else {
+        // The trainer adds both projections in F32 before BF16 rounding.
+        out[index] = dsv41_bf16(out[index] + args.scale * sum);
+    }
+}
+
+constant uint ds41_loop_width = 5120u;
+constant float ds41_loop_eps = 1e-6f;
+
+kernel void kernel_dsv41_loop_normalize(
+        device float *normalized [[buffer(0)]],
+        device float *metrics [[buffer(1)]],
+        device const float *anchor [[buffer(2)]],
+        device const float *first [[buffer(3)]],
+        uint stream [[threadgroup_position_in_grid]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    const uint base = stream * ds41_loop_width;
+    float a2 = 0.0f, s2 = 0.0f;
+    for (uint i = lane; i < ds41_loop_width; i += 32u) {
+        const float a = anchor[base + i], s = first[base + i];
+        a2 = fma(a, a, a2);
+        s2 = fma(s, s, s2);
+    }
+    a2 = simd_sum(a2) / float(ds41_loop_width);
+    s2 = simd_sum(s2) / float(ds41_loop_width);
+    const float ar = sqrt(a2 + ds41_loop_eps), sr = sqrt(s2 + ds41_loop_eps);
+    if (lane == 0) metrics[stream] = ar / sqrt(s2 / (s2 + ds41_loop_eps) + ds41_loop_eps);
+    for (uint i = lane; i < ds41_loop_width; i += 32u) {
+        normalized[2u * base + i] = first[base + i] / sr;
+        normalized[2u * base + ds41_loop_width + i] = anchor[base + i] / ar;
+    }
+}
+
+kernel void kernel_dsv41_loop_entry(
+        device float *hidden [[buffer(0)]],
+        device const float *anchor [[buffer(1)]],
+        device const float *normalized [[buffer(2)]],
+        device const float *metrics [[buffer(3)]],
+        device const float *delta [[buffer(4)]],
+        device const float *gates [[buffer(5)]],
+        uint i [[thread_position_in_grid]]) {
+    if (i >= 4u * ds41_loop_width) return;
+    const uint stream = i / ds41_loop_width;
+    const float a = anchor[i];
+    const float matched = normalized[i + stream * ds41_loop_width] * metrics[stream];
+    hidden[i] = dsv41_bf16(a + tanh(gates[i]) * (matched - a) + gates[4u * ds41_loop_width + i] * delta[i]);
+}
+
+kernel void kernel_dsv41_loop_contrast(
+        device float *hidden [[buffer(0)]],
+        device const float *first [[buffer(1)]],
+        constant float &omega [[buffer(2)]],
+        uint stream [[threadgroup_position_in_grid]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    const uint base = stream * ds41_loop_width;
+    float original2 = 0.0f, pushed2 = 0.0f;
+    for (uint i = lane; i < ds41_loop_width; i += 32u) {
+        const float original = hidden[base + i];
+        const float pushed = original + omega * (original - first[base + i]);
+        original2 = fma(original, original, original2);
+        pushed2 = fma(pushed, pushed, pushed2);
+    }
+    const float original_rms = sqrt(simd_sum(original2) / float(ds41_loop_width) + ds41_loop_eps);
+    const float pushed_rms = sqrt(simd_sum(pushed2) / float(ds41_loop_width) + ds41_loop_eps);
+    const float scale = original_rms / pushed_rms;
+    for (uint i = lane; i < ds41_loop_width; i += 32u) {
+        const float original = hidden[base + i];
+        hidden[base + i] = dsv41_bf16(scale * (original + omega * (original - first[base + i])));
+    }
+}

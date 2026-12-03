@@ -15880,6 +15880,10 @@ int main(int argc, char **argv) {
     sigaction(SIGTERM, &sa, NULL);
 
     server_config cfg = parse_options(argc, argv);
+    if (getenv("DS4_V41_LOOP_ADAPTER") && cfg.batched_sessions > 0) {
+        server_log(DS4_LOG_DEFAULT, "ds4-server: V4.1 loop requires one session");
+        return 1;
+    }
     if (cfg.chdir_path && chdir(cfg.chdir_path) != 0) {
         server_log(DS4_LOG_DEFAULT, "ds4-server: failed to chdir to %s: %s",
                    cfg.chdir_path, strerror(errno));
@@ -16019,8 +16023,18 @@ int main(int argc, char **argv) {
     }
 
     if (cfg.kv_disk_dir) {
-        kv_cache_open(&s.kv, cfg.kv_disk_dir, cfg.kv_disk_space_mb,
+        const char *path = cfg.kv_disk_dir;
+        char namespace[DS4_SESSION_CACHE_NAMESPACE_SIZE];
+        char *namespaced = NULL;
+        if (ds4_session_cache_namespace(s.slots[0].session, namespace)) {
+            const size_t bytes = strlen(path) + 1 + strlen(namespace) + 1;
+            namespaced = xmalloc(bytes);
+            snprintf(namespaced, bytes, "%s/%s", path, namespace);
+            path = namespaced;
+        }
+        kv_cache_open(&s.kv, path, cfg.kv_disk_space_mb,
                       cfg.kv_cache_reject_different_quant, cfg.kv_cache);
+        free(namespaced);
     }
     if (s.disable_exact_dsml_tool_replay) {
         server_log(DS4_LOG_DEFAULT,

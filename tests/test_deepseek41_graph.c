@@ -311,6 +311,151 @@ done:
     return rc;
 }
 
+#ifdef __APPLE__
+/* A loop session uses its own second-pass rings. They must survive a cold
+ * restore of an odd-position frontier and the next sliding-window wrap. */
+static void loop_snapshot_progress(void *ud, const char *phase, int current, int total) {
+    (void)ud;
+    if (strcmp(phase, "prefill_chunk") == 0 && (current == total || current % 1024 == 0))
+        fprintf(stderr, "V4.1 loop checkpoint prefill %d/%d\n", current, total);
+}
+
+static int check_loop_snapshot(const char *path, int prefix_count) {
+    ds4_engine *engine = NULL;
+    ds4_session *session = NULL;
+    ds4_tokens first = {0}, next = {0};
+    FILE *snapshot = NULL;
+    float *expected = NULL;
+    char err[256] = {0};
+    int rc = 1;
+    const int ctx = prefix_count < 384 ? 512 : prefix_count + 128;
+    const ds4_engine_options opt = {.model_path = path, .backend = DS4_BACKEND_METAL,
+        .context_size = ctx, .power_percent = 100};
+    REQUIRE(getenv("DS4_V41_LOOP_ADAPTER"));
+    REQUIRE(ds4_engine_open(&engine, &opt) == 0);
+    REQUIRE(ds4_session_create(&session, engine, opt.context_size) == 0);
+    REQUIRE(session->ds41_graph.loop != NULL);
+    for (int i = 0; i < prefix_count; i++) ds4_tokens_push(&first, 100 + (i % 1024));
+    ds4_tokens_copy(&next, &first);
+    for (int i = 0; i < 48; i++) ds4_tokens_push(&next, 510 + i);
+    ds4_session_set_progress(session, loop_snapshot_progress, NULL);
+    REQUIRE(ds4_session_sync(session, &first, err, sizeof(err)) == 0);
+    const uint64_t bytes = ds4_session_payload_bytes(session);
+    REQUIRE(bytes > 0);
+    snapshot = tmpfile();
+    REQUIRE(snapshot);
+    REQUIRE(ds4_session_save_payload(session, snapshot, err, sizeof(err)) == 0);
+    REQUIRE(fflush(snapshot) == 0 && (uint64_t)ftello(snapshot) == bytes);
+    REQUIRE(ds4_session_sync(session, &next, err, sizeof(err)) == 0);
+    expected = malloc(DS4_N_VOCAB * sizeof(*expected));
+    REQUIRE(expected);
+    memcpy(expected, session->logits, DS4_N_VOCAB * sizeof(*expected));
+
+    ds4_session_free(session);
+    session = NULL;
+    REQUIRE(ds4_session_create(&session, engine, opt.context_size) == 0);
+    session->ds41_graph.loop->digest[0] ^= 1u;
+    rewind(snapshot);
+    REQUIRE(ds4_session_load_payload(session, snapshot, bytes, err, sizeof(err)) != 0);
+    REQUIRE(strstr(err, "snapshot model, adapter or execution settings differ"));
+    session->ds41_graph.loop->digest[0] ^= 1u;
+    rewind(snapshot);
+    REQUIRE(ds4_session_load_payload(session, snapshot, bytes, err, sizeof(err)) == 0);
+    REQUIRE(ds4_session_pos(session) == first.len);
+    REQUIRE(ds4_session_sync(session, &next, err, sizeof(err)) == 0);
+    REQUIRE(memcmp(expected, session->logits, DS4_N_VOCAB * sizeof(*expected)) == 0);
+    printf("V4.1 loop disk snapshot at %d tokens: wrong adapter rejected; restored append logits bitwise equal: PASS\n",
+           prefix_count);
+    rc = 0;
+done:
+    if (rc && err[0]) fprintf(stderr, "%s\n", err);
+    free(expected);
+    if (snapshot) fclose(snapshot);
+    ds4_tokens_free(&next);
+    ds4_tokens_free(&first);
+    ds4_session_free(session);
+    ds4_engine_close(engine);
+    return rc;
+}
+
+/* Teacher-force the scalar arm's next tokens in both schedules. This
+ * isolates the prefill change from divergent generated token histories. */
+static int check_loop_prefill_parity(const char *path, const char *prompt_path) {
+    enum { STEPS = 16, CONTEXT = 4096 };
+    ds4_engine *engine = NULL;
+    ds4_session *session = NULL;
+    ds4_tokens prompt = {0};
+    char *text = NULL, err[256] = {0};
+    size_t text_bytes;
+    float *reference = NULL;
+    int targets[STEPS], rc = 1, agreement = 0;
+    double prefill[2], sum_kl = 0.0, max_kl = 0.0, nll_delta = 0.0;
+    const ds4_engine_options opt = {.model_path = path, .backend = DS4_BACKEND_METAL,
+        .context_size = CONTEXT, .power_percent = 100};
+    REQUIRE(getenv("DS4_V41_LOOP_ADAPTER"));
+    REQUIRE(imatrix_read_text_file(prompt_path, &text, &text_bytes));
+    REQUIRE(ds4_engine_open(&engine, &opt) == 0);
+    ds4_tokenize_text(engine, text, &prompt);
+    REQUIRE(prompt.len >= 128 && prompt.len + STEPS < CONTEXT);
+    const size_t vocab = DS4_N_VOCAB;
+    reference = malloc(STEPS * vocab * sizeof(*reference));
+    REQUIRE(reference);
+
+    for (int arm = 0; arm < 2; arm++) {
+        if (arm) REQUIRE(setenv("DS4_V41_LOOP_BATCH_PREFILL", "1", 1) == 0);
+        else REQUIRE(unsetenv("DS4_V41_LOOP_BATCH_PREFILL") == 0);
+        REQUIRE(ds4_session_create(&session, engine, CONTEXT) == 0);
+        REQUIRE(session->ds41_graph.loop && session->ds41_graph.loop->batch_prefill == (arm != 0));
+        const double start = now_sec();
+        REQUIRE(ds4_session_sync(session, &prompt, err, sizeof(err)) == 0);
+        prefill[arm] = now_sec() - start;
+        for (int step = 0; step < STEPS; step++) {
+            const int top = ds4_session_argmax(session);
+            float *base = reference + (size_t)step * vocab;
+            const float *actual = session->logits;
+            REQUIRE(top >= 0 && (size_t)top < vocab);
+            if (arm == 0) {
+                targets[step] = top;
+                memcpy(base, actual, vocab * sizeof(*base));
+            } else {
+                const double max_a = base[targets[step]], max_b = actual[top];
+                double norm_a = 0.0, norm_b = 0.0, weighted_difference = 0.0;
+                for (size_t t = 0; t < vocab; t++) {
+                    REQUIRE(isfinite(base[t]) && isfinite(actual[t]));
+                    const double weight = exp((double)base[t] - max_a);
+                    norm_a += weight;
+                    norm_b += exp((double)actual[t] - max_b);
+                    weighted_difference += weight * ((double)base[t] - actual[t]);
+                }
+                const double log_z_difference = max_b - max_a + log(norm_b / norm_a);
+                const double kl = weighted_difference / norm_a + log_z_difference;
+                sum_kl += kl;
+                max_kl = fmax(max_kl, kl);
+                nll_delta += ((double)base[targets[step]] - actual[targets[step]]) + log_z_difference;
+                agreement += top == targets[step];
+            }
+            if (step + 1 < STEPS) REQUIRE(ds4_session_eval(session, targets[step], err, sizeof(err)) == 0);
+        }
+        ds4_session_free(session);
+        session = NULL;
+    }
+    printf("V4.1 loop %d-token prefill scalar=%.3fs (%.2f t/s) batched=%.3fs (%.2f t/s)\n",
+           prompt.len, prefill[0], prompt.len / prefill[0], prefill[1], prompt.len / prefill[1]);
+    printf("V4.1 loop teacher-forced %d positions: top1 %d/%d, mean KL %.6g, max KL %.6g, mean NLL delta %.6g\n",
+           STEPS, agreement, STEPS, sum_kl / STEPS, max_kl, nll_delta / STEPS);
+    rc = 0;
+done:
+    if (rc && err[0]) fprintf(stderr, "%s\n", err);
+    unsetenv("DS4_V41_LOOP_BATCH_PREFILL");
+    free(reference);
+    free(text);
+    ds4_tokens_free(&prompt);
+    ds4_session_free(session);
+    ds4_engine_close(engine);
+    return rc;
+}
+#endif
+
 static int check_stream_decode_queue(const char *path) {
     ds4_engine *engine = NULL;
     ds4_session *control = NULL, *queued = NULL;
@@ -1988,6 +2133,16 @@ done:
 }
 
 int main(int argc, char **argv) {
+#ifdef __APPLE__
+    if (argc == 4 && !strcmp(argv[2], "--loop-prefill-parity"))
+        return check_loop_prefill_parity(argv[1], argv[3]);
+    if ((argc == 3 || argc == 4) && !strcmp(argv[2], "--loop-snapshot")) {
+        char *end = NULL;
+        const long count = argc == 4 ? strtol(argv[3], &end, 10) : 217;
+        if (count < 129 || count > 32768 || (end && *end)) return 2;
+        return check_loop_snapshot(argv[1], (int)count);
+    }
+#endif
     if (argc == 2 && !strcmp(argv[1], "--batch-admission"))
         return check_batch_admission();
     if (argc == 3 && !strcmp(argv[2], "--batch-head"))
