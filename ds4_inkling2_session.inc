@@ -362,6 +362,10 @@ static bool iks_logits_same(const float *a, const float *b) {
  * kernels.  Returns the number of failed checks. */
 static int iks_known_answer(ds4_engine *e) {
     static const int ka_prompt[14] = {16, 11, 220, 17, 11, 220, 18, 11, 220, 19, 11, 220, 20, 11};
+    /* llama.cpp on the Small UD-Q4_K_XL GGUF predicts the same two IDs. */
+    const bool small = e->ik->cfg == &ik_small;
+    const float expected_top1 = small ? -0.10255f : -0.094f;
+    const float expected_top2 = small ? -3.32047f : -3.7f;
     int fails = 0;
     for (int mode = 0; mode < 2; mode++) {   /* 0: all 14 tokens in one batch; 1: 13 in a batch, the last through the decode kernels */
         ds4_session *s = NULL;
@@ -373,11 +377,11 @@ static int iks_known_answer(ds4_engine *e) {
         if (ok && mode == 1) ok = ds4_session_eval(s, ka_prompt[13], err, sizeof(err)) == 0;
         ds4_token_score top[2] = {{0}};
         if (ok) ok = ds4_session_top_logprobs(s, top, 2) == 2;
-        const bool good = ok && top[0].id == 220 && fabsf(top[0].logprob + 0.094f) < 0.03f &&
-                          top[1].id == 197017 && fabsf(top[1].logprob + 3.7f) < 0.3f;
-        fprintf(stderr, "%s  known answer (%s): top-1 %d logprob %.4f, top-2 %d logprob %.4f (want 220 / -0.094 +-0.03, 197017 / -3.7 +-0.3)%s%s\n",
+        const bool good = ok && top[0].id == 220 && fabsf(top[0].logprob - expected_top1) < 0.03f &&
+                          top[1].id == 197017 && fabsf(top[1].logprob - expected_top2) < 0.3f;
+        fprintf(stderr, "%s  known answer (%s): top-1 %d logprob %.4f, top-2 %d logprob %.4f (want 220 / %.4f, 197017 / %.4f)%s%s\n",
                 good ? "PASS" : "FAIL", mode ? "decode kernel" : "batched kernels", ok ? top[0].id : -1, ok ? top[0].logprob : 0.0f,
-                ok ? top[1].id : -1, ok ? top[1].logprob : 0.0f, ok ? "" : " error: ", ok ? "" : err);
+                ok ? top[1].id : -1, ok ? top[1].logprob : 0.0f, expected_top1, expected_top2, ok ? "" : " error: ", ok ? "" : err);
         if (!good) fails++;
         if (s) ds4_session_free(s);
         ds4_tokens_free(&t);
@@ -939,22 +943,26 @@ static uint64_t iks_hash_block(uint64_t h, const void *p, size_t n) {
 
 static uint64_t iks_model_fingerprint(const ds4_engine *e) {
     const ds4_model *m = e->ik->m;
-    uint64_t h = 0xcbf29ce484222325ull ^ (uint64_t)m->size;
-    for (int i = 0; i < 32; i++) {
-        const uint64_t off = (uint64_t)((__uint128_t)m->size * (uint64_t)i / 32u) & ~4095ull;
-        const uint64_t n = off + 4096 <= m->size ? 4096 : (m->size > off ? m->size - off : 0);
-        h = iks_hash_block(h, (const uint8_t *)m->map + off, (size_t)n);
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (uint32_t j = 0; j <= m->n_shards; j++) {
+        const ds4_model *file = j ? &m->shards[j - 1] : m;
+        h ^= file->size;
+        for (int i = 0; i < 32; i++) {
+            const uint64_t off = (uint64_t)((__uint128_t)file->size * (uint64_t)i / 32u) & ~4095ull;
+            const uint64_t n = off + 4096 <= file->size ? 4096 : (file->size > off ? file->size - off : 0);
+            h = iks_hash_block(h, file->map + off, (size_t)n);
+        }
     }
     return h;
 }
 
-static uint64_t iks_live_rows(int slot, uint32_t ntok) {
-    return ik_layer_is_global(ik_slot_layer(slot)) ? ntok : (ntok < IK_EXTENT ? ntok : IK_EXTENT);
+static uint64_t iks_live_rows(const ik_config *cfg, int slot, uint32_t ntok) {
+    return ik_layer_is_global(ik_slot_layer(cfg, slot)) ? ntok : (ntok < IK_EXTENT ? ntok : IK_EXTENT);
 }
 
-static uint64_t iks_payload_size(uint32_t ntok) {
+static uint64_t iks_payload_size(const ik_config *cfg, uint32_t ntok) {
     uint64_t b = (uint64_t)DS4_SESSION_PAYLOAD_U32_FIELDS * 4 + (uint64_t)ntok * 4 + (uint64_t)IK_VOCAB * 4 + 8;
-    for (int s = 0; s < IK_NSLOT; s++) b += (uint64_t)IK_CONVC * 3 * 4 + 2 * iks_live_rows(s, ntok) * IK_HK * IK_D * 2;
+    for (int s = 0; s < IK_NSLOT; s++) b += (uint64_t)ik_conv_channels(cfg) * 3 * 4 + 2 * iks_live_rows(cfg, s, ntok) * IK_HK * IK_D * 2;
     return b;
 }
 
@@ -963,7 +971,7 @@ static bool iks_state_is_live(const ds4_session *s) {
 }
 
 static uint64_t iks_payload_bytes(ds4_session *s) {
-    return iks_state_is_live(s) ? iks_payload_size((uint32_t)s->checkpoint.len) : 0;
+    return iks_state_is_live(s) ? iks_payload_size(s->ikg->w->cfg, (uint32_t)s->checkpoint.len) : 0;
 }
 
 /* `count` rows starting at position p0, in position order, as at most two GPU spans per wrap of the ring. */
@@ -996,10 +1004,11 @@ static int iks_rows_io(FILE *fp, ds4_gpu_tensor *t, uint32_t rows, uint64_t p0, 
 static int iks_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) {
     if (!iks_state_is_live(s)) return iks_fail(err, errlen, "session has no live state to save (rewound or stale)");
     ik_gpu *g = s->ikg;
+    const ik_config *cfg = g->w->cfg;
     const uint32_t ntok = (uint32_t)s->checkpoint.len;
     const uint64_t fpr = iks_model_fingerprint(s->engine);
     const uint32_t hd[DS4_SESSION_PAYLOAD_U32_FIELDS] = { DS4_SESSION_PAYLOAD_MAGIC, DS4_SESSION_PAYLOAD_VERSION, (uint32_t)s->ctx_size, g->chunk,
-        (uint32_t)fpr, (uint32_t)(fpr >> 32), IK_NSLOT, ntok, IK_NLAYER, IK_HK * IK_D, IK_CONVC, IK_VOCAB, IKS_PAYLOAD_TAG };
+        (uint32_t)fpr, (uint32_t)(fpr >> 32), IK_NSLOT, ntok, cfg->layers, IK_HK * IK_D, ik_conv_channels(cfg), IK_VOCAB, IKS_PAYLOAD_TAG };
     uint8_t *buf = xmalloc(IKS_IO_CHUNK);
     uint64_t hash = 0x1234567887654321ull;
     int rc = 0;
@@ -1015,7 +1024,7 @@ static int iks_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) 
         rc = payload_write_bytes(fp, s->logits, (uint64_t)IK_VOCAB * 4, err, errlen);
     }
     for (int sl = 0; sl < IK_NSLOT && rc == 0; sl++) {
-        const uint64_t cb = (uint64_t)IK_CONVC * 3 * 4, live = iks_live_rows(sl, ntok);
+        const uint64_t cb = (uint64_t)ik_conv_channels(cfg) * 3 * 4, live = iks_live_rows(cfg, sl, ntok);
         if (!ds4_gpu_tensor_read(g->conv[sl], 0, buf, cb)) { rc = iks_fail(err, errlen, "failed to read accelerator session tensor"); break; }
         hash = iks_hash_block(hash, buf, (size_t)cb);
         rc = payload_write_bytes(fp, buf, cb, err, errlen);
@@ -1034,6 +1043,7 @@ static int iks_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) 
 static int iks_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, char *err, size_t errlen) {
     if (!s || !fp || !s->ikg) return iks_fail(err, errlen, "invalid session payload load");
     ik_gpu *g = s->ikg;
+    const ik_config *cfg = g->w->cfg;
     uint64_t remaining = payload_bytes;
     uint32_t h[DS4_SESSION_PAYLOAD_U32_FIELDS];
     for (uint32_t i = 0; i < DS4_SESSION_PAYLOAD_U32_FIELDS; i++)
@@ -1042,12 +1052,12 @@ static int iks_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, ch
     if (h[12] != IKS_PAYLOAD_TAG) return iks_fail(err, errlen, "KV checkpoint was written by another model family");
     const uint64_t fpr = iks_model_fingerprint(s->engine);
     if (h[4] != (uint32_t)fpr || h[5] != (uint32_t)(fpr >> 32)) return iks_fail(err, errlen, "KV checkpoint was written for another model file");
-    if (h[6] != IK_NSLOT || h[8] != IK_NLAYER || h[9] != IK_HK * IK_D || h[10] != IK_CONVC || h[11] != IK_VOCAB)
+    if (h[6] != IK_NSLOT || h[8] != (uint32_t)cfg->layers || h[9] != IK_HK * IK_D || h[10] != (uint32_t)ik_conv_channels(cfg) || h[11] != IK_VOCAB)
         return iks_fail(err, errlen, "KV checkpoint was written for a different Inkling layout");
     if (h[2] != (uint32_t)s->ctx_size) return iks_fail(err, errlen, "KV checkpoint was written with a different --ctx");
     const uint32_t ntok = h[7];
     if (ntok == 0 || ntok >= (uint32_t)s->ctx_size) return iks_fail(err, errlen, "KV checkpoint token count does not fit the context");
-    if (payload_bytes != iks_payload_size(ntok)) return iks_fail(err, errlen, "KV checkpoint size does not match its header (truncated or corrupt)");
+    if (payload_bytes != iks_payload_size(cfg, ntok)) return iks_fail(err, errlen, "KV checkpoint size does not match its header (truncated or corrupt)");
     /* from here the GPU state is overwritten: any failure leaves the session invalid */
     uint8_t *buf = xmalloc(IKS_IO_CHUNK);
     uint64_t hash = 0x1234567887654321ull;
@@ -1072,7 +1082,7 @@ static int iks_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, ch
         g->snap_pos = 0;
     }
     for (int sl = 0; sl < IK_NSLOT && rc == 0; sl++) {
-        const uint64_t cb = (uint64_t)IK_CONVC * 3 * 4, live = iks_live_rows(sl, ntok);
+        const uint64_t cb = (uint64_t)ik_conv_channels(cfg) * 3 * 4, live = iks_live_rows(cfg, sl, ntok);
         rc = payload_read_bytes(fp, buf, cb, &remaining, err, errlen);
         if (rc == 0) {
             hash = iks_hash_block(hash, buf, (size_t)cb);

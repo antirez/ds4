@@ -2483,6 +2483,7 @@ typedef struct {
 typedef struct {
     ds4_str name;
     uint32_t ndim;
+    uint16_t shard;       /* zero is the primary GGUF */
     uint64_t dim[DS4_MAX_DIMS];
     uint32_t type;
     uint64_t rel_offset;
@@ -2507,6 +2508,8 @@ typedef struct ds4_model {
 
     ds4_kv *kv;
     ds4_tensor *tensors;
+    struct ds4_model *shards; /* secondary GGUF files, if any */
+    uint16_t n_shards;
 
     int ngram_fd;
     const ds4_tensor *ngram_tensor;
@@ -2734,6 +2737,8 @@ static bool model_get_array(const ds4_model *m, const char *key, ds4_array_ref *
 static void model_close(ds4_model *m) {
     if (!m) return;
     if (m->ngram_tensor && m->ngram_fd >= 0) close(m->ngram_fd);
+    for (uint16_t i = 0; i < m->n_shards; i++) model_close(&m->shards[i]);
+    free(m->shards);
     free(m->kv);
     free(m->tensors);
     if (m->map) munmap((void *)m->map, (size_t)m->size);
@@ -2809,7 +2814,7 @@ static void parse_tensors(ds4_model *m, ds4_cursor *c) {
      * allocation. */
     if (m->n_tensors > c->size - c->pos) ds4_die("GGUF tensor count exceeds file size");
     m->tensors = calloc((size_t)m->n_tensors, sizeof(m->tensors[0]));
-    if (!m->tensors) ds4_die("out of memory while allocating tensor table");
+    if (!m->tensors && m->n_tensors != 0) ds4_die("out of memory while allocating tensor table");
 
     for (uint64_t i = 0; i < m->n_tensors; i++) {
         ds4_tensor *t = &m->tensors[i];
@@ -2958,7 +2963,8 @@ static void model_unmap_qwen_ngrams(ds4_model *m, const char *path) {
  * walks the huge tensor payload. */
 static bool model_is_inkling2(const ds4_model *m) {
     ds4_str arch = {0};
-    return model_get_string(m, "general.architecture", &arch) && ds4_streq(arch, "inkling2_loop");
+    return model_get_string(m, "general.architecture", &arch) &&
+           (ds4_streq(arch, "inkling2_loop") || ds4_streq(arch, "inkling2"));
 }
 
 static void model_open(ds4_model *m, const char *path, bool metal_mapping,
@@ -3313,7 +3319,9 @@ static void model_summary(const ds4_model *m) {
     }
     model_print_dspark_summary(m);
     printf("file size: ");
-    print_size(m->file_size ? m->file_size : m->size);
+    uint64_t file_bytes = m->file_size ? m->file_size : m->size;
+    for (uint16_t i = 0; i < m->n_shards; i++) file_bytes += m->shards[i].file_size;
+    print_size(file_bytes);
     printf("\n");
     printf("tensor bytes described by GGUF: ");
     print_size(tensor_bytes);
@@ -3688,8 +3696,13 @@ static bool accelerator_cache_model_tensors(ds4_backend backend,
 #endif
 #endif
 
+static const ds4_model *tensor_file(const ds4_model *m, const ds4_tensor *t) {
+    return t->shard ? &m->shards[t->shard - 1] : m;
+}
+
 /* Return the in-place tensor payload inside the mapped GGUF. */
 static const void *tensor_data(const ds4_model *m, const ds4_tensor *t) {
+    m = tensor_file(m, t);
     if (t->abs_offset > m->size || t->bytes > m->size - t->abs_offset)
         ds4_die("tensor is outside the mapped weights; Engram requires disk row reads");
     return m->map + t->abs_offset;
@@ -7286,7 +7299,7 @@ static void config_validate_model(const ds4_model *m) {
             config_validate_qwen4_model(m);
             return;
         }
-        if (ds4_streq(arch, "inkling2_loop")) {
+        if (ds4_streq(arch, "inkling2_loop") || ds4_streq(arch, "inkling2")) {
             inkling2_config_validate(m);
             return;
         }
@@ -65125,7 +65138,7 @@ int ds4_session_load_layer_payload(ds4_session *s, FILE *fp,
 int ds4_engine_routed_quant_bits(ds4_engine *e) {
     if (!e) return 0;
     if (g_ds4_inkling2 && e->ik) {   /* disk KV key: 4 for the 4-bit expert files, 8 for BF16 (the payload also carries a model-file fingerprint) */
-        const ds4_tensor *gu = e->ik->layer[IK_LOOP_START].gate_up;
+        const ds4_tensor *gu = e->ik->layer[e->ik->cfg->loop_start].gate_up;
         return gu && (gu->type == DS4_TENSOR_NVFP4 || gu->type == DS4_TENSOR_MXFP4) ? 4 : 8;
     }
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
@@ -75377,8 +75390,7 @@ int ds4_engine_set_power(ds4_engine *e, int power_percent) {
 }
 
 const char *ds4_engine_model_name(ds4_engine *e) {
-    (void)e;
-    if (g_ds4_inkling2) return "inkling-2-mini";
+    if (e && e->ik) return e->ik->cfg->model_name;
     return DS4_MODEL_SHAPE_NAME;
 }
 
@@ -75437,10 +75449,11 @@ bool ds4_engine_glm_layer_payload_bytes(ds4_engine *e,
 /* Model id stored in disk KV files (header byte 7) and used to tell the families apart.  Inkling 2 must not share id 0 with
  * DeepSeek V4 Flash: a server only touches the files of its own id (ds4_kvstore_open_owned). */
 #define DS4_MODEL_ID_INKLING2 64
+#define DS4_MODEL_ID_INKLING2_SMALL 65
 
 int ds4_engine_model_id(ds4_engine *e) {
-    (void)e;
-    if (g_ds4_inkling2) return DS4_MODEL_ID_INKLING2;
+    if (e && e->ik)
+        return e->ik->cfg == &ik_small ? DS4_MODEL_ID_INKLING2_SMALL : DS4_MODEL_ID_INKLING2;
     return (int)DS4_MODEL_VARIANT;
 }
 

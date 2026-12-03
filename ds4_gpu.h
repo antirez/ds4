@@ -3886,6 +3886,12 @@ int ds4_gpu_qwen4_mtp_combine_tensor(
  * (tensor, byte offset); weights are bound from the mapped model by file offset. */
 typedef struct { const ds4_gpu_tensor *t; uint64_t off; } ds4_gpu_ik_ref;
 typedef struct { const void *map; uint64_t size, off, bytes; uint32_t type, pad; } ds4_gpu_ik_w;
+typedef struct {
+    const void *map;
+    uint64_t size, offset, max_tensor_bytes;
+} ds4_gpu_ik_shard;
+void ds4_gpu_ik_shape(bool small, uint32_t width, uint32_t heads, uint32_t experts, uint32_t expert_width);
+int ds4_gpu_ik_map_shards(const ds4_gpu_ik_shard *shards, uint32_t count);
 int ds4_gpu_ik_ready(void);   /* the Inkling 2 kernel library loaded and compiled (metal/inkling2.metal) */
 int ds4_gpu_ik_mm(ds4_gpu_ik_ref y, ds4_gpu_ik_w w, uint32_t in_dim, uint32_t out_rows, ds4_gpu_ik_ref x, uint32_t n);
 int ds4_gpu_ik_embed(ds4_gpu_ik_ref x, ds4_gpu_ik_w emb, ds4_gpu_ik_w norm, ds4_gpu_ik_ref tokens, uint32_t n);

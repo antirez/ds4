@@ -1296,7 +1296,8 @@ static bool model_alias_disables_thinking(const char *model) {
             !strcmp(model, "glm-5.3-flash-no-think") ||
             !strcmp(model, "glm-5.3-flash-nothink") ||
             !strcmp(model, "zai/glm-5.3-flash-chat") ||
-            !strcmp(model, "inkling-2-mini-chat"));
+            !strcmp(model, "inkling-2-mini-chat") ||
+            !strcmp(model, "inkling-2-small-chat"));
 }
 
 static bool model_alias_enables_thinking(const char *model) {
@@ -1308,7 +1309,8 @@ static bool model_alias_enables_thinking(const char *model) {
             !strcmp(model, "zai/glm-5.2-reasoner") ||
             !strcmp(model, "glm-5.3-flash-reasoner") ||
             !strcmp(model, "zai/glm-5.3-flash-reasoner") ||
-            !strcmp(model, "inkling-2-mini-reasoner"));
+            !strcmp(model, "inkling-2-mini-reasoner") ||
+            !strcmp(model, "inkling-2-small-reasoner"));
 }
 
 #ifdef DS4_SERVER_TEST
@@ -1339,7 +1341,7 @@ static bool server_lock_file_is_default(const char *env) {
 }
 
 static const char *server_model_id_from_engine(ds4_engine *engine) {
-    if (ds4_engine_is_inkling2(engine)) return "inkling-2-mini";
+    if (ds4_engine_is_inkling2(engine)) return ds4_engine_model_name(engine);
     if (ds4_engine_is_deepseek41(engine)) return "deepseek-v4.1-flash";
     if (ds4_engine_is_qwen4(engine)) return "qwen3.8-flash-next";
     if (ds4_engine_is_glm53(engine)) return "glm-5.3-flash";
@@ -1354,6 +1356,9 @@ static bool server_model_alias_known(const char *id) {
             !strcmp(id, "inkling-2-mini") ||
             !strcmp(id, "inkling-2-mini-chat") ||
             !strcmp(id, "inkling-2-mini-reasoner") ||
+            !strcmp(id, "inkling-2-small") ||
+            !strcmp(id, "inkling-2-small-chat") ||
+            !strcmp(id, "inkling-2-small-reasoner") ||
             !strcmp(id, "deepseek-v4.1-flash") ||
             !strcmp(id, "qwen3.8-flash-next") ||
             !strcmp(id, "qwen3.8-flash-next-chat") ||
@@ -16120,13 +16125,7 @@ static bool send_model(server *s, int fd, const char *id) {
 static bool send_models(server *s, int fd) {
     buf b = {0};
     buf_puts(&b, "{\"object\":\"list\",\"data\":[");
-    if (ds4_engine_is_inkling2(s->engine)) {
-        append_model_json(&b, s, "inkling-2-mini");
-        buf_putc(&b, ',');
-        append_model_json(&b, s, "inkling-2-mini-chat");
-        buf_putc(&b, ',');
-        append_model_json(&b, s, "inkling-2-mini-reasoner");
-    } else if (ds4_engine_is_deepseek41(s->engine)) {
+    if (ds4_engine_is_deepseek41(s->engine)) {
         append_model_json(&b, s, server_model_id_from_engine(s->engine));
     } else if (ds4_engine_is_qwen4(s->engine)) {
         append_model_json(&b, s, "qwen3.8-flash-next");
@@ -16134,7 +16133,7 @@ static bool send_models(server *s, int fd) {
         append_model_json(&b, s, "qwen3.8-flash-next-chat");
         buf_putc(&b, ',');
         append_model_json(&b, s, "qwen3.8-flash-next-reasoner");
-    } else if (ds4_engine_is_glm_dsa(s->engine)) {
+    } else if (ds4_engine_is_inkling2(s->engine) || ds4_engine_is_glm_dsa(s->engine)) {
         const char *base = server_model_id_from_engine(s->engine);
         char variant[64];
         append_model_json(&b, s, base);

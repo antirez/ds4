@@ -1,4 +1,4 @@
-/* Inkling 2 Mini (GGUF architecture inkling2_loop) kernels.  Math mirrors the CPU oracle in
+/* Inkling 2 text kernels.  Math mirrors the CPU oracle in
  * ds4_inkling2.inc (ik_* functions); the graph is in ds4_inkling2_gpu.inc and the wrappers in
  * ds4_inkling2_metal.inc.  Activations are f32 end to end; K and V caches are IEEE half.
  *
@@ -6,14 +6,12 @@
  * then simd_sum) that does not depend on how many tokens share the dispatch, so a logit
  * does not depend on the chunk size except through the router. */
 
-#define IKM_E      2304u
-#define IKM_H      24u
+#define IKM_ROUTER_GROUPS (IKM_NEXP / 32u)
+#define IKM_STATES ((IKM_H == 48u) ? 9u : 8u)
 #define IKM_HK     8u
 #define IKM_D      128u
 #define IKM_R      16u
-#define IKM_FF     1152u
 #define IKM_TOPK   8u
-#define IKM_NEXP   128u
 #define IKM_EXTENT 1024u
 #define IKM_EPS    1e-6f
 
@@ -92,6 +90,41 @@ struct ikm_w_mxfp4 {   /* 32 nibbles, one E8M0 scale; byte j holds elements j an
     }
     IKM_LOAD_AT
 };
+/* Both K formats store 256 weights per block. The matmul loads blocks in 32-value groups. */
+struct ikm_w_q5_k {
+    static constant constexpr uint UE = 32;
+    static inline void load_at(device const uchar *row, uint u, thread float *w) {
+        device const uchar *b = row + (u / 8u) * 176u;
+        const uint g = u % 8u;
+        device const uchar *sc = b + 4;
+        const uint scale = g < 4u ? sc[g] & 63u : (sc[g + 4u] & 15u) | ((sc[g - 4u] >> 6u) << 4u);
+        const uint minval = g < 4u ? sc[g + 4u] & 63u : (sc[g + 4u] >> 4u) | ((sc[g] >> 6u) << 4u);
+        const float d = float(((device const half *)b)[0]) * float(scale);
+        const float m = float(((device const half *)b)[1]) * float(minval);
+        device const uchar *ql = b + 48u + (g / 2u) * UE;
+        device const uchar *qh = b + 16u;
+        for (uint j = 0; j < UE; j++) {
+            const uint q = ((ql[j] >> ((g & 1u) * 4u)) & 15u) | (((qh[j] >> g) & 1u) << 4u);
+            w[j] = d * float(q) - m;
+        }
+    }
+};
+struct ikm_w_q6_k {
+    static constant constexpr uint UE = 32;
+    static inline void load_at(device const uchar *row, uint u, thread float *w) {
+        device const uchar *b = row + (u / 8u) * 210u;
+        const uint g = u % 8u, half_block = g / 4u, lane_group = g % 4u;
+        device const uchar *ql = b + half_block * 64u + (lane_group & 1u) * UE;
+        device const uchar *qh = b + 128u + half_block * UE;
+        device const char *sc = (device const char *)(b + 192u + g * 2u);
+        const float d = float(*(device const half *)(b + 208u));
+        for (uint j = 0; j < UE; j++) {
+            const uint lo = (ql[j] >> ((lane_group / 2u) * 4u)) & 15u;
+            const uint hi = (qh[j] >> (lane_group * 2u)) & 3u;
+            w[j] = (d * float(sc[j / 16u])) * float(int(lo | (hi << 4u)) - 32);
+        }
+    }
+};
 /* NVFP4 block (64 elements, 36 bytes: four UE4M3 scales, then 8 quant bytes per 16 elements; byte j holds
  * elements j and j+8) is read as four 16-element units: unit u is block u/4, sub-block u%4. */
 struct ikm_w_nvfp4 {
@@ -169,6 +202,8 @@ IKM_MM(bf16, ikm_w_bf16)
 IKM_MM(q8_0, ikm_w_q8_0)
 IKM_MM(mxfp4, ikm_w_mxfp4)
 IKM_MM(nvfp4, ikm_w_nvfp4)
+IKM_MM(q5_k, ikm_w_q5_k)
+IKM_MM(q6_k, ikm_w_q6_k)
 
 
 /* ------------------------------------------------------------------------- */
@@ -488,8 +523,10 @@ kernel void ikm_moe_gu(constant ikm_moe_args &a [[buffer(0)]],
                        uint3 tg   [[threadgroup_position_in_grid]],
                        uint  sg   [[simdgroup_index_in_threadgroup]],
                        uint  lane [[thread_index_in_simdgroup]]) {
-    const uint e = tg.y;
-    const uint cnt = (uint)counts[e];
+    // Small one-token decoding passes the eight picks directly, one per y group.
+    const bool direct = IKM_H == 48u && a.list_cap == 0;
+    const uint e = direct ? (uint)lists[tg.y] : tg.y;
+    const uint cnt = direct ? 1u : (uint)counts[e];
     const uint j0 = (tg.x * IKM_NSG + sg) * IKM_NR;
     if (cnt == 0 || j0 >= IKM_FF) return;
     device const uchar *ew = wt + (ulong)e * a.expert_bytes;
@@ -500,7 +537,7 @@ kernel void ikm_moe_gu(constant ikm_moe_args &a [[buffer(0)]],
         device const float *xs[IKM_NT];
         int pair[IKM_NT];
         for (uint t = 0; t < IKM_NT; t++) {
-            pair[t] = lists[e * a.list_cap + t0 + (t < nt ? t : 0)];
+            pair[t] = direct ? (int)tg.y : lists[e * a.list_cap + t0 + (t < nt ? t : 0)];
             xs[t] = h + (ulong)(pair[t] >> 3) * IKM_E;
         }
         float acc[IKM_NR][2][IKM_NT];
@@ -543,6 +580,8 @@ IKM_GU(bf16, ikm_w_bf16)
 IKM_GU(q8_0, ikm_w_q8_0)
 IKM_GU(mxfp4, ikm_w_mxfp4)
 IKM_GU(nvfp4, ikm_w_nvfp4)
+IKM_GU(q5_k, ikm_w_q5_k)
+IKM_GU(q6_k, ikm_w_q6_k)
 
 /* down: yd[pair][r] = dot(down row r of expert e, ac[pair]) (the expert scale and router weight come later). */
 template<typename W>
@@ -555,8 +594,10 @@ kernel void ikm_moe_down(constant ikm_moe_args &a [[buffer(0)]],
                          uint3 tg   [[threadgroup_position_in_grid]],
                          uint  sg   [[simdgroup_index_in_threadgroup]],
                          uint  lane [[thread_index_in_simdgroup]]) {
-    const uint e = tg.y;
-    const uint cnt = (uint)counts[e];
+    // Small one-token decoding passes the eight picks directly, one per y group.
+    const bool direct = IKM_H == 48u && a.list_cap == 0;
+    const uint e = direct ? (uint)lists[tg.y] : tg.y;
+    const uint cnt = direct ? 1u : (uint)counts[e];
     const uint r0 = (tg.x * IKM_NSG + sg) * IKM_NR;
     if (cnt == 0 || r0 >= IKM_E) return;
     device const uchar *ew = wt + (ulong)e * a.expert_bytes;
@@ -566,7 +607,7 @@ kernel void ikm_moe_down(constant ikm_moe_args &a [[buffer(0)]],
         device const float *xs[IKM_NT];
         int pair[IKM_NT];
         for (uint t = 0; t < IKM_NT; t++) {
-            pair[t] = lists[e * a.list_cap + t0 + (t < nt ? t : 0)];
+            pair[t] = direct ? (int)tg.y : lists[e * a.list_cap + t0 + (t < nt ? t : 0)];
             xs[t] = ac + (ulong)pair[t] * IKM_FF;
         }
         float acc[IKM_NR][IKM_NT];
@@ -603,6 +644,8 @@ IKM_DN(bf16, ikm_w_bf16)
 IKM_DN(q8_0, ikm_w_q8_0)
 IKM_DN(mxfp4, ikm_w_mxfp4)
 IKM_DN(nvfp4, ikm_w_nvfp4)
+IKM_DN(q5_k, ikm_w_q5_k)
+IKM_DN(q6_k, ikm_w_q6_k)
 
 
 /* ------------------------------------------------------------------------- */
@@ -799,6 +842,8 @@ IKM_GUM(bf16, ikm_w_bf16)
 IKM_GUM(q8_0, ikm_w_q8_0)
 IKM_GUM(mxfp4, ikm_w_mxfp4)
 IKM_GUM(nvfp4, ikm_w_nvfp4)
+IKM_GUM(q5_k, ikm_w_q5_k)
+IKM_GUM(q6_k, ikm_w_q6_k)
 
 template<typename W>
 kernel void ikm_moe_down_mma(constant ikm_moe_args &a [[buffer(0)]],
@@ -864,6 +909,8 @@ IKM_DNM(bf16, ikm_w_bf16)
 IKM_DNM(q8_0, ikm_w_q8_0)
 IKM_DNM(mxfp4, ikm_w_mxfp4)
 IKM_DNM(nvfp4, ikm_w_nvfp4)
+IKM_DNM(q5_k, ikm_w_q5_k)
+IKM_DNM(q6_k, ikm_w_q6_k)
 
 /* out[t][i] = sum_k wt[t][k] * down_scale[pick] * yd[t*8+k][i], k in order. */
 struct ikm_combine_args { uint n_tokens, has_scale; };
@@ -900,12 +947,12 @@ kernel void kernel_ik_router(constant ikm_router_args &a [[buffer(0)]],
                              uint tid  [[thread_position_in_threadgroup]],
                              uint sgi  [[simdgroup_index_in_threadgroup]],
                              uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float p_s[IKM_NEXP], red_v[4];
-    threadgroup uint red_i[4];
+    threadgroup float p_s[IKM_NEXP], red_v[IKM_ROUTER_GROUPS];
+    threadgroup uint red_i[IKM_ROUTER_GROUPS];
     threadgroup int sel_s[IKM_TOPK];
     if (t >= a.n_tokens) return;
     /* A NaN or infinite router logit makes the expert unselectable (score -1e30, weight 0): a NaN score would match no
-     * expert at all, the pick would become 255 and the expert kernels would read past the 128-expert tensors. */
+     * expert at all, an invalid expert ID would otherwise index past the expert tensors. */
     const float lg = logits[(ulong)t * IKM_NEXP + tid];
     const bool lg_ok = ikm_finite(lg);
     const float p = lg_ok ? ikm_sigmoid(lg) : 0.0f;
@@ -917,11 +964,13 @@ kernel void kernel_ik_router(constant ikm_router_args &a [[buffer(0)]],
         const float m = simd_max(v);
         if (lane == 0) red_v[sgi] = m;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float M = max(max(red_v[0], red_v[1]), max(red_v[2], red_v[3]));
-        const uint mi = simd_min((!taken && v == M) ? tid : 255u);   /* ties go to the lower id */
+        float M = red_v[0];
+        for (uint g = 1; g < IKM_ROUTER_GROUPS; g++) M = max(M, red_v[g]);
+        const uint mi = simd_min((!taken && v == M) ? tid : IKM_NEXP);   /* ties go to the lower id */
         if (lane == 0) red_i[sgi] = mi;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint pick = min(min(min(red_i[0], red_i[1]), min(red_i[2], red_i[3])), IKM_NEXP - 1u);
+        uint pick = IKM_NEXP - 1u;
+        for (uint g = 0; g < IKM_ROUTER_GROUPS; g++) pick = min(pick, red_i[g]);
         if (tid == pick) taken = true;
         if (tid == 0) sel_s[k] = (int)pick;
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -981,9 +1030,9 @@ kernel void kernel_ik_mix(constant ikm_mix_args &a [[buffer(0)]],
                           uint tid  [[thread_position_in_threadgroup]],
                           uint sgi  [[simdgroup_index_in_threadgroup]],
                           uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float red[8][40];
-    threadgroup float sh[40];
-    threadgroup float wq_s[4][8];
+    threadgroup float red[8][5 * IKM_STATES];
+    threadgroup float sh[5 * IKM_STATES];
+    threadgroup float wq_s[4][IKM_STATES];
     if (t >= a.n_tokens) return;
     const uint nq = min(a.nq, 4u);
     for (uint s = 0; s < a.ns; s++) {
@@ -1004,10 +1053,10 @@ kernel void kernel_ik_mix(constant ikm_mix_args &a [[buffer(0)]],
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < 40) { float v = 0.0f; for (uint g = 0; g < 8; g++) v += red[g][tid]; sh[tid] = v; }
+    if (tid < 5 * a.ns) { float v = 0.0f; for (uint g = 0; g < 8; g++) v += red[g][tid]; sh[tid] = v; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid < nq) {   /* softmax over the states for query tid; weight includes the state's 1/rms */
-        float sc[8], mx = -1e30f, den = 0.0f;
+        float sc[IKM_STATES], mx = -1e30f, den = 0.0f;
         for (uint s = 0; s < a.ns; s++) {
             const float inv = 1.0f / precise::sqrt(sh[s * 5] / (float)IKM_E + IKM_EPS);
             sc[s] = sh[s * 5 + 1 + tid] * inv / precise::sqrt((float)IKM_E);
@@ -1566,7 +1615,7 @@ kernel void kernel_ik_attn_mma(constant ikm_attn_args &a [[buffer(0)]],
                                device const half *K      [[buffer(6)]],
                                device const half *V      [[buffer(7)]],
                                device float *O           [[buffer(8)]],
-                               uint2 tg2 [[threadgroup_position_in_grid]],
+                               uint3 tg2 [[threadgroup_position_in_grid]],
                                uint  sg  [[simdgroup_index_in_threadgroup]],
                                uint  lane [[thread_index_in_simdgroup]]) {
     threadgroup half qh[3][8 * 128];
@@ -1576,7 +1625,7 @@ kernel void kernel_ik_attn_mma(constant ikm_attn_args &a [[buffer(0)]],
     threadgroup float sO[3][8 * 128];
     const uint g = tg2.x, t0 = tg2.y * 8u;
     if (t0 >= a.n_tokens || sg >= 3u) return;
-    const uint h = g * 3u + sg;
+    const uint h = g * (IKM_H / IKM_HK) + tg2.z * 3u + sg;
     const uint r = lane >> 2, q4 = lane & 3u;
     const uint t = t0 + r;
     const bool rv = t < a.n_tokens;

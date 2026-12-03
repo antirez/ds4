@@ -45,6 +45,122 @@ static void test_other_rows(void) {
     assert(r[0] == 1.5f && r[1] == -2.0f);
 }
 
+static void test_small_layout(void) {
+    int globals = 0;
+    for (int slot = 0; slot < IK_NSLOT; slot++) {
+        assert(ik_slot_layer(&ik_small, slot) == slot);
+        globals += ik_layer_is_global(slot);
+    }
+    assert(globals == 8 && ik_small.layers == IK_NSLOT);
+    assert(ik_conv_channels(&ik_small) == 11264);
+    assert(ik_slot_layer(&ik_mini, 24) == 6);
+    assert(ik_slot_layer(&ik_mini, 47) == 17);
+    for (int pass = 0; pass < ik_mini.loop_passes; pass++)
+        for (int layer = ik_mini.loop_start; layer < ik_mini.loop_end; layer++)
+            assert(ik_slot_layer(&ik_mini, ik_loop_slot(&ik_mini, layer, pass)) == layer);
+
+    ik_state *state = ik_state_new(&ik_small, 8192, 1);
+    assert(state->rows[4] == 1025 && state->rows[5] == 8192);
+    assert(state->rows[46] == 1025 && state->rows[47] == 8192);
+    ik_state_free(state);
+}
+
+static void test_write_shard(const char *path, uint16_t index) {
+    /* A metadata-only first shard and a second shard containing one expert. */
+    uint8_t header[256] = {0};
+    uint8_t *p = header;
+#define TEST_WRITE(T, value) do { T v = (value); memcpy(p, &v, sizeof(v)); p += sizeof(v); } while (0)
+#define TEST_NAME(s) do { TEST_WRITE(uint64_t, sizeof(s) - 1); memcpy(p, (s), sizeof(s) - 1); p += sizeof(s) - 1; } while (0)
+    TEST_WRITE(uint32_t, DS4_GGUF_MAGIC);
+    TEST_WRITE(uint32_t, 3);
+    TEST_WRITE(uint64_t, index);
+    TEST_WRITE(uint64_t, 3);
+    TEST_NAME("split.no");
+    TEST_WRITE(uint32_t, GGUF_VALUE_UINT16);
+    TEST_WRITE(uint16_t, index);
+    TEST_NAME("split.count");
+    TEST_WRITE(uint32_t, GGUF_VALUE_UINT16);
+    TEST_WRITE(uint16_t, 2);
+    TEST_NAME("split.tensors.count");
+    TEST_WRITE(uint32_t, GGUF_VALUE_INT32);
+    TEST_WRITE(int32_t, 1);
+    if (index) {
+        TEST_NAME("test.weight");
+        TEST_WRITE(uint32_t, 3);
+        for (int i = 0; i < 3; i++) TEST_WRITE(uint64_t, 1);
+        TEST_WRITE(uint32_t, DS4_TENSOR_F32);
+        TEST_WRITE(uint64_t, 0);
+    }
+    p = header + align_up((uint64_t)(p - header), 32);
+    if (index) TEST_WRITE(float, 3.5f);
+#undef TEST_NAME
+#undef TEST_WRITE
+    FILE *fp = fopen(path, "wb");
+    assert(fp && fwrite(header, 1, (size_t)(p - header), fp) == (size_t)(p - header));
+    assert(fclose(fp) == 0);
+}
+
+static void test_small_shards(void) {
+    char dir[] = "/tmp/ds4-inkling-shards-XXXXXX";
+    assert(mkdtemp(dir));
+    char first[128], second[128];
+    snprintf(first, sizeof(first), "%s/model-00001-of-00002.gguf", dir);
+    snprintf(second, sizeof(second), "%s/model-00002-of-00002.gguf", dir);
+    test_write_shard(first, 0);
+    test_write_shard(second, 1);
+
+    ds4_model model;
+    model_open(&model, first, false, false);
+    ik_open_shards(&model, first, false);
+    assert(model.n_shards == 1 && model.n_tensors == 1);
+    const ds4_tensor *t = required_tensor(&model, "test.weight");
+    assert(t->shard == 1 && *(const float *)tensor_data(&model, t) == 3.5f);
+    size_t cap = 0;
+    uint8_t *buf = NULL;
+    const uint8_t *expert = ik_expert(&model, t, 0, &buf, &cap);
+    assert(expert && *(const float *)expert == 3.5f);
+    free(buf);
+    model_close(&model);
+    assert(unlink(first) == 0 && unlink(second) == 0 && rmdir(dir) == 0);
+}
+
+static void test_small_attention(void) {
+    float q[48 * IK_D] = {0}, r[48 * IK_R] = {0}, sink[48] = {0};
+    float bias[IK_EXTENT * IK_R] = {0}, out[48 * IK_D];
+    uint16_t k[IK_HK * IK_D] = {0}, v[IK_HK * IK_D];
+    for (int h = 0; h < IK_HK; h++)
+        for (int d = 0; d < IK_D; d++) v[h * IK_D + d] = f32_to_f16((float)(h + 1));
+    ik_attn_ctx ctx = {
+        .Q = q, .Rr = r, .sink = sink, .relb = bias, .K = k, .V = v,
+        .rows = 1, .local = true, .heads = ik_small.heads, .O = out,
+    };
+    ik_attn_worker(&ctx, 0, (uint64_t)ctx.heads);
+    for (int h = 0; h < ctx.heads; h++)
+        for (int d = 0; d < IK_D; d++) assert(out[h * IK_D + d] == 0.5f * (1 + h / 6));
+}
+
+static void test_small_k_quant_matmul(void) {
+    float x[2][QK_K], y[2];
+    for (int j = 0; j < QK_K; j++) {
+        x[0][j] = 1.0f;
+        x[1][j] = 2.0f;
+    }
+
+    block_q5_K q5 = { .d = 0x3c00 };
+    memset(q5.scales, 1, sizeof(q5.scales));
+    memset(q5.qs, 0x11, sizeof(q5.qs));
+    memset(q5.qh, 0xff, sizeof(q5.qh));
+    ik_matmul_rows(DS4_TENSOR_Q5_K, (const uint8_t *)&q5, QK_K, 1, x[0], 2, y);
+    assert(y[0] == 17.0f * QK_K && y[1] == 34.0f * QK_K);
+
+    block_q6_K q6 = { .d = 0x3c00 };
+    memset(q6.scales, 1, sizeof(q6.scales));
+    memset(q6.ql, 0x11, sizeof(q6.ql));
+    memset(q6.qh, 0xaa, sizeof(q6.qh));
+    ik_matmul_rows(DS4_TENSOR_Q6_K, (const uint8_t *)&q6, QK_K, 1, x[0], 2, y);
+    assert(y[0] == 1.0f * QK_K && y[1] == 2.0f * QK_K);
+}
+
 /* Pre-token boundaries of the GPT-4o regex; pieces are printed with '|' between them. */
 static void split(const char *text, char *dst) {
     const uint64_t len = strlen(text);
@@ -235,6 +351,10 @@ int main(void) {
     test_nvfp4_row();
     test_other_rows();
     test_pretokenizer();
+    test_small_layout();
+    test_small_shards();
+    test_small_attention();
+    test_small_k_quant_matmul();
     puts("inkling2 tests: ok");
     return 0;
 }

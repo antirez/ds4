@@ -3,9 +3,7 @@
  * (the code needs its static GGUF, vocabulary and thread-pool helpers).
  *
  * Scope of this file: config validation, tensor binding, byte-level BPE, and an
- * f32 oracle that matches llama.cpp.  There is no GPU graph, session, server or chat
- * template for this family yet: every other entry point refuses with
- * "inkling2: not implemented yet".
+ * f32 oracle for comparison with llama.cpp. The Metal graph uses the same weights.
  *
  * Model in one paragraph (Mini): 24 physical layers, E=2304, 24 query heads and 8 KV
  * heads of 128, no RoPE.  Positions enter only through a learned bias table over the
@@ -17,37 +15,67 @@
  * output and receive gated messages from the previous pass.  So one token costs 48 layer
  * visits ("slots"); every slot owns its K/V cache and conv tails. */
 
-#define IK_E          2304   /* model width */
-#define IK_H          24     /* query heads */
-#define IK_HK         8      /* KV heads, three query heads each */
+#define IK_HK         8      /* KV heads */
 #define IK_D          128    /* head dimension */
 #define IK_R          16     /* relative-bias profiles per head */
 #define IK_KC         4      /* short-conv taps */
-#define IK_NEXP       128
 #define IK_TOPK       8
 #include "ds4_inkling2_env.h"
-#define IK_FF         1152   /* expert hidden width; gate_up is 2*IK_FF rows */
-#define IK_NLAYER     24     /* physical layers */
 #define IK_NSLOT      48     /* layer visits per token: 24 + 2 extra loop passes of 12 */
-#define IK_LOOP_START 6
-#define IK_LOOP_END   18
-#define IK_LOOP_N     3
 #define IK_BLOCK      6      /* layers per attention-residual block */
 #define IK_EXTENT     1024   /* bias table length; also the local window */
 #define IK_VOCAB      200058 /* real tokens; token_embd/output have 201024 padded rows */
 #define IK_VOCAB_PAD  201024
-#define IK_CONVC      6656   /* conv channels per slot: K 1024 | V 1024 | attn out 2304 | ffn out 2304 */
-#define IK_MAX_IN     4608   /* widest matmul input (loop controller down projection) */
+#define IK_MAX_WIDTH  4608
+#define IK_MAX_EXPERTS 384
+#define IK_MAX_IN     (48 * IK_D) /* attention output projection input */
 #define IK_TILE       64     /* tokens per matmul tile: x tile stays in cache */
-#define IK_MAX_STATES 8      /* block starts + current, with room for the loop bank */
+#define IK_MAX_STATES (IK_NSLOT / IK_BLOCK + 1) /* block starts plus current */
 
 #define IK_EPS        1e-6f
 #define IK_QK_CLIP    22.627417f
 #define IK_REL_CLIP   8.0f
 #define IK_SOFTCAP    30.0f
 
-static bool ik_layer_is_global(int ip) { return ip == 5 || ip == 11 || ip == 17 || ip == 23; }
-static int  ik_slot_layer(int slot) { return slot < IK_NLAYER ? slot : IK_LOOP_START + (slot - IK_NLAYER) % (IK_LOOP_END - IK_LOOP_START); }
+typedef struct {
+    const char *arch, *model_name;
+    int layers, width, heads, experts, expert_width;
+    int loop_start, loop_end, loop_passes;  /* half-open range; zero passes for a straight stack */
+    int log_scale_floor;
+} ik_config;
+
+static const ik_config ik_mini = {
+    .arch = "inkling2_loop", .model_name = "inkling-2-mini", .layers = 24, .width = 2304, .heads = 24,
+    .experts = 128, .expert_width = 1152, .loop_start = 6, .loop_end = 18,
+    .loop_passes = 3, .log_scale_floor = 8192,
+};
+
+static const ik_config *g_ik_config;
+
+static const ik_config ik_small = {
+    .arch = "inkling2", .model_name = "inkling-2-small", .layers = 48,
+    .width = 4608, .heads = 48, .experts = 384, .expert_width = 2304,
+    .log_scale_floor = 128000,
+};
+
+static const ik_config *ik_config_for_model(const ds4_model *m) {
+    ds4_str arch = {0};
+    return model_get_string(m, "general.architecture", &arch) && ds4_streq(arch, ik_small.arch) ?
+           &ik_small : &ik_mini;
+}
+
+static bool ik_layer_is_global(int layer) { return (layer + 1) % IK_BLOCK == 0; }
+
+static int ik_slot_layer(const ik_config *cfg, int slot) {
+    return slot < cfg->layers ? slot : cfg->loop_start + (slot - cfg->layers) % (cfg->loop_end - cfg->loop_start);
+}
+
+static int ik_loop_slot(const ik_config *cfg, int layer, int pass) {
+    if (pass == 0) return layer;
+    return cfg->layers + (pass - 1) * (cfg->loop_end - cfg->loop_start) + (layer - cfg->loop_start);
+}
+
+static int ik_conv_channels(const ik_config *cfg) { return 2 * (IK_HK * IK_D + cfg->width); }
 
 /* ------------------------------------------------------------------------- */
 /* Config and tensor binding                                                 */
@@ -57,6 +85,7 @@ static int  ik_slot_layer(int slot) { return slot < IK_NLAYER ? slot : IK_LOOP_S
 #define IK_T_F32    IK_T(DS4_TENSOR_F32)
 #define IK_T_DENSE  (IK_T(DS4_TENSOR_F32) | IK_T(DS4_TENSOR_F16) | IK_T(DS4_TENSOR_BF16) | IK_T(DS4_TENSOR_Q8_0))
 #define IK_T_EXPERT (IK_T_DENSE | IK_T(DS4_TENSOR_MXFP4) | IK_T(DS4_TENSOR_NVFP4))
+#define IK_T_SMALL_EXPERT (IK_T_EXPERT | IK_T(DS4_TENSOR_Q5_K) | IK_T(DS4_TENSOR_Q6_K))
 
 typedef struct {
     const ds4_tensor *q, *k, *v, *o, *gate, *rel, *sink;
@@ -66,7 +95,7 @@ typedef struct {
     const ds4_tensor *dyn_proj[2];          /* global layers: input-dependent K, V conv taps (4 x 8) */
     const ds4_tensor *attn_res_query;       /* depth-mix queries: 1 local, 3 global; absent at layer 0 */
     const ds4_tensor *ffn_res_query, *ffn_norm, *router, *router_bias;
-    const ds4_tensor *gate_up, *down;       /* [expert][row][col]; gate rows 0..1151, up rows 1152.. */
+    const ds4_tensor *gate_up, *down;       /* [expert][row][col]; gate rows followed by up rows */
     const ds4_tensor *gate_up_scale, *down_scale;  /* NVFP4 file: per-expert multiplier on the matmul output */
     const ds4_tensor *msg_query;            /* looped layers: 4 queries (Q, K, V, FFN) over the previous pass */
     const ds4_tensor *ctl_down[4], *ctl_gain[4], *ctl_forget[4];
@@ -83,7 +112,8 @@ static int iks_generate_argmax(ds4_engine *e, const ds4_tokens *prompt, int n_pr
 typedef struct ds4_inkling2 {
     const ds4_model *m;
     const ds4_tensor *embd, *embd_norm, *out, *out_norm, *out_res_query;
-    ik_layer layer[IK_NLAYER];
+    const ik_config *cfg;
+    ik_layer layer[];
 } ds4_inkling2;
 
 static void ik_die(const char *fmt, const char *a) {
@@ -93,9 +123,65 @@ static void ik_die(const char *fmt, const char *a) {
     exit(1);
 }
 
-static void ik_expect_u32(const ds4_model *m, const char *key, uint32_t want) {
+static bool ik_split_u16(const ds4_model *m, const char *key, uint16_t *out) {
+    const ds4_kv *kv = model_find_kv(m, key);
+    if (!kv || kv->type != GGUF_VALUE_UINT16) return false;
+    ds4_cursor c = cursor_at(m, kv->value_pos);
+    return cursor_read(&c, out, sizeof(*out));
+}
+
+/* GGUF split files carry model metadata in shard zero. Merge the directories
+ * only, retaining each original mapping and file descriptor for its weights. */
+static void ik_open_shards(ds4_model *m, const char *path, bool metal) {
+    uint16_t count = 0, index = 0;
+    if (!model_find_kv(m, "split.count")) return;
+    if (!ik_split_u16(m, "split.count", &count) || count == 0 ||
+        !ik_split_u16(m, "split.no", &index) || index != 0)
+        ik_die("expected the first GGUF shard: %s", path);
+    if (count == 1) return;
+
+    int total = 0;
+    if (!model_get_token_id(m, "split.tensors.count", &total) ||
+        total <= 0 || (uint64_t)total < m->n_tensors || count > total + 1ull)
+        ik_die("invalid split tensor count in %s", path);
+    const size_t len = strlen(path);
+    char suffix[32];
+    snprintf(suffix, sizeof(suffix), "-00001-of-%05u.gguf", (unsigned)count);
+    const size_t suffix_len = strlen(suffix);
+    if (len < suffix_len || strcmp(path + len - suffix_len, suffix))
+        ik_die("expected a GGUF split name such as model-00001-of-00009.gguf: %s", path);
+
+    char *next = xmalloc(len + 1);
+    memcpy(next, path, len + 1);
+    m->tensors = xrealloc(m->tensors, (size_t)total * sizeof(m->tensors[0]));
+    m->shards = xcalloc(count - 1, sizeof(m->shards[0]));
+    for (uint16_t i = 1; i < count; i++) {
+        snprintf(next + len - suffix_len, suffix_len + 1, "-%05u-of-%05u.gguf",
+                 (unsigned)i + 1, (unsigned)count);
+        ds4_model *shard = &m->shards[i - 1];
+        model_open(shard, next, metal, false);
+        m->n_shards = i;
+        uint16_t shard_count = 0, shard_index = 0;
+        if (!ik_split_u16(shard, "split.count", &shard_count) || shard_count != count ||
+            !ik_split_u16(shard, "split.no", &shard_index) || shard_index != i ||
+            shard->n_tensors > (uint64_t)total - m->n_tensors)
+            ik_die("invalid GGUF shard metadata in %s", next);
+        for (uint64_t j = 0; j < shard->n_tensors; j++) {
+            ds4_tensor *t = &m->tensors[m->n_tensors++];
+            *t = shard->tensors[j];
+            t->shard = i;
+        }
+        free(shard->tensors);
+        shard->tensors = NULL;
+        shard->n_tensors = 0;
+    }
+    free(next);
+    if (m->n_tensors != (uint64_t)total) ik_die("incomplete GGUF tensor directory in %s", path);
+}
+
+static void ik_expect_u32(const ds4_model *m, const ik_config *cfg, const char *key, uint32_t want) {
     char k[96];
-    snprintf(k, sizeof(k), "inkling2_loop.%s", key);
+    snprintf(k, sizeof(k), "%s.%s", cfg->arch, key);
     const uint32_t got = required_u32(m, k);
     if (got != want) {
         fprintf(stderr, "ds4: inkling2: %s is %u, this build is compiled for %u\n", k, got, want);
@@ -103,9 +189,9 @@ static void ik_expect_u32(const ds4_model *m, const char *key, uint32_t want) {
     }
 }
 
-static void ik_expect_f32(const ds4_model *m, const char *key, float want) {
+static void ik_expect_f32(const ds4_model *m, const ik_config *cfg, const char *key, float want) {
     char k[96];
-    snprintf(k, sizeof(k), "inkling2_loop.%s", key);
+    snprintf(k, sizeof(k), "%s.%s", cfg->arch, key);
     const float got = required_f32(m, k);
     if (fabsf(got - want) > 1e-6f * fabsf(want)) {
         fprintf(stderr, "ds4: inkling2: %s is %g, this build is compiled for %g\n", k, (double)got, (double)want);
@@ -115,19 +201,19 @@ static void ik_expect_f32(const ds4_model *m, const char *key, float want) {
 
 /* Per-layer arrays (head counts, local/global pattern): every entry must equal `want`
  * (the pattern wants 1 for local, 0 for global per ik_layer_is_global). */
-static void ik_expect_layer_array(const ds4_model *m, const char *key, bool pattern, uint32_t want) {
+static void ik_expect_layer_array(const ds4_model *m, const ik_config *cfg, const char *key, bool pattern, uint32_t want) {
     char k[96];
-    snprintf(k, sizeof(k), "inkling2_loop.%s", key);
+    snprintf(k, sizeof(k), "%s.%s", cfg->arch, key);
     ds4_array_ref a;
-    if (!model_get_array(m, k, &a) || a.len != IK_NLAYER) ik_die("%s must be an array of 24 values", k);
+    if (!model_get_array(m, k, &a) || a.len != (uint64_t)cfg->layers) ik_die("%s must have one entry per layer", k);
     ds4_cursor c = cursor_at(m, a.data_pos);
-    for (uint32_t il = 0; il < IK_NLAYER; il++) {
+    for (int il = 0; il < cfg->layers; il++) {
         uint32_t v = 0;
         if (pattern) {
             uint8_t b = 0;
             if (a.type != GGUF_VALUE_BOOL || !cursor_read(&c, &b, 1)) ik_die("%s must be a bool array", k);
             v = b ? 1u : 0u;
-            if (v != (ik_layer_is_global((int)il) ? 0u : 1u)) ik_die("%s differs from the compiled local/global layout", k);
+            if (v != (ik_layer_is_global(il) ? 0u : 1u)) ik_die("%s differs from the compiled local/global layout", k);
         } else {
             int32_t i32 = 0;
             if (a.type != GGUF_VALUE_INT32 && a.type != GGUF_VALUE_UINT32) ik_die("%s must be an integer array", k);
@@ -138,48 +224,58 @@ static void ik_expect_layer_array(const ds4_model *m, const char *key, bool patt
     }
 }
 
-/* Called from config_validate_model when general.architecture is inkling2_loop. */
+/* Both published architectures use the Inkling text graph and tokenizer. */
 static void inkling2_config_validate(const ds4_model *m) {
+    const ik_config *cfg = ik_config_for_model(m);
     g_ds4_inkling2 = true;
-    ik_expect_u32(m, "block_count", IK_NLAYER);
-    ik_expect_u32(m, "embedding_length", IK_E);
-    ik_expect_u32(m, "attention.key_length", IK_D);
-    ik_expect_u32(m, "attention.value_length", IK_D);
-    ik_expect_u32(m, "attention.key_length_swa", IK_D);
-    ik_expect_u32(m, "attention.value_length_swa", IK_D);
-    ik_expect_u32(m, "attention.sliding_window", IK_EXTENT);
-    ik_expect_u32(m, "attention.relative_length", IK_R);
-    ik_expect_u32(m, "attention.relative_extent", IK_EXTENT);
-    ik_expect_u32(m, "attention.log_scale_floor", 8192);
-    ik_expect_u32(m, "shortconv.l_cache", IK_KC);
-    ik_expect_u32(m, "attn_res.block_size", IK_BLOCK);
-    ik_expect_u32(m, "expert_count", IK_NEXP);
-    ik_expect_u32(m, "expert_used_count", IK_TOPK);
-    ik_expect_u32(m, "expert_feed_forward_length", IK_FF);
-    ik_expect_u32(m, "vocab_size", IK_VOCAB_PAD);
-    ik_expect_u32(m, "vocab_size_unpadded", IK_VOCAB);
-    ik_expect_u32(m, "rope.dimension_count", 0);
-    ik_expect_u32(m, "loop.start", IK_LOOP_START);
-    ik_expect_u32(m, "loop.end", IK_LOOP_END);
-    ik_expect_u32(m, "loop.count", IK_LOOP_N);
-    ik_expect_u32(m, "loop.gate_rank", 64);
-    if (required_bool(m, "inkling2_loop.loop.varying")) ik_die("%s", "loop.varying models are not supported");
-    ik_expect_f32(m, "attention.layer_norm_rms_epsilon", IK_EPS);
-    ik_expect_f32(m, "attention.qk_clip", IK_QK_CLIP);
-    ik_expect_f32(m, "attention.relative_clip", IK_REL_CLIP);
-    ik_expect_f32(m, "attention.log_scale_alpha", 0.1f);
-    ik_expect_f32(m, "expert_weights_scale", 8.0f);
-    ik_expect_f32(m, "activation.situ_beta", 4.0f);
-    ik_expect_f32(m, "activation.situ_linear_beta", 25.0f);
-    ik_expect_f32(m, "final_logit_softcapping", IK_SOFTCAP);
-    ik_expect_layer_array(m, "attention.head_count", false, IK_H);
-    ik_expect_layer_array(m, "attention.head_count_kv", false, IK_HK);
-    ik_expect_layer_array(m, "attention.sliding_window_pattern", true, 0);
+    g_ik_config = cfg;
+    ik_expect_u32(m, cfg, "block_count", cfg->layers);
+    ik_expect_u32(m, cfg, "embedding_length", cfg->width);
+    ik_expect_u32(m, cfg, "attention.key_length", IK_D);
+    ik_expect_u32(m, cfg, "attention.value_length", IK_D);
+    if (cfg->loop_passes) ik_expect_u32(m, cfg, "attention.key_length_swa", IK_D);
+    if (cfg->loop_passes) ik_expect_u32(m, cfg, "attention.value_length_swa", IK_D);
+    ik_expect_u32(m, cfg, "attention.sliding_window", IK_EXTENT);
+    ik_expect_u32(m, cfg, "attention.relative_length", IK_R);
+    ik_expect_u32(m, cfg, "attention.relative_extent", IK_EXTENT);
+    ik_expect_u32(m, cfg, "attention.log_scale_floor", cfg->log_scale_floor);
+    ik_expect_u32(m, cfg, "shortconv.l_cache", IK_KC);
+    ik_expect_u32(m, cfg, "attn_res.block_size", IK_BLOCK);
+    ik_expect_u32(m, cfg, "expert_count", cfg->experts);
+    ik_expect_u32(m, cfg, "expert_used_count", IK_TOPK);
+    ik_expect_u32(m, cfg, "expert_feed_forward_length", cfg->expert_width);
+    ik_expect_u32(m, cfg, "vocab_size", IK_VOCAB_PAD);
+    ik_expect_u32(m, cfg, "vocab_size_unpadded", IK_VOCAB);
+    if (cfg->loop_passes) ik_expect_u32(m, cfg, "rope.dimension_count", 0);
+    if (cfg->loop_passes) {
+        ik_expect_u32(m, cfg, "loop.start", cfg->loop_start);
+        ik_expect_u32(m, cfg, "loop.end", cfg->loop_end);
+        ik_expect_u32(m, cfg, "loop.count", cfg->loop_passes);
+        ik_expect_u32(m, cfg, "loop.gate_rank", 64);
+        if (required_bool(m, "inkling2_loop.loop.varying")) ik_die("%s", "loop.varying models are not supported");
+    }
+    ik_expect_f32(m, cfg, "attention.layer_norm_rms_epsilon", IK_EPS);
+    ik_expect_f32(m, cfg, "attention.qk_clip", IK_QK_CLIP);
+    ik_expect_f32(m, cfg, "attention.relative_clip", IK_REL_CLIP);
+    ik_expect_f32(m, cfg, "attention.log_scale_alpha", 0.1f);
+    ik_expect_f32(m, cfg, "expert_weights_scale", 8.0f);
+    ik_expect_f32(m, cfg, "activation.situ_beta", 4.0f);
+    ik_expect_f32(m, cfg, "activation.situ_linear_beta", 25.0f);
+    ik_expect_f32(m, cfg, "final_logit_softcapping", IK_SOFTCAP);
+    if (cfg->loop_passes) {
+        ik_expect_layer_array(m, cfg, "attention.head_count", false, cfg->heads);
+        ik_expect_layer_array(m, cfg, "attention.head_count_kv", false, IK_HK);
+    } else {
+        ik_expect_u32(m, cfg, "attention.head_count", cfg->heads);
+        ik_expect_u32(m, cfg, "attention.head_count_kv", IK_HK);
+    }
+    ik_expect_layer_array(m, cfg, "attention.sliding_window_pattern", true, 0);
 
     ds4_str s = {0};
     if (!model_get_string(m, "tokenizer.ggml.model", &s) || !ds4_streq(s, "gpt2") ||
-        !model_get_string(m, "tokenizer.ggml.pre", &s) || !ds4_streq(s, "inkling2")) {
-        ik_die("%s", "tokenizer must be gpt2 byte-level BPE with pre-tokenizer inkling2");
+        !model_get_string(m, "tokenizer.ggml.pre", &s) ||
+        !(ds4_streq(s, "inkling2") || (cfg == &ik_small && ds4_streq(s, "gpt-4o")))) {
+        ik_die("%s", "expected an Inkling GPT-4o byte-level BPE tokenizer");
     }
     ds4_array_ref toks;
     if (!model_get_array(m, "tokenizer.ggml.tokens", &toks) || toks.len != IK_VOCAB) {
@@ -225,61 +321,64 @@ static const ds4_tensor *ik_tensor_opt(ik_bind *b, uint64_t types, uint64_t ne0,
 }
 
 static ds4_inkling2 *inkling2_bind(const ds4_model *m) {
-    ds4_inkling2 *w = xcalloc(1, sizeof(*w));
+    const ik_config *cfg = ik_config_for_model(m);
+    ds4_inkling2 *w = xcalloc(1, sizeof(*w) + (size_t)cfg->layers * sizeof(w->layer[0]));
+    w->cfg = cfg;
     ik_bind b = { m, xcalloc((size_t)m->n_tensors, 1) };
     w->m = m;
-    w->embd = ik_tensor(&b, IK_T_DENSE, IK_E, IK_VOCAB_PAD, 1, "token_embd.weight", 0);
-    w->embd_norm = ik_tensor(&b, IK_T_F32, IK_E, 1, 1, "token_embd_norm.weight", 0);
-    w->out = ik_tensor(&b, IK_T_DENSE, IK_E, IK_VOCAB_PAD, 1, "output.weight", 0);
-    w->out_norm = ik_tensor(&b, IK_T_F32, IK_E, 1, 1, "output_norm.weight", 0);
-    w->out_res_query = ik_tensor(&b, IK_T_F32, IK_E, 1, 1, "output_res_query.weight", 0);
-    for (int il = 0; il < IK_NLAYER; il++) {
+    w->embd = ik_tensor(&b, IK_T_DENSE, cfg->width, IK_VOCAB_PAD, 1, "token_embd.weight", 0);
+    w->embd_norm = ik_tensor(&b, IK_T_F32, cfg->width, 1, 1, "token_embd_norm.weight", 0);
+    w->out = ik_tensor(&b, IK_T_DENSE, cfg->width, IK_VOCAB_PAD, 1, "output.weight", 0);
+    w->out_norm = ik_tensor(&b, IK_T_F32, cfg->width, 1, 1, "output_norm.weight", 0);
+    w->out_res_query = ik_tensor(&b, IK_T_F32, cfg->width, 1, 1, "output_res_query.weight", 0);
+    const uint64_t expert_types = cfg == &ik_small ? IK_T_SMALL_EXPERT : IK_T_EXPERT;
+    for (int il = 0; il < cfg->layers; il++) {
         ik_layer *L = &w->layer[il];
         const bool global = ik_layer_is_global(il);
-        const bool looped = il >= IK_LOOP_START && il < IK_LOOP_END;
-        L->q = ik_tensor(&b, IK_T_DENSE, IK_E, IK_H * IK_D, 1, "blk.%d.attn_q.weight", il);
-        L->k = ik_tensor(&b, IK_T_DENSE, IK_E, IK_HK * IK_D, 1, "blk.%d.attn_k.weight", il);
-        L->v = ik_tensor(&b, IK_T_DENSE, IK_E, IK_HK * IK_D, 1, "blk.%d.attn_v.weight", il);
-        L->o = ik_tensor(&b, IK_T_DENSE, IK_H * IK_D, IK_E, 1, "blk.%d.attn_output.weight", il);
-        L->gate = ik_tensor(&b, IK_T_DENSE, IK_E, IK_H * IK_D, 1, "blk.%d.attn_gate.weight", il);
-        L->rel = ik_tensor(&b, IK_T_DENSE, IK_E, IK_R * IK_H, 1, "blk.%d.attn_rel.weight", il);
-        L->sink = ik_tensor(&b, IK_T_DENSE, IK_E, IK_H, 1, "blk.%d.attn_sink_proj.weight", il);
-        L->q_clip = ik_tensor(&b, IK_T_F32, IK_D, IK_H, 1, "blk.%d.attn_q_clip.weight", il);
+        const bool looped = il >= cfg->loop_start && il < cfg->loop_end;
+        L->q = ik_tensor(&b, IK_T_DENSE, cfg->width, cfg->heads * IK_D, 1, "blk.%d.attn_q.weight", il);
+        L->k = ik_tensor(&b, IK_T_DENSE, cfg->width, IK_HK * IK_D, 1, "blk.%d.attn_k.weight", il);
+        L->v = ik_tensor(&b, IK_T_DENSE, cfg->width, IK_HK * IK_D, 1, "blk.%d.attn_v.weight", il);
+        L->o = ik_tensor(&b, IK_T_DENSE, cfg->heads * IK_D, cfg->width, 1, "blk.%d.attn_output.weight", il);
+        L->gate = ik_tensor(&b, IK_T_DENSE, cfg->width, cfg->heads * IK_D, 1, "blk.%d.attn_gate.weight", il);
+        L->rel = ik_tensor(&b, IK_T_DENSE, cfg->width, IK_R * cfg->heads, 1, "blk.%d.attn_rel.weight", il);
+        L->sink = ik_tensor(&b, IK_T_DENSE, cfg->width, cfg->heads, 1, "blk.%d.attn_sink_proj.weight", il);
+        L->q_clip = ik_tensor(&b, IK_T_F32, IK_D, cfg->heads, 1, "blk.%d.attn_q_clip.weight", il);
         L->rel_bias = ik_tensor(&b, IK_T_F32, IK_R, IK_EXTENT, 1, "blk.%d.attn_rel_bias.weight", il);
-        L->rel_clip = ik_tensor(&b, IK_T_F32, IK_R, IK_H, 1, "blk.%d.attn_rel_clip.weight", il);
+        L->rel_clip = ik_tensor(&b, IK_T_F32, IK_R, cfg->heads, 1, "blk.%d.attn_rel_clip.weight", il);
         L->k_conv = ik_tensor(&b, IK_T_F32, IK_KC, IK_HK * IK_D, 1, "blk.%d.attn_k_conv.weight", il);
         L->v_conv = ik_tensor(&b, IK_T_F32, IK_KC, IK_HK * IK_D, 1, "blk.%d.attn_v_conv.weight", il);
-        L->post_conv = ik_tensor(&b, IK_T_F32, IK_KC, IK_E, 1, "blk.%d.attn_post_conv.weight", il);
-        L->ffn_post_conv = ik_tensor(&b, IK_T_F32, IK_KC, IK_E, 1, "blk.%d.ffn_post_conv.weight", il);
+        L->post_conv = ik_tensor(&b, IK_T_F32, IK_KC, cfg->width, 1, "blk.%d.attn_post_conv.weight", il);
+        L->ffn_post_conv = ik_tensor(&b, IK_T_F32, IK_KC, cfg->width, 1, "blk.%d.ffn_post_conv.weight", il);
         if (global) {
-            L->inp_norm[0] = ik_tensor(&b, IK_T_F32, IK_E, 1, 1, "blk.%d.attn_q_inp_norm.weight", il);
-            L->inp_norm[1] = ik_tensor(&b, IK_T_F32, IK_E, 1, 1, "blk.%d.attn_k_inp_norm.weight", il);
-            L->inp_norm[2] = ik_tensor(&b, IK_T_F32, IK_E, 1, 1, "blk.%d.attn_v_inp_norm.weight", il);
-            L->dyn_proj[0] = ik_tensor(&b, IK_T_DENSE, IK_E, IK_KC * IK_HK, 1, "blk.%d.attn_k_conv_proj.weight", il);
-            L->dyn_proj[1] = ik_tensor(&b, IK_T_DENSE, IK_E, IK_KC * IK_HK, 1, "blk.%d.attn_v_conv_proj.weight", il);
+            L->inp_norm[0] = ik_tensor(&b, IK_T_F32, cfg->width, 1, 1, "blk.%d.attn_q_inp_norm.weight", il);
+            L->inp_norm[1] = ik_tensor(&b, IK_T_F32, cfg->width, 1, 1, "blk.%d.attn_k_inp_norm.weight", il);
+            L->inp_norm[2] = ik_tensor(&b, IK_T_F32, cfg->width, 1, 1, "blk.%d.attn_v_inp_norm.weight", il);
+            L->dyn_proj[0] = ik_tensor(&b, IK_T_DENSE, cfg->width, IK_KC * IK_HK, 1, "blk.%d.attn_k_conv_proj.weight", il);
+            L->dyn_proj[1] = ik_tensor(&b, IK_T_DENSE, cfg->width, IK_KC * IK_HK, 1, "blk.%d.attn_v_conv_proj.weight", il);
         } else {
-            L->attn_norm = ik_tensor(&b, IK_T_F32, IK_E, 1, 1, "blk.%d.attn_norm.weight", il);
+            L->attn_norm = ik_tensor(&b, IK_T_F32, cfg->width, 1, 1, "blk.%d.attn_norm.weight", il);
         }
-        if (il > 0) L->attn_res_query = ik_tensor(&b, IK_T_F32, IK_E, global ? 3 : 1, 1, "blk.%d.attn_res_query.weight", il);
-        L->ffn_res_query = ik_tensor(&b, IK_T_F32, IK_E, 1, 1, "blk.%d.ffn_res_query.weight", il);
-        L->ffn_norm = ik_tensor(&b, IK_T_F32, IK_E, 1, 1, "blk.%d.ffn_norm.weight", il);
-        L->router = ik_tensor(&b, IK_T_F32, IK_E, IK_NEXP, 1, "blk.%d.ffn_gate_inp.weight", il);
-        L->router_bias = ik_tensor(&b, IK_T_F32, IK_NEXP, 1, 1, "blk.%d.exp_probs_b.bias", il);
-        L->gate_up = ik_tensor(&b, IK_T_EXPERT, IK_E, 2 * IK_FF, IK_NEXP, "blk.%d.ffn_gate_up_exps.weight", il);
-        L->down = ik_tensor(&b, IK_T_EXPERT, IK_FF, IK_E, IK_NEXP, "blk.%d.ffn_down_exps.weight", il);
-        L->gate_up_scale = ik_tensor_opt(&b, IK_T_F32, IK_NEXP, 1, 1, "blk.%d.ffn_gate_up_exps.scale", il);
-        L->down_scale = ik_tensor_opt(&b, IK_T_F32, IK_NEXP, 1, 1, "blk.%d.ffn_down_exps.scale", il);
+        if (il > 0) L->attn_res_query = ik_tensor(&b, IK_T_F32, cfg->width, global ? 3 : 1, 1, "blk.%d.attn_res_query.weight", il);
+        L->ffn_res_query = ik_tensor(&b, IK_T_F32, cfg->width, 1, 1, "blk.%d.ffn_res_query.weight", il);
+        L->ffn_norm = ik_tensor(&b, IK_T_F32, cfg->width, 1, 1, "blk.%d.ffn_norm.weight", il);
+        L->router = ik_tensor(&b, IK_T_F32, cfg->width, cfg->experts, 1, "blk.%d.ffn_gate_inp.weight", il);
+        L->router_bias = ik_tensor(&b, IK_T_F32, cfg->experts, 1, 1, "blk.%d.exp_probs_b.bias", il);
+        L->gate_up = ik_tensor(&b, expert_types, cfg->width, 2 * cfg->expert_width, cfg->experts, "blk.%d.ffn_gate_up_exps.weight", il);
+        L->down = ik_tensor(&b, expert_types, cfg->expert_width, cfg->width, cfg->experts, "blk.%d.ffn_down_exps.weight", il);
+        L->gate_up_scale = ik_tensor_opt(&b, IK_T_F32, cfg->experts, 1, 1, "blk.%d.ffn_gate_up_exps.scale", il);
+        L->down_scale = ik_tensor_opt(&b, IK_T_F32, cfg->experts, 1, 1, "blk.%d.ffn_down_exps.scale", il);
         if (looped) {
             static const char *const ctl[4] = {"q", "k", "v", "ffn"};
-            L->msg_query = ik_tensor(&b, IK_T_F32, IK_E, 4, 1, "blk.%d.loop_msg_query.weight", il);
+            L->msg_query = ik_tensor(&b, IK_T_F32, cfg->width, 4, 1, "blk.%d.loop_msg_query.weight", il);
             for (int j = 0; j < 4; j++) {
                 char f[64];
                 snprintf(f, sizeof(f), "blk.%%d.loop_%s_ctrl_down.weight", ctl[j]);
-                L->ctl_down[j] = ik_tensor(&b, IK_T_F32, 2 * IK_E, 64, 1, f, il);
+                L->ctl_down[j] = ik_tensor(&b, IK_T_F32, 2 * cfg->width, 64, 1, f, il);
                 snprintf(f, sizeof(f), "blk.%%d.loop_%s_ctrl_gain.weight", ctl[j]);
-                L->ctl_gain[j] = ik_tensor(&b, IK_T_F32, 64, IK_E, 1, f, il);
+                L->ctl_gain[j] = ik_tensor(&b, IK_T_F32, 64, cfg->width, 1, f, il);
                 snprintf(f, sizeof(f), "blk.%%d.loop_%s_ctrl_forget.weight", ctl[j]);
-                L->ctl_forget[j] = ik_tensor(&b, IK_T_F32, 64, IK_E, 1, f, il);
+                L->ctl_forget[j] = ik_tensor(&b, IK_T_F32, 64, cfg->width, 1, f, il);
             }
         }
     }
@@ -397,13 +496,25 @@ static void ik_mm_worker(void *vc, uint64_t r0, uint64_t r1) {
     }
 }
 
+static void ik_mm_k_worker(void *vc, uint64_t r0, uint64_t r1) {
+    const ik_mm *c = vc;
+    for (uint64_t r = r0; r < r1; r++) {
+        const uint8_t *row = c->w + r * c->row_bytes;
+        for (int t = 0; t < c->n; t++) {
+            const float *x = c->x + (uint64_t)t * c->in;
+            c->y[(uint64_t)t * c->out + r] = ds4_vec_dot_q5_q6_K_f32(c->type, (int)c->in, row, x);
+        }
+    }
+}
+
 /* y[t][r] = dot(row r of the matrix at w, x[t]) for r < out_rows, rows of type `type` and width `in`. */
 static void ik_matmul_rows(uint32_t type, const uint8_t *w, uint64_t in, uint64_t out_rows,
                            const float *x, int n, float *y) {
     uint64_t row_bytes = 0;
     tensor_nbytes(type, in, &row_bytes);
     ik_mm c = { type, w, in, row_bytes, x, n, y, out_rows };
-    ds4_parallel_for_min_rows(out_rows, ik_mm_worker, &c, 16);
+    const bool k_quant = type == DS4_TENSOR_Q5_K || type == DS4_TENSOR_Q6_K;
+    ds4_parallel_for_min_rows(out_rows, k_quant ? ik_mm_k_worker : ik_mm_worker, &c, 16);
 }
 
 static void ik_matmul(const ds4_model *m, const ds4_tensor *t, uint64_t out_rows, const float *x, int n, float *y) {
@@ -419,7 +530,8 @@ static const uint8_t *ik_expert(const ds4_model *m, const ds4_tensor *t, uint64_
     const size_t bytes = (size_t)(row_bytes * t->dim[1]);
     if (*cap < bytes) { *buf = xrealloc(*buf, bytes); *cap = bytes; }
     for (size_t done = 0; done < bytes;) {
-        const ssize_t r = pread(m->fd, *buf + done, bytes - done, (off_t)(t->abs_offset + e * bytes + done));
+        const ssize_t r = pread(tensor_file(m, t)->fd, *buf + done, bytes - done,
+                                (off_t)(t->abs_offset + e * bytes + done));
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) return NULL;   /* the caller reports it: a served engine must not exit here */
         done += (size_t)r;
@@ -437,7 +549,7 @@ static const uint8_t *ik_expert(const ds4_model *m, const ds4_tensor *t, uint64_
  *    Local slots are rings of IK_EXTENT + chunk rows: a chunk is written before it is read,
  *    and its first query still needs the row IK_EXTENT-1 positions back.  Global slots keep
  *    every position (row = position).
- *  - the last three conv inputs (before conv) of all 6656 channels, f32, oldest first.
+ *  - the last three conv inputs (before conv) of each channel, f32, oldest first.
  * Depth-mix block starts, loop messages and router results are recomputed per token and never stored. */
 typedef struct {
     uint32_t cap;                 /* positions the global slots can hold */
@@ -445,18 +557,18 @@ typedef struct {
     uint32_t pos;                 /* tokens consumed so far */
     uint32_t rows[IK_NSLOT];
     uint16_t *k[IK_NSLOT], *v[IK_NSLOT];
-    float *conv[IK_NSLOT];        /* [IK_CONVC][3] */
+    float *conv[IK_NSLOT];        /* [channel][IK_KC - 1] */
 } ik_state;
 
-static ik_state *ik_state_new(uint32_t cap, uint32_t chunk) {
+static ik_state *ik_state_new(const ik_config *cfg, uint32_t cap, uint32_t chunk) {
     ik_state *s = xcalloc(1, sizeof(*s));
     s->cap = cap;
     s->chunk = chunk;
     for (int slot = 0; slot < IK_NSLOT; slot++) {
-        s->rows[slot] = ik_layer_is_global(ik_slot_layer(slot)) ? cap : IK_EXTENT + chunk;
+        s->rows[slot] = ik_layer_is_global(ik_slot_layer(cfg, slot)) ? cap : IK_EXTENT + chunk;
         s->k[slot] = xcalloc((size_t)s->rows[slot] * IK_HK * IK_D, 2);
         s->v[slot] = xcalloc((size_t)s->rows[slot] * IK_HK * IK_D, 2);
-        s->conv[slot] = xcalloc((size_t)IK_CONVC * (IK_KC - 1), 4);
+        s->conv[slot] = xcalloc((size_t)ik_conv_channels(cfg) * (IK_KC - 1), 4);
     }
     return s;
 }
@@ -492,27 +604,28 @@ static double ik_sum(const float *x, size_t n) { double s = 0; for (size_t i = 0
 
 static const float *ik_f32(const ds4_model *m, const ds4_tensor *t) { return (const float *)tensor_data(m, t); }
 
-typedef struct { const float *const *states; int ns; const float *queries; int nq, n; float *out; } ik_mix_ctx;
+typedef struct { const float *const *states; int ns; const float *queries; int nq, n, width; float *out; } ik_mix_ctx;
 
 static void ik_mix_worker(void *vc, uint64_t t0, uint64_t t1) {
     const ik_mix_ctx *c = vc;
-    float norm[IK_MAX_STATES][IK_E];
+    float norm[IK_MAX_STATES][IK_MAX_WIDTH];
+    const int width = c->width;
     for (uint64_t t = t0; t < t1; t++) {
-        for (int s = 0; s < c->ns; s++) ik_rms(c->states[s] + t * IK_E, norm[s], NULL, IK_E);
+        for (int s = 0; s < c->ns; s++) ik_rms(c->states[s] + t * width, norm[s], NULL, width);
         for (int q = 0; q < c->nq; q++) {
             float sc[IK_MAX_STATES], mx = -1e30f, den = 0;
             for (int s = 0; s < c->ns; s++) {
                 float d = 0;
-                for (int i = 0; i < IK_E; i++) d += norm[s][i] * c->queries[(uint64_t)q * IK_E + i];
-                sc[s] = d / sqrtf((float)IK_E);
+                for (int i = 0; i < width; i++) d += norm[s][i] * c->queries[(uint64_t)q * width + i];
+                sc[s] = d / sqrtf((float)width);
                 if (sc[s] > mx) mx = sc[s];
             }
             for (int s = 0; s < c->ns; s++) { sc[s] = expf(sc[s] - mx); den += sc[s]; }
-            float *o = c->out + ((uint64_t)q * c->n + t) * IK_E;
-            for (int i = 0; i < IK_E; i++) o[i] = 0;
+            float *o = c->out + ((uint64_t)q * c->n + t) * width;
+            for (int i = 0; i < width; i++) o[i] = 0;
             for (int s = 0; s < c->ns; s++) {
                 const float a = sc[s] / den;
-                for (int i = 0; i < IK_E; i++) o[i] += a * norm[s][i];
+                for (int i = 0; i < width; i++) o[i] += a * norm[s][i];
             }
         }
     }
@@ -520,8 +633,8 @@ static void ik_mix_worker(void *vc, uint64_t t0, uint64_t t1) {
 
 /* Depth attention: out[q][t] = softmax over states of (rmsn(S_s[t]) . query_q / sqrt(E)) applied to the
  * normalised states.  States are the stored block starts plus the current partial sum. */
-static void ik_mix(const float *const *states, int ns, const float *queries, int nq, int n, float *out) {
-    ik_mix_ctx c = { states, ns, queries, nq, n, out };
+static void ik_mix(const float *const *states, int ns, const float *queries, int nq, int n, int width, float *out) {
+    ik_mix_ctx c = { states, ns, queries, nq, n, width, out };
     ds4_parallel_for_min_rows((uint64_t)n, ik_mix_worker, &c, 8);
 }
 
@@ -614,15 +727,16 @@ typedef struct {
     const uint16_t *K, *V;  /* slot cache; position p is row p % rows */
     uint32_t rows, p0;
     bool local;
+    int heads;
     float *O;               /* [n][H][D] */
 } ik_attn_ctx;
 
 static void ik_attn_worker(void *vc, uint64_t i0, uint64_t i1) {
     const ik_attn_ctx *c = vc;
-    const uint64_t max_keys = c->local ? IK_EXTENT : c->p0 + (i1 - 1) / IK_H + 1;
+    const uint64_t max_keys = c->local ? IK_EXTENT : c->p0 + (i1 - 1) / c->heads + 1;
     float *s = xmalloc(max_keys * sizeof(float));
     for (uint64_t i = i0; i < i1; i++) {
-        const uint64_t t = i / IK_H, h = i % IK_H, g = h / (IK_H / IK_HK);
+        const uint64_t t = i / c->heads, h = i % c->heads, g = h / (c->heads / IK_HK);
         const uint64_t p = c->p0 + t, first = c->local && p >= IK_EXTENT ? p - (IK_EXTENT - 1) : 0;
         const float *q = c->Q + i * IK_D, *r = c->Rr + i * IK_R;
         const float sink = c->sink[i];
@@ -686,43 +800,46 @@ static float *ik_new(ik_run *r, size_t floats) {
 
 /* cur = cur - forget*cur + gain*msg with gates computed from both (rms-normalised) inputs. */
 static void ik_control(ik_run *r, const ik_layer *L, int j, float *cur, const float *msg) {
+    const int width = r->w->cfg->width;
     const ds4_model *m = r->w->m;
     const int n = r->n;
-    float *g = xmalloc((size_t)n * 2 * IK_E * sizeof(float));
+    float *g = xmalloc((size_t)n * 2 * width * sizeof(float));
     float *d = xmalloc((size_t)n * 64 * sizeof(float));
-    float *gain = xmalloc((size_t)n * IK_E * sizeof(float));
-    float *forget = xmalloc((size_t)n * IK_E * sizeof(float));
+    float *gain = xmalloc((size_t)n * width * sizeof(float));
+    float *forget = xmalloc((size_t)n * width * sizeof(float));
     for (int t = 0; t < n; t++) {
-        ik_rms(cur + (uint64_t)t * IK_E, g + (uint64_t)t * 2 * IK_E, NULL, IK_E);
-        ik_rms(msg + (uint64_t)t * IK_E, g + (uint64_t)t * 2 * IK_E + IK_E, NULL, IK_E);
+        ik_rms(cur + (uint64_t)t * width, g + (uint64_t)t * 2 * width, NULL, width);
+        ik_rms(msg + (uint64_t)t * width, g + (uint64_t)t * 2 * width + width, NULL, width);
     }
     ik_matmul(m, L->ctl_down[j], 64, g, n, d);
-    ik_matmul(m, L->ctl_gain[j], IK_E, d, n, gain);
-    ik_matmul(m, L->ctl_forget[j], IK_E, d, n, forget);
-    for (uint64_t i = 0; i < (uint64_t)n * IK_E; i++) cur[i] += -tanhf(forget[i]) * cur[i] + tanhf(gain[i]) * msg[i];
+    ik_matmul(m, L->ctl_gain[j], width, d, n, gain);
+    ik_matmul(m, L->ctl_forget[j], width, d, n, forget);
+    for (uint64_t i = 0; i < (uint64_t)n * width; i++) cur[i] += -tanhf(forget[i]) * cur[i] + tanhf(gain[i]) * msg[i];
     free(g); free(d); free(gain); free(forget);
 }
 
 /* Router + routed experts for the chunk.  Only the selected experts are read: tokens are
  * grouped per expert so each expert slice is streamed once per chunk. */
 static void ik_moe(ik_run *r, const ik_layer *L, const float *h, float *out, int slot) {
+    const ik_config *cfg = r->w->cfg;
+    const int width = cfg->width;
     const ds4_model *m = r->w->m;
     const int n = r->n;
-    float *logits = xmalloc((size_t)n * IK_NEXP * sizeof(float));
-    ik_matmul(m, L->router, IK_NEXP, h, n, logits);
-    if (g_ik_dump) fprintf(g_ik_dump, "router visit=%d slot=%d ffn_moe_logits=%.6f\n", r->visit, slot, ik_sum(logits, (size_t)n * IK_NEXP));
+    float *logits = xmalloc((size_t)n * cfg->experts * sizeof(float));
+    ik_matmul(m, L->router, cfg->experts, h, n, logits);
+    if (g_ik_dump) fprintf(g_ik_dump, "router visit=%d slot=%d ffn_moe_logits=%.6f\n", r->visit, slot, ik_sum(logits, (size_t)n * cfg->experts));
     const float *bias = ik_f32(m, L->router_bias);
     int *sel = xmalloc((size_t)n * IK_TOPK * sizeof(int));
     float *wt = xmalloc((size_t)n * IK_TOPK * sizeof(float));
-    int cnt[IK_NEXP] = {0};
+    int cnt[IK_MAX_EXPERTS] = {0};
     for (int t = 0; t < n; t++) {
-        float p[IK_NEXP], sc[IK_NEXP], sum = 0;
-        for (int e = 0; e < IK_NEXP; e++) { p[e] = ik_sigmoid(logits[(uint64_t)t * IK_NEXP + e]); sc[e] = p[e] + bias[e]; }
-        bool taken[IK_NEXP] = {false};
+        float p[IK_MAX_EXPERTS], sc[IK_MAX_EXPERTS], sum = 0;
+        for (int e = 0; e < cfg->experts; e++) { p[e] = ik_sigmoid(logits[(uint64_t)t * cfg->experts + e]); sc[e] = p[e] + bias[e]; }
+        bool taken[IK_MAX_EXPERTS] = {false};
         int ninth = -1;
         for (int k = 0; k <= IK_TOPK; k++) {   /* top-8 of p + bias; ties go to the lower expert id */
             int best = -1;
-            for (int e = 0; e < IK_NEXP; e++) if (!taken[e] && (best < 0 || sc[e] > sc[best])) best = e;
+            for (int e = 0; e < cfg->experts; e++) if (!taken[e] && (best < 0 || sc[e] > sc[best])) best = e;
             taken[best] = true;
             if (k == IK_TOPK) { ninth = best; break; }
             sel[t * IK_TOPK + k] = best;
@@ -740,7 +857,7 @@ static void ik_moe(ik_run *r, const ik_layer *L, const float *h, float *out, int
             int nd = 0;
             float gap = 0;
             for (int k = 0; k < IK_TOPK; k++) {
-                if (pk[k] < 0 || pk[k] >= IK_NEXP) { r->err = "bad expert id in the pick file"; break; }
+                if (pk[k] < 0 || pk[k] >= cfg->experts) { r->err = "bad expert id in the pick file"; break; }
                 bool found = false;
                 for (int j = 0; j < IK_TOPK; j++) found |= sel[t * IK_TOPK + j] == pk[k];
                 if (!found) { nd++; if (my8 - sc[pk[k]] > gap) gap = my8 - sc[pk[k]]; }
@@ -755,39 +872,39 @@ static void ik_moe(ik_run *r, const ik_layer *L, const float *h, float *out, int
         for (int k = 0; k < IK_TOPK; k++) { sum += p[sel[t * IK_TOPK + k]]; cnt[sel[t * IK_TOPK + k]]++; }
         for (int k = 0; k < IK_TOPK; k++) wt[t * IK_TOPK + k] = p[sel[t * IK_TOPK + k]] / (sum + 1e-20f) * 8.0f;   /* bias picks, p weighs */
     }
-    for (uint64_t i = 0; i < (uint64_t)n * IK_E; i++) out[i] = 0;
-    float *hx = xmalloc((size_t)n * IK_E * sizeof(float)), *gu = xmalloc((size_t)n * 2 * IK_FF * sizeof(float));
-    float *ac = xmalloc((size_t)n * IK_FF * sizeof(float)), *yy = xmalloc((size_t)n * IK_E * sizeof(float));
+    for (uint64_t i = 0; i < (uint64_t)n * width; i++) out[i] = 0;
+    float *hx = xmalloc((size_t)n * width * sizeof(float)), *gu = xmalloc((size_t)n * 2 * cfg->expert_width * sizeof(float));
+    float *ac = xmalloc((size_t)n * cfg->expert_width * sizeof(float)), *yy = xmalloc((size_t)n * width * sizeof(float));
     int *tok = xmalloc((size_t)n * sizeof(int)), *kk = xmalloc((size_t)n * sizeof(int));
     uint8_t *wbuf = NULL;
     size_t wcap = 0;
     const float *gs = L->gate_up_scale ? ik_f32(m, L->gate_up_scale) : NULL;
     const float *ds = L->down_scale ? ik_f32(m, L->down_scale) : NULL;
-    for (int e = 0; e < IK_NEXP; e++) {
+    for (int e = 0; e < cfg->experts; e++) {
         if (!cnt[e]) continue;
         int mt = 0;
         for (int t = 0; t < n; t++)
             for (int k = 0; k < IK_TOPK; k++)
-                if (sel[t * IK_TOPK + k] == e) { tok[mt] = t; kk[mt] = k; memcpy(hx + (uint64_t)mt * IK_E, h + (uint64_t)t * IK_E, IK_E * sizeof(float)); mt++; }
+                if (sel[t * IK_TOPK + k] == e) { tok[mt] = t; kk[mt] = k; memcpy(hx + (uint64_t)mt * width, h + (uint64_t)t * width, width * sizeof(float)); mt++; }
         const uint8_t *wgu = ik_expert(m, L->gate_up, (uint64_t)e, &wbuf, &wcap);
         if (!wgu) { r->err = "cannot read an expert slice"; break; }
-        ik_matmul_rows(L->gate_up->type, wgu, IK_E, 2 * IK_FF, hx, mt, gu);
+        ik_matmul_rows(L->gate_up->type, wgu, width, 2 * cfg->expert_width, hx, mt, gu);
         for (int i = 0; i < mt; i++) {
-            float *g = gu + (uint64_t)i * 2 * IK_FF, *u = g + IK_FF;
+            float *g = gu + (uint64_t)i * 2 * cfg->expert_width, *u = g + cfg->expert_width;
             const float s = gs ? gs[e] : 1.0f;
-            for (int j = 0; j < IK_FF; j++) {   /* SiTU: softcapped gate * sigmoid(gate) * softcapped up */
+            for (int j = 0; j < cfg->expert_width; j++) {   /* SiTU: softcapped gate * sigmoid(gate) * softcapped up */
                 const float a = g[j] * s, b = u[j] * s;
-                ac[(uint64_t)i * IK_FF + j] = 4.0f * tanhf(a / 4.0f) * ik_sigmoid(a) * (25.0f * tanhf(b / 25.0f));
+                ac[(uint64_t)i * cfg->expert_width + j] = 4.0f * tanhf(a / 4.0f) * ik_sigmoid(a) * (25.0f * tanhf(b / 25.0f));
             }
         }
         const uint8_t *wdn = ik_expert(m, L->down, (uint64_t)e, &wbuf, &wcap);
         if (!wdn) { r->err = "cannot read an expert slice"; break; }
-        ik_matmul_rows(L->down->type, wdn, IK_FF, IK_E, ac, mt, yy);
+        ik_matmul_rows(L->down->type, wdn, cfg->expert_width, width, ac, mt, yy);
         const float s = ds ? ds[e] : 1.0f;
         for (int i = 0; i < mt; i++) {
             const float w = wt[tok[i] * IK_TOPK + kk[i]] * s;
-            float *o = out + (uint64_t)tok[i] * IK_E;
-            for (int j = 0; j < IK_E; j++) o[j] += w * yy[(uint64_t)i * IK_E + j];
+            float *o = out + (uint64_t)tok[i] * width;
+            for (int j = 0; j < width; j++) o[j] += w * yy[(uint64_t)i * width + j];
         }
     }
     if (g_ik_dump) {
@@ -805,12 +922,14 @@ static void ik_moe(ik_run *r, const ik_layer *L, const float *h, float *out, int
 /* One layer visit: slot `slot` runs physical layer `ip` over the chunk.  msg is NULL on the first pass,
  * otherwise [4][n][E] messages for the Q, K, V and FFN inputs.  Returns the new stream (arena-owned). */
 static float *ik_visit(ik_run *r, int slot, int ip, float *x, const float *msg) {
+    const ik_config *cfg = r->w->cfg;
+    const int width = cfg->width;
     const ds4_model *m = r->w->m;
     const ik_layer *L = &r->w->layer[ip];
     ik_state *st = r->st;
     const int n = r->n;
     const bool global = ik_layer_is_global(ip);
-    const size_t NE = (size_t)n * IK_E;
+    const size_t NE = (size_t)n * width;
     const int nq = global ? 3 : 1;
 
     /* 1. attention inputs: depth mix of the block starts and x (layer 0 has no queries) */
@@ -821,7 +940,7 @@ static float *ik_visit(ik_run *r, int slot, int ip, float *x, const float *msg) 
         memcpy(states, r->blocks, (size_t)r->nb * sizeof(float *));
         states[r->nb] = x;
         mixed = xmalloc((size_t)nq * NE * sizeof(float));
-        ik_mix(states, r->nb + 1, ik_f32(m, L->attn_res_query), nq, n, mixed);
+        ik_mix(states, r->nb + 1, ik_f32(m, L->attn_res_query), nq, n, width, mixed);
         for (int j = 0; j < 3; j++) in[j] = mixed + (global ? (size_t)j : 0) * NE;
     }
     /* 2. loop messages: local layers get three different inputs from here on */
@@ -831,18 +950,18 @@ static float *ik_visit(ik_run *r, int slot, int ip, float *x, const float *msg) 
         memcpy(ibuf[j], in[j], NE * sizeof(float));
         if (msg) ik_control(r, L, j, ibuf[j], msg + (size_t)j * NE);
         /* 3. input norms (one shared weight on local layers, three on global ones) */
-        ik_rms_rows(ibuf[j], ik_f32(m, global ? L->inp_norm[j] : L->attn_norm), ibuf[j], n, IK_E);
+        ik_rms_rows(ibuf[j], ik_f32(m, global ? L->inp_norm[j] : L->attn_norm), ibuf[j], n, width);
     }
     /* 4. projections */
-    float *Q = xmalloc((size_t)n * IK_H * IK_D * sizeof(float)), *Kp = xmalloc((size_t)n * IK_HK * IK_D * sizeof(float));
-    float *Vp = xmalloc((size_t)n * IK_HK * IK_D * sizeof(float)), *Rr = xmalloc((size_t)n * IK_H * IK_R * sizeof(float));
-    float *sink = xmalloc((size_t)n * IK_H * sizeof(float)), *gate = xmalloc((size_t)n * IK_H * IK_D * sizeof(float));
-    ik_matmul(m, L->q, IK_H * IK_D, ibuf[0], n, Q);
+    float *Q = xmalloc((size_t)n * cfg->heads * IK_D * sizeof(float)), *Kp = xmalloc((size_t)n * IK_HK * IK_D * sizeof(float));
+    float *Vp = xmalloc((size_t)n * IK_HK * IK_D * sizeof(float)), *Rr = xmalloc((size_t)n * cfg->heads * IK_R * sizeof(float));
+    float *sink = xmalloc((size_t)n * cfg->heads * sizeof(float)), *gate = xmalloc((size_t)n * cfg->heads * IK_D * sizeof(float));
+    ik_matmul(m, L->q, cfg->heads * IK_D, ibuf[0], n, Q);
     ik_matmul(m, L->k, IK_HK * IK_D, ibuf[1], n, Kp);
     ik_matmul(m, L->v, IK_HK * IK_D, ibuf[2], n, Vp);
-    ik_matmul(m, L->rel, IK_R * IK_H, ibuf[0], n, Rr);       /* layout head*16 + r */
-    ik_matmul(m, L->sink, IK_H, ibuf[0], n, sink);
-    ik_matmul(m, L->gate, IK_H * IK_D, ibuf[0], n, gate);
+    ik_matmul(m, L->rel, IK_R * cfg->heads, ibuf[0], n, Rr);       /* layout head*16 + r */
+    ik_matmul(m, L->sink, cfg->heads, ibuf[0], n, sink);
+    ik_matmul(m, L->gate, cfg->heads * IK_D, ibuf[0], n, gate);
     float *dk = NULL, *dv = NULL;
     if (global) {   /* 32 outputs per token, layout kv_head*4 + lag, lag 0 = current token */
         dk = xmalloc((size_t)n * IK_KC * IK_HK * sizeof(float)); dv = xmalloc((size_t)n * IK_KC * IK_HK * sizeof(float));
@@ -855,8 +974,8 @@ static float *ik_visit(ik_run *r, int slot, int ip, float *x, const float *msg) 
     /* 5. normalisations; tau scales Q and R on global layers after the clip */
     const float *qclip = ik_f32(m, L->q_clip), *rclip = ik_f32(m, L->rel_clip);
     for (int t = 0; t < n; t++) {
-        for (int h = 0; h < IK_H; h++) {
-            float *q = Q + ((uint64_t)t * IK_H + h) * IK_D, *rr = Rr + ((uint64_t)t * IK_H + h) * IK_R;
+        for (int h = 0; h < cfg->heads; h++) {
+            float *q = Q + ((uint64_t)t * cfg->heads + h) * IK_D, *rr = Rr + ((uint64_t)t * cfg->heads + h) * IK_R;
             for (int j = 0; j < IK_D; j++) q[j] *= qclip[h * IK_D + j];
             ik_clip_l2(q, IK_D, IK_QK_CLIP);
             for (int j = 0; j < IK_R; j++) rr[j] *= rclip[h * IK_R + j];
@@ -879,15 +998,15 @@ static float *ik_visit(ik_run *r, int slot, int ip, float *x, const float *msg) 
         }
     }
     /* 6. attention: scores = q.k/sqrt(D) + relative bias - sink, plus a virtual key (logit 0, value 0) */
-    float *O = xmalloc((size_t)n * IK_H * IK_D * sizeof(float));
-    ik_attn_ctx ac = { Q, Rr, sink, ik_f32(m, L->rel_bias), st->k[slot], st->v[slot], st->rows[slot], r->p0, !global, O };
-    ds4_parallel_for_min_rows((uint64_t)n * IK_H, ik_attn_worker, &ac, 16);
-    const double o_sum = g_ik_dump ? ik_sum(O, (size_t)n * IK_H * IK_D) : 0.0;
+    float *O = xmalloc((size_t)n * cfg->heads * IK_D * sizeof(float));
+    ik_attn_ctx ac = { Q, Rr, sink, ik_f32(m, L->rel_bias), st->k[slot], st->v[slot], st->rows[slot], r->p0, !global, cfg->heads, O };
+    ds4_parallel_for_min_rows((uint64_t)n * cfg->heads, ik_attn_worker, &ac, 16);
+    const double o_sum = g_ik_dump ? ik_sum(O, (size_t)n * cfg->heads * IK_D) : 0.0;
     /* 7. output gate, projection, post conv */
-    for (uint64_t i = 0; i < (uint64_t)n * IK_H * IK_D; i++) O[i] *= ik_sigmoid(gate[i]);
+    for (uint64_t i = 0; i < (uint64_t)n * cfg->heads * IK_D; i++) O[i] *= ik_sigmoid(gate[i]);
     float *a = xmalloc(NE * sizeof(float)), *ap = xmalloc(NE * sizeof(float));
-    ik_matmul(m, L->o, IK_E, O, n, ap);
-    ik_conv(ik_f32(m, L->post_conv), st->conv[slot] + 2048 * 3, ap, NULL, 1, n, IK_E, a);
+    ik_matmul(m, L->o, width, O, n, ap);
+    ik_conv(ik_f32(m, L->post_conv), st->conv[slot] + (2 * IK_HK * IK_D) * (IK_KC - 1), ap, NULL, 1, n, width, a);
     /* 8. block bookkeeping: at the first layer of each block the stream restarts from the attention output */
     float *ffn_inp = a;
     if (ip % IK_BLOCK == 0) {
@@ -900,24 +1019,24 @@ static float *ik_visit(ik_run *r, int slot, int ip, float *x, const float *msg) 
     memcpy(states, r->blocks, (size_t)r->nb * sizeof(float *));
     states[r->nb] = ffn_inp;
     float *fm = xmalloc(NE * sizeof(float)), *h = xmalloc(NE * sizeof(float));
-    ik_mix(states, r->nb + 1, ik_f32(m, L->ffn_res_query), 1, n, fm);
+    ik_mix(states, r->nb + 1, ik_f32(m, L->ffn_res_query), 1, n, width, fm);
     if (msg) ik_control(r, L, 3, fm, msg + (size_t)3 * NE);
-    ik_rms_rows(fm, ik_f32(m, L->ffn_norm), h, n, IK_E);
+    ik_rms_rows(fm, ik_f32(m, L->ffn_norm), h, n, width);
     float *f = xmalloc(NE * sizeof(float)), *fc = xmalloc(NE * sizeof(float));
     ik_moe(r, L, h, f, slot);
-    ik_conv(ik_f32(m, L->ffn_post_conv), st->conv[slot] + 4352 * 3, f, NULL, 1, n, IK_E, fc);
+    ik_conv(ik_f32(m, L->ffn_post_conv), st->conv[slot] + (2 * IK_HK * IK_D + width) * (IK_KC - 1), f, NULL, 1, n, width, fc);
     float *y = ik_new(r, NE);
     for (size_t i = 0; i < NE; i++) y[i] = ffn_inp[i] + fc[i];
     if (g_ik_dump) {
         fprintf(g_ik_dump, "visit=%d slot=%d layer=%d ffn_inp=%.6f ffn_moe_out=%.6f ffn_out=%.6f l_out=%.6f\n",
                 r->visit, slot, ip, ik_sum(ffn_inp, NE), ik_sum(f, NE), ik_sum(fc, NE), ik_sum(y, NE));
         fprintf(g_ik_dump, "attn visit=%d slot=%d Qcur=%.6f Kcur=%.6f Vcur=%.6f Rcur=%.6f kqv_out=%.6f\n", r->visit, slot,
-                ik_sum(Q, (size_t)n * IK_H * IK_D), ik_sum(Kc, (size_t)n * IK_HK * IK_D), ik_sum(Vc, (size_t)n * IK_HK * IK_D),
-                ik_sum(Rr, (size_t)n * IK_H * IK_R), o_sum);
+                ik_sum(Q, (size_t)n * cfg->heads * IK_D), ik_sum(Kc, (size_t)n * IK_HK * IK_D), ik_sum(Vc, (size_t)n * IK_HK * IK_D),
+                ik_sum(Rr, (size_t)n * cfg->heads * IK_R), o_sum);
     }
     if (g_ik_dump)
         for (int t = 0; t < n; t++)
-            fprintf(g_ik_dump, "lout visit=%d slot=%d pos=%u %.9g\n", r->visit, slot, r->p0 + (uint32_t)t, ik_sum(y + (size_t)t * IK_E, IK_E));
+            fprintf(g_ik_dump, "lout visit=%d slot=%d pos=%u %.9g\n", r->visit, slot, r->p0 + (uint32_t)t, ik_sum(y + (size_t)t * width, width));
     r->visit++;
     free(mixed); free(Q); free(Kp); free(Vp); free(Rr); free(sink); free(gate); free(dk); free(dv);
     free(Kc); free(Vc); free(O); free(a); free(ap); free(fm); free(h); free(f); free(fc);
@@ -929,6 +1048,8 @@ static float *ik_visit(ik_run *r, int slot, int ip, float *x, const float *msg) 
  * each of the chunk rows listed in want[] (row indexes inside the chunk). */
 static int ik_forward_chunk(const ds4_inkling2 *w, ik_state *st, const int *tokens, int n,
                             const int *want, int nwant, float *logits, const char **err) {
+    const ik_config *cfg = w->cfg;
+    const int width = cfg->width;
     const ds4_model *m = w->m;
     *err = NULL;
     if (n <= 0 || (uint32_t)n > st->chunk || (uint64_t)st->pos + (uint64_t)n > st->cap) {
@@ -937,30 +1058,30 @@ static int ik_forward_chunk(const ds4_inkling2 *w, ik_state *st, const int *toke
     }
     for (int t = 0; t < n; t++)
         if (tokens[t] < 0 || tokens[t] >= IK_VOCAB) { *err = "token id out of range"; return 1; }
-    const size_t NE = (size_t)n * IK_E;
+    const size_t NE = (size_t)n * width;
     ik_run r = { .w = w, .st = st, .n = n, .p0 = st->pos };
     r.tau = xmalloc((size_t)n * sizeof(float));
-    for (int t = 0; t < n; t++) r.tau[t] = 1.0f + 0.1f * logf(fmaxf(1.0f, (float)(r.p0 + (uint32_t)t + 1) / 8192.0f));
+    for (int t = 0; t < n; t++) r.tau[t] = 1.0f + 0.1f * logf(fmaxf(1.0f, (float)(r.p0 + (uint32_t)t + 1) / (float)cfg->log_scale_floor));
 
     /* embedding row, then a weighted RMS norm (text tokens only; there is no positional embedding) */
-    float *x = ik_new(&r, NE), buf[IK_E];
+    float *x = ik_new(&r, NE), buf[IK_MAX_WIDTH];
     uint64_t row_bytes = 0;
-    tensor_nbytes(w->embd->type, IK_E, &row_bytes);
+    tensor_nbytes(w->embd->type, width, &row_bytes);
     const uint8_t *emb = tensor_data(m, w->embd);
     for (int t = 0; t < n; t++) {
-        ik_rms(ik_row_f32(w->embd->type, emb + (uint64_t)tokens[t] * row_bytes, IK_E, buf), x + (uint64_t)t * IK_E,
-               ik_f32(m, w->embd_norm), IK_E);
+        ik_rms(ik_row_f32(w->embd->type, emb + (uint64_t)tokens[t] * row_bytes, width, buf), x + (uint64_t)t * width,
+               ik_f32(m, w->embd_norm), width);
     }
 
     /* Schedule (48 visits): prelude 0-5; core 6-17 three times; postlude 18-23.  Passes 2 and 3 restart from the
      * prelude output and block list; their messages mix the previous pass's layer-12 block start ("bank") with its
      * layer-17 output.  Slots: 0-17, then 24-35 and 36-47 for the extra passes, then 18-23. */
-    for (int il = 0; il < IK_LOOP_START && !r.err; il++) x = ik_visit(&r, il, il, x, NULL);
+    for (int il = 0; il < cfg->loop_start && !r.err; il++) x = ik_visit(&r, il, il, x, NULL);
     float *prelude_x = x, *bank_out = NULL;
     const int prelude_nb = r.nb;
     const float *bank[IK_MAX_STATES];
     int nbank = 0;
-    for (int pass = 0; pass < IK_LOOP_N && !r.err; pass++) {
+    for (int pass = 0; pass < cfg->loop_passes && !r.err; pass++) {
         if (pass > 0) {
             nbank = r.nb - (prelude_nb + 1);
             memcpy(bank, r.blocks + prelude_nb + 1, (size_t)nbank * sizeof(float *));
@@ -968,36 +1089,36 @@ static int ik_forward_chunk(const ds4_inkling2 *w, ik_state *st, const int *toke
             x = prelude_x;
             r.nb = prelude_nb;
         }
-        for (int ip = IK_LOOP_START; ip < IK_LOOP_END && !r.err; ip++) {
-            const int slot = pass == 0 ? ip : IK_NLAYER + (pass - 1) * (IK_LOOP_END - IK_LOOP_START) + (ip - IK_LOOP_START);
+        for (int ip = cfg->loop_start; ip < cfg->loop_end && !r.err; ip++) {
+            const int slot = ik_loop_slot(cfg, ip, pass);
             float *msg = NULL;
             if (pass > 0) {
                 const float *states[IK_MAX_STATES];
                 memcpy(states, bank, (size_t)nbank * sizeof(float *));
                 states[nbank] = bank_out;
                 msg = xmalloc(4 * NE * sizeof(float));
-                ik_mix(states, nbank + 1, ik_f32(m, w->layer[ip].msg_query), 4, n, msg);
+                ik_mix(states, nbank + 1, ik_f32(m, w->layer[ip].msg_query), 4, n, width, msg);
             }
             x = ik_visit(&r, slot, ip, x, msg);
             free(msg);
         }
     }
-    for (int il = IK_LOOP_END; il < IK_NLAYER && !r.err; il++) x = ik_visit(&r, il, il, x, NULL);
+    for (int il = cfg->loop_end; il < cfg->layers && !r.err; il++) x = ik_visit(&r, il, il, x, NULL);
 
     /* output: depth mix over every block start and the final stream, norm, LM head, soft cap */
     if (nwant > 0 && !r.err) {
         const float *states[IK_MAX_STATES];
         memcpy(states, r.blocks, (size_t)r.nb * sizeof(float *));
         states[r.nb] = x;
-        float *mo = xmalloc(NE * sizeof(float)), *hh = xmalloc((size_t)nwant * IK_E * sizeof(float));
-        ik_mix(states, r.nb + 1, ik_f32(m, w->out_res_query), 1, n, mo);
+        float *mo = xmalloc(NE * sizeof(float)), *hh = xmalloc((size_t)nwant * width * sizeof(float));
+        ik_mix(states, r.nb + 1, ik_f32(m, w->out_res_query), 1, n, width, mo);
         for (int i = 0; i < nwant; i++)
-            ik_rms(mo + (uint64_t)want[i] * IK_E, hh + (uint64_t)i * IK_E, ik_f32(m, w->out_norm), IK_E);
+            ik_rms(mo + (uint64_t)want[i] * width, hh + (uint64_t)i * width, ik_f32(m, w->out_norm), width);
         ik_matmul(m, w->out, IK_VOCAB, hh, nwant, logits);
         for (uint64_t i = 0; i < (uint64_t)nwant * IK_VOCAB; i++) logits[i] = IK_SOFTCAP * tanhf(logits[i] / IK_SOFTCAP);
         if (g_ik_dump)
             for (int i = 0; i < nwant; i++)
-                fprintf(g_ik_dump, "result row=%d result_norm=%.6f result_output=%.6f\n", want[i], ik_sum(hh + (uint64_t)i * IK_E, IK_E),
+                fprintf(g_ik_dump, "result row=%d result_norm=%.6f result_output=%.6f\n", want[i], ik_sum(hh + (uint64_t)i * width, width),
                         ik_sum(logits + (uint64_t)i * IK_VOCAB, IK_VOCAB));
         free(mo); free(hh);
     }
@@ -1018,7 +1139,7 @@ static int ik_forward_chunk(const ds4_inkling2 *w, ik_state *st, const int *toke
 
 /* Special tokens (GGUF token types 2, 3, 4), longest text first as in llama.cpp: they are cut out of the text
  * as whole tokens when special parsing is on. */
-static struct { int *id; int n; } g_ik_special;
+static struct { int *id; int n; bool ignore_merges; } g_ik_special;
 
 static void ik_vocab_init(ds4_vocab *v, const ds4_model *model) {
     v->bos_id = v->system_id = v->user_id = v->assistant_id = v->observation_id = v->sop_id = -1;
@@ -1027,6 +1148,8 @@ static void ik_vocab_init(ds4_vocab *v, const ds4_model *model) {
     v->arg_key_start_id = v->arg_key_end_id = v->arg_value_start_id = v->arg_value_end_id = v->dsml_id = -1;
     v->im_start_id = v->im_end_id = v->endoftext_id = -1;   /* no BOS ever; chat rendering is a later stage */
     if (!model_get_token_id(model, "tokenizer.ggml.eos_token_id", &v->eos_id)) v->eos_id = -1;
+    ds4_str pre = {0};
+    g_ik_special.ignore_merges = model_get_string(model, "tokenizer.ggml.pre", &pre) && ds4_streq(pre, "inkling2");
 
     ds4_array_ref ty;
     if (!model_get_array(model, "tokenizer.ggml.token_type", &ty) || ty.len != (uint64_t)v->n_vocab ||
@@ -1134,6 +1257,10 @@ static uint64_t ik_next_piece(const char *s, uint64_t len, uint64_t pos) {
 
 /* ignore_merges: a pre-token that is a whole vocabulary entry is used as is, otherwise BPE merges it. */
 static void ik_emit_piece(const ds4_vocab *v, const char *s, uint64_t len, token_vec *out) {
+    if (!g_ik_special.ignore_merges) {
+        bpe_emit_piece(v, (ds4_str){ s, len }, out);
+        return;
+    }
     uint64_t el = 0;
     char *enc = byte_encode((ds4_str){ s, len }, &el);
     int tok = -1;
@@ -1397,10 +1524,22 @@ static int ik_first_token_test(ds4_engine *e, const ds4_tokens *prompt) {
         const long sz = ftell(pf);
         fseek(pf, 0, SEEK_SET);
         if (sz <= 0 || sz % (IK_NSLOT * IK_TOPK * 4) != 0) ik_die("%s is not a pick file (int32 [48][ntok][8])", env);
+        const long pick_tokens = sz / (IK_NSLOT * IK_TOPK * 4);
+        if (pick_tokens < ntok || pick_tokens > INT_MAX) ik_die("invalid token count in pick file %s", env);
         g_ik_picks = xmalloc((size_t)sz);
         if (fread(g_ik_picks, 1, (size_t)sz, pf) != (size_t)sz) ik_die("cannot read %s", env);
         fclose(pf);
-        g_ik_picks_ntok = (int)(sz / (IK_NSLOT * IK_TOPK * 4));
+        g_ik_picks_ntok = (int)pick_tokens;
+        for (int slot = 0; slot < IK_NSLOT; slot++) {
+            for (int t = 0; t < ntok; t++) {
+                const int32_t *picks = g_ik_picks + ((size_t)slot * (size_t)pick_tokens + (size_t)t) * IK_TOPK;
+                for (int k = 0; k < IK_TOPK; k++) {
+                    if (picks[k] < 0 || picks[k] >= e->ik->cfg->experts) ik_die("expert out of range in %s", env);
+                    for (int j = 0; j < k; j++)
+                        if (picks[k] == picks[j]) ik_die("duplicate expert in %s", env);
+                }
+            }
+        }
         if ((env = getenv("DS4_INKLING2_FT_PICKLOG")) && env[0]) g_ik_picklog = fopen(env, "w");
         fprintf(stderr, "ds4: inkling2: forcing router picks for %d tokens\n", g_ik_picks_ntok);
     }
@@ -1428,7 +1567,7 @@ static int ik_first_token_test(ds4_engine *e, const ds4_tokens *prompt) {
         g_ik_pick_out = xcalloc((size_t)IK_NSLOT * (size_t)ntok * IK_TOPK, sizeof(int32_t));
         g_ik_pick_out_ntok = (uint32_t)ntok;
     }
-    if (!gst) st = ik_state_new((uint32_t)ntok, (uint32_t)chunk);
+    if (!gst) st = ik_state_new(e->ik->cfg, (uint32_t)ntok, (uint32_t)chunk);
     float *logits = xmalloc((size_t)logit_rows * IK_VOCAB * sizeof(float));
     int *want = xmalloc((size_t)chunk * sizeof(int));
     int *top_id = xmalloc((size_t)topk * sizeof(int));
@@ -1516,13 +1655,14 @@ static void vocab_load(ds4_vocab *vocab, const ds4_model *model);   /* tokenizer
 
 /* Engine open for this family: CPU oracle only. */
 #ifdef DS4_HAS_INKLING2_GPU
-static int ik_check_memory_budget(uint64_t model_bytes, uint32_t ctx, int nsess);   /* ds4_inkling2_gpu.inc */
+static int ik_check_memory_budget(const ik_config *cfg, uint64_t model_bytes, uint32_t ctx, int nsess);   /* ds4_inkling2_gpu.inc */
 #endif
 static int inkling2_engine_open(ds4_engine *e, const ds4_engine_options *opt) {
     bool metal_ok = false;
 #ifdef DS4_HAS_INKLING2_GPU
     metal_ok = e->backend == DS4_BACKEND_METAL;
 #endif
+    const ik_config *cfg = ik_config_for_model(&e->model);
     if (!opt->inspect_only && !(metal_ok || (opt->first_token_test && e->backend == DS4_BACKEND_CPU))) {
         fprintf(stderr, "ds4: inkling2: needs --metal (the CPU path only runs --first-token-test as a parity oracle)\n");
         return 1;
@@ -1540,21 +1680,50 @@ static int inkling2_engine_open(ds4_engine *e, const ds4_engine_options *opt) {
         fprintf(stderr, "ds4: inkling2: %s is not supported yet\n", unsupported);
         return 1;
     }
+    if (cfg == &ik_small) ik_open_shards(&e->model, opt->model_path, metal_ok && !opt->inspect_only);
 #ifdef DS4_HAS_INKLING2_GPU
-    if (metal_ok && !opt->inspect_only && !opt->first_token_test && opt->context_size > 0 &&
-        ik_check_memory_budget(e->model.size, (uint32_t)opt->context_size, opt->placement_session_count_hint) != 0) return 1;
+    if (metal_ok && !opt->inspect_only) {
+        const int nsess = opt->placement_session_count_hint;
+        if (cfg == &ik_small && nsess > 1) {
+            fprintf(stderr, "ds4: inkling2: Small supports one session per server\n");
+            return 1;
+        }
+        if ((cfg == &ik_small || !opt->first_token_test) && opt->context_size > 0) {
+            uint64_t model_bytes = e->model.size;
+            for (uint16_t i = 0; i < e->model.n_shards; i++) model_bytes += e->model.shards[i].size;
+            if (ik_check_memory_budget(cfg, model_bytes, (uint32_t)opt->context_size, nsess) != 0) return 1;
+        }
+    }
 #endif
     ik_ue4m3_init();
     e->ik = inkling2_bind(&e->model);
     vocab_load(&e->vocab, &e->model);
 #ifdef DS4_HAS_INKLING2_GPU
     if (metal_ok && !opt->inspect_only) {
+        ds4_gpu_ik_shape(cfg == &ik_small, cfg->width, cfg->heads, cfg->experts, cfg->expert_width);
         if (!ds4_gpu_init() || !ds4_gpu_ik_ready()) {
             fprintf(stderr, "ds4: inkling2: cannot load the Metal kernels (metal/inkling2.metal)\n");
             return 1;
         }
-        if (!ds4_gpu_set_model_map_range(e->model.map, e->model.size, e->model.tensor_data_pos,
-                                         e->model.size - e->model.tensor_data_pos, e->model.max_tensor_bytes)) {
+        ds4_model *m = &e->model;
+        bool mapped;
+        if (!m->n_shards) {
+            mapped = ds4_gpu_set_model_map_range(m->map, m->size, m->tensor_data_pos,
+                                                m->size - m->tensor_data_pos, m->max_tensor_bytes);
+        } else {
+            ds4_gpu_ik_shard *ranges = xcalloc((size_t)m->n_shards + 1, sizeof(*ranges));
+            uint32_t nranges = 0;
+            for (uint32_t i = 0; i <= m->n_shards; i++) {
+                const ds4_model *file = i ? &m->shards[i - 1] : m;
+                if (!file->max_tensor_bytes) continue;
+                ranges[nranges++] = (ds4_gpu_ik_shard){
+                    file->map, file->size, file->tensor_data_pos, file->max_tensor_bytes,
+                };
+            }
+            mapped = nranges && ds4_gpu_ik_map_shards(ranges, nranges);
+            free(ranges);
+        }
+        if (!mapped) {
             fprintf(stderr, "ds4: inkling2: cannot map the model for Metal\n");
             return 1;
         }

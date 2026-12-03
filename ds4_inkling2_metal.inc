@@ -45,6 +45,37 @@ static int ikm_weight(ikm_bind *b, ds4_gpu_ik_w w, const char *what) {
     return b->buf != nil;
 }
 
+static struct {
+    bool small;
+    uint32_t width, heads, experts, expert_width;
+} ikm_shape = { false, 2304, 24, 128, 1152 };
+
+void ds4_gpu_ik_shape(bool small, uint32_t width, uint32_t heads, uint32_t experts, uint32_t expert_width) {
+    if (ikm_shape.small != small) {
+        g_ik_library = nil;
+        g_ik_library_tried = 0;
+    }
+    ikm_shape.small = small;
+    ikm_shape.width = width;
+    ikm_shape.heads = heads;
+    ikm_shape.experts = experts;
+    ikm_shape.expert_width = expert_width;
+}
+
+int ds4_gpu_ik_map_shards(const ds4_gpu_ik_shard *shards, uint32_t count) {
+    if (!g_initialized || !count) return 0;
+    @autoreleasepool {
+        const double start = ds4_gpu_now_ms();
+        uint64_t mapped = 0;
+        for (uint32_t i = 0; i < count; i++) {
+            const ds4_gpu_ik_shard *s = &shards[i];
+            if (!ds4_gpu_add_model_view_range(s->map, s->size, s->offset, s->size - s->offset,
+                                              s->max_tensor_bytes, false, &mapped)) return 0;
+        }
+        return ds4_gpu_finish_model_views(start, mapped, shards[0].offset);
+    }
+}
+
 static const char *ikm_type_name(uint32_t type) {
     switch (type) {
     case 0u:  return "f32";
@@ -62,6 +93,10 @@ static const char *ikm_kname(const char *family, uint32_t type) {
     static const char *const mm[] = { "kernel_ik_mm_f32", "kernel_ik_mm_f16", "kernel_ik_mm_q8_0", "kernel_ik_mm_bf16", "kernel_ik_mm_mxfp4", "kernel_ik_mm_nvfp4" };
     static const char *const gu[] = { NULL, "kernel_ik_moe_gu_f16", "kernel_ik_moe_gu_q8_0", "kernel_ik_moe_gu_bf16", "kernel_ik_moe_gu_mxfp4", "kernel_ik_moe_gu_nvfp4" };
     static const char *const dn[] = { NULL, "kernel_ik_moe_down_f16", "kernel_ik_moe_down_q8_0", "kernel_ik_moe_down_bf16", "kernel_ik_moe_down_mxfp4", "kernel_ik_moe_down_nvfp4" };
+    if (type == 13u) return family[0] == 'm' ? "kernel_ik_mm_q5_k" :
+                           family[0] == 'g' ? "kernel_ik_moe_gu_q5_k" : "kernel_ik_moe_down_q5_k";
+    if (type == 14u) return family[0] == 'm' ? "kernel_ik_mm_q6_k" :
+                           family[0] == 'g' ? "kernel_ik_moe_gu_q6_k" : "kernel_ik_moe_down_q6_k";
     int i = -1;
     switch (type) { case 0u: i = 0; break; case 1u: i = 1; break; case 8u: i = 2; break; case 30u: i = 3; break; case 39u: i = 4; break; case 40u: i = 5; break; default: break; }
     if (i < 0) return NULL;
@@ -92,6 +127,8 @@ static uint32_t ikm_row_bytes(uint32_t type, uint32_t in_dim) {
     case 1u:
     case 30u: return in_dim * 2u;
     case 8u:  return (in_dim / 32u) * 34u;
+    case 13u: return (in_dim / 256u) * 176u;
+    case 14u: return (in_dim / 256u) * 210u;
     case 39u: return (in_dim / 32u) * 17u;
     case 40u: return (in_dim / 64u) * 36u;
     default:  return 0;
@@ -109,7 +146,10 @@ static id<MTLLibrary> ikm_library(void) {
     if (!src) return nil;
     NSString *full = [[NSString stringWithUTF8String:ds4_gpu_source] stringByAppendingFormat:@"\n// appended %@\n%@\n", path, src];
     NSError *error = nil;
-    g_ik_library = [g_device newLibraryWithSource:full options:[MTLCompileOptions new] error:&error];
+    MTLCompileOptions *options = [MTLCompileOptions new];
+    options.preprocessorMacros = @{ @"IKM_E": @(ikm_shape.width), @"IKM_H": @(ikm_shape.heads),
+                                    @"IKM_NEXP": @(ikm_shape.experts), @"IKM_FF": @(ikm_shape.expert_width) };
+    g_ik_library = [g_device newLibraryWithSource:full options:options error:&error];
     if (!g_ik_library)
         fprintf(stderr, "ds4: inkling2 Metal shader compilation failed (%s): %s\n", [path UTF8String], [[error localizedDescription] UTF8String]);
     return g_ik_library;
@@ -122,7 +162,7 @@ int ds4_gpu_ik_ready(void) {
 }
 
 static id<MTLComputePipelineState> ikm_get_pipeline(const char *name) {
-    NSString *key = [NSString stringWithFormat:@"ik:%s", name];
+    NSString *key = [NSString stringWithFormat:@"ik:%u:%s", (unsigned)ikm_shape.small, name];
     id<MTLComputePipelineState> cached = [g_pipeline_cache objectForKey:key];
     if (cached) return cached == (id<MTLComputePipelineState>)[NSNull null] ? nil : cached;
     id<MTLLibrary> lib = ikm_library();
@@ -142,14 +182,16 @@ static int ikm_dispatch(const char *name, const void *args, size_t alen, const i
                         MTLSize grid, MTLSize tg) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
     @autoreleasepool {
-        static struct { const char *name; id<MTLComputePipelineState> pso; } cache[160];
-        static int ncache;
+        static struct { const char *name; id<MTLComputePipelineState> pso; } caches[2][160];
+        static int sizes[2];
+        const unsigned variant = ikm_shape.small;
+        int ncache = sizes[variant];
         id<MTLComputePipelineState> pipeline = nil;
-        for (int i = 0; i < ncache; i++) if (cache[i].name == name) { pipeline = cache[i].pso; break; }
+        for (int i = 0; i < ncache; i++) if (caches[variant][i].name == name) { pipeline = caches[variant][i].pso; break; }
         if (!pipeline) {
             pipeline = ikm_get_pipeline(name);
             if (!pipeline) return 0;
-            if (ncache < 160) { cache[ncache].name = name; cache[ncache].pso = pipeline; ncache++; }
+            if (ncache < 160) { caches[variant][ncache].name = name; caches[variant][ncache].pso = pipeline; sizes[variant]++; }
         }
         int owned = 0;
         id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
@@ -165,8 +207,6 @@ static int ikm_dispatch(const char *name, const void *args, size_t alen, const i
 }
 
 #define IKM_CEIL(a, b) (((a) + (b) - 1u) / (b))
-#define IKM_E_      2304u
-#define IKM_FF_     1152u
 
 static const char *ikm_mvn_name(int kind, int one, uint32_t n) {
     static const char *const names[3][2][7] = {
@@ -217,29 +257,29 @@ int ds4_gpu_ik_mm(ds4_gpu_ik_ref y, ds4_gpu_ik_w w, uint32_t in_dim, uint32_t ou
 }
 
 int ds4_gpu_ik_embed(ds4_gpu_ik_ref x, ds4_gpu_ik_w emb, ds4_gpu_ik_w norm, ds4_gpu_ik_ref tokens, uint32_t n) {
-    struct { uint32_t n_tokens, type, row_bytes, pad; } args = { n, emb.type, ikm_row_bytes(emb.type, IKM_E_), 0 };
+    struct { uint32_t n_tokens, type, row_bytes, pad; } args = { n, emb.type, ikm_row_bytes(emb.type, ikm_shape.width), 0 };
     if (!ikm_type_name(emb.type) || !args.row_bytes) return 0;
     ikm_bind b[4];
     if (!ikm_weight(&b[0], emb, "embedding") || !ikm_ref(&b[1], tokens, (uint64_t)n * 4, "tokens") ||
-        !ikm_weight(&b[2], norm, "embedding norm") || !ikm_ref(&b[3], x, (uint64_t)n * IKM_E_ * 4, "embed out")) return 0;
+        !ikm_weight(&b[2], norm, "embedding norm") || !ikm_ref(&b[3], x, (uint64_t)n * ikm_shape.width * 4, "embed out")) return 0;
     return ikm_dispatch("kernel_ik_embed", &args, sizeof(args), b, 4, MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
 }
 
 int ds4_gpu_ik_mix(ds4_gpu_ik_ref out, ds4_gpu_ik_ref streams, uint32_t stream_stride, const uint32_t *idx, uint32_t n_streams,
                    ds4_gpu_ik_ref cur, ds4_gpu_ik_w queries, uint32_t nq, uint32_t n) {
-    if (n_streams > 7 || nq > 4 || !n) return 0;
+    if (n_streams > (ikm_shape.small ? 8u : 7u) || nq > 4 || !n) return 0;
     struct { uint32_t n_tokens, ns, nq, stream_stride; uint32_t idx[8]; } args = { n, n_streams + 1, nq, stream_stride, {0} };
     for (uint32_t i = 0; i < n_streams; i++) args.idx[i] = idx[i];
     ikm_bind b[4];
-    if (!ikm_ref(&b[0], streams, 0, "mix streams") || !ikm_ref(&b[1], cur, (uint64_t)n * IKM_E_ * 4, "mix cur") ||
-        !ikm_weight(&b[2], queries, "mix queries") || !ikm_ref(&b[3], out, (uint64_t)nq * n * IKM_E_ * 4, "mix out")) return 0;
-    return ikm_dispatch(n == 1 && !ikm_exact() ? "kernel_ik_mix_p" : "kernel_ik_mix", &args, sizeof(args), b, 4, MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
+    if (!ikm_ref(&b[0], streams, 0, "mix streams") || !ikm_ref(&b[1], cur, (uint64_t)n * ikm_shape.width * 4, "mix cur") ||
+        !ikm_weight(&b[2], queries, "mix queries") || !ikm_ref(&b[3], out, (uint64_t)nq * n * ikm_shape.width * 4, "mix out")) return 0;
+    return ikm_dispatch(n == 1 && n_streams < 8 && !ikm_exact() ? "kernel_ik_mix_p" : "kernel_ik_mix", &args, sizeof(args), b, 4, MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
 }
 
 /* y[r] = x[r] * rsqrt(mean(x^2)+eps) * w; w may be absent; rows (int32) optionally gathers the source rows. */
 int ds4_gpu_ik_rms(ds4_gpu_ik_ref y, ds4_gpu_ik_ref x, ds4_gpu_ik_w w, uint32_t dim, uint32_t n_rows, ds4_gpu_ik_ref rows) {
     struct { uint32_t dim, n_rows, has_w, gather; } args = { dim, n_rows, w.map != NULL, rows.t != NULL };
-    if (n_rows == 1 && dim == IKM_E_ && w.map && !rows.t && ikm_fast1_enabled()) {   /* decode: single-pass kernel */
+    if (n_rows == 1 && dim == ikm_shape.width && w.map && !rows.t && ikm_fast1_enabled()) {   /* decode: single-pass kernel */
         const ds4_gpu_ik_ref xs[1] = { x }, ys[1] = { y };
         const int rc = ds4_gpu_ik_rms3(1, xs, &w, ys);
         if (rc != 2) return rc;
@@ -252,8 +292,8 @@ int ds4_gpu_ik_rms(ds4_gpu_ik_ref y, ds4_gpu_ik_ref x, ds4_gpu_ik_w w, uint32_t 
 
 int ds4_gpu_ik_ctl_prep(ds4_gpu_ik_ref g, ds4_gpu_ik_ref cur, ds4_gpu_ik_ref msg, uint32_t n) {
     ikm_bind b[3];
-    if (!ikm_ref(&b[0], cur, (uint64_t)n * IKM_E_ * 4, "ctl cur") || !ikm_ref(&b[1], msg, (uint64_t)n * IKM_E_ * 4, "ctl msg") ||
-        !ikm_ref(&b[2], g, (uint64_t)n * 2 * IKM_E_ * 4, "ctl g")) return 0;
+    if (!ikm_ref(&b[0], cur, (uint64_t)n * ikm_shape.width * 4, "ctl cur") || !ikm_ref(&b[1], msg, (uint64_t)n * ikm_shape.width * 4, "ctl msg") ||
+        !ikm_ref(&b[2], g, (uint64_t)n * 2 * ikm_shape.width * 4, "ctl g")) return 0;
     return ikm_dispatch("kernel_ik_ctl_prep", &n, sizeof(n), b, 3, MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
 }
 
@@ -283,9 +323,9 @@ int ds4_gpu_ik_qr_prep(ds4_gpu_ik_ref Q, ds4_gpu_ik_ref R, ds4_gpu_ik_w qclip, d
                        int global, uint32_t n) {
     struct { uint32_t n_tokens, global; } args = { n, global != 0 };
     ikm_bind b[5];
-    if (!ikm_ref(&b[0], Q, (uint64_t)n * 24 * 128 * 4, "qr Q") || !ikm_ref(&b[1], R, (uint64_t)n * 24 * 16 * 4, "qr R") ||
+    if (!ikm_ref(&b[0], Q, (uint64_t)n * ikm_shape.heads * 128 * 4, "qr Q") || !ikm_ref(&b[1], R, (uint64_t)n * ikm_shape.heads * 16 * 4, "qr R") ||
         !ikm_weight(&b[2], qclip, "q clip") || !ikm_weight(&b[3], rclip, "rel clip") || !ikm_ref(&b[4], tau, 0, "tau")) return 0;
-    return ikm_dispatch("kernel_ik_qr_prep", &args, sizeof(args), b, 5, MTLSizeMake(24, n, 1), MTLSizeMake(32, 1, 1));
+    return ikm_dispatch("kernel_ik_qr_prep", &args, sizeof(args), b, 5, MTLSizeMake(ikm_shape.heads, n, 1), MTLSizeMake(32, 1, 1));
 }
 
 int ds4_gpu_ik_kv_store(ds4_gpu_ik_ref Kc, ds4_gpu_ik_ref Vc, ds4_gpu_ik_ref kcache, ds4_gpu_ik_ref vcache,
@@ -302,10 +342,10 @@ int ds4_gpu_ik_attn(ds4_gpu_ik_ref O, ds4_gpu_ik_ref Q, ds4_gpu_ik_ref R, ds4_gp
                     uint32_t p0, uint32_t rows, int local, uint32_t n, ds4_gpu_ik_ref part, uint32_t part_splits) {
     struct { uint32_t n_tokens, p0, rows, local; } args = { n, p0, rows, local != 0 };
     ikm_bind b[8];
-    if (!ikm_ref(&b[0], Q, (uint64_t)n * 24 * 128 * 4, "attn Q") || !ikm_ref(&b[1], R, (uint64_t)n * 24 * 16 * 4, "attn R") ||
-        !ikm_ref(&b[2], sink, (uint64_t)n * 24 * 4, "attn sink") || !ikm_ref(&b[3], gate, (uint64_t)n * 24 * 128 * 4, "attn gate") ||
+    if (!ikm_ref(&b[0], Q, (uint64_t)n * ikm_shape.heads * 128 * 4, "attn Q") || !ikm_ref(&b[1], R, (uint64_t)n * ikm_shape.heads * 16 * 4, "attn R") ||
+        !ikm_ref(&b[2], sink, (uint64_t)n * ikm_shape.heads * 4, "attn sink") || !ikm_ref(&b[3], gate, (uint64_t)n * ikm_shape.heads * 128 * 4, "attn gate") ||
         !ikm_weight(&b[4], relb, "rel bias") || !ikm_ref(&b[5], kcache, (uint64_t)rows * 1024 * 2, "attn k cache") ||
-        !ikm_ref(&b[6], vcache, (uint64_t)rows * 1024 * 2, "attn v cache") || !ikm_ref(&b[7], O, (uint64_t)n * 24 * 128 * 4, "attn O")) return 0;
+        !ikm_ref(&b[6], vcache, (uint64_t)rows * 1024 * 2, "attn v cache") || !ikm_ref(&b[7], O, (uint64_t)n * ikm_shape.heads * 128 * 4, "attn O")) return 0;
     const uint32_t nkeys_all = local ? (p0 + 1u < IKM_EXTENT_ ? p0 + 1u : IKM_EXTENT_) : p0 + 1u;
     if (n == 1 && part.t && part_splits > 1 && nkeys_all > IKM_SPLIT_MIN_KEYS && !ikm_exact() && !ikm_attn_scalar()) {
         /* decode over a long context: split the keys over threadgroups (kernel_ik_attn_split) and merge (kernel_ik_attn_reduce) */
@@ -318,38 +358,40 @@ int ds4_gpu_ik_attn(ds4_gpu_ik_ref O, ds4_gpu_ik_ref Q, ds4_gpu_ik_ref R, ds4_gp
         struct { uint32_t n_tokens, p0, rows, local, nsplit, chunk, pad0, pad1; } sa = { 1, p0, rows, local != 0, S, chunk, 0, 0 };
         ikm_bind sb[7], rb[3];
         sb[0] = b[0]; sb[1] = b[1]; sb[2] = b[2]; sb[3] = b[4]; sb[4] = b[5]; sb[5] = b[6];
-        if (!ikm_ref(&sb[6], part, (uint64_t)24 * S * 130 * 4, "attn partials")) return 0;
+        if (!ikm_ref(&sb[6], part, (uint64_t)ikm_shape.heads * S * 130 * 4, "attn partials")) return 0;
         rb[0] = sb[6]; rb[1] = b[3]; rb[2] = b[7];
-        return ikm_dispatch("kernel_ik_attn_split", &sa, sizeof(sa), sb, 7, MTLSizeMake(24, S, 1), MTLSizeMake(256, 1, 1)) &&
-               ikm_dispatch("kernel_ik_attn_reduce", &sa, sizeof(sa), rb, 3, MTLSizeMake(24, 1, 1), MTLSizeMake(128, 1, 1));
+        return ikm_dispatch("kernel_ik_attn_split", &sa, sizeof(sa), sb, 7, MTLSizeMake(ikm_shape.heads, S, 1), MTLSizeMake(256, 1, 1)) &&
+               ikm_dispatch("kernel_ik_attn_reduce", &sa, sizeof(sa), rb, 3, MTLSizeMake(ikm_shape.heads, 1, 1), MTLSizeMake(128, 1, 1));
     }
     if (n > 8 && !ikm_exact() && (rows % 8u) == 0 && !ikm_attn_scalar())   /* prefill: simdgroup-matrix attention */
-        return ikm_dispatch("kernel_ik_attn_mma", &args, sizeof(args), b, 8, MTLSizeMake(8, IKM_CEIL(n, 8u), 1), MTLSizeMake(96, 1, 1));
-    return ikm_dispatch("kernel_ik_attn", &args, sizeof(args), b, 8, MTLSizeMake(24, n, 1), MTLSizeMake(256, 1, 1));
+        return ikm_dispatch("kernel_ik_attn_mma", &args, sizeof(args), b, 8, MTLSizeMake(8, IKM_CEIL(n, 8u), ikm_shape.heads / 24u), MTLSizeMake(96, 1, 1));
+    return ikm_dispatch("kernel_ik_attn", &args, sizeof(args), b, 8, MTLSizeMake(ikm_shape.heads, n, 1), MTLSizeMake(256, 1, 1));
 }
 
 int ds4_gpu_ik_router(ds4_gpu_ik_ref picks, ds4_gpu_ik_ref wts, ds4_gpu_ik_ref logits, ds4_gpu_ik_w bias,
                       ds4_gpu_ik_ref forced, uint32_t force_ntok, uint32_t slot, uint32_t p0, uint32_t n) {
     struct { uint32_t n_tokens, p0, slot, force_ntok; } args = { n, p0, slot, force_ntok };
     ikm_bind b[5];
-    if (!ikm_ref(&b[0], logits, (uint64_t)n * 128 * 4, "router logits") || !ikm_weight(&b[1], bias, "router bias") ||
+    if (!ikm_ref(&b[0], logits, (uint64_t)n * ikm_shape.experts * 4, "router logits") || !ikm_weight(&b[1], bias, "router bias") ||
         !ikm_ref(&b[2], picks, (uint64_t)n * 8 * 4, "router picks") || !ikm_ref(&b[3], wts, (uint64_t)n * 8 * 4, "router weights") ||
         !ikm_ref(&b[4], forced, 0, "forced picks")) return 0;
-    return ikm_dispatch("kernel_ik_router", &args, sizeof(args), b, 5, MTLSizeMake(n, 1, 1), MTLSizeMake(128, 1, 1));
+    return ikm_dispatch("kernel_ik_router", &args, sizeof(args), b, 5, MTLSizeMake(n, 1, 1), MTLSizeMake(ikm_shape.experts, 1, 1));
 }
 
 int ds4_gpu_ik_moe_lists(ds4_gpu_ik_ref lists, ds4_gpu_ik_ref counts, ds4_gpu_ik_ref picks, ds4_gpu_ik_ref tiles, uint32_t n) {
     struct { uint32_t n_pairs, list_cap, make_tiles, pad; } args = { n * 8u, n, tiles.t != NULL, 0 };
     ikm_bind b[4];
-    if (!ikm_ref(&b[0], picks, (uint64_t)n * 32, "lists picks") || !ikm_ref(&b[1], lists, (uint64_t)128 * n * 4, "lists") ||
-        !ikm_ref(&b[2], counts, 128 * 4, "counts") || !ikm_ref(&b[3], tiles, tiles.t ? (uint64_t)(n * 8u / 32u + 130u) * 8 : 0, "tiles")) return 0;
-    return ikm_dispatch("kernel_ik_moe_lists", &args, sizeof(args), b, 4, MTLSizeMake(1, 1, 1), MTLSizeMake(128, 1, 1));
+    if (!ikm_ref(&b[0], picks, (uint64_t)n * 32, "lists picks") || !ikm_ref(&b[1], lists, (uint64_t)ikm_shape.experts * n * 4, "lists") ||
+        !ikm_ref(&b[2], counts, ikm_shape.experts * 4, "counts") || !ikm_ref(&b[3], tiles, tiles.t ? (uint64_t)(n * 8u / 32u + ikm_shape.experts + 2u) * 8 : 0, "tiles")) return 0;
+    return ikm_dispatch("kernel_ik_moe_lists", &args, sizeof(args), b, 4, MTLSizeMake(1, 1, 1), MTLSizeMake(ikm_shape.experts, 1, 1));
 }
 
 /* Grouped simdgroup-matrix experts for chunks of more than 8 tokens (fast mode).  Return 2 = not applicable. */
 static const char *ikm_mma_kname(const char *family, uint32_t type) {
     static const char *const gu[] = { "kernel_ik_moe_gum_f16", "kernel_ik_moe_gum_q8_0", "kernel_ik_moe_gum_bf16", "kernel_ik_moe_gum_mxfp4", "kernel_ik_moe_gum_nvfp4" };
     static const char *const dn[] = { "kernel_ik_moe_dnm_f16", "kernel_ik_moe_dnm_q8_0", "kernel_ik_moe_dnm_bf16", "kernel_ik_moe_dnm_mxfp4", "kernel_ik_moe_dnm_nvfp4" };
+    if (type == 13u) return family[0] == 'g' ? "kernel_ik_moe_gum_q5_k" : "kernel_ik_moe_dnm_q5_k";
+    if (type == 14u) return family[0] == 'g' ? "kernel_ik_moe_gum_q6_k" : "kernel_ik_moe_dnm_q6_k";
     int i = -1;
     switch (type) { case 1u: i = 0; break; case 8u: i = 1; break; case 30u: i = 2; break; case 39u: i = 3; break; case 40u: i = 4; break; default: break; }
     if (i < 0) return NULL;
@@ -360,67 +402,71 @@ int ds4_gpu_ik_moe_gu_mma(ds4_gpu_ik_ref ac, ds4_gpu_ik_w w, ds4_gpu_ik_w gscale
                           ds4_gpu_ik_ref tiles, uint32_t n) {
     const char *name = ikm_mma_kname("gu", w.type);
     if (n <= 8 || ikm_exact() || !name) return 2;
-    const uint32_t rb = ikm_row_bytes(w.type, IKM_E_);
+    const uint32_t rb = ikm_row_bytes(w.type, ikm_shape.width);
     struct { uint32_t in_dim, out_rows, n_tokens, row_bytes; uint64_t expert_bytes; uint32_t list_cap, has_scale; } args =
-        { IKM_E_, IKM_FF_, n, rb, (uint64_t)rb * 2u * IKM_FF_, n, gscale.map != NULL };
-    const uint32_t slots = n * 8u / 32u + 128u;
+        { ikm_shape.width, ikm_shape.expert_width, n, rb, (uint64_t)rb * 2u * ikm_shape.expert_width, n, gscale.map != NULL };
+    const uint32_t slots = n * 8u / 32u + ikm_shape.experts;
     ikm_bind b[8];
-    if (!ikm_weight(&b[0], w, "gate_up experts") || !ikm_ref(&b[1], h, (uint64_t)n * IKM_E_ * 4, "moe h") ||
-        !ikm_ref(&b[2], lists, (uint64_t)128 * n * 4, "moe lists") || !ikm_ref(&b[3], counts, 128 * 4, "moe counts") ||
-        !ikm_weight(&b[4], gscale, "gate_up scale") || !ikm_ref(&b[5], ac, (uint64_t)n * 8 * IKM_FF_ * 4, "moe ac") ||
+    if (!ikm_weight(&b[0], w, "gate_up experts") || !ikm_ref(&b[1], h, (uint64_t)n * ikm_shape.width * 4, "moe h") ||
+        !ikm_ref(&b[2], lists, (uint64_t)ikm_shape.experts * n * 4, "moe lists") || !ikm_ref(&b[3], counts, ikm_shape.experts * 4, "moe counts") ||
+        !ikm_weight(&b[4], gscale, "gate_up scale") || !ikm_ref(&b[5], ac, (uint64_t)n * 8 * ikm_shape.expert_width * 4, "moe ac") ||
         !ikm_ref(&b[6], tiles, (uint64_t)(slots + 2) * 8, "moe tiles")) return 0;
-    return ikm_dispatch(name, &args, sizeof(args), b, 7, MTLSizeMake(IKM_FF_ / 32u, slots, 1), MTLSizeMake(128, 1, 1)) ? 1 : 0;
+    return ikm_dispatch(name, &args, sizeof(args), b, 7, MTLSizeMake(ikm_shape.expert_width / 32u, slots, 1), MTLSizeMake(128, 1, 1)) ? 1 : 0;
 }
 
 int ds4_gpu_ik_moe_down_mma(ds4_gpu_ik_ref yd, ds4_gpu_ik_w w, ds4_gpu_ik_ref ac, ds4_gpu_ik_ref lists, ds4_gpu_ik_ref counts, ds4_gpu_ik_ref tiles,
                             uint32_t n) {
     const char *name = ikm_mma_kname("dn", w.type);
     if (n <= 8 || ikm_exact() || !name) return 2;
-    const uint32_t rb = ikm_row_bytes(w.type, IKM_FF_);
+    const uint32_t rb = ikm_row_bytes(w.type, ikm_shape.expert_width);
     struct { uint32_t in_dim, out_rows, n_tokens, row_bytes; uint64_t expert_bytes; uint32_t list_cap, has_scale; } args =
-        { IKM_FF_, IKM_E_, n, rb, (uint64_t)rb * IKM_E_, n, 0 };
-    const uint32_t slots = n * 8u / 32u + 128u;
+        { ikm_shape.expert_width, ikm_shape.width, n, rb, (uint64_t)rb * ikm_shape.width, n, 0 };
+    const uint32_t slots = n * 8u / 32u + ikm_shape.experts;
     ikm_bind b[7];
-    if (!ikm_weight(&b[0], w, "down experts") || !ikm_ref(&b[1], ac, (uint64_t)n * 8 * IKM_FF_ * 4, "moe down ac") ||
-        !ikm_ref(&b[2], lists, (uint64_t)128 * n * 4, "moe down lists") || !ikm_ref(&b[3], counts, 128 * 4, "moe down counts") ||
-        !ikm_ref(&b[4], yd, (uint64_t)n * 8 * IKM_E_ * 4, "moe yd") || !ikm_ref(&b[5], tiles, (uint64_t)(slots + 2) * 8, "moe tiles")) return 0;
-    return ikm_dispatch(name, &args, sizeof(args), b, 6, MTLSizeMake(IKM_E_ / 32u, slots, 1), MTLSizeMake(128, 1, 1)) ? 1 : 0;
+    if (!ikm_weight(&b[0], w, "down experts") || !ikm_ref(&b[1], ac, (uint64_t)n * 8 * ikm_shape.expert_width * 4, "moe down ac") ||
+        !ikm_ref(&b[2], lists, (uint64_t)ikm_shape.experts * n * 4, "moe down lists") || !ikm_ref(&b[3], counts, ikm_shape.experts * 4, "moe down counts") ||
+        !ikm_ref(&b[4], yd, (uint64_t)n * 8 * ikm_shape.width * 4, "moe yd") || !ikm_ref(&b[5], tiles, (uint64_t)(slots + 2) * 8, "moe tiles")) return 0;
+    return ikm_dispatch(name, &args, sizeof(args), b, 6, MTLSizeMake(ikm_shape.width / 32u, slots, 1), MTLSizeMake(128, 1, 1)) ? 1 : 0;
 }
 
 int ds4_gpu_ik_moe_gu(ds4_gpu_ik_ref ac, ds4_gpu_ik_w w, ds4_gpu_ik_w gscale, ds4_gpu_ik_ref h, ds4_gpu_ik_ref lists,
                       ds4_gpu_ik_ref counts, uint32_t n) {
+    const bool direct = !counts.t;
+    if (direct && (!ikm_shape.small || n != 1)) return 0;
     const char *name = ikm_kname("gu", w.type);
     if (!name) return 0;
-    const uint32_t rb = ikm_row_bytes(w.type, IKM_E_);
+    const uint32_t rb = ikm_row_bytes(w.type, ikm_shape.width);
     struct { uint32_t in_dim, out_rows, n_tokens, row_bytes; uint64_t expert_bytes; uint32_t list_cap, has_scale; } args =
-        { IKM_E_, IKM_FF_, n, rb, (uint64_t)rb * 2u * IKM_FF_, n, gscale.map != NULL };
+        { ikm_shape.width, ikm_shape.expert_width, n, rb, (uint64_t)rb * 2u * ikm_shape.expert_width, direct ? 0u : n, gscale.map != NULL };
     ikm_bind b[6];
-    if (!ikm_weight(&b[0], w, "gate_up experts") || !ikm_ref(&b[1], h, (uint64_t)n * IKM_E_ * 4, "moe h") ||
-        !ikm_ref(&b[2], lists, (uint64_t)128 * n * 4, "moe lists") || !ikm_ref(&b[3], counts, 128 * 4, "moe counts") ||
-        !ikm_weight(&b[4], gscale, "gate_up scale") || !ikm_ref(&b[5], ac, (uint64_t)n * 8 * IKM_FF_ * 4, "moe ac")) return 0;
-    return ikm_dispatch(name, &args, sizeof(args), b, 6, MTLSizeMake(IKM_CEIL(IKM_FF_, 8u), 128, 1), MTLSizeMake(128, 1, 1));
+    if (!ikm_weight(&b[0], w, "gate_up experts") || !ikm_ref(&b[1], h, (uint64_t)n * ikm_shape.width * 4, "moe h") ||
+        !ikm_ref(&b[2], lists, direct ? 32u : (uint64_t)ikm_shape.experts * n * 4, "moe lists") || !ikm_ref(&b[3], counts, ikm_shape.experts * 4, "moe counts") ||
+        !ikm_weight(&b[4], gscale, "gate_up scale") || !ikm_ref(&b[5], ac, (uint64_t)n * 8 * ikm_shape.expert_width * 4, "moe ac")) return 0;
+    return ikm_dispatch(name, &args, sizeof(args), b, 6, MTLSizeMake(IKM_CEIL(ikm_shape.expert_width, 8u), direct ? 8u : ikm_shape.experts, 1), MTLSizeMake(128, 1, 1));
 }
 
 int ds4_gpu_ik_moe_down(ds4_gpu_ik_ref yd, ds4_gpu_ik_w w, ds4_gpu_ik_ref ac, ds4_gpu_ik_ref lists, ds4_gpu_ik_ref counts, uint32_t n) {
+    const bool direct = !counts.t;
+    if (direct && (!ikm_shape.small || n != 1)) return 0;
     const char *name = ikm_kname("down", w.type);
     if (!name) return 0;
-    const uint32_t rb = ikm_row_bytes(w.type, IKM_FF_);
+    const uint32_t rb = ikm_row_bytes(w.type, ikm_shape.expert_width);
     struct { uint32_t in_dim, out_rows, n_tokens, row_bytes; uint64_t expert_bytes; uint32_t list_cap, has_scale; } args =
-        { IKM_FF_, IKM_E_, n, rb, (uint64_t)rb * IKM_E_, n, 0 };
+        { ikm_shape.expert_width, ikm_shape.width, n, rb, (uint64_t)rb * ikm_shape.width, direct ? 0u : n, 0 };
     ikm_bind b[5];
-    if (!ikm_weight(&b[0], w, "down experts") || !ikm_ref(&b[1], ac, (uint64_t)n * 8 * IKM_FF_ * 4, "moe down ac") ||
-        !ikm_ref(&b[2], lists, (uint64_t)128 * n * 4, "moe down lists") || !ikm_ref(&b[3], counts, 128 * 4, "moe down counts") ||
-        !ikm_ref(&b[4], yd, (uint64_t)n * 8 * IKM_E_ * 4, "moe yd")) return 0;
-    return ikm_dispatch(name, &args, sizeof(args), b, 5, MTLSizeMake(IKM_CEIL(IKM_E_, 8u), 128, 1), MTLSizeMake(128, 1, 1));
+    if (!ikm_weight(&b[0], w, "down experts") || !ikm_ref(&b[1], ac, (uint64_t)n * 8 * ikm_shape.expert_width * 4, "moe down ac") ||
+        !ikm_ref(&b[2], lists, direct ? 32u : (uint64_t)ikm_shape.experts * n * 4, "moe down lists") || !ikm_ref(&b[3], counts, ikm_shape.experts * 4, "moe down counts") ||
+        !ikm_ref(&b[4], yd, (uint64_t)n * 8 * ikm_shape.width * 4, "moe yd")) return 0;
+    return ikm_dispatch(name, &args, sizeof(args), b, 5, MTLSizeMake(IKM_CEIL(ikm_shape.width, 8u), direct ? 8u : ikm_shape.experts, 1), MTLSizeMake(128, 1, 1));
 }
 
 int ds4_gpu_ik_moe_combine(ds4_gpu_ik_ref out, ds4_gpu_ik_ref yd, ds4_gpu_ik_ref wts, ds4_gpu_ik_ref picks, ds4_gpu_ik_w dscale, uint32_t n) {
     struct { uint32_t n_tokens, has_scale; } args = { n, dscale.map != NULL };
     ikm_bind b[5];
-    if (!ikm_ref(&b[0], yd, (uint64_t)n * 8 * IKM_E_ * 4, "combine yd") || !ikm_ref(&b[1], wts, (uint64_t)n * 32, "combine wts") ||
+    if (!ikm_ref(&b[0], yd, (uint64_t)n * 8 * ikm_shape.width * 4, "combine yd") || !ikm_ref(&b[1], wts, (uint64_t)n * 32, "combine wts") ||
         !ikm_ref(&b[2], picks, (uint64_t)n * 32, "combine picks") || !ikm_weight(&b[3], dscale, "down scale") ||
-        !ikm_ref(&b[4], out, (uint64_t)n * IKM_E_ * 4, "combine out")) return 0;
-    return ikm_dispatch("kernel_ik_moe_combine", &args, sizeof(args), b, 5, MTLSizeMake(IKM_CEIL(n * IKM_E_, 256u), 1, 1), MTLSizeMake(256, 1, 1));
+        !ikm_ref(&b[4], out, (uint64_t)n * ikm_shape.width * 4, "combine out")) return 0;
+    return ikm_dispatch("kernel_ik_moe_combine", &args, sizeof(args), b, 5, MTLSizeMake(IKM_CEIL(n * ikm_shape.width, 256u), 1, 1), MTLSizeMake(256, 1, 1));
 }
 
 /* One-token NVFP4 experts (see kernel_ik_moe_gu1_nvfp4): usable when the experts are NVFP4 and EXACT is off. */
@@ -428,26 +474,26 @@ int ds4_gpu_ik_moe_decode_ok(uint32_t gu_type, uint32_t down_type) { return gu_t
 
 int ds4_gpu_ik_moe_gu1(ds4_gpu_ik_ref ac, ds4_gpu_ik_w w, ds4_gpu_ik_w gscale, ds4_gpu_ik_ref h, ds4_gpu_ik_ref picks, uint32_t n) {
     if (n == 0 || n > 8) return 0;
-    const uint32_t rb = ikm_row_bytes(w.type, IKM_E_);
+    const uint32_t rb = ikm_row_bytes(w.type, ikm_shape.width);
     struct { uint32_t in_dim, out_rows, n_tokens, row_bytes; uint64_t expert_bytes; uint32_t list_cap, has_scale; } args =
-        { IKM_E_, IKM_FF_, 1, rb, (uint64_t)rb * 2u * IKM_FF_, 1, gscale.map != NULL };
+        { ikm_shape.width, ikm_shape.expert_width, 1, rb, (uint64_t)rb * 2u * ikm_shape.expert_width, 1, gscale.map != NULL };
     ikm_bind b[5];
-    if (w.type != 40u || !ikm_weight(&b[0], w, "gate_up experts") || !ikm_ref(&b[1], h, (uint64_t)n * IKM_E_ * 4, "moe h") ||
+    if (w.type != 40u || !ikm_weight(&b[0], w, "gate_up experts") || !ikm_ref(&b[1], h, (uint64_t)n * ikm_shape.width * 4, "moe h") ||
         !ikm_ref(&b[2], picks, (uint64_t)n * 32, "moe picks") || !ikm_weight(&b[3], gscale, "gate_up scale") ||
-        !ikm_ref(&b[4], ac, (uint64_t)n * 8 * IKM_FF_ * 4, "moe ac")) return 0;
-    return ikm_dispatch("kernel_ik_moe_gu1_nvfp4", &args, sizeof(args), b, 5, MTLSizeMake(IKM_CEIL(IKM_FF_, 8u), 8, n), MTLSizeMake(128, 1, 1));
+        !ikm_ref(&b[4], ac, (uint64_t)n * 8 * ikm_shape.expert_width * 4, "moe ac")) return 0;
+    return ikm_dispatch("kernel_ik_moe_gu1_nvfp4", &args, sizeof(args), b, 5, MTLSizeMake(IKM_CEIL(ikm_shape.expert_width, 8u), 8, n), MTLSizeMake(128, 1, 1));
 }
 
 int ds4_gpu_ik_moe_dc1(ds4_gpu_ik_ref out, ds4_gpu_ik_w w, ds4_gpu_ik_ref ac, ds4_gpu_ik_ref picks, ds4_gpu_ik_ref wts, ds4_gpu_ik_w dscale, uint32_t n) {
     if (n == 0 || n > 8) return 0;
-    const uint32_t rb = ikm_row_bytes(w.type, IKM_FF_);
+    const uint32_t rb = ikm_row_bytes(w.type, ikm_shape.expert_width);
     struct { uint32_t in_dim, out_rows, n_tokens, row_bytes; uint64_t expert_bytes; uint32_t list_cap, has_scale; } args =
-        { IKM_FF_, IKM_E_, 1, rb, (uint64_t)rb * IKM_E_, 1, dscale.map != NULL };
+        { ikm_shape.expert_width, ikm_shape.width, 1, rb, (uint64_t)rb * ikm_shape.width, 1, dscale.map != NULL };
     ikm_bind b[6];
-    if (w.type != 40u || !ikm_weight(&b[0], w, "down experts") || !ikm_ref(&b[1], ac, (uint64_t)n * 8 * IKM_FF_ * 4, "moe down ac") ||
+    if (w.type != 40u || !ikm_weight(&b[0], w, "down experts") || !ikm_ref(&b[1], ac, (uint64_t)n * 8 * ikm_shape.expert_width * 4, "moe down ac") ||
         !ikm_ref(&b[2], picks, (uint64_t)n * 32, "moe picks") || !ikm_ref(&b[3], wts, (uint64_t)n * 32, "moe wts") || !ikm_weight(&b[4], dscale, "down scale") ||
-        !ikm_ref(&b[5], out, (uint64_t)n * IKM_E_ * 4, "moe out")) return 0;
-    return ikm_dispatch("kernel_ik_moe_dc1_nvfp4", &args, sizeof(args), b, 6, MTLSizeMake(IKM_E_ / 2u, 1, n), MTLSizeMake(256, 1, 1));
+        !ikm_ref(&b[5], out, (uint64_t)n * ikm_shape.width * 4, "moe out")) return 0;
+    return ikm_dispatch("kernel_ik_moe_dc1_nvfp4", &args, sizeof(args), b, 6, MTLSizeMake(ikm_shape.width / 2u, 1, n), MTLSizeMake(256, 1, 1));
 }
 
 /* One-token fast paths (decode): used when n == 1 and DS4_INKLING2_EXACT is off. */
@@ -526,24 +572,24 @@ int ds4_gpu_ik_ctl_multi(uint32_t nctl, const ds4_gpu_ik_w *wdown, const ds4_gpu
         !ikm_ref(&bg[1], cur, 0, "ctl cur") || !ikm_ref(&bg[2], msg, 0, "ctl msg") || !ikm_ref(&bg[3], d, (uint64_t)nctl * 256, "ctl d")) return 0;
     for (uint32_t j = 0; j < 3; j++) {
         ds4_gpu_ik_ref none = {0};
-        if (!ikm_ref(&bg[4 + j], j < nctl ? out[j] : none, j < nctl ? (uint64_t)IKM_E_ * 4 : 0, "ctl out")) return 0;
+        if (!ikm_ref(&bg[4 + j], j < nctl ? out[j] : none, j < nctl ? (uint64_t)ikm_shape.width * 4 : 0, "ctl out")) return 0;
     }
     if (!ikm_dispatch("kernel_ik_ctl_down", &a1, sizeof(a1), bd, 4, MTLSizeMake(IKM_CEIL(nctl * 64u, 4u), 1, 1), MTLSizeMake(128, 1, 1))) return 0;
-    return ikm_dispatch("kernel_ik_ctl_apply_m", &a2, sizeof(a2), bg, 7, MTLSizeMake(IKM_CEIL(nctl * IKM_E_, 4u), 1, 1), MTLSizeMake(128, 1, 1)) ? 1 : 0;
+    return ikm_dispatch("kernel_ik_ctl_apply_m", &a2, sizeof(a2), bg, 7, MTLSizeMake(IKM_CEIL(nctl * ikm_shape.width, 4u), 1, 1), MTLSizeMake(128, 1, 1)) ? 1 : 0;
 }
 
 /* Up to three rms norms of one token (own input, weight, output each; in place allowed). */
 int ds4_gpu_ik_rms3(uint32_t nrow, const ds4_gpu_ik_ref *x, const ds4_gpu_ik_w *w, const ds4_gpu_ik_ref *y) {
-    if (!ikm_fast1_enabled() || nrow == 0 || nrow > 3) return 2;
+    if (ikm_shape.small || !ikm_fast1_enabled() || nrow == 0 || nrow > 3) return 2;
     struct { uint32_t dim, nrow, pad0, pad1; int64_t woff[3]; } a;
     memset(&a, 0, sizeof(a));
-    a.dim = IKM_E_; a.nrow = nrow;
+    a.dim = ikm_shape.width; a.nrow = nrow;
     ikm_bind b[7]; int rc;
     if ((rc = ikm_wset(&b[0], a.woff, w, nrow)) != 1) return rc;
     for (uint32_t j = 0; j < 3; j++) {
         ds4_gpu_ik_ref none = {0};
-        if (!ikm_ref(&b[1 + j], j < nrow ? x[j] : none, j < nrow ? (uint64_t)IKM_E_ * 4 : 0, "rms3 x") ||
-            !ikm_ref(&b[4 + j], j < nrow ? y[j] : none, j < nrow ? (uint64_t)IKM_E_ * 4 : 0, "rms3 y")) return 0;
+        if (!ikm_ref(&b[1 + j], j < nrow ? x[j] : none, j < nrow ? (uint64_t)ikm_shape.width * 4 : 0, "rms3 x") ||
+            !ikm_ref(&b[4 + j], j < nrow ? y[j] : none, j < nrow ? (uint64_t)ikm_shape.width * 4 : 0, "rms3 y")) return 0;
     }
     return ikm_dispatch("kernel_ik_rms3", &a, sizeof(a), b, 7, MTLSizeMake(nrow, 1, 1), MTLSizeMake(256, 1, 1)) ? 1 : 0;
 }

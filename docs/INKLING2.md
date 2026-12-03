@@ -11,11 +11,29 @@ directly from llama.cpp's GGUF: same tensor names, metadata under `inkling2_loop
 | `ds4_inkling2_metal.inc` | Metal wrappers (included at the end of `ds4_metal.m`) |
 | `metal/inkling2.metal` | kernels (`kernel_ik_*`); compiled as a library of its own on first use by this family, so other families never read it |
 
-`ds4.c` only has the family hooks (a few lines each, all inert unless `general.architecture == inkling2_loop`).
+`ds4.c` selects the Inkling family for GGUF architectures `inkling2_loop` and `inkling2`.
 Supported: `--metal` generation (`--raw-prompt` only: the chat template is not merged), `--first-token-test` on
 `--metal` or `--cpu`, `--inspect`. Several sessions per server (`--batched-session N`, up to 8 decoded in one GPU pass), disk KV
 snapshots (`--kv-disk-dir`) and contexts of 307,200 tokens per session work (see "Several sessions, disk KV, 262,144 tokens" and "About 300,000 tokens per session" below). Refused with a message:
 speculative/MTP decoding, vision, CUDA/ROCm, distributed/TP, SSD streaming.
+
+## Inkling 2 Small
+
+Small uses 48 physical layers with one visit per layer. The reference accepts Unsloth's
+`UD-Q4_K_XL` GGUF, with NVFP4 experts in layers 0–39 and Q5_K gate/up and Q6_K down
+weights in layers 40–47. Place all nine shards in the same directory and pass shard 1.
+Small uses the shared Inkling tokenizer, Metal graph, chat APIs, and disk KV format with its own
+model ID. Run the server with one session. The Small memory guard budgets the mapped weights
+and session buffers and reserves 12.5% of RAM by default. Reclaimable file-backed cache counts
+toward available memory on macOS.
+
+```sh
+./ds4 --cpu --first-token-test --raw-prompt -p 'The capital of Japan is' -t 8 \
+  -m gguf/inkling2-small/UD-Q4_K_XL/Inkling-2-Small-UD-Q4_K_XL-00001-of-00009.gguf
+./ds4-server --metal --ctx 8192 \
+  -m gguf/inkling2-small/UD-Q4_K_XL/Inkling-2-Small-UD-Q4_K_XL-00001-of-00009.gguf
+make test-inkling2-small
+```
 
 ## Files that load
 

@@ -1131,13 +1131,16 @@ tests/test_inkling2.o: tests/test_inkling2.c ds4.c ds4.h ds4_inkling2_env.h ds4_
 tests/test_inkling2: tests/test_inkling2.o $(filter-out ds4_cpu.o,$(CPU_CORE_OBJS))
 	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -o $@ $^ $(LDLIBS)
 
-.PHONY: test-inkling2
+.PHONY: test-inkling2 test-inkling2-small
 ifeq ($(UNAME_S),Darwin)
 INKLING2_METAL_TEST := tests/test_inkling2_metal
 endif
 test-inkling2: tests/test_inkling2 $(INKLING2_METAL_TEST)
 	./tests/test_inkling2
 	if [ -n "$(INKLING2_METAL_TEST)" ]; then ./$(INKLING2_METAL_TEST); fi
+
+test-inkling2-small: tests/test_inkling2
+	./tests/test_inkling2
 
 ifeq ($(UNAME_S),Darwin)
 tests/test_inkling2_metal.o: tests/test_inkling2_metal.c ds4.h ds4_gpu.h
