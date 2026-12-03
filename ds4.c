@@ -40994,7 +40994,7 @@ bool ds4_tokens_starts_with(const ds4_tokens *tokens, const ds4_tokens *prefix) 
     X(norm, DS4_N_EMBD) X(route_logits, DS4_N_EXPERT) \
     X(route_probs, DS4_N_EXPERT) X(route_weights, DS4_N_EXPERT_USED) \
     X(mid, DS4_N_EXPERT_USED * DS4_N_FF_EXP) \
-    X(block_mask, (g->ctx + 7u) / 8u) \
+    X(block_mask, ds41_candidate_mask_words((g->ctx + 7u) / 8u, g->packed_candidate_mask)) \
     X(engram_rows, DS4_ENGRAM_COLS * DS4_ENGRAM_DIM)
 #define DS41_PREFILL_ALIASES(X) \
     X(engram_kv, (DS4_N_HC + 1u) * DS4_N_EMBD) \
@@ -41029,11 +41029,23 @@ static uint32_t ds41_carry_words(uint32_t width, uint32_t format, bool compact) 
     return format == DS4_V41_CARRY_BF16 ? (width + 1u) / 2u : (width + 31u) / 32u;
 }
 
+static bool ds41_pack_candidate_mask(void) {
+#ifdef __APPLE__
+    return !getenv("DS4_METAL_DISABLE_V41_PACKED_CANDIDATE_MASK");
+#else
+    return false;
+#endif
+}
+
+static uint32_t ds41_candidate_mask_words(uint32_t blocks, bool packed) {
+    return ds41_carry_words(blocks, DS4_V41_CARRY_MASK, packed);
+}
+
 static uint32_t ds41_carry_cap(uint32_t ctx) {
     const bool compact = !getenv("DS4_METAL_DISABLE_V41_COMPACT_CARRY");
     const uint64_t row_bytes = ((uint64_t)ds41_carry_words(DS4_N_HC * DS4_N_EMBD,
         DS4_V41_CARRY_BF16, compact) + DS4_N_HC + 24u + DS4_N_INDEXER_TOP_K +
-        ds41_carry_words((ctx + 7u) / 8u, DS4_V41_CARRY_MASK, compact)) * sizeof(float);
+        ds41_candidate_mask_words((ctx + 7u) / 8u, compact || ds41_pack_candidate_mask())) * sizeof(float);
     uint64_t cap = (UINT64_C(3) << 30) / row_bytes;
     if (cap > 32768u) cap = 32768u;
     if (cap > ctx) cap = ctx;
@@ -41062,7 +41074,7 @@ static uint32_t ds41_carry_cap(uint32_t ctx) {
     X(selected_kv, DS4_N_INDEXER_TOP_K * DS4_N_HEAD_DIM) \
     X(block_scores, DS41_INDEX_BATCH * ((g->ctx + 7u) / 8u)) \
     X(block_selected, DS41_INDEX_BATCH * 2048u) \
-    X(block_mask, (g->ctx + 7u) / 8u) X(block_list, 2048u) \
+    X(block_mask, ds41_candidate_mask_words((g->ctx + 7u) / 8u, g->packed_candidate_mask)) X(block_list, 2048u) \
     X(heads, DS4_N_HEAD * DS4_N_HEAD_DIM) X(low, DS4_N_OUT_GROUP * DS4_N_LORA_O) \
     X(route_logits, DS4_N_EXPERT) X(route_probs, DS4_N_EXPERT) \
     X(selected, DS4_N_EXPERT_USED) X(route_weights, DS4_N_EXPERT_USED) \
@@ -41083,6 +41095,7 @@ typedef struct {
     uint32_t plan_rows;
     uint64_t allocation_bytes;
     bool valid, streaming, encoder_resident, compact_carry, prefill_alias, quality;
+    bool packed_candidate_mask;
     uint32_t tp_world, tp_rank;
     bool tp_balanced_route;
     bool tp_gate_fused, shared_done, hc_attn_deferred, hc_ffn_deferred, scalar_decode, kv_stored;
@@ -41126,6 +41139,11 @@ typedef struct {
     DS41_SCRATCH(DS41_FIELD)
 #undef DS41_FIELD
 } ds41_gpu_graph;
+
+static uint32_t ds41_carry_storage_words(const ds41_gpu_graph *g, uint32_t width, uint32_t format) {
+    return ds41_carry_words(width, format,
+        g->compact_carry || (format == DS4_V41_CARRY_MASK && g->packed_candidate_mask));
+}
 
 static bool ds41_read_array(const ds4_model *m, const char *key, uint32_t type,
                             uint64_t count, void *out, size_t bytes) {
@@ -41191,7 +41209,8 @@ static uint64_t ds41_graph_bytes(uint32_t ctx) {
         .prefill_cap = ds41_prefill_limit(ctx),
         .carry_cap = ds41_carry_cap(ctx),
         .prefill_alias = !getenv("DS4_METAL_DISABLE_V41_PREFILL_ALIAS"),
-        .compact_carry = !getenv("DS4_METAL_DISABLE_V41_COMPACT_CARRY")}, *g = &shape;
+        .compact_carry = !getenv("DS4_METAL_DISABLE_V41_COMPACT_CARRY"),
+        .packed_candidate_mask = ds41_pack_candidate_mask()}, *g = &shape;
     uint64_t floats = (uint64_t)40 * 128 * 512;
 #ifdef __APPLE__
     const uint32_t view = ds41_index_bf16_on() ? 64u : 0u;   /* the index keys' bf16 view */
@@ -41209,7 +41228,7 @@ static uint64_t ds41_graph_bytes(uint32_t ctx) {
     if (!g->prefill_alias) { DS41_PREFILL_ALIASES(DS41_BATCH_COUNT) }
 #undef DS41_BATCH_COUNT
 #define DS41_CARRY_COUNT(name, count, format) \
-    floats += (uint64_t)ds41_carry_words(count, format, g->compact_carry) * g->carry_cap;
+    floats += (uint64_t)ds41_carry_storage_words(g, count, format) * g->carry_cap;
     DS41_CARRY_ROWS(DS41_CARRY_COUNT)
 #undef DS41_CARRY_COUNT
     /* Reserve view objects and the bounded host hash-ID array as well. */
@@ -41299,6 +41318,7 @@ static DS4_MAYBE_UNUSED bool ds41_graph_alloc(ds41_gpu_graph *g, const ds4_model
     g->prefill_cap = ds41_prefill_limit(ctx);
     g->carry_cap = ds41_carry_cap(ctx);
     g->compact_carry = !getenv("DS4_METAL_DISABLE_V41_COMPACT_CARRY");
+    g->packed_candidate_mask = ds41_pack_candidate_mask();
     g->prefill_alias = !getenv("DS4_METAL_DISABLE_V41_PREFILL_ALIAS");
     g->allocation_bytes = ds41_graph_bytes(ctx);
     g->streaming = streaming;
@@ -41399,10 +41419,10 @@ static DS4_MAYBE_UNUSED bool ds41_graph_alloc(ds41_gpu_graph *g, const ds4_model
     DS41_PREFILL_ROWS(DS41_BATCH_VIEW)
 #undef DS41_BATCH_VIEW
     if (!ds4_gpu_tensor_fill_f32(g->batch.block_mask, 0,
-        (uint64_t)g->prefill_cap * ((g->ctx + 7u) / 8u))) goto fail;
+        (uint64_t)g->prefill_cap * ds41_candidate_mask_words((g->ctx + 7u) / 8u, g->packed_candidate_mask))) goto fail;
 #define DS41_CARRY_ALLOC(name, count, format) \
     if (g->carry_cap && !(g->carry.name = ds4_gpu_tensor_alloc( \
-            (uint64_t)ds41_carry_words(count, format, g->compact_carry) * g->carry_cap * sizeof(float)))) goto fail;
+            (uint64_t)ds41_carry_storage_words(g, count, format) * g->carry_cap * sizeof(float)))) goto fail;
     DS41_CARRY_ROWS(DS41_CARRY_ALLOC)
 #undef DS41_CARRY_ALLOC
 #ifndef __APPLE__
@@ -41965,9 +41985,9 @@ static bool ds41_attention_publish(ds41_gpu_graph *g, const ds4_model *m,
 static bool ds41_attention_candidates(ds41_gpu_graph *g, uint32_t il) {
     const uint32_t pos = g->pos, ratio = ds4_layer_compress_ratio(il);
     const uint32_t n_comp = ratio ? (pos + 1u) / ratio : 0u;
-    /* Up to 2048 blocks every block is a candidate: layer 20 zeroes the mask
-     * and the later layers keep their scores. */
-    if (il == 20 && n_comp && ds41_index_source(il) && (n_comp + 7u) / 8u <= 2048u)
+    /* Up to 2048 blocks every block is a candidate and the packed mask is
+     * unused. Keep the dense mask initialized for the CUDA consumers. */
+    if (!g->packed_candidate_mask && il == 20 && n_comp && ds41_index_source(il) && (n_comp + 7u) / 8u <= 2048u)
         return ds4_gpu_tensor_fill_f32(g->block_mask, 0, (n_comp + 7u) / 8u) != 0;
     if (n_comp && ds41_index_source(il) && (n_comp + 7u) / 8u > 2048u) {
         if (il == 20) {
@@ -41975,9 +41995,13 @@ static bool ds41_attention_candidates(ds41_gpu_graph *g, uint32_t il) {
             g->block_list_mask = NULL;
             if (!ds4_gpu_dsv41_candidate_blocks(g->block_scores, g->index_scores, n_comp, 1, pos, ratio) ||
                 !ds4_gpu_dsv41_indexer_topk_tensor(g->block_selected, g->block_scores, blocks, 1, 2048u) ||
-                !ds4_gpu_dsv4_topk_mask_tensor(g->block_mask, g->block_selected, blocks, 1, 2048u)) return false;
+                !(g->packed_candidate_mask ?
+                    ds4_gpu_dsv41_candidate_mask_batch(g->block_mask, g->block_selected, blocks, 1,
+                        ds41_candidate_mask_words(blocks, true), true) :
+                    ds4_gpu_dsv4_topk_mask_tensor(g->block_mask, g->block_selected, blocks, 1, 2048u))) return false;
         } else if (il > 20 &&
-            !ds4_gpu_dsv41_candidate_filter(g->index_scores, g->block_mask, n_comp, 1, pos, ratio, 0)) return false;
+            !ds4_gpu_dsv41_candidate_filter(g->index_scores, g->block_mask, n_comp, 1, pos, ratio,
+                0, g->packed_candidate_mask)) return false;
     }
     return true;
 }
@@ -42033,7 +42057,7 @@ static bool ds41_attention_select_published(ds41_gpu_graph *g, const ds4_model *
         if (il > 20u && (n_comp + 7u) / 8u > 2048u &&
             ds4_gpu_dsv41_indexer_candidates_tensor(g->selected_comp, g->index_scores, g->block_list,
                 g->index_q, g->index_weights, g->index_cache[owner], g->block_mask, n_comp,
-                1.0f / 64.0f, DS4_N_INDEXER_TOP_K, g->block_list_mask == g->block_mask)) {
+                1.0f / 64.0f, DS4_N_INDEXER_TOP_K, g->block_list_mask == g->block_mask, g->packed_candidate_mask)) {
             g->block_list_mask = g->block_mask;
             return true;
         }
@@ -42903,7 +42927,8 @@ static bool ds41_attention_publish_batch(ds41_gpu_graph *g, ds41_prefill_row *b,
 static bool ds41_candidates_batch(ds41_gpu_graph *g, uint32_t il, uint32_t n_comp,
                                   uint32_t start, uint32_t off, uint32_t rows) {
     const uint32_t ratio = ds4_layer_compress_ratio(il);
-    const uint32_t blocks = (n_comp + 7u) / 8u, mask_width = (g->ctx + 7u) / 8u;
+    const uint32_t blocks = (n_comp + 7u) / 8u;
+    const uint32_t mask_width = ds41_candidate_mask_words((g->ctx + 7u) / 8u, g->packed_candidate_mask);
     const uint32_t skip = start + 1u < 16385u * ratio ? 16385u * ratio - start - 1u : 0u;
     if (skip >= rows) return true;
     rows -= skip; start += skip; off += skip;
@@ -42915,9 +42940,11 @@ static bool ds41_candidates_batch(ds41_gpu_graph *g, uint32_t il, uint32_t n_com
     if (ok && il == 20u)
         ok = ds4_gpu_dsv41_candidate_blocks(g->block_scores, scores, n_comp, rows, start, ratio) &&
             ds4_gpu_dsv41_candidate_topk_batch(g->block_selected, g->block_scores, blocks, rows, start) &&
-            ds4_gpu_dsv41_candidate_mask_batch(mask, g->block_selected, blocks, rows, mask_width);
+            ds4_gpu_dsv41_candidate_mask_batch(mask, g->block_selected, blocks, rows,
+                mask_width, g->packed_candidate_mask);
     else if (ok && il > 20u)
-        ok = ds4_gpu_dsv41_candidate_filter(scores, mask, n_comp, rows, start, ratio, mask_width);
+        ok = ds4_gpu_dsv41_candidate_filter(scores, mask, n_comp, rows, start, ratio,
+            mask_width, g->packed_candidate_mask);
     ds4_gpu_tensor_free(mask);
     ds4_gpu_tensor_free(scores);
     return ok;
@@ -43627,10 +43654,11 @@ static bool ds41_carry_copy(ds41_gpu_graph *g, uint32_t offset, uint32_t count, 
     if (offset > g->carry_cap || count > g->carry_cap - offset) return false;
     bool ok = true;
 #define DS41_CARRY_COPY(name, width, format) \
-    if (ok && g->compact_carry && (format) != DS4_V41_CARRY_F32) { \
+    if (ok && g->compact_carry && (format) != DS4_V41_CARRY_F32 && \
+        !((format) == DS4_V41_CARRY_MASK && g->packed_candidate_mask)) { \
         ok = ds4_gpu_dsv41_carry_copy(g->carry.name, offset, g->batch.name, width, count, format, store); \
     } else if (ok) { \
-        const uint64_t bytes = (uint64_t)(width) * sizeof(float); \
+        const uint64_t bytes = (uint64_t)ds41_carry_storage_words(g, width, format) * sizeof(float); \
         ok = store ? ds4_gpu_tensor_copy(g->carry.name, offset * bytes, g->batch.name, 0, count * bytes) : \
                      ds4_gpu_tensor_copy(g->batch.name, 0, g->carry.name, offset * bytes, count * bytes); \
     }

@@ -456,7 +456,14 @@ struct ds4_metal_args_dsv41_candidates {
     uint start;
     uint ratio;
     uint mask_stride;
+    uint packed_mask;
 };
+
+// Kept blocks use the same low-bit-first layout as the compact carry mask.
+static inline bool ds41_candidate_allowed(device const uint *mask, uint block, bool packed) {
+    return packed ? (mask[block / 32u] & (1u << (block % 32u))) != 0u :
+                    as_type<float>(mask[block]) == 0.0f;
+}
 
 kernel void kernel_dsv41_candidate_blocks(
         constant ds4_metal_args_dsv41_candidates &args,
@@ -479,33 +486,45 @@ kernel void kernel_dsv41_candidate_filter(
         constant ds4_metal_args_dsv41_candidates &args,
         device const float *scores,
         device float *out,
-        device const float *block_mask,
+        device const uint *block_mask,
         uint2 index [[thread_position_in_grid]]) {
     if (index.x >= args.width || index.y >= args.rows) return;
     const ulong offset = (ulong)index.y * args.width + index.x;
     const uint visible = min(args.width, (args.start + index.y + 1u) / args.ratio);
-    out[offset] = index.x < visible &&
-        block_mask[(ulong)index.y * args.mask_stride + index.x / 8u] == 0.0f
+    out[offset] = index.x < visible && ds41_candidate_allowed(
+        block_mask + (ulong)index.y * args.mask_stride, index.x / 8u, args.packed_mask)
         ? scores[offset] : -INFINITY;
 }
 
-/* The 2048 candidate blocks of a 0/-inf mask in ascending order; one
+kernel void kernel_dsv41_candidate_mask_scatter(
+        constant uint2 &args,
+        device const int *selected,
+        device atomic_uint *mask,
+        uint2 index [[thread_position_in_grid]]) {
+    const int block = selected[(ulong)index.y * 2048u + index.x];
+    if (block < 0 || uint(block) >= args.x) return;
+    atomic_fetch_or_explicit(mask + (ulong)index.y * args.y + uint(block) / 32u,
+        1u << (uint(block) % 32u), memory_order_relaxed);
+}
+
+/* The 2048 candidate blocks of a mask in ascending order; one
  * threadgroup of 1024 threads, four mask entries per thread and step. */
 kernel void kernel_dsv41_candidate_list(
-        constant uint &blocks,
-        device const float *mask,
+        constant uint2 &args,
+        device const uint *mask,
         device uint *list,
         uint tid [[thread_index_in_threadgroup]],
         uint lane [[thread_index_in_simdgroup]],
         uint simd [[simdgroup_index_in_threadgroup]]) {
     threadgroup uint part[33];
+    const uint blocks = args.x;
     uint base = 0u;
     for (uint b0 = 0u; b0 < blocks; b0 += 4096u) {
         const uint b = b0 + tid * 4u;
         bool keep[4];
         uint count = 0u;
         for (uint j = 0u; j < 4u; j++) {
-            keep[j] = b + j < blocks && mask[b + j] == 0.0f;
+            keep[j] = b + j < blocks && ds41_candidate_allowed(mask, b + j, args.y);
             count += keep[j] ? 1u : 0u;
         }
         const uint before = simd_prefix_exclusive_sum(count);

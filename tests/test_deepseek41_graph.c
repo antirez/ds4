@@ -311,6 +311,58 @@ done:
     return rc;
 }
 
+#ifdef __APPLE__
+static int check_candidate_mask_parity(const char *path, int count) {
+    const int frontiers[] = {16384, 16385, count, count + 1};
+    enum { STEPS = sizeof(frontiers) / sizeof(*frontiers) };
+    ds4_engine *engine = NULL;
+    ds4_session *session = NULL;
+    ds4_tokens tokens = {0};
+    float *expected = malloc((size_t)STEPS * DS4_N_VOCAB * sizeof(float));
+    char err[256] = {0};
+    int rc = 1;
+    const ds4_engine_options opt = {.model_path = path, .backend = DS4_BACKEND_METAL,
+        .context_size = count + 128, .power_percent = 100};
+    REQUIRE(expected);
+    REQUIRE(setenv("DS4_METAL_DISABLE_V41_PACKED_CANDIDATE_MASK", "1", 1) == 0);
+    REQUIRE(ds4_engine_open(&engine, &opt) == 0);
+    for (int i = 0; i <= count; i++) ds4_tokens_push(&tokens, 100 + (i % 1024));
+    for (int packed = 0; packed <= 1; packed++) {
+        if (packed) REQUIRE(unsetenv("DS4_METAL_DISABLE_V41_PACKED_CANDIDATE_MASK") == 0);
+        REQUIRE(ds4_session_create(&session, engine, opt.context_size) == 0);
+        REQUIRE(session->ds41_graph.packed_candidate_mask == (packed != 0));
+        for (size_t step = 0; step < STEPS; step++) {
+            ds4_tokens prefix = tokens;
+            prefix.len = frontiers[step];
+            if (step % 2 == 0)
+                REQUIRE(ds4_session_sync(session, &prefix, err, sizeof(err)) == 0);
+            else
+                REQUIRE(ds4_session_eval(session, tokens.v[prefix.len - 1u], err, sizeof(err)) == 0);
+            REQUIRE(ds4_session_pos(session) == prefix.len);
+            float *dense = expected + step * DS4_N_VOCAB;
+            if (packed) {
+                REQUIRE(memcmp(dense, session->logits, DS4_N_VOCAB * sizeof(float)) == 0);
+                printf("V4.1 candidate mask at %d tokens: all logits bitwise equal\n", prefix.len);
+                fflush(stdout);
+            } else {
+                memcpy(dense, session->logits, DS4_N_VOCAB * sizeof(float));
+            }
+        }
+        ds4_session_free(session);
+        session = NULL;
+    }
+    rc = 0;
+done:
+    if (rc && err[0]) fprintf(stderr, "%s\n", err);
+    ds4_tokens_free(&tokens);
+    ds4_session_free(session);
+    ds4_engine_close(engine);
+    free(expected);
+    return rc;
+}
+
+#endif
+
 static int check_stream_decode_queue(const char *path) {
     ds4_engine *engine = NULL;
     ds4_session *control = NULL, *queued = NULL;
@@ -1988,6 +2040,14 @@ done:
 }
 
 int main(int argc, char **argv) {
+#ifdef __APPLE__
+    if ((argc == 3 || argc == 4) && !strcmp(argv[2], "--candidate-mask-parity")) {
+        char *end = NULL;
+        const long count = argc == 4 ? strtol(argv[3], &end, 10) : 32768;
+        if (count < 16386 || count > 65536 || (end && *end)) return 2;
+        return check_candidate_mask_parity(argv[1], (int)count);
+    }
+#endif
     if (argc == 2 && !strcmp(argv[1], "--batch-admission"))
         return check_batch_admission();
     if (argc == 3 && !strcmp(argv[2], "--batch-head"))
