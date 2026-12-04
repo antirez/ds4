@@ -456,6 +456,9 @@ typedef decltype(ikm_mvn_q8<2, 2>) ikm_mvn_q8_t;
     template [[host_name("kernel_ik_mvn1_f32_t" #NT)]] kernel ikm_mvn_wide_t ikm_mvn_wide<false, 1, NT>; \
     template [[host_name("kernel_ik_mvn1_bf16_t" #NT)]] kernel ikm_mvn_wide_t ikm_mvn_wide<true, 1, NT>; \
     template [[host_name("kernel_ik_mvn1_q8_0_t" #NT)]] kernel ikm_mvn_q8_t ikm_mvn_q8<1, NT>;
+template [[host_name("kernel_ik_mvn_q8_0_t1")]] kernel ikm_mvn_q8_t ikm_mvn_q8<2, 1>;
+template [[host_name("kernel_ik_mvn1_q8_0_t1")]] kernel ikm_mvn_q8_t ikm_mvn_q8<1, 1>;
+
 IKM_MVN_INST(2)
 IKM_MVN_INST(3)
 IKM_MVN_INST(4)

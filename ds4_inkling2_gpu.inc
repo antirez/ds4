@@ -344,14 +344,24 @@ static int ikg_visit(ikg_run *r, int slot, int ip, int x_idx, bool has_msg) {
     }
     /* 4. projections */
     int multi = 2;
-    if (ds4_gpu_ik_fast1(n)) {   /* decode: the six Q8_0 projections in one dispatch */
-        const ds4_gpu_ik_w mw[6] = { ikg_w(g, L->q), ikg_w(g, L->k), ikg_w(g, L->v), ikg_w(g, L->rel), ikg_w(g, L->sink), ikg_w(g, L->gate) };
-        const uint32_t mrows[6] = { cfg->heads * IK_D, IK_HK * IK_D, IK_HK * IK_D, IK_R * cfg->heads, cfg->heads, cfg->heads * IK_D };
+    if (ds4_gpu_ik_fast1(n)) {
+        ds4_gpu_ik_w mw[6] = { ikg_w(g, L->q), ikg_w(g, L->k), ikg_w(g, L->v), ikg_w(g, L->rel), ikg_w(g, L->sink), ikg_w(g, L->gate) };
+        uint32_t mrows[6] = { cfg->heads * IK_D, IK_HK * IK_D, IK_HK * IK_D, IK_R * cfg->heads, cfg->heads, cfg->heads * IK_D };
         const ds4_gpu_ik_ref mx[3] = { ib[0], ib[1], ib[2] };
         const uint32_t msel[6] = { 0, 1, 2, 0, 0, 0 };
-        const ds4_gpu_ik_ref my[6] = { IKG_REF(g->Q), IKG_REF(g->Kp), IKG_REF(g->Vp), IKG_REF(g->Rr), IKG_REF(g->sink), IKG_REF(g->gate) };
-        multi = ds4_gpu_ik_mm_multi(6, mw, mrows, cfg->width, mx, msel, my);
+        ds4_gpu_ik_ref my[6] = { IKG_REF(g->Q), IKG_REF(g->Kp), IKG_REF(g->Vp), IKG_REF(g->Rr), IKG_REF(g->sink), IKG_REF(g->gate) };
+        /* Small's BF16 sink can run separately from its five Q8_0 inputs. */
+        const bool separate_sink = cfg == &ik_small && L->sink->type == DS4_TENSOR_BF16 &&
+            !ds4_inkling2_env_flag("DS4_INKLING2_Q8_DECODE_FUSION_OFF");
+        if (separate_sink) {
+            mw[4] = mw[5];
+            mrows[4] = mrows[5];
+            my[4] = my[5];
+        }
+        multi = ds4_gpu_ik_mm_multi(separate_sink ? 5u : 6u, mw, mrows, cfg->width, mx, msel, my);
         if (multi == 0) IKG_CHECK(r, 0);
+        if (multi == 1 && separate_sink)
+            IKG_CHECK(r, ds4_gpu_ik_mm(IKG_REF(g->sink), ikg_w(g, L->sink), cfg->width, cfg->heads, ib[0], n));
     }
     if (multi == 2) {
         IKG_CHECK(r, ds4_gpu_ik_mm(IKG_REF(g->Q), ikg_w(g, L->q), cfg->width, cfg->heads * IK_D, ib[0], n));

@@ -240,10 +240,13 @@ int ds4_gpu_ik_mm(ds4_gpu_ik_ref y, ds4_gpu_ik_w w, uint32_t in_dim, uint32_t ou
         name = w.type == 8u ? (one ? "kernel_ik_mv1_q8_0" : "kernel_ik_mv_q8_0")
              : w.type == 0u ? (one ? "kernel_ik_mv1_f32" : "kernel_ik_mv_f32")
                             : (one ? "kernel_ik_mv1_bf16" : "kernel_ik_mv_bf16");
-        /* 2..8 tokens: the kernel with the token count fixed at compile time (kernel_ik_mvn*); one token keeps kernel_ik_mv*.
-         * ikm_dispatch caches pipelines by name POINTER, so the names must be string literals. */
+        /* Fixed token counts keep the activation and accumulators in registers.
+         * ikm_dispatch caches pipelines by name pointer, so these are string literals. */
         const char *tn = name;
-        if (n >= 2 && n <= 8) tn = ikm_mvn_name(w.type == 8u ? 0 : w.type == 0u ? 1 : 2, one, n);
+        if (n == 1u && w.type == 8u && ikm_shape.small &&
+            !ds4_inkling2_env_flag("DS4_INKLING2_Q8_DECODE_GENERIC"))
+            tn = one ? "kernel_ik_mvn1_q8_0_t1" : "kernel_ik_mvn_q8_0_t1";
+        if (n >= 2u) tn = ikm_mvn_name(w.type == 8u ? 0 : w.type == 0u ? 1 : 2, one, n);
         if (!tn) return 0;
         return ikm_dispatch(tn, &args, sizeof(args), b, 3, MTLSizeMake(IKM_CEIL(out_rows, one ? 4u : 8u), 1, 1), MTLSizeMake(128, 1, 1));
     }
