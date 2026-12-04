@@ -1047,17 +1047,29 @@ static __global__ void kernel_ergo_attn_split_gqa(ds4_ergo_args p, float *scratc
     for (unsigned i = lane; i < d; i += 32)
         q[i / 32] = q_in[qoff + i];
 
-    __shared__ float sk[4][128], sv[4][128];
+    __shared__ __align__(16) float sk[4][128], sv[4][128];
     unsigned nthreads = group * 32u;
     for (unsigned jb = j0; jb < j1; jb += 4u) {
         unsigned cnt = (j1 - jb < 4u) ? (j1 - jb) : 4u;
-        unsigned total_elems = cnt * d;
-        for (unsigned idx = threadIdx.x; idx < total_elems; idx += nthreads) {
-            unsigned t = idx / d;
-            unsigned i = idx % d;
-            size_t k = ((size_t)((jb + t) % p.cap) * p.kv_heads + kh) * d;
-            sk[t][i] = kv[k + i];
-            sv[t][i] = kv[span + k + i];
+        if ((d & 3u) == 0u) {
+            unsigned d4 = d >> 2;
+            unsigned total_f4 = cnt * d4;
+            for (unsigned idx = threadIdx.x; idx < total_f4; idx += nthreads) {
+                unsigned t = idx / d4;
+                unsigned i4 = idx % d4;
+                size_t k4 = (((size_t)((jb + t) % p.cap) * p.kv_heads + kh) * d) >> 2;
+                ((float4 *)sk[t])[i4] = ((const float4 *)kv)[k4 + i4];
+                ((float4 *)sv[t])[i4] = ((const float4 *)(kv + span))[k4 + i4];
+            }
+        } else {
+            unsigned total_elems = cnt * d;
+            for (unsigned idx = threadIdx.x; idx < total_elems; idx += nthreads) {
+                unsigned t = idx / d;
+                unsigned i = idx % d;
+                size_t k = ((size_t)((jb + t) % p.cap) * p.kv_heads + kh) * d;
+                sk[t][i] = kv[k + i];
+                sv[t][i] = kv[span + k + i];
+            }
         }
         __syncthreads();
         for (unsigned t = 0; t < cnt; t++) {
@@ -1173,6 +1185,121 @@ static __global__ void kernel_ergo_mix_norm_fast(float *state, float *norm_out,
             ergo_bf(res4.w * inv2 * wn4.w),
         };
         ((float4 *)norm_out)[off4 + i4] = out4;
+    }
+}
+
+static __global__ void kernel_ergo_route_batch_b1(float *routes, const float *w_expn,
+                                                  const float *prob, const uint32_t *route_exps,
+                                                  uint32_t dim, uint32_t used, float eps) {
+    unsigned slot = blockIdx.x, tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+    if (slot >= used)
+        return;
+    unsigned dim4 = dim >> 2;
+    size_t off4 = ((size_t)slot * dim) >> 2;
+    unsigned expert = route_exps[slot];
+    float pr = prob[slot];
+    size_t scale4 = ((size_t)expert * dim) >> 2;
+
+    float sum = 0.f;
+    for (unsigned i4 = tid; i4 < dim4; i4 += 512u) {
+        float4 a4 = ((const float4 *)routes)[off4 + i4];
+        a4.x = ergo_bf(a4.x);
+        a4.y = ergo_bf(a4.y);
+        a4.z = ergo_bf(a4.z);
+        a4.w = ergo_bf(a4.w);
+        sum += a4.x * a4.x + a4.y * a4.y + a4.z * a4.z + a4.w * a4.w;
+    }
+    sum = ergo_sum32(sum);
+
+    __shared__ float ws[16];
+    if (lane == 0)
+        ws[warp] = sum;
+    __syncthreads();
+
+    __shared__ float s_inv;
+    if (warp == 0) {
+        float t = lane < 16u ? ws[lane] : 0.f;
+        t = ergo_sum32(t);
+        if (lane == 0)
+            s_inv = ERGO_RSQRT(t / (float)dim + eps);
+    }
+    __syncthreads();
+    float inv = s_inv;
+
+    for (unsigned i4 = tid; i4 < dim4; i4 += 512u) {
+        float4 a4 = ((const float4 *)routes)[off4 + i4];
+        float4 w4 = ((const float4 *)w_expn)[scale4 + i4];
+        a4.x = ergo_bf(a4.x);
+        a4.y = ergo_bf(a4.y);
+        a4.z = ergo_bf(a4.z);
+        a4.w = ergo_bf(a4.w);
+        float n0 = a4.x * inv * w4.x;
+        float n1 = a4.y * inv * w4.y;
+        float n2 = a4.z * inv * w4.z;
+        float n3 = a4.w * inv * w4.w;
+        float4 res4 = {
+            ergo_bf(n0) * pr,
+            ergo_bf(n1) * pr,
+            ergo_bf(n2) * pr,
+            ergo_bf(n3) * pr,
+        };
+        ((float4 *)routes)[off4 + i4] = res4;
+    }
+}
+
+static __global__ void kernel_ergo_prep_b1_fast(ds4_ergo_args p, float *out, float *aux,
+                                                const float *x, const float *w,
+                                                const float *v, const float *map) {
+    unsigned h = blockIdx.x, lane = threadIdx.x;
+    if (h >= p.rows)
+        return;
+    unsigned d = p.head_dim, d4 = d >> 2, pos = p.pos;
+    size_t src4 = ((size_t)h * d) >> 2;
+    bool key = h >= p.heads && h < p.heads + p.kv_heads;
+    bool value = h >= p.heads + p.kv_heads;
+    unsigned kh = h < p.heads ? 0u : (h - p.heads) % p.kv_heads;
+    size_t cached = (((size_t)value * p.cap + (pos % p.cap)) * p.kv_heads + kh) * d;
+    if (value) {
+        size_t cached4 = cached >> 2;
+        for (unsigned i4 = lane; i4 < d4; i4 += 32u) {
+            float4 a4 = ((const float4 *)x)[src4 + i4];
+            float4 res4 = { ergo_bf(a4.x), ergo_bf(a4.y), ergo_bf(a4.z), ergo_bf(a4.w) };
+            ((float4 *)aux)[cached4 + i4] = res4;
+        }
+        return;
+    }
+    float sum = 0.f;
+    for (unsigned i4 = lane; i4 < d4; i4 += 32u) {
+        float4 a4 = ((const float4 *)x)[src4 + i4];
+        a4.x = ergo_bf(a4.x);
+        a4.y = ergo_bf(a4.y);
+        a4.z = ergo_bf(a4.z);
+        a4.w = ergo_bf(a4.w);
+        sum += a4.x * a4.x + a4.y * a4.y + a4.z * a4.z + a4.w * a4.w;
+    }
+    float inv = ERGO_RSQRT(ergo_sum32(sum) / (float)d + p.eps);
+    const float *scale = key ? v : w;
+    float *dest = key ? aux + cached : out + (size_t)h * d;
+    for (unsigned i4 = lane; i4 < d4; i4 += 32u) {
+        float4 a4 = ((const float4 *)x)[src4 + i4];
+        float4 w4 = ((const float4 *)scale)[i4];
+        float a0 = ergo_bf(ergo_bf(a4.x) * inv * w4.x);
+        float b0 = ergo_bf(ergo_bf(a4.y) * inv * w4.y);
+        float a1 = ergo_bf(ergo_bf(a4.z) * inv * w4.z);
+        float b1 = ergo_bf(ergo_bf(a4.w) * inv * w4.w);
+        if (p.window) {
+            float4 cs4 = ((const float4 *)map)[i4];
+            float4 res4 = {
+                ergo_bf(a0 * cs4.x - b0 * cs4.y),
+                ergo_bf(b0 * cs4.x + a0 * cs4.y),
+                ergo_bf(a1 * cs4.z - b1 * cs4.w),
+                ergo_bf(b1 * cs4.z + a1 * cs4.w),
+            };
+            ((float4 *)dest)[i4] = res4;
+        } else {
+            float4 res4 = { a0, b0, a1, b1 };
+            ((float4 *)dest)[i4] = res4;
+        }
     }
 }
 #endif

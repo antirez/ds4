@@ -271,6 +271,11 @@ int ds4_gpu_ergo_rows(const ds4_ergo_args *p, ds4_gpu_tensor *out, ds4_gpu_tenso
         kernel_ergo_rows_elem_fast<<<dim3((p->dim / 4u + 255u) / 256u, p->rows), 256>>>(
             *p, (float *)out->ptr, (float *)aux->ptr, (const float *)x->ptr, (const float *)w->ptr,
             (const float *)v->ptr, (const int *)map->ptr);
+    } else if (p->op == ERGO_PREP && p->rows == p->heads + 2u * p->kv_heads &&
+               (p->head_dim & 3u) == 0u) {
+        kernel_ergo_prep_b1_fast<<<p->rows, 32>>>(*p, (float *)out->ptr, (float *)aux->ptr,
+                                                  (const float *)x->ptr, (const float *)w->ptr,
+                                                  (const float *)v->ptr, (const float *)map->ptr);
     } else {
         kernel_ergo_rows<<<((uint64_t)p->rows + 3) / 4, 128>>>(*p, (float *)out->ptr, (float *)aux->ptr,
                                                                (const float *)x->ptr, (const float *)w->ptr,
@@ -353,6 +358,26 @@ int ds4_gpu_ergo_mix_norm(ds4_gpu_tensor *state, ds4_gpu_tensor *norm_out, const
     norm.rows = rows;
     norm.eps = eps;
     return ds4_gpu_ergo_rows(&norm, norm_out, NULL, state, w_next_norm, NULL, NULL);
+}
+
+int ds4_gpu_ergo_route_batch_b1(ds4_gpu_tensor *routes, const ds4_gpu_tensor *w_expn,
+                                const ds4_gpu_tensor *prob, const ds4_gpu_tensor *route_exps,
+                                uint32_t dim, uint32_t used, float eps) {
+    if (!routes || !w_expn || !prob || !route_exps || !dim || !used || (dim & 3u) != 0u)
+        return 0;
+#ifdef __OBJC__
+    (void)eps;
+    return 0;
+#else
+    kernel_ergo_route_batch_b1<<<used, 512>>>(
+        (float *)routes->ptr, (const float *)w_expn->ptr, (const float *)prob->ptr,
+        (const uint32_t *)route_exps->ptr, dim, used, eps);
+#ifdef __HIPCC__
+    return hipGetLastError() == hipSuccess;
+#else
+    return cudaGetLastError() == cudaSuccess;
+#endif
+#endif
 }
 
 #if !defined(__OBJC__) && !defined(__HIPCC__)
