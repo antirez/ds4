@@ -134,20 +134,20 @@ int ds4_gpu_ergo_project(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight, cons
     }
 #endif
     {
-        dim3 grid(((uint64_t)rows + 3) / 4, batch);
+        dim3 grid(((uint64_t)rows + 7) / 8, batch);
         float *y = (float *)out->ptr;
         const unsigned char *w = (const unsigned char *)weight->ptr;
         const float *x = (const float *)input->ptr;
         if (type == 8)
-            kernel_ergo_project_t<8><<<grid, 128>>>(y, w, x, width, rows, stride);
+            kernel_ergo_project_t<8><<<grid, 256>>>(y, w, x, width, rows, stride);
         else if (type == 10)
-            kernel_ergo_project_t<10><<<grid, 128>>>(y, w, x, width, rows, stride);
+            kernel_ergo_project_t<10><<<grid, 256>>>(y, w, x, width, rows, stride);
         else if (type == 12)
-            kernel_ergo_project_t<12><<<grid, 128>>>(y, w, x, width, rows, stride);
+            kernel_ergo_project_t<12><<<grid, 256>>>(y, w, x, width, rows, stride);
         else if (type == 16)
-            kernel_ergo_project_t<16><<<grid, 128>>>(y, w, x, width, rows, stride);
+            kernel_ergo_project_t<16><<<grid, 256>>>(y, w, x, width, rows, stride);
         else
-            kernel_ergo_project_t<30><<<grid, 128>>>(y, w, x, width, rows, stride);
+            kernel_ergo_project_t<30><<<grid, 256>>>(y, w, x, width, rows, stride);
     }
 #ifdef __HIPCC__
     return hipGetLastError() == hipSuccess;
@@ -198,9 +198,41 @@ int ds4_gpu_ergo_rows(const ds4_ergo_args *p, ds4_gpu_tensor *out, ds4_gpu_tenso
         return ds4_gpu_finish_command_buffer(cb, owned, "Ergo layer rows");
     }
 #else
-    kernel_ergo_rows<<<((uint64_t)p->rows + 3) / 4, 128>>>(*p, (float *)out->ptr, (float *)aux->ptr,
-                                                           (const float *)x->ptr, (const float *)w->ptr,
-                                                           (const float *)v->ptr, (const int *)map->ptr);
+#ifndef __HIPCC__
+    if (p->op == ERGO_ATTN && p->rows == p->heads && p->head_dim <= 128) {
+        uint32_t first = p->window && p->pos + 1u > p->window ? p->pos + 1u - p->window : 0u;
+        uint32_t len = p->pos + 1u - first;
+        if (len >= 64u) {
+            unsigned splits = (len + 31u) / 32u;
+            if (splits > 32u)
+                splits = 32u;
+            float *scratch = (float *)cuda_tmp_alloc_on(
+                ds4_tensor_device_idx(out), (uint64_t)p->heads * splits * 132u * sizeof(float),
+                "Ergo attn split scratch");
+            if (!scratch)
+                return 0;
+            kernel_ergo_attn_split<<<dim3(p->heads, splits), 32>>>(*p, scratch, (const float *)aux->ptr,
+                                                                   (const float *)x->ptr, splits);
+            kernel_ergo_attn_reduce<<<p->heads, 32>>>(*p, (float *)out->ptr, scratch, splits);
+            return cudaGetLastError() == cudaSuccess;
+        }
+    }
+#endif
+    if ((p->op == ERGO_NORM || p->op == ERGO_MIX || p->op == ERGO_ROUTE) && p->rows <= 8u &&
+        (p->dim & 3u) == 0u) {
+        kernel_ergo_rows_reduce_fast<<<p->rows, 512>>>(*p, (float *)out->ptr, (float *)aux->ptr,
+                                                       (const float *)x->ptr, (const float *)w->ptr,
+                                                       (const float *)v->ptr, (const int *)map->ptr);
+    } else if ((p->op == ERGO_RELU2 || p->op == ERGO_GATHER || p->op == ERGO_SUM) && p->rows <= 8u &&
+               (p->dim & 3u) == 0u) {
+        kernel_ergo_rows_elem_fast<<<dim3((p->dim / 4u + 255u) / 256u, p->rows), 256>>>(
+            *p, (float *)out->ptr, (float *)aux->ptr, (const float *)x->ptr, (const float *)w->ptr,
+            (const float *)v->ptr, (const int *)map->ptr);
+    } else {
+        kernel_ergo_rows<<<((uint64_t)p->rows + 3) / 4, 128>>>(*p, (float *)out->ptr, (float *)aux->ptr,
+                                                               (const float *)x->ptr, (const float *)w->ptr,
+                                                               (const float *)v->ptr, (const int *)map->ptr);
+    }
 #ifdef __HIPCC__
     return hipGetLastError() == hipSuccess;
 #else

@@ -79,6 +79,7 @@ typedef struct ergo_session {
     ds4_gpu_tensor **kv;
     ds4_gpu_tensor *rope, *state, *norm, *qkv, *q, *attn, *branch, *mid, *shared, *expert_x, *expert_y;
     ds4_gpu_tensor *routes, *map, *scores, *prob, *head;
+    ds4_gpu_tensor *map_row_views[64];
     ds4_gpu_tensor *slot_up_slab, *slot_down_slab;
     ergo_io io;
     ergo_slot banks[2]; /* Last 2*n cache entries are views when allocated. */
@@ -86,7 +87,8 @@ typedef struct ergo_session {
     bool failed, all_resident, disable_reuse_gating;
     float reuse_gating_alpha;
     uint64_t reserved;
-    int *directory, *map_host;
+    int *directory, *map_host, *router_ids;
+    uint32_t *router_cursor;
     float *scores_host, *prob_host, *emb_host;
     uint8_t *emb_raw;
     uint32_t *last_experts, *last_count;
@@ -775,6 +777,8 @@ static void ergo_session_free(ergo_session *s) {
     ds4_gpu_tensor_free(s->slot_down_slab);
     for (uint32_t l = 0; s->kv && l < DS4_N_LAYER; l++)
         ds4_gpu_tensor_free(s->kv[l]);
+    for (unsigned j = 0; j < 64; j++)
+        ds4_gpu_tensor_free(s->map_row_views[j]);
     ds4_gpu_tensor *buffers[] = {s->rope,   s->state,  s->norm,   s->qkv,      s->q,        s->attn,
                                  s->branch, s->mid,    s->shared, s->expert_x, s->expert_y, s->routes,
                                  s->map,    s->scores, s->prob,   s->head};
@@ -790,6 +794,8 @@ static void ergo_session_free(ergo_session *s) {
     free(io->jobs);
     free(s->kv);
     free(s->map_host);
+    free(s->router_ids);
+    free(s->router_cursor);
     free(s->prob_host);
     free(s->scores_host);
     free(s->emb_host);
@@ -1050,13 +1056,21 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
     s->scores = ergo_alloc(b * n);
     s->head = ergo_alloc(DS4_N_VOCAB);
     s->map_host = calloc(2 * b * k, sizeof(int));
+    s->router_ids = calloc((size_t)b * k, sizeof(*s->router_ids));
+    s->router_cursor = calloc(n, sizeof(*s->router_cursor));
     s->scores_host = calloc(b * n, sizeof(float));
     s->prob_host = calloc(b * k, sizeof(float));
     s->emb_host = calloc(b * d, sizeof(float));
     if (!s->rope || !s->state || !s->norm || !s->qkv || !s->q || !s->attn || !s->branch || !s->mid ||
         !s->shared || !s->expert_x || !s->expert_y || !s->routes || !s->map || !s->prob || !s->scores ||
-        !s->head || !s->map_host || !s->scores_host || !s->prob_host || !s->emb_host)
+        !s->head || !s->map_host || !s->router_ids || !s->router_cursor || !s->scores_host ||
+        !s->prob_host || !s->emb_host)
         return false;
+    uint32_t n_map_views = b * k < 64u ? b * k : 64u;
+    for (uint32_t i = 0; i < n_map_views; i++) {
+        if (!(s->map_row_views[i] = ds4_gpu_tensor_view(s->map, (uint64_t)i * 8, 8)))
+            return false;
+    }
     if (io->use_device) {
         uint64_t up_slab_bytes = 0, down_slab_bytes = 0;
         if (s->all_resident) {
@@ -1128,7 +1142,7 @@ static bool ergo_router(ergo_session *s, const ergo_layer *l, uint32_t b, uint32
     const float alpha = (!s->all_resident && !s->disable_reuse_gating && s->reuse_gating_alpha > 0.0f)
                             ? s->reuse_gating_alpha
                             : 0.0f;
-    int *ids = xmalloc((size_t)b * k * sizeof(*ids));
+    int *ids = s->router_ids;
     memset(offsets, 0, (n + 1) * sizeof(*offsets));
     for (unsigned row = 0; row < b; row++) {
         float *score = s->scores_host + (size_t)row * n;
@@ -1160,25 +1174,21 @@ static bool ergo_router(ergo_session *s, const ergo_layer *l, uint32_t b, uint32
             sum += score[selected[j]];
             offsets[selected[j] + 1]++;
         }
-        if (!(sum > 0) || !isfinite(sum)) {
-            free(ids);
+        if (!(sum > 0) || !isfinite(sum))
             return false;
-        }
         for (unsigned j = 0; j < k; j++)
             s->prob_host[row * k + j] =
                 ergo_bf_host(score[selected[j]] / (sum + 1e-20f) * g_ds4_shape.expert_weight_scale);
     }
     for (unsigned i = 0; i < n; i++)
         offsets[i + 1] += offsets[i];
-    uint32_t *cursor = xmalloc(n * sizeof(*cursor));
+    uint32_t *cursor = s->router_cursor;
     memcpy(cursor, offsets, n * sizeof(*cursor));
     for (unsigned r = 0; r < b * k; r++) {
         unsigned idx = cursor[ids[r]]++;
         s->map_host[2 * idx] = (int)(r / k);
         s->map_host[2 * idx + 1] = (int)r;
     }
-    free(ids);
-    free(cursor);
     return ds4_gpu_tensor_write(s->map, 0, s->map_host, (uint64_t)b * k * 8) &&
            ds4_gpu_tensor_write(s->prob, 0, s->prob_host, (uint64_t)b * k * 4);
 }
@@ -1333,15 +1343,23 @@ static bool ergo_preload(ergo_session *s, const ds4_engine *e) {
 static bool ergo_expert(ergo_session *s, ergo_layer *l, unsigned expert, unsigned slot, unsigned first,
                         unsigned rows) {
     unsigned d = DS4_N_EMBD, inter = DS4_N_FF_EXP;
-    ds4_gpu_tensor *map = ds4_gpu_tensor_view(s->map, (uint64_t)first * 8, (uint64_t)rows * 8);
+    bool cached_view = (rows == 1u && first < 64u && s->map_row_views[first] != NULL);
+    ds4_gpu_tensor *map = cached_view
+                              ? s->map_row_views[first]
+                              : ds4_gpu_tensor_view(s->map, (uint64_t)first * 8, (uint64_t)rows * 8);
     ergo_slot *weights = s->io.slots + slot;
-    bool ok = map && ergo_rows(s, ERGO_GATHER, rows, d, s->expert_x, NULL, s->norm, NULL, NULL, map, 0, 0) &&
-              ds4_gpu_ergo_project(s->mid, weights->up, s->expert_x, l->up_type, d, inter, rows) &&
+    bool direct_norm = (rows == 1u && s->map_host[2u * first] == 0);
+    const ds4_gpu_tensor *ex_in = direct_norm ? s->norm : s->expert_x;
+    bool ok = map &&
+              (direct_norm ||
+               ergo_rows(s, ERGO_GATHER, rows, d, s->expert_x, NULL, s->norm, NULL, NULL, map, 0, 0)) &&
+              ds4_gpu_ergo_project(s->mid, weights->up, ex_in, l->up_type, d, inter, rows) &&
               ergo_rows(s, ERGO_RELU2, rows, inter, s->mid, NULL, s->mid, NULL, NULL, NULL, 0, 0) &&
               ds4_gpu_ergo_project(s->expert_y, weights->down, s->mid, l->down_type, inter, d, rows) &&
               ergo_rows(s, ERGO_ROUTE, rows, d, s->routes, NULL, s->expert_y, l->w[E_EXPN], s->prob, map,
                         expert, 0);
-    ds4_gpu_tensor_free(map);
+    if (!cached_view)
+        ds4_gpu_tensor_free(map);
     return ok;
 }
 
@@ -1733,7 +1751,7 @@ static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsig
     bool staged = session->engine->backend == DS4_BACKEND_METAL && session->engine->ssd_streaming &&
                   b * DS4_N_EXPERT_USED >= 8 * n && s->nslots >= 2 * n + DS4_N_EXPERT_USED &&
                   s->nslots < s->m->total_experts && ergo_banks(s);
-    bool prefetch = !staged && !s->all_resident && session->engine->ssd_streaming &&
+    bool prefetch = (b == 1) && !staged && !s->all_resident && session->engine->ssd_streaming &&
                     s->nslots - s->pinned_slots >= 4 * DS4_N_EXPERT_USED && !getenv("DS4_ERGO_NO_PREFETCH");
     if (staged)
         ergo_stage_layer(s, g_ds4_shape.n_leading_dense);
