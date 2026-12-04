@@ -580,10 +580,9 @@ ERGO_INLINE float ergo_q2k_step(const unsigned char *rp, unsigned group, unsigne
 }
 
 template <unsigned TYPE, bool RELU2>
-static __global__ void kernel_ergo_project_b1_4r(float *out, const unsigned char *weight, const float *x,
-                                                 unsigned width, unsigned rows, unsigned stride) {
-    __shared__ typename ergo_iq2_shmem<TYPE>::storage_t smem;
-    ergo_iq2_shmem<TYPE>::load(smem);
+ERGO_INLINE void ergo_project_b1_4r_impl(float *out, const unsigned char *weight, const float *x,
+                                         unsigned width, unsigned rows, unsigned stride,
+                                         const uint32_t *s_grid_lo, const uint32_t *s_grid_hi) {
     unsigned warp = threadIdx.x >> 5;
     unsigned lane = threadIdx.x & 31u;
     unsigned row0 = blockIdx.x * 32u + warp * 4u;
@@ -595,8 +594,6 @@ static __global__ void kernel_ergo_project_b1_4r(float *out, const unsigned char
     const unsigned char *r3 = r2 + stride;
     float sum0 = 0.f, sum1 = 0.f, sum2 = 0.f, sum3 = 0.f;
     if (TYPE == 16) {
-        const uint32_t *s_grid_lo = ergo_iq2_shmem<TYPE>::lo(smem);
-        const uint32_t *s_grid_hi = ergo_iq2_shmem<TYPE>::hi(smem);
         unsigned sub = lane >> 2, entry = lane & 3u;
         for (unsigned base = 0; base < width; base += 256u, r0 += 66, r1 += 66, r2 += 66, r3 += 66) {
             const float *xp = x + base + lane * 8u;
@@ -668,6 +665,44 @@ static __global__ void kernel_ergo_project_b1_4r(float *out, const unsigned char
         out[row0 + 2] = v2;
         out[row0 + 3] = v3;
     }
+}
+
+template <unsigned TYPE, bool RELU2>
+static __global__ void kernel_ergo_project_b1_4r(float *out, const unsigned char *weight, const float *x,
+                                                 unsigned width, unsigned rows, unsigned stride) {
+    __shared__ typename ergo_iq2_shmem<TYPE>::storage_t smem;
+    ergo_iq2_shmem<TYPE>::load(smem);
+    ergo_project_b1_4r_impl<TYPE, RELU2>(out, weight, x, width, rows, stride,
+                                         ergo_iq2_shmem<TYPE>::lo(smem), ergo_iq2_shmem<TYPE>::hi(smem));
+}
+
+struct ergo_multi_b1_ptrs {
+    float *out[DS4_ERGO_MULTI_MAX];
+    const unsigned char *w[DS4_ERGO_MULTI_MAX];
+    const float *x[DS4_ERGO_MULTI_MAX];
+};
+
+template <unsigned TYPE, bool RELU2>
+static __global__ void kernel_ergo_project_multi_b1_1r(ergo_multi_b1_ptrs ptrs, unsigned width,
+                                                       unsigned rows, unsigned stride) {
+    __shared__ typename ergo_iq2_shmem<TYPE>::storage_t smem;
+    ergo_iq2_shmem<TYPE>::load(smem);
+    unsigned e = blockIdx.y;
+    unsigned lane = threadIdx.x % 32, row = blockIdx.x * 8 + threadIdx.x / 32;
+    if (row < rows)
+        ergo_dot_cuda<TYPE, 1, RELU2>(ptrs.out[e] + row, ptrs.w[e] + (size_t)row * stride,
+                                      ptrs.x[e], width, rows, lane,
+                                      ergo_iq2_shmem<TYPE>::lo(smem), ergo_iq2_shmem<TYPE>::hi(smem));
+}
+
+template <unsigned TYPE, bool RELU2>
+static __global__ void kernel_ergo_project_multi_b1_4r(ergo_multi_b1_ptrs ptrs, unsigned width,
+                                                       unsigned rows, unsigned stride) {
+    __shared__ typename ergo_iq2_shmem<TYPE>::storage_t smem;
+    ergo_iq2_shmem<TYPE>::load(smem);
+    unsigned e = blockIdx.y;
+    ergo_project_b1_4r_impl<TYPE, RELU2>(ptrs.out[e], ptrs.w[e], ptrs.x[e], width, rows, stride,
+                                         ergo_iq2_shmem<TYPE>::lo(smem), ergo_iq2_shmem<TYPE>::hi(smem));
 }
 #endif
 #undef ERGO_DEVICE
@@ -1185,6 +1220,108 @@ static __global__ void kernel_ergo_mix_norm_fast(float *state, float *norm_out,
             ergo_bf(res4.w * inv2 * wn4.w),
         };
         ((float4 *)norm_out)[off4 + i4] = out4;
+    }
+}
+
+static __global__ void kernel_ergo_sum_mix_norm_b1(float *state, float *norm_out,
+                                                     const float *routes, const float *shared,
+                                                     const float *w_post, const float *w_res,
+                                                     const float *w_next_norm, uint32_t dim,
+                                                     uint32_t used, float eps) {
+    unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+    unsigned dim4 = dim >> 2;
+
+    float4 br_saved[4];
+    float sum1 = 0.f;
+    unsigned iter = 0;
+    for (unsigned i4 = tid; i4 < dim4; i4 += 512u, iter++) {
+        float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+        for (unsigned s = 0; s < used; s++) {
+            float4 r4 = ((const float4 *)routes)[((size_t)s * dim4) + i4];
+            s0 += r4.x;
+            s1 += r4.y;
+            s2 += r4.z;
+            s3 += r4.w;
+        }
+        float4 sh4 = ((const float4 *)shared)[i4];
+        float4 a4 = {
+            ergo_bf(ergo_bf(s0) + sh4.x),
+            ergo_bf(ergo_bf(s1) + sh4.y),
+            ergo_bf(ergo_bf(s2) + sh4.z),
+            ergo_bf(ergo_bf(s3) + sh4.w),
+        };
+        br_saved[iter] = a4;
+        sum1 += a4.x * a4.x + a4.y * a4.y + a4.z * a4.z + a4.w * a4.w;
+    }
+    sum1 = ergo_sum32(sum1);
+
+    __shared__ float ws[16];
+    if (lane == 0)
+        ws[warp] = sum1;
+    __syncthreads();
+
+    __shared__ float s_inv;
+    if (warp == 0) {
+        float t = lane < 16u ? ws[lane] : 0.f;
+        t = ergo_sum32(t);
+        if (lane == 0)
+            s_inv = ERGO_RSQRT(t / (float)dim + eps);
+    }
+    __syncthreads();
+    float inv1 = s_inv;
+
+    float4 saved[4];
+    float sum2 = 0.f;
+    iter = 0;
+    for (unsigned i4 = tid; i4 < dim4; i4 += 512u, iter++) {
+        float4 a4 = br_saved[iter];
+        float4 wp4 = ((const float4 *)w_post)[i4];
+        float4 g4 = ((const float4 *)w_res)[i4];
+        float4 st4 = ((const float4 *)state)[i4];
+        float n0 = a4.x * inv1 * wp4.x;
+        float n1 = a4.y * inv1 * wp4.y;
+        float n2 = a4.z * inv1 * wp4.z;
+        float n3 = a4.w * inv1 * wp4.w;
+        float b0 = 1.f / (1.f + expf(-g4.x));
+        float b1 = 1.f / (1.f + expf(-g4.y));
+        float b2 = 1.f / (1.f + expf(-g4.z));
+        float b3 = 1.f / (1.f + expf(-g4.w));
+        float4 res4 = {
+            n0 * b0 + st4.x * sqrtf((1.f + b0) / (1.f + expf(g4.x))),
+            n1 * b1 + st4.y * sqrtf((1.f + b1) / (1.f + expf(g4.y))),
+            n2 * b2 + st4.z * sqrtf((1.f + b2) / (1.f + expf(g4.z))),
+            n3 * b3 + st4.w * sqrtf((1.f + b3) / (1.f + expf(g4.w))),
+        };
+        ((float4 *)state)[i4] = res4;
+        saved[iter] = res4;
+        sum2 += res4.x * res4.x + res4.y * res4.y + res4.z * res4.z + res4.w * res4.w;
+    }
+    sum2 = ergo_sum32(sum2);
+
+    if (lane == 0)
+        ws[warp] = sum2;
+    __syncthreads();
+
+    if (warp == 0) {
+        float t = lane < 16u ? ws[lane] : 0.f;
+        t = ergo_sum32(t);
+        if (lane == 0)
+            s_inv = ERGO_RSQRT(t / (float)dim + eps);
+    }
+    __syncthreads();
+    float inv2 = s_inv;
+
+    iter = 0;
+    for (unsigned i4 = tid; i4 < dim4; i4 += 512u, iter++) {
+        float4 wn4 = ((const float4 *)w_next_norm)[i4];
+        float4 res4 = saved[iter];
+        float4 out4 = {
+            ergo_bf(res4.x * inv2 * wn4.x),
+            ergo_bf(res4.y * inv2 * wn4.y),
+            ergo_bf(res4.z * inv2 * wn4.z),
+            ergo_bf(res4.w * inv2 * wn4.w),
+        };
+        ((float4 *)norm_out)[i4] = out4;
     }
 }
 

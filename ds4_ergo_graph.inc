@@ -49,6 +49,7 @@ typedef struct {
     uint64_t age;
     int key;
     int32_t lru_prev, lru_next;
+    uint8_t slru_seg; /* 0 = probation, 1 = protected */
 } ergo_slot;
 /* A normal miss reads one pair. Layer prefill partitions contiguous pairs
  * between the same readers without another copy or another worker pool. */
@@ -60,7 +61,7 @@ typedef struct {
     uint64_t up_dst_off, down_dst_off;
     uint32_t pairs, index;
 } ergo_job;
-enum { ERGO_IO_WORKERS = 12 };
+enum { ERGO_IO_WORKERS = 16 };
 typedef struct {
     pthread_mutex_t lock;
     pthread_cond_t work, finished;
@@ -82,6 +83,7 @@ typedef struct ergo_session {
     ds4_gpu_tensor *routes, *map, *scores, *prob, *head;
     ds4_gpu_tensor *map_row_views[64];
     ds4_gpu_tensor *routes_row_views[64];
+    ds4_gpu_tensor *mid_row_views[DS4_ERGO_MULTI_MAX];
     ds4_gpu_tensor *route_exps;
     ds4_gpu_tensor *slot_up_slab, *slot_down_slab;
     ergo_io io;
@@ -91,7 +93,9 @@ typedef struct ergo_session {
     uint32_t planned_pin_layers, planned_pin_slots;
     uint64_t small_up, small_down;
     bool two_tier;
-    int32_t lru_head[2], lru_tail[2];
+    int32_t prob_head[2], prob_tail[2], prot_head[2], prot_tail[2];
+    uint32_t prot_count[2], prot_limit[2];
+    bool use_slru;
     bool failed, all_resident, disable_reuse_gating;
     float reuse_gating_alpha;
     uint64_t reserved;
@@ -808,6 +812,8 @@ static void ergo_session_free(ergo_session *s) {
         ds4_gpu_tensor_free(s->map_row_views[j]);
         ds4_gpu_tensor_free(s->routes_row_views[j]);
     }
+    for (unsigned j = 0; j < DS4_ERGO_MULTI_MAX; j++)
+        ds4_gpu_tensor_free(s->mid_row_views[j]);
     ds4_gpu_tensor *buffers[] = {s->rope,   s->state,  s->norm,     s->qkv,      s->q,        s->attn,
                                  s->branch, s->mid,    s->shared,   s->expert_x, s->expert_y, s->routes,
                                  s->map,    s->scores, s->prob,     s->route_exps, s->head};
@@ -858,12 +864,17 @@ static inline int ergo_slot_tier(const ergo_session *s, uint32_t slot_idx) {
 }
 
 static inline void ergo_lru_init(ergo_session *s) {
-    s->lru_head[0] = s->lru_tail[0] = -1;
-    s->lru_head[1] = s->lru_tail[1] = -1;
+    for (int t = 0; t < 2; t++) {
+        s->prob_head[t] = s->prob_tail[t] = -1;
+        s->prot_head[t] = s->prot_tail[t] = -1;
+        s->prot_count[t] = 0;
+        s->prot_limit[t] = 0;
+    }
     ergo_slot *slots = s->io.slots;
     for (uint32_t i = 0; i < s->nslots; i++) {
         slots[i].lru_prev = -1;
         slots[i].lru_next = -1;
+        slots[i].slru_seg = 0;
     }
     if (s->all_resident)
         return;
@@ -873,46 +884,108 @@ static inline void ergo_lru_init(ergo_session *s) {
         uint32_t hi = s->two_tier ? (t == 0 ? s->tier0_end : s->tier1_end) : s->nslots;
         if (lo >= hi)
             continue;
-        s->lru_head[t] = (int32_t)lo;
-        s->lru_tail[t] = (int32_t)(hi - 1);
+        s->prot_limit[t] = s->use_slru ? (((hi - lo) * 3u) / 4u) : 0u;
+        s->prob_head[t] = (int32_t)lo;
+        s->prob_tail[t] = (int32_t)(hi - 1);
         for (uint32_t i = lo; i < hi; i++) {
+            slots[i].slru_seg = 0;
             slots[i].lru_prev = (i == lo) ? -1 : (int32_t)(i - 1);
             slots[i].lru_next = (i + 1 == hi) ? -1 : (int32_t)(i + 1);
         }
     }
 }
 
-static inline void ergo_lru_touch(ergo_session *s, uint32_t slot_idx) {
-    int t = ergo_slot_tier(s, slot_idx);
-    if (t < 0)
-        return;
-    int32_t idx = (int32_t)slot_idx;
-    if (s->lru_head[t] == idx)
-        return;
+static inline void ergo_slru_unlink(ergo_session *s, int t, int32_t idx) {
     ergo_slot *slots = s->io.slots;
+    int32_t *head = slots[idx].slru_seg ? &s->prot_head[t] : &s->prob_head[t];
+    int32_t *tail = slots[idx].slru_seg ? &s->prot_tail[t] : &s->prob_tail[t];
     int32_t prev = slots[idx].lru_prev;
     int32_t next = slots[idx].lru_next;
     if (prev >= 0)
         slots[prev].lru_next = next;
+    else if (*head == idx)
+        *head = next;
     if (next >= 0)
         slots[next].lru_prev = prev;
-    else
-        s->lru_tail[t] = prev;
-    int32_t old_head = s->lru_head[t];
+    else if (*tail == idx)
+        *tail = prev;
+    slots[idx].lru_prev = -1;
+    slots[idx].lru_next = -1;
+    if (slots[idx].slru_seg) {
+        if (s->prot_count[t] > 0)
+            s->prot_count[t]--;
+        slots[idx].slru_seg = 0;
+    }
+}
+
+static inline void ergo_slru_push_head(ergo_session *s, int t, int32_t idx, uint8_t seg) {
+    ergo_slot *slots = s->io.slots;
+    int32_t *head = seg ? &s->prot_head[t] : &s->prob_head[t];
+    int32_t *tail = seg ? &s->prot_tail[t] : &s->prob_tail[t];
+    int32_t old_head = *head;
+    slots[idx].slru_seg = seg;
     slots[idx].lru_prev = -1;
     slots[idx].lru_next = old_head;
     if (old_head >= 0)
         slots[old_head].lru_prev = idx;
     else
-        s->lru_tail[t] = idx;
-    s->lru_head[t] = idx;
+        *tail = idx;
+    *head = idx;
+    if (seg)
+        s->prot_count[t]++;
+}
+
+static inline void ergo_cache_on_miss_insert(ergo_session *s, uint32_t slot_idx) {
+    int t = ergo_slot_tier(s, slot_idx);
+    if (t < 0)
+        return;
+    int32_t idx = (int32_t)slot_idx;
+    if (s->prob_head[t] == idx && s->io.slots[idx].slru_seg == 0)
+        return;
+    ergo_slru_unlink(s, t, idx);
+    ergo_slru_push_head(s, t, idx, 0);
+}
+
+static inline void ergo_cache_on_hit(ergo_session *s, uint32_t slot_idx) {
+    int t = ergo_slot_tier(s, slot_idx);
+    if (t < 0)
+        return;
+    int32_t idx = (int32_t)slot_idx;
+    ergo_slot *slots = s->io.slots;
+    if (s->prot_limit[t] == 0) {
+        if (s->prob_head[t] != idx) {
+            ergo_slru_unlink(s, t, idx);
+            ergo_slru_push_head(s, t, idx, 0);
+        }
+        return;
+    }
+    if (slots[idx].slru_seg == 0) {
+        ergo_slru_unlink(s, t, idx);
+        ergo_slru_push_head(s, t, idx, 1);
+        if (s->prot_count[t] > s->prot_limit[t]) {
+            int32_t demote = s->prot_tail[t];
+            if (demote >= 0) {
+                ergo_slru_unlink(s, t, demote);
+                ergo_slru_push_head(s, t, demote, 0);
+            }
+        }
+    } else if (s->prot_head[t] != idx) {
+        ergo_slru_unlink(s, t, idx);
+        ergo_slru_push_head(s, t, idx, 1);
+    }
 }
 
 static inline int32_t ergo_lru_evict_candidate(const ergo_session *s, int tier, uint64_t min_age_excl) {
     if (tier < 0 || tier > 1)
         return -1;
     const ergo_slot *slots = s->io.slots;
-    int32_t idx = s->lru_tail[tier];
+    int32_t idx = s->prob_tail[tier];
+    while (idx >= 0) {
+        if (slots[idx].age < min_age_excl)
+            return idx;
+        idx = slots[idx].lru_prev;
+    }
+    idx = s->prot_tail[tier];
     while (idx >= 0) {
         if (slots[idx].age < min_age_excl)
             return idx;
@@ -1040,6 +1113,8 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
     s->ctx = ctx;
     s->reuse_gating_alpha = e->reuse_gating_alpha;
     s->disable_reuse_gating = false;
+    const char *cache_policy = getenv("DS4_ERGO_CACHE_POLICY");
+    s->use_slru = !(cache_policy && strcmp(cache_policy, "lru") == 0);
     ergo_io *io = &s->io;
     pthread_mutex_init(&io->lock, NULL);
     pthread_cond_init(&io->work, NULL);
@@ -1200,8 +1275,9 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
             uint64_t min_tier = (uint64_t)DS4_N_EXPERT_USED * 4;
             if (n_small_layers > 0 && n_large_layers > 0 && small_per < large_per &&
                 rem_bytes >= min_tier * small_per + min_tier * large_per) {
-                double w1 = (1.25 * (double)n_large_layers) /
-                            ((double)n_small_layers + 1.25 * (double)n_large_layers);
+                double small_w = (double)total_small_experts * (double)small_per;
+                double large_w = (double)total_large_experts * (double)large_per;
+                double w1 = large_w / (small_w + large_w);
                 tier1_slots = (uint64_t)((double)rem_bytes * w1) / large_per;
                 if (tier1_slots < min_tier)
                     tier1_slots = min_tier;
@@ -1319,6 +1395,13 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
         if (!(s->routes_row_views[i] = ds4_gpu_tensor_view(s->routes, (uint64_t)i * d * sizeof(float),
                                                            (uint64_t)d * sizeof(float))))
             return false;
+    }
+    if (s->batch >= DS4_ERGO_MULTI_MAX) {
+        for (uint32_t i = 0; i < DS4_ERGO_MULTI_MAX; i++) {
+            if (!(s->mid_row_views[i] = ds4_gpu_tensor_view(s->mid, (uint64_t)i * DS4_N_FF_EXP * sizeof(float),
+                                                            (uint64_t)DS4_N_FF_EXP * sizeof(float))))
+                return false;
+        }
     }
     if (io->use_device) {
         uint64_t up_slab_bytes = 0, down_slab_bytes = 0;
@@ -1529,7 +1612,7 @@ static bool ergo_reserve(ergo_session *s, ergo_layer *l, unsigned layer, const u
         if (hit[j]) {
             io->slots[slots[j]].age = s->epoch;
             if (!s->banks[0].up)
-                ergo_lru_touch(s, (uint32_t)slots[j]);
+                ergo_cache_on_hit(s, (uint32_t)slots[j]);
             s->hits++;
         }
     }
@@ -1569,7 +1652,7 @@ static bool ergo_reserve(ergo_session *s, ergo_layer *l, unsigned layer, const u
             slot->key = (int)key;
             slot->age = s->epoch;
             if (!s->all_resident && !s->banks[0].up)
-                ergo_lru_touch(s, best);
+                ergo_cache_on_miss_insert(s, best);
             io->jobs[missing++] =
                 (ergo_job){.up_off = l->up->abs_offset + (uint64_t)experts[j] * l->up_bytes,
                            .down_off = l->down->abs_offset + (uint64_t)experts[j] * l->down_bytes,
@@ -1588,10 +1671,10 @@ static bool ergo_reserve(ergo_session *s, ergo_layer *l, unsigned layer, const u
             s->misses++;
             s->read_bytes += l->up_bytes + l->down_bytes;
         }
-    if (io->use_device && missing > 0 && missing <= 6 && !s->all_resident) {
-        ergo_job base_jobs[6];
+    if (io->use_device && missing > 0 && missing <= 8 && !s->all_resident) {
+        ergo_job base_jobs[8];
         memcpy(base_jobs, io->jobs, missing * sizeof(base_jobs[0]));
-        unsigned slices_per_mat = missing <= 3 ? 2 : 1;
+        unsigned slices_per_mat = missing == 1 ? 4u : missing == 2 ? 3u : missing == 3 ? 2u : 1u;
         unsigned job_count = 0;
         for (unsigned m = 0; m < missing; m++) {
             const ergo_job *bj = &base_jobs[m];
@@ -1603,31 +1686,30 @@ static bool ergo_reserve(ergo_session *s, ergo_layer *l, unsigned layer, const u
                 uint64_t sz = sizes[mat];
                 uint64_t off = offs[mat];
                 ds4_gpu_tensor *t = tensors[mat];
-                if (slices_per_mat == 2 && sz >= 8192) {
-                    uint64_t half = ((sz / 2) + 4095ull) & ~4095ull;
-                    if (half >= sz)
-                        half = sz / 2;
-                    io->jobs[job_count++] = (ergo_job){.up_off = off,
-                                                       .up_bytes = half,
+                unsigned n_slices =
+                    (slices_per_mat > 1 && sz >= (uint64_t)slices_per_mat * 4096ull) ? slices_per_mat : 1u;
+                uint64_t pos = 0;
+                for (unsigned sl = 0; sl < n_slices; sl++) {
+                    uint64_t len;
+                    if (sl + 1 == n_slices) {
+                        len = sz - pos;
+                    } else {
+                        uint64_t target = ((sz - pos) / (n_slices - sl) + 4095ull) & ~4095ull;
+                        uint64_t min_rem = (uint64_t)(n_slices - sl - 1) * 4096ull;
+                        if (target > sz - pos - min_rem)
+                            target = (sz - pos - min_rem) & ~4095ull;
+                        if (target < 4096ull)
+                            target = 4096ull;
+                        len = target;
+                    }
+                    io->jobs[job_count++] = (ergo_job){.up_off = off + pos,
+                                                       .up_bytes = len,
                                                        .up_tensor = t,
-                                                       .up_dst_off = 0,
+                                                       .up_dst_off = pos,
                                                        .pairs = 1,
                                                        .index = bj->index};
-                    io->jobs[job_count++] = (ergo_job){.up_off = off + half,
-                                                       .up_bytes = sz - half,
-                                                       .up_tensor = t,
-                                                       .up_dst_off = half,
-                                                       .pairs = 1,
-                                                       .index = bj->index};
-                    sub += 2;
-                } else {
-                    io->jobs[job_count++] = (ergo_job){.up_off = off,
-                                                       .up_bytes = sz,
-                                                       .up_tensor = t,
-                                                       .up_dst_off = 0,
-                                                       .pairs = 1,
-                                                       .index = bj->index};
-                    sub += 1;
+                    pos += len;
+                    sub++;
                 }
             }
             io->miss_rem[bj->index] = sub;
@@ -1934,7 +2016,7 @@ static void ergo_start_prefetch(ergo_session *s, unsigned next_layer) {
         slot->key = -1;
         slot->age = s->epoch;
         if (!s->banks[0].up)
-            ergo_lru_touch(s, (uint32_t)best);
+            ergo_cache_on_miss_insert(s, (uint32_t)best);
         io->jobs[m] = (ergo_job){.up_off = next_l->up->abs_offset + (uint64_t)e * next_l->up_bytes,
                                  .down_off = next_l->down->abs_offset + (uint64_t)e * next_l->down_bytes,
                                  .up_bytes = next_l->up_bytes,
@@ -1962,7 +2044,9 @@ static void ergo_start_prefetch(ergo_session *s, unsigned next_layer) {
 /* Scatter each result to the original token and top-k slot. This preserves
  * reduction order when cached experts run ahead of outstanding disk reads. */
 static bool ergo_moe(ergo_session *s, unsigned layer, unsigned b, bool staged, bool prefetch,
-                     bool shared_done) {
+                     bool shared_done, const ds4_gpu_tensor *next_an, bool *fused_out) {
+    if (fused_out)
+        *fused_out = false;
     ergo_layer *l = s->m->layers + layer;
     unsigned n = l->n_experts, d = DS4_N_EMBD;
     uint32_t offsets[1025], experts[1024], ne = 0;
@@ -2034,13 +2118,57 @@ static bool ergo_moe(ergo_session *s, unsigned layer, unsigned b, bool staged, b
             return false;
         if (base == 0 && !shared_done && !ergo_shared(s, l, b, s->m->shared, true))
             return false;
-        for (unsigned j = 0; j < count; j++)
-            if (hit[j]) {
+        bool did_multi = false;
+#if !defined(__APPLE__)
+        const char *no_multi_env = getenv("DS4_ERGO_NO_MULTI");
+        bool allow_multi = !(no_multi_env && no_multi_env[0] != '\0' && strcmp(no_multi_env, "0") != 0);
+        if (allow_multi && batch_route && !staged && b == 1 && s->mid_row_views[0] != NULL) {
+            ds4_gpu_tensor *up_outs[DS4_ERGO_MULTI_MAX], *dn_outs[DS4_ERGO_MULTI_MAX];
+            const ds4_gpu_tensor *up_ws[DS4_ERGO_MULTI_MAX], *up_ins[DS4_ERGO_MULTI_MAX];
+            const ds4_gpu_tensor *dn_ws[DS4_ERGO_MULTI_MAX], *dn_ins[DS4_ERGO_MULTI_MAX];
+            uint32_t n_hit = 0;
+            bool all_fast = true;
+            for (unsigned j = 0; j < count; j++) {
+                if (!hit[j])
+                    continue;
                 unsigned e = experts[base + j];
-                if (!ergo_expert(s, l, e, (unsigned)slots[j], offsets[e], offsets[e + 1] - offsets[e],
-                                 batch_route))
-                    return false;
+                unsigned first = offsets[e];
+                unsigned rows = offsets[e + 1] - first;
+                unsigned route_slot = first < 64u ? (unsigned)s->map_host[2u * first + 1] : 64u;
+                if (rows == 1u && first < 64u && s->map_host[2u * first] == 0 && route_slot < 64u &&
+                    s->routes_row_views[route_slot] != NULL && n_hit < DS4_ERGO_MULTI_MAX) {
+                    const ergo_slot *weights = s->io.slots + (unsigned)slots[j];
+                    up_outs[n_hit] = s->mid_row_views[n_hit];
+                    up_ws[n_hit] = weights->up;
+                    up_ins[n_hit] = s->norm;
+                    dn_outs[n_hit] = s->routes_row_views[route_slot];
+                    dn_ws[n_hit] = weights->down;
+                    dn_ins[n_hit] = s->mid_row_views[n_hit];
+                    n_hit++;
+                } else {
+                    all_fast = false;
+                    break;
+                }
             }
+            if (all_fast && n_hit >= 2) {
+                if (!ds4_gpu_ergo_project_multi_b1(up_outs, up_ws, up_ins, n_hit, l->up_type, d, DS4_N_FF_EXP, 1,
+                                                   1) ||
+                    !ds4_gpu_ergo_project_multi_b1(dn_outs, dn_ws, dn_ins, n_hit, l->down_type, DS4_N_FF_EXP, d,
+                                                   0, 0))
+                    return false;
+                did_multi = true;
+            }
+        }
+#endif
+        if (!did_multi) {
+            for (unsigned j = 0; j < count; j++)
+                if (hit[j]) {
+                    unsigned e = experts[base + j];
+                    if (!ergo_expert(s, l, e, (unsigned)slots[j], offsets[e], offsets[e + 1] - offsets[e],
+                                     batch_route))
+                        return false;
+                }
+        }
         if (!ergo_submit())
             return false;
         ergo_io *io = &s->io;
@@ -2064,9 +2192,21 @@ static bool ergo_moe(ergo_session *s, unsigned layer, unsigned b, bool staged, b
                                      DS4_N_EXPERT_USED, g_ds4_shape.rms_eps))
         return false;
 #endif
-    if (!ergo_rows(s, ERGO_SUM, b, d, s->branch, NULL, s->routes, NULL, s->shared, NULL, 0,
-                   DS4_N_EXPERT_USED))
+    bool fused = false;
+#if !defined(__APPLE__)
+    if (b == 1 && next_an != NULL &&
+        ds4_gpu_ergo_sum_mix_norm_b1(s->state, s->norm, s->routes, s->shared, l->w[E_FP], l->w[E_FR], next_an,
+                                     d, DS4_N_EXPERT_USED, g_ds4_shape.rms_eps)) {
+        fused = true;
+    }
+#else
+    (void)next_an;
+#endif
+    if (!fused && !ergo_rows(s, ERGO_SUM, b, d, s->branch, NULL, s->routes, NULL, s->shared, NULL, 0,
+                             DS4_N_EXPERT_USED))
         return false;
+    if (fused_out)
+        *fused_out = fused;
     if (prefetch)
         ergo_start_prefetch(s, layer + 1);
     return true;
@@ -2210,6 +2350,7 @@ static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsig
             !ds4_gpu_ergo_mix_norm(s->state, s->norm, s->branch, l->w[E_AP], l->w[E_AR], l->w[E_FN], d, b,
                                    g_ds4_shape.rms_eps))
             goto done;
+        bool fused_tail = false;
         if (il < g_ds4_shape.n_leading_dense) {
             if (!ergo_shared(s, l, b, g_ds4_shape.n_ff_dense, false))
                 goto done;
@@ -2235,10 +2376,17 @@ static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsig
                     goto done;
 #endif
             }
-            if (!ergo_moe(s, il, b, staged, prefetch, shared_done))
+            const ds4_gpu_tensor *next_an = NULL;
+            if (il + 1 < DS4_N_LAYER)
+                next_an = s->m->layers[il + 1].w[E_AN];
+            else if (logits && b == 1)
+                next_an = s->m->norm;
+            if (!ergo_moe(s, il, b, staged, prefetch, shared_done, next_an, &fused_tail))
                 goto done;
         }
-        if (il + 1 < DS4_N_LAYER) {
+        if (fused_tail) {
+            norm_ready = true;
+        } else if (il + 1 < DS4_N_LAYER) {
             if (!ds4_gpu_ergo_mix_norm(s->state, s->norm, s->branch, l->w[E_FP], l->w[E_FR],
                                        s->m->layers[il + 1].w[E_AN], d, b, g_ds4_shape.rms_eps))
                 goto done;

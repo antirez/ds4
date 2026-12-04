@@ -327,6 +327,72 @@ int ds4_gpu_ergo_project_relu2(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight
     return ds4_gpu_ergo_rows(&args, out, NULL, out, NULL, NULL, NULL);
 }
 
+#ifndef __OBJC__
+template <bool RELU2>
+static inline int ergo_launch_multi_b1(ergo_multi_b1_ptrs ptrs, uint32_t count, uint32_t type,
+                                       uint32_t width, uint32_t rows, uint32_t stride) {
+    if (rows >= 8192 && (rows & 3u) == 0) {
+        dim3 grid((unsigned)(((uint64_t)rows + 31u) / 32u), count);
+        if (type == 8)
+            kernel_ergo_project_multi_b1_4r<8, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+        else if (type == 10)
+            kernel_ergo_project_multi_b1_4r<10, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+        else if (type == 12)
+            kernel_ergo_project_multi_b1_4r<12, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+        else
+            kernel_ergo_project_multi_b1_4r<16, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+    } else {
+        dim3 grid((unsigned)(((uint64_t)rows + 7u) / 8u), count);
+        if (type == 8)
+            kernel_ergo_project_multi_b1_1r<8, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+        else if (type == 10)
+            kernel_ergo_project_multi_b1_1r<10, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+        else if (type == 12)
+            kernel_ergo_project_multi_b1_1r<12, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+        else
+            kernel_ergo_project_multi_b1_1r<16, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+    }
+#ifdef __HIPCC__
+    return hipGetLastError() == hipSuccess;
+#else
+    return cudaGetLastError() == cudaSuccess;
+#endif
+}
+#endif
+
+int ds4_gpu_ergo_project_multi_b1(ds4_gpu_tensor *const *outs, const ds4_gpu_tensor *const *weights,
+                                  const ds4_gpu_tensor *const *inputs, uint32_t count,
+                                  uint32_t type, uint32_t width, uint32_t rows, int relu2,
+                                  int shared_input) {
+    if (!outs || !weights || !inputs || !count)
+        return 0;
+#ifndef __OBJC__
+    if (count <= DS4_ERGO_MULTI_MAX && (type == 8 || type == 10 || type == 12 || type == 16)) {
+        ergo_multi_b1_ptrs ptrs = {};
+        uint32_t stride = 0;
+        for (uint32_t i = 0; i < count; i++) {
+            const ds4_gpu_tensor *inp = inputs[shared_input ? 0 : i];
+            if (!outs[i] || !weights[i] || !inp ||
+                !ergo_project_validate(outs[i], weights[i], inp, type, width, rows, 1, &stride))
+                return 0;
+            ptrs.out[i] = (float *)outs[i]->ptr;
+            ptrs.w[i] = (const unsigned char *)weights[i]->ptr;
+            ptrs.x[i] = (const float *)inp->ptr;
+        }
+        return relu2 ? ergo_launch_multi_b1<true>(ptrs, count, type, width, rows, stride)
+                     : ergo_launch_multi_b1<false>(ptrs, count, type, width, rows, stride);
+    }
+#endif
+    for (uint32_t i = 0; i < count; i++) {
+        const ds4_gpu_tensor *inp = inputs[shared_input ? 0 : i];
+        int ok = relu2 ? ds4_gpu_ergo_project_relu2(outs[i], weights[i], inp, type, width, rows, 1)
+                       : ds4_gpu_ergo_project(outs[i], weights[i], inp, type, width, rows, 1);
+        if (!ok)
+            return 0;
+    }
+    return 1;
+}
+
 int ds4_gpu_ergo_mix_norm(ds4_gpu_tensor *state, ds4_gpu_tensor *norm_out, const ds4_gpu_tensor *branch,
                           const ds4_gpu_tensor *w_post, const ds4_gpu_tensor *w_res,
                           const ds4_gpu_tensor *w_next_norm, uint32_t dim, uint32_t rows, float eps) {
@@ -378,6 +444,31 @@ int ds4_gpu_ergo_route_batch_b1(ds4_gpu_tensor *routes, const ds4_gpu_tensor *w_
     return cudaGetLastError() == cudaSuccess;
 #endif
 #endif
+}
+
+int ds4_gpu_ergo_sum_mix_norm_b1(ds4_gpu_tensor *state, ds4_gpu_tensor *norm_out,
+                                 const ds4_gpu_tensor *routes, const ds4_gpu_tensor *shared,
+                                 const ds4_gpu_tensor *w_post, const ds4_gpu_tensor *w_res,
+                                 const ds4_gpu_tensor *w_next_norm, uint32_t dim, uint32_t used,
+                                 float eps) {
+    if (!state || !norm_out || !routes || !shared || !w_post || !w_res || !w_next_norm || !dim)
+        return 0;
+#ifndef __OBJC__
+    if ((dim & 3u) == 0u && dim <= 8192u && used >= 1u && used <= 16u) {
+        kernel_ergo_sum_mix_norm_b1<<<1, 512>>>(
+            (float *)state->ptr, (float *)norm_out->ptr, (const float *)routes->ptr,
+            (const float *)shared->ptr, (const float *)w_post->ptr, (const float *)w_res->ptr,
+            (const float *)w_next_norm->ptr, dim, used, eps);
+#ifdef __HIPCC__
+        return hipGetLastError() == hipSuccess;
+#else
+        return cudaGetLastError() == cudaSuccess;
+#endif
+    }
+#endif
+    (void)used;
+    (void)eps;
+    return 0;
 }
 
 #if !defined(__OBJC__) && !defined(__HIPCC__)
