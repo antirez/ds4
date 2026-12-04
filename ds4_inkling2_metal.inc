@@ -433,7 +433,9 @@ int ds4_gpu_ik_moe_gu(ds4_gpu_ik_ref ac, ds4_gpu_ik_w w, ds4_gpu_ik_w gscale, ds
                       ds4_gpu_ik_ref counts, uint32_t n) {
     const bool direct = !counts.t;
     if (direct && (!ikm_shape.small || n != 1)) return 0;
-    const char *name = ikm_kname("gu", w.type);
+    const char *name = direct && w.type == 13u && !ikm_exact() &&
+        !ds4_inkling2_env_flag("DS4_INKLING2_Q5K_GATE_GENERIC")
+        ? "kernel_ik_moe_gu1_q5_k" : ikm_kname("gu", w.type);
     if (!name) return 0;
     const uint32_t rb = ikm_row_bytes(w.type, ikm_shape.width);
     struct { uint32_t in_dim, out_rows, n_tokens, row_bytes; uint64_t expert_bytes; uint32_t list_cap, has_scale; } args =

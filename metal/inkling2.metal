@@ -710,6 +710,55 @@ kernel void kernel_ik_moe_gu1_nvfp4(constant ikm_moe_args &a [[buffer(0)]],
     }
 }
 
+/* Q5_K uses the same lane and FMA order as the grouped kernel. A single
+ * decoded token needs just one accumulator for each gate and up row. */
+static inline float ikm_q5_k_accumulate(device const uchar *row, uint unit,
+                                        device const float4 *x, float sum) {
+    float weights[ikm_w_q5_k::UE];
+    ikm_w_q5_k::load_at(row, unit, weights);
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < ikm_w_q5_k::UE / 4u; i++) {
+        const float4 v = x[i];
+        sum = fma(weights[4u * i], v.x, sum);
+        sum = fma(weights[4u * i + 1u], v.y, sum);
+        sum = fma(weights[4u * i + 2u], v.z, sum);
+        sum = fma(weights[4u * i + 3u], v.w, sum);
+    }
+    return sum;
+}
+
+kernel void kernel_ik_moe_gu1_q5_k(constant ikm_moe_args &a [[buffer(0)]],
+                                  device const uchar *weights [[buffer(1)]],
+                                  device const float *h [[buffer(2)]],
+                                  device const int *picks [[buffer(3)]],
+                                  device const float *scales [[buffer(5)]],
+                                  device float *ac [[buffer(6)]],
+                                  uint3 tg [[threadgroup_position_in_grid]],
+                                  uint sg [[simdgroup_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+    const uint expert = (uint)picks[tg.y];
+    const uint j0 = (tg.x * IKM_NSG + sg) * IKM_NR;
+    device const uchar *gate = weights + (ulong)expert * a.expert_bytes + (ulong)j0 * a.row_bytes;
+    device const uchar *up = gate + (ulong)IKM_FF * a.row_bytes;
+    float2 g = 0.0f, u = 0.0f;
+    for (uint unit = lane; unit < IKM_E / ikm_w_q5_k::UE; unit += 32u) {
+        device const float4 *x = (device const float4 *)(h + unit * ikm_w_q5_k::UE);
+        g.x = ikm_q5_k_accumulate(gate, unit, x, g.x);
+        g.y = ikm_q5_k_accumulate(gate + a.row_bytes, unit, x, g.y);
+        u.x = ikm_q5_k_accumulate(up, unit, x, u.x);
+        u.y = ikm_q5_k_accumulate(up + a.row_bytes, unit, x, u.y);
+    }
+    const float sc = a.has_scale ? scales[expert] : 1.0f;
+    for (uint r = 0; r < 2u; r++) {
+        const float gate_value = simd_sum(g[r]) * sc;
+        const float up_value = simd_sum(u[r]) * sc;
+        if (lane == 0)
+            ac[(ulong)tg.y * IKM_FF + j0 + r] =
+                4.0f * precise::tanh(gate_value / 4.0f) * ikm_sigmoid(gate_value) *
+                (25.0f * precise::tanh(up_value / 25.0f));
+    }
+}
+
 /* down + combine: one threadgroup = eight simdgroups (one per pick slot) x two output rows; the rows' partial sums of the
  * eight experts are combined in slot order: out[i] = sum_k wts[k] * down_scale[picks[k]] * dot_k(i). */
 kernel void kernel_ik_moe_dc1_nvfp4(constant ikm_moe_args &a [[buffer(0)]],

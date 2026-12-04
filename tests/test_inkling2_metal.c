@@ -168,6 +168,75 @@ static void test_missing_inkling_source(const char *self) {
     }
 }
 
+/* Keep the page-aligned weight fixture alive until the Metal views are released. */
+static void *test_q5_k_gate1(void) {
+    enum { E = 4608, FF = 2304, EXPERTS = 2, TOP_K = 8, BLOCK_BYTES = 176 };
+    const size_t bytes = (size_t)EXPERTS * 2u * FF * (E / 256u) * BLOCK_BYTES;
+    const size_t page = (size_t)getpagesize();
+    const size_t map_bytes = (bytes + EXPERTS * sizeof(float) + page - 1u) & ~(page - 1u);
+    unsigned char *map = NULL;
+    if (posix_memalign((void **)&map, page, map_bytes) != 0) {
+        CHECK(0, "Q5_K gate weight allocation");
+        return NULL;
+    }
+    uint32_t seed = 19;
+    for (size_t off = 0; off < bytes; off += BLOCK_BYTES) {
+        const uint16_t scale = 0x1e00, minimum = 0x1900;
+        memcpy(map + off, &scale, sizeof(scale));
+        memcpy(map + off + 2u, &minimum, sizeof(minimum));
+        for (size_t j = 4; j < BLOCK_BYTES; j++) {
+            seed = seed * 1664525u + 1013904223u;
+            map[off + j] = seed >> 24;
+        }
+    }
+    const float scales[] = {0.75f, 1.25f};
+    memcpy(map + bytes, scales, sizeof(scales));
+    ds4_gpu_ik_shape(true, E, 48, 384, FF);
+    if (!ds4_gpu_set_model_map_range(map, map_bytes, 0, map_bytes, bytes)) {
+        CHECK(0, "register Q5_K gate fixture");
+        return map;
+    }
+    const ds4_gpu_ik_w w = { map, map_bytes, 0, bytes, 13u, 0 };
+    const ds4_gpu_ik_w gscale = { map, map_bytes, bytes, sizeof(scales), 0, 0 };
+    const ds4_gpu_ik_w no_scale = {0};
+    float x[E];
+    int32_t picks[TOP_K];
+    for (size_t i = 0; i < E; i++) x[i] = ((int)(i % 31u) - 15) / 16.0f;
+    for (size_t i = 0; i < TOP_K; i++) picks[i] = i & 1u;
+    const size_t out_bytes = TOP_K * FF * sizeof(float);
+    ds4_gpu_tensor *input_data = ds4_gpu_tensor_alloc(sizeof(x));
+    ds4_gpu_tensor *route_data = ds4_gpu_tensor_alloc(sizeof(picks));
+    const ds4_gpu_ik_ref input = {input_data, 0}, route = {route_data, 0};
+    ds4_gpu_tensor *base = ds4_gpu_tensor_alloc(out_bytes);
+    ds4_gpu_tensor *fast = ds4_gpu_tensor_alloc(out_bytes);
+    const ds4_gpu_ik_ref none = {0};
+    if (input_data && route_data && base && fast &&
+        ds4_gpu_tensor_write(input_data, 0, x, sizeof(x)) &&
+        ds4_gpu_tensor_write(route_data, 0, picks, sizeof(picks))) {
+        for (int scaled = 0; scaled < 2; scaled++) {
+            const ds4_gpu_ik_w scale = scaled ? gscale : no_scale;
+            setenv("DS4_INKLING2_Q5K_GATE_GENERIC", "1", 1);
+            const int generic = ds4_gpu_ik_moe_gu((ds4_gpu_ik_ref){base, 0},
+                                                w, scale, input, route, none, 1);
+            unsetenv("DS4_INKLING2_Q5K_GATE_GENERIC");
+            const int specialized = ds4_gpu_ik_moe_gu((ds4_gpu_ik_ref){fast, 0},
+                                                    w, scale, input, route, none, 1);
+            CHECK(generic && specialized, "decode Q5_K gate dispatch, scaled=%d", scaled);
+            if (generic && specialized) {
+                CHECK(memcmp(ds4_gpu_tensor_contents(base), ds4_gpu_tensor_contents(fast), out_bytes) == 0,
+                      "decode Q5_K gate/up activations differ, scaled=%d", scaled);
+            }
+        }
+    } else {
+        CHECK(0, "Q5_K gate tensor initialization");
+    }
+    ds4_gpu_tensor_free(input_data);
+    ds4_gpu_tensor_free(route_data);
+    ds4_gpu_tensor_free(base);
+    ds4_gpu_tensor_free(fast);
+    return map;
+}
+
 int main(int argc, char **argv) {
     (void)argc;
     if (getenv("IK_TEST_NOSRC")) return child_without_inkling_source();
@@ -176,7 +245,9 @@ int main(int argc, char **argv) {
     test_router_nan();
     test_kv_store_nan();
     test_attn_split_matches_plain();
+    void *q5_k_fixture = test_q5_k_gate1();
     ds4_gpu_cleanup();
+    free(q5_k_fixture);
     if (g_fail) { fprintf(stderr, "inkling2 metal tests: %d failure(s)\n", g_fail); return 1; }
     puts("inkling2 metal tests: ok");
     return 0;
