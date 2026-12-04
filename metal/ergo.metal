@@ -1027,6 +1027,154 @@ static __global__ void kernel_ergo_attn_reduce(ds4_ergo_args p, float *out,
     for (unsigned i = lane; i < d; i += 32)
         out[(size_t)h * d + i] = ergo_bf(acc[i / 32] / gdenom);
 }
+
+static __global__ void kernel_ergo_attn_split_gqa(ds4_ergo_args p, float *scratch,
+                                                  const float *kv, const float *q_in,
+                                                  unsigned splits) {
+    unsigned kh = blockIdx.x, s = blockIdx.y;
+    unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    unsigned group = p.heads / p.kv_heads;
+    unsigned h = kh * group + warp;
+    unsigned d = p.head_dim, pos = p.pos;
+    unsigned first = p.window && pos + 1u > p.window ? pos + 1u - p.window : 0u;
+    unsigned total_len = pos + 1u - first;
+    unsigned j0 = first + (unsigned)((uint64_t)total_len * s / splits);
+    unsigned j1 = first + (unsigned)((uint64_t)total_len * (s + 1u) / splits);
+    size_t qoff = (size_t)h * d, span = (size_t)p.cap * p.kv_heads * d;
+    float inv_sqrt_d = ERGO_RSQRT((float)d);
+    float acc[4] = {0.f, 0.f, 0.f, 0.f}, q[4] = {0.f, 0.f, 0.f, 0.f};
+    float denom = 0.f, maximum = -1.e30f;
+    for (unsigned i = lane; i < d; i += 32)
+        q[i / 32] = q_in[qoff + i];
+
+    __shared__ float sk[4][128], sv[4][128];
+    unsigned nthreads = group * 32u;
+    for (unsigned jb = j0; jb < j1; jb += 4u) {
+        unsigned cnt = (j1 - jb < 4u) ? (j1 - jb) : 4u;
+        unsigned total_elems = cnt * d;
+        for (unsigned idx = threadIdx.x; idx < total_elems; idx += nthreads) {
+            unsigned t = idx / d;
+            unsigned i = idx % d;
+            size_t k = ((size_t)((jb + t) % p.cap) * p.kv_heads + kh) * d;
+            sk[t][i] = kv[k + i];
+            sv[t][i] = kv[span + k + i];
+        }
+        __syncthreads();
+        for (unsigned t = 0; t < cnt; t++) {
+            float dot = 0.f;
+            for (unsigned i = lane; i < d; i += 32)
+                dot += q[i / 32] * sk[t][i];
+            float score = ERGO_REDUCE(dot) * inv_sqrt_d;
+            float next = fmaxf(maximum, score), a = expf(maximum - next), b = expf(score - next);
+            denom = denom * a + b;
+            for (unsigned i = lane; i < d; i += 32)
+                acc[i / 32] = acc[i / 32] * a + b * sv[t][i];
+            maximum = next;
+        }
+        __syncthreads();
+    }
+
+    float *entry = scratch + ((size_t)h * splits + s) * 132u;
+    if (lane == 0) {
+        entry[0] = maximum;
+        entry[1] = denom;
+    }
+    for (unsigned i = lane; i < d; i += 32)
+        entry[2u + i] = acc[i / 32];
+}
+
+static __global__ void kernel_ergo_mix_norm_fast(float *state, float *norm_out,
+                                                 const float *branch, const float *w_post,
+                                                 const float *w_res, const float *w_next_norm,
+                                                 uint32_t dim, float eps) {
+    unsigned row = blockIdx.x, tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+    unsigned dim4 = dim >> 2;
+    size_t off4 = ((size_t)row * dim) >> 2;
+
+    float sum1 = 0.f;
+    for (unsigned i4 = tid; i4 < dim4; i4 += 512u) {
+        float4 a4 = ((const float4 *)branch)[off4 + i4];
+        a4.x = ergo_bf(a4.x);
+        a4.y = ergo_bf(a4.y);
+        a4.z = ergo_bf(a4.z);
+        a4.w = ergo_bf(a4.w);
+        sum1 += a4.x * a4.x + a4.y * a4.y + a4.z * a4.z + a4.w * a4.w;
+    }
+    sum1 = ergo_sum32(sum1);
+
+    __shared__ float ws[16];
+    if (lane == 0)
+        ws[warp] = sum1;
+    __syncthreads();
+
+    __shared__ float s_inv;
+    if (warp == 0) {
+        float t = lane < 16u ? ws[lane] : 0.f;
+        t = ergo_sum32(t);
+        if (lane == 0)
+            s_inv = ERGO_RSQRT(t / (float)dim + eps);
+    }
+    __syncthreads();
+    float inv1 = s_inv;
+
+    float4 saved[4];
+    float sum2 = 0.f;
+    unsigned iter = 0;
+    for (unsigned i4 = tid; i4 < dim4; i4 += 512u, iter++) {
+        float4 a4 = ((const float4 *)branch)[off4 + i4];
+        float4 wp4 = ((const float4 *)w_post)[i4];
+        float4 g4 = ((const float4 *)w_res)[i4];
+        float4 st4 = ((const float4 *)state)[off4 + i4];
+        a4.x = ergo_bf(a4.x);
+        a4.y = ergo_bf(a4.y);
+        a4.z = ergo_bf(a4.z);
+        a4.w = ergo_bf(a4.w);
+        float n0 = a4.x * inv1 * wp4.x;
+        float n1 = a4.y * inv1 * wp4.y;
+        float n2 = a4.z * inv1 * wp4.z;
+        float n3 = a4.w * inv1 * wp4.w;
+        float b0 = 1.f / (1.f + expf(-g4.x));
+        float b1 = 1.f / (1.f + expf(-g4.y));
+        float b2 = 1.f / (1.f + expf(-g4.z));
+        float b3 = 1.f / (1.f + expf(-g4.w));
+        float4 res4 = {
+            n0 * b0 + st4.x * sqrtf((1.f + b0) / (1.f + expf(g4.x))),
+            n1 * b1 + st4.y * sqrtf((1.f + b1) / (1.f + expf(g4.y))),
+            n2 * b2 + st4.z * sqrtf((1.f + b2) / (1.f + expf(g4.z))),
+            n3 * b3 + st4.w * sqrtf((1.f + b3) / (1.f + expf(g4.w))),
+        };
+        ((float4 *)state)[off4 + i4] = res4;
+        saved[iter] = res4;
+        sum2 += res4.x * res4.x + res4.y * res4.y + res4.z * res4.z + res4.w * res4.w;
+    }
+    sum2 = ergo_sum32(sum2);
+
+    if (lane == 0)
+        ws[warp] = sum2;
+    __syncthreads();
+
+    if (warp == 0) {
+        float t = lane < 16u ? ws[lane] : 0.f;
+        t = ergo_sum32(t);
+        if (lane == 0)
+            s_inv = ERGO_RSQRT(t / (float)dim + eps);
+    }
+    __syncthreads();
+    float inv2 = s_inv;
+
+    iter = 0;
+    for (unsigned i4 = tid; i4 < dim4; i4 += 512u, iter++) {
+        float4 wn4 = ((const float4 *)w_next_norm)[i4];
+        float4 res4 = saved[iter];
+        float4 out4 = {
+            ergo_bf(res4.x * inv2 * wn4.x),
+            ergo_bf(res4.y * inv2 * wn4.y),
+            ergo_bf(res4.z * inv2 * wn4.z),
+            ergo_bf(res4.w * inv2 * wn4.w),
+        };
+        ((float4 *)norm_out)[off4 + i4] = out4;
+    }
+}
 #endif
 #undef ERGO_PTR
 #undef ERGO_FN

@@ -36,6 +36,11 @@ typedef struct {
 int ds4_gpu_ergo_rows(const ds4_ergo_args *args, ds4_gpu_tensor *out, ds4_gpu_tensor *aux,
                       const ds4_gpu_tensor *x, const ds4_gpu_tensor *w, const ds4_gpu_tensor *v,
                       const ds4_gpu_tensor *map);
+int ds4_gpu_ergo_mix_norm(ds4_gpu_tensor *state, ds4_gpu_tensor *norm_out, const ds4_gpu_tensor *branch,
+                          const ds4_gpu_tensor *w_post, const ds4_gpu_tensor *w_res,
+                          const ds4_gpu_tensor *w_next_norm, uint32_t dim, uint32_t rows, float eps);
+int ds4_gpu_ergo_read_async(const ds4_gpu_tensor *src, uint64_t offset, void *dst, uint64_t bytes);
+int ds4_gpu_ergo_read_sync(void);
 
 typedef struct ds4_ergo_uploader ds4_ergo_uploader;
 ds4_ergo_uploader *ds4_gpu_ergo_uploader_create(int device, uint64_t staging_bytes);
