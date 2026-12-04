@@ -1575,7 +1575,21 @@ kernel void kernel_ik_attn(constant ikm_attn_args &a [[buffer(0)]],
  * key range and writes (m, den, acc[128]); split 0 also carries the virtual key (logit 0, value 0).  kernel_ik_attn_reduce merges
  * the splits and applies the output gate. */
 struct ikm_attn_split_args { uint n_tokens, p0, rows, local, nsplit, chunk, pad0, pad1; };
-kernel void kernel_ik_attn_split(constant ikm_attn_split_args &a [[buffer(0)]],
+typedef void (ikm_attn_split_t)(constant ikm_attn_split_args &a [[buffer(0)]],
+                                 device const float *Q     [[buffer(1)]],
+                                 device const float *R     [[buffer(2)]],
+                                 device const float *sink  [[buffer(3)]],
+                                 device const float *relb  [[buffer(4)]],
+                                 device const half *K      [[buffer(5)]],
+                                 device const half *V      [[buffer(6)]],
+                                 device float *part        [[buffer(7)]],
+                                 uint3 tg3  [[threadgroup_position_in_grid]],
+                                 uint3 tid3 [[thread_position_in_threadgroup]],
+                                 uint  sgi  [[simdgroup_index_in_threadgroup]],
+                                 uint  lane [[thread_index_in_simdgroup]]);
+
+template<bool linear>
+kernel void ikm_attn_split(constant ikm_attn_split_args &a [[buffer(0)]],
                                  device const float *Q     [[buffer(1)]],
                                  device const float *R     [[buffer(2)]],
                                  device const float *sink  [[buffer(3)]],
@@ -1591,7 +1605,7 @@ kernel void kernel_ik_attn_split(constant ikm_attn_split_args &a [[buffer(0)]],
     const uint tid = tid3.x;
     const uint h = tg3.x, split = tg3.y, g = h / (IKM_H / IKM_HK);
     const uint p = a.p0;
-    const uint first = (a.local && p >= IKM_EXTENT) ? p - (IKM_EXTENT - 1) : 0u;
+    const uint first = (!linear && a.local && p >= IKM_EXTENT) ? p - (IKM_EXTENT - 1) : 0u;
     const uint kstart = first + split * a.chunk;
     const uint kend = min(p + 1u, kstart + a.chunk);   /* exclusive */
     if (tid < IKM_D) q_s[tid] = Q[(ulong)h * IKM_D + tid];
@@ -1607,7 +1621,7 @@ kernel void kernel_ik_attn_split(constant ikm_attn_split_args &a [[buffer(0)]],
             const uint d = p - k;
             float b = 0.0f;
             if (d < IKM_EXTENT) for (uint j = 0; j < IKM_R; j++) b = fma(r_s[j], relb[d * IKM_R + j], b);
-            device const half4 *kr = (device const half4 *)(K + (ulong)(k % a.rows) * IKM_HK * IKM_D + g * IKM_D);
+            device const half4 *kr = (device const half4 *)(K + (ulong)(linear ? k : k % a.rows) * IKM_HK * IKM_D + g * IKM_D);
             float dt = 0.0f;
             for (uint i = 0; i < IKM_D / 4; i++) {
                 const float4 kv = float4(kr[i]);
@@ -1637,7 +1651,7 @@ kernel void kernel_ik_attn_split(constant ikm_attn_split_args &a [[buffer(0)]],
         const uint nk = min(256u, kend - kb);
         #pragma clang loop unroll_count(16)
         for (uint kk = half_id; kk < nk; kk += 2)
-            acc = fma(sc[kk], (float)V[(ulong)((kb + kk) % a.rows) * IKM_HK * IKM_D + g * IKM_D + jj], acc);
+            acc = fma(sc[kk], (float)V[(ulong)(linear ? kb + kk : (kb + kk) % a.rows) * IKM_HK * IKM_D + g * IKM_D + jj], acc);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (half_id == 1) accp[jj] = acc;
@@ -1648,6 +1662,9 @@ kernel void kernel_ik_attn_split(constant ikm_attn_split_args &a [[buffer(0)]],
         if (jj == 0) { o[0] = m; o[1] = den; }
     }
 }
+
+template [[host_name("kernel_ik_attn_split")]] kernel ikm_attn_split_t ikm_attn_split<false>;
+template [[host_name("kernel_ik_attn_split_linear")]] kernel ikm_attn_split_t ikm_attn_split<true>;
 
 kernel void kernel_ik_attn_reduce(constant ikm_attn_split_args &a [[buffer(0)]],
                                   device const float *part [[buffer(1)]],

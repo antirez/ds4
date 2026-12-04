@@ -363,7 +363,15 @@ int ds4_gpu_ik_attn(ds4_gpu_ik_ref O, ds4_gpu_ik_ref Q, ds4_gpu_ik_ref R, ds4_gp
         sb[0] = b[0]; sb[1] = b[1]; sb[2] = b[2]; sb[3] = b[4]; sb[4] = b[5]; sb[5] = b[6];
         if (!ikm_ref(&sb[6], part, (uint64_t)ikm_shape.heads * S * 130 * 4, "attn partials")) return 0;
         rb[0] = sb[6]; rb[1] = b[3]; rb[2] = b[7];
-        return ikm_dispatch("kernel_ik_attn_split", &sa, sizeof(sa), sb, 7, MTLSizeMake(ikm_shape.heads, S, 1), MTLSizeMake(256, 1, 1)) &&
+        const char *split_kernel = "kernel_ik_attn_split";
+        /* Global slots use absolute positions when all keys fit in the cache. */
+        if (ikm_shape.small && !local && p0 < rows &&
+            ds4_gpu_device_name_contains("M3 Ultra") &&
+            !ds4_inkling2_env_flag("DS4_INKLING2_GLOBAL_SPLIT_OFF") &&
+            ikm_get_pipeline("kernel_ik_attn_split_linear")) {
+            split_kernel = "kernel_ik_attn_split_linear";
+        }
+        return ikm_dispatch(split_kernel, &sa, sizeof(sa), sb, 7, MTLSizeMake(ikm_shape.heads, S, 1), MTLSizeMake(256, 1, 1)) &&
                ikm_dispatch("kernel_ik_attn_reduce", &sa, sizeof(sa), rb, 3, MTLSizeMake(ikm_shape.heads, 1, 1), MTLSizeMake(128, 1, 1));
     }
     if (n > 8 && !ikm_exact() && (rows % 8u) == 0 && !ikm_attn_scalar())   /* prefill: simdgroup-matrix attention */
