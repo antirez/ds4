@@ -7310,6 +7310,40 @@ static void test_dspark_verify_depth(void) {
 }
 #endif
 
+#ifndef DS4_NO_GPU
+static void test_qwen4_35b_chat(void) {
+    ds4_engine *e = test_get_engine(false);
+    if (!e || !ds4_model_is_qwen4_35b()) {
+        puts("qwen4-35b-chat: set DS4_TEST_MODEL to the Qwen4-35B-A3B GGUF");
+        return;
+    }
+    /* Qwen's reference chat encoder at revision 849378c8. A literal <think>
+     * is ordinary data, the tool closing newline is a separate segment, and
+     * preserve_thinking=false removes the older assistant reasoning. */
+    const int expected[] = {
+        248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 974, 13, 248046, 198,
+        248045, 846, 198, 361, 26003, 29, 248046, 198,
+        248045, 74455, 198, 248068, 248069, 547, 248046, 198,
+        248045, 13766, 198, 87, 198, 248046, 198,
+        248045, 846, 198, 88, 248046, 198, 248045, 74455, 198, 248068, 248069
+    };
+    const char body[] =
+        "{\"chat_template_kwargs\":{\"preserve_thinking\":false,\"reasoning_effort\":\"off\"},"
+        "\"messages\":[{\"role\":\"user\",\"content\":\" <think>\"},"
+        "{\"role\":\"assistant\",\"content\":\"ok\",\"reasoning_content\":\"old\"},"
+        "{\"role\":\"tool\",\"content\":\"x\"},{\"role\":\"user\",\"content\":\"y\"}]}";
+    request r;
+    char err[160];
+    bool ok = parse_chat_request(e, NULL, body, 16, 512, &r, err, sizeof(err));
+    TEST_ASSERT(ok);
+    if (ok) {
+        TEST_ASSERT((size_t)r.prompt.len == sizeof(expected) / sizeof(*expected) &&
+                    !memcmp(r.prompt.v, expected, sizeof(expected)));
+        request_free(&r);
+    }
+}
+#endif
+
 static void test_server_unit_group(void) {
     ds4_server_unit_tests_run();
 }
@@ -7345,6 +7379,9 @@ static const ds4_test_entry test_entries[] = {
     {"--dspark-verify-depth", "dspark-verify-depth", "DSpark speculative verify commits autoregressive-identical tokens at draft depth > 2", test_dspark_verify_depth},
 #endif
     {"--server", "server", "server parser/rendering/cache unit tests", test_server_unit_group},
+#ifndef DS4_NO_GPU
+    {"--qwen4-35b-chat", "qwen4-35b-chat", "Qwen4-35B-A3B native chat token IDs", test_qwen4_35b_chat},
+#endif
 };
 
 static void test_print_help(const char *prog) {

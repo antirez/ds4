@@ -140,6 +140,33 @@ or the [server image API](SERVER.md#images). V4 Flash vision encoders do not
 work with V4.1. See [conversion](../gguf-tools/README.md#convert-deepseek-v41-flash)
 to build the GGUFs from safetensors.
 
+## Qwen4-35B-A3B
+
+Qwen4-35B-A3B keeps Flash Next's repeating sequence of three Gated DeltaNet
+blocks and one sparse-attention block. The trunk shrinks from 48 to 40 layers
+and from 2,560 to 2,048 hidden units. Each token uses 8 of 256 routed
+experts plus one shared expert. Flash Next uses 10 of 512 plus one shared.
+Both models have a one-layer multi-token predictor.
+See the [Qwen4 model card](https://huggingface.co/Qwen/Qwen4-35B-A3B) and
+the [Flash Next model card](https://huggingface.co/Qwen/Qwen3.8-Flash-Next).
+
+Run the DS4 Q8_0 pack with its embedded predictor.
+
+```sh
+./ds4 -m gguf/Qwen4-35B-A3B-DS4-Q8_0.gguf --ctx 8192 --mtp -p "What is a lunar eclipse?"
+```
+
+The file occupies 74.14 GiB. The runtime reads the 38.15 GiB BF16 n-gram
+table on demand from disk. Resident weights use about 35.97 GiB, with
+additional memory for the chosen context and prefill chunk. The model's
+native context is 1,048,576 tokens. On Metal, `--ssd-streaming` can move
+routed experts to disk to leave more RAM for context.
+
+Use `--vision gguf/mmproj-Qwen4-35B-A3B-Q8_0.gguf` for image input.
+`ds4-server` advertises `qwen4-35b-a3b`. Its default reasoning effort is
+`high`. The chat API accepts `low`, `high`, `xhigh`, and `off`.
+See the [Q8 pack recipe](../gguf-tools/README.md#qwen4-35b-a3b-q8) for conversion details.
+
 ## Qwen3.8 Flash Next
 
 `./download_model.sh qwen38-q2` downloads one **137.10 GiB** GGUF: 41.73 GiB

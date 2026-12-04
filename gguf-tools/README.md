@@ -349,6 +349,44 @@ gguf-tools/quality-testing/score_official MODEL.gguf gguf-tools/quality-testing/
 python3 gguf-tools/quality-testing/compare_scores.py /tmp/old.tsv /tmp/new.tsv
 ```
 
+## Qwen4-35B-A3B Q8
+
+`qwen4_35b_q8.py` builds one text GGUF from the official BF16 safetensors.
+The 40 trunk layers use Q8_0 for all routed and shared expert matrices.
+The one MTP block uses Q4_K gate/up and MXFP4 down, encoded directly from
+BF16. Its Q4_K uses the reference quantizer without an activation imatrix.
+The trunk and MTP block use Q8_0 dense projections, F16 hyper-connection mixers, and
+F32 norms, routers, convolutions and recurrent controls. The token embedding
+and disk-only n-gram table keep their original BF16 values.
+With on-demand n-gram reads, the main and MTP weights total 35.97 GiB.
+The n-gram table accounts for another 38.15 GiB on disk. Context state,
+runtime buffers, cached n-gram pages and macOS share the remaining memory.
+
+Use Python 3.12 and a llama.cpp checkout at
+`74e7f44650e264c311e777cd894e24f9847dc050`. The converter reads the Qwen4
+tokenizer from `tokenizer-compat/` in the checkpoint.
+
+```sh
+rev=849378c8db0d4537b7c6731738147378729d8920
+llama=/path/to/pinned/llama.cpp
+python -m pip install "$llama/gguf-py" 'torch==2.11.0' 'transformers==5.26.0' \
+  safetensors huggingface_hub sentencepiece protobuf tiktoken pillow
+hf download Qwen/Qwen4-35B-A3B --revision "$rev" --local-dir /path/to/qwen4-bf16
+make -C gguf-tools quants-shared
+python gguf-tools/qwen4_35b_q8.py --source /path/to/qwen4-bf16 \
+  --source-revision "$rev" --llama-cpp "$llama" \
+  --output gguf/Qwen4-35B-A3B-DS4-Q8_0.gguf
+```
+
+Add `--dry-run` to check the tensor plan and tokenizer without encoding weights.
+Allow about 106 GiB for the source, 36 GiB for temporary main/MTP weights
+and 75 GiB for the final file, plus the packer's 16 GiB free-space reserve.
+The packer uses 64 KiB tensor alignment so the n-gram table starts on a page
+boundary. It verifies all copied payloads and writes the GGUF SHA-256 to an
+adjacent JSON report.
+The optional vision encoder is `mmproj-Qwen4-35B-A3B-Q8_0.gguf` from
+`ggml-org/Qwen4-35B-A3B-GGUF` revision `f9625e28250debafa952b44b4332645b9257e7c1`.
+
 ## Qwen3.8 Flash Next
 
 `qwen4_exp_convert.py` wraps llama.cpp's `convert_hf_to_gguf.py` and writes

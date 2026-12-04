@@ -69,6 +69,8 @@ class NativeNgrams(unittest.TestCase):
         kind, dims, offset = reader.tensors[pack.NGRAM]
         self.assertEqual((kind, dims), (30, [160, 6]))
         self.assertEqual((reader.data_start+offset) % 65536, 0)
+        alignment = reader.kv['general.alignment']
+        self.assertEqual(offset, (len(self.payload) + alignment - 1) // alignment * alignment)
         reader.f.seek(reader.data_start+offset)
         self.assertEqual(reader.f.read(), self.raw)
         kind, dims, offset = reader.tensors['blk.0.ffn_gate_exps.weight']
@@ -122,6 +124,18 @@ class NativeNgrams(unittest.TestCase):
         self.assertEqual(self.output.read_bytes(), second.read_bytes())
         with self.assertRaisesRegex(ValueError, 'revision'):
             pack.repack(self.model, self.output, self.root/'wrong.gguf', 'b'*40)
+
+    def test_qwen4_source_identity(self):
+        repo = 'Qwen/Qwen4-35B-A3B'
+        report = pack.repack(self.model, self.source, self.output, 'a'*40, repo)
+        self.assertEqual(report['source_repository'], repo)
+        self.assertEqual(report['resident_weight_bytes'], len(self.payload))
+        self.assertEqual(report['ngram_bytes'], len(self.raw))
+        reader = Reader(str(self.output))
+        with reader.f:
+            self.assertEqual(reader.kv['ds4.qwen4.ngram.source_repository'], repo)
+        with self.assertRaisesRegex(ValueError, 'repository'):
+            pack.repack(self.model, self.output, self.root/'wrong.gguf', 'a'*40)
 
     def test_reject_wrong_hash_geometry(self):
         self.source_data['layer_multipliers'] = ('I64', [3], struct.pack('<3q', 11, 13, 19))

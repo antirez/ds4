@@ -8,8 +8,9 @@ can actually own). To reach this goal, we are building
 a small native inference engine optimized first for
 **DeepSeek V4 Flash** (including the experimental vision model),
 **DeepSeek V4.1 Flash** (Metal, and text inference on CUDA),
-and additionally **GLM 5.2 and 5.3**, **GLM 5.3 Flash** and
-**DeepSeek V4 PRO**, and **Qwen3.8 Flash Next** (Metal and CUDA). The code is self-contained and
+and additionally **GLM 5.2 and 5.3**, **GLM 5.3 Flash**,
+**DeepSeek V4 PRO**, **Qwen3.8 Flash Next** (Metal and CUDA), and
+**Qwen4-35B-A3B** (tested on Metal). The code is self-contained and
 deliberately narrow, not a general GGUF runner: you need to use the
 GGUF files the project produces, that are part of the project
 itself.
@@ -160,8 +161,8 @@ the [client setup guide](docs/CLIENTS.md).
 
 [Models and vision](docs/MODELS.md) lists the supported downloads and memory
 requirements. DeepSeek Vision Experimental uses a different checkpoint from
-Flash 0731; GLM 5.3 Flash and Qwen3.8 Flash Next add vision to the same text
-model through a separate encoder.
+Flash 0731. GLM 5.3 Flash, Qwen3.8 Flash Next, and Qwen4-35B-A3B each use
+a separate vision encoder with their text model.
 
 DeepSeek V4.1 Flash text and vision run on Metal; text also runs on a DGX Spark.
 Q2 runs with SSD streaming on one 128 GB Mac or Spark, or resident across two
@@ -250,6 +251,7 @@ DGX Spark results, comparison conditions, and benchmark commands.
 
 - [Models and vision](docs/MODELS.md): Flash, PRO, GLM, Qwen, and matching encoders.
 - [Qwen3.8 Flash Next](docs/QWEN38_FLASH_NEXT.md): model setup, MTP, vision, and validation.
+- [Running Qwen4-35B-A3B with its embedded predictor and vision encoder](docs/MODELS.md#qwen4-35b-a3b)
 - [SSD streaming](docs/SSD_STREAMING.md): run larger than RAM and size the cache.
 - [Inference across machines](docs/DISTRIBUTED.md): two-Mac TP/RDMA and layer pipelines.
 - [Speculative decoding](docs/SPECULATIVE_DECODING.md): DSpark, GLM and Qwen MTP, and sampling.

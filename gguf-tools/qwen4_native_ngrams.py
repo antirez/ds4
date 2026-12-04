@@ -142,7 +142,7 @@ def copy_hash(src, dst, size):
     return digest.hexdigest()
 
 
-def repack(template, source, output, revision):
+def repack(template, source, output, revision, repository='Qwen/Qwen3.8-Flash-Next'):
     if not re.fullmatch('[0-9a-f]{40}', revision):
         raise ValueError('Source revision must be an immutable 40-character commit SHA')
     pending = Path(str(output) + '.incomplete')
@@ -162,15 +162,23 @@ def repack(template, source, output, revision):
             try:
                 if native.kv.get('ds4.qwen4.ngram.source_revision') != revision:
                     raise ValueError('Native n-gram source revision does not match')
+                if native.kv.get('ds4.qwen4.ngram.source_repository', 'Qwen/Qwen3.8-Flash-Next') != repository:
+                    raise ValueError('Native n-gram source repository does not match')
             finally:
                 native.f.close()
         metadata = {k: (model.kv_types[k], v) for k, v in model.kv.items()}
         metadata['ds4.qwen4.ngram.source_revision'] = (8, revision)
-        metadata['ds4.qwen4.ngram.source_repository'] = (8, 'Qwen/Qwen3.8-Flash-Next')
+        metadata['ds4.qwen4.ngram.source_repository'] = (8, repository)
         alignment = model.kv.get('general.alignment', 32)
         if alignment < 1 or alignment & (alignment - 1):
             raise ValueError('Invalid GGUF alignment')
-        align = lambda n, a=alignment: (n + a - 1) // a * a
+        # GGUF readers compute each offset by padding the previous tensor to the
+        # declared alignment. Use the n-gram page alignment for the whole file.
+        alignment = max(65536, alignment)
+        metadata['general.alignment'] = (4, alignment)
+        def align(n):
+            return (n + alignment - 1) // alignment * alignment
+
         plan, offset = [], 0
         for name, (kind, shape, old_offset) in model.tensors.items():
             if name == NGRAM:
@@ -192,7 +200,7 @@ def repack(template, source, output, revision):
             return data
 
         data_start = align(len(header(0)))
-        table_start = align(data_start + offset, max(65536, alignment))
+        table_start = data_start + offset
         total = table_start + math.prod(dims) * 2
         output.parent.mkdir(parents=True, exist_ok=True)
         if shutil.disk_usage(output.parent).free < total + (16 << 30):
@@ -231,7 +239,8 @@ def repack(template, source, output, revision):
             reread.f.close()
         with pending.open('rb') as fp:
             checksum = copy_hash(fp, None, total)
-        report = dict(source_revision=revision, template=str(template), bytes=total,
+        report = dict(source_repository=repository, source_revision=revision, template=str(template), bytes=total,
+                      resident_weight_bytes=sum(item[4] for item in plan), ngram_bytes=total-table_start,
                       sha256=checksum, tensors=records)
         Path(str(output)+'.json').write_text(json.dumps(report, indent=2)+'\n')
         pending.rename(output)
@@ -248,9 +257,10 @@ def main():
                         help='original HF checkpoint directory or a verified native n-gram GGUF')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--source-revision', required=True)
+    parser.add_argument('--source-repository', default='Qwen/Qwen3.8-Flash-Next')
     args = parser.parse_args()
     try:
-        repack(args.model, args.source, args.output, args.source_revision)
+        repack(args.model, args.source, args.output, args.source_revision, args.source_repository)
     except (OSError, ValueError, KeyError) as error:
         parser.exit(1, str(error)+'\n')
 
