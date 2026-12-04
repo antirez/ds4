@@ -59,11 +59,14 @@ typedef struct {
     uint64_t up_dst_off, down_dst_off;
     uint32_t pairs, index;
 } ergo_job;
+enum { ERGO_IO_WORKERS = 8 };
 typedef struct {
     pthread_mutex_t lock;
     pthread_cond_t work, finished;
-    pthread_t workers[4];
+    pthread_t workers[ERGO_IO_WORKERS];
     int started, fd, direct_fd, device_id;
+    const uint8_t *map;
+    uint64_t map_size;
     bool use_direct, direct_decode, direct_failed, use_device;
     uint64_t direct_bytes;
     bool stop, error;
@@ -195,9 +198,20 @@ fail:
     return false;
 }
 
-static bool ergo_read_to_tensor(int fd, int *direct, uint64_t off, uint64_t bytes,
-                                ds4_gpu_tensor *dst, uint64_t dst_off, uint64_t *from_direct,
-                                ds4_ergo_uploader *u) {
+static bool ergo_copy_source(int fd, int *direct, const uint8_t *map, uint64_t map_size,
+                             uint64_t off, uint64_t bytes, void *dst, uint64_t *from_direct) {
+    if (direct && *direct >= 0)
+        return ergo_read_expert(fd, direct, off, bytes, dst, from_direct, NULL);
+    if (map && off <= map_size && bytes <= map_size - off) {
+        memcpy(dst, map + off, (size_t)bytes);
+        return true;
+    }
+    return ergo_read(fd, off, bytes, dst);
+}
+
+static bool ergo_read_to_tensor(int fd, int *direct, const uint8_t *map, uint64_t map_size,
+                                uint64_t off, uint64_t bytes, ds4_gpu_tensor *dst, uint64_t dst_off,
+                                uint64_t *from_direct, ds4_ergo_uploader *u) {
     if (!u || !dst)
         return false;
     uint64_t cap = ds4_gpu_ergo_uploader_cap(u);
@@ -207,7 +221,7 @@ static bool ergo_read_to_tensor(int fd, int *direct, uint64_t off, uint64_t byte
     while (bytes) {
         uint64_t n = bytes < cap ? bytes : cap;
         int local_direct = direct ? *direct : -1;
-        if (!ergo_read_expert(fd, &local_direct, off, n, buf, from_direct, NULL))
+        if (!ergo_copy_source(fd, &local_direct, map, map_size, off, n, buf, from_direct))
             return false;
         if (direct)
             *direct = local_direct;
@@ -218,6 +232,38 @@ static bool ergo_read_to_tensor(int fd, int *direct, uint64_t off, uint64_t byte
         bytes -= n;
     }
     return true;
+}
+
+static bool ergo_read_pair_to_tensors(const ergo_io *io, int *direct, const ergo_job *job,
+                                      uint64_t *from_direct, ds4_ergo_uploader *u) {
+    if (!u || !job || !job->up_tensor || !job->down_tensor)
+        return false;
+    uint64_t up_total = job->pairs * job->up_bytes;
+    uint64_t down_total = job->pairs * job->down_bytes;
+    uint64_t cap = ds4_gpu_ergo_uploader_cap(u);
+    void *buf0 = ds4_gpu_ergo_uploader_buf_slot(u, 0);
+    void *buf1 = ds4_gpu_ergo_uploader_buf_slot(u, 1);
+    if (up_total <= cap && down_total <= cap && buf0 && buf1) {
+        int local_direct = direct ? *direct : -1;
+        if (!ergo_copy_source(io->fd, &local_direct, io->map, io->map_size, job->up_off, up_total,
+                              buf0, from_direct))
+            return false;
+        if (!ds4_gpu_ergo_uploader_queue(u, 0, job->up_tensor, job->up_dst_off, up_total))
+            return false;
+        if (!ergo_copy_source(io->fd, &local_direct, io->map, io->map_size, job->down_off, down_total,
+                              buf1, from_direct)) {
+            (void)ds4_gpu_ergo_uploader_sync(u);
+            return false;
+        }
+        if (direct)
+            *direct = local_direct;
+        return ds4_gpu_ergo_uploader_queue(u, 1, job->down_tensor, job->down_dst_off, down_total) &&
+               ds4_gpu_ergo_uploader_sync(u);
+    }
+    return ergo_read_to_tensor(io->fd, direct, io->map, io->map_size, job->up_off, up_total,
+                               job->up_tensor, job->up_dst_off, from_direct, u) &&
+           ergo_read_to_tensor(io->fd, direct, io->map, io->map_size, job->down_off, down_total,
+                               job->down_tensor, job->down_dst_off, from_direct, u);
 }
 
 static void *ergo_reader(void *arg) {
@@ -247,10 +293,7 @@ static void *ergo_reader(void *arg) {
         bool ok;
         if (io->use_device) {
             ok = uploader != NULL &&
-                 ergo_read_to_tensor(io->fd, &direct, job.up_off, job.pairs * job.up_bytes,
-                                     job.up_tensor, job.up_dst_off, &from_direct, uploader) &&
-                 ergo_read_to_tensor(io->fd, &direct, job.down_off, job.pairs * job.down_bytes,
-                                     job.down_tensor, job.down_dst_off, &from_direct, uploader);
+                 ergo_read_pair_to_tensors(io, &direct, &job, &from_direct, uploader);
         } else {
             ok = ergo_read_expert(io->fd, &direct, job.up_off, job.pairs * job.up_bytes,
                                   job.up_ptr, &from_direct, staging) &&
@@ -296,7 +339,7 @@ static ds4_gpu_tensor *ergo_load_tensor(const ds4_model *model, const ds4_tensor
         ds4_gpu_tensor *buf = ds4_gpu_tensor_alloc(t->bytes);
         int no_direct = -1;
         uint64_t dummy = 0;
-        if (buf && ergo_read_to_tensor(model->fd, &no_direct, t->abs_offset, t->bytes, buf, 0,
+        if (buf && ergo_read_to_tensor(model->fd, &no_direct, NULL, 0, t->abs_offset, t->bytes, buf, 0,
                                        &dummy, uploader))
             return buf;
         ds4_gpu_tensor_free(buf);
@@ -852,6 +895,13 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
     pthread_cond_init(&io->finished, NULL);
     io->fd = e->model.fd;
     io->direct_fd = -1;
+    /* Default to pread (sequential readahead, lock-free page-cache reads);
+     * opt-in to mmap memcpy via DS4_ERGO_MMAP_COPY because cold-page
+     * MAP_PRIVATE faults serialize under mmap_lock. */
+    if (getenv("DS4_ERGO_MMAP_COPY") != NULL) {
+        io->map = e->model.map;
+        io->map_size = e->model.size;
+    }
     io->use_device = ergo_use_device_weights();
     io->device_id = e->gpu_cfg.device_indices[0];
     uint64_t host_bytes = 0;
@@ -1049,7 +1099,7 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
             }
         }
     }
-    for (int t = 0; t < 4; t++) {
+    for (int t = 0; t < ERGO_IO_WORKERS; t++) {
         if (pthread_create(io->workers + t, NULL, ergo_reader, io) != 0)
             return false;
         io->started++;

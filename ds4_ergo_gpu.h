@@ -37,6 +37,10 @@ void *ds4_gpu_ergo_uploader_buf(ds4_ergo_uploader *u);
 uint64_t ds4_gpu_ergo_uploader_cap(const ds4_ergo_uploader *u);
 int ds4_gpu_ergo_uploader_copy(ds4_ergo_uploader *u, ds4_gpu_tensor *dst, uint64_t dst_offset,
                                uint64_t bytes);
+void *ds4_gpu_ergo_uploader_buf_slot(ds4_ergo_uploader *u, unsigned slot); /* slot 0 or 1 */
+int ds4_gpu_ergo_uploader_queue(ds4_ergo_uploader *u, unsigned slot, ds4_gpu_tensor *dst,
+                                uint64_t dst_offset, uint64_t bytes);
+int ds4_gpu_ergo_uploader_sync(ds4_ergo_uploader *u);
 #ifdef __cplusplus
 }
 #endif
