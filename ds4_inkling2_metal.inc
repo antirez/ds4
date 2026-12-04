@@ -515,18 +515,19 @@ int ds4_gpu_ik_conv1(ds4_gpu_ik_ref out, ds4_gpu_ik_ref x, ds4_gpu_ik_ref tail, 
     return ikm_dispatch("kernel_ik_conv1", &args, sizeof(args), b, 6, MTLSizeMake(IKM_CEIL(C, 64u), 1, 1), MTLSizeMake(64, 1, 1));
 }
 
-/* Up to six Q8_0 matvecs of one token with the same input width in one dispatch (see kernel_ik_mvm_q8).  x holds the (up to three)
+/* Up to six matvecs of one token with the same input width in one dispatch. BF16 rows are optional. x holds the (up to three)
  * distinct inputs, xsel[g] picks one per matvec, y[g] is each output.  Returns 1 done, 2 not applicable (caller runs them one by one), 0 error. */
 int ds4_gpu_ik_mm_multi(uint32_t nseg, const ds4_gpu_ik_w *w, const uint32_t *rows, uint32_t in_dim, const ds4_gpu_ik_ref *x,
-                        const uint32_t *xsel, const ds4_gpu_ik_ref *y) {
+                        const uint32_t *xsel, const ds4_gpu_ik_ref *y, bool allow_bf16) {
     if (!ikm_fast1_enabled() || nseg == 0 || nseg > 6 || (in_dim % 32u) != 0) return 2;
-    struct { uint32_t nseg, in_dim, row_bytes, pad; uint32_t row_end[8]; uint32_t xsel[8]; int64_t woff[8]; } args;
+    struct { uint32_t nseg, in_dim, row_bytes, bf16_mask; uint32_t row_end[8]; uint32_t xsel[8]; int64_t woff[8]; } args;
     memset(&args, 0, sizeof(args));
     args.nseg = nseg; args.in_dim = in_dim; args.row_bytes = ikm_row_bytes(8u, in_dim);
     ikm_bind b[10];
     uint32_t total = 0;
     for (uint32_t g = 0; g < nseg; g++) {
-        if (w[g].type != 8u) return 2;
+        if (w[g].type == 30u && allow_bf16) args.bf16_mask |= 1u << g;
+        else if (w[g].type != 8u) return 2;
         ikm_bind wb;
         if (!ikm_weight(&wb, w[g], "multi weight")) return 0;
         if (g == 0) b[0] = wb;
@@ -539,7 +540,8 @@ int ds4_gpu_ik_mm_multi(uint32_t nseg, const ds4_gpu_ik_w *w, const uint32_t *ro
     }
     for (uint32_t g = nseg; g < 6; g++) { ds4_gpu_ik_ref none = {0}; if (!ikm_ref(&b[4 + g], none, 0, "multi y")) return 0; }
     for (int i = 0; i < 3; i++) if (!ikm_ref(&b[1 + i], x[i], (uint64_t)in_dim * 4, "multi x")) return 0;
-    return ikm_dispatch("kernel_ik_mvm_q8", &args, sizeof(args), b, 10, MTLSizeMake(IKM_CEIL(total, 4u), 1, 1), MTLSizeMake(128, 1, 1)) ? 1 : 0;
+    const char *kernel = args.bf16_mask ? "kernel_ik_mvm_q8_bf16" : "kernel_ik_mvm_q8";
+    return ikm_dispatch(kernel, &args, sizeof(args), b, 10, MTLSizeMake(IKM_CEIL(total, 4u), 1, 1), MTLSizeMake(128, 1, 1)) ? 1 : 0;
 }
 
 /* Same-buffer weight set: binds weights w[0..n) relative to w[0]'s binding; returns 0 on error, 2 if they are in different buffers. */

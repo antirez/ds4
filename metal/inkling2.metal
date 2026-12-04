@@ -468,10 +468,11 @@ IKM_MVN_INST(7)
 IKM_MVN_INST(8)
 
 
-/* Several Q8_0 matvecs (one token, same input width) in one dispatch.  Segments are consecutive row ranges; segment g reads
+/* Several matvecs (one token, same input width) in one dispatch.  Segments are consecutive row ranges; segment g reads
  * weight rows at wb + woff[g], input x[xsel[g]] and writes y[g].  One row per simdgroup, four simdgroups per threadgroup. */
-struct ikm_mvm_args { uint nseg, in_dim, row_bytes, pad; uint row_end[8]; uint xsel[8]; long woff[8]; };
-kernel void kernel_ik_mvm_q8(constant ikm_mvm_args &a [[buffer(0)]],
+struct ikm_mvm_args { uint nseg, in_dim, row_bytes, bf16_mask; uint row_end[8]; uint xsel[8]; long woff[8]; };
+template<bool MIXED>
+kernel void ikm_mvm_q8(constant ikm_mvm_args &a [[buffer(0)]],
                              device const uchar *wb [[buffer(1)]],
                              device const float *x0 [[buffer(2)]], device const float *x1 [[buffer(3)]], device const float *x2 [[buffer(4)]],
                              device float *y0 [[buffer(5)]], device float *y1 [[buffer(6)]], device float *y2 [[buffer(7)]],
@@ -486,6 +487,18 @@ kernel void kernel_ik_mvm_q8(constant ikm_mvm_args &a [[buffer(0)]],
     const uint lrow = row - (g ? a.row_end[g - 1] : 0u);
     device const float *x = a.xsel[g] == 0u ? x0 : (a.xsel[g] == 1u ? x1 : x2);
     device float *y = g == 0 ? y0 : g == 1 ? y1 : g == 2 ? y2 : g == 3 ? y3 : g == 4 ? y4 : y5;
+    if (MIXED && (a.bf16_mask & (1u << g))) {
+        device const ushort4 *wr = (device const ushort4 *)(wb + a.woff[g]) + (ulong)lrow * (a.in_dim / 4u);
+        device const float4 *xr = (device const float4 *)x;
+        float acc = 0.0f;
+        for (uint i = lane; i < a.in_dim / 4u; i += 32u) {
+            const float4 w = as_type<float4>(uint4(wr[i]) << 16u);
+            acc += dot(w, xr[i]);
+        }
+        acc = simd_sum(acc);
+        if (lane == 0) y[lrow] = acc;
+        return;
+    }
     device const uchar *rp = wb + a.woff[g] + (ulong)lrow * a.row_bytes;
     const uint nb = a.in_dim / 32u;
     const uint ix = lane >> 2, il = lane & 3u;
@@ -506,6 +519,9 @@ kernel void kernel_ik_mvm_q8(constant ikm_mvm_args &a [[buffer(0)]],
     acc = simd_sum(acc);
     if (lane == 0) y[lrow] = acc;
 }
+typedef decltype(ikm_mvm_q8<false>) ikm_mvm_q8_t;
+template [[host_name("kernel_ik_mvm_q8")]] kernel ikm_mvm_q8_t ikm_mvm_q8<false>;
+template [[host_name("kernel_ik_mvm_q8_bf16")]] kernel ikm_mvm_q8_t ikm_mvm_q8<true>;
 
 /* ------------------------------------------------------------------------- */
 /* Routed experts                                                            */

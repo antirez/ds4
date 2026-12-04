@@ -350,18 +350,23 @@ static int ikg_visit(ikg_run *r, int slot, int ip, int x_idx, bool has_msg) {
         const ds4_gpu_ik_ref mx[3] = { ib[0], ib[1], ib[2] };
         const uint32_t msel[6] = { 0, 1, 2, 0, 0, 0 };
         ds4_gpu_ik_ref my[6] = { IKG_REF(g->Q), IKG_REF(g->Kp), IKG_REF(g->Vp), IKG_REF(g->Rr), IKG_REF(g->sink), IKG_REF(g->gate) };
-        /* Small's BF16 sink can run separately from its five Q8_0 inputs. */
-        const bool separate_sink = cfg == &ik_small && L->sink->type == DS4_TENSOR_BF16 &&
+        /* Keep the five-projection path as a fallback if the sink cannot share the dispatch. */
+        const bool bf16_sink = cfg == &ik_small && L->sink->type == DS4_TENSOR_BF16 &&
             !ds4_inkling2_env_flag("DS4_INKLING2_Q8_DECODE_FUSION_OFF");
-        if (separate_sink) {
-            mw[4] = mw[5];
-            mrows[4] = mrows[5];
-            my[4] = my[5];
-        }
-        multi = ds4_gpu_ik_mm_multi(separate_sink ? 5u : 6u, mw, mrows, cfg->width, mx, msel, my);
+        if (bf16_sink && !ds4_inkling2_env_flag("DS4_INKLING2_SINK_FUSION_OFF"))
+            multi = ds4_gpu_ik_mm_multi(6, mw, mrows, cfg->width, mx, msel, my, true);
         if (multi == 0) IKG_CHECK(r, 0);
-        if (multi == 1 && separate_sink)
-            IKG_CHECK(r, ds4_gpu_ik_mm(IKG_REF(g->sink), ikg_w(g, L->sink), cfg->width, cfg->heads, ib[0], n));
+        if (multi == 2) {
+            if (bf16_sink) {
+                mw[4] = mw[5];
+                mrows[4] = mrows[5];
+                my[4] = my[5];
+            }
+            multi = ds4_gpu_ik_mm_multi(bf16_sink ? 5u : 6u, mw, mrows, cfg->width, mx, msel, my, false);
+            if (multi == 0) IKG_CHECK(r, 0);
+            if (multi == 1 && bf16_sink)
+                IKG_CHECK(r, ds4_gpu_ik_mm(IKG_REF(g->sink), ikg_w(g, L->sink), cfg->width, cfg->heads, ib[0], n));
+        }
     }
     if (multi == 2) {
         IKG_CHECK(r, ds4_gpu_ik_mm(IKG_REF(g->Q), ikg_w(g, L->q), cfg->width, cfg->heads * IK_D, ib[0], n));
@@ -410,7 +415,7 @@ static int ikg_visit(ikg_run *r, int slot, int ip, int x_idx, bool has_msg) {
             const ds4_gpu_ik_w mw[1] = { ikg_w(g, L->o) };
             const uint32_t mrows[1] = { cfg->width }, msel[1] = { 0 };
             const ds4_gpu_ik_ref mx[3] = { IKG_REF(g->O), IKG_REF(g->O), IKG_REF(g->O) }, my[1] = { IKG_REF(g->ap) };
-            rc = ds4_gpu_ik_mm_multi(1, mw, mrows, cfg->heads * IK_D, mx, msel, my);
+            rc = ds4_gpu_ik_mm_multi(1, mw, mrows, cfg->heads * IK_D, mx, msel, my, false);
             if (rc == 0) IKG_CHECK(r, 0);
         }
         if (rc == 2) IKG_CHECK(r, ds4_gpu_ik_mm(IKG_REF(g->ap), ikg_w(g, L->o), cfg->heads * IK_D, cfg->width, IKG_REF(g->O), n));

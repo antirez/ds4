@@ -3925,7 +3925,7 @@ int ds4_gpu_ik_ctl_multi(uint32_t nctl, const ds4_gpu_ik_w *wdown, const ds4_gpu
                          const ds4_gpu_ik_ref *out);
 int ds4_gpu_ik_rms3(uint32_t nrow, const ds4_gpu_ik_ref *x, const ds4_gpu_ik_w *w, const ds4_gpu_ik_ref *y);
 int ds4_gpu_ik_mm_multi(uint32_t nseg, const ds4_gpu_ik_w *w, const uint32_t *rows, uint32_t in_dim, const ds4_gpu_ik_ref *x,
-                        const uint32_t *xsel, const ds4_gpu_ik_ref *y);
+                        const uint32_t *xsel, const ds4_gpu_ik_ref *y, bool allow_bf16);
 int ds4_gpu_ik_fast1(uint32_t n);
 int ds4_gpu_ik_conv1(ds4_gpu_ik_ref out, ds4_gpu_ik_ref x, ds4_gpu_ik_ref tail, ds4_gpu_ik_w w, ds4_gpu_ik_ref dyn, ds4_gpu_ik_ref addend,
                      uint32_t C, uint32_t hd, float scale);
