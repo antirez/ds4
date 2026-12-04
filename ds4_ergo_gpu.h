@@ -18,6 +18,13 @@ int ds4_gpu_ergo_bind_device(int device);
  * F32. Branch rounding takes place between projections, never in the dot. */
 int ds4_gpu_ergo_project(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight, const ds4_gpu_tensor *input,
                          uint32_t type, uint32_t width, uint32_t rows, uint32_t batch);
+int ds4_gpu_ergo_project_relu2(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight,
+                               const ds4_gpu_tensor *input, uint32_t type, uint32_t width,
+                               uint32_t rows, uint32_t batch);
+void *ds4_gpu_ergo_host_alloc(uint64_t bytes);
+void ds4_gpu_ergo_host_free(void *ptr);
+int ds4_gpu_ergo_tensor_write_async(ds4_gpu_tensor *dst, uint64_t offset,
+                                    const void *src, uint64_t bytes);
 /* Each subgroup owns a row. The graph supplies valid buffer spans and indices.
  * For ROUTE, map[2*r:2*r+2] contains the source token and destination slot. */
 enum ds4_ergo_op { ERGO_NORM, ERGO_MIX, ERGO_RELU2, ERGO_GATHER, ERGO_ROUTE, ERGO_SUM, ERGO_PREP, ERGO_ATTN };

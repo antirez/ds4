@@ -481,7 +481,7 @@ static uint64_t ergo_memory_budget(const ds4_engine *e) {
         recommended = host;
     uint64_t budget = qwen4_streaming_memory_budget(host, recommended);
     bool device_weights = ergo_use_device_weights();
-    uint64_t margin = device_weights ? (UINT64_C(4) << 30) : (UINT64_C(2) << 30);
+    uint64_t margin = device_weights ? UINT64_C(2684354560) : (UINT64_C(2) << 30);
     uint64_t used = e->simulated_memory.bytes + margin;
     budget = budget > used ? budget - used : 0;
     if (device_weights) {
@@ -793,12 +793,12 @@ static void ergo_session_free(ergo_session *s) {
     free(io->done);
     free(io->jobs);
     free(s->kv);
-    free(s->map_host);
+    ds4_gpu_ergo_host_free(s->map_host);
     free(s->router_ids);
     free(s->router_cursor);
-    free(s->prob_host);
-    free(s->scores_host);
-    free(s->emb_host);
+    ds4_gpu_ergo_host_free(s->prob_host);
+    ds4_gpu_ergo_host_free(s->scores_host);
+    ds4_gpu_ergo_host_free(s->emb_host);
     free(s->emb_raw);
     free(s->last_experts);
     free(s->last_count);
@@ -1055,12 +1055,12 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
     s->prob = ergo_alloc(b * k);
     s->scores = ergo_alloc(b * n);
     s->head = ergo_alloc(DS4_N_VOCAB);
-    s->map_host = calloc(2 * b * k, sizeof(int));
+    s->map_host = ds4_gpu_ergo_host_alloc((uint64_t)2 * b * k * sizeof(int));
     s->router_ids = calloc((size_t)b * k, sizeof(*s->router_ids));
     s->router_cursor = calloc(n, sizeof(*s->router_cursor));
-    s->scores_host = calloc(b * n, sizeof(float));
-    s->prob_host = calloc(b * k, sizeof(float));
-    s->emb_host = calloc(b * d, sizeof(float));
+    s->scores_host = ds4_gpu_ergo_host_alloc((uint64_t)b * n * sizeof(float));
+    s->prob_host = ds4_gpu_ergo_host_alloc((uint64_t)b * k * sizeof(float));
+    s->emb_host = ds4_gpu_ergo_host_alloc((uint64_t)b * d * sizeof(float));
     if (!s->rope || !s->state || !s->norm || !s->qkv || !s->q || !s->attn || !s->branch || !s->mid ||
         !s->shared || !s->expert_x || !s->expert_y || !s->routes || !s->map || !s->prob || !s->scores ||
         !s->head || !s->map_host || !s->router_ids || !s->router_cursor || !s->scores_host ||
@@ -1189,8 +1189,8 @@ static bool ergo_router(ergo_session *s, const ergo_layer *l, uint32_t b, uint32
         s->map_host[2 * idx] = (int)(r / k);
         s->map_host[2 * idx + 1] = (int)r;
     }
-    return ds4_gpu_tensor_write(s->map, 0, s->map_host, (uint64_t)b * k * 8) &&
-           ds4_gpu_tensor_write(s->prob, 0, s->prob_host, (uint64_t)b * k * 4);
+    return ds4_gpu_ergo_tensor_write_async(s->map, 0, s->map_host, (uint64_t)b * k * 8) &&
+           ds4_gpu_ergo_tensor_write_async(s->prob, 0, s->prob_host, (uint64_t)b * k * 4);
 }
 
 static bool ergo_rows(ergo_session *s, uint32_t op, uint32_t rows, uint32_t dim, ds4_gpu_tensor *out,
@@ -1204,8 +1204,7 @@ static bool ergo_rows(ergo_session *s, uint32_t op, uint32_t rows, uint32_t dim,
 
 static bool ergo_shared(ergo_session *s, ergo_layer *l, unsigned b, unsigned width, bool moe) {
     unsigned d = DS4_N_EMBD;
-    if (!ds4_gpu_ergo_project(s->mid, l->w[E_UP], s->norm, l->wtype[E_UP], d, width, b) ||
-        !ergo_rows(s, ERGO_RELU2, b, width, s->mid, NULL, s->mid, NULL, NULL, NULL, 0, 0) ||
+    if (!ds4_gpu_ergo_project_relu2(s->mid, l->w[E_UP], s->norm, l->wtype[E_UP], d, width, b) ||
         !ds4_gpu_ergo_project(s->branch, l->w[E_DOWN], s->mid, l->wtype[E_DOWN], width, d, b))
         return false;
     return !moe ||
@@ -1353,8 +1352,7 @@ static bool ergo_expert(ergo_session *s, ergo_layer *l, unsigned expert, unsigne
     bool ok = map &&
               (direct_norm ||
                ergo_rows(s, ERGO_GATHER, rows, d, s->expert_x, NULL, s->norm, NULL, NULL, map, 0, 0)) &&
-              ds4_gpu_ergo_project(s->mid, weights->up, ex_in, l->up_type, d, inter, rows) &&
-              ergo_rows(s, ERGO_RELU2, rows, inter, s->mid, NULL, s->mid, NULL, NULL, NULL, 0, 0) &&
+              ds4_gpu_ergo_project_relu2(s->mid, weights->up, ex_in, l->up_type, d, inter, rows) &&
               ds4_gpu_ergo_project(s->expert_y, weights->down, s->mid, l->down_type, inter, d, rows) &&
               ergo_rows(s, ERGO_ROUTE, rows, d, s->routes, NULL, s->expert_y, l->w[E_EXPN], s->prob, map,
                         expert, 0);
@@ -1798,7 +1796,12 @@ static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsig
         } else {
             if (!ds4_gpu_ergo_project(s->scores, l->w[E_ROUTER], s->norm, DS4_TENSOR_BF16, d, l->n_experts,
                                       b) ||
-                !ergo_fence() || !ergo_moe(s, il, b, staged, prefetch))
+#if defined(__APPLE__) || defined(DS4_ROCM_BUILD)
+                !ergo_fence() ||
+#else
+                (staged && !ergo_fence()) ||
+#endif
+                !ergo_moe(s, il, b, staged, prefetch))
                 goto done;
         }
         if (!ergo_rows(s, ERGO_MIX, b, d, s->state, s->state, s->branch, l->w[E_FP], l->w[E_FR], NULL, 0, 0))

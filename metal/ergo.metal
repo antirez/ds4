@@ -236,7 +236,17 @@ ERGO_INLINE void ergo_dot(ERGO_DEVICE float *out, ERGO_DEVICE const unsigned cha
 }
 
 #ifndef __METAL_VERSION__
-template <unsigned TYPE, unsigned T>
+ERGO_INLINE float ergo_bf_inline(float x) {
+    unsigned int bits = __float_as_uint(x);
+    return __uint_as_float((bits + 0x7fffu + ((bits >> 16) & 1u)) & 0xffff0000u);
+}
+
+ERGO_INLINE float ergo_bf_relu2(float v) {
+    float a = fmaxf(ergo_bf_inline(v), 0.f);
+    return ergo_bf_inline(a * a);
+}
+
+template <unsigned TYPE, unsigned T, bool RELU2 = false>
 ERGO_INLINE void ergo_dot_cuda(float *out, const unsigned char *row, const float *x, unsigned width,
                                unsigned rows, unsigned lane, const uint32_t *s_grid_lo,
                                const uint32_t *s_grid_hi) {
@@ -356,8 +366,11 @@ ERGO_INLINE void ergo_dot_cuda(float *out, const unsigned char *row, const float
     }
     for (unsigned t = 0; t < T; t++) {
         float value = ergo_dot_reduce(sum[t]);
-        if (!lane)
+        if (!lane) {
+            if (RELU2)
+                value = ergo_bf_relu2(value);
             out[(size_t)t * rows] = value;
+        }
     }
 }
 #endif
@@ -408,6 +421,17 @@ static __global__ void kernel_ergo_project_t(float *out, const unsigned char *we
         ergo_dot_cuda<TYPE, 1>(out + (size_t)blockIdx.y * rows + row, weight + (size_t)row * stride,
                                x + (size_t)blockIdx.y * width, width, rows, lane,
                                ergo_iq2_shmem<TYPE>::lo(smem), ergo_iq2_shmem<TYPE>::hi(smem));
+}
+template <unsigned TYPE, bool RELU2>
+static __global__ void kernel_ergo_project_t_act(float *out, const unsigned char *weight, const float *x,
+                                                 unsigned width, unsigned rows, unsigned stride) {
+    __shared__ typename ergo_iq2_shmem<TYPE>::storage_t smem;
+    ergo_iq2_shmem<TYPE>::load(smem);
+    unsigned lane = threadIdx.x % 32, row = blockIdx.x * 8 + threadIdx.x / 32;
+    if (row < rows)
+        ergo_dot_cuda<TYPE, 1, RELU2>(out + (size_t)blockIdx.y * rows + row, weight + (size_t)row * stride,
+                                      x + (size_t)blockIdx.y * width, width, rows, lane,
+                                      ergo_iq2_shmem<TYPE>::lo(smem), ergo_iq2_shmem<TYPE>::hi(smem));
 }
 #ifndef __HIPCC__
 template <unsigned TYPE>
@@ -474,6 +498,175 @@ static __global__ void ergo_tiled_projection(float *out, const unsigned char *we
             out[(size_t)t * rows + row_base + tid % 16] = sum[q][0];
             out[(size_t)t * rows + row_base + tid % 16 + 16] = sum[q][1];
         }
+    }
+}
+
+ERGO_INLINE float ergo_iq2_step(const unsigned char *rp, unsigned sub, unsigned entry,
+                                const uint32_t *s_grid_lo, const uint32_t *s_grid_hi,
+                                float4 x0, float4 x1) {
+    const unsigned short *q = (const unsigned short *)(rp + 2 + 8 * sub);
+    unsigned fields = q[2] | ((unsigned)q[3] << 16);
+    unsigned signs = ergo_iq2_signs((fields >> (7 * entry)) & 127u);
+    unsigned gi = rp[2 + 8 * sub + entry];
+    uint32_t lo = s_grid_lo[gi];
+    uint32_t hi = s_grid_hi[gi];
+    float v0 = (float)(lo & 255u);         if (signs & 1u)   v0 = -v0;
+    float v1 = (float)((lo >> 8) & 255u);  if (signs & 2u)   v1 = -v1;
+    float v2 = (float)((lo >> 16) & 255u); if (signs & 4u)   v2 = -v2;
+    float v3 = (float)((lo >> 24) & 255u); if (signs & 8u)   v3 = -v3;
+    float v4 = (float)(hi & 255u);         if (signs & 16u)  v4 = -v4;
+    float v5 = (float)((hi >> 8) & 255u);  if (signs & 32u)  v5 = -v5;
+    float v6 = (float)((hi >> 16) & 255u); if (signs & 64u)  v6 = -v6;
+    float v7 = (float)((hi >> 24) & 255u); if (signs & 128u) v7 = -v7;
+    float d = ERGO_HALF(*(const unsigned short *)rp) * (0.5f + (float)(fields >> 28)) * 0.25f;
+    float partial = v0 * x0.x + v1 * x0.y + v2 * x0.z + v3 * x0.w +
+                    v4 * x1.x + v5 * x1.y + v6 * x1.z + v7 * x1.w;
+    return partial * d;
+}
+
+ERGO_INLINE float ergo_q4k_step(const unsigned char *rp, unsigned j, unsigned qbase, unsigned shift,
+                                float4 x0, float4 x1) {
+    const unsigned char *sc_ptr = rp + 4;
+    unsigned sc = j < 4 ? (sc_ptr[j] & 63u) : ((sc_ptr[j + 4] & 0xFu) | ((sc_ptr[j - 4] >> 6) << 4));
+    unsigned mn =
+        j < 4 ? (sc_ptr[j + 4] & 63u) : ((unsigned)(sc_ptr[j + 4] >> 4) | ((unsigned)(sc_ptr[j] >> 6) << 4));
+    float scale = ERGO_HALF(*(const unsigned short *)rp) * (float)sc;
+    float minval = ERGO_HALF(*(const unsigned short *)(rp + 2)) * (float)mn;
+    float v0 = scale * (float)((rp[qbase + 0] >> shift) & 15u) - minval;
+    float v1 = scale * (float)((rp[qbase + 1] >> shift) & 15u) - minval;
+    float v2 = scale * (float)((rp[qbase + 2] >> shift) & 15u) - minval;
+    float v3 = scale * (float)((rp[qbase + 3] >> shift) & 15u) - minval;
+    float v4 = scale * (float)((rp[qbase + 4] >> shift) & 15u) - minval;
+    float v5 = scale * (float)((rp[qbase + 5] >> shift) & 15u) - minval;
+    float v6 = scale * (float)((rp[qbase + 6] >> shift) & 15u) - minval;
+    float v7 = scale * (float)((rp[qbase + 7] >> shift) & 15u) - minval;
+    return v0 * x0.x + v1 * x0.y + v2 * x0.z + v3 * x0.w +
+           v4 * x1.x + v5 * x1.y + v6 * x1.z + v7 * x1.w;
+}
+
+ERGO_INLINE float ergo_q8_step(const unsigned char *rp, unsigned blk, unsigned sub,
+                               float4 x0, float4 x1) {
+    const unsigned char *b = rp + blk * 34u;
+    float d = ERGO_HALF(*(const unsigned short *)b);
+    const unsigned short *wp = (const unsigned short *)(b + 2u + sub * 8u);
+    unsigned short u0 = wp[0], u1 = wp[1], u2 = wp[2], u3 = wp[3];
+    float w0 = (float)(signed char)(u0 & 0xffu);
+    float w1 = (float)(signed char)(u0 >> 8);
+    float w2 = (float)(signed char)(u1 & 0xffu);
+    float w3 = (float)(signed char)(u1 >> 8);
+    float w4 = (float)(signed char)(u2 & 0xffu);
+    float w5 = (float)(signed char)(u2 >> 8);
+    float w6 = (float)(signed char)(u3 & 0xffu);
+    float w7 = (float)(signed char)(u3 >> 8);
+    float partial = w0 * x0.x + w1 * x0.y + w2 * x0.z + w3 * x0.w +
+                    w4 * x1.x + w5 * x1.y + w6 * x1.z + w7 * x1.w;
+    return d * partial;
+}
+
+ERGO_INLINE float ergo_q2k_step(const unsigned char *rp, unsigned group, unsigned q, unsigned shift,
+                                float4 x0, float4 x1) {
+    float scale = ERGO_HALF(*(const unsigned short *)(rp + 80)) * (rp[group] & 15);
+    float minval = ERGO_HALF(*(const unsigned short *)(rp + 82)) * (rp[group] >> 4);
+    float v0 = scale * (float)((rp[q + 0] >> shift) & 3u) - minval;
+    float v1 = scale * (float)((rp[q + 1] >> shift) & 3u) - minval;
+    float v2 = scale * (float)((rp[q + 2] >> shift) & 3u) - minval;
+    float v3 = scale * (float)((rp[q + 3] >> shift) & 3u) - minval;
+    float v4 = scale * (float)((rp[q + 4] >> shift) & 3u) - minval;
+    float v5 = scale * (float)((rp[q + 5] >> shift) & 3u) - minval;
+    float v6 = scale * (float)((rp[q + 6] >> shift) & 3u) - minval;
+    float v7 = scale * (float)((rp[q + 7] >> shift) & 3u) - minval;
+    return v0 * x0.x + v1 * x0.y + v2 * x0.z + v3 * x0.w +
+           v4 * x1.x + v5 * x1.y + v6 * x1.z + v7 * x1.w;
+}
+
+template <unsigned TYPE, bool RELU2>
+static __global__ void kernel_ergo_project_b1_4r(float *out, const unsigned char *weight, const float *x,
+                                                 unsigned width, unsigned rows, unsigned stride) {
+    __shared__ typename ergo_iq2_shmem<TYPE>::storage_t smem;
+    ergo_iq2_shmem<TYPE>::load(smem);
+    unsigned warp = threadIdx.x >> 5;
+    unsigned lane = threadIdx.x & 31u;
+    unsigned row0 = blockIdx.x * 32u + warp * 4u;
+    if (row0 >= rows)
+        return;
+    const unsigned char *r0 = weight + (size_t)row0 * stride;
+    const unsigned char *r1 = r0 + stride;
+    const unsigned char *r2 = r1 + stride;
+    const unsigned char *r3 = r2 + stride;
+    float sum0 = 0.f, sum1 = 0.f, sum2 = 0.f, sum3 = 0.f;
+    if (TYPE == 16) {
+        const uint32_t *s_grid_lo = ergo_iq2_shmem<TYPE>::lo(smem);
+        const uint32_t *s_grid_hi = ergo_iq2_shmem<TYPE>::hi(smem);
+        unsigned sub = lane >> 2, entry = lane & 3u;
+        for (unsigned base = 0; base < width; base += 256u, r0 += 66, r1 += 66, r2 += 66, r3 += 66) {
+            const float *xp = x + base + lane * 8u;
+            float4 x0 = reinterpret_cast<const float4 *>(xp)[0];
+            float4 x1 = reinterpret_cast<const float4 *>(xp)[1];
+            sum0 += ergo_iq2_step(r0, sub, entry, s_grid_lo, s_grid_hi, x0, x1);
+            sum1 += ergo_iq2_step(r1, sub, entry, s_grid_lo, s_grid_hi, x0, x1);
+            sum2 += ergo_iq2_step(r2, sub, entry, s_grid_lo, s_grid_hi, x0, x1);
+            sum3 += ergo_iq2_step(r3, sub, entry, s_grid_lo, s_grid_hi, x0, x1);
+        }
+    } else if (TYPE == 12) {
+        unsigned j = lane >> 2, l0 = (lane & 3u) * 8u;
+        unsigned qbase = 16 + (j >> 1) * 32 + l0, shift = (j & 1u) * 4u;
+        for (unsigned base = 0; base < width; base += 256u, r0 += 144, r1 += 144, r2 += 144, r3 += 144) {
+            const float *xp = x + base + lane * 8u;
+            float4 x0 = reinterpret_cast<const float4 *>(xp)[0];
+            float4 x1 = reinterpret_cast<const float4 *>(xp)[1];
+            sum0 += ergo_q4k_step(r0, j, qbase, shift, x0, x1);
+            sum1 += ergo_q4k_step(r1, j, qbase, shift, x0, x1);
+            sum2 += ergo_q4k_step(r2, j, qbase, shift, x0, x1);
+            sum3 += ergo_q4k_step(r3, j, qbase, shift, x0, x1);
+        }
+    } else if (TYPE == 8) {
+        unsigned base = 0;
+        unsigned blk = lane >> 2, sub = lane & 3u;
+        for (; base + 256u <= width; base += 256u, r0 += 8u * 34u, r1 += 8u * 34u, r2 += 8u * 34u, r3 += 8u * 34u) {
+            const float *xp = x + base + lane * 8u;
+            float4 x0 = reinterpret_cast<const float4 *>(xp)[0];
+            float4 x1 = reinterpret_cast<const float4 *>(xp)[1];
+            sum0 += ergo_q8_step(r0, blk, sub, x0, x1);
+            sum1 += ergo_q8_step(r1, blk, sub, x0, x1);
+            sum2 += ergo_q8_step(r2, blk, sub, x0, x1);
+            sum3 += ergo_q8_step(r3, blk, sub, x0, x1);
+        }
+        for (; base < width; base += 32u, r0 += 34u, r1 += 34u, r2 += 34u, r3 += 34u) {
+            float xv = x[base + lane];
+            sum0 += ERGO_HALF(*(const unsigned short *)r0) * (float)(signed char)r0[2u + lane] * xv;
+            sum1 += ERGO_HALF(*(const unsigned short *)r1) * (float)(signed char)r1[2u + lane] * xv;
+            sum2 += ERGO_HALF(*(const unsigned short *)r2) * (float)(signed char)r2[2u + lane] * xv;
+            sum3 += ERGO_HALF(*(const unsigned short *)r3) * (float)(signed char)r3[2u + lane] * xv;
+        }
+    } else {
+        unsigned group = lane >> 1, offset = (lane & 1u) * 8u;
+        unsigned q = 16 + 32 * (group >> 3) + 16 * (group & 1u) + offset;
+        unsigned shift = 2u * ((group >> 1) & 3u);
+        for (unsigned base = 0; base < width; base += 256u, r0 += 84, r1 += 84, r2 += 84, r3 += 84) {
+            const float *xp = x + base + lane * 8u;
+            float4 x0 = reinterpret_cast<const float4 *>(xp)[0];
+            float4 x1 = reinterpret_cast<const float4 *>(xp)[1];
+            sum0 += ergo_q2k_step(r0, group, q, shift, x0, x1);
+            sum1 += ergo_q2k_step(r1, group, q, shift, x0, x1);
+            sum2 += ergo_q2k_step(r2, group, q, shift, x0, x1);
+            sum3 += ergo_q2k_step(r3, group, q, shift, x0, x1);
+        }
+    }
+    float v0 = ergo_dot_reduce(sum0);
+    float v1 = ergo_dot_reduce(sum1);
+    float v2 = ergo_dot_reduce(sum2);
+    float v3 = ergo_dot_reduce(sum3);
+    if (!lane) {
+        if (RELU2) {
+            v0 = ergo_bf_relu2(v0);
+            v1 = ergo_bf_relu2(v1);
+            v2 = ergo_bf_relu2(v2);
+            v3 = ergo_bf_relu2(v3);
+        }
+        out[row0 + 0] = v0;
+        out[row0 + 1] = v1;
+        out[row0 + 2] = v2;
+        out[row0 + 3] = v3;
     }
 }
 #endif

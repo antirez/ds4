@@ -57,8 +57,9 @@ int ds4_gpu_ergo_bind_device(int device) {
 #endif
 }
 
-int ds4_gpu_ergo_project(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight, const ds4_gpu_tensor *input,
-                         uint32_t type, uint32_t width, uint32_t rows, uint32_t batch) {
+static inline int ergo_project_validate(const ds4_gpu_tensor *out, const ds4_gpu_tensor *weight,
+                                        const ds4_gpu_tensor *input, uint32_t type, uint32_t width,
+                                        uint32_t rows, uint32_t batch, uint32_t *stride_out) {
     if (!width || !rows || !batch || width > UINT32_MAX / 2 ||
         (type != 30 && type != 8 && type != 12 && type != 16 && type != 10) ||
         (type == 8 && width % 32) || ((type == 10 || type == 12 || type == 16) && width % 256))
@@ -71,6 +72,40 @@ int ds4_gpu_ergo_project(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight, cons
     if (ds4_gpu_tensor_bytes(weight) < (uint64_t)stride * rows ||
         ds4_gpu_tensor_bytes(input) / sizeof(float) < (uint64_t)width * batch ||
         ds4_gpu_tensor_bytes(out) / sizeof(float) < (uint64_t)rows * batch)
+        return 0;
+    *stride_out = stride;
+    return 1;
+}
+
+#ifndef __OBJC__
+template <bool RELU2>
+static inline int ergo_launch_b1_4r(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight,
+                                    const ds4_gpu_tensor *input, uint32_t type, uint32_t width,
+                                    uint32_t rows, uint32_t stride) {
+    unsigned grid = (unsigned)(((uint64_t)rows + 31u) / 32u);
+    float *y = (float *)out->ptr;
+    const unsigned char *w = (const unsigned char *)weight->ptr;
+    const float *x = (const float *)input->ptr;
+    if (type == 8)
+        kernel_ergo_project_b1_4r<8, RELU2><<<grid, 256>>>(y, w, x, width, rows, stride);
+    else if (type == 10)
+        kernel_ergo_project_b1_4r<10, RELU2><<<grid, 256>>>(y, w, x, width, rows, stride);
+    else if (type == 12)
+        kernel_ergo_project_b1_4r<12, RELU2><<<grid, 256>>>(y, w, x, width, rows, stride);
+    else
+        kernel_ergo_project_b1_4r<16, RELU2><<<grid, 256>>>(y, w, x, width, rows, stride);
+#ifdef __HIPCC__
+    return hipGetLastError() == hipSuccess;
+#else
+    return cudaGetLastError() == cudaSuccess;
+#endif
+}
+#endif
+
+int ds4_gpu_ergo_project(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight, const ds4_gpu_tensor *input,
+                         uint32_t type, uint32_t width, uint32_t rows, uint32_t batch) {
+    uint32_t stride = 0;
+    if (!ergo_project_validate(out, weight, input, type, width, rows, batch, &stride))
         return 0;
 #ifdef __OBJC__
     @autoreleasepool {
@@ -100,6 +135,8 @@ int ds4_gpu_ergo_project(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight, cons
         return ds4_gpu_finish_command_buffer(cb, owned, "Ergo projection");
     }
 #else
+    if (batch == 1 && rows >= 8192 && (rows & 3u) == 0 && (type == 8 || type == 10 || type == 12 || type == 16))
+        return ergo_launch_b1_4r<false>(out, weight, input, type, width, rows, stride);
     if (type != 30 && batch >= 8 && rows % 32 == 0) {
         float *y = (float *)out->ptr;
         const unsigned char *w = (const unsigned char *)weight->ptr;
@@ -241,6 +278,44 @@ int ds4_gpu_ergo_rows(const ds4_ergo_args *p, ds4_gpu_tensor *out, ds4_gpu_tenso
 #endif
 }
 
+int ds4_gpu_ergo_project_relu2(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight,
+                               const ds4_gpu_tensor *input, uint32_t type, uint32_t width,
+                               uint32_t rows, uint32_t batch) {
+#ifndef __OBJC__
+    if (batch == 1 && (type == 8 || type == 10 || type == 12 || type == 16)) {
+        uint32_t stride = 0;
+        if (!ergo_project_validate(out, weight, input, type, width, rows, batch, &stride))
+            return 0;
+        if (rows >= 8192 && (rows & 3u) == 0)
+            return ergo_launch_b1_4r<true>(out, weight, input, type, width, rows, stride);
+        dim3 grid(((uint64_t)rows + 7) / 8, 1);
+        float *y = (float *)out->ptr;
+        const unsigned char *w = (const unsigned char *)weight->ptr;
+        const float *x = (const float *)input->ptr;
+        if (type == 8)
+            kernel_ergo_project_t_act<8, true><<<grid, 256>>>(y, w, x, width, rows, stride);
+        else if (type == 10)
+            kernel_ergo_project_t_act<10, true><<<grid, 256>>>(y, w, x, width, rows, stride);
+        else if (type == 12)
+            kernel_ergo_project_t_act<12, true><<<grid, 256>>>(y, w, x, width, rows, stride);
+        else
+            kernel_ergo_project_t_act<16, true><<<grid, 256>>>(y, w, x, width, rows, stride);
+#ifdef __HIPCC__
+        return hipGetLastError() == hipSuccess;
+#else
+        return cudaGetLastError() == cudaSuccess;
+#endif
+    }
+#endif
+    if (!ds4_gpu_ergo_project(out, weight, input, type, width, rows, batch))
+        return 0;
+    ds4_ergo_args args = {};
+    args.op = ERGO_RELU2;
+    args.dim = rows;
+    args.rows = batch;
+    return ds4_gpu_ergo_rows(&args, out, NULL, out, NULL, NULL, NULL);
+}
+
 #if !defined(__OBJC__) && !defined(__HIPCC__)
 struct ds4_ergo_uploader {
     int device;
@@ -337,6 +412,38 @@ int ds4_gpu_ergo_uploader_copy(ds4_ergo_uploader *u, ds4_gpu_tensor *dst, uint64
     return ds4_gpu_ergo_uploader_queue(u, 0, dst, dst_offset, bytes) &&
            ds4_gpu_ergo_uploader_sync(u);
 }
+
+void *ds4_gpu_ergo_host_alloc(uint64_t bytes) {
+    void *p = NULL;
+    size_t sz = bytes ? (size_t)bytes : 1u;
+    if (cudaHostAlloc(&p, sz, cudaHostAllocDefault) == cudaSuccess) {
+        memset(p, 0, sz);
+        return p;
+    }
+    (void)cudaGetLastError();
+    return NULL;
+}
+
+void ds4_gpu_ergo_host_free(void *ptr) {
+    if (ptr)
+        (void)cudaFreeHost(ptr);
+}
+
+int ds4_gpu_ergo_tensor_write_async(ds4_gpu_tensor *dst, uint64_t offset,
+                                    const void *src, uint64_t bytes) {
+    if (!dst || !src || offset > dst->bytes || bytes > dst->bytes - offset)
+        return 0;
+    if (bytes == 0)
+        return 1;
+    int d = ds4_tensor_device_idx(dst);
+    int ok = 0;
+    WITH_DEVICE(g_gpu[d].device_id) {
+        ok = cuda_ok(cudaMemcpyAsync((char *)dst->ptr + offset, src, (size_t)bytes,
+                                   cudaMemcpyHostToDevice, 0),
+                     "Ergo async tensor write");
+    }
+    return ok;
+}
 #else
 struct ds4_ergo_uploader {
     void *buf[2];
@@ -399,5 +506,18 @@ int ds4_gpu_ergo_uploader_copy(ds4_ergo_uploader *u, ds4_gpu_tensor *dst, uint64
                                uint64_t bytes) {
     return ds4_gpu_ergo_uploader_queue(u, 0, dst, dst_offset, bytes) &&
            ds4_gpu_ergo_uploader_sync(u);
+}
+
+void *ds4_gpu_ergo_host_alloc(uint64_t bytes) {
+    return calloc(1, bytes ? (size_t)bytes : 1u);
+}
+
+void ds4_gpu_ergo_host_free(void *ptr) {
+    free(ptr);
+}
+
+int ds4_gpu_ergo_tensor_write_async(ds4_gpu_tensor *dst, uint64_t offset,
+                                    const void *src, uint64_t bytes) {
+    return ds4_gpu_tensor_write(dst, offset, src, bytes);
 }
 #endif
