@@ -150,10 +150,12 @@ Both models have a one-layer multi-token predictor.
 See the [Qwen4 model card](https://huggingface.co/Qwen/Qwen4-35B-A3B) and
 the [Flash Next model card](https://huggingface.co/Qwen/Qwen3.8-Flash-Next).
 
-Run the DS4 Q8_0 pack with its embedded predictor.
+Download the text model and enable its embedded predictor with `--mtp`.
+The weights and verification report are in the [DS4 Q8_0 release](https://huggingface.co/m3ftwz/Qwen4-35B-A3B-DS4-Q8).
 
 ```sh
-./ds4 -m gguf/Qwen4-35B-A3B-DS4-Q8_0.gguf --ctx 8192 --mtp -p "What is a lunar eclipse?"
+./download_model.sh qwen4-35b-q8
+./ds4 --ctx 8192 --mtp -p "What is a lunar eclipse?"
 ```
 
 The file occupies 74.14 GiB. The runtime reads the 38.15 GiB BF16 n-gram
@@ -162,10 +164,12 @@ additional memory for the chosen context and prefill chunk. The model's
 native context is 1,048,576 tokens. On Metal, `--ssd-streaming` can move
 routed experts to disk to leave more RAM for context.
 
-Use `--vision gguf/mmproj-Qwen4-35B-A3B-Q8_0.gguf` for image input.
+For image input, run `./download_model.sh qwen4-35b-vision` and add
+`--vision gguf/mmproj-Qwen4-35B-A3B-Q8_0.gguf` to the launch command.
 `ds4-server` advertises `qwen4-35b-a3b`. Its default reasoning effort is
 `high`. The chat API accepts `low`, `high`, `xhigh`, and `off`.
-See the [Q8 pack recipe](../gguf-tools/README.md#qwen4-35b-a3b-q8) for conversion details.
+For conversion and throughput measurements, see the [Q8 pack recipe](../gguf-tools/README.md#qwen4-35b-a3b-q8)
+and the [standard DS4 context sweep](PERFORMANCE.md#context-sweeps).
 
 ## Qwen3.8 Flash Next
 

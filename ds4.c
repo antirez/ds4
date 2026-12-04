@@ -61543,9 +61543,9 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
             ok = ds4_gpu_flush_commands() != 0;
     }
     if (prof_on) {
-        fprintf(stderr, "ds4: Qwen3.8 prefill stage ms/chunk (pos=%u T=%u ok=%d): "
+        fprintf(stderr, "ds4: %s prefill stage ms/chunk (pos=%u T=%u ok=%d): "
                 "ple %.1f hc_attn %.1f gdn %.1f attn %.1f hc_ffn %.1f moe %.1f\n",
-                pos0, T, ok ? 1 : 0, 1000.0 * prof[0], 1000.0 * prof[1],
+                g_ds4_shape.name, pos0, T, ok ? 1 : 0, 1000.0 * prof[0], 1000.0 * prof[1],
                 1000.0 * prof[2], 1000.0 * prof[3], 1000.0 * prof[4], 1000.0 * prof[5]);
     }
 #undef QWEN4_PROF
@@ -61586,7 +61586,7 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
         static int n_calls;
         acc[0] += t1 - t0; acc[1] += t2 - t1; acc[2] += t3 - t2; acc[3] += now_sec() - t3;
         if (++n_calls % 50 == 0) {
-            fprintf(stderr, "ds4: Qwen3.8 forward(T=%u) avg ms: stage %.3f encode %.3f gpu %.3f read %.3f\n", T,
+            fprintf(stderr, "ds4: %s forward(T=%u) avg ms: stage %.3f encode %.3f gpu %.3f read %.3f\n", g_ds4_shape.name, T,
                     1e3 * acc[0] / 50, 1e3 * acc[1] / 50, 1e3 * acc[2] / 50, 1e3 * acc[3] / 50);
             memset(acc, 0, sizeof(acc));
         }
@@ -70971,15 +70971,15 @@ static int qwen4_first_token_test(const ds4_model *model, const ds4_vocab *vocab
                 }
             }
         }
-        printf("Qwen3.8 GPU-vs-CPU: %u tokens (chunk %u), worst max|diff|=%g, top1 agree %u/%u\n",
-               n_seq, chunk, (double)worst, agree, scored);
+        printf("%s GPU-vs-CPU: %u tokens (chunk %u), worst max|diff|=%g, top1 agree %u/%u\n",
+               g_ds4_shape.name, n_seq, chunk, (double)worst, agree, scored);
         if (draft) {
-            printf("Qwen3.8 GPU-vs-CPU MTP: worst max|diff|=%g, top1 agree %u/%u\n",
-                   (double)mtp_worst, mtp_agree, mtp_scored);
+            printf("%s GPU-vs-CPU MTP: worst max|diff|=%g, top1 agree %u/%u\n",
+                   g_ds4_shape.name, (double)mtp_worst, mtp_agree, mtp_scored);
         }
         if (batch_check) {
-            printf("Qwen3.8 MTP batch check: %u pairs passed, worst max|diff|=%g\n",
-                   batch_scored, (double)batch_worst);
+            printf("%s MTP batch check: %u pairs passed, worst max|diff|=%g\n",
+                   g_ds4_shape.name, batch_scored, (double)batch_worst);
         }
         free(gpu);
         qwen4_graph_free(g);
@@ -71011,7 +71011,7 @@ static int qwen4_first_token_test(const ds4_model *model, const ds4_vocab *vocab
             }
         }
     }
-    printf("top logits after Qwen3.8 CPU pass over %u tokens:\n", n_seq);
+    printf("top logits after %s CPU pass over %u tokens:\n", g_ds4_shape.name, n_seq);
     for (int i = 0; i < 8; i++) {
         const int id = best[i];
         if (id >= 0 && id < vocab->n_vocab) {
@@ -76931,8 +76931,8 @@ void ds4_session_free(ds4_session *s) {
         if (ds4_session_is_qwen4(s)) {
             s->engine->qwen4_session_bytes -= s->qwen4_reserved_graph_bytes;
             if (s->engine && s->engine->glm_mtp_timing && s->qwen4_spec_cycles) {
-                fprintf(stderr, "ds4: Qwen3.8 mtp: %" PRIu64 " verify cycles, %" PRIu64 " first drafts accepted (%.1f%%)\n",
-                        s->qwen4_spec_cycles, s->qwen4_spec_accepted,
+                fprintf(stderr, "ds4: %s mtp: %" PRIu64 " verify cycles, %" PRIu64 " first drafts accepted (%.1f%%)\n",
+                        g_ds4_shape.name, s->qwen4_spec_cycles, s->qwen4_spec_accepted,
                         100.0 * (double)s->qwen4_spec_accepted / (double)s->qwen4_spec_cycles);
             }
             free(s->qwen4_verify_logits);
@@ -82555,8 +82555,8 @@ static bool qwen4_graph_encode_native_session_batch(ds4_decode_item *items, int 
                  qwen4_gemv(g->batch_logits, m, w->output, g->mixed, T);
 
     if (timing) {
-        fprintf(stderr, "ds4: Qwen3.8 batch(T=%u) ms: stage %.1f ple %.1f hc_attn %.1f "
-                "gdn %.1f attn %.1f hc_ffn %.1f moe %.1f\n", T,
+        fprintf(stderr, "ds4: %s batch(T=%u) ms: stage %.1f ple %.1f hc_attn %.1f "
+                "gdn %.1f attn %.1f hc_ffn %.1f moe %.1f\n", g_ds4_shape.name, T,
                 1e3 * prof[0], 1e3 * prof[1], 1e3 * prof[2], 1e3 * prof[3],
                 1e3 * prof[4], 1e3 * prof[5], 1e3 * prof[6]);
     }

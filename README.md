@@ -174,6 +174,11 @@ and setup.
 With the matching encoder passed as `--vision FILE`, use `/read image.png`
 in the CLI or `view_image` in the native agent.
 
+Download Qwen4-35B-A3B with `./download_model.sh qwen4-35b-q8` and run
+`./ds4 --ctx 8192 --mtp` to use its embedded predictor. The 74.14 GiB GGUF
+includes 38.15 GiB of BF16 n-grams read on demand from a local SSD.
+See the [model guide](docs/MODELS.md#qwen4-35b-a3b) for memory and vision setup.
+
 Qwen3.8's smaller Q2 release has **41.73 GiB** of main/MTP weights,
 with imatrix IQ2_XXS gate/up experts and padded Q2_K down projections.
 It is the starting option for 64 GB Macs.
