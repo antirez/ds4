@@ -53,6 +53,8 @@ int ds4_gpu_ergo_sum_mix_norm_b1(ds4_gpu_tensor *state, ds4_gpu_tensor *norm_out
                                  const ds4_gpu_tensor *w_next_norm, uint32_t dim, uint32_t used,
                                  float eps);
 int ds4_gpu_ergo_read_async(const ds4_gpu_tensor *src, uint64_t offset, void *dst, uint64_t bytes);
+int ds4_gpu_ergo_read_async2(const ds4_gpu_tensor *src1, uint64_t off1, void *dst1, uint64_t bytes1,
+                             const ds4_gpu_tensor *src2, uint64_t off2, void *dst2, uint64_t bytes2);
 int ds4_gpu_ergo_read_sync(void);
 
 typedef struct ds4_ergo_uploader ds4_ergo_uploader;
@@ -68,7 +70,7 @@ int ds4_gpu_ergo_uploader_queue(ds4_ergo_uploader *u, unsigned slot, ds4_gpu_ten
 int ds4_gpu_ergo_uploader_sync(ds4_ergo_uploader *u);
 
 typedef struct ds4_ergo_dma ds4_ergo_dma;
-enum { DS4_ERGO_DMA_EVENTS = 16 };
+enum { DS4_ERGO_DMA_EVENTS = 32 };
 
 void *ds4_gpu_ergo_host_alloc_raw(uint64_t bytes);
 int ds4_gpu_ergo_uploader_copy_from(ds4_ergo_uploader *u, ds4_gpu_tensor *dst, uint64_t dst_offset,
@@ -81,6 +83,8 @@ int ds4_gpu_ergo_dma_enqueue_pair(ds4_ergo_dma *dma, uint32_t event_idx,
                                   ds4_gpu_tensor *down_dst, const void *down_src, uint64_t down_bytes);
 int ds4_gpu_ergo_dma_wait_event(ds4_ergo_dma *dma, uint32_t event_idx);
 int ds4_gpu_ergo_dma_sync(ds4_ergo_dma *dma);
+int ds4_gpu_ergo_dma_copy_d2d_pair(ds4_gpu_tensor *up_dst, const ds4_gpu_tensor *up_src, uint64_t up_bytes,
+                                   ds4_gpu_tensor *down_dst, const ds4_gpu_tensor *down_src, uint64_t down_bytes);
 #ifdef __cplusplus
 }
 #endif

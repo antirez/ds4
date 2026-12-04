@@ -666,6 +666,39 @@ int ds4_gpu_ergo_dma_sync(ds4_ergo_dma *dma) {
     return cuda_ok(cudaStreamSynchronize(dma->stream), "Ergo DMA stream sync");
 }
 
+int ds4_gpu_ergo_dma_copy_d2d_pair(ds4_gpu_tensor *up_dst, const ds4_gpu_tensor *up_src, uint64_t up_bytes,
+                                   ds4_gpu_tensor *down_dst, const ds4_gpu_tensor *down_src, uint64_t down_bytes) {
+    if (up_bytes > 0 && (!up_dst || !up_dst->ptr || !up_src || !up_src->ptr ||
+                         up_bytes > up_dst->bytes || up_bytes > up_src->bytes))
+        return 0;
+    if (down_bytes > 0 && (!down_dst || !down_dst->ptr || !down_src || !down_src->ptr ||
+                           down_bytes > down_dst->bytes || down_bytes > down_src->bytes))
+        return 0;
+    if (up_bytes == 0 && down_bytes == 0)
+        return 1;
+    int d = up_bytes > 0 ? ds4_tensor_device_idx(up_dst) : ds4_tensor_device_idx(down_dst);
+    if (d < 0 || d >= DS4_MAX_GPUS)
+        return 0;
+    if (up_bytes > 0 && (ds4_tensor_device_idx(up_dst) != d || ds4_tensor_device_idx(up_src) != d))
+        return 0;
+    if (down_bytes > 0 && (ds4_tensor_device_idx(down_dst) != d || ds4_tensor_device_idx(down_src) != d))
+        return 0;
+    int ok = 1;
+    WITH_DEVICE(g_gpu[d].device_id) {
+        if (up_bytes > 0 &&
+            !cuda_ok(cudaMemcpyAsync(up_dst->ptr, up_src->ptr, (size_t)up_bytes,
+                                     cudaMemcpyDeviceToDevice, 0),
+                     "Ergo DMA D2D up"))
+            ok = 0;
+        if (ok && down_bytes > 0 &&
+            !cuda_ok(cudaMemcpyAsync(down_dst->ptr, down_src->ptr, (size_t)down_bytes,
+                                     cudaMemcpyDeviceToDevice, 0),
+                     "Ergo DMA D2D down"))
+            ok = 0;
+    }
+    return ok;
+}
+
 void *ds4_gpu_ergo_host_alloc(uint64_t bytes) {
     void *p = NULL;
     size_t sz = bytes ? (size_t)bytes : 1u;
@@ -712,6 +745,22 @@ static cudaEvent_t  g_ergo_d2h_event[DS4_MAX_GPUS];
 static int          g_ergo_d2h_ready[DS4_MAX_GPUS];
 static int          g_ergo_d2h_last_tier = -1;
 
+static int ergo_ensure_d2h_ready(int d) {
+    if (!g_ergo_d2h_ready[d]) {
+        if (cuda_ok(cudaStreamCreateWithFlags(&g_ergo_d2h_stream[d], cudaStreamNonBlocking),
+                    "Ergo D2H stream")) {
+            if (cuda_ok(cudaEventCreateWithFlags(&g_ergo_d2h_event[d], cudaEventDisableTiming),
+                        "Ergo D2H event")) {
+                g_ergo_d2h_ready[d] = 1;
+            } else {
+                (void)cudaStreamDestroy(g_ergo_d2h_stream[d]);
+                g_ergo_d2h_stream[d] = NULL;
+            }
+        }
+    }
+    return g_ergo_d2h_ready[d];
+}
+
 int ds4_gpu_ergo_read_async(const ds4_gpu_tensor *src, uint64_t offset, void *dst, uint64_t bytes) {
     if (!src || (!dst && bytes != 0) || offset > src->bytes || bytes > src->bytes - offset)
         return 0;
@@ -722,25 +771,47 @@ int ds4_gpu_ergo_read_async(const ds4_gpu_tensor *src, uint64_t offset, void *ds
         return 0;
     int ok = 0;
     WITH_DEVICE(g_gpu[d].device_id) {
-        if (!g_ergo_d2h_ready[d]) {
-            if (cuda_ok(cudaStreamCreateWithFlags(&g_ergo_d2h_stream[d], cudaStreamNonBlocking),
-                        "Ergo D2H stream")) {
-                if (cuda_ok(cudaEventCreateWithFlags(&g_ergo_d2h_event[d], cudaEventDisableTiming),
-                            "Ergo D2H event")) {
-                    g_ergo_d2h_ready[d] = 1;
-                } else {
-                    (void)cudaStreamDestroy(g_ergo_d2h_stream[d]);
-                    g_ergo_d2h_stream[d] = NULL;
-                }
-            }
-        }
-        if (g_ergo_d2h_ready[d] &&
+        if (ergo_ensure_d2h_ready(d) &&
             cuda_ok(cudaEventRecord(g_ergo_d2h_event[d], 0), "Ergo D2H event record") &&
             cuda_ok(cudaStreamWaitEvent(g_ergo_d2h_stream[d], g_ergo_d2h_event[d], 0),
                     "Ergo D2H stream wait") &&
             cuda_ok(cudaMemcpyAsync(dst, (const char *)src->ptr + offset, (size_t)bytes,
                                     cudaMemcpyDeviceToHost, g_ergo_d2h_stream[d]),
                     "Ergo D2H async read")) {
+            g_ergo_d2h_last_tier = d;
+            ok = 1;
+        }
+    }
+    return ok;
+}
+
+int ds4_gpu_ergo_read_async2(const ds4_gpu_tensor *src1, uint64_t off1, void *dst1, uint64_t bytes1,
+                             const ds4_gpu_tensor *src2, uint64_t off2, void *dst2, uint64_t bytes2) {
+    if (!src1 || (!dst1 && bytes1 != 0) || off1 > src1->bytes || bytes1 > src1->bytes - off1)
+        return 0;
+    if (bytes2 > 0 && (!src2 || !dst2 || off2 > src2->bytes || bytes2 > src2->bytes - off2))
+        return 0;
+    if (bytes1 == 0 && bytes2 == 0)
+        return 1;
+    int d = ds4_tensor_device_idx(bytes1 > 0 ? src1 : src2);
+    if (d < 0 || d >= DS4_MAX_GPUS)
+        return 0;
+    if (bytes1 > 0 && bytes2 > 0 && ds4_tensor_device_idx(src2) != d)
+        return 0;
+    int ok = 0;
+    WITH_DEVICE(g_gpu[d].device_id) {
+        if (ergo_ensure_d2h_ready(d) &&
+            cuda_ok(cudaEventRecord(g_ergo_d2h_event[d], 0), "Ergo D2H event record") &&
+            cuda_ok(cudaStreamWaitEvent(g_ergo_d2h_stream[d], g_ergo_d2h_event[d], 0),
+                    "Ergo D2H stream wait") &&
+            (bytes1 == 0 ||
+             cuda_ok(cudaMemcpyAsync(dst1, (const char *)src1->ptr + off1, (size_t)bytes1,
+                                     cudaMemcpyDeviceToHost, g_ergo_d2h_stream[d]),
+                     "Ergo D2H async read 1")) &&
+            (!(src2 && dst2 && bytes2 > 0) ||
+             cuda_ok(cudaMemcpyAsync(dst2, (const char *)src2->ptr + off2, (size_t)bytes2,
+                                     cudaMemcpyDeviceToHost, g_ergo_d2h_stream[d]),
+                     "Ergo D2H async read 2"))) {
             g_ergo_d2h_last_tier = d;
             ok = 1;
         }
@@ -947,6 +1018,25 @@ int ds4_gpu_ergo_dma_sync(ds4_ergo_dma *dma) {
     return hipStreamSynchronize(dma->stream) == hipSuccess;
 }
 
+int ds4_gpu_ergo_dma_copy_d2d_pair(ds4_gpu_tensor *up_dst, const ds4_gpu_tensor *up_src, uint64_t up_bytes,
+                                   ds4_gpu_tensor *down_dst, const ds4_gpu_tensor *down_src, uint64_t down_bytes) {
+    if (up_bytes > 0 && (!up_dst || !up_dst->ptr || !up_src || !up_src->ptr ||
+                         up_bytes > up_dst->bytes || up_bytes > up_src->bytes))
+        return 0;
+    if (down_bytes > 0 && (!down_dst || !down_dst->ptr || !down_src || !down_src->ptr ||
+                           down_bytes > down_dst->bytes || down_bytes > down_src->bytes))
+        return 0;
+    if (up_bytes == 0 && down_bytes == 0)
+        return 1;
+    if (up_bytes > 0 &&
+        hipMemcpyAsync(up_dst->ptr, up_src->ptr, (size_t)up_bytes, hipMemcpyDeviceToDevice, 0) != hipSuccess)
+        return 0;
+    if (down_bytes > 0 &&
+        hipMemcpyAsync(down_dst->ptr, down_src->ptr, (size_t)down_bytes, hipMemcpyDeviceToDevice, 0) != hipSuccess)
+        return 0;
+    return 1;
+}
+
 void *ds4_gpu_ergo_host_alloc(uint64_t bytes) {
     void *p = NULL;
     size_t sz = bytes ? (size_t)bytes : 1u;
@@ -979,6 +1069,17 @@ int ds4_gpu_ergo_tensor_write_async(ds4_gpu_tensor *dst, uint64_t offset,
 
 int ds4_gpu_ergo_read_async(const ds4_gpu_tensor *src, uint64_t offset, void *dst, uint64_t bytes) {
     return ds4_gpu_tensor_read(src, offset, dst, bytes);
+}
+
+int ds4_gpu_ergo_read_async2(const ds4_gpu_tensor *src1, uint64_t off1, void *dst1, uint64_t bytes1,
+                             const ds4_gpu_tensor *src2, uint64_t off2, void *dst2, uint64_t bytes2) {
+    if (bytes2 > 0 && (!src2 || !dst2))
+        return 0;
+    if (!ds4_gpu_tensor_read(src1, off1, dst1, bytes1))
+        return 0;
+    if (src2 && dst2 && bytes2 > 0)
+        return ds4_gpu_tensor_read(src2, off2, dst2, bytes2);
+    return 1;
 }
 
 int ds4_gpu_ergo_read_sync(void) {
@@ -1112,6 +1213,28 @@ int ds4_gpu_ergo_tensor_write_async(ds4_gpu_tensor *dst, uint64_t offset,
 
 int ds4_gpu_ergo_read_async(const ds4_gpu_tensor *src, uint64_t offset, void *dst, uint64_t bytes) {
     return ds4_gpu_tensor_read(src, offset, dst, bytes);
+}
+
+int ds4_gpu_ergo_read_async2(const ds4_gpu_tensor *src1, uint64_t off1, void *dst1, uint64_t bytes1,
+                             const ds4_gpu_tensor *src2, uint64_t off2, void *dst2, uint64_t bytes2) {
+    if (bytes2 > 0 && (!src2 || !dst2))
+        return 0;
+    if (!ds4_gpu_tensor_read(src1, off1, dst1, bytes1))
+        return 0;
+    if (src2 && dst2 && bytes2 > 0)
+        return ds4_gpu_tensor_read(src2, off2, dst2, bytes2);
+    return 1;
+}
+
+int ds4_gpu_ergo_dma_copy_d2d_pair(ds4_gpu_tensor *up_dst, const ds4_gpu_tensor *up_src, uint64_t up_bytes,
+                                   ds4_gpu_tensor *down_dst, const ds4_gpu_tensor *down_src, uint64_t down_bytes) {
+    (void)up_dst;
+    (void)up_src;
+    (void)up_bytes;
+    (void)down_dst;
+    (void)down_src;
+    (void)down_bytes;
+    return 0;
 }
 
 int ds4_gpu_ergo_read_sync(void) {
