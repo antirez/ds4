@@ -1150,6 +1150,59 @@ static int check_indexer_grouped_keys(const ds4_gpu_tensor *q, const ds4_gpu_ten
 }
 #endif
 
+#ifdef __APPLE__
+static int check_indexer_reuse_keys(void) {
+    enum { KEYS = 8192, ROWS = 17, HEADS = 32, DIM = 128, START = 8175 };
+    const size_t score_bytes = (size_t)ROWS * KEYS * sizeof(float);
+    ds4_gpu_tensor *qt = upload(NULL, (size_t)ROWS * HEADS * DIM * sizeof(float));
+    ds4_gpu_tensor *kt = upload(NULL, (size_t)KEYS * DIM * sizeof(float));
+    ds4_gpu_tensor *wt = upload(NULL, (size_t)ROWS * HEADS * sizeof(float));
+    ds4_gpu_tensor *base = upload(NULL, score_bytes);
+    ds4_gpu_tensor *test = upload(NULL, score_bytes);
+    CHECK(qt && kt && wt && base && test);
+    float *q = ds4_gpu_tensor_contents(qt), *k = ds4_gpu_tensor_contents(kt);
+    float *w = ds4_gpu_tensor_contents(wt);
+    const float *ref = ds4_gpu_tensor_contents(base), *got = ds4_gpu_tensor_contents(test);
+    CHECK(q && k && w && ref && got);
+    for (size_t i = 0; i < (size_t)ROWS * HEADS * DIM; ++i) q[i] = random_value();
+    for (size_t i = 0; i < (size_t)KEYS * DIM; ++i) k[i] = random_value();
+    for (size_t i = 0; i < (size_t)ROWS * HEADS; ++i) w[i] = bf16(random_value());
+
+    ds4_gpu_test_set_flags(DS4_GPU_TEST_COUNT_KERNELS);
+    const char *reuse_name = "kernel_dsv41_indexer_scores_mma_reuse_k";
+    const char *base_name = "kernel_dsv41_indexer_scores_mma";
+    const uint64_t base_before = ds4_gpu_test_kernel_runs(base_name);
+    const uint64_t reuse_before = ds4_gpu_test_kernel_runs(reuse_name);
+    CHECK(setenv("DS4_METAL_DISABLE_V41_INDEX_MMA_REUSE_K", "1", 1) == 0);
+    CHECK(ds4_gpu_dsv41_indexer_scores_batch(base, qt, wt, kt, KEYS, ROWS, START, 1));
+    CHECK(ds4_gpu_synchronize());
+    CHECK(ds4_gpu_test_kernel_runs(reuse_name) == reuse_before);
+    const uint64_t base_runs = ds4_gpu_test_kernel_runs(base_name) - base_before;
+    CHECK(unsetenv("DS4_METAL_DISABLE_V41_INDEX_MMA_REUSE_K") == 0);
+    CHECK(ds4_gpu_dsv41_indexer_scores_batch(test, qt, wt, kt, KEYS, ROWS, START, 1));
+    CHECK(ds4_gpu_synchronize());
+    const uint64_t reuse_runs = ds4_gpu_test_kernel_runs(reuse_name) - reuse_before;
+    const uint64_t comparison_base_runs = ds4_gpu_test_kernel_runs(base_name) - base_before - base_runs;
+    CHECK(reuse_runs + comparison_base_runs == base_runs);
+    ds4_gpu_test_set_flags(0);
+
+    /* The eight-key tile at 8184 is fully masked for queries 0 through 7.
+     * It becomes visible in the next group of eight. Query 16 uses a new
+     * threadgroup and sees the whole cache. */
+    CHECK(!memcmp(ref, got, score_bytes));
+    CHECK(got[7u * KEYS + 8184u] == -INFINITY);
+    CHECK(isfinite(got[9u * KEYS + 8184u]));
+    CHECK(isfinite(got[16u * KEYS + KEYS - 1u]));
+    ds4_gpu_tensor_free(test); ds4_gpu_tensor_free(base); ds4_gpu_tensor_free(wt);
+    ds4_gpu_tensor_free(kt); ds4_gpu_tensor_free(qt);
+    fprintf(stderr, "V4.1 indexer 8192 keys, 17 queries: %s, exact score bits PASS\n",
+            reuse_runs ? "reuse K" : "original path");
+    return 1;
+}
+#else
+static int check_indexer_reuse_keys(void) { return 1; }
+#endif
+
 static int check_indexer_batch(void) {
     enum { KEYS = 1025, ROWS = 33, HEADS = 32, DIM = 128 };
     ds4_gpu_tensor *qt = upload(NULL, (size_t)ROWS * HEADS * DIM * sizeof(float));
@@ -2319,7 +2372,7 @@ int main(int argc, char **argv) {
         return ok ? 0 : 1;
     }
     if (argc == 2 && !strcmp(argv[1], "--index-scores")) {
-        const int ok = ds4_gpu_init() && check_indexer_batch();
+        const int ok = ds4_gpu_init() && check_indexer_batch() && check_indexer_reuse_keys();
         ds4_gpu_cleanup();
         return ok ? 0 : 1;
     }
@@ -2391,7 +2444,7 @@ int main(int argc, char **argv) {
     if (argc != 1) return 2;
     int ok = ds4_gpu_init() && check_router() && check_quantization() && check_engram() && check_rope_stride() &&
              check_rope_quantize() && check_deferred_hc() && check_pool() && check_candidates() && check_candidates_batch(16449, 17, 16400) &&
-             check_candidates_batch(17017, 17, 17000) && check_sparse_gather() && check_indexer_batch() &&
+             check_candidates_batch(17017, 17, 17000) && check_sparse_gather() && check_indexer_batch() && check_indexer_reuse_keys() &&
              check_index_score_wide() && check_index_candidates() && check_embedding() && check_index_projection() && check_general_topk() &&
              check_topk_select() && check_causal_topk() && check_indexer_all() && check_compact_carry() &&
              check_attention_output(false) && check_tp_attention();
