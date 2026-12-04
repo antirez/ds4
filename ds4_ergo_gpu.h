@@ -66,6 +66,21 @@ void *ds4_gpu_ergo_uploader_buf_slot(ds4_ergo_uploader *u, unsigned slot); /* sl
 int ds4_gpu_ergo_uploader_queue(ds4_ergo_uploader *u, unsigned slot, ds4_gpu_tensor *dst,
                                 uint64_t dst_offset, uint64_t bytes);
 int ds4_gpu_ergo_uploader_sync(ds4_ergo_uploader *u);
+
+typedef struct ds4_ergo_dma ds4_ergo_dma;
+enum { DS4_ERGO_DMA_EVENTS = 16 };
+
+void *ds4_gpu_ergo_host_alloc_raw(uint64_t bytes);
+int ds4_gpu_ergo_uploader_copy_from(ds4_ergo_uploader *u, ds4_gpu_tensor *dst, uint64_t dst_offset,
+                                    const void *pinned_src, uint64_t bytes);
+
+ds4_ergo_dma *ds4_gpu_ergo_dma_create(int device);
+void ds4_gpu_ergo_dma_free(ds4_ergo_dma *dma);
+int ds4_gpu_ergo_dma_enqueue_pair(ds4_ergo_dma *dma, uint32_t event_idx,
+                                  ds4_gpu_tensor *up_dst, const void *up_src, uint64_t up_bytes,
+                                  ds4_gpu_tensor *down_dst, const void *down_src, uint64_t down_bytes);
+int ds4_gpu_ergo_dma_wait_event(ds4_ergo_dma *dma, uint32_t event_idx);
+int ds4_gpu_ergo_dma_sync(ds4_ergo_dma *dma);
 #ifdef __cplusplus
 }
 #endif

@@ -568,6 +568,104 @@ int ds4_gpu_ergo_uploader_copy(ds4_ergo_uploader *u, ds4_gpu_tensor *dst, uint64
            ds4_gpu_ergo_uploader_sync(u);
 }
 
+int ds4_gpu_ergo_uploader_copy_from(ds4_ergo_uploader *u, ds4_gpu_tensor *dst, uint64_t dst_offset,
+                                    const void *pinned_src, uint64_t bytes) {
+    if (!u || !dst || !pinned_src || !dst->ptr || dst_offset > dst->bytes ||
+        bytes > dst->bytes - dst_offset)
+        return 0;
+    if (bytes == 0)
+        return 1;
+    if (!cuda_ok(cudaSetDevice(u->device), "Ergo uploader copy_from set device"))
+        return 0;
+    return cuda_ok(cudaMemcpyAsync((char *)dst->ptr + dst_offset, pinned_src, (size_t)bytes,
+                                   cudaMemcpyHostToDevice, u->stream),
+                   "Ergo uploader copy_from H2D") &&
+           cuda_ok(cudaStreamSynchronize(u->stream), "Ergo uploader copy_from sync");
+}
+
+struct ds4_ergo_dma {
+    int device;
+    cudaStream_t stream;
+    cudaEvent_t events[DS4_ERGO_DMA_EVENTS];
+};
+
+ds4_ergo_dma *ds4_gpu_ergo_dma_create(int device) {
+    if (!cuda_ok(cudaSetDevice(device), "Ergo DMA set device"))
+        return NULL;
+    ds4_ergo_dma *d = (ds4_ergo_dma *)calloc(1, sizeof(*d));
+    if (!d)
+        return NULL;
+    d->device = device;
+    if (!cuda_ok(cudaStreamCreateWithFlags(&d->stream, cudaStreamNonBlocking), "Ergo DMA stream")) {
+        free(d);
+        return NULL;
+    }
+    for (unsigned i = 0; i < DS4_ERGO_DMA_EVENTS; i++) {
+        if (!cuda_ok(cudaEventCreateWithFlags(&d->events[i], cudaEventDisableTiming),
+                     "Ergo DMA event")) {
+            for (unsigned j = 0; j < i; j++)
+                (void)cudaEventDestroy(d->events[j]);
+            (void)cudaStreamDestroy(d->stream);
+            free(d);
+            return NULL;
+        }
+    }
+    return d;
+}
+
+void ds4_gpu_ergo_dma_free(ds4_ergo_dma *dma) {
+    if (!dma)
+        return;
+    (void)cudaSetDevice(dma->device);
+    for (unsigned i = 0; i < DS4_ERGO_DMA_EVENTS; i++) {
+        if (dma->events[i])
+            (void)cudaEventDestroy(dma->events[i]);
+    }
+    if (dma->stream)
+        (void)cudaStreamDestroy(dma->stream);
+    free(dma);
+}
+
+int ds4_gpu_ergo_dma_enqueue_pair(ds4_ergo_dma *dma, uint32_t event_idx,
+                                  ds4_gpu_tensor *up_dst, const void *up_src, uint64_t up_bytes,
+                                  ds4_gpu_tensor *down_dst, const void *down_src, uint64_t down_bytes) {
+    if (!dma || event_idx >= DS4_ERGO_DMA_EVENTS)
+        return 0;
+    if (up_bytes > 0 && (!up_dst || !up_dst->ptr || !up_src || up_bytes > up_dst->bytes))
+        return 0;
+    if (down_bytes > 0 && (!down_dst || !down_dst->ptr || !down_src || down_bytes > down_dst->bytes))
+        return 0;
+    if (!cuda_ok(cudaSetDevice(dma->device), "Ergo DMA enqueue set device"))
+        return 0;
+    if (up_bytes > 0 &&
+        !cuda_ok(cudaMemcpyAsync(up_dst->ptr, up_src, (size_t)up_bytes, cudaMemcpyHostToDevice,
+                                 dma->stream),
+                 "Ergo DMA H2D up"))
+        return 0;
+    if (down_bytes > 0 &&
+        !cuda_ok(cudaMemcpyAsync(down_dst->ptr, down_src, (size_t)down_bytes, cudaMemcpyHostToDevice,
+                                 dma->stream),
+                 "Ergo DMA H2D down"))
+        return 0;
+    return cuda_ok(cudaEventRecord(dma->events[event_idx], dma->stream), "Ergo DMA event record");
+}
+
+int ds4_gpu_ergo_dma_wait_event(ds4_ergo_dma *dma, uint32_t event_idx) {
+    if (!dma || event_idx >= DS4_ERGO_DMA_EVENTS)
+        return 0;
+    if (!cuda_ok(cudaSetDevice(dma->device), "Ergo DMA wait set device"))
+        return 0;
+    return cuda_ok(cudaStreamWaitEvent(0, dma->events[event_idx], 0), "Ergo DMA stream wait event");
+}
+
+int ds4_gpu_ergo_dma_sync(ds4_ergo_dma *dma) {
+    if (!dma)
+        return 0;
+    if (!cuda_ok(cudaSetDevice(dma->device), "Ergo DMA sync set device"))
+        return 0;
+    return cuda_ok(cudaStreamSynchronize(dma->stream), "Ergo DMA stream sync");
+}
+
 void *ds4_gpu_ergo_host_alloc(uint64_t bytes) {
     void *p = NULL;
     size_t sz = bytes ? (size_t)bytes : 1u;
@@ -575,6 +673,15 @@ void *ds4_gpu_ergo_host_alloc(uint64_t bytes) {
         memset(p, 0, sz);
         return p;
     }
+    (void)cudaGetLastError();
+    return NULL;
+}
+
+void *ds4_gpu_ergo_host_alloc_raw(uint64_t bytes) {
+    void *p = NULL;
+    size_t sz = bytes ? (size_t)bytes : 1u;
+    if (cudaMallocHost(&p, sz) == cudaSuccess)
+        return p;
     (void)cudaGetLastError();
     return NULL;
 }
@@ -651,6 +758,232 @@ int ds4_gpu_ergo_read_sync(void) {
     }
     return ok;
 }
+#elif defined(__HIPCC__)
+struct ds4_ergo_uploader {
+    int device;
+    hipStream_t stream;
+    void *buf[2];
+    uint64_t cap;
+    int pinned[2];
+};
+
+ds4_ergo_uploader *ds4_gpu_ergo_uploader_create(int device, uint64_t staging_bytes) {
+    if (!staging_bytes)
+        return NULL;
+    if (hipSetDevice(device) != hipSuccess)
+        return NULL;
+    ds4_ergo_uploader *u = (ds4_ergo_uploader *)calloc(1, sizeof(*u));
+    if (!u)
+        return NULL;
+    u->device = device;
+    u->cap = staging_bytes;
+    if (hipStreamCreateWithFlags(&u->stream, hipStreamNonBlocking) != hipSuccess) {
+        free(u);
+        return NULL;
+    }
+    for (unsigned i = 0; i < 2; i++) {
+        if (hipHostMalloc(&u->buf[i], (size_t)staging_bytes, 0) == hipSuccess) {
+            u->pinned[i] = 1;
+        } else {
+            (void)hipGetLastError();
+            u->buf[i] = malloc((size_t)staging_bytes);
+            if (!u->buf[i]) {
+                ds4_gpu_ergo_uploader_free(u);
+                return NULL;
+            }
+            u->pinned[i] = 0;
+        }
+    }
+    return u;
+}
+
+void ds4_gpu_ergo_uploader_free(ds4_ergo_uploader *u) {
+    if (!u)
+        return;
+    (void)hipSetDevice(u->device);
+    (void)hipStreamDestroy(u->stream);
+    for (unsigned i = 0; i < 2; i++) {
+        if (u->buf[i]) {
+            if (u->pinned[i])
+                (void)hipFreeHost(u->buf[i]);
+            else
+                free(u->buf[i]);
+        }
+    }
+    free(u);
+}
+
+void *ds4_gpu_ergo_uploader_buf(ds4_ergo_uploader *u) {
+    return u ? u->buf[0] : NULL;
+}
+
+void *ds4_gpu_ergo_uploader_buf_slot(ds4_ergo_uploader *u, unsigned slot) {
+    return (u && slot < 2) ? u->buf[slot] : NULL;
+}
+
+uint64_t ds4_gpu_ergo_uploader_cap(const ds4_ergo_uploader *u) {
+    return u ? u->cap : 0;
+}
+
+int ds4_gpu_ergo_uploader_queue(ds4_ergo_uploader *u, unsigned slot, ds4_gpu_tensor *dst,
+                                uint64_t dst_offset, uint64_t bytes) {
+    if (!u || slot >= 2 || !dst || !u->buf[slot] || !dst->ptr || dst_offset > dst->bytes ||
+        bytes > dst->bytes - dst_offset || bytes > u->cap)
+        return 0;
+    if (bytes == 0)
+        return 1;
+    if (hipSetDevice(u->device) != hipSuccess)
+        return 0;
+    return hipMemcpyAsync((char *)dst->ptr + dst_offset, u->buf[slot], (size_t)bytes,
+                          hipMemcpyHostToDevice, u->stream) == hipSuccess;
+}
+
+int ds4_gpu_ergo_uploader_sync(ds4_ergo_uploader *u) {
+    if (!u)
+        return 0;
+    if (hipSetDevice(u->device) != hipSuccess)
+        return 0;
+    return hipStreamSynchronize(u->stream) == hipSuccess;
+}
+
+int ds4_gpu_ergo_uploader_copy(ds4_ergo_uploader *u, ds4_gpu_tensor *dst, uint64_t dst_offset,
+                               uint64_t bytes) {
+    return ds4_gpu_ergo_uploader_queue(u, 0, dst, dst_offset, bytes) &&
+           ds4_gpu_ergo_uploader_sync(u);
+}
+
+int ds4_gpu_ergo_uploader_copy_from(ds4_ergo_uploader *u, ds4_gpu_tensor *dst, uint64_t dst_offset,
+                                    const void *pinned_src, uint64_t bytes) {
+    if (!u || !dst || !pinned_src || !dst->ptr || dst_offset > dst->bytes ||
+        bytes > dst->bytes - dst_offset)
+        return 0;
+    if (bytes == 0)
+        return 1;
+    if (hipSetDevice(u->device) != hipSuccess)
+        return 0;
+    if (hipMemcpyAsync((char *)dst->ptr + dst_offset, pinned_src, (size_t)bytes,
+                       hipMemcpyHostToDevice, u->stream) != hipSuccess)
+        return 0;
+    return hipStreamSynchronize(u->stream) == hipSuccess;
+}
+
+struct ds4_ergo_dma {
+    int device;
+    hipStream_t stream;
+    hipEvent_t events[DS4_ERGO_DMA_EVENTS];
+};
+
+ds4_ergo_dma *ds4_gpu_ergo_dma_create(int device) {
+    if (hipSetDevice(device) != hipSuccess)
+        return NULL;
+    ds4_ergo_dma *d = (ds4_ergo_dma *)calloc(1, sizeof(*d));
+    if (!d)
+        return NULL;
+    d->device = device;
+    if (hipStreamCreateWithFlags(&d->stream, hipStreamNonBlocking) != hipSuccess) {
+        free(d);
+        return NULL;
+    }
+    for (unsigned i = 0; i < DS4_ERGO_DMA_EVENTS; i++) {
+        if (hipEventCreateWithFlags(&d->events[i], hipEventDisableTiming) != hipSuccess) {
+            for (unsigned j = 0; j < i; j++)
+                (void)hipEventDestroy(d->events[j]);
+            (void)hipStreamDestroy(d->stream);
+            free(d);
+            return NULL;
+        }
+    }
+    return d;
+}
+
+void ds4_gpu_ergo_dma_free(ds4_ergo_dma *dma) {
+    if (!dma)
+        return;
+    (void)hipSetDevice(dma->device);
+    for (unsigned i = 0; i < DS4_ERGO_DMA_EVENTS; i++) {
+        if (dma->events[i])
+            (void)hipEventDestroy(dma->events[i]);
+    }
+    if (dma->stream)
+        (void)hipStreamDestroy(dma->stream);
+    free(dma);
+}
+
+int ds4_gpu_ergo_dma_enqueue_pair(ds4_ergo_dma *dma, uint32_t event_idx,
+                                  ds4_gpu_tensor *up_dst, const void *up_src, uint64_t up_bytes,
+                                  ds4_gpu_tensor *down_dst, const void *down_src, uint64_t down_bytes) {
+    if (!dma || event_idx >= DS4_ERGO_DMA_EVENTS)
+        return 0;
+    if (up_bytes > 0 && (!up_dst || !up_dst->ptr || !up_src || up_bytes > up_dst->bytes))
+        return 0;
+    if (down_bytes > 0 && (!down_dst || !down_dst->ptr || !down_src || down_bytes > down_dst->bytes))
+        return 0;
+    if (hipSetDevice(dma->device) != hipSuccess)
+        return 0;
+    if (up_bytes > 0 &&
+        hipMemcpyAsync(up_dst->ptr, up_src, (size_t)up_bytes, hipMemcpyHostToDevice,
+                       dma->stream) != hipSuccess)
+        return 0;
+    if (down_bytes > 0 &&
+        hipMemcpyAsync(down_dst->ptr, down_src, (size_t)down_bytes, hipMemcpyHostToDevice,
+                       dma->stream) != hipSuccess)
+        return 0;
+    return hipEventRecord(dma->events[event_idx], dma->stream) == hipSuccess;
+}
+
+int ds4_gpu_ergo_dma_wait_event(ds4_ergo_dma *dma, uint32_t event_idx) {
+    if (!dma || event_idx >= DS4_ERGO_DMA_EVENTS)
+        return 0;
+    if (hipSetDevice(dma->device) != hipSuccess)
+        return 0;
+    return hipStreamWaitEvent(0, dma->events[event_idx], 0) == hipSuccess;
+}
+
+int ds4_gpu_ergo_dma_sync(ds4_ergo_dma *dma) {
+    if (!dma)
+        return 0;
+    if (hipSetDevice(dma->device) != hipSuccess)
+        return 0;
+    return hipStreamSynchronize(dma->stream) == hipSuccess;
+}
+
+void *ds4_gpu_ergo_host_alloc(uint64_t bytes) {
+    void *p = NULL;
+    size_t sz = bytes ? (size_t)bytes : 1u;
+    if (hipHostMalloc(&p, sz, 0) == hipSuccess) {
+        memset(p, 0, sz);
+        return p;
+    }
+    (void)hipGetLastError();
+    return NULL;
+}
+
+void *ds4_gpu_ergo_host_alloc_raw(uint64_t bytes) {
+    void *p = NULL;
+    size_t sz = bytes ? (size_t)bytes : 1u;
+    if (hipHostMalloc(&p, sz, 0) == hipSuccess)
+        return p;
+    (void)hipGetLastError();
+    return NULL;
+}
+
+void ds4_gpu_ergo_host_free(void *ptr) {
+    if (ptr)
+        (void)hipFreeHost(ptr);
+}
+
+int ds4_gpu_ergo_tensor_write_async(ds4_gpu_tensor *dst, uint64_t offset,
+                                    const void *src, uint64_t bytes) {
+    return ds4_gpu_tensor_write(dst, offset, src, bytes);
+}
+
+int ds4_gpu_ergo_read_async(const ds4_gpu_tensor *src, uint64_t offset, void *dst, uint64_t bytes) {
+    return ds4_gpu_tensor_read(src, offset, dst, bytes);
+}
+
+int ds4_gpu_ergo_read_sync(void) {
+    return 1;
+}
 #else
 struct ds4_ergo_uploader {
     void *buf[2];
@@ -715,8 +1048,57 @@ int ds4_gpu_ergo_uploader_copy(ds4_ergo_uploader *u, ds4_gpu_tensor *dst, uint64
            ds4_gpu_ergo_uploader_sync(u);
 }
 
+int ds4_gpu_ergo_uploader_copy_from(ds4_ergo_uploader *u, ds4_gpu_tensor *dst, uint64_t dst_offset,
+                                    const void *pinned_src, uint64_t bytes) {
+    (void)u;
+    (void)dst;
+    (void)dst_offset;
+    (void)pinned_src;
+    (void)bytes;
+    return 0;
+}
+
+ds4_ergo_dma *ds4_gpu_ergo_dma_create(int device) {
+    (void)device;
+    return NULL;
+}
+
+void ds4_gpu_ergo_dma_free(ds4_ergo_dma *dma) {
+    (void)dma;
+}
+
+int ds4_gpu_ergo_dma_enqueue_pair(ds4_ergo_dma *dma, uint32_t event_idx,
+                                  ds4_gpu_tensor *up_dst, const void *up_src, uint64_t up_bytes,
+                                  ds4_gpu_tensor *down_dst, const void *down_src, uint64_t down_bytes) {
+    (void)dma;
+    (void)event_idx;
+    (void)up_dst;
+    (void)up_src;
+    (void)up_bytes;
+    (void)down_dst;
+    (void)down_src;
+    (void)down_bytes;
+    return 0;
+}
+
+int ds4_gpu_ergo_dma_wait_event(ds4_ergo_dma *dma, uint32_t event_idx) {
+    (void)dma;
+    (void)event_idx;
+    return 0;
+}
+
+int ds4_gpu_ergo_dma_sync(ds4_ergo_dma *dma) {
+    (void)dma;
+    return 0;
+}
+
 void *ds4_gpu_ergo_host_alloc(uint64_t bytes) {
     return calloc(1, bytes ? (size_t)bytes : 1u);
+}
+
+void *ds4_gpu_ergo_host_alloc_raw(uint64_t bytes) {
+    (void)bytes;
+    return NULL;
 }
 
 void ds4_gpu_ergo_host_free(void *ptr) {
