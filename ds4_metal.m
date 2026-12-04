@@ -37737,15 +37737,24 @@ static int ds4_gpu_glm_indexer_scores_batch_grouped_tensor(
         /* V4.1's f32 tiles on simdgroup matrices, K^T held in registers */
         const bool use_mma = use_tiled && use_tiled_f32 && n_tokens >= 8u &&
             !getenv("DS4_METAL_DISABLE_V41_INDEX_MMA");
-        id<MTLComputePipelineState> pipeline =
-            use_mma ? ds4_gpu_get_pipeline("kernel_dsv41_indexer_scores_mma") :
-            use_tiled
-                ? ds4_gpu_hot_pipeline(use_tiled_f32 ? g_glm_indexer_scores_tiled_f32_pipeline
-                                                     : g_glm_indexer_scores_tiled_pipeline,
-                                       use_tiled_f32 ? "kernel_glm_indexer_scores_tiled_f32"
-                                                     : "kernel_glm_indexer_scores_tiled")
-                : ds4_gpu_hot_pipeline(g_glm_indexer_scores_batch_pipeline,
-                                       "kernel_glm_indexer_scores_batch");
+        id<MTLComputePipelineState> reuse_pipeline = nil;
+        if (use_mma && n_tokens >= 16u && n_rows >= 8192u &&
+            ds4_gpu_device_name_contains("M3 Ultra") &&
+            !getenv("DS4_METAL_DISABLE_V41_INDEX_MMA_REUSE_K")) {
+            reuse_pipeline = ds4_gpu_get_pipeline("kernel_dsv41_indexer_scores_mma_reuse_k");
+        }
+        /* Older source overrides may only export the original eight-query kernel. */
+        id<MTLComputePipelineState> pipeline = reuse_pipeline;
+        if (!pipeline) {
+            pipeline = use_mma ? ds4_gpu_get_pipeline("kernel_dsv41_indexer_scores_mma") :
+                use_tiled
+                    ? ds4_gpu_hot_pipeline(use_tiled_f32 ? g_glm_indexer_scores_tiled_f32_pipeline
+                                                         : g_glm_indexer_scores_tiled_pipeline,
+                                           use_tiled_f32 ? "kernel_glm_indexer_scores_tiled_f32"
+                                                         : "kernel_glm_indexer_scores_tiled")
+                    : ds4_gpu_hot_pipeline(g_glm_indexer_scores_batch_pipeline,
+                                           "kernel_glm_indexer_scores_batch");
+        }
         if (!pipeline) return 0;
 
         int owned = 0;
@@ -37777,8 +37786,11 @@ static int ds4_gpu_glm_indexer_scores_batch_grouped_tensor(
         [enc setBuffer:cachebuf offset:ds4_gpu_tensor_offset(indexer_key_cache) atIndex:3];
         [enc setBuffer:scoresbuf offset:ds4_gpu_tensor_offset(scores) atIndex:4];
         if (use_mma) {
+            const NSUInteger token_tile = reuse_pipeline ? 16u : 8u;
+            if (reuse_pipeline) DS4_TEST_NOTE("kernel_dsv41_indexer_scores_mma_reuse_k");
+            else DS4_TEST_NOTE("kernel_dsv41_indexer_scores_mma");
             [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)n_rows + 31u) / 32u,
-                                                  ((NSUInteger)n_tokens + 7u) / 8u,
+                                                  ((NSUInteger)n_tokens + token_tile - 1u) / token_tile,
                                                   1)
                  threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
         } else if (use_tiled) {
