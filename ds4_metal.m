@@ -19844,6 +19844,18 @@ static int ds4_gpu_indexer_topk_tensor_impl(
         }
         if (causal_ratio && (sort_pipeline.maxTotalThreadsPerThreadgroup < (NSUInteger)nth ||
             (causal_start + 1u) / causal_ratio <= (uint32_t)nth / 2u)) return 0;
+        /* Preserve the 1024-entry bitonic network and write the same
+         * 512-entry runs for the causal merge ladder. */
+        if (causal_ratio && nth == 1024 && top_k == 512u &&
+            ds4_gpu_device_name_contains("M3 Ultra") &&
+            !getenv("DS4_METAL_DISABLE_V41_TOPK_SHUFFLE") &&
+            !getenv("DS4_METAL_DISABLE_V41_TOPK_HALF")) {
+            id<MTLComputePipelineState> half_pipeline =
+                ds4_gpu_get_pipeline("kernel_argsort_f32_i32_desc_causal_half");
+            if (half_pipeline && half_pipeline.maxTotalThreadsPerThreadgroup >= (NSUInteger)nth) {
+                sort_pipeline = half_pipeline;
+            }
+        }
         const int32_t npr = (int32_t)((n_comp + (uint32_t)nth - 1u) / (uint32_t)nth);
         const int32_t block_top_k = (int32_t)(top_k < (uint32_t)nth ? top_k : (uint32_t)nth);
         int32_t work_width = (int32_t)top_k;
