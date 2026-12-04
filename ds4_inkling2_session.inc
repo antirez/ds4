@@ -20,7 +20,7 @@ static int iks_create(ds4_session **out, ds4_engine *e, int ctx_size) {
     ds4_session *s = xcalloc(1, sizeof(*s));
     s->engine = e;
     s->ctx_size = ctx_size;
-    uint32_t chunk = ik_default_chunk();
+    uint32_t chunk = ik_default_chunk(e->ik->cfg);
     if (chunk > (uint32_t)ctx_size) chunk = (uint32_t)ctx_size;
     s->prefill_cap = chunk;
     s->ikg = ikg_new(e->ik, (uint32_t)ctx_size, chunk, 1);

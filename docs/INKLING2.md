@@ -63,7 +63,7 @@ DS4_INKLING2_FT_POS=4 DS4_INKLING2_FT_OUT=/tmp/top.jsonl \
 | `DS4_INKLING2_FT_POS` | token indexes whose next-token logits are produced (default: last) |
 | `DS4_INKLING2_FT_OUT` | JSON lines `{"pos":P,"top":[[id,logprob],...]}`; `DS4_INKLING2_FT_TOPK` (default 50) |
 | `DS4_INKLING2_FT_LOGITS` | raw f32 logits, 200058 per position |
-| `DS4_INKLING2_CHUNK` | tokens per forward call (default 512, at most 4096). One chunk covering the prompt is the batch path, 1 is token-by-token decoding from the cached state; the logits are bit-identical only with `DS4_INKLING2_EXACT=1` |
+| `DS4_INKLING2_CHUNK` | Tokens per forward call (at most 4096). Optimized Small sessions default to 2048. Mini and EXACT sessions default to 512, and `--first-token-test` defaults to 256. A chunk of 1 evaluates tokens individually from cached state. `DS4_INKLING2_EXACT=1` guarantees bit-identical logits across chunk schedules. |
 | `DS4_INKLING2_FT_VISITS` | per layer visit: sums of Q/K/V/R, router logits, `ffn_inp`, `ffn_moe_out`, `ffn_out`, `l_out`, chosen expert ids per token, and router decisions whose 8th/9th margin is under `DS4_INKLING2_FT_TIE` (default 1e-4). llama.cpp names tensors by cache slot (prelude 0-5, first pass 6-17, extra passes 24-47, postlude 18-23), so do ds4's `slot=` fields |
 | `DS4_INKLING2_FT_FLIP` | `visit,token,...`: take the 9th expert instead of the 8th there (tests whether a near-tied router pick explains a difference) |
 | `DS4_INKLING2_TOK_FILE` | tokenizer only: lines of `0` or `1` (parse special tokens) followed by a JSON string; prints one id array per line |
@@ -87,8 +87,8 @@ export DS4_LOCK_FILE=/tmp/ds4-inkling.lock
 Memory: the model file is mapped (NVFP4 file: 16.4 GiB). Per context: K/V half rows
 (8 global slots x ctx rows, 40 local slots x (1024 + chunk) rows, 2 x 2 KiB per row) plus per-chunk scratch;
 `ds4: memory:` and `ds4: inkling2 gpu:` print the estimate and the bytes actually allocated (they agree within 1 %).
-Example: ctx 16384, chunk 512: about 0.9 GiB state + 0.4 GiB scratch. `DS4_INKLING2_CHUNK` (default 512, max 4096) sets
-the tokens per forward call; it changes the ring size, not the result.
+For example, Mini at ctx 16384 and chunk 512 uses about 0.9 GiB of state and 0.4 GiB of scratch.
+`DS4_INKLING2_CHUNK` sets the tokens per forward call, the local ring size, and the scratch allocation.
 
 By default (since the speed work) dense matmuls use a matvec kernel for 1-8 tokens and a simdgroup-matrix kernel for more; each is fixed-order, but the two orders differ, so logits depend slightly on the chunk size (forced-pick difference 0.004-0.006 between chunk 1 and 512 on 1038 tokens; free-running router decisions then flip like they do against the CPU). With `DS4_INKLING2_EXACT=1` the original rule holds: the GPU keeps a fixed summation order per kernel (lanes take units l, l+32, ..., then `simd_sum`; attention keys in
 blocks of 256 from the window start), so logits do not depend on the chunk size: chunk 512, 100 and 1 give bit-identical

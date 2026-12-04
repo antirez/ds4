@@ -638,16 +638,17 @@ static int ikg_forward_multi(ik_gpu *sc, ik_gpu *const *gs, const int *tokens, i
     return 0;
 }
 
-/* Chunk size of sessions (tokens per forward call): DS4_INKLING2_CHUNK, default 512 (see docs/INKLING2.md). */
-static uint32_t ik_default_chunk(void) {
+/* Larger chunks reuse Small's expert weights across more routed tokens. */
+static uint32_t ik_default_chunk(const ik_config *cfg) {
     const char *env = getenv("DS4_INKLING2_CHUNK");
     const long v = env && env[0] ? atol(env) : 0;
-    return v > 0 && v <= 4096 ? (uint32_t)v : 512u;
+    if (v > 0 && v <= 4096) return (uint32_t)v;
+    return cfg == &ik_small && !ds4_inkling2_exact_mode() ? 2048u : 512u;
 }
 
 /* What `ds4_context_memory_estimate` reports for this family: the K/V + conv state and the per-chunk scratch. */
 static ds4_context_memory ik_context_memory(uint32_t ctx, uint32_t chunk) {
-    if (chunk == 0) chunk = ik_default_chunk();
+    if (chunk == 0) chunk = ik_default_chunk(g_ik_config);
     if (chunk > ctx) chunk = ctx;
     uint64_t st = 0, sc = 0;
     ikg_estimate(g_ik_config, ctx, chunk, 1, &st, &sc);
@@ -673,7 +674,7 @@ static int iks_unsupported(char *err, size_t errlen, const char *what) {
  * + 40 window slots (1024 + chunk rows) + the snapshot copy of those + conv tails + the per-chunk scratch (the scratch is per session
  * here: sessions do not share it).  Returns 0 when it fits. */
 static int ik_check_memory_budget(const ik_config *cfg, uint64_t model_bytes, uint32_t ctx, int nsess) {
-    uint32_t chunk = ik_default_chunk();
+    uint32_t chunk = ik_default_chunk(cfg);
     if (chunk > ctx) chunk = ctx;
     if (nsess < 1) nsess = 1;
     uint64_t st = 0, sc = 0;
