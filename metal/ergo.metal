@@ -1471,19 +1471,6 @@ static __global__ void kernel_ergo_attn_split(ds4_ergo_args p, float *scratch,
         entry[2u + i] = acc[i / 32];
 }
 
-static __global__ void kernel_ergo_attn_split_gqa(ds4_ergo_args p, float *scratch,
-                                                  const float *kv, const float *q_in,
-                                                  unsigned splits) {
-    ergo_attn_split_gqa_impl(p, scratch, kv, q_in, splits);
-}
-
-static __global__ void kernel_ergo_attn_split_gqa_dpos(ds4_ergo_args p, float *scratch,
-                                                       const float *kv, const float *q_in,
-                                                       unsigned splits, const uint32_t *d_pos) {
-    p.pos = *d_pos;
-    ergo_attn_split_gqa_impl(p, scratch, kv, q_in, splits);
-}
-
 static __global__ void kernel_ergo_attn_reduce(ds4_ergo_args p, float *out,
                                                const float *scratch, unsigned splits) {
     unsigned h = blockIdx.x, lane = threadIdx.x, d = p.head_dim;
