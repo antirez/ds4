@@ -103,7 +103,8 @@ static inline bool ergo_env_on(const char *name) {
 typedef struct ergo_session {
     ergo_model *m;
     ds4_gpu_tensor **kv;
-    ds4_gpu_tensor *rope, *state, *norm, *norm_had, *qkv, *q, *attn, *branch, *mid, *shared, *expert_x, *expert_y;
+    ds4_gpu_tensor *rope, *state, *norm, *norm_had, *qkv, *q, *attn, *branch, *mid, *shared,
+        *sh_mid, *sh_branch, *expert_x, *expert_y;
     ds4_gpu_tensor *routes, *map, *scores, *prob, *head;
     ds4_gpu_tensor *map_row_views[64];
     ds4_gpu_tensor *routes_row_views[64];
@@ -166,7 +167,7 @@ typedef struct ergo_session {
     uint32_t router_top8[8];
     uint32_t router_spec_top8[8];
     bool opt_zero_copy_spec, opt_split_dma, opt_gpu_router, opt_emb_mmap, opt_cuda_graph,
-        opt_batch_misses;
+        opt_batch_misses, opt_shared_overlap;
     ds4_ergo_graph_exec **pinned_graphs;
     bool *pinned_graph_fused_tail;
     bool *pinned_graph_norm_ready;
@@ -1062,6 +1063,7 @@ static void ergo_session_free(ergo_session *s) {
         ds4_gpu_ergo_dma_free(s->dma);
         s->dma = NULL;
     }
+    ds4_gpu_ergo_shared_cleanup();
     for (uint32_t j = 0; io->slots && j < s->nslots; j++) {
         ds4_gpu_tensor_free(io->slots[j].up);
         ds4_gpu_tensor_free(io->slots[j].down);
@@ -1089,9 +1091,9 @@ static void ergo_session_free(ergo_session *s) {
     for (unsigned j = 0; j < DS4_ERGO_MULTI_MAX; j++)
         ds4_gpu_tensor_free(s->mid_row_views[j]);
     ds4_gpu_tensor *buffers[] = {s->rope,      s->state,  s->norm,     s->norm_had, s->qkv,      s->q,
-                                 s->attn,      s->branch, s->mid,      s->shared,   s->expert_x, s->expert_y,
-                                 s->routes,    s->map,    s->scores,   s->prob,     s->route_exps, s->head,
-                                 s->spec_norm, s->spec_scores, s->d_pos, s->attn_scratch};
+                                 s->attn,      s->branch, s->mid,      s->shared,   s->sh_mid,   s->sh_branch,
+                                 s->expert_x,  s->expert_y, s->routes, s->map,      s->scores,   s->prob,
+                                 s->route_exps, s->head,  s->spec_norm, s->spec_scores, s->d_pos, s->attn_scratch};
     for (size_t j = 0; j < sizeof(buffers) / sizeof(*buffers); j++)
         ds4_gpu_tensor_free(buffers[j]);
     free(s->directory);
@@ -1972,6 +1974,11 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
     s->opt_split_dma = ergo_env_on("DS4_ERGO_SPLIT_DMA");
     s->opt_gpu_router = ergo_env_on("DS4_ERGO_GPU_ROUTER");
     s->opt_cuda_graph = ergo_env_on("DS4_ERGO_CUDA_GRAPH");
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+    s->opt_shared_overlap = ergo_env_on("DS4_ERGO_SHARED_OVERLAP");
+#else
+    s->opt_shared_overlap = false;
+#endif
     {
         const char *batch_misses_env = getenv("DS4_ERGO_BATCH_MISSES");
         s->opt_batch_misses = !(batch_misses_env && batch_misses_env[0] != '\0' &&
@@ -2272,7 +2279,13 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
     s->attn = ergo_alloc(b * d);
     s->branch = ergo_alloc(b * d);
     s->mid = ergo_alloc(b * maxmid);
+    uint64_t sh_maxmid = g_ds4_shape.n_ff_shared > g_ds4_shape.n_ff_dense ? g_ds4_shape.n_ff_shared
+                                                                           : g_ds4_shape.n_ff_dense;
+    if (sh_maxmid == 0)
+        sh_maxmid = maxmid;
     s->shared = ergo_alloc(b * d);
+    s->sh_mid = ergo_alloc(b * sh_maxmid);
+    s->sh_branch = ergo_alloc(b * d);
     s->expert_x = ergo_alloc(b * d);
     s->expert_y = ergo_alloc(b * d);
     s->routes = ergo_alloc(b * k * d);
@@ -2290,7 +2303,7 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
     s->emb_host = ds4_gpu_ergo_host_alloc((uint64_t)b * d * sizeof(float));
     s->rope_host = ds4_gpu_ergo_host_alloc((uint64_t)b * DS4_N_HEAD_DIM * sizeof(float));
     if (!s->rope || !s->state || !s->norm || !s->qkv || !s->q || !s->attn || !s->branch || !s->mid ||
-        !s->shared || !s->expert_x || !s->expert_y || !s->routes || !s->map || !s->prob ||
+        !s->shared || !s->sh_mid || !s->sh_branch || !s->expert_x || !s->expert_y || !s->routes || !s->map || !s->prob ||
         !s->route_exps || !s->scores || !s->head || !s->map_host || !s->router_ids || !s->router_cursor ||
         !s->route_exps_host || !s->scores_host || !s->prob_host || !s->emb_host || !s->rope_host)
         return false;
@@ -2605,11 +2618,23 @@ static bool ergo_rows(ergo_session *s, uint32_t op, uint32_t rows, uint32_t dim,
 
 static bool ergo_shared(ergo_session *s, ergo_layer *l, unsigned b, unsigned width, bool moe) {
     unsigned d = DS4_N_EMBD;
-    if (!ds4_gpu_ergo_project_relu2(s->mid, l->w[E_UP], s->norm, l->wtype[E_UP], d, width, b) ||
-        !ds4_gpu_ergo_project(s->branch, l->w[E_DOWN], s->mid, l->wtype[E_DOWN], width, d, b))
+    ds4_gpu_tensor *mid_buf = moe ? s->sh_mid : s->mid;
+    ds4_gpu_tensor *br_buf = moe ? s->sh_branch : s->branch;
+    if (!ds4_gpu_ergo_project_relu2(mid_buf, l->w[E_UP], s->norm, l->wtype[E_UP], d, width, b) ||
+        !ds4_gpu_ergo_project(br_buf, l->w[E_DOWN], mid_buf, l->wtype[E_DOWN], width, d, b))
         return false;
     return !moe ||
-           ergo_rows(s, ERGO_NORM, b, d, s->shared, NULL, s->branch, l->w[E_SHARED], NULL, NULL, 0, 1);
+           ergo_rows(s, ERGO_NORM, b, d, s->shared, NULL, br_buf, l->w[E_SHARED], NULL, NULL, 0, 1);
+}
+
+static bool ergo_shared_run(ergo_session *s, ergo_layer *l, unsigned b, unsigned width, bool moe,
+                            bool overlap) {
+    if (overlap)
+        ds4_gpu_ergo_shared_fork();
+    bool ok = ergo_shared(s, l, b, width, moe);
+    if (overlap)
+        ds4_gpu_ergo_shared_end();
+    return ok;
 }
 
 static bool ergo_reserve_l2(ergo_session *s, ergo_layer *l, unsigned layer, const uint32_t *experts,
@@ -3865,6 +3890,7 @@ static bool ergo_moe(ergo_session *s, unsigned layer, unsigned b, bool staged, b
                                      DS4_N_EXPERT_USED, g_ds4_shape.rms_eps))
         return false;
 #endif
+    ds4_gpu_ergo_shared_join();
     bool fused = false;
 #if !defined(__APPLE__)
     if (b == 1 && next_an != NULL &&
@@ -4067,6 +4093,7 @@ static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsig
 #endif
         bool fused_tail = false;
         bool shared_done = false;
+        bool use_shared_overlap = false;
         const float alpha = (!s->all_resident && !s->disable_reuse_gating && s->reuse_gating_alpha > 0.0f)
                                 ? s->reuse_gating_alpha
                                 : 0.0f;
@@ -4079,6 +4106,7 @@ static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsig
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
             shared_done = (!staged && b == 1);
 #endif
+            use_shared_overlap = (s->opt_shared_overlap && !do_prof && shared_done);
             use_gpu_router = (shared_done && s->opt_gpu_router && s->router_ctx != NULL &&
                               alpha == 0.0f && l->w[E_BIAS] != NULL && l->n_experts <= 256u &&
                               DS4_N_EXPERT_USED <= 8u);
@@ -4198,7 +4226,7 @@ static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsig
                 }
                 if (pm_rt >= 0)
                     pm_rt = ds4_gpu_ergo_prof_span(s->prof, DS4_ERGO_PROF_ROUTER_PROJ, pm_rt);
-                if (!ergo_shared(s, l, 1, s->m->shared, true)) {
+                if (!ergo_shared_run(s, l, 1, s->m->shared, true, use_shared_overlap)) {
                     if (graph_capturing)
                         ds4_gpu_ergo_graph_free(ds4_gpu_ergo_graph_end_capture(s->io.device_id));
                     goto done;
@@ -4221,6 +4249,8 @@ static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsig
                         ds4_gpu_ergo_graph_free(ds4_gpu_ergo_graph_end_capture(s->io.device_id));
                     goto done;
                 }
+                if (use_shared_overlap)
+                    ds4_gpu_ergo_shared_join();
                 if (next_an != NULL &&
                     ds4_gpu_ergo_sum_mix_norm_b1(s->state, s->norm, s->routes, s->shared,
                                                  l->w[E_FP], l->w[E_FR], next_an,
@@ -4284,7 +4314,7 @@ static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsig
                         goto done;
                     if (pm_rt >= 0)
                         pm_rt = ds4_gpu_ergo_prof_span(s->prof, DS4_ERGO_PROF_ROUTER_PROJ, pm_rt);
-                    if (!ergo_shared(s, l, 1, s->m->shared, true))
+                    if (!ergo_shared_run(s, l, 1, s->m->shared, true, use_shared_overlap))
                         goto done;
                     if (pm_rt >= 0)
                         (void)ds4_gpu_ergo_prof_span(s->prof, DS4_ERGO_PROF_SHARED, pm_rt);
@@ -4301,7 +4331,7 @@ static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsig
                             goto done;
                         if (pm_rt >= 0)
                             pm_rt = ds4_gpu_ergo_prof_span(s->prof, DS4_ERGO_PROF_ROUTER_PROJ, pm_rt);
-                        if (!ergo_shared(s, l, 1, s->m->shared, true))
+                        if (!ergo_shared_run(s, l, 1, s->m->shared, true, use_shared_overlap))
                             goto done;
                         if (pm_rt >= 0)
                             (void)ds4_gpu_ergo_prof_span(s->prof, DS4_ERGO_PROF_SHARED, pm_rt);
@@ -4311,7 +4341,7 @@ static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsig
                             goto done;
                         if (pm_rt >= 0)
                             pm_rt = ds4_gpu_ergo_prof_span(s->prof, DS4_ERGO_PROF_ROUTER_PROJ, pm_rt);
-                        if (!ergo_shared(s, l, 1, s->m->shared, true))
+                        if (!ergo_shared_run(s, l, 1, s->m->shared, true, use_shared_overlap))
                             goto done;
                         if (pm_rt >= 0)
                             (void)ds4_gpu_ergo_prof_span(s->prof, DS4_ERGO_PROF_SHARED, pm_rt);

@@ -9,15 +9,27 @@
 #define ERGO_LAUNCH_STREAM(s) , 0, (s)
 static cudaStream_t g_ergo_compute_stream[DS4_MAX_GPUS];
 static int          g_ergo_compute_ready[DS4_MAX_GPUS];
+static cudaStream_t g_ergo_shared_stream[DS4_MAX_GPUS];
+static cudaEvent_t  g_ergo_ev_shared_fork[DS4_MAX_GPUS];
+static cudaEvent_t  g_ergo_ev_shared_join[DS4_MAX_GPUS];
+static int          g_ergo_shared_ready[DS4_MAX_GPUS];
+static int          g_ergo_shared_override[DS4_MAX_GPUS];
+static int          g_ergo_shared_pending[DS4_MAX_GPUS];
 
-static inline cudaStream_t ergo_compute_stream(int cuda_dev) {
+static inline int ergo_resolve_cuda_dev(int cuda_dev) {
     if (cuda_dev < 0 || cuda_dev >= DS4_MAX_GPUS) {
         int cur = 0;
         if (cudaGetDevice(&cur) == cudaSuccess && cur >= 0 && cur < DS4_MAX_GPUS)
-            cuda_dev = cur;
-        else
-            return 0;
+            return cur;
+        return -1;
     }
+    return cuda_dev;
+}
+
+static inline cudaStream_t ergo_compute_stream(int cuda_dev) {
+    cuda_dev = ergo_resolve_cuda_dev(cuda_dev);
+    if (cuda_dev < 0)
+        return 0;
     if (!g_ergo_compute_ready[cuda_dev]) {
         if (cuda_ok(cudaStreamCreate(&g_ergo_compute_stream[cuda_dev]),
                     "Ergo compute stream")) {
@@ -27,10 +39,40 @@ static inline cudaStream_t ergo_compute_stream(int cuda_dev) {
     return g_ergo_compute_ready[cuda_dev] ? g_ergo_compute_stream[cuda_dev] : 0;
 }
 
+static inline int ergo_ensure_shared_ready(int cuda_dev) {
+    cuda_dev = ergo_resolve_cuda_dev(cuda_dev);
+    if (cuda_dev < 0)
+        return 0;
+    if (!g_ergo_shared_ready[cuda_dev]) {
+        if (cuda_ok(cudaStreamCreateWithFlags(&g_ergo_shared_stream[cuda_dev], cudaStreamNonBlocking),
+                    "Ergo shared stream")) {
+            if (cuda_ok(cudaEventCreateWithFlags(&g_ergo_ev_shared_fork[cuda_dev], cudaEventDisableTiming),
+                        "Ergo shared fork event")) {
+                if (cuda_ok(cudaEventCreateWithFlags(&g_ergo_ev_shared_join[cuda_dev], cudaEventDisableTiming),
+                            "Ergo shared join event")) {
+                    g_ergo_shared_ready[cuda_dev] = 1;
+                } else {
+                    (void)cudaEventDestroy(g_ergo_ev_shared_fork[cuda_dev]);
+                    g_ergo_ev_shared_fork[cuda_dev] = NULL;
+                    (void)cudaStreamDestroy(g_ergo_shared_stream[cuda_dev]);
+                    g_ergo_shared_stream[cuda_dev] = NULL;
+                }
+            } else {
+                (void)cudaStreamDestroy(g_ergo_shared_stream[cuda_dev]);
+                g_ergo_shared_stream[cuda_dev] = NULL;
+            }
+        }
+    }
+    return g_ergo_shared_ready[cuda_dev];
+}
+
 static inline cudaStream_t ergo_tensor_stream(const ds4_gpu_tensor *t) {
     int d = ds4_tensor_device_idx(t);
-    return (d >= 0 && d < DS4_MAX_GPUS) ? ergo_compute_stream(g_gpu[d].device_id)
-                                        : ergo_compute_stream(-1);
+    int cuda_dev = (d >= 0 && d < DS4_MAX_GPUS) ? g_gpu[d].device_id : -1;
+    int resolved = ergo_resolve_cuda_dev(cuda_dev);
+    if (resolved >= 0 && g_ergo_shared_override[resolved] && g_ergo_shared_ready[resolved])
+        return g_ergo_shared_stream[resolved];
+    return ergo_compute_stream(cuda_dev);
 }
 #else
 #define ERGO_LAUNCH_STREAM(s)
@@ -1378,16 +1420,90 @@ int ds4_gpu_ergo_compute_sync(void) {
     (void)cudaGetDevice(&cur);
     int ok = 1;
     for (int d = 0; d < DS4_MAX_GPUS; d++) {
-        if (g_ergo_compute_ready[d]) {
-            if (!cuda_ok(cudaSetDevice(d), "Ergo compute sync set device") ||
+        if (g_ergo_compute_ready[d] || g_ergo_shared_ready[d]) {
+            if (!cuda_ok(cudaSetDevice(d), "Ergo compute sync set device")) {
+                ok = 0;
+                continue;
+            }
+            if (g_ergo_compute_ready[d] &&
                 !cuda_ok(cudaStreamSynchronize(g_ergo_compute_stream[d]),
                          "Ergo compute stream sync")) {
+                ok = 0;
+            }
+            if (g_ergo_shared_ready[d] &&
+                !cuda_ok(cudaStreamSynchronize(g_ergo_shared_stream[d]),
+                         "Ergo shared stream sync")) {
                 ok = 0;
             }
         }
     }
     (void)cudaSetDevice(cur);
     return ok;
+}
+
+void ds4_gpu_ergo_shared_fork(void) {
+    int cuda_dev = ergo_resolve_cuda_dev(-1);
+    if (cuda_dev < 0)
+        return;
+    cudaStream_t comp = ergo_compute_stream(cuda_dev);
+    if (!comp || !ergo_ensure_shared_ready(cuda_dev))
+        return;
+    if (cuda_ok(cudaEventRecord(g_ergo_ev_shared_fork[cuda_dev], comp),
+                "Ergo shared fork record") &&
+        cuda_ok(cudaStreamWaitEvent(g_ergo_shared_stream[cuda_dev],
+                                    g_ergo_ev_shared_fork[cuda_dev], 0),
+                "Ergo shared fork wait")) {
+        g_ergo_shared_override[cuda_dev] = 1;
+    }
+}
+
+void ds4_gpu_ergo_shared_end(void) {
+    int cuda_dev = ergo_resolve_cuda_dev(-1);
+    if (cuda_dev < 0)
+        return;
+    if (g_ergo_shared_override[cuda_dev] && g_ergo_shared_ready[cuda_dev]) {
+        if (cuda_ok(cudaEventRecord(g_ergo_ev_shared_join[cuda_dev],
+                                    g_ergo_shared_stream[cuda_dev]),
+                    "Ergo shared join record")) {
+            g_ergo_shared_pending[cuda_dev] = 1;
+        }
+    }
+    g_ergo_shared_override[cuda_dev] = 0;
+}
+
+void ds4_gpu_ergo_shared_join(void) {
+    int cuda_dev = ergo_resolve_cuda_dev(-1);
+    if (cuda_dev < 0)
+        return;
+    if (g_ergo_shared_pending[cuda_dev] && g_ergo_shared_ready[cuda_dev]) {
+        cudaStream_t comp = ergo_compute_stream(cuda_dev);
+        if (comp) {
+            (void)cuda_ok(cudaStreamWaitEvent(comp, g_ergo_ev_shared_join[cuda_dev], 0),
+                          "Ergo shared join wait");
+        }
+        g_ergo_shared_pending[cuda_dev] = 0;
+    }
+}
+
+void ds4_gpu_ergo_shared_cleanup(void) {
+    int cur = 0;
+    (void)cudaGetDevice(&cur);
+    for (int d = 0; d < DS4_MAX_GPUS; d++) {
+        if (g_ergo_shared_ready[d]) {
+            (void)cudaSetDevice(d);
+            (void)cudaStreamSynchronize(g_ergo_shared_stream[d]);
+            (void)cudaEventDestroy(g_ergo_ev_shared_fork[d]);
+            (void)cudaEventDestroy(g_ergo_ev_shared_join[d]);
+            (void)cudaStreamDestroy(g_ergo_shared_stream[d]);
+            g_ergo_ev_shared_fork[d] = NULL;
+            g_ergo_ev_shared_join[d] = NULL;
+            g_ergo_shared_stream[d] = NULL;
+            g_ergo_shared_ready[d] = 0;
+            g_ergo_shared_override[d] = 0;
+            g_ergo_shared_pending[d] = 0;
+        }
+    }
+    (void)cudaSetDevice(cur);
 }
 
 struct ds4_ergo_graph_exec {
@@ -1836,6 +1952,10 @@ int ds4_gpu_ergo_pinned_multi_b1(ds4_ergo_router_ctx *ctx, uint32_t expert_base,
     return 0;
 }
 int ds4_gpu_ergo_compute_sync(void) { return 1; }
+void ds4_gpu_ergo_shared_fork(void) {}
+void ds4_gpu_ergo_shared_end(void) {}
+void ds4_gpu_ergo_shared_join(void) {}
+void ds4_gpu_ergo_shared_cleanup(void) {}
 struct ds4_ergo_graph_exec { int unused; };
 int ds4_gpu_ergo_graph_begin_capture(int device) { (void)device; return 0; }
 ds4_ergo_graph_exec *ds4_gpu_ergo_graph_end_capture(int device) { (void)device; return NULL; }
@@ -2076,6 +2196,10 @@ int ds4_gpu_ergo_pinned_multi_b1(ds4_ergo_router_ctx *ctx, uint32_t expert_base,
     return 0;
 }
 int ds4_gpu_ergo_compute_sync(void) { return 1; }
+void ds4_gpu_ergo_shared_fork(void) {}
+void ds4_gpu_ergo_shared_end(void) {}
+void ds4_gpu_ergo_shared_join(void) {}
+void ds4_gpu_ergo_shared_cleanup(void) {}
 struct ds4_ergo_graph_exec { int unused; };
 int ds4_gpu_ergo_graph_begin_capture(int device) { (void)device; return 0; }
 ds4_ergo_graph_exec *ds4_gpu_ergo_graph_end_capture(int device) { (void)device; return NULL; }

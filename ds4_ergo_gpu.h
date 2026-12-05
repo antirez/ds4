@@ -140,6 +140,10 @@ int ds4_gpu_ergo_prof_span(ds4_ergo_prof *p, int bucket, int start_mark);
 void ds4_gpu_ergo_prof_end_token(ds4_ergo_prof *p, double *buckets_ms, int num_buckets);
 
 int ds4_gpu_ergo_compute_sync(void);
+void ds4_gpu_ergo_shared_fork(void);
+void ds4_gpu_ergo_shared_end(void);
+void ds4_gpu_ergo_shared_join(void);
+void ds4_gpu_ergo_shared_cleanup(void);
 
 typedef struct ds4_ergo_graph_exec ds4_ergo_graph_exec;
 int ds4_gpu_ergo_graph_begin_capture(int device);
