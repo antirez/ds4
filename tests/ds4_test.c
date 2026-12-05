@@ -7311,6 +7311,90 @@ static void test_dspark_verify_depth(void) {
 #endif
 
 #ifndef DS4_NO_GPU
+static void test_qwen4_35b_disk_cache(void) {
+    ds4_engine *e = test_get_engine(false);
+    if (!e || !ds4_model_is_qwen4_35b()) {
+        puts("qwen4-35b-disk-cache: Qwen4-35B-A3B model required, skipped");
+        return;
+    }
+    char tmpl[] = "/tmp/ds4-qwen4-exact-cache.XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    TEST_ASSERT(dir != NULL);
+    if (!dir) return;
+    ds4_kvstore kc = {0};
+    ds4_kvstore_options opt = ds4_kvstore_default_options();
+    opt.min_tokens = 1;
+    TEST_ASSERT(ds4_kvstore_open(&kc, dir, 1024, false, opt, "test", NULL, NULL));
+    ds4_session *session = NULL;
+    TEST_ASSERT(ds4_session_create(&session, e, 256) == 0);
+    if (!session) {
+        ds4_kvstore_close(&kc);
+        rmdir(dir);
+        return;
+    }
+
+    ds4_tokens prompt = {0}, alternate = {0}, effective = {0};
+    buf text = {0};
+    for (int i = 0; i < 80; i++) {
+        buf_puts(&text, " maple");
+        ds4_tokenize_text(e, " maple", &prompt);
+        if (i == 16) {
+            ds4_tokenize_text(e, " ma", &alternate);
+            ds4_tokenize_text(e, "ple", &alternate);
+        } else {
+            ds4_tokenize_text(e, " maple", &alternate);
+        }
+    }
+    TEST_ASSERT(prompt.len == 80 && alternate.len > prompt.len);
+    size_t bytes = 0;
+    char *rendered = ds4_kvstore_render_tokens_text(e, &alternate, &bytes);
+    TEST_ASSERT(bytes == text.len && !memcmp(rendered, text.ptr, text.len));
+    free(rendered);
+
+    /* Five longer saves come from the history that diverges at token 16.
+     * The 32-token save from the other history is still an exact match. */
+    const int lengths[] = {8, 32, 40, 48, 56, 64, 72};
+    char err[160] = {0};
+    for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++) {
+        ds4_tokens prefix = lengths[i] <= 32 ? prompt : alternate;
+        prefix.len = lengths[i];
+        if (lengths[i] == 40) ds4_session_invalidate(session);
+        TEST_ASSERT(ds4_session_sync(session, &prefix, err, sizeof(err)) == 0);
+        /* A visible-text key can be shorter than its saved token history. */
+        const char *visible = prefix.len == 32 ? " maple" : NULL;
+        TEST_ASSERT(ds4_kvstore_store_live_prefix_text(&kc, e, session, &prefix, prefix.len,
+                           "continued", visible, visible ? KV_EXT_THINKING_VISIBLE : 0,
+                           NULL, NULL, err, sizeof(err)));
+    }
+    ds4_session_invalidate(session);
+    int reused = ds4_kvstore_try_load_text_exact(&kc, e, session, text.ptr, &prompt,
+                                                 &effective, NULL, NULL, false);
+    TEST_ASSERT(reused == 32 && ds4_session_common_prefix(session, &prompt) == 32);
+    TEST_ASSERT(effective.len == prompt.len && ds4_tokens_starts_with(&effective, &prompt));
+
+    /* A different first token rejects every save without disturbing the live
+     * session or crediting any of the rejected entries with a disk hit. */
+    prompt.v[0]++;
+    TEST_ASSERT(ds4_kvstore_try_load_text_exact(&kc, e, session, text.ptr, &prompt,
+                                                &effective, NULL, NULL, false) == 0);
+    TEST_ASSERT(effective.len == 0 && ds4_session_pos(session) == 32);
+    TEST_ASSERT(kc.len == 7);
+    for (int i = 0; i < kc.len; i++) {
+        TEST_ASSERT(kc.entry[i].hits == (unsigned)(kc.entry[i].tokens == 32));
+    }
+    TEST_ASSERT(ds4_kvstore_try_load_text(&kc, e, session, text.ptr, &effective,
+                                          NULL, NULL, false) == 72);
+
+    for (int i = 0; i < kc.len; i++) unlink(kc.entry[i].path);
+    ds4_kvstore_close(&kc);
+    TEST_ASSERT(rmdir(dir) == 0);
+    ds4_session_free(session);
+    buf_free(&text);
+    ds4_tokens_free(&prompt);
+    ds4_tokens_free(&alternate);
+    ds4_tokens_free(&effective);
+}
+
 static void test_qwen4_35b_chat(void) {
     ds4_engine *e = test_get_engine(false);
     if (!e || !ds4_model_is_qwen4_35b()) {
@@ -7380,6 +7464,7 @@ static const ds4_test_entry test_entries[] = {
 #endif
     {"--server", "server", "server parser/rendering/cache unit tests", test_server_unit_group},
 #ifndef DS4_NO_GPU
+    {"--qwen4-35b-disk-cache", "qwen4-35b-disk-cache", "Qwen4 restores the longest exact disk checkpoint across histories", test_qwen4_35b_disk_cache},
     {"--qwen4-35b-chat", "qwen4-35b-chat", "Qwen4-35B-A3B native chat token IDs", test_qwen4_35b_chat},
 #endif
 };

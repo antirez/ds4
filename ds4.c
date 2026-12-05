@@ -66205,6 +66205,35 @@ int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen)
 #endif
 }
 
+int ds4_session_payload_common_prefix(FILE *fp, uint64_t bytes, uint32_t count,
+                                      const ds4_tokens *prompt) {
+    fpos_t start;
+    uint32_t h[DS4_SESSION_PAYLOAD_U32_FIELDS];
+    if (fgetpos(fp, &start) != 0) return -1;
+    for (size_t i = 0; i < DS4_SESSION_PAYLOAD_U32_FIELDS; i++) {
+        if (payload_read_u32(fp, &h[i], &bytes, NULL, 0) != 0) return -1;
+    }
+    if (h[0] != DS4_SESSION_PAYLOAD_MAGIC || h[1] != DS4_SESSION_PAYLOAD_VERSION ||
+        h[7] != count ||
+        bytes < (uint64_t)count * sizeof(uint32_t)) return -1;
+
+    /* All session payloads begin with the common header and little-endian IDs.
+     * Read in blocks so rejecting a long history never touches the graph. */
+    uint8_t block[4096];
+    int common = 0;
+    while ((uint32_t)common < count && common < prompt->len) {
+        size_t n = count - (uint32_t)common;
+        if (n > (size_t)(prompt->len - common)) n = (size_t)(prompt->len - common);
+        if (n > sizeof(block) / 4) n = sizeof(block) / 4;
+        if (payload_read_bytes(fp, block, n * 4, &bytes, NULL, 0) != 0) return -1;
+        for (size_t i = 0; i < n; i++, common++) {
+            if (payload_get_u32(block + 4 * i) != (uint32_t)prompt->v[common]) return common;
+        }
+    }
+    if ((uint32_t)common == count && fsetpos(fp, &start) != 0) return -1;
+    return common;
+}
+
 int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, char *err, size_t errlen) {
     if (!s || !fp) {
         payload_set_err(err, errlen, "invalid session payload load");
