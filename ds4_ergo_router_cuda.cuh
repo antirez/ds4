@@ -189,26 +189,42 @@ template <bool RELU2>
 static inline int ergo_launch_multi_b1_indirect(const ergo_multi_b1_ptrs *d_ptrs, uint32_t count,
                                                 uint32_t type, uint32_t width, uint32_t rows,
                                                 uint32_t stride) {
-    if (rows >= 8192 && (rows & 3u) == 0) {
+    if (rows >= ergo_b1_4r_min_rows() && (rows & 3u) == 0) {
         dim3 grid((unsigned)(((uint64_t)rows + 31u) / 32u), count);
         if (type == 8)
             kernel_ergo_project_multi_b1_indirect_4r<8, RELU2><<<grid, 256>>>(d_ptrs, width, rows, stride);
         else if (type == 10)
             kernel_ergo_project_multi_b1_indirect_4r<10, RELU2><<<grid, 256>>>(d_ptrs, width, rows, stride);
+        else if (type == 11)
+            kernel_ergo_project_multi_b1_indirect_4r<11, RELU2><<<grid, 256>>>(d_ptrs, width, rows, stride);
         else if (type == 12)
             kernel_ergo_project_multi_b1_indirect_4r<12, RELU2><<<grid, 256>>>(d_ptrs, width, rows, stride);
-        else
+        else if (type == 16)
             kernel_ergo_project_multi_b1_indirect_4r<16, RELU2><<<grid, 256>>>(d_ptrs, width, rows, stride);
+        else if (type == 17)
+            kernel_ergo_project_multi_b1_indirect_4r<17, RELU2><<<grid, 256>>>(d_ptrs, width, rows, stride);
+        else if (type == 19)
+            kernel_ergo_project_multi_b1_indirect_4r<19, RELU2><<<grid, 256>>>(d_ptrs, width, rows, stride);
+        else
+            kernel_ergo_project_multi_b1_indirect_4r<29, RELU2><<<grid, 256>>>(d_ptrs, width, rows, stride);
     } else {
         dim3 grid((unsigned)(((uint64_t)rows + 7u) / 8u), count);
         if (type == 8)
             kernel_ergo_project_multi_b1_indirect_1r<8, RELU2><<<grid, 256>>>(d_ptrs, width, rows, stride);
         else if (type == 10)
             kernel_ergo_project_multi_b1_indirect_1r<10, RELU2><<<grid, 256>>>(d_ptrs, width, rows, stride);
+        else if (type == 11)
+            kernel_ergo_project_multi_b1_indirect_1r<11, RELU2><<<grid, 256>>>(d_ptrs, width, rows, stride);
         else if (type == 12)
             kernel_ergo_project_multi_b1_indirect_1r<12, RELU2><<<grid, 256>>>(d_ptrs, width, rows, stride);
-        else
+        else if (type == 16)
             kernel_ergo_project_multi_b1_indirect_1r<16, RELU2><<<grid, 256>>>(d_ptrs, width, rows, stride);
+        else if (type == 17)
+            kernel_ergo_project_multi_b1_indirect_1r<17, RELU2><<<grid, 256>>>(d_ptrs, width, rows, stride);
+        else if (type == 19)
+            kernel_ergo_project_multi_b1_indirect_1r<19, RELU2><<<grid, 256>>>(d_ptrs, width, rows, stride);
+        else
+            kernel_ergo_project_multi_b1_indirect_1r<29, RELU2><<<grid, 256>>>(d_ptrs, width, rows, stride);
     }
     return cuda_ok(cudaGetLastError(), "Ergo indirect multi_b1");
 }

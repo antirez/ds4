@@ -510,12 +510,36 @@ static uint64_t ergo_tensor_expected_bytes(uint32_t qt, uint32_t x, uint32_t y, 
             return 0;
         }
         return ((uint64_t)x / 256u) * sizeof(block_q2_K) * rows;
+    case DS4_TENSOR_Q3_K:
+        if (x % 256u) {
+            *ok = false;
+            return 0;
+        }
+        return ((uint64_t)x / 256u) * 110u * rows;
     case DS4_TENSOR_IQ2_XXS:
         if (x % 256u) {
             *ok = false;
             return 0;
         }
         return ((uint64_t)x / 256u) * sizeof(block_iq2_xxs) * rows;
+    case DS4_TENSOR_IQ2_XS:
+        if (x % 256u) {
+            *ok = false;
+            return 0;
+        }
+        return ((uint64_t)x / 256u) * 74u * rows;
+    case DS4_TENSOR_IQ1_S:
+        if (x % 256u) {
+            *ok = false;
+            return 0;
+        }
+        return ((uint64_t)x / 256u) * 50u * rows;
+    case DS4_TENSOR_IQ1_M:
+        if (x % 256u) {
+            *ok = false;
+            return 0;
+        }
+        return ((uint64_t)x / 256u) * 56u * rows;
     default:
         *ok = false;
         return 0;
@@ -679,7 +703,9 @@ static bool ergo_model_load(ds4_engine *e, bool inspect) {
                               (UINT64_C(1) << DS4_TENSOR_Q4_K);
     const uint64_t proj_mask = (UINT64_C(1) << DS4_TENSOR_BF16) | (UINT64_C(1) << DS4_TENSOR_Q8_0) |
                                (UINT64_C(1) << DS4_TENSOR_Q4_K);
-    const uint64_t exps_mask = (UINT64_C(1) << DS4_TENSOR_IQ2_XXS) | (UINT64_C(1) << DS4_TENSOR_Q2_K);
+    const uint64_t exps_mask = (UINT64_C(1) << DS4_TENSOR_IQ1_S) | (UINT64_C(1) << DS4_TENSOR_IQ1_M) |
+                               (UINT64_C(1) << DS4_TENSOR_IQ2_XXS) | (UINT64_C(1) << DS4_TENSOR_IQ2_XS) |
+                               (UINT64_C(1) << DS4_TENSOR_Q2_K) | (UINT64_C(1) << DS4_TENSOR_Q3_K);
     m->embedding = ergo_weight_desc_mask(model, "token_embd.weight", emb_mask, d, DS4_N_VOCAB, 0);
     const ds4_tensor *head = ergo_weight_desc_mask(model, "output.weight", proj_mask, d, DS4_N_VOCAB, 0);
     const ds4_tensor *norm = ergo_weight_desc(model, "output_norm.weight", DS4_TENSOR_F32, d, 0, 0);

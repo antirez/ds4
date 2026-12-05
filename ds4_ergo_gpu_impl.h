@@ -73,6 +73,18 @@ static inline uint32_t ergo_b1_4r_min_rows(void) {
 }
 #endif
 
+static inline uint32_t ergo_quant_row_stride(uint32_t type, uint32_t width) {
+    return type == 30 ? width * 2
+         : type == 8  ? (width / 32) * 34
+         : type == 10 ? (width / 256) * 84
+         : type == 11 ? (width / 256) * 110
+         : type == 12 ? (width / 256) * 144
+         : type == 16 ? (width / 256) * 66
+         : type == 17 ? (width / 256) * 74
+         : type == 19 ? (width / 256) * 50
+                      : (width / 256) * 56;
+}
+
 static inline int ergo_project_validate(const ds4_gpu_tensor *out, const ds4_gpu_tensor *weight,
                                         const ds4_gpu_tensor *input, uint32_t type, uint32_t width,
                                         uint32_t rows, uint32_t batch, uint32_t *stride_out) {
@@ -80,15 +92,7 @@ static inline int ergo_project_validate(const ds4_gpu_tensor *out, const ds4_gpu
         (type != 30 && !ergo_type_has_b1_cuda(type)) ||
         (type == 8 && width % 32) || (type != 30 && type != 8 && width % 256))
         return 0;
-    uint32_t stride = type == 30 ? width * 2
-                    : type == 8  ? (width / 32) * 34
-                    : type == 10 ? (width / 256) * 84
-                    : type == 11 ? (width / 256) * 110
-                    : type == 12 ? (width / 256) * 144
-                    : type == 16 ? (width / 256) * 66
-                    : type == 17 ? (width / 256) * 74
-                    : type == 19 ? (width / 256) * 50
-                                 : (width / 256) * 56;
+    uint32_t stride = ergo_quant_row_stride(type, width);
     if (ds4_gpu_tensor_bytes(weight) < (uint64_t)stride * rows ||
         ds4_gpu_tensor_bytes(input) / sizeof(float) < (uint64_t)width * batch ||
         ds4_gpu_tensor_bytes(out) / sizeof(float) < (uint64_t)rows * batch)
@@ -1230,19 +1234,12 @@ int ds4_gpu_ergo_pinned_multi_b1(ds4_ergo_router_ctx *ctx, uint32_t expert_base,
     if (!ctx || !route_exps || !count || count > DS4_ERGO_MULTI_MAX ||
         !ctx->d_pinned_up || !ctx->d_pinned_down || !ctx->d_mid_ptrs ||
         !ctx->d_route_ptrs || !ctx->norm_ptr ||
-        (up_type != 8 && up_type != 10 && up_type != 12 && up_type != 16) ||
-        (down_type != 8 && down_type != 10 && down_type != 12 && down_type != 16))
+        !ergo_type_has_b1_cuda(up_type) || !ergo_type_has_b1_cuda(down_type))
         return 0;
     if (!cuda_ok(cudaSetDevice(ctx->device), "Ergo pinned multi set device"))
         return 0;
-    uint32_t up_stride = up_type == 8  ? (dim / 32) * 34
-                       : up_type == 10 ? (dim / 256) * 84
-                       : up_type == 12 ? (dim / 256) * 144
-                                       : (dim / 256) * 66;
-    uint32_t dn_stride = down_type == 8  ? (ff_dim / 32) * 34
-                       : down_type == 10 ? (ff_dim / 256) * 84
-                       : down_type == 12 ? (ff_dim / 256) * 144
-                                         : (ff_dim / 256) * 66;
+    uint32_t up_stride = ergo_quant_row_stride(up_type, dim);
+    uint32_t dn_stride = ergo_quant_row_stride(down_type, ff_dim);
     kernel_ergo_fill_pinned_ptrs<<<1, 8>>>(
         ctx->d_up_ptrs, ctx->d_dn_ptrs,
         ctx->d_pinned_up + expert_base, ctx->d_pinned_down + expert_base,
