@@ -11090,9 +11090,6 @@ static void apply_anthropic_stream_tool_ids(tool_calls *calls,
 #define KV_EXT_TOOL_MAP DS4_KVSTORE_EXT_TOOL_MAP
 #define KV_EXT_RESPONSES_VISIBLE DS4_KVSTORE_EXT_RESPONSES_VISIBLE
 #define KV_EXT_THINKING_VISIBLE DS4_KVSTORE_EXT_THINKING_VISIBLE
-/* Byte-matching checkpoints tried for one exact-token prompt before giving up
- * (each try loads one payload, ~0.1 s per GB). */
-#define KV_TEXT_EXACT_FALLBACK_TRIES 4
 #define KV_TOOL_MAP_MAGIC0 'K'
 #define KV_TOOL_MAP_MAGIC1 'T'
 #define KV_TOOL_MAP_MAGIC2 'M'
@@ -11710,40 +11707,9 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
         ds4_session_invalidate(slot->session);
     }
     pthread_mutex_lock(&s->kv_mu);
-    /* The lookup matches bytes, but with exact (segment-tokenized) prompts the
-     * checkpoint must also hold exactly the request's tokens.  A sampled
-     * answer can decode to the same bytes as the client's replay yet use a
-     * different token split; such a checkpoint, usually the "evict" store of
-     * the live session made just before this lookup, is the longest byte match
-     * and gets rejected.  Fall back to older checkpoints of the same prompt
-     * instead of replaying the whole conversation from token zero.  Newer
-     * checkpoints of that session (continued frontiers saved while the answer
-     * was generated) carry the same split, so after a rejection only entries
-     * that end at or before the divergence are worth loading. */
-    uint64_t below = UINT64_MAX;
-    int max_tokens = INT_MAX;
-    int loaded = 0;
-    for (int attempt = 0; attempt < KV_TEXT_EXACT_FALLBACK_TRIES; attempt++) {
-        loaded = ds4_kvstore_try_load_text_below(&s->kv, s->engine, slot->session,
-                                                 prompt_text, effective_prompt, &lr,
-                                                 &hooks, responses_protocol,
-                                                 below, max_tokens);
-        if (!loaded || !exact) break;
-        const int common = ds4_session_common_prefix(slot->session, exact);
-        if (common == loaded) {
-            ds4_tokens_copy(effective_prompt, exact);
-            break;
-        }
-        server_log(DS4_LOG_KVCACHE,
-                   "ds4-server: kv cache text hit rejected: exact tokens diverge at %d of %d (text=%u); trying an older checkpoint",
-                   common, loaded, lr.text_bytes);
-        ds4_session_invalidate(slot->session);
-        effective_prompt->len = 0;
-        below = lr.text_bytes;
-        if (common < max_tokens) max_tokens = common;
-        loaded = 0;
-        ds4_kvstore_load_result_free(&lr);
-    }
+    int loaded = ds4_kvstore_try_load_text_exact(&s->kv, s->engine, slot->session,
+                                                 prompt_text, exact, effective_prompt,
+                                                 &lr, &hooks, responses_protocol);
     pthread_mutex_unlock(&s->kv_mu);
     pthread_mutex_unlock(&s->inference_mu);
     if (loaded > 0) {
@@ -22115,9 +22081,7 @@ static void test_kv_cache_lookup_uses_longest_text_prefix(void) {
     TEST_ASSERT(idx >= 0 && kc.entry[idx].text_bytes == strlen(long_text));
     TEST_ASSERT(kv_cache_find_text_prefix(&kc, "transcript prefiX", 2, 32768) < 0);
 
-    /* After the longest byte match is rejected (exact tokens differ), the
-     * bounded lookup must return the older, shorter checkpoint, then nothing;
-     * the token bound skips checkpoints that end after the divergence. */
+    /* Byte and token limits independently restrict the eligible prefixes. */
     const char *prompt = "transcript prefix with sampled token bytes and suffix";
     int older = ds4_kvstore_find_text_prefix_below(&kc, prompt, 0, 2, 32768,
                                                    strlen(long_text), INT_MAX);

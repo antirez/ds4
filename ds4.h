@@ -656,6 +656,10 @@ int ds4_session_write_staged_payload(const ds4_session_payload_file *payload,
                                      FILE *fp, char *err, size_t errlen);
 void ds4_session_payload_file_free(ds4_session_payload_file *payload);
 int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen);
+/* Inspect the token IDs without restoring graph state. Return the number of
+ * matching tokens, or -1 for an invalid payload. Rewind fp on a full match. */
+int ds4_session_payload_common_prefix(FILE *fp, uint64_t bytes, uint32_t count,
+                                      const ds4_tokens *prompt);
 int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, char *err, size_t errlen);
 int ds4_session_save_snapshot(ds4_session *s, ds4_session_snapshot *snap, char *err, size_t errlen);
 int ds4_session_load_snapshot(ds4_session *s, const ds4_session_snapshot *snap, char *err, size_t errlen);
