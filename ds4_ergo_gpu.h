@@ -111,7 +111,8 @@ int ds4_gpu_ergo_router_wait_mapped(ds4_ergo_router_ctx *ctx, uint64_t seq,
 int ds4_gpu_ergo_pinned_multi_b1(ds4_ergo_router_ctx *ctx, uint32_t expert_base,
                                  const ds4_gpu_tensor *route_exps,
                                  uint32_t up_type, uint32_t down_type,
-                                 uint32_t dim, uint32_t ff_dim, uint32_t count);
+                                 uint32_t dim, uint32_t ff_dim, uint32_t count,
+                                 uint32_t hadamard_block_size);
 
 typedef enum {
     DS4_ERGO_PROF_ATTN_QKV = 0,
@@ -151,6 +152,7 @@ int ds4_gpu_ergo_prep_attn_b1_dpos(const ds4_ergo_args *p_prep, ds4_gpu_tensor *
                                    const ds4_gpu_tensor *kn, const ds4_gpu_tensor *rope,
                                    const ds4_gpu_tensor *d_pos, ds4_gpu_tensor *attn_out,
                                    ds4_gpu_tensor *attn_scratch, uint32_t fixed_splits);
+int ds4_gpu_ergo_fwht128_f32(ds4_gpu_tensor *dst, const ds4_gpu_tensor *src, uint32_t n_elems);
 #ifdef __cplusplus
 }
 #endif

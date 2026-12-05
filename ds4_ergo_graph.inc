@@ -103,7 +103,7 @@ static inline bool ergo_env_on(const char *name) {
 typedef struct ergo_session {
     ergo_model *m;
     ds4_gpu_tensor **kv;
-    ds4_gpu_tensor *rope, *state, *norm, *qkv, *q, *attn, *branch, *mid, *shared, *expert_x, *expert_y;
+    ds4_gpu_tensor *rope, *state, *norm, *norm_had, *qkv, *q, *attn, *branch, *mid, *shared, *expert_x, *expert_y;
     ds4_gpu_tensor *routes, *map, *scores, *prob, *head;
     ds4_gpu_tensor *map_row_views[64];
     ds4_gpu_tensor *routes_row_views[64];
@@ -1088,10 +1088,10 @@ static void ergo_session_free(ergo_session *s) {
     }
     for (unsigned j = 0; j < DS4_ERGO_MULTI_MAX; j++)
         ds4_gpu_tensor_free(s->mid_row_views[j]);
-    ds4_gpu_tensor *buffers[] = {s->rope,      s->state,  s->norm,     s->qkv,      s->q,        s->attn,
-                                 s->branch,    s->mid,    s->shared,   s->expert_x, s->expert_y, s->routes,
-                                 s->map,       s->scores, s->prob,     s->route_exps, s->head,   s->spec_norm,
-                                 s->spec_scores, s->d_pos, s->attn_scratch};
+    ds4_gpu_tensor *buffers[] = {s->rope,      s->state,  s->norm,     s->norm_had, s->qkv,      s->q,
+                                 s->attn,      s->branch, s->mid,      s->shared,   s->expert_x, s->expert_y,
+                                 s->routes,    s->map,    s->scores,   s->prob,     s->route_exps, s->head,
+                                 s->spec_norm, s->spec_scores, s->d_pos, s->attn_scratch};
     for (size_t j = 0; j < sizeof(buffers) / sizeof(*buffers); j++)
         ds4_gpu_tensor_free(buffers[j]);
     free(s->directory);
@@ -2262,6 +2262,11 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
     s->rope = ergo_alloc(b * DS4_N_HEAD_DIM);
     s->state = ergo_alloc(b * d);
     s->norm = ergo_alloc(b * d);
+    if (DS4_HADAMARD_BLOCK_SIZE == 128u) {
+        s->norm_had = ergo_alloc(b * d);
+        if (!s->norm_had)
+            return false;
+    }
     s->qkv = ergo_alloc(b * (d + 2 * kvd));
     s->q = ergo_alloc(b * d);
     s->attn = ergo_alloc(b * d);
@@ -2509,7 +2514,8 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
         }
         s->router_ctx = ds4_gpu_ergo_router_create(
             io->device_id, total_pinned, pup, pdn,
-            s->mid_row_views, s->routes_row_views, s->norm);
+            s->mid_row_views, s->routes_row_views,
+            DS4_HADAMARD_BLOCK_SIZE == 128u ? s->norm_had : s->norm);
         free(pup);
         free(pdn);
     }
@@ -3022,7 +3028,8 @@ static bool ergo_expert_slot(ergo_session *s, ergo_layer *l, unsigned expert, co
                               ? s->map_row_views[first]
                               : ds4_gpu_tensor_view(s->map, (uint64_t)first * 8, (uint64_t)rows * 8);
     bool direct_norm = (rows == 1u && s->map_host[2u * first] == 0);
-    const ds4_gpu_tensor *ex_in = direct_norm ? s->norm : s->expert_x;
+    const ds4_gpu_tensor *norm_src = (DS4_HADAMARD_BLOCK_SIZE == 128u) ? s->norm_had : s->norm;
+    const ds4_gpu_tensor *ex_in = direct_norm ? norm_src : s->expert_x;
     ds4_gpu_tensor *down_out = s->expert_y;
     bool do_route = true;
     if (batch_route && rows == 1u && first < 64u) {
@@ -3035,11 +3042,13 @@ static bool ergo_expert_slot(ergo_session *s, ergo_layer *l, unsigned expert, co
     int p_mark = (s->prof_active && s->prof_expert_kind != 0) ? ds4_gpu_ergo_prof_mark(s->prof) : -1;
     bool ok = map &&
               (direct_norm ||
-               ergo_rows(s, ERGO_GATHER, rows, d, s->expert_x, NULL, s->norm, NULL, NULL, map, 0, 0));
+               ergo_rows(s, ERGO_GATHER, rows, d, s->expert_x, NULL, norm_src, NULL, NULL, map, 0, 0));
     if (ok) {
         if (p_mark >= 0)
             p_mark = ds4_gpu_ergo_prof_mark(s->prof);
         ok = ds4_gpu_ergo_project_relu2(s->mid, weights->up, ex_in, l->up_type, d, inter, rows);
+        if (ok && DS4_HADAMARD_BLOCK_SIZE == 128u)
+            ok = ds4_gpu_ergo_fwht128_f32(s->mid, s->mid, rows * inter) != 0;
         if (ok && p_mark >= 0)
             p_mark = ds4_gpu_ergo_prof_span(
                 s->prof, s->prof_expert_kind == 1 ? DS4_ERGO_PROF_HIT_UP : DS4_ERGO_PROF_MISS_UP,
@@ -3524,7 +3533,7 @@ static bool ergo_moe(ergo_session *s, unsigned layer, unsigned b, bool staged, b
                     const ergo_slot *weights = s->io.slots + (unsigned)slots[j];
                     up_outs[n_hit] = s->mid_row_views[n_hit];
                     up_ws[n_hit] = weights->up;
-                    up_ins[n_hit] = s->norm;
+                    up_ins[n_hit] = (DS4_HADAMARD_BLOCK_SIZE == 128u) ? s->norm_had : s->norm;
                     dn_outs[n_hit] = s->routes_row_views[route_slot];
                     dn_ws[n_hit] = weights->down;
                     dn_ins[n_hit] = s->mid_row_views[n_hit];
@@ -3538,6 +3547,9 @@ static bool ergo_moe(ergo_session *s, unsigned layer, unsigned b, bool staged, b
                 int pm = s->prof_active ? ds4_gpu_ergo_prof_mark(s->prof) : -1;
                 if (!ds4_gpu_ergo_project_multi_b1(up_outs, up_ws, up_ins, n_hit, l->up_type, d, DS4_N_FF_EXP, 1,
                                                    1))
+                    return false;
+                if (DS4_HADAMARD_BLOCK_SIZE == 128u &&
+                    !ds4_gpu_ergo_fwht128_f32(s->mid, s->mid, n_hit * DS4_N_FF_EXP))
                     return false;
                 if (pm >= 0)
                     pm = ds4_gpu_ergo_prof_span(s->prof, DS4_ERGO_PROF_HIT_UP, pm);
@@ -3592,7 +3604,7 @@ static bool ergo_moe(ergo_session *s, unsigned layer, unsigned b, bool staged, b
                         const ergo_slot *weights = dma_list[m].wslot;
                         up_outs[m] = s->mid_row_views[m];
                         up_ws[m] = weights->up;
-                        up_ins[m] = s->norm;
+                        up_ins[m] = (DS4_HADAMARD_BLOCK_SIZE == 128u) ? s->norm_had : s->norm;
                         dn_outs[m] = s->routes_row_views[route_slot];
                         dn_ws[m] = weights->down;
                         dn_ins[m] = s->mid_row_views[m];
@@ -3633,6 +3645,9 @@ static bool ergo_moe(ergo_session *s, unsigned layer, unsigned b, bool staged, b
                     if (!ds4_gpu_ergo_project_multi_b1(up_outs, up_ws, up_ins, dma_count, l->up_type, d,
                                                        DS4_N_FF_EXP, 1, 1))
                         return false;
+                    if (DS4_HADAMARD_BLOCK_SIZE == 128u &&
+                        !ds4_gpu_ergo_fwht128_f32(s->mid, s->mid, dma_count * DS4_N_FF_EXP))
+                        return false;
                     if (pm >= 0)
                         pm = ds4_gpu_ergo_prof_span(s->prof, DS4_ERGO_PROF_MISS_UP, pm);
                     if (has_demand_split) {
@@ -3667,8 +3682,13 @@ static bool ergo_moe(ergo_session *s, unsigned layer, unsigned b, bool staged, b
                         return false;
                     if (pm >= 0)
                         pm = ds4_gpu_ergo_prof_span(s->prof, DS4_ERGO_PROF_DMA_WAIT, pm);
-                    if (!ds4_gpu_ergo_project_relu2(s->mid, weights->up, s->norm, l->up_type, d,
-                                                    DS4_N_FF_EXP, 1))
+                    if (!ds4_gpu_ergo_project_relu2(
+                            s->mid, weights->up,
+                            (DS4_HADAMARD_BLOCK_SIZE == 128u) ? s->norm_had : s->norm, l->up_type, d,
+                            DS4_N_FF_EXP, 1))
+                        return false;
+                    if (DS4_HADAMARD_BLOCK_SIZE == 128u &&
+                        !ds4_gpu_ergo_fwht128_f32(s->mid, s->mid, DS4_N_FF_EXP))
                         return false;
                     if (pm >= 0)
                         pm = ds4_gpu_ergo_prof_span(s->prof, DS4_ERGO_PROF_MISS_UP, pm);
@@ -3761,7 +3781,7 @@ static bool ergo_moe(ergo_session *s, unsigned layer, unsigned b, bool staged, b
                         const ergo_slot *weights = s->io.slots + (unsigned)slots[j];
                         up_outs[done] = s->mid_row_views[done];
                         up_ws[done] = weights->up;
-                        up_ins[done] = s->norm;
+                        up_ins[done] = (DS4_HADAMARD_BLOCK_SIZE == 128u) ? s->norm_had : s->norm;
                         dn_outs[done] = s->routes_row_views[route_slot];
                         dn_ws[done] = weights->down;
                         dn_ins[done] = s->mid_row_views[done];
@@ -3774,6 +3794,9 @@ static bool ergo_moe(ergo_session *s, unsigned layer, unsigned b, bool staged, b
                 int pm = s->prof_active ? ds4_gpu_ergo_prof_mark(s->prof) : -1;
                 if (!ds4_gpu_ergo_project_multi_b1(up_outs, up_ws, up_ins, io->miss_count, l->up_type, d,
                                                    DS4_N_FF_EXP, 1, 1))
+                    return false;
+                if (DS4_HADAMARD_BLOCK_SIZE == 128u &&
+                    !ds4_gpu_ergo_fwht128_f32(s->mid, s->mid, io->miss_count * DS4_N_FF_EXP))
                     return false;
                 if (pm >= 0)
                     pm = ds4_gpu_ergo_prof_span(s->prof, DS4_ERGO_PROF_MISS_UP, pm);
@@ -4134,6 +4157,12 @@ static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsig
             if (pm_sh >= 0)
                 (void)ds4_gpu_ergo_prof_span(s->prof, DS4_ERGO_PROF_SHARED, pm_sh);
         } else {
+            if (DS4_HADAMARD_BLOCK_SIZE == 128u &&
+                !ds4_gpu_ergo_fwht128_f32(s->norm_had, s->norm, b * d)) {
+                if (graph_capturing)
+                    ds4_gpu_ergo_graph_free(ds4_gpu_ergo_graph_end_capture(s->io.device_id));
+                goto done;
+            }
             bool spec_ready = false;
             const ds4_gpu_tensor *next_an = NULL;
             if (il + 1 < DS4_N_LAYER)
@@ -4178,7 +4207,8 @@ static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsig
                     pm_rt = ds4_gpu_ergo_prof_span(s->prof, DS4_ERGO_PROF_SHARED, pm_rt);
                 if (!ds4_gpu_ergo_pinned_multi_b1(
                         s->router_ctx, (uint32_t)s->pinned_layer_base[il], s->route_exps,
-                        l->up_type, l->down_type, d, DS4_N_FF_EXP, DS4_N_EXPERT_USED)) {
+                        l->up_type, l->down_type, d, DS4_N_FF_EXP, DS4_N_EXPERT_USED,
+                        DS4_HADAMARD_BLOCK_SIZE)) {
                     if (graph_capturing)
                         ds4_gpu_ergo_graph_free(ds4_gpu_ergo_graph_end_capture(s->io.device_id));
                     goto done;

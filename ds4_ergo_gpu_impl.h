@@ -5,6 +5,7 @@
 #endif
 
 #if !defined(__OBJC__) && !defined(__HIPCC__)
+#include "ds4_ergo_hadamard.h"
 #define ERGO_LAUNCH_STREAM(s) , 0, (s)
 static cudaStream_t g_ergo_compute_stream[DS4_MAX_GPUS];
 static int          g_ergo_compute_ready[DS4_MAX_GPUS];
@@ -1168,6 +1169,7 @@ struct ds4_ergo_router_ctx {
     const unsigned char **d_pinned_down;
     float **d_mid_ptrs;
     float **d_route_ptrs;
+    float *mid_base;
     const float *norm_ptr;
     ergo_multi_b1_ptrs *d_up_ptrs;
     ergo_multi_b1_ptrs *d_dn_ptrs;
@@ -1202,6 +1204,7 @@ ds4_ergo_router_ctx *ds4_gpu_ergo_router_create(int device, uint32_t total_pinne
         return NULL;
     }
     if (mid_views && route_views) {
+        ctx->mid_base = mid_views[0] ? (float *)mid_views[0]->ptr : NULL;
         float *h_mid[DS4_ERGO_MULTI_MAX] = {};
         float *h_route[DS4_ERGO_MULTI_MAX] = {};
         for (unsigned i = 0; i < DS4_ERGO_MULTI_MAX; i++) {
@@ -1341,10 +1344,13 @@ int ds4_gpu_ergo_router_wait_mapped(ds4_ergo_router_ctx *ctx, uint64_t seq,
 int ds4_gpu_ergo_pinned_multi_b1(ds4_ergo_router_ctx *ctx, uint32_t expert_base,
                                  const ds4_gpu_tensor *route_exps,
                                  uint32_t up_type, uint32_t down_type,
-                                 uint32_t dim, uint32_t ff_dim, uint32_t count) {
+                                 uint32_t dim, uint32_t ff_dim, uint32_t count,
+                                 uint32_t hadamard_block_size) {
     if (!ctx || !route_exps || !count || count > DS4_ERGO_MULTI_MAX ||
         !ctx->d_pinned_up || !ctx->d_pinned_down || !ctx->d_mid_ptrs ||
         !ctx->d_route_ptrs || !ctx->norm_ptr ||
+        (hadamard_block_size != 0u && hadamard_block_size != 128u) ||
+        (hadamard_block_size == 128u && (!ctx->mid_base || (ff_dim % 128u) != 0u)) ||
         !ergo_type_has_b1_cuda(up_type) || !ergo_type_has_b1_cuda(down_type))
         return 0;
     if (!cuda_ok(cudaSetDevice(ctx->device), "Ergo pinned multi set device"))
@@ -1360,6 +1366,9 @@ int ds4_gpu_ergo_pinned_multi_b1(ds4_ergo_router_ctx *ctx, uint32_t expert_base,
     if (!cuda_ok(cudaGetLastError(), "Ergo fill pinned ptrs"))
         return 0;
     if (!ergo_launch_multi_b1_indirect<true>(ctx->d_up_ptrs, count, up_type, dim, ff_dim, up_stride, stream))
+        return 0;
+    if (hadamard_block_size == 128u &&
+        ergo_gpu_fwht128_f32(ctx->mid_base, ctx->mid_base, (int)(count * ff_dim), stream) != 0)
         return 0;
     return ergo_launch_multi_b1_indirect<false>(ctx->d_dn_ptrs, count, down_type, ff_dim, dim, dn_stride, stream);
 }
@@ -1492,6 +1501,18 @@ int ds4_gpu_ergo_prep_attn_b1_dpos(const ds4_ergo_args *p_prep, ds4_gpu_tensor *
     kernel_ergo_attn_reduce<<<p_attn.heads, 32, 0, stream>>>(
         p_attn, (float *)attn_out->ptr, (const float *)attn_scratch->ptr, fixed_splits);
     return cudaGetLastError() == cudaSuccess;
+}
+int ds4_gpu_ergo_fwht128_f32(ds4_gpu_tensor *dst, const ds4_gpu_tensor *src, uint32_t n_elems) {
+    if (!dst || !src || !dst->ptr || !src->ptr)
+        return 0;
+    if (n_elems == 0u)
+        return 1;
+    if ((n_elems % 128u) != 0u ||
+        dst->bytes < (uint64_t)n_elems * sizeof(float) ||
+        src->bytes < (uint64_t)n_elems * sizeof(float))
+        return 0;
+    cudaStream_t stream = ergo_tensor_stream(dst);
+    return ergo_gpu_fwht128_f32((const float *)src->ptr, (float *)dst->ptr, (int)n_elems, stream) == 0;
 }
 #elif defined(__HIPCC__)
 struct ds4_ergo_uploader {
@@ -1808,9 +1829,10 @@ int ds4_gpu_ergo_router_wait_mapped(ds4_ergo_router_ctx *ctx, uint64_t seq,
 int ds4_gpu_ergo_pinned_multi_b1(ds4_ergo_router_ctx *ctx, uint32_t expert_base,
                                  const ds4_gpu_tensor *route_exps,
                                  uint32_t up_type, uint32_t down_type,
-                                 uint32_t dim, uint32_t ff_dim, uint32_t count) {
+                                 uint32_t dim, uint32_t ff_dim, uint32_t count,
+                                 uint32_t hadamard_block_size) {
     (void)ctx; (void)expert_base; (void)route_exps; (void)up_type; (void)down_type;
-    (void)dim; (void)ff_dim; (void)count;
+    (void)dim; (void)ff_dim; (void)count; (void)hadamard_block_size;
     return 0;
 }
 int ds4_gpu_ergo_compute_sync(void) { return 1; }
@@ -1827,6 +1849,10 @@ int ds4_gpu_ergo_prep_attn_b1_dpos(const ds4_ergo_args *p_prep, ds4_gpu_tensor *
                                    ds4_gpu_tensor *attn_scratch, uint32_t fixed_splits) {
     (void)p_prep; (void)q; (void)kv; (void)qkv; (void)qn; (void)kn; (void)rope;
     (void)d_pos; (void)attn_out; (void)attn_scratch; (void)fixed_splits;
+    return 0;
+}
+int ds4_gpu_ergo_fwht128_f32(ds4_gpu_tensor *dst, const ds4_gpu_tensor *src, uint32_t n_elems) {
+    (void)dst; (void)src; (void)n_elems;
     return 0;
 }
 #else
@@ -2043,9 +2069,10 @@ int ds4_gpu_ergo_router_wait_mapped(ds4_ergo_router_ctx *ctx, uint64_t seq,
 int ds4_gpu_ergo_pinned_multi_b1(ds4_ergo_router_ctx *ctx, uint32_t expert_base,
                                  const ds4_gpu_tensor *route_exps,
                                  uint32_t up_type, uint32_t down_type,
-                                 uint32_t dim, uint32_t ff_dim, uint32_t count) {
+                                 uint32_t dim, uint32_t ff_dim, uint32_t count,
+                                 uint32_t hadamard_block_size) {
     (void)ctx; (void)expert_base; (void)route_exps; (void)up_type; (void)down_type;
-    (void)dim; (void)ff_dim; (void)count;
+    (void)dim; (void)ff_dim; (void)count; (void)hadamard_block_size;
     return 0;
 }
 int ds4_gpu_ergo_compute_sync(void) { return 1; }
@@ -2062,6 +2089,10 @@ int ds4_gpu_ergo_prep_attn_b1_dpos(const ds4_ergo_args *p_prep, ds4_gpu_tensor *
                                    ds4_gpu_tensor *attn_scratch, uint32_t fixed_splits) {
     (void)p_prep; (void)q; (void)kv; (void)qkv; (void)qn; (void)kn; (void)rope;
     (void)d_pos; (void)attn_out; (void)attn_scratch; (void)fixed_splits;
+    return 0;
+}
+int ds4_gpu_ergo_fwht128_f32(ds4_gpu_tensor *dst, const ds4_gpu_tensor *src, uint32_t n_elems) {
+    (void)dst; (void)src; (void)n_elems;
     return 0;
 }
 #endif
