@@ -136,6 +136,14 @@ void ds4_gpu_ergo_prof_begin_token(ds4_ergo_prof *p);
 int ds4_gpu_ergo_prof_mark(ds4_ergo_prof *p);
 int ds4_gpu_ergo_prof_span(ds4_ergo_prof *p, int bucket, int start_mark);
 void ds4_gpu_ergo_prof_end_token(ds4_ergo_prof *p, double *buckets_ms, int num_buckets);
+
+int ds4_gpu_ergo_compute_sync(void);
+
+typedef struct ds4_ergo_graph_exec ds4_ergo_graph_exec;
+int ds4_gpu_ergo_graph_begin_capture(int device);
+ds4_ergo_graph_exec *ds4_gpu_ergo_graph_end_capture(int device);
+int ds4_gpu_ergo_graph_launch(ds4_ergo_graph_exec *g);
+void ds4_gpu_ergo_graph_free(ds4_ergo_graph_exec *g);
 #ifdef __cplusplus
 }
 #endif

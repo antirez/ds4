@@ -4,16 +4,52 @@
 #include "metal/ergo.metal"
 #endif
 
+#if !defined(__OBJC__) && !defined(__HIPCC__)
+#define ERGO_LAUNCH_STREAM(s) , 0, (s)
+static cudaStream_t g_ergo_compute_stream[DS4_MAX_GPUS];
+static int          g_ergo_compute_ready[DS4_MAX_GPUS];
+
+static inline cudaStream_t ergo_compute_stream(int cuda_dev) {
+    if (cuda_dev < 0 || cuda_dev >= DS4_MAX_GPUS) {
+        int cur = 0;
+        if (cudaGetDevice(&cur) == cudaSuccess && cur >= 0 && cur < DS4_MAX_GPUS)
+            cuda_dev = cur;
+        else
+            return 0;
+    }
+    if (!g_ergo_compute_ready[cuda_dev]) {
+        if (cuda_ok(cudaStreamCreateWithFlags(&g_ergo_compute_stream[cuda_dev],
+                                              cudaStreamNonBlocking),
+                    "Ergo compute stream")) {
+            g_ergo_compute_ready[cuda_dev] = 1;
+        }
+    }
+    return g_ergo_compute_ready[cuda_dev] ? g_ergo_compute_stream[cuda_dev] : 0;
+}
+
+static inline cudaStream_t ergo_tensor_stream(const ds4_gpu_tensor *t) {
+    int d = ds4_tensor_device_idx(t);
+    return (d >= 0 && d < DS4_MAX_GPUS) ? ergo_compute_stream(g_gpu[d].device_id)
+                                        : ergo_compute_stream(-1);
+}
+#else
+#define ERGO_LAUNCH_STREAM(s)
+#endif
+
 #ifndef __OBJC__
 template <unsigned TYPE>
 static int ergo_project_tiled(float *out, const unsigned char *weight, const float *input, unsigned width,
-                              unsigned rows, unsigned batch) {
+                              unsigned rows, unsigned batch
+#ifndef __HIPCC__
+                              , cudaStream_t stream
+#endif
+                              ) {
     unsigned tile = batch <= 16 ? 16 : 32;
     dim3 grid(rows / 32, (batch + tile - 1) / tile);
     if (tile == 16)
-        ergo_tiled_projection<TYPE, 16><<<grid, 128>>>(out, weight, input, width, rows, batch);
+        ergo_tiled_projection<TYPE, 16><<<grid, 128 ERGO_LAUNCH_STREAM(stream)>>>(out, weight, input, width, rows, batch);
     else
-        ergo_tiled_projection<TYPE, 32><<<grid, 128>>>(out, weight, input, width, rows, batch);
+        ergo_tiled_projection<TYPE, 32><<<grid, 128 ERGO_LAUNCH_STREAM(stream)>>>(out, weight, input, width, rows, batch);
     return cuda_ok(cudaGetLastError(), "Ergo tiled expert projection");
 }
 #endif
@@ -21,9 +57,7 @@ static int ergo_project_tiled(float *out, const unsigned char *weight, const flo
 #if !defined(__OBJC__) && !defined(__HIPCC__)
 static int ergo_bf16_matmul_cuda(ds4_gpu_tensor *out, const void *weights, const ds4_gpu_tensor *x,
                                  uint32_t in_dim, uint32_t out_dim, uint32_t n_rows,
-                                 uint32_t matvec_limit) {
-    if (n_rows <= matvec_limit)
-        return ds4_bf16_matmul_buffer(out, weights, x, in_dim, out_dim, n_rows, matvec_limit);
+                                 cudaStream_t stream) {
     const uint64_t input_elements = (uint64_t)n_rows * in_dim;
     const int logical_tier = ds4_tensor_device_idx(out);
     __nv_bfloat16 *xb = (__nv_bfloat16 *)cuda_tmp_alloc_on(
@@ -31,7 +65,7 @@ static int ergo_bf16_matmul_cuda(ds4_gpu_tensor *out, const void *weights, const
     if (!xb)
         return 0;
     glm53_f32_to_bf16_kernel<<<(unsigned)((input_elements + 255u) / 256u), 256, 0,
-                               cuda_decode_stream()>>>(xb, (const float *)x->ptr, input_elements);
+                               stream>>>(xb, (const float *)x->ptr, input_elements);
     if (!cuda_ok(cudaGetLastError(), "Ergo BF16 activation conversion launch"))
         return 0;
     const float alpha = 1.0f;
@@ -41,10 +75,13 @@ static int ergo_bf16_matmul_cuda(ds4_gpu_tensor *out, const void *weights, const
 #else
     const cudaDataType_t compute_type = CUDA_R_32F;
 #endif
+    cublasHandle_t handle = cuda_cublas_for_tier(logical_tier);
+    (void)cublasSetStream(handle, stream);
     const cublasStatus_t status = cublasGemmEx(
-        cuda_cublas_for_tier(logical_tier), CUBLAS_OP_T, CUBLAS_OP_N, (int)out_dim, (int)n_rows, (int)in_dim,
+        handle, CUBLAS_OP_T, CUBLAS_OP_N, (int)out_dim, (int)n_rows, (int)in_dim,
         &alpha, weights, CUDA_R_16BF, (int)in_dim, xb, CUDA_R_16BF, (int)in_dim, &beta, out->ptr,
         CUDA_R_32F, (int)out_dim, compute_type, CUBLAS_GEMM_DEFAULT);
+    (void)cublasSetStream(handle, cuda_decode_stream());
     return cublas_ok(status, "Ergo BF16 matmul");
 }
 #endif
@@ -105,27 +142,31 @@ static inline int ergo_project_validate(const ds4_gpu_tensor *out, const ds4_gpu
 template <bool RELU2>
 static inline int ergo_launch_b1_4r(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight,
                                     const ds4_gpu_tensor *input, uint32_t type, uint32_t width,
-                                    uint32_t rows, uint32_t stride) {
+                                    uint32_t rows, uint32_t stride
+#ifndef __HIPCC__
+                                    , cudaStream_t stream
+#endif
+                                    ) {
     unsigned grid = (unsigned)(((uint64_t)rows + 31u) / 32u);
     float *y = (float *)out->ptr;
     const unsigned char *w = (const unsigned char *)weight->ptr;
     const float *x = (const float *)input->ptr;
     if (type == 8)
-        kernel_ergo_project_b1_4r<8, RELU2><<<grid, 256>>>(y, w, x, width, rows, stride);
+        kernel_ergo_project_b1_4r<8, RELU2><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(y, w, x, width, rows, stride);
     else if (type == 10)
-        kernel_ergo_project_b1_4r<10, RELU2><<<grid, 256>>>(y, w, x, width, rows, stride);
+        kernel_ergo_project_b1_4r<10, RELU2><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(y, w, x, width, rows, stride);
     else if (type == 11)
-        kernel_ergo_project_b1_4r<11, RELU2><<<grid, 256>>>(y, w, x, width, rows, stride);
+        kernel_ergo_project_b1_4r<11, RELU2><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(y, w, x, width, rows, stride);
     else if (type == 12)
-        kernel_ergo_project_b1_4r<12, RELU2><<<grid, 256>>>(y, w, x, width, rows, stride);
+        kernel_ergo_project_b1_4r<12, RELU2><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(y, w, x, width, rows, stride);
     else if (type == 16)
-        kernel_ergo_project_b1_4r<16, RELU2><<<grid, 256>>>(y, w, x, width, rows, stride);
+        kernel_ergo_project_b1_4r<16, RELU2><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(y, w, x, width, rows, stride);
     else if (type == 17)
-        kernel_ergo_project_b1_4r<17, RELU2><<<grid, 256>>>(y, w, x, width, rows, stride);
+        kernel_ergo_project_b1_4r<17, RELU2><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(y, w, x, width, rows, stride);
     else if (type == 19)
-        kernel_ergo_project_b1_4r<19, RELU2><<<grid, 256>>>(y, w, x, width, rows, stride);
+        kernel_ergo_project_b1_4r<19, RELU2><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(y, w, x, width, rows, stride);
     else
-        kernel_ergo_project_b1_4r<29, RELU2><<<grid, 256>>>(y, w, x, width, rows, stride);
+        kernel_ergo_project_b1_4r<29, RELU2><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(y, w, x, width, rows, stride);
 #ifdef __HIPCC__
     return hipGetLastError() == hipSuccess;
 #else
@@ -167,22 +208,39 @@ int ds4_gpu_ergo_project(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight, cons
         return ds4_gpu_finish_command_buffer(cb, owned, "Ergo projection");
     }
 #else
+#ifndef __HIPCC__
+    cudaStream_t stream = ergo_tensor_stream(out);
+#endif
     if (batch == 1 && rows >= ergo_b1_4r_min_rows() && (rows & 3u) == 0 && ergo_type_has_b1_cuda(type))
-        return ergo_launch_b1_4r<false>(out, weight, input, type, width, rows, stride);
+        return ergo_launch_b1_4r<false>(out, weight, input, type, width, rows, stride
+#ifndef __HIPCC__
+                                        , stream
+#endif
+                                        );
     if ((type == 8 || type == 10 || type == 12 || type == 16) && batch >= 8 && rows % 32 == 0) {
         float *y = (float *)out->ptr;
         const unsigned char *w = (const unsigned char *)weight->ptr;
         const float *x = (const float *)input->ptr;
+#ifdef __HIPCC__
         return type == 8  ? ergo_project_tiled<8>(y, w, x, width, rows, batch)
              : type == 12 ? ergo_project_tiled<12>(y, w, x, width, rows, batch)
              : type == 16 ? ergo_project_tiled<16>(y, w, x, width, rows, batch)
                           : ergo_project_tiled<10>(y, w, x, width, rows, batch);
+#else
+        return type == 8  ? ergo_project_tiled<8>(y, w, x, width, rows, batch, stream)
+             : type == 12 ? ergo_project_tiled<12>(y, w, x, width, rows, batch, stream)
+             : type == 16 ? ergo_project_tiled<16>(y, w, x, width, rows, batch, stream)
+                          : ergo_project_tiled<10>(y, w, x, width, rows, batch, stream);
+#endif
     }
     if (type == 30 && g_cublas_ready)
 #ifdef __HIPCC__
         return ds4_bf16_matmul_buffer(out, weight->ptr, input, width, rows, batch, rows >= 256 ? 3 : 8);
 #else
-        return ergo_bf16_matmul_cuda(out, weight->ptr, input, width, rows, batch, rows >= 256 ? 3 : 8);
+    {
+        if (batch > (rows >= 256 ? 3u : 8u))
+            return ergo_bf16_matmul_cuda(out, weight->ptr, input, width, rows, batch, stream);
+    }
 #endif
 #ifndef __HIPCC__
     if (type != 30 && batch >= 4) {
@@ -192,21 +250,21 @@ int ds4_gpu_ergo_project(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight, cons
         const unsigned char *w = (const unsigned char *)weight->ptr;
         const float *x = (const float *)input->ptr;
         if (type == 8)
-            kernel_ergo_project4_t<8><<<grid, 128>>>(y, w, x, width, rows, stride, quads);
+            kernel_ergo_project4_t<8><<<grid, 128, 0, stream>>>(y, w, x, width, rows, stride, quads);
         else if (type == 10)
-            kernel_ergo_project4_t<10><<<grid, 128>>>(y, w, x, width, rows, stride, quads);
+            kernel_ergo_project4_t<10><<<grid, 128, 0, stream>>>(y, w, x, width, rows, stride, quads);
         else if (type == 11)
-            kernel_ergo_project4_t<11><<<grid, 128>>>(y, w, x, width, rows, stride, quads);
+            kernel_ergo_project4_t<11><<<grid, 128, 0, stream>>>(y, w, x, width, rows, stride, quads);
         else if (type == 12)
-            kernel_ergo_project4_t<12><<<grid, 128>>>(y, w, x, width, rows, stride, quads);
+            kernel_ergo_project4_t<12><<<grid, 128, 0, stream>>>(y, w, x, width, rows, stride, quads);
         else if (type == 16)
-            kernel_ergo_project4_t<16><<<grid, 128>>>(y, w, x, width, rows, stride, quads);
+            kernel_ergo_project4_t<16><<<grid, 128, 0, stream>>>(y, w, x, width, rows, stride, quads);
         else if (type == 17)
-            kernel_ergo_project4_t<17><<<grid, 128>>>(y, w, x, width, rows, stride, quads);
+            kernel_ergo_project4_t<17><<<grid, 128, 0, stream>>>(y, w, x, width, rows, stride, quads);
         else if (type == 19)
-            kernel_ergo_project4_t<19><<<grid, 128>>>(y, w, x, width, rows, stride, quads);
+            kernel_ergo_project4_t<19><<<grid, 128, 0, stream>>>(y, w, x, width, rows, stride, quads);
         else
-            kernel_ergo_project4_t<29><<<grid, 128>>>(y, w, x, width, rows, stride, quads);
+            kernel_ergo_project4_t<29><<<grid, 128, 0, stream>>>(y, w, x, width, rows, stride, quads);
         return cudaGetLastError() == cudaSuccess;
     }
 #endif
@@ -216,23 +274,23 @@ int ds4_gpu_ergo_project(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight, cons
         const unsigned char *w = (const unsigned char *)weight->ptr;
         const float *x = (const float *)input->ptr;
         if (type == 8)
-            kernel_ergo_project_t<8><<<grid, 256>>>(y, w, x, width, rows, stride);
+            kernel_ergo_project_t<8><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(y, w, x, width, rows, stride);
         else if (type == 10)
-            kernel_ergo_project_t<10><<<grid, 256>>>(y, w, x, width, rows, stride);
+            kernel_ergo_project_t<10><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(y, w, x, width, rows, stride);
         else if (type == 11)
-            kernel_ergo_project_t<11><<<grid, 256>>>(y, w, x, width, rows, stride);
+            kernel_ergo_project_t<11><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(y, w, x, width, rows, stride);
         else if (type == 12)
-            kernel_ergo_project_t<12><<<grid, 256>>>(y, w, x, width, rows, stride);
+            kernel_ergo_project_t<12><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(y, w, x, width, rows, stride);
         else if (type == 16)
-            kernel_ergo_project_t<16><<<grid, 256>>>(y, w, x, width, rows, stride);
+            kernel_ergo_project_t<16><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(y, w, x, width, rows, stride);
         else if (type == 17)
-            kernel_ergo_project_t<17><<<grid, 256>>>(y, w, x, width, rows, stride);
+            kernel_ergo_project_t<17><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(y, w, x, width, rows, stride);
         else if (type == 19)
-            kernel_ergo_project_t<19><<<grid, 256>>>(y, w, x, width, rows, stride);
+            kernel_ergo_project_t<19><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(y, w, x, width, rows, stride);
         else if (type == 29)
-            kernel_ergo_project_t<29><<<grid, 256>>>(y, w, x, width, rows, stride);
+            kernel_ergo_project_t<29><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(y, w, x, width, rows, stride);
         else
-            kernel_ergo_project_t<30><<<grid, 256>>>(y, w, x, width, rows, stride);
+            kernel_ergo_project_t<30><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(y, w, x, width, rows, stride);
     }
 #ifdef __HIPCC__
     return hipGetLastError() == hipSuccess;
@@ -284,6 +342,7 @@ int ds4_gpu_ergo_rows(const ds4_ergo_args *p, ds4_gpu_tensor *out, ds4_gpu_tenso
     }
 #else
 #ifndef __HIPCC__
+    cudaStream_t stream = ergo_tensor_stream(out);
     if (p->op == ERGO_ATTN && p->rows == p->heads && p->head_dim <= 128) {
         uint32_t first = p->window && p->pos + 1u > p->window ? p->pos + 1u - p->window : 0u;
         uint32_t len = p->pos + 1u - first;
@@ -298,34 +357,34 @@ int ds4_gpu_ergo_rows(const ds4_ergo_args *p, ds4_gpu_tensor *out, ds4_gpu_tenso
                 return 0;
             uint32_t group = p->heads / p->kv_heads;
             if (group >= 2u && group <= 16u) {
-                kernel_ergo_attn_split_gqa<<<dim3(p->kv_heads, splits), group * 32u>>>(
+                kernel_ergo_attn_split_gqa<<<dim3(p->kv_heads, splits), group * 32u, 0, stream>>>(
                     *p, scratch, (const float *)aux->ptr, (const float *)x->ptr, splits);
             } else {
-                kernel_ergo_attn_split<<<dim3(p->heads, splits), 32>>>(
+                kernel_ergo_attn_split<<<dim3(p->heads, splits), 32, 0, stream>>>(
                     *p, scratch, (const float *)aux->ptr, (const float *)x->ptr, splits);
             }
-            kernel_ergo_attn_reduce<<<p->heads, 32>>>(*p, (float *)out->ptr, scratch, splits);
+            kernel_ergo_attn_reduce<<<p->heads, 32, 0, stream>>>(*p, (float *)out->ptr, scratch, splits);
             return cudaGetLastError() == cudaSuccess;
         }
     }
 #endif
     if ((p->op == ERGO_NORM || p->op == ERGO_MIX || p->op == ERGO_ROUTE) && p->rows <= 8u &&
         (p->dim & 3u) == 0u) {
-        kernel_ergo_rows_reduce_fast<<<p->rows, 512>>>(*p, (float *)out->ptr, (float *)aux->ptr,
+        kernel_ergo_rows_reduce_fast<<<p->rows, 512 ERGO_LAUNCH_STREAM(stream)>>>(*p, (float *)out->ptr, (float *)aux->ptr,
                                                        (const float *)x->ptr, (const float *)w->ptr,
                                                        (const float *)v->ptr, (const int *)map->ptr);
     } else if ((p->op == ERGO_RELU2 || p->op == ERGO_GATHER || p->op == ERGO_SUM) && p->rows <= 8u &&
                (p->dim & 3u) == 0u) {
-        kernel_ergo_rows_elem_fast<<<dim3((p->dim / 4u + 255u) / 256u, p->rows), 256>>>(
+        kernel_ergo_rows_elem_fast<<<dim3((p->dim / 4u + 255u) / 256u, p->rows), 256 ERGO_LAUNCH_STREAM(stream)>>>(
             *p, (float *)out->ptr, (float *)aux->ptr, (const float *)x->ptr, (const float *)w->ptr,
             (const float *)v->ptr, (const int *)map->ptr);
     } else if (p->op == ERGO_PREP && p->rows == p->heads + 2u * p->kv_heads &&
                (p->head_dim & 3u) == 0u) {
-        kernel_ergo_prep_b1_fast<<<p->rows, 32>>>(*p, (float *)out->ptr, (float *)aux->ptr,
+        kernel_ergo_prep_b1_fast<<<p->rows, 32 ERGO_LAUNCH_STREAM(stream)>>>(*p, (float *)out->ptr, (float *)aux->ptr,
                                                   (const float *)x->ptr, (const float *)w->ptr,
                                                   (const float *)v->ptr, (const float *)map->ptr);
     } else {
-        kernel_ergo_rows<<<((uint64_t)p->rows + 3) / 4, 128>>>(*p, (float *)out->ptr, (float *)aux->ptr,
+        kernel_ergo_rows<<<((uint64_t)p->rows + 3) / 4, 128 ERGO_LAUNCH_STREAM(stream)>>>(*p, (float *)out->ptr, (float *)aux->ptr,
                                                                (const float *)x->ptr, (const float *)w->ptr,
                                                                (const float *)v->ptr, (const int *)map->ptr);
     }
@@ -345,28 +404,35 @@ int ds4_gpu_ergo_project_relu2(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight
         uint32_t stride = 0;
         if (!ergo_project_validate(out, weight, input, type, width, rows, batch, &stride))
             return 0;
+#ifndef __HIPCC__
+        cudaStream_t stream = ergo_tensor_stream(out);
+#endif
         if (rows >= ergo_b1_4r_min_rows() && (rows & 3u) == 0)
-            return ergo_launch_b1_4r<true>(out, weight, input, type, width, rows, stride);
+            return ergo_launch_b1_4r<true>(out, weight, input, type, width, rows, stride
+#ifndef __HIPCC__
+                                           , stream
+#endif
+                                           );
         dim3 grid(((uint64_t)rows + 7) / 8, 1);
         float *y = (float *)out->ptr;
         const unsigned char *w = (const unsigned char *)weight->ptr;
         const float *x = (const float *)input->ptr;
         if (type == 8)
-            kernel_ergo_project_t_act<8, true><<<grid, 256>>>(y, w, x, width, rows, stride);
+            kernel_ergo_project_t_act<8, true><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(y, w, x, width, rows, stride);
         else if (type == 10)
-            kernel_ergo_project_t_act<10, true><<<grid, 256>>>(y, w, x, width, rows, stride);
+            kernel_ergo_project_t_act<10, true><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(y, w, x, width, rows, stride);
         else if (type == 11)
-            kernel_ergo_project_t_act<11, true><<<grid, 256>>>(y, w, x, width, rows, stride);
+            kernel_ergo_project_t_act<11, true><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(y, w, x, width, rows, stride);
         else if (type == 12)
-            kernel_ergo_project_t_act<12, true><<<grid, 256>>>(y, w, x, width, rows, stride);
+            kernel_ergo_project_t_act<12, true><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(y, w, x, width, rows, stride);
         else if (type == 16)
-            kernel_ergo_project_t_act<16, true><<<grid, 256>>>(y, w, x, width, rows, stride);
+            kernel_ergo_project_t_act<16, true><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(y, w, x, width, rows, stride);
         else if (type == 17)
-            kernel_ergo_project_t_act<17, true><<<grid, 256>>>(y, w, x, width, rows, stride);
+            kernel_ergo_project_t_act<17, true><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(y, w, x, width, rows, stride);
         else if (type == 19)
-            kernel_ergo_project_t_act<19, true><<<grid, 256>>>(y, w, x, width, rows, stride);
+            kernel_ergo_project_t_act<19, true><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(y, w, x, width, rows, stride);
         else
-            kernel_ergo_project_t_act<29, true><<<grid, 256>>>(y, w, x, width, rows, stride);
+            kernel_ergo_project_t_act<29, true><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(y, w, x, width, rows, stride);
 #ifdef __HIPCC__
         return hipGetLastError() == hipSuccess;
 #else
@@ -386,43 +452,47 @@ int ds4_gpu_ergo_project_relu2(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight
 #ifndef __OBJC__
 template <bool RELU2>
 static inline int ergo_launch_multi_b1(ergo_multi_b1_ptrs ptrs, uint32_t count, uint32_t type,
-                                       uint32_t width, uint32_t rows, uint32_t stride) {
+                                       uint32_t width, uint32_t rows, uint32_t stride
+#ifndef __HIPCC__
+                                       , cudaStream_t stream
+#endif
+                                       ) {
     if (rows >= ergo_b1_4r_min_rows() && (rows & 3u) == 0) {
         dim3 grid((unsigned)(((uint64_t)rows + 31u) / 32u), count);
         if (type == 8)
-            kernel_ergo_project_multi_b1_4r<8, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+            kernel_ergo_project_multi_b1_4r<8, RELU2><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(ptrs, width, rows, stride);
         else if (type == 10)
-            kernel_ergo_project_multi_b1_4r<10, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+            kernel_ergo_project_multi_b1_4r<10, RELU2><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(ptrs, width, rows, stride);
         else if (type == 11)
-            kernel_ergo_project_multi_b1_4r<11, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+            kernel_ergo_project_multi_b1_4r<11, RELU2><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(ptrs, width, rows, stride);
         else if (type == 12)
-            kernel_ergo_project_multi_b1_4r<12, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+            kernel_ergo_project_multi_b1_4r<12, RELU2><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(ptrs, width, rows, stride);
         else if (type == 16)
-            kernel_ergo_project_multi_b1_4r<16, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+            kernel_ergo_project_multi_b1_4r<16, RELU2><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(ptrs, width, rows, stride);
         else if (type == 17)
-            kernel_ergo_project_multi_b1_4r<17, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+            kernel_ergo_project_multi_b1_4r<17, RELU2><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(ptrs, width, rows, stride);
         else if (type == 19)
-            kernel_ergo_project_multi_b1_4r<19, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+            kernel_ergo_project_multi_b1_4r<19, RELU2><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(ptrs, width, rows, stride);
         else
-            kernel_ergo_project_multi_b1_4r<29, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+            kernel_ergo_project_multi_b1_4r<29, RELU2><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(ptrs, width, rows, stride);
     } else {
         dim3 grid((unsigned)(((uint64_t)rows + 7u) / 8u), count);
         if (type == 8)
-            kernel_ergo_project_multi_b1_1r<8, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+            kernel_ergo_project_multi_b1_1r<8, RELU2><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(ptrs, width, rows, stride);
         else if (type == 10)
-            kernel_ergo_project_multi_b1_1r<10, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+            kernel_ergo_project_multi_b1_1r<10, RELU2><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(ptrs, width, rows, stride);
         else if (type == 11)
-            kernel_ergo_project_multi_b1_1r<11, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+            kernel_ergo_project_multi_b1_1r<11, RELU2><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(ptrs, width, rows, stride);
         else if (type == 12)
-            kernel_ergo_project_multi_b1_1r<12, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+            kernel_ergo_project_multi_b1_1r<12, RELU2><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(ptrs, width, rows, stride);
         else if (type == 16)
-            kernel_ergo_project_multi_b1_1r<16, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+            kernel_ergo_project_multi_b1_1r<16, RELU2><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(ptrs, width, rows, stride);
         else if (type == 17)
-            kernel_ergo_project_multi_b1_1r<17, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+            kernel_ergo_project_multi_b1_1r<17, RELU2><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(ptrs, width, rows, stride);
         else if (type == 19)
-            kernel_ergo_project_multi_b1_1r<19, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+            kernel_ergo_project_multi_b1_1r<19, RELU2><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(ptrs, width, rows, stride);
         else
-            kernel_ergo_project_multi_b1_1r<29, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+            kernel_ergo_project_multi_b1_1r<29, RELU2><<<grid, 256 ERGO_LAUNCH_STREAM(stream)>>>(ptrs, width, rows, stride);
     }
 #ifdef __HIPCC__
     return hipGetLastError() == hipSuccess;
@@ -451,8 +521,14 @@ int ds4_gpu_ergo_project_multi_b1(ds4_gpu_tensor *const *outs, const ds4_gpu_ten
             ptrs.w[i] = (const unsigned char *)weights[i]->ptr;
             ptrs.x[i] = (const float *)inp->ptr;
         }
+#ifndef __HIPCC__
+        cudaStream_t stream = ergo_tensor_stream(outs[0]);
+        return relu2 ? ergo_launch_multi_b1<true>(ptrs, count, type, width, rows, stride, stream)
+                     : ergo_launch_multi_b1<false>(ptrs, count, type, width, rows, stride, stream);
+#else
         return relu2 ? ergo_launch_multi_b1<true>(ptrs, count, type, width, rows, stride)
                      : ergo_launch_multi_b1<false>(ptrs, count, type, width, rows, stride);
+#endif
     }
 #endif
     for (uint32_t i = 0; i < count; i++) {
@@ -472,7 +548,10 @@ int ds4_gpu_ergo_mix_norm(ds4_gpu_tensor *state, ds4_gpu_tensor *norm_out, const
         return 0;
 #ifndef __OBJC__
     if (rows <= 8u && (dim & 3u) == 0u && dim <= 8192u) {
-        kernel_ergo_mix_norm_fast<<<rows, 512>>>(
+#ifndef __HIPCC__
+        cudaStream_t stream = ergo_tensor_stream(state);
+#endif
+        kernel_ergo_mix_norm_fast<<<rows, 512 ERGO_LAUNCH_STREAM(stream)>>>(
             (float *)state->ptr, (float *)norm_out->ptr, (const float *)branch->ptr,
             (const float *)w_post->ptr, (const float *)w_res->ptr,
             (const float *)w_next_norm->ptr, dim, eps);
@@ -507,7 +586,10 @@ int ds4_gpu_ergo_route_batch_b1(ds4_gpu_tensor *routes, const ds4_gpu_tensor *w_
     (void)eps;
     return 0;
 #else
-    kernel_ergo_route_batch_b1<<<used, 512>>>(
+#ifndef __HIPCC__
+    cudaStream_t stream = ergo_tensor_stream(routes);
+#endif
+    kernel_ergo_route_batch_b1<<<used, 512 ERGO_LAUNCH_STREAM(stream)>>>(
         (float *)routes->ptr, (const float *)w_expn->ptr, (const float *)prob->ptr,
         (const uint32_t *)route_exps->ptr, dim, used, eps);
 #ifdef __HIPCC__
@@ -527,7 +609,10 @@ int ds4_gpu_ergo_sum_mix_norm_b1(ds4_gpu_tensor *state, ds4_gpu_tensor *norm_out
         return 0;
 #ifndef __OBJC__
     if ((dim & 3u) == 0u && dim <= 8192u && used >= 1u && used <= 16u) {
-        kernel_ergo_sum_mix_norm_b1<<<1, 512>>>(
+#ifndef __HIPCC__
+        cudaStream_t stream = ergo_tensor_stream(state);
+#endif
+        kernel_ergo_sum_mix_norm_b1<<<1, 512 ERGO_LAUNCH_STREAM(stream)>>>(
             (float *)state->ptr, (float *)norm_out->ptr, (const float *)routes->ptr,
             (const float *)shared->ptr, (const float *)w_post->ptr, (const float *)w_res->ptr,
             (const float *)w_next_norm->ptr, dim, used, eps);
@@ -763,7 +848,8 @@ int ds4_gpu_ergo_dma_record_compute_guard(ds4_ergo_dma *dma, uint32_t buf_idx) {
         return 0;
     if (!cuda_ok(cudaSetDevice(dma->device), "Ergo DMA guard record set device"))
         return 0;
-    return cuda_ok(cudaEventRecord(dma->guard_events[buf_idx], 0), "Ergo DMA guard record");
+    return cuda_ok(cudaEventRecord(dma->guard_events[buf_idx], ergo_compute_stream(dma->device)),
+                   "Ergo DMA guard record");
 }
 
 int ds4_gpu_ergo_dma_wait_compute_guard(ds4_ergo_dma *dma, uint32_t buf_idx) {
@@ -780,7 +866,8 @@ int ds4_gpu_ergo_dma_wait_event(ds4_ergo_dma *dma, uint32_t event_idx) {
         return 0;
     if (!cuda_ok(cudaSetDevice(dma->device), "Ergo DMA wait set device"))
         return 0;
-    return cuda_ok(cudaStreamWaitEvent(0, dma->events[event_idx], 0), "Ergo DMA stream wait event");
+    return cuda_ok(cudaStreamWaitEvent(ergo_compute_stream(dma->device), dma->events[event_idx], 0),
+                   "Ergo DMA stream wait event");
 }
 
 int ds4_gpu_ergo_dma_sync(ds4_ergo_dma *dma) {
@@ -810,14 +897,15 @@ int ds4_gpu_ergo_dma_copy_d2d_pair(ds4_gpu_tensor *up_dst, const ds4_gpu_tensor 
         return 0;
     int ok = 1;
     WITH_DEVICE(g_gpu[d].device_id) {
+        cudaStream_t stream = ergo_compute_stream(g_gpu[d].device_id);
         if (up_bytes > 0 &&
             !cuda_ok(cudaMemcpyAsync(up_dst->ptr, up_src->ptr, (size_t)up_bytes,
-                                     cudaMemcpyDeviceToDevice, 0),
+                                     cudaMemcpyDeviceToDevice, stream),
                      "Ergo DMA D2D up"))
             ok = 0;
         if (ok && down_bytes > 0 &&
             !cuda_ok(cudaMemcpyAsync(down_dst->ptr, down_src->ptr, (size_t)down_bytes,
-                                     cudaMemcpyDeviceToDevice, 0),
+                                     cudaMemcpyDeviceToDevice, stream),
                      "Ergo DMA D2D down"))
             ok = 0;
     }
@@ -859,7 +947,8 @@ int ds4_gpu_ergo_tensor_write_async(ds4_gpu_tensor *dst, uint64_t offset,
     int ok = 0;
     WITH_DEVICE(g_gpu[d].device_id) {
         ok = cuda_ok(cudaMemcpyAsync((char *)dst->ptr + offset, src, (size_t)bytes,
-                                   cudaMemcpyHostToDevice, 0),
+                                   cudaMemcpyHostToDevice,
+                                   ergo_compute_stream(g_gpu[d].device_id)),
                      "Ergo async tensor write");
     }
     return ok;
@@ -897,7 +986,9 @@ int ds4_gpu_ergo_read_async(const ds4_gpu_tensor *src, uint64_t offset, void *ds
     int ok = 0;
     WITH_DEVICE(g_gpu[d].device_id) {
         if (ergo_ensure_d2h_ready(d) &&
-            cuda_ok(cudaEventRecord(g_ergo_d2h_event[d], 0), "Ergo D2H event record") &&
+            cuda_ok(cudaEventRecord(g_ergo_d2h_event[d],
+                                    ergo_compute_stream(g_gpu[d].device_id)),
+                    "Ergo D2H event record") &&
             cuda_ok(cudaStreamWaitEvent(g_ergo_d2h_stream[d], g_ergo_d2h_event[d], 0),
                     "Ergo D2H stream wait") &&
             cuda_ok(cudaMemcpyAsync(dst, (const char *)src->ptr + offset, (size_t)bytes,
@@ -926,7 +1017,9 @@ int ds4_gpu_ergo_read_async2(const ds4_gpu_tensor *src1, uint64_t off1, void *ds
     int ok = 0;
     WITH_DEVICE(g_gpu[d].device_id) {
         if (ergo_ensure_d2h_ready(d) &&
-            cuda_ok(cudaEventRecord(g_ergo_d2h_event[d], 0), "Ergo D2H event record") &&
+            cuda_ok(cudaEventRecord(g_ergo_d2h_event[d],
+                                    ergo_compute_stream(g_gpu[d].device_id)),
+                    "Ergo D2H event record") &&
             cuda_ok(cudaStreamWaitEvent(g_ergo_d2h_stream[d], g_ergo_d2h_event[d], 0),
                     "Ergo D2H stream wait") &&
             (bytes1 == 0 ||
@@ -1010,7 +1103,8 @@ int ds4_gpu_ergo_prof_mark(ds4_ergo_prof *p) {
     if (!p || p->n_events >= DS4_ERGO_PROF_MAX_EVENTS)
         return -1;
     int idx = p->n_events++;
-    if (cudaEventRecord(p->events[idx], 0) != cudaSuccess) {
+    (void)cudaSetDevice(p->device);
+    if (cudaEventRecord(p->events[idx], ergo_compute_stream(p->device)) != cudaSuccess) {
         (void)cudaGetLastError();
         return -1;
     }
@@ -1022,7 +1116,8 @@ int ds4_gpu_ergo_prof_span(ds4_ergo_prof *p, int bucket, int start_mark) {
         p->n_events >= DS4_ERGO_PROF_MAX_EVENTS || p->n_spans >= DS4_ERGO_PROF_MAX_SPANS)
         return -1;
     int end_mark = p->n_events++;
-    if (cudaEventRecord(p->events[end_mark], 0) != cudaSuccess) {
+    (void)cudaSetDevice(p->device);
+    if (cudaEventRecord(p->events[end_mark], ergo_compute_stream(p->device)) != cudaSuccess) {
         (void)cudaGetLastError();
         return -1;
     }
@@ -1178,7 +1273,7 @@ int ds4_gpu_ergo_router_topk_b1(ds4_ergo_router_ctx *ctx,
     uint64_t seq = signal_host ? ++ctx->seq : 0;
     if (seq_out)
         *seq_out = seq;
-    kernel_ergo_router_topk_b1<<<1, 256>>>(
+    kernel_ergo_router_topk_b1<<<1, 256, 0, ergo_compute_stream(ctx->device)>>>(
         (const float *)scores->ptr, (const float *)bias->ptr,
         (float *)prob_out->ptr, (uint32_t *)route_exps_out->ptr,
         n_experts, used, weight_scale,
@@ -1196,15 +1291,16 @@ int ds4_gpu_ergo_router_wait_mapped(ds4_ergo_router_ctx *ctx, uint64_t seq,
     if (seq > 0) {
         if (!cuda_ok(cudaSetDevice(ctx->device), "Ergo router wait set device"))
             return 0;
+        cudaStream_t stream = ergo_compute_stream(ctx->device);
         uint64_t spins = 0;
         while (ctx->sig_host->done_seq < seq) {
             ergo_router_cpu_pause();
             if ((++spins & ((1u << 20) - 1u)) == 0u) {
-                cudaError_t q = cudaStreamQuery(0);
+                cudaError_t q = cudaStreamQuery(stream);
                 if (q == cudaSuccess) {
                     __sync_synchronize();
                     if (ctx->sig_host->done_seq < seq) {
-                        if (!cuda_ok(cudaStreamSynchronize(0), "Ergo router fallback sync"))
+                        if (!cuda_ok(cudaStreamSynchronize(stream), "Ergo router fallback sync"))
                             return 0;
                     }
                     break;
@@ -1240,16 +1336,100 @@ int ds4_gpu_ergo_pinned_multi_b1(ds4_ergo_router_ctx *ctx, uint32_t expert_base,
         return 0;
     uint32_t up_stride = ergo_quant_row_stride(up_type, dim);
     uint32_t dn_stride = ergo_quant_row_stride(down_type, ff_dim);
-    kernel_ergo_fill_pinned_ptrs<<<1, 8>>>(
+    cudaStream_t stream = ergo_compute_stream(ctx->device);
+    kernel_ergo_fill_pinned_ptrs<<<1, 8, 0, stream>>>(
         ctx->d_up_ptrs, ctx->d_dn_ptrs,
         ctx->d_pinned_up + expert_base, ctx->d_pinned_down + expert_base,
         (const uint32_t *)route_exps->ptr, ctx->d_mid_ptrs, ctx->d_route_ptrs,
         ctx->norm_ptr, count);
     if (!cuda_ok(cudaGetLastError(), "Ergo fill pinned ptrs"))
         return 0;
-    if (!ergo_launch_multi_b1_indirect<true>(ctx->d_up_ptrs, count, up_type, dim, ff_dim, up_stride))
+    if (!ergo_launch_multi_b1_indirect<true>(ctx->d_up_ptrs, count, up_type, dim, ff_dim, up_stride, stream))
         return 0;
-    return ergo_launch_multi_b1_indirect<false>(ctx->d_dn_ptrs, count, down_type, ff_dim, dim, dn_stride);
+    return ergo_launch_multi_b1_indirect<false>(ctx->d_dn_ptrs, count, down_type, ff_dim, dim, dn_stride, stream);
+}
+
+int ds4_gpu_ergo_compute_sync(void) {
+    int cur = 0;
+    (void)cudaGetDevice(&cur);
+    int ok = 1;
+    for (int d = 0; d < DS4_MAX_GPUS; d++) {
+        if (g_ergo_compute_ready[d]) {
+            if (!cuda_ok(cudaSetDevice(d), "Ergo compute sync set device") ||
+                !cuda_ok(cudaStreamSynchronize(g_ergo_compute_stream[d]),
+                         "Ergo compute stream sync")) {
+                ok = 0;
+            }
+        }
+    }
+    (void)cudaSetDevice(cur);
+    return ok;
+}
+
+struct ds4_ergo_graph_exec {
+    int device;
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+};
+
+int ds4_gpu_ergo_graph_begin_capture(int device) {
+    if (!cuda_ok(cudaSetDevice(device), "Ergo graph begin set device"))
+        return 0;
+    cudaStream_t stream = ergo_compute_stream(device);
+    if (!stream)
+        return 0;
+    return cuda_ok(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed),
+                   "Ergo graph begin capture");
+}
+
+ds4_ergo_graph_exec *ds4_gpu_ergo_graph_end_capture(int device) {
+    if (!cuda_ok(cudaSetDevice(device), "Ergo graph end set device"))
+        return NULL;
+    cudaStream_t stream = ergo_compute_stream(device);
+    if (!stream)
+        return NULL;
+    cudaGraph_t graph = NULL;
+    if (!cuda_ok(cudaStreamEndCapture(stream, &graph), "Ergo graph end capture") || !graph)
+        return NULL;
+    cudaGraphExec_t exec = NULL;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12000
+    if (!cuda_ok(cudaGraphInstantiate(&exec, graph, 0), "Ergo graph instantiate")) {
+#else
+    if (!cuda_ok(cudaGraphInstantiate(&exec, graph, NULL, NULL, 0), "Ergo graph instantiate")) {
+#endif
+        (void)cudaGraphDestroy(graph);
+        return NULL;
+    }
+    ds4_ergo_graph_exec *g = (ds4_ergo_graph_exec *)calloc(1, sizeof(*g));
+    if (!g) {
+        (void)cudaGraphExecDestroy(exec);
+        (void)cudaGraphDestroy(graph);
+        return NULL;
+    }
+    g->device = device;
+    g->graph = graph;
+    g->exec = exec;
+    return g;
+}
+
+int ds4_gpu_ergo_graph_launch(ds4_ergo_graph_exec *g) {
+    if (!g || !g->exec)
+        return 0;
+    if (!cuda_ok(cudaSetDevice(g->device), "Ergo graph launch set device"))
+        return 0;
+    cudaStream_t stream = ergo_compute_stream(g->device);
+    return cuda_ok(cudaGraphLaunch(g->exec, stream), "Ergo graph launch");
+}
+
+void ds4_gpu_ergo_graph_free(ds4_ergo_graph_exec *g) {
+    if (!g)
+        return;
+    (void)cudaSetDevice(g->device);
+    if (g->exec)
+        (void)cudaGraphExecDestroy(g->exec);
+    if (g->graph)
+        (void)cudaGraphDestroy(g->graph);
+    free(g);
 }
 #elif defined(__HIPCC__)
 struct ds4_ergo_uploader {
@@ -1571,6 +1751,12 @@ int ds4_gpu_ergo_pinned_multi_b1(ds4_ergo_router_ctx *ctx, uint32_t expert_base,
     (void)dim; (void)ff_dim; (void)count;
     return 0;
 }
+int ds4_gpu_ergo_compute_sync(void) { return 1; }
+struct ds4_ergo_graph_exec { int unused; };
+int ds4_gpu_ergo_graph_begin_capture(int device) { (void)device; return 0; }
+ds4_ergo_graph_exec *ds4_gpu_ergo_graph_end_capture(int device) { (void)device; return NULL; }
+int ds4_gpu_ergo_graph_launch(ds4_ergo_graph_exec *g) { (void)g; return 0; }
+void ds4_gpu_ergo_graph_free(ds4_ergo_graph_exec *g) { (void)g; }
 #else
 struct ds4_ergo_uploader {
     void *buf[2];
@@ -1790,4 +1976,10 @@ int ds4_gpu_ergo_pinned_multi_b1(ds4_ergo_router_ctx *ctx, uint32_t expert_base,
     (void)dim; (void)ff_dim; (void)count;
     return 0;
 }
+int ds4_gpu_ergo_compute_sync(void) { return 1; }
+struct ds4_ergo_graph_exec { int unused; };
+int ds4_gpu_ergo_graph_begin_capture(int device) { (void)device; return 0; }
+ds4_ergo_graph_exec *ds4_gpu_ergo_graph_end_capture(int device) { (void)device; return NULL; }
+int ds4_gpu_ergo_graph_launch(ds4_ergo_graph_exec *g) { (void)g; return 0; }
+void ds4_gpu_ergo_graph_free(ds4_ergo_graph_exec *g) { (void)g; }
 #endif
