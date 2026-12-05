@@ -18,8 +18,7 @@ static inline cudaStream_t ergo_compute_stream(int cuda_dev) {
             return 0;
     }
     if (!g_ergo_compute_ready[cuda_dev]) {
-        if (cuda_ok(cudaStreamCreateWithFlags(&g_ergo_compute_stream[cuda_dev],
-                                              cudaStreamNonBlocking),
+        if (cuda_ok(cudaStreamCreate(&g_ergo_compute_stream[cuda_dev]),
                     "Ergo compute stream")) {
             g_ergo_compute_ready[cuda_dev] = 1;
         }

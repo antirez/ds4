@@ -3780,13 +3780,18 @@ static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsig
             layer_pinned = (use_gpu_router && l->expert_base + l->n_experts <= s->pinned_slots &&
                             s->mid_row_views[0] != NULL && s->routes_row_views[0] != NULL &&
                             (d & 3u) == 0u &&
-                            (l->up_type == 8 || l->up_type == 10 || l->up_type == 12 || l->up_type == 16) &&
-                            (l->down_type == 8 || l->down_type == 10 || l->down_type == 12 || l->down_type == 16));
+                            (l->up_type == 8 || l->up_type == 10 || l->up_type == 11 ||
+                             l->up_type == 12 || l->up_type == 16 || l->up_type == 17 ||
+                             l->up_type == 19 || l->up_type == 29) &&
+                            (l->down_type == 8 || l->down_type == 10 || l->down_type == 11 ||
+                             l->down_type == 12 || l->down_type == 16 || l->down_type == 17 ||
+                             l->down_type == 19 || l->down_type == 29));
             need_spec_here = (layer_pinned && spec_enabled && next_l != NULL &&
                               next_l->expert_base + next_l->n_experts > s->pinned_slots &&
                               next_l->w[E_BIAS] != NULL && next_l->n_experts <= 256u);
             pinned_eligible = (layer_pinned && s->opt_cuda_graph && s->pinned_graphs != NULL &&
-                               il < s->pinned_graph_count && !do_prof && !need_spec_here);
+                               il < s->pinned_graph_count && il + 1 < DS4_N_LAYER &&
+                               !do_prof && !need_spec_here);
         }
         if (pinned_eligible && s->pinned_graphs[il] != NULL) {
             if (!ds4_gpu_ergo_graph_launch(s->pinned_graphs[il]))
@@ -4045,7 +4050,8 @@ static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsig
     if (do_prof)
         s->prof_cpu_syncs++;
     if (ok && logits) {
-        ok = ds4_gpu_tensor_read(s->head, 0, session->logits, (uint64_t)DS4_N_VOCAB * sizeof(float));
+        ok = ds4_gpu_ergo_compute_sync() &&
+             ds4_gpu_tensor_read(s->head, 0, session->logits, (uint64_t)DS4_N_VOCAB * sizeof(float));
         if (do_prof)
             s->prof_cpu_syncs++;
     }
