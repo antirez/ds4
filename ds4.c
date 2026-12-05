@@ -564,6 +564,7 @@ typedef struct {
     uint32_t n_ff_exp;
     uint32_t n_ff_dense;
     uint32_t n_ff_shared; /* Ergo shared expert intermediate width. */
+    uint32_t hadamard_block_size; /* Optional Ergo QuaRot block size (0 or 128). */
     uint32_t n_hash_layer;
     uint32_t n_swa;
     uint32_t n_indexer_head;
@@ -952,6 +953,7 @@ static uint32_t g_ds4_compress_ratios[DS4_MAX_LAYER] = {0};
 #define DS4_N_HC_SINKHORN_ITER        (g_ds4_shape.n_hc_sinkhorn_iter)
 #define DS4_N_NEXTN_PREDICT           (g_ds4_shape.n_nextn_predict)
 #define DS4_N_LEADING_DENSE           (g_ds4_shape.n_leading_dense)
+#define DS4_HADAMARD_BLOCK_SIZE       (g_ds4_shape.hadamard_block_size)
 #define DS4_N_KV_LORA                 (g_ds4_shape.n_kv_lora)
 #define DS4_N_KEY_MLA                 (g_ds4_shape.n_key_mla)
 #define DS4_N_VALUE_MLA               (g_ds4_shape.n_value_mla)
@@ -7260,6 +7262,12 @@ static void config_validate_qwen4_model(const ds4_model *m) {
 
 static void config_validate_ergo(const ds4_model *m) {
     ds4_tensor *emb = required_tensor(m, "token_embd.weight");
+    uint32_t hadamard_block_size = 0;
+    if (model_find_kv(m, "ergo.hadamard_block_size") &&
+        !model_get_u32(m, "ergo.hadamard_block_size", &hadamard_block_size))
+        ds4_die("invalid ergo.hadamard_block_size");
+    if (hadamard_block_size != 0 && hadamard_block_size != 128)
+        ds4_die("invalid ergo.hadamard_block_size (expected 0 or 128)");
     ds4_shape shape = {
         .name = "Amazon Ergo",
         .family = DS4_MODEL_FAMILY_ERGO,
@@ -7273,6 +7281,7 @@ static void config_validate_ergo(const ds4_model *m) {
         .n_expert_used = required_u32(m, "ergo.expert_used_count"),
         .n_ff_exp = required_u32(m, "ergo.expert_feed_forward_length"),
         .n_ff_shared = required_u32(m, "ergo.expert_shared_feed_forward_length"),
+        .hadamard_block_size = hadamard_block_size,
         .n_ff_dense = required_u32(m, "ergo.feed_forward_length"),
         .n_leading_dense = required_u32(m, "ergo.leading_dense_block_count"),
         .n_full_attn_interval = required_u32(m, "ergo.attention.global_period"),
