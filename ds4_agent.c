@@ -445,6 +445,7 @@ static void agent_worker_append_assistant_turn_end(agent_worker *w) {
     if (agent_tool_syntax_assistant_turn_uses_eos(
             agent_tool_syntax_for_engine(w->engine)))
         ds4_tokens_push(&w->transcript, ds4_token_eos(w->engine));
+    if (ds4_model_is_qwen4_35b()) ds4_tokenize_text(w->engine, "\n", &w->transcript);
 }
 
 static int agent_worker_effective_ctx_size(const agent_worker *w) {

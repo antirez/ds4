@@ -19,6 +19,8 @@ PART1, PART2 = Q4 + ".part1", Q4 + ".part2"
 VISION = "DeepSeek-V4.1-Flash-Vision.gguf"
 QWEN_Q2 = "Qwen3.8-Flash-Next-Q2.gguf"
 QWEN_Q4 = "Qwen3.8-Flash-Next-Q4.gguf"
+QWEN4_Q8 = "Qwen4-35B-A3B-DS4-Q8_0.gguf"
+QWEN4_VISION = "mmproj-Qwen4-35B-A3B-Q8_0.gguf"
 ARTIFACTS = {
     MX: (501609136128, "79608a69cd5bb919d8140c37105edc3a33419692d4e6caf4e68c901e4b359141"),
     MX_SHARDS[0]: (49353784544, "636918b09de6253bf41af29f06aac3ceeda220e46379d8a2058ef92c4e433ed8"),
@@ -32,6 +34,8 @@ ARTIFACTS = {
     MX_SHARDS[8]: (101380404256, "b9832b355288c005da6ef444d02424464dd27f6ebdefeadbec2244264eb65285"),
     QWEN_Q2: (147207127040, "b1b93fa69aca5f187b0fb813aca8f3ec1beb5cf8cf0bd38cf041b93e0b6ccac9"),
     QWEN_Q4: (177280286720, "680944460a8cbe93ba8b6d7b6107213ffb7e22320bd913000e563ca0a0f25a8a"),
+    QWEN4_Q8: (79604940800, "283a93b9dd75de7b4a9343ebae14d603a6f055a7a4223797868731e782f0998c"),
+    QWEN4_VISION: (614194208, "a9a7a9f782a7865bf7df063814d0c7914d4c726979c397f9bcad7bd8a79cc491"),
     Q2: (365713686528, "5296e85ff64b42ecb62c8d0c0c54e1caa07e3df8e93112f2365ebbaed62ce93a"),
     Q4: (518596067328, "a5e2e2c3ada4b2e98d9f9e4b50f6d9c2a12c2c96f5da165c07e13aff9264984e"),
     PART1: (480000000000, "6442b1f9224079662c02003c0ef9ef6be6e2aff509510f681dab9e6cc41df246"),
@@ -120,8 +124,16 @@ from pathlib import Path
 import sys
 args = sys.argv[1:]
 assert args[0] == 'download'
-assert args[1] == ('antirez/qwen3.8-flash-next-gguf' if args[2].startswith('Qwen')
-                   else 'antirez/deepseek-v4.1-flash-gguf')
+if args[2].startswith('Qwen4-'):
+    assert args[1] == 'm3ftwz/Qwen4-35B-A3B-DS4-Q8'
+    assert args[args.index('--revision') + 1] == '86120d47e4abe4ecc5e77645d149bd9d5bef2090'
+elif args[2].startswith('mmproj-Qwen4-'):
+    assert args[1] == 'ggml-org/Qwen4-35B-A3B-GGUF'
+    assert args[args.index('--revision') + 1] == 'f9625e28250debafa952b44b4332645b9257e7c1'
+else:
+    assert args[1] == ('antirez/qwen3.8-flash-next-gguf' if args[2].startswith('Qwen3.8')
+                       else 'antirez/deepseek-v4.1-flash-gguf')
+    assert '--revision' not in args
 if os.environ.get('FAIL_DOWNLOAD') or os.environ.get('FAIL_FILE') == args[2]:
     sys.exit(7)
 out = Path(args[args.index('--local-dir') + 1])
@@ -157,7 +169,8 @@ payloads = PAYLOADS
     def test_truncated_and_corrupt_artifacts(self):
         self.out.mkdir()
         for target, name in (("ds41f-q2", Q2), ("ds41f-q4", Q4), ("ds41f-mxfp4", MX), ("ds41f-vision", VISION),
-                             ("qwen38-q2", QWEN_Q2), ("qwen38-q4k", QWEN_Q4)):
+                             ("qwen38-q2", QWEN_Q2), ("qwen38-q4k", QWEN_Q4),
+                             ("qwen4-35b-q8", QWEN4_Q8), ("qwen4-35b-vision", QWEN4_VISION)):
             with self.subTest(target=target):
                 path = self.out / name
                 path.write_bytes(b"short")
@@ -176,6 +189,18 @@ payloads = PAYLOADS
         self.assertIn("Already downloaded", self.run_download("qwen38-iq2"))
         self.assertEqual((self.root / "ds4flash.gguf").resolve(), self.out / QWEN_Q2)
         self.assertNotIn("--ple", self.run_download("--help"))
+
+    def test_qwen4_model_and_optional_vision(self):
+        link = self.root / "ds4flash.gguf"
+        self.assertIn("Verifying SHA-256", self.run_download("qwen4-35b-q8"))
+        self.assertEqual(link.resolve(), self.out / QWEN4_Q8)
+        self.assertEqual({p.name for p in self.out.iterdir()}, {QWEN4_Q8})
+        self.assertIn("Verifying SHA-256", self.run_download("qwen4-35b-vision"))
+        self.assertEqual((self.out / QWEN4_VISION).read_bytes(), payload(QWEN4_VISION))
+        self.assertEqual(link.resolve(), self.out / QWEN4_Q8)
+        self.env["FAIL_DOWNLOAD"] = "1"
+        for target in ("qwen4-35b-q8", "qwen4-35b-vision"):
+            self.assertIn("Already downloaded", self.run_download(target))
 
     def test_failure_does_not_replace_link(self):
         self.run_download("ds41f-q2")

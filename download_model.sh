@@ -7,7 +7,10 @@ GLM53_REPO="antirez/glm-5.3-flash-gguf"
 GLM53_FULL_REPO="antirez/glm-5.3-gguf"
 QWEN38_REPO="antirez/qwen3.8-flash-next-gguf"
 QWEN38_MMPROJ_REPO="ggml-org/Qwen3.8-Flash-Next-GGUF"
+QWEN4_35B_REPO="m3ftwz/Qwen4-35B-A3B-DS4-Q8"
+QWEN4_35B_MMPROJ_REPO="ggml-org/Qwen4-35B-A3B-GGUF"
 REPO="antirez/deepseek-v4-gguf"
+MODEL_REVISION=
 DS41_REPO="antirez/deepseek-v4.1-flash-gguf"
 DS41_Q2_FILE="DeepSeek-V4.1-Flash-1017-IQ2_XXS-Q2_K-imatrix.gguf"
 DS41_Q4_FILE="DeepSeek-V4.1-Flash-Q4.gguf"
@@ -40,6 +43,8 @@ GLM53_VISION_FILE="GLM-5.3-Flash-Vision-Encoder.gguf"
 QWEN38_Q4_FILE="Qwen3.8-Flash-Next-Q4.gguf"
 QWEN38_Q2_FILE="Qwen3.8-Flash-Next-Q2.gguf"
 QWEN38_VISION_FILE="mmproj-Qwen3.8-Flash-Next-Q8_0.gguf"
+QWEN4_35B_Q8_FILE="Qwen4-35B-A3B-DS4-Q8_0.gguf"
+QWEN4_35B_VISION_FILE="mmproj-Qwen4-35B-A3B-Q8_0.gguf"
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 OUT_DIR=${DS4_GGUF_DIR:-"$ROOT/gguf"}
@@ -84,6 +89,8 @@ Usage:
   ./download_model.sh qwen38-q2 [--token TOKEN]
   ./download_model.sh qwen38-q4k [--token TOKEN]
   ./download_model.sh qwen38-vision [--token TOKEN]
+  ./download_model.sh qwen4-35b-q8 [--token TOKEN]
+  ./download_model.sh qwen4-35b-vision [--token TOKEN]
 
 Targets:
 
@@ -224,6 +231,15 @@ Targets:
        Qwen3.8-Flash-Next vision encoder, about 0.6 GB on disk. Load it
        with --vision; this target does not update ./ds4flash.gguf.
 
+  qwen4-35b-q8
+       Qwen4-35B-A3B Q8_0, 74.14 GiB on disk. The trunk and embedded
+       predictor occupy 35.97 GiB. Keep the 38.15 GiB BF16 n-gram table
+       on a local SSD. Add --mtp to use the predictor.
+
+  qwen4-35b-vision
+       Optional Qwen4-35B-A3B image encoder, about 586 MiB. Load it with
+       --vision alongside the text model.
+
 Options:
   --token TOKEN  Hugging Face token. Otherwise HF_TOKEN or the local HF token
                  cache is used if present.
@@ -239,7 +255,7 @@ Then the default commands work:
   ./ds4 -p "Hello"
   ./ds4-server --ctx 100000
 
-Qwen3.8 includes its n-grams and MTP; add --mtp to enable speculation:
+The Qwen text models include their n-grams and MTP. Enable speculation with:
   ./ds4 --mtp
 
 After downloading DSpark support, enable it explicitly:
@@ -393,6 +409,19 @@ case "$MODEL" in
         FORCE_HF_DOWNLOAD=1
         LINK_MODEL=0
         ;;
+    qwen4-35b-q8)
+        REPO=$QWEN4_35B_REPO
+        MODEL_REVISION=86120d47e4abe4ecc5e77645d149bd9d5bef2090
+        MODEL_FILE=$QWEN4_35B_Q8_FILE
+        FORCE_HF_DOWNLOAD=1
+        ;;
+    qwen4-35b-vision)
+        REPO=$QWEN4_35B_MMPROJ_REPO
+        MODEL_REVISION=f9625e28250debafa952b44b4332645b9257e7c1
+        MODEL_FILE=$QWEN4_35B_VISION_FILE
+        FORCE_HF_DOWNLOAD=1
+        LINK_MODEL=0
+        ;;
     -h|--help|help)
         usage
         exit 0
@@ -465,6 +494,14 @@ local_download_name() {
 
 artifact_identity() {
     case "$1" in
+        "$QWEN4_35B_Q8_FILE")
+            expected_bytes=79604940800
+            expected_sha=283a93b9dd75de7b4a9343ebae14d603a6f055a7a4223797868731e782f0998c
+            ;;
+        "$QWEN4_35B_VISION_FILE")
+            expected_bytes=614194208
+            expected_sha=a9a7a9f782a7865bf7df063814d0c7914d4c726979c397f9bcad7bd8a79cc491
+            ;;
         "$QWEN38_Q2_FILE")
             expected_bytes=147207127040
             expected_sha=b1b93fa69aca5f187b0fb813aca8f3ec1beb5cf8cf0bd38cf041b93e0b6ccac9
@@ -591,11 +628,10 @@ download_one_hf() {
     echo "using $HF_CMD download"
     echo "If the download stops, run the same command again to resume it."
 
-    if [ -n "$TOKEN" ]; then
-        "$HF_CMD" download "$REPO" "$file" --repo-type model --local-dir "$OUT_DIR" --token "$TOKEN"
-    else
-        "$HF_CMD" download "$REPO" "$file" --repo-type model --local-dir "$OUT_DIR"
-    fi
+    set -- download "$REPO" "$file" --repo-type model --local-dir "$OUT_DIR"
+    if [ -n "$MODEL_REVISION" ]; then set -- "$@" --revision "$MODEL_REVISION"; fi
+    if [ -n "$TOKEN" ]; then set -- "$@" --token "$TOKEN"; fi
+    "$HF_CMD" "$@"
 
     if [ "$hf_out" != "$out" ] && [ -s "$hf_out" ]; then
         mv "$hf_out" "$out"
@@ -811,11 +847,11 @@ if [ "$MODEL" = qwen38-q2 ] || [ "$MODEL" = qwen38-iq2 ]; then
     echo "Run with an 8K starting context:"
     echo "  ./ds4 --ctx 8192 --prefill-chunk 1024"
     echo "Add --mtp to enable speculation."
-elif [ "$MODEL" = qwen38-q4k ]; then
+elif [ "$MODEL" = qwen38-q4k ] || [ "$MODEL" = qwen4-35b-q8 ]; then
     echo "Run ./ds4. Add --mtp to enable speculation."
 fi
-if [ "$MODEL" = qwen38-vision ]; then
+if [ "$MODEL" = qwen38-vision ] || [ "$MODEL" = qwen4-35b-vision ]; then
     echo
-    echo "Qwen3.8 vision encoder downloaded. Pass it with --vision, for example:"
-    printf '  ./ds4 --vision "%s/%s"\n' "$OUT_DIR" "$QWEN38_VISION_FILE"
+    echo "Use the encoder with the matching Qwen text model:"
+    printf '  ./ds4 --vision "%s/%s"\n' "$OUT_DIR" "$MODEL_FILE"
 fi
