@@ -27,8 +27,16 @@ static inline uint32_t ergo_stride_bytes(uint32_t type, uint32_t width) {
         return (width / 32u) * 34u;
     if (type == 10)
         return (width / 256u) * 84u;
+    if (type == 11)
+        return (width / 256u) * 110u;
     if (type == 12)
         return (width / 256u) * 144u;
+    if (type == 17)
+        return (width / 256u) * 74u;
+    if (type == 19)
+        return (width / 256u) * 50u;
+    if (type == 29)
+        return (width / 256u) * 56u;
     return (width / 256u) * 66u;
 }
 
@@ -53,6 +61,8 @@ static inline float cpu_bf_relu2(float x) {
 }
 
 static uint64_t g_host_iq2xxs_grid[256];
+static uint64_t g_host_iq2xs_grid[512];
+static uint32_t g_host_iq1s_grid_gpu[2048];
 
 static void cpu_ref_project(float *out, const uint8_t *w, const float *x, uint32_t type, uint32_t width,
                             uint32_t rows, bool relu2) {
@@ -121,6 +131,108 @@ static void cpu_ref_project(float *out, const uint8_t *w, const float *x, uint32
                     }
                 }
             }
+        } else if (type == 11) {
+            uint32_t nb = width / 256u;
+            for (uint32_t b = 0; b < nb; b++) {
+                const uint8_t *blk = row_w + b * 110u;
+                const uint8_t *hmask = blk;
+                const uint8_t *qs = blk + 32;
+                const uint8_t *scales = blk + 96;
+                uint16_t d16;
+                memcpy(&d16, blk + 108, 2);
+                float d = cpu_f16_to_f32(d16);
+                for (uint32_t isc = 0; isc < 16u; isc++) {
+                    uint32_t sc_low = (scales[isc & 7u] >> (4u * (isc >> 3))) & 0xFu;
+                    uint32_t sc_high = ((scales[8u + (isc & 3u)] >> (2u * (isc >> 2))) & 3u) << 4;
+                    int32_t sc = (int32_t)(sc_low | sc_high) - 32;
+                    float scale = d * (float)sc;
+                    uint32_t elem_base = isc * 16u;
+                    uint32_t n = elem_base / 128u;
+                    uint32_t l = (elem_base % 128u) / 32u;
+                    uint32_t m0 = elem_base % 32u;
+                    uint32_t qshift = 2u * l;
+                    uint32_t hshift = 4u * n + l;
+                    for (uint32_t k = 0; k < 16u; k++) {
+                        uint32_t q2 = (qs[n * 32u + m0 + k] >> qshift) & 3u;
+                        int32_t hb = ((hmask[m0 + k] >> hshift) & 1u) ? 0 : 4;
+                        acc += scale * (float)((int32_t)q2 - hb) * x[b * 256u + elem_base + k];
+                    }
+                }
+            }
+        } else if (type == 17) {
+            uint32_t nb = width / 256u;
+            for (uint32_t b = 0; b < nb; b++) {
+                const uint8_t *blk = row_w + b * 74u;
+                uint16_t d16;
+                memcpy(&d16, blk, 2);
+                float d = cpu_f16_to_f32(d16);
+                for (uint32_t ib32 = 0; ib32 < 8u; ib32++) {
+                    uint8_t sc_byte = blk[66u + ib32];
+                    for (uint32_t sub = 0; sub < 4u; sub++) {
+                        uint32_t ls = (sub >= 2u) ? (sc_byte >> 4) : (sc_byte & 0x0Fu);
+                        float scale = d * (0.5f + (float)ls) * 0.25f;
+                        uint16_t q2;
+                        memcpy(&q2, blk + 2u + (ib32 * 4u + sub) * 2u, 2);
+                        uint64_t grid = g_host_iq2xs_grid[q2 & 0x1FFu];
+                        uint32_t s7 = (q2 >> 9) & 127u;
+                        uint32_t signs = s7 | (((uint32_t)__builtin_popcount(s7) & 1u) << 7);
+                        for (uint32_t j = 0; j < 8u; j++) {
+                            float v = scale * (float)((grid >> (8u * j)) & 255u);
+                            float wv = (signs & (1u << j)) ? -v : v;
+                            acc += wv * x[b * 256u + ib32 * 32u + sub * 8u + j];
+                        }
+                    }
+                }
+            }
+        } else if (type == 19) {
+            uint32_t nb = width / 256u;
+            for (uint32_t b = 0; b < nb; b++) {
+                const uint8_t *blk = row_w + b * 50u;
+                uint16_t d16;
+                memcpy(&d16, blk, 2);
+                float d = cpu_f16_to_f32(d16);
+                for (uint32_t sub = 0; sub < 8u; sub++) {
+                    uint16_t qh;
+                    memcpy(&qh, blk + 34u + sub * 2u, 2);
+                    float d1q = d * (float)(((qh >> 11) & 0x0Eu) + 1u);
+                    float delta = (qh & 0x8000u) ? -1.125f : -0.875f;
+                    for (uint32_t entry = 0; entry < 4u; entry++) {
+                        uint32_t idx = (uint32_t)blk[2u + sub * 4u + entry] | (((uint32_t)(qh >> (3u * entry)) & 7u) << 8);
+                        uint32_t g = g_host_iq1s_grid_gpu[idx];
+                        for (uint32_t j = 0; j < 4u; j++) {
+                            float v0 = (float)((g >> (8u * j)) & 0xFu) + delta;
+                            float v1 = (float)((g >> (8u * j + 4u)) & 0xFu) + delta;
+                            acc += d1q * v0 * x[b * 256u + sub * 32u + entry * 8u + j];
+                            acc += d1q * v1 * x[b * 256u + sub * 32u + entry * 8u + 4u + j];
+                        }
+                    }
+                }
+            }
+        } else if (type == 29) {
+            uint32_t nb = width / 256u;
+            for (uint32_t b = 0; b < nb; b++) {
+                const uint8_t *blk = row_w + b * 56u;
+                uint16_t sc[4];
+                memcpy(sc, blk + 48u, 8);
+                uint16_t d16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0u) | ((sc[2] >> 4) & 0x0F00u) | (sc[3] & 0xF000u);
+                float d = cpu_f16_to_f32(d16);
+                for (uint32_t lane = 0; lane < 32u; lane++) {
+                    uint8_t qh_byte = blk[32u + (lane >> 1)];
+                    uint32_t qhl = (lane & 1u) ? (qh_byte >> 4) : (qh_byte & 0x0Fu);
+                    uint32_t idx = (uint32_t)blk[lane] | ((qhl & 7u) << 8);
+                    uint32_t g = g_host_iq1s_grid_gpu[idx];
+                    uint32_t sc_idx = lane >> 3;
+                    uint32_t sc_shift = 6u * ((lane >> 2) & 1u) + 3u * ((lane >> 1) & 1u);
+                    float scale = d * (float)(2u * ((sc[sc_idx] >> sc_shift) & 7u) + 1u);
+                    float delta = (qhl & 8u) ? -1.125f : -0.875f;
+                    for (uint32_t j = 0; j < 4u; j++) {
+                        float v0 = (float)((g >> (8u * j)) & 0xFu) + delta;
+                        float v1 = (float)((g >> (8u * j + 4u)) & 0xFu) + delta;
+                        acc += scale * v0 * x[b * 256u + lane * 8u + j];
+                        acc += scale * v1 * x[b * 256u + lane * 8u + 4u + j];
+                    }
+                }
+            }
         } else if (type == 10) {
             uint32_t nb = width / 256u;
             for (uint32_t b = 0; b < nb; b++) {
@@ -178,6 +290,32 @@ static void fill_deterministic_quant(uint8_t *buf, uint32_t type, uint32_t width
             for (uint32_t b = 0; b < width / 256u; b++) {
                 uint16_t s = fp16_scales[(r + b) & 3u];
                 memcpy(row_w + b * 66u, &s, 2);
+            }
+        } else if (type == 11) {
+            for (uint32_t b = 0; b < width / 256u; b++) {
+                uint16_t s = fp16_scales[(r + b) & 3u];
+                memcpy(row_w + b * 110u + 108u, &s, 2);
+            }
+        } else if (type == 17) {
+            for (uint32_t b = 0; b < width / 256u; b++) {
+                uint16_t s = fp16_scales[(r + b) & 3u];
+                memcpy(row_w + b * 74u, &s, 2);
+            }
+        } else if (type == 19) {
+            for (uint32_t b = 0; b < width / 256u; b++) {
+                uint16_t s = fp16_scales[(r + b) & 3u];
+                memcpy(row_w + b * 50u, &s, 2);
+            }
+        } else if (type == 29) {
+            for (uint32_t b = 0; b < width / 256u; b++) {
+                uint16_t s = fp16_scales[(r + b) & 3u];
+                uint16_t sc[4];
+                memcpy(sc, row_w + b * 56u + 48u, 8);
+                sc[0] = (sc[0] & 0x0FFFu) | (uint16_t)((s & 0x000Fu) << 12);
+                sc[1] = (sc[1] & 0x0FFFu) | (uint16_t)((s & 0x00F0u) << 8);
+                sc[2] = (sc[2] & 0x0FFFu) | (uint16_t)((s & 0x0F00u) << 4);
+                sc[3] = (sc[3] & 0x0FFFu) | (uint16_t)(s & 0xF000u);
+                memcpy(row_w + b * 56u + 48u, sc, 8);
             }
         } else if (type == 10) {
             for (uint32_t b = 0; b < width / 256u; b++) {
@@ -289,15 +427,25 @@ static bool verify_type(const char *name) {
 static bool run_correctness_gate(void) {
     printf("=== Local Correctness & 1r/4r Bit-Parity Gate ===\n");
     CUDA_CHECK(cudaMemcpyFromSymbol(g_host_iq2xxs_grid, cuda_iq2xxs_grid, sizeof(g_host_iq2xxs_grid)));
+    CUDA_CHECK(cudaMemcpyFromSymbol(g_host_iq2xs_grid, cuda_iq2xs_grid, sizeof(g_host_iq2xs_grid)));
+    CUDA_CHECK(cudaMemcpyFromSymbol(g_host_iq1s_grid_gpu, cuda_iq1s_grid_gpu, sizeof(g_host_iq1s_grid_gpu)));
     bool ok = true;
     ok &= verify_type<8, false>("Q8_0");
     ok &= verify_type<8, true>("Q8_0");
     ok &= verify_type<12, false>("Q4_K");
     ok &= verify_type<12, true>("Q4_K");
+    ok &= verify_type<11, false>("Q3_K");
+    ok &= verify_type<11, true>("Q3_K");
     ok &= verify_type<16, false>("IQ2_XXS");
     ok &= verify_type<16, true>("IQ2_XXS");
+    ok &= verify_type<17, false>("IQ2_XS");
+    ok &= verify_type<17, true>("IQ2_XS");
     ok &= verify_type<10, false>("Q2_K");
     ok &= verify_type<10, true>("Q2_K");
+    ok &= verify_type<19, false>("IQ1_S");
+    ok &= verify_type<19, true>("IQ1_S");
+    ok &= verify_type<29, false>("IQ1_M");
+    ok &= verify_type<29, true>("IQ1_M");
     if (!ok)
         fprintf(stderr, "ERROR: Correctness / parity gate FAILED!\n");
     return ok;
@@ -383,7 +531,7 @@ int main(void) {
     CUDA_CHECK(cudaMemset(d_x, 0, max_dim * sizeof(float)));
 
     printf("\n=== Ergo Phase 2 Blackwell Kernel Microbenchmark (b=1 decode, N=50) ===\n");
-    bench_result res[16];
+    bench_result res[32];
     int nr = 0;
 
     /* 1. Q8_0 Attention QKV (8192 -> 10240, x64) */
@@ -446,7 +594,7 @@ int main(void) {
             ptrs.x[c] = d_x;
         }
         res[nr++] = run_bench("iq2_xxs_routed_up_c6", 6ull * exp_bytes + 8192 * 4, 63, [&]() {
-            kernel_ergo_project_multi_b1_1r<16, true><<<dim3(4096u / 8u, 6u), 256>>>(ptrs, 8192, 4096, s);
+            kernel_ergo_project_multi_b1_4r<16, true><<<dim3(4096u / 32u, 6u), 256>>>(ptrs, 8192, 4096, s);
         });
     }
     /* 9. IQ2_XXS Routed multi_b1 down (4096 -> 8192, count=6, x56) */
@@ -475,6 +623,62 @@ int main(void) {
         }
         res[nr++] = run_bench("q2_k_routed_dn_c6", 6ull * (exp_bytes + 4096 * 4), 7, [&]() {
             kernel_ergo_project_multi_b1_4r<10, false><<<dim3(8192u / 32u, 6u), 256>>>(ptrs, 4096, 8192, s);
+        });
+    }
+    /* 10b. Q3_K Routed multi_b1 up+relu2 (8192 -> 4096, count=6, x0) */
+    {
+        uint32_t s = ergo_stride_bytes(11, 8192);
+        ergo_multi_b1_ptrs ptrs = {};
+        uint64_t exp_bytes = (uint64_t)4096 * s;
+        for (uint32_t c = 0; c < 6; c++) {
+            ptrs.out[c] = d_y + c * 4096u;
+            ptrs.w[c] = d_w + c * exp_bytes;
+            ptrs.x[c] = d_x;
+        }
+        res[nr++] = run_bench("q3_k_routed_up_c6", 6ull * exp_bytes + 8192 * 4, 0, [&]() {
+            kernel_ergo_project_multi_b1_4r<11, true><<<dim3(4096u / 32u, 6u), 256>>>(ptrs, 8192, 4096, s);
+        });
+    }
+    /* 10c. IQ2_XS Routed multi_b1 up+relu2 (8192 -> 4096, count=6, x0) */
+    {
+        uint32_t s = ergo_stride_bytes(17, 8192);
+        ergo_multi_b1_ptrs ptrs = {};
+        uint64_t exp_bytes = (uint64_t)4096 * s;
+        for (uint32_t c = 0; c < 6; c++) {
+            ptrs.out[c] = d_y + c * 4096u;
+            ptrs.w[c] = d_w + c * exp_bytes;
+            ptrs.x[c] = d_x;
+        }
+        res[nr++] = run_bench("iq2_xs_routed_up_c6", 6ull * exp_bytes + 8192 * 4, 0, [&]() {
+            kernel_ergo_project_multi_b1_4r<17, true><<<dim3(4096u / 32u, 6u), 256>>>(ptrs, 8192, 4096, s);
+        });
+    }
+    /* 10d. IQ1_S Routed multi_b1 up+relu2 (8192 -> 4096, count=6, x0) */
+    {
+        uint32_t s = ergo_stride_bytes(19, 8192);
+        ergo_multi_b1_ptrs ptrs = {};
+        uint64_t exp_bytes = (uint64_t)4096 * s;
+        for (uint32_t c = 0; c < 6; c++) {
+            ptrs.out[c] = d_y + c * 4096u;
+            ptrs.w[c] = d_w + c * exp_bytes;
+            ptrs.x[c] = d_x;
+        }
+        res[nr++] = run_bench("iq1_s_routed_up_c6", 6ull * exp_bytes + 8192 * 4, 0, [&]() {
+            kernel_ergo_project_multi_b1_4r<19, true><<<dim3(4096u / 32u, 6u), 256>>>(ptrs, 8192, 4096, s);
+        });
+    }
+    /* 10e. IQ1_M Routed multi_b1 up+relu2 (8192 -> 4096, count=6, x0) */
+    {
+        uint32_t s = ergo_stride_bytes(29, 8192);
+        ergo_multi_b1_ptrs ptrs = {};
+        uint64_t exp_bytes = (uint64_t)4096 * s;
+        for (uint32_t c = 0; c < 6; c++) {
+            ptrs.out[c] = d_y + c * 4096u;
+            ptrs.w[c] = d_w + c * exp_bytes;
+            ptrs.x[c] = d_x;
+        }
+        res[nr++] = run_bench("iq1_m_routed_up_c6", 6ull * exp_bytes + 8192 * 4, 0, [&]() {
+            kernel_ergo_project_multi_b1_4r<29, true><<<dim3(4096u / 32u, 6u), 256>>>(ptrs, 8192, 4096, s);
         });
     }
     /* 11. BF16 Router (8192 -> 256, x63) */

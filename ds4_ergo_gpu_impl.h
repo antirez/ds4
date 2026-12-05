@@ -57,18 +57,38 @@ int ds4_gpu_ergo_bind_device(int device) {
 #endif
 }
 
+static inline int ergo_type_has_b1_cuda(uint32_t type) {
+    return type == 8 || type == 10 || type == 11 || type == 12 || type == 16 || type == 17 ||
+           type == 19 || type == 29;
+}
+
+#ifndef __OBJC__
+static inline uint32_t ergo_b1_4r_min_rows(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("DS4_ERGO_NO_4R_4096");
+        cached = (e && atoi(e) != 0) ? 1 : 0;
+    }
+    return cached ? 8192u : 4096u;
+}
+#endif
+
 static inline int ergo_project_validate(const ds4_gpu_tensor *out, const ds4_gpu_tensor *weight,
                                         const ds4_gpu_tensor *input, uint32_t type, uint32_t width,
                                         uint32_t rows, uint32_t batch, uint32_t *stride_out) {
     if (!width || !rows || !batch || width > UINT32_MAX / 2 ||
-        (type != 30 && type != 8 && type != 12 && type != 16 && type != 10) ||
-        (type == 8 && width % 32) || ((type == 10 || type == 12 || type == 16) && width % 256))
+        (type != 30 && !ergo_type_has_b1_cuda(type)) ||
+        (type == 8 && width % 32) || (type != 30 && type != 8 && width % 256))
         return 0;
     uint32_t stride = type == 30 ? width * 2
                     : type == 8  ? (width / 32) * 34
                     : type == 10 ? (width / 256) * 84
+                    : type == 11 ? (width / 256) * 110
                     : type == 12 ? (width / 256) * 144
-                                 : (width / 256) * 66;
+                    : type == 16 ? (width / 256) * 66
+                    : type == 17 ? (width / 256) * 74
+                    : type == 19 ? (width / 256) * 50
+                                 : (width / 256) * 56;
     if (ds4_gpu_tensor_bytes(weight) < (uint64_t)stride * rows ||
         ds4_gpu_tensor_bytes(input) / sizeof(float) < (uint64_t)width * batch ||
         ds4_gpu_tensor_bytes(out) / sizeof(float) < (uint64_t)rows * batch)
@@ -90,10 +110,18 @@ static inline int ergo_launch_b1_4r(ds4_gpu_tensor *out, const ds4_gpu_tensor *w
         kernel_ergo_project_b1_4r<8, RELU2><<<grid, 256>>>(y, w, x, width, rows, stride);
     else if (type == 10)
         kernel_ergo_project_b1_4r<10, RELU2><<<grid, 256>>>(y, w, x, width, rows, stride);
+    else if (type == 11)
+        kernel_ergo_project_b1_4r<11, RELU2><<<grid, 256>>>(y, w, x, width, rows, stride);
     else if (type == 12)
         kernel_ergo_project_b1_4r<12, RELU2><<<grid, 256>>>(y, w, x, width, rows, stride);
-    else
+    else if (type == 16)
         kernel_ergo_project_b1_4r<16, RELU2><<<grid, 256>>>(y, w, x, width, rows, stride);
+    else if (type == 17)
+        kernel_ergo_project_b1_4r<17, RELU2><<<grid, 256>>>(y, w, x, width, rows, stride);
+    else if (type == 19)
+        kernel_ergo_project_b1_4r<19, RELU2><<<grid, 256>>>(y, w, x, width, rows, stride);
+    else
+        kernel_ergo_project_b1_4r<29, RELU2><<<grid, 256>>>(y, w, x, width, rows, stride);
 #ifdef __HIPCC__
     return hipGetLastError() == hipSuccess;
 #else
@@ -135,9 +163,9 @@ int ds4_gpu_ergo_project(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight, cons
         return ds4_gpu_finish_command_buffer(cb, owned, "Ergo projection");
     }
 #else
-    if (batch == 1 && rows >= 8192 && (rows & 3u) == 0 && (type == 8 || type == 10 || type == 12 || type == 16))
+    if (batch == 1 && rows >= ergo_b1_4r_min_rows() && (rows & 3u) == 0 && ergo_type_has_b1_cuda(type))
         return ergo_launch_b1_4r<false>(out, weight, input, type, width, rows, stride);
-    if (type != 30 && batch >= 8 && rows % 32 == 0) {
+    if ((type == 8 || type == 10 || type == 12 || type == 16) && batch >= 8 && rows % 32 == 0) {
         float *y = (float *)out->ptr;
         const unsigned char *w = (const unsigned char *)weight->ptr;
         const float *x = (const float *)input->ptr;
@@ -163,10 +191,18 @@ int ds4_gpu_ergo_project(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight, cons
             kernel_ergo_project4_t<8><<<grid, 128>>>(y, w, x, width, rows, stride, quads);
         else if (type == 10)
             kernel_ergo_project4_t<10><<<grid, 128>>>(y, w, x, width, rows, stride, quads);
+        else if (type == 11)
+            kernel_ergo_project4_t<11><<<grid, 128>>>(y, w, x, width, rows, stride, quads);
         else if (type == 12)
             kernel_ergo_project4_t<12><<<grid, 128>>>(y, w, x, width, rows, stride, quads);
-        else
+        else if (type == 16)
             kernel_ergo_project4_t<16><<<grid, 128>>>(y, w, x, width, rows, stride, quads);
+        else if (type == 17)
+            kernel_ergo_project4_t<17><<<grid, 128>>>(y, w, x, width, rows, stride, quads);
+        else if (type == 19)
+            kernel_ergo_project4_t<19><<<grid, 128>>>(y, w, x, width, rows, stride, quads);
+        else
+            kernel_ergo_project4_t<29><<<grid, 128>>>(y, w, x, width, rows, stride, quads);
         return cudaGetLastError() == cudaSuccess;
     }
 #endif
@@ -179,10 +215,18 @@ int ds4_gpu_ergo_project(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight, cons
             kernel_ergo_project_t<8><<<grid, 256>>>(y, w, x, width, rows, stride);
         else if (type == 10)
             kernel_ergo_project_t<10><<<grid, 256>>>(y, w, x, width, rows, stride);
+        else if (type == 11)
+            kernel_ergo_project_t<11><<<grid, 256>>>(y, w, x, width, rows, stride);
         else if (type == 12)
             kernel_ergo_project_t<12><<<grid, 256>>>(y, w, x, width, rows, stride);
         else if (type == 16)
             kernel_ergo_project_t<16><<<grid, 256>>>(y, w, x, width, rows, stride);
+        else if (type == 17)
+            kernel_ergo_project_t<17><<<grid, 256>>>(y, w, x, width, rows, stride);
+        else if (type == 19)
+            kernel_ergo_project_t<19><<<grid, 256>>>(y, w, x, width, rows, stride);
+        else if (type == 29)
+            kernel_ergo_project_t<29><<<grid, 256>>>(y, w, x, width, rows, stride);
         else
             kernel_ergo_project_t<30><<<grid, 256>>>(y, w, x, width, rows, stride);
     }
@@ -293,11 +337,11 @@ int ds4_gpu_ergo_project_relu2(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight
                                const ds4_gpu_tensor *input, uint32_t type, uint32_t width,
                                uint32_t rows, uint32_t batch) {
 #ifndef __OBJC__
-    if (batch == 1 && (type == 8 || type == 10 || type == 12 || type == 16)) {
+    if (batch == 1 && ergo_type_has_b1_cuda(type)) {
         uint32_t stride = 0;
         if (!ergo_project_validate(out, weight, input, type, width, rows, batch, &stride))
             return 0;
-        if (rows >= 8192 && (rows & 3u) == 0)
+        if (rows >= ergo_b1_4r_min_rows() && (rows & 3u) == 0)
             return ergo_launch_b1_4r<true>(out, weight, input, type, width, rows, stride);
         dim3 grid(((uint64_t)rows + 7) / 8, 1);
         float *y = (float *)out->ptr;
@@ -307,10 +351,18 @@ int ds4_gpu_ergo_project_relu2(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight
             kernel_ergo_project_t_act<8, true><<<grid, 256>>>(y, w, x, width, rows, stride);
         else if (type == 10)
             kernel_ergo_project_t_act<10, true><<<grid, 256>>>(y, w, x, width, rows, stride);
+        else if (type == 11)
+            kernel_ergo_project_t_act<11, true><<<grid, 256>>>(y, w, x, width, rows, stride);
         else if (type == 12)
             kernel_ergo_project_t_act<12, true><<<grid, 256>>>(y, w, x, width, rows, stride);
-        else
+        else if (type == 16)
             kernel_ergo_project_t_act<16, true><<<grid, 256>>>(y, w, x, width, rows, stride);
+        else if (type == 17)
+            kernel_ergo_project_t_act<17, true><<<grid, 256>>>(y, w, x, width, rows, stride);
+        else if (type == 19)
+            kernel_ergo_project_t_act<19, true><<<grid, 256>>>(y, w, x, width, rows, stride);
+        else
+            kernel_ergo_project_t_act<29, true><<<grid, 256>>>(y, w, x, width, rows, stride);
 #ifdef __HIPCC__
         return hipGetLastError() == hipSuccess;
 #else
@@ -331,26 +383,42 @@ int ds4_gpu_ergo_project_relu2(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight
 template <bool RELU2>
 static inline int ergo_launch_multi_b1(ergo_multi_b1_ptrs ptrs, uint32_t count, uint32_t type,
                                        uint32_t width, uint32_t rows, uint32_t stride) {
-    if (rows >= 8192 && (rows & 3u) == 0) {
+    if (rows >= ergo_b1_4r_min_rows() && (rows & 3u) == 0) {
         dim3 grid((unsigned)(((uint64_t)rows + 31u) / 32u), count);
         if (type == 8)
             kernel_ergo_project_multi_b1_4r<8, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
         else if (type == 10)
             kernel_ergo_project_multi_b1_4r<10, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+        else if (type == 11)
+            kernel_ergo_project_multi_b1_4r<11, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
         else if (type == 12)
             kernel_ergo_project_multi_b1_4r<12, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
-        else
+        else if (type == 16)
             kernel_ergo_project_multi_b1_4r<16, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+        else if (type == 17)
+            kernel_ergo_project_multi_b1_4r<17, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+        else if (type == 19)
+            kernel_ergo_project_multi_b1_4r<19, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+        else
+            kernel_ergo_project_multi_b1_4r<29, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
     } else {
         dim3 grid((unsigned)(((uint64_t)rows + 7u) / 8u), count);
         if (type == 8)
             kernel_ergo_project_multi_b1_1r<8, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
         else if (type == 10)
             kernel_ergo_project_multi_b1_1r<10, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+        else if (type == 11)
+            kernel_ergo_project_multi_b1_1r<11, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
         else if (type == 12)
             kernel_ergo_project_multi_b1_1r<12, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
-        else
+        else if (type == 16)
             kernel_ergo_project_multi_b1_1r<16, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+        else if (type == 17)
+            kernel_ergo_project_multi_b1_1r<17, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+        else if (type == 19)
+            kernel_ergo_project_multi_b1_1r<19, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+        else
+            kernel_ergo_project_multi_b1_1r<29, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
     }
 #ifdef __HIPCC__
     return hipGetLastError() == hipSuccess;
@@ -367,7 +435,7 @@ int ds4_gpu_ergo_project_multi_b1(ds4_gpu_tensor *const *outs, const ds4_gpu_ten
     if (!outs || !weights || !inputs || !count)
         return 0;
 #ifndef __OBJC__
-    if (count <= DS4_ERGO_MULTI_MAX && (type == 8 || type == 10 || type == 12 || type == 16)) {
+    if (count <= DS4_ERGO_MULTI_MAX && ergo_type_has_b1_cuda(type)) {
         ergo_multi_b1_ptrs ptrs = {};
         uint32_t stride = 0;
         for (uint32_t i = 0; i < count; i++) {
