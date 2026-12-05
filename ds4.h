@@ -63,6 +63,19 @@ typedef struct {
 typedef struct ds4_engine ds4_engine;
 typedef struct ds4_session ds4_session;
 
+typedef struct {
+    float temperature, top_p, min_p, presence_penalty;
+    int top_k;
+    bool temperature_set, top_p_set, min_p_set, presence_penalty_set, top_k_set;
+} ds4_sampling_options;
+
+void ds4_apply_qwen4_sampling_defaults(ds4_engine *e, ds4_think_mode mode,
+                                       ds4_sampling_options *options);
+/* Start a new assistant completion, then record only tokens actually emitted.
+ * Prompt tokens, cached history and rejected drafts do not count as output. */
+void ds4_session_begin_sampling(ds4_session *s, float presence_penalty);
+void ds4_session_note_output(ds4_session *s, int token);
+
 typedef void (*ds4_session_progress_fn)(void *ud, const char *event, int current, int total);
 typedef bool (*ds4_session_cancel_fn)(void *ud);
 
@@ -158,6 +171,7 @@ typedef struct {
     bool dspark_exact_sampling;
     bool dspark_confidence_threshold_set;
     bool cuda_tensor_parallel;
+    bool ngrams_in_ram;  /* Preload the original Qwen BF16 table into host memory. */
     bool ssd_streaming;
     bool ssd_streaming_cold;
     bool ssd_streaming_full_layers_set;
@@ -308,6 +322,7 @@ int ds4_engine_model_id(ds4_engine *e);
 bool ds4_engine_is_glm_dsa(ds4_engine *e);
 bool ds4_engine_is_glm53(ds4_engine *e);
 bool ds4_engine_is_qwen4(ds4_engine *e);
+bool ds4_engine_is_qwen4_35b(ds4_engine *e);
 /* Qwen3.8 reasoning-effort system instruction for a think mode (NULL when none) */
 const char *ds4_qwen4_reasoning_effort_text(ds4_think_mode mode);
 const char *ds4_backend_name(ds4_backend backend);

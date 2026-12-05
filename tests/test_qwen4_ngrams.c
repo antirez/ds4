@@ -108,6 +108,13 @@ int main(void) {
     uint16_t zero = 0;
     assert(pwrite(fd,&zero,2,65536) == 2);
     assert(qwen4_ngram_read(&m,rows,N,out));
+    float *resident = malloc((size_t)N * 160 * sizeof(*resident));
+    assert(resident && model_preload_ngrams(&m));
+    assert(qwen4_ngram_read(&m, rows, N, resident));
+    assert(memcmp(out, resident, (size_t)N * 160 * sizeof(*out)) == 0);
+    free(resident);
+    free(m.ngram_memory);
+    m.ngram_memory = NULL;
     assert(!ftruncate(fd, 65536 + 320000 - 1));
     uint32_t last = 999;
     assert(!qwen4_ngram_read(&m, &last, 1, out) && errno == EIO);

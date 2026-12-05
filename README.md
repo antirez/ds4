@@ -9,7 +9,10 @@ a small native inference engine optimized first for
 **DeepSeek V4 Flash** (including the experimental vision model),
 **DeepSeek V4.1 Flash** (Metal, and text inference on CUDA),
 and additionally **GLM 5.2 and 5.3**, **GLM 5.3 Flash** and
-**DeepSeek V4 PRO**, and **Qwen3.8 Flash Next** (Metal and CUDA). The code is self-contained and
+**DeepSeek V4 PRO**, and **Qwen3.8 Flash Next** (Metal, CUDA and ROCm on Strix Halo).
+If you want a smaller model that answers quickly, we also support
+**Qwen4-35B-A3B** for text on Metal, CUDA and ROCm.
+The code is self-contained and
 deliberately narrow, not a general GGUF runner: you need to use the
 GGUF files the project produces, that are part of the project
 itself.
@@ -190,6 +193,28 @@ Add `--mtp` for speculative decoding. The larger
 with `./download_model.sh qwen38-vision` and pass it with `--vision`.
 See [Qwen setup](docs/QWEN38_FLASH_NEXT.md) for details.
 
+With **Qwen4-35B-A3B** we keep just the routed experts at 4 bits. The n-gram
+table takes up 38 GiB of the 61 GiB GGUF, but you can leave it on the SSD.
+That's how we ran it on the three machines we used for development. We gave
+it 8,192 tokens of Italian prose and asked it for 96 more, with MTP off and
+the disk cache warm.
+
+| Machine | Read the prompt (tokens/s) | Generate (tokens/s) |
+| --- | ---: | ---: |
+| M5 Max (40 GPU cores, Metal) | 1,586 | 70 |
+| DGX Spark (CUDA) | 1,758 | 34 |
+| Gorgon Halo (Radeon 8065S, ROCm) | 848 | 22 |
+
+```sh
+./download_model.sh qwen4-35b-q4k
+./ds4 -m gguf/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf
+```
+
+On the Mac and the Spark, try `--mtp` too. On six short prose prompts we got
+about 88 and 39 tokens/s respectively with greedy decoding. On Gorgon we got
+better results with MTP off. See the [Qwen4 guide](docs/QWEN4_35B.md) for the
+draft settings, other prompt lengths and the original BF16 model.
+
 Speculative decoding is opt-in. GLM and Qwen use `--mtp`; V4 Flash DSpark needs a matching
 support GGUF. It can improve generation, but not every workload benefits.
 Read [speculative decoding](docs/SPECULATIVE_DECODING.md) for setup and the
@@ -250,6 +275,7 @@ DGX Spark results, comparison conditions, and benchmark commands.
 
 - [Models and vision](docs/MODELS.md): Flash, PRO, GLM, Qwen, and matching encoders.
 - [Qwen3.8 Flash Next](docs/QWEN38_FLASH_NEXT.md): model setup, MTP, vision, and validation.
+- [Qwen4-35B-A3B](docs/QWEN4_35B.md) covers the original BF16 model, calibrated Q4 expert weights and n-gram memory options.
 - [SSD streaming](docs/SSD_STREAMING.md): run larger than RAM and size the cache.
 - [Inference across machines](docs/DISTRIBUTED.md): two-Mac TP/RDMA and layer pipelines.
 - [Speculative decoding](docs/SPECULATIVE_DECODING.md): DSpark, GLM and Qwen MTP, and sampling.
