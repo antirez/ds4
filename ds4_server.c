@@ -11379,6 +11379,14 @@ static int kv_cache_slot_continued_target(server *s, server_slot *slot,
     return kv_cache_continued_store_target(&view, live_tokens);
 }
 
+static int kv_cache_slot_next_frontier(server *s, server_slot *slot,
+                                       int from_tokens, int to_tokens) {
+    if (!s || !slot || !s->kv.enabled) return 0;
+    kv_disk_cache view = s->kv;
+    view.continued_last_store_tokens = slot->continued_last_store_tokens;
+    return ds4_kvstore_next_continued_frontier(&view, from_tokens, to_tokens);
+}
+
 static void kv_cache_slot_note_store(server_slot *slot, int tokens) {
     if (slot && tokens > slot->continued_last_store_tokens) {
         slot->continued_last_store_tokens = tokens;
@@ -12446,6 +12454,34 @@ static int server_prefill_quantum(server *s) {
     return server_prefill_quantum_for(s, generation_active);
 }
 
+/* Continued disk checkpoints are written only when the live position lands
+ * exactly on a frontier (a multiple of the continued interval); the prefill
+ * progress hook checks this after each chunk.  Chunks are counted from where
+ * the request resumes, so a turn that resumes at an arbitrary position (every
+ * agent tool turn) steps over the frontier and nothing is saved: long tool
+ * loops keep only the cold checkpoint, and any later token mismatch replays
+ * the conversation from there.  Stop the prefill on each frontier inside the
+ * prompt so the checkpoint is written.  Caller holds inference_mu. */
+static int server_sync_through_frontiers_locked(server *s, server_slot *slot,
+                                                const ds4_tokens *prompt,
+                                                char *err, size_t errlen) {
+    const int live = ds4_session_pos(slot->session);
+    const int common = ds4_session_common_prefix(slot->session, prompt);
+    int done = common == live && prompt->len >= live ? live : 0;
+    for (;;) {
+        const int frontier = kv_cache_slot_next_frontier(s, slot, done, prompt->len);
+        if (frontier <= 0) break;
+        ds4_tokens prefix = *prompt;
+        prefix.len = frontier;
+        int rc = ds4_session_sync(slot->session, &prefix, err, errlen);
+        if (rc != 0) return rc;
+        done = ds4_session_pos(slot->session);
+        if (done != frontier) break;
+        kv_cache_maybe_store_continued(s, slot);
+    }
+    return ds4_session_sync(slot->session, prompt, err, errlen);
+}
+
 /* Synchronize one resident slot without monopolizing the model executor.  A
  * non-matching prompt is first rebuilt to one quantum; a matching checkpoint
  * advances from its current frontier. Absolute positions remain session-local,
@@ -12456,7 +12492,7 @@ static int server_session_sync(server *s, server_slot *slot,
     if (!s || !slot || !prompt) return 1;
     if (!s->batched_mode) {
         if (!server_prefill_enter(s, slot)) return DS4_SESSION_SYNC_INTERRUPTED;
-        int rc = ds4_session_sync(slot->session, prompt, err, errlen);
+        int rc = server_sync_through_frontiers_locked(s, slot, prompt, err, errlen);
         server_prefill_leave(s);
         return rc;
     }
@@ -12476,10 +12512,16 @@ static int server_session_sync(server *s, server_slot *slot,
         if (target <= 0) target = prompt->len;
 
         ds4_tokens prefix = *prompt;
-        prefix.len = target;
         if (!server_prefill_enter(s, slot)) return DS4_SESSION_SYNC_INTERRUPTED;
+        /* Same frontier stop as server_sync_through_frontiers_locked(). */
+        const int frontier = kv_cache_slot_next_frontier(s, slot, done, target);
+        if (frontier > 0) target = frontier;
+        prefix.len = target;
         int rc = ds4_session_sync(slot->session, &prefix, err, errlen);
         if (rc == 0) done = ds4_session_pos(slot->session);
+        if (rc == 0 && frontier > 0 && done == frontier) {
+            kv_cache_maybe_store_continued(s, slot);
+        }
         server_prefill_leave(s);
         called = true;
         if (rc != 0) return rc;
@@ -21687,6 +21729,30 @@ static void test_kv_cache_continued_uses_aligned_frontiers(void) {
     TEST_ASSERT(kv_cache_continued_store_target(&kc, 30000) == 30000);
 }
 
+static void test_kv_cache_next_continued_frontier(void) {
+    kv_disk_cache kc = {0};
+    kc.enabled = true;
+    kc.opt = kv_cache_default_options();   /* step 10240 with 2048 alignment */
+
+    /* An agent turn resuming at 19600 crosses 20480: the prefill must stop
+     * there, and the frontier it stops on is a store target. */
+    TEST_ASSERT(ds4_kvstore_next_continued_frontier(&kc, 19600, 26554) == 20480);
+    TEST_ASSERT(kv_cache_continued_store_target(&kc, 20480) == 20480);
+    /* A prompt that ends before the next frontier, or exactly on it (the
+     * normal progress hook stores that one), needs no stop. */
+    TEST_ASSERT(ds4_kvstore_next_continued_frontier(&kc, 20480, 30000) == 0);
+    TEST_ASSERT(ds4_kvstore_next_continued_frontier(&kc, 19600, 20480) == 0);
+    /* Frontiers already stored are skipped. */
+    kc.continued_last_store_tokens = 40960;
+    TEST_ASSERT(ds4_kvstore_next_continued_frontier(&kc, 16384, 68208) == 51200);
+    /* Never below the minimum checkpoint size; disabled interval: no stop. */
+    kc.continued_last_store_tokens = 0;
+    kc.opt.min_tokens = 15000;
+    TEST_ASSERT(ds4_kvstore_next_continued_frontier(&kc, 0, 68208) == 20480);
+    kc.opt.continued_interval_tokens = 0;
+    TEST_ASSERT(ds4_kvstore_next_continued_frontier(&kc, 0, 68208) == 0);
+}
+
 static void test_kv_cache_cold_store_suppresses_duplicate_continued_boundary(void) {
     kv_disk_cache kc = {0};
     kc.enabled = true;
@@ -23171,6 +23237,7 @@ static void ds4_server_unit_tests_run(void) {
     test_kv_cache_chat_anchor_uses_last_user_before_assistant();
     test_kv_cache_chat_anchor_ignores_multiturn_tail();
     test_kv_cache_continued_uses_aligned_frontiers();
+    test_kv_cache_next_continued_frontier();
     test_kv_cache_cold_store_suppresses_duplicate_continued_boundary();
     test_kv_cache_file_size_must_fit_budget();
     test_sha1_bytes_hex_matches_known_vector();
