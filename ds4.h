@@ -308,7 +308,8 @@ int ds4_engine_model_id(ds4_engine *e);
 bool ds4_engine_is_glm_dsa(ds4_engine *e);
 bool ds4_engine_is_glm53(ds4_engine *e);
 bool ds4_engine_is_qwen4(ds4_engine *e);
-/* Qwen3.8 reasoning-effort system instruction for a think mode (NULL when none) */
+bool ds4_model_is_qwen4_35b(void);
+/* Active Qwen profile's reasoning-effort instruction (NULL when omitted). */
 const char *ds4_qwen4_reasoning_effort_text(ds4_think_mode mode);
 const char *ds4_backend_name(ds4_backend backend);
 bool ds4_think_mode_enabled(ds4_think_mode mode);
@@ -655,6 +656,10 @@ int ds4_session_write_staged_payload(const ds4_session_payload_file *payload,
                                      FILE *fp, char *err, size_t errlen);
 void ds4_session_payload_file_free(ds4_session_payload_file *payload);
 int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen);
+/* Inspect the token IDs without restoring graph state. Return the number of
+ * matching tokens, or -1 for an invalid payload. Rewind fp on a full match. */
+int ds4_session_payload_common_prefix(FILE *fp, uint64_t bytes, uint32_t count,
+                                      const ds4_tokens *prompt);
 int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, char *err, size_t errlen);
 int ds4_session_save_snapshot(ds4_session *s, ds4_session_snapshot *snap, char *err, size_t errlen);
 int ds4_session_load_snapshot(ds4_session *s, const ds4_session_snapshot *snap, char *err, size_t errlen);

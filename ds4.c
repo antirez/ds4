@@ -537,6 +537,7 @@ typedef enum {
     DS4_VARIANT_FLASH41 = 4,
     DS4_VARIANT_QWEN4_EXP = 5,
     DS4_VARIANT_QWEN4_MINI = 6,
+    DS4_VARIANT_QWEN4_35B = 7,
 } ds4_variant;
 
 typedef struct {
@@ -836,6 +837,44 @@ static const ds4_shape DS4_SHAPE_QWEN4_EXP = {
     .rms_eps = 1.0e-6f,
     .rope_freq_base = 10000000.0f,
     .rope_orig_ctx = 262144,
+};
+
+static const ds4_shape DS4_SHAPE_QWEN4_35B = {
+    .name = "Qwen4-35B-A3B",
+    .family = DS4_MODEL_FAMILY_QWEN4_EXP,
+    .variant = DS4_VARIANT_QWEN4_35B,
+    .n_layer = 41,
+    .n_embd = 2048,
+    .n_vocab = 248320,
+    .n_head = 16,
+    .n_head_kv = 2,
+    .n_head_dim = 256,
+    .n_value_dim = 256,
+    .n_rot = 64,
+    .n_expert = 256,
+    .n_expert_used = 8,
+    .n_expert_shared = 1,
+    .n_ff_exp = 512,
+    .n_indexer_head = 4,
+    .n_indexer_head_dim = 128,
+    .n_indexer_top_k = 2048,
+    .n_hc = 4,
+    .n_hc_lowrank = 256,
+    .n_nextn_predict = 1,
+    .n_lin_k_head = 16,
+    .n_lin_v_head = 32,
+    .n_lin_head_dim = 128,
+    .n_lin_conv = 4,
+    .n_full_attn_interval = 4,
+    .n_ple_layer = 1,
+    .n_ple_ngram = 3,
+    .n_ple_heads_per_ngram = 8,
+    .n_ple_conv = 4,
+    .n_ple_head_dim = 128,
+    .ple_eos_id = 248044,
+    .rms_eps = 1.0e-6f,
+    .rope_freq_base = 10000000.0f,
+    .rope_orig_ctx = 1048576,
 };
 
 /* Synthetic test model: same structure at toy widths, real tokenizer. */
@@ -7124,6 +7163,13 @@ static void config_validate_qwen4_model(const ds4_model *m) {
     const uint32_t n_embd = required_u32(m, "qwen4exp.embedding_length");
     if (n_embd == DS4_SHAPE_QWEN4_EXP.n_embd) {
         g_ds4_shape = DS4_SHAPE_QWEN4_EXP;
+    } else if (n_embd == DS4_SHAPE_QWEN4_35B.n_embd) {
+        g_ds4_shape = DS4_SHAPE_QWEN4_35B;
+        ds4_str pre = {0};
+        if (!model_get_string(m, "tokenizer.ggml.pre", &pre) || !ds4_streq(pre, "qwen4"))
+            ds4_die("Qwen4-35B-A3B requires the qwen4 tokenizer");
+        config_expect_u32("context_length", required_u32(m, "qwen4exp.context_length"),
+                          g_ds4_shape.rope_orig_ctx);
     } else if (n_embd == DS4_SHAPE_QWEN4_MINI.n_embd) {
         g_ds4_shape = DS4_SHAPE_QWEN4_MINI;
     } else {
@@ -44931,17 +44977,24 @@ static owned_str owned_copy(const char *ptr, uint64_t len) {
 
 /* Look up the merge rank for two adjacent BPE symbols. */
 static int bpe_rank(const ds4_vocab *vocab, const owned_str *a, const owned_str *b) {
-    uint64_t len = a->len + 1 + b->len;
+    /* The Qwen4 tokenizer ranks a merged byte string by its base vocabulary
+     * id. The GGUF merge list serves the other BPE tokenizers. */
+    const bool ranked_vocab = ds4_model_is_qwen4_35b();
+    const uint64_t sep = ranked_vocab ? 0u : 1u;
+    uint64_t len = a->len + sep + b->len;
     char stack[512];
     char *buf = len <= sizeof(stack) ? stack : xmalloc((size_t)len);
-
-    memcpy(buf, a->ptr, (size_t)a->len);
-    buf[a->len] = ' ';
-    memcpy(buf + a->len + 1, b->ptr, (size_t)b->len);
+    memcpy(buf, a->ptr, a->len);
+    if (sep) buf[a->len] = ' ';
+    memcpy(buf + a->len + sep, b->ptr, b->len);
 
     int rank = -1;
-    table_get(&vocab->merge_rank, buf, len, &rank);
-
+    if (ranked_vocab) {
+        table_get(&vocab->token_to_id, buf, len, &rank);
+        if (rank >= vocab->endoftext_id) rank = -1;
+    } else {
+        table_get(&vocab->merge_rank, buf, len, &rank);
+    }
     if (buf != stack) free(buf);
     return rank;
 }
@@ -44950,6 +45003,15 @@ static int bpe_rank(const ds4_vocab *vocab, const owned_str *a, const owned_str 
 static void bpe_emit_piece(const ds4_vocab *vocab, ds4_str raw_piece, token_vec *out) {
     uint64_t encoded_len = 0;
     char *encoded = byte_encode(raw_piece, &encoded_len);
+
+    if (ds4_model_is_qwen4_35b()) {
+        int id;
+        if (table_get(&vocab->token_to_id, encoded, encoded_len, &id) && id < vocab->endoftext_id) {
+            token_vec_push(out, id);
+            free(encoded);
+            return;
+        }
+    }
 
     int n_sym = 0;
     int cap_sym = 32;
@@ -45802,6 +45864,10 @@ static void qwen4_chat_close(const ds4_vocab *vocab, token_vec *out) {
 static void qwen4_chat_assistant_prefix(const ds4_vocab *vocab, ds4_think_mode think_mode, token_vec *out) {
     qwen4_chat_open(vocab, "assistant", out);
     token_vec_push(out, vocab->think_start_id);
+    if (ds4_model_is_qwen4_35b()) {
+        if (!ds4_think_mode_enabled(think_mode)) token_vec_push(out, vocab->think_end_id);
+        return;
+    }
     if (ds4_think_mode_enabled(think_mode)) {
         bpe_tokenize_text(vocab, "\n", out);
     } else {
@@ -45818,7 +45884,14 @@ static void qwen4_chat_system(const ds4_vocab *vocab, const char *system, ds4_th
     qwen4_chat_open(vocab, "system", out);
     if (instruction) {
         bpe_tokenize_text(vocab, instruction, out);
-        if (have_system) bpe_tokenize_text(vocab, "\n\n", out);
+        if (have_system) {
+            if (ds4_model_is_qwen4_35b()) {
+                qwen4_chat_close(vocab, out);
+                qwen4_chat_open(vocab, "system", out);
+            } else {
+                bpe_tokenize_text(vocab, "\n\n", out);
+            }
+        }
     }
     if (have_system) bpe_tokenize_text(vocab, system, out);
     qwen4_chat_close(vocab, out);
@@ -45972,10 +46045,14 @@ void ds4_encode_chat_prompt(
 }
 
 void ds4_chat_append_max_effort_prefix(ds4_engine *e, ds4_tokens *tokens) {
-    chat_push_think_prefix(&e->vocab, DS4_THINK_MAX, tokens);
+    ds4_chat_append_think_prefix(e, tokens, DS4_THINK_MAX);
 }
 
 void ds4_chat_append_think_prefix(ds4_engine *e, ds4_tokens *tokens, ds4_think_mode mode) {
+    if (ds4_model_is_qwen4_35b()) {
+        qwen4_chat_system(&e->vocab, NULL, mode, tokens);
+        return;
+    }
     chat_push_think_prefix(&e->vocab, mode, tokens);
 }
 
@@ -46029,6 +46106,13 @@ void ds4_chat_append_message(ds4_engine *e, ds4_tokens *tokens, const char *role
 
     if (ds4_model_is_qwen4()) {
         if (!strcmp(role, "tool") || !strcmp(role, "function")) {
+            if (ds4_model_is_qwen4_35b()) {
+                qwen4_chat_open(vocab, "tool", tokens);
+                bpe_tokenize_text(vocab, content, tokens);
+                bpe_tokenize_text(vocab, "\n", tokens);
+                qwen4_chat_close(vocab, tokens);
+                return;
+            }
             qwen4_chat_open(vocab, "user", tokens);
             bpe_tokenize_text(vocab, "<tool_response>\n", tokens);
             bpe_tokenize_tool_response_text(vocab, content, tokens);
@@ -61459,9 +61543,9 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
             ok = ds4_gpu_flush_commands() != 0;
     }
     if (prof_on) {
-        fprintf(stderr, "ds4: Qwen3.8 prefill stage ms/chunk (pos=%u T=%u ok=%d): "
+        fprintf(stderr, "ds4: %s prefill stage ms/chunk (pos=%u T=%u ok=%d): "
                 "ple %.1f hc_attn %.1f gdn %.1f attn %.1f hc_ffn %.1f moe %.1f\n",
-                pos0, T, ok ? 1 : 0, 1000.0 * prof[0], 1000.0 * prof[1],
+                g_ds4_shape.name, pos0, T, ok ? 1 : 0, 1000.0 * prof[0], 1000.0 * prof[1],
                 1000.0 * prof[2], 1000.0 * prof[3], 1000.0 * prof[4], 1000.0 * prof[5]);
     }
 #undef QWEN4_PROF
@@ -61502,7 +61586,7 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
         static int n_calls;
         acc[0] += t1 - t0; acc[1] += t2 - t1; acc[2] += t3 - t2; acc[3] += now_sec() - t3;
         if (++n_calls % 50 == 0) {
-            fprintf(stderr, "ds4: Qwen3.8 forward(T=%u) avg ms: stage %.3f encode %.3f gpu %.3f read %.3f\n", T,
+            fprintf(stderr, "ds4: %s forward(T=%u) avg ms: stage %.3f encode %.3f gpu %.3f read %.3f\n", g_ds4_shape.name, T,
                     1e3 * acc[0] / 50, 1e3 * acc[1] / 50, 1e3 * acc[2] / 50, 1e3 * acc[3] / 50);
             memset(acc, 0, sizeof(acc));
         }
@@ -62063,7 +62147,7 @@ static int generate_qwen4_metal_argmax(
     if (done) done(emit_ud);
     const double prefill_s = t_prefill1 - t_prefill0;
     const double decode_s = t_decode1 - t_decode0;
-    ds4_log(stderr, DS4_LOG_TIMING, "ds4: Qwen3.8 prefill: %.2f t/s, generation: %.2f t/s\n",
+    ds4_log(stderr, DS4_LOG_TIMING, "ds4: %s prefill: %.2f t/s, generation: %.2f t/s\n", g_ds4_shape.name,
             prefill_s > 0.0 ? (double)prompt->len / prefill_s : 0.0,
             decode_s > 0.0 ? (double)n_generated / decode_s : 0.0);
     free(logits);
@@ -62882,7 +62966,7 @@ uint32_t ds4_think_max_min_context(void) {
 }
 
 ds4_think_mode ds4_think_mode_for_context(ds4_think_mode mode, int ctx_size) {
-    if (DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK41 &&
+    if (DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK41 && !ds4_model_is_qwen4_35b() &&
         mode == DS4_THINK_MAX && (uint32_t)(ctx_size > 0 ? ctx_size : 0) < DS4_THINK_MAX_MIN_CONTEXT) {
         return DS4_THINK_HIGH;
     }
@@ -65001,6 +65085,7 @@ int ds4_engine_routed_quant_bits(ds4_engine *e) {
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
         const ds4_tensor *gate = e->weights.layer[il].ffn_gate_exps;
         if (!gate) continue;
+        if (gate->type == DS4_TENSOR_Q8_0) return 8;
         return (gate->type == DS4_TENSOR_Q4_K ||
                 gate->type == DS4_TENSOR_MXFP4) ? 4 : 2;
     }
@@ -66118,6 +66203,35 @@ int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen)
     free(buf);
     return rc;
 #endif
+}
+
+int ds4_session_payload_common_prefix(FILE *fp, uint64_t bytes, uint32_t count,
+                                      const ds4_tokens *prompt) {
+    fpos_t start;
+    uint32_t h[DS4_SESSION_PAYLOAD_U32_FIELDS];
+    if (fgetpos(fp, &start) != 0) return -1;
+    for (size_t i = 0; i < DS4_SESSION_PAYLOAD_U32_FIELDS; i++) {
+        if (payload_read_u32(fp, &h[i], &bytes, NULL, 0) != 0) return -1;
+    }
+    if (h[0] != DS4_SESSION_PAYLOAD_MAGIC || h[1] != DS4_SESSION_PAYLOAD_VERSION ||
+        h[7] != count ||
+        bytes < (uint64_t)count * sizeof(uint32_t)) return -1;
+
+    /* All session payloads begin with the common header and little-endian IDs.
+     * Read in blocks so rejecting a long history never touches the graph. */
+    uint8_t block[4096];
+    int common = 0;
+    while ((uint32_t)common < count && common < prompt->len) {
+        size_t n = count - (uint32_t)common;
+        if (n > (size_t)(prompt->len - common)) n = (size_t)(prompt->len - common);
+        if (n > sizeof(block) / 4) n = sizeof(block) / 4;
+        if (payload_read_bytes(fp, block, n * 4, &bytes, NULL, 0) != 0) return -1;
+        for (size_t i = 0; i < n; i++, common++) {
+            if (payload_get_u32(block + 4 * i) != (uint32_t)prompt->v[common]) return common;
+        }
+    }
+    if ((uint32_t)common == count && fsetpos(fp, &start) != 0) return -1;
+    return common;
 }
 
 int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, char *err, size_t errlen) {
@@ -70886,15 +71000,15 @@ static int qwen4_first_token_test(const ds4_model *model, const ds4_vocab *vocab
                 }
             }
         }
-        printf("Qwen3.8 GPU-vs-CPU: %u tokens (chunk %u), worst max|diff|=%g, top1 agree %u/%u\n",
-               n_seq, chunk, (double)worst, agree, scored);
+        printf("%s GPU-vs-CPU: %u tokens (chunk %u), worst max|diff|=%g, top1 agree %u/%u\n",
+               g_ds4_shape.name, n_seq, chunk, (double)worst, agree, scored);
         if (draft) {
-            printf("Qwen3.8 GPU-vs-CPU MTP: worst max|diff|=%g, top1 agree %u/%u\n",
-                   (double)mtp_worst, mtp_agree, mtp_scored);
+            printf("%s GPU-vs-CPU MTP: worst max|diff|=%g, top1 agree %u/%u\n",
+                   g_ds4_shape.name, (double)mtp_worst, mtp_agree, mtp_scored);
         }
         if (batch_check) {
-            printf("Qwen3.8 MTP batch check: %u pairs passed, worst max|diff|=%g\n",
-                   batch_scored, (double)batch_worst);
+            printf("%s MTP batch check: %u pairs passed, worst max|diff|=%g\n",
+                   g_ds4_shape.name, batch_scored, (double)batch_worst);
         }
         free(gpu);
         qwen4_graph_free(g);
@@ -70926,7 +71040,7 @@ static int qwen4_first_token_test(const ds4_model *model, const ds4_vocab *vocab
             }
         }
     }
-    printf("top logits after Qwen3.8 CPU pass over %u tokens:\n", n_seq);
+    printf("top logits after %s CPU pass over %u tokens:\n", g_ds4_shape.name, n_seq);
     for (int i = 0; i < 8; i++) {
         const int id = best[i];
         if (id >= 0 && id < vocab->n_vocab) {
@@ -75282,8 +75396,20 @@ bool ds4_engine_is_qwen4(ds4_engine *e) {
     return ds4_model_is_qwen4();
 }
 
-/* The official template's default effort is xhigh; medium adds no text. */
+bool ds4_model_is_qwen4_35b(void) {
+    return DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B;
+}
+
 const char *ds4_qwen4_reasoning_effort_text(ds4_think_mode mode) {
+    if (ds4_model_is_qwen4_35b()) {
+        switch (mode) {
+        case DS4_THINK_NONE: return "Reasoning effort is set to off.";
+        case DS4_THINK_LOW:  return "Reasoning effort is set to low.";
+        case DS4_THINK_MAX:  return "Reasoning effort is set to xhigh.";
+        default:             return "Reasoning effort is set to high.";
+        }
+    }
+    /* Flash Next defaults to xhigh and omits the instruction at medium effort. */
     switch (mode) {
     case DS4_THINK_HIGH:
     case DS4_THINK_MAX:  return DS4_QWEN4_REASONING_XHIGH;
@@ -75574,12 +75700,13 @@ int ds4_chat_append_multimodal_message(
         }
         const int old_len = tokens->len;
         ds4_vocab *vocab = &e->vocab;
-        qwen4_chat_open(vocab, "user", tokens);
-        if (tool) bpe_tokenize_text(vocab, "<tool_response>\n", tokens);
+        const bool wrap = tool && !ds4_model_is_qwen4_35b();
+        qwen4_chat_open(vocab, tool && !wrap ? "tool" : "user", tokens);
+        if (wrap) bpe_tokenize_text(vocab, "<tool_response>\n", tokens);
         size_t moved = 0;
         for (size_t i = 0; i <= image_count; i++) {
             const char *text = text_parts[i] ? text_parts[i] : "";
-            if (tool) bpe_tokenize_tool_response_text(vocab, text, tokens);
+            if (wrap) bpe_tokenize_tool_response_text(vocab, text, tokens);
             else bpe_tokenize_text(vocab, text, tokens);
             if (i == image_count) break;
             if (!ds4_prompt_append_vision(e, tokens, &spans[i], &embeddings[i], error, error_cap)) {
@@ -75592,7 +75719,8 @@ int ds4_chat_append_multimodal_message(
             }
             moved++;
         }
-        if (tool) bpe_tokenize_text(vocab, "\n</tool_response>", tokens);
+        if (wrap) bpe_tokenize_text(vocab, "\n</tool_response>", tokens);
+        else if (tool) bpe_tokenize_text(vocab, "\n", tokens);
         qwen4_chat_close(vocab, tokens);
         return 1;
     }
@@ -76832,8 +76960,8 @@ void ds4_session_free(ds4_session *s) {
         if (ds4_session_is_qwen4(s)) {
             s->engine->qwen4_session_bytes -= s->qwen4_reserved_graph_bytes;
             if (s->engine && s->engine->glm_mtp_timing && s->qwen4_spec_cycles) {
-                fprintf(stderr, "ds4: Qwen3.8 mtp: %" PRIu64 " verify cycles, %" PRIu64 " first drafts accepted (%.1f%%)\n",
-                        s->qwen4_spec_cycles, s->qwen4_spec_accepted,
+                fprintf(stderr, "ds4: %s mtp: %" PRIu64 " verify cycles, %" PRIu64 " first drafts accepted (%.1f%%)\n",
+                        g_ds4_shape.name, s->qwen4_spec_cycles, s->qwen4_spec_accepted,
                         100.0 * (double)s->qwen4_spec_accepted / (double)s->qwen4_spec_cycles);
             }
             free(s->qwen4_verify_logits);
@@ -82456,8 +82584,8 @@ static bool qwen4_graph_encode_native_session_batch(ds4_decode_item *items, int 
                  qwen4_gemv(g->batch_logits, m, w->output, g->mixed, T);
 
     if (timing) {
-        fprintf(stderr, "ds4: Qwen3.8 batch(T=%u) ms: stage %.1f ple %.1f hc_attn %.1f "
-                "gdn %.1f attn %.1f hc_ffn %.1f moe %.1f\n", T,
+        fprintf(stderr, "ds4: %s batch(T=%u) ms: stage %.1f ple %.1f hc_attn %.1f "
+                "gdn %.1f attn %.1f hc_ffn %.1f moe %.1f\n", g_ds4_shape.name, T,
                 1e3 * prof[0], 1e3 * prof[1], 1e3 * prof[2], 1e3 * prof[3],
                 1e3 * prof[4], 1e3 * prof[5], 1e3 * prof[6]);
     }
