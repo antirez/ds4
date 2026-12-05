@@ -18,6 +18,18 @@ int ds4_gpu_ergo_bind_device(int device);
  * F32. Branch rounding takes place between projections, never in the dot. */
 int ds4_gpu_ergo_project(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight, const ds4_gpu_tensor *input,
                          uint32_t type, uint32_t width, uint32_t rows, uint32_t batch);
+int ds4_gpu_ergo_project_relu2(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight,
+                               const ds4_gpu_tensor *input, uint32_t type, uint32_t width,
+                               uint32_t rows, uint32_t batch);
+enum { DS4_ERGO_MULTI_MAX = 8 };
+int ds4_gpu_ergo_project_multi_b1(ds4_gpu_tensor *const *outs, const ds4_gpu_tensor *const *weights,
+                                  const ds4_gpu_tensor *const *inputs, uint32_t count,
+                                  uint32_t type, uint32_t width, uint32_t rows, int relu2,
+                                  int shared_input);
+void *ds4_gpu_ergo_host_alloc(uint64_t bytes);
+void ds4_gpu_ergo_host_free(void *ptr);
+int ds4_gpu_ergo_tensor_write_async(ds4_gpu_tensor *dst, uint64_t offset,
+                                    const void *src, uint64_t bytes);
 /* Each subgroup owns a row. The graph supplies valid buffer spans and indices.
  * For ROUTE, map[2*r:2*r+2] contains the source token and destination slot. */
 enum ds4_ergo_op { ERGO_NORM, ERGO_MIX, ERGO_RELU2, ERGO_GATHER, ERGO_ROUTE, ERGO_SUM, ERGO_PREP, ERGO_ATTN };
@@ -29,6 +41,50 @@ typedef struct {
 int ds4_gpu_ergo_rows(const ds4_ergo_args *args, ds4_gpu_tensor *out, ds4_gpu_tensor *aux,
                       const ds4_gpu_tensor *x, const ds4_gpu_tensor *w, const ds4_gpu_tensor *v,
                       const ds4_gpu_tensor *map);
+int ds4_gpu_ergo_mix_norm(ds4_gpu_tensor *state, ds4_gpu_tensor *norm_out, const ds4_gpu_tensor *branch,
+                          const ds4_gpu_tensor *w_post, const ds4_gpu_tensor *w_res,
+                          const ds4_gpu_tensor *w_next_norm, uint32_t dim, uint32_t rows, float eps);
+int ds4_gpu_ergo_route_batch_b1(ds4_gpu_tensor *routes, const ds4_gpu_tensor *w_expn,
+                                const ds4_gpu_tensor *prob, const ds4_gpu_tensor *route_exps,
+                                uint32_t dim, uint32_t used, float eps);
+int ds4_gpu_ergo_sum_mix_norm_b1(ds4_gpu_tensor *state, ds4_gpu_tensor *norm_out,
+                                 const ds4_gpu_tensor *routes, const ds4_gpu_tensor *shared,
+                                 const ds4_gpu_tensor *w_post, const ds4_gpu_tensor *w_res,
+                                 const ds4_gpu_tensor *w_next_norm, uint32_t dim, uint32_t used,
+                                 float eps);
+int ds4_gpu_ergo_read_async(const ds4_gpu_tensor *src, uint64_t offset, void *dst, uint64_t bytes);
+int ds4_gpu_ergo_read_async2(const ds4_gpu_tensor *src1, uint64_t off1, void *dst1, uint64_t bytes1,
+                             const ds4_gpu_tensor *src2, uint64_t off2, void *dst2, uint64_t bytes2);
+int ds4_gpu_ergo_read_sync(void);
+
+typedef struct ds4_ergo_uploader ds4_ergo_uploader;
+ds4_ergo_uploader *ds4_gpu_ergo_uploader_create(int device, uint64_t staging_bytes);
+void ds4_gpu_ergo_uploader_free(ds4_ergo_uploader *u);
+void *ds4_gpu_ergo_uploader_buf(ds4_ergo_uploader *u);
+uint64_t ds4_gpu_ergo_uploader_cap(const ds4_ergo_uploader *u);
+int ds4_gpu_ergo_uploader_copy(ds4_ergo_uploader *u, ds4_gpu_tensor *dst, uint64_t dst_offset,
+                               uint64_t bytes);
+void *ds4_gpu_ergo_uploader_buf_slot(ds4_ergo_uploader *u, unsigned slot); /* slot 0 or 1 */
+int ds4_gpu_ergo_uploader_queue(ds4_ergo_uploader *u, unsigned slot, ds4_gpu_tensor *dst,
+                                uint64_t dst_offset, uint64_t bytes);
+int ds4_gpu_ergo_uploader_sync(ds4_ergo_uploader *u);
+
+typedef struct ds4_ergo_dma ds4_ergo_dma;
+enum { DS4_ERGO_DMA_EVENTS = 32 };
+
+void *ds4_gpu_ergo_host_alloc_raw(uint64_t bytes);
+int ds4_gpu_ergo_uploader_copy_from(ds4_ergo_uploader *u, ds4_gpu_tensor *dst, uint64_t dst_offset,
+                                    const void *pinned_src, uint64_t bytes);
+
+ds4_ergo_dma *ds4_gpu_ergo_dma_create(int device);
+void ds4_gpu_ergo_dma_free(ds4_ergo_dma *dma);
+int ds4_gpu_ergo_dma_enqueue_pair(ds4_ergo_dma *dma, uint32_t event_idx,
+                                  ds4_gpu_tensor *up_dst, const void *up_src, uint64_t up_bytes,
+                                  ds4_gpu_tensor *down_dst, const void *down_src, uint64_t down_bytes);
+int ds4_gpu_ergo_dma_wait_event(ds4_ergo_dma *dma, uint32_t event_idx);
+int ds4_gpu_ergo_dma_sync(ds4_ergo_dma *dma);
+int ds4_gpu_ergo_dma_copy_d2d_pair(ds4_gpu_tensor *up_dst, const ds4_gpu_tensor *up_src, uint64_t up_bytes,
+                                   ds4_gpu_tensor *down_dst, const ds4_gpu_tensor *down_src, uint64_t down_bytes);
 #ifdef __cplusplus
 }
 #endif

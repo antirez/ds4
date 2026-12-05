@@ -2071,6 +2071,8 @@ static cli_config parse_options(int argc, char **argv) {
                 exit(2);
             }
             c.engine.ssd_streaming_preload_experts = (uint32_t)v;
+        } else if (!strcmp(arg, "--reuse-gating")) {
+            c.engine.reuse_gating_alpha = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
         } else if (!strcmp(arg, "--simulate-used-memory")) {
             if (!ds4_parse_gib_arg(need_arg(&i, argc, argv, arg),
                                    &c.engine.simulate_used_memory_bytes)) {
@@ -2236,6 +2238,10 @@ static cli_config parse_options(int argc, char **argv) {
     if (!ds4_tp_validate_engine_options(&c.engine, tp_err, sizeof(tp_err))) {
         fprintf(stderr, "ds4: %s\n", tp_err);
         exit(2);
+    }
+    if (c.engine.reuse_gating_alpha > 0.0f && c.gen.temperature <= 0.0f) {
+        c.engine.reuse_gating_alpha = 0.0f;
+        fprintf(stderr, "ds4: --reuse-gating disabled at --temp 0 to preserve greedy bit-identity\n");
     }
 
     return c;

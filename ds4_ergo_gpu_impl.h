@@ -18,6 +18,37 @@ static int ergo_project_tiled(float *out, const unsigned char *weight, const flo
 }
 #endif
 
+#if !defined(__OBJC__) && !defined(__HIPCC__)
+static int ergo_bf16_matmul_cuda(ds4_gpu_tensor *out, const void *weights, const ds4_gpu_tensor *x,
+                                 uint32_t in_dim, uint32_t out_dim, uint32_t n_rows,
+                                 uint32_t matvec_limit) {
+    if (n_rows <= matvec_limit)
+        return ds4_bf16_matmul_buffer(out, weights, x, in_dim, out_dim, n_rows, matvec_limit);
+    const uint64_t input_elements = (uint64_t)n_rows * in_dim;
+    const int logical_tier = ds4_tensor_device_idx(out);
+    __nv_bfloat16 *xb = (__nv_bfloat16 *)cuda_tmp_alloc_on(
+        logical_tier, input_elements * sizeof(__nv_bfloat16), "Ergo BF16 matmul activations");
+    if (!xb)
+        return 0;
+    glm53_f32_to_bf16_kernel<<<(unsigned)((input_elements + 255u) / 256u), 256, 0,
+                               cuda_decode_stream()>>>(xb, (const float *)x->ptr, input_elements);
+    if (!cuda_ok(cudaGetLastError(), "Ergo BF16 activation conversion launch"))
+        return 0;
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11000
+    const cublasComputeType_t compute_type = CUBLAS_COMPUTE_32F_PEDANTIC;
+#else
+    const cudaDataType_t compute_type = CUDA_R_32F;
+#endif
+    const cublasStatus_t status = cublasGemmEx(
+        cuda_cublas_for_tier(logical_tier), CUBLAS_OP_T, CUBLAS_OP_N, (int)out_dim, (int)n_rows, (int)in_dim,
+        &alpha, weights, CUDA_R_16BF, (int)in_dim, xb, CUDA_R_16BF, (int)in_dim, &beta, out->ptr,
+        CUDA_R_32F, (int)out_dim, compute_type, CUBLAS_GEMM_DEFAULT);
+    return cublas_ok(status, "Ergo BF16 matmul");
+}
+#endif
+
 int ds4_gpu_ergo_bind_device(int device) {
 #ifdef __OBJC__
     return device == 0;
@@ -26,15 +57,55 @@ int ds4_gpu_ergo_bind_device(int device) {
 #endif
 }
 
-int ds4_gpu_ergo_project(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight, const ds4_gpu_tensor *input,
-                         uint32_t type, uint32_t width, uint32_t rows, uint32_t batch) {
-    if (!width || !rows || !batch || width > UINT32_MAX / 2 || (type != 30 && type != 16 && type != 10) ||
-        (type != 30 && width % 256))
+static inline int ergo_project_validate(const ds4_gpu_tensor *out, const ds4_gpu_tensor *weight,
+                                        const ds4_gpu_tensor *input, uint32_t type, uint32_t width,
+                                        uint32_t rows, uint32_t batch, uint32_t *stride_out) {
+    if (!width || !rows || !batch || width > UINT32_MAX / 2 ||
+        (type != 30 && type != 8 && type != 12 && type != 16 && type != 10) ||
+        (type == 8 && width % 32) || ((type == 10 || type == 12 || type == 16) && width % 256))
         return 0;
-    uint32_t stride = type == 30 ? width * 2 : width / 256 * (type == 16 ? 66 : 84);
+    uint32_t stride = type == 30 ? width * 2
+                    : type == 8  ? (width / 32) * 34
+                    : type == 10 ? (width / 256) * 84
+                    : type == 12 ? (width / 256) * 144
+                                 : (width / 256) * 66;
     if (ds4_gpu_tensor_bytes(weight) < (uint64_t)stride * rows ||
         ds4_gpu_tensor_bytes(input) / sizeof(float) < (uint64_t)width * batch ||
         ds4_gpu_tensor_bytes(out) / sizeof(float) < (uint64_t)rows * batch)
+        return 0;
+    *stride_out = stride;
+    return 1;
+}
+
+#ifndef __OBJC__
+template <bool RELU2>
+static inline int ergo_launch_b1_4r(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight,
+                                    const ds4_gpu_tensor *input, uint32_t type, uint32_t width,
+                                    uint32_t rows, uint32_t stride) {
+    unsigned grid = (unsigned)(((uint64_t)rows + 31u) / 32u);
+    float *y = (float *)out->ptr;
+    const unsigned char *w = (const unsigned char *)weight->ptr;
+    const float *x = (const float *)input->ptr;
+    if (type == 8)
+        kernel_ergo_project_b1_4r<8, RELU2><<<grid, 256>>>(y, w, x, width, rows, stride);
+    else if (type == 10)
+        kernel_ergo_project_b1_4r<10, RELU2><<<grid, 256>>>(y, w, x, width, rows, stride);
+    else if (type == 12)
+        kernel_ergo_project_b1_4r<12, RELU2><<<grid, 256>>>(y, w, x, width, rows, stride);
+    else
+        kernel_ergo_project_b1_4r<16, RELU2><<<grid, 256>>>(y, w, x, width, rows, stride);
+#ifdef __HIPCC__
+    return hipGetLastError() == hipSuccess;
+#else
+    return cudaGetLastError() == cudaSuccess;
+#endif
+}
+#endif
+
+int ds4_gpu_ergo_project(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight, const ds4_gpu_tensor *input,
+                         uint32_t type, uint32_t width, uint32_t rows, uint32_t batch) {
+    uint32_t stride = 0;
+    if (!ergo_project_validate(out, weight, input, type, width, rows, batch, &stride))
         return 0;
 #ifdef __OBJC__
     @autoreleasepool {
@@ -64,27 +135,57 @@ int ds4_gpu_ergo_project(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight, cons
         return ds4_gpu_finish_command_buffer(cb, owned, "Ergo projection");
     }
 #else
+    if (batch == 1 && rows >= 8192 && (rows & 3u) == 0 && (type == 8 || type == 10 || type == 12 || type == 16))
+        return ergo_launch_b1_4r<false>(out, weight, input, type, width, rows, stride);
     if (type != 30 && batch >= 8 && rows % 32 == 0) {
         float *y = (float *)out->ptr;
         const unsigned char *w = (const unsigned char *)weight->ptr;
         const float *x = (const float *)input->ptr;
-        return type == 16 ? ergo_project_tiled<16>(y, w, x, width, rows, batch)
+        return type == 8  ? ergo_project_tiled<8>(y, w, x, width, rows, batch)
+             : type == 12 ? ergo_project_tiled<12>(y, w, x, width, rows, batch)
+             : type == 16 ? ergo_project_tiled<16>(y, w, x, width, rows, batch)
                           : ergo_project_tiled<10>(y, w, x, width, rows, batch);
     }
     if (type == 30 && g_cublas_ready)
+#ifdef __HIPCC__
         return ds4_bf16_matmul_buffer(out, weight->ptr, input, width, rows, batch, rows >= 256 ? 3 : 8);
+#else
+        return ergo_bf16_matmul_cuda(out, weight->ptr, input, width, rows, batch, rows >= 256 ? 3 : 8);
+#endif
 #ifndef __HIPCC__
     if (type != 30 && batch >= 4) {
         unsigned quads = batch / 4;
-        kernel_ergo_project4<<<dim3(((uint64_t)rows + 3) / 4, batch - 3 * quads), 128>>>(
-            (float *)out->ptr, (const unsigned char *)weight->ptr, (const float *)input->ptr, type, width,
-            rows, stride, quads);
+        dim3 grid(((uint64_t)rows + 3) / 4, batch - 3 * quads);
+        float *y = (float *)out->ptr;
+        const unsigned char *w = (const unsigned char *)weight->ptr;
+        const float *x = (const float *)input->ptr;
+        if (type == 8)
+            kernel_ergo_project4_t<8><<<grid, 128>>>(y, w, x, width, rows, stride, quads);
+        else if (type == 10)
+            kernel_ergo_project4_t<10><<<grid, 128>>>(y, w, x, width, rows, stride, quads);
+        else if (type == 12)
+            kernel_ergo_project4_t<12><<<grid, 128>>>(y, w, x, width, rows, stride, quads);
+        else
+            kernel_ergo_project4_t<16><<<grid, 128>>>(y, w, x, width, rows, stride, quads);
         return cudaGetLastError() == cudaSuccess;
     }
 #endif
-    kernel_ergo_project<<<dim3(((uint64_t)rows + 3) / 4, batch), 128>>>(
-        (float *)out->ptr, (const unsigned char *)weight->ptr, (const float *)input->ptr, type, width, rows,
-        stride);
+    {
+        dim3 grid(((uint64_t)rows + 7) / 8, batch);
+        float *y = (float *)out->ptr;
+        const unsigned char *w = (const unsigned char *)weight->ptr;
+        const float *x = (const float *)input->ptr;
+        if (type == 8)
+            kernel_ergo_project_t<8><<<grid, 256>>>(y, w, x, width, rows, stride);
+        else if (type == 10)
+            kernel_ergo_project_t<10><<<grid, 256>>>(y, w, x, width, rows, stride);
+        else if (type == 12)
+            kernel_ergo_project_t<12><<<grid, 256>>>(y, w, x, width, rows, stride);
+        else if (type == 16)
+            kernel_ergo_project_t<16><<<grid, 256>>>(y, w, x, width, rows, stride);
+        else
+            kernel_ergo_project_t<30><<<grid, 256>>>(y, w, x, width, rows, stride);
+    }
 #ifdef __HIPCC__
     return hipGetLastError() == hipSuccess;
 #else
@@ -134,9 +235,52 @@ int ds4_gpu_ergo_rows(const ds4_ergo_args *p, ds4_gpu_tensor *out, ds4_gpu_tenso
         return ds4_gpu_finish_command_buffer(cb, owned, "Ergo layer rows");
     }
 #else
-    kernel_ergo_rows<<<((uint64_t)p->rows + 3) / 4, 128>>>(*p, (float *)out->ptr, (float *)aux->ptr,
-                                                           (const float *)x->ptr, (const float *)w->ptr,
-                                                           (const float *)v->ptr, (const int *)map->ptr);
+#ifndef __HIPCC__
+    if (p->op == ERGO_ATTN && p->rows == p->heads && p->head_dim <= 128) {
+        uint32_t first = p->window && p->pos + 1u > p->window ? p->pos + 1u - p->window : 0u;
+        uint32_t len = p->pos + 1u - first;
+        if (len >= 64u) {
+            unsigned splits = (len + 31u) / 32u;
+            if (splits > 32u)
+                splits = 32u;
+            float *scratch = (float *)cuda_tmp_alloc_on(
+                ds4_tensor_device_idx(out), (uint64_t)p->heads * splits * 132u * sizeof(float),
+                "Ergo attn split scratch");
+            if (!scratch)
+                return 0;
+            uint32_t group = p->heads / p->kv_heads;
+            if (group >= 2u && group <= 16u) {
+                kernel_ergo_attn_split_gqa<<<dim3(p->kv_heads, splits), group * 32u>>>(
+                    *p, scratch, (const float *)aux->ptr, (const float *)x->ptr, splits);
+            } else {
+                kernel_ergo_attn_split<<<dim3(p->heads, splits), 32>>>(
+                    *p, scratch, (const float *)aux->ptr, (const float *)x->ptr, splits);
+            }
+            kernel_ergo_attn_reduce<<<p->heads, 32>>>(*p, (float *)out->ptr, scratch, splits);
+            return cudaGetLastError() == cudaSuccess;
+        }
+    }
+#endif
+    if ((p->op == ERGO_NORM || p->op == ERGO_MIX || p->op == ERGO_ROUTE) && p->rows <= 8u &&
+        (p->dim & 3u) == 0u) {
+        kernel_ergo_rows_reduce_fast<<<p->rows, 512>>>(*p, (float *)out->ptr, (float *)aux->ptr,
+                                                       (const float *)x->ptr, (const float *)w->ptr,
+                                                       (const float *)v->ptr, (const int *)map->ptr);
+    } else if ((p->op == ERGO_RELU2 || p->op == ERGO_GATHER || p->op == ERGO_SUM) && p->rows <= 8u &&
+               (p->dim & 3u) == 0u) {
+        kernel_ergo_rows_elem_fast<<<dim3((p->dim / 4u + 255u) / 256u, p->rows), 256>>>(
+            *p, (float *)out->ptr, (float *)aux->ptr, (const float *)x->ptr, (const float *)w->ptr,
+            (const float *)v->ptr, (const int *)map->ptr);
+    } else if (p->op == ERGO_PREP && p->rows == p->heads + 2u * p->kv_heads &&
+               (p->head_dim & 3u) == 0u) {
+        kernel_ergo_prep_b1_fast<<<p->rows, 32>>>(*p, (float *)out->ptr, (float *)aux->ptr,
+                                                  (const float *)x->ptr, (const float *)w->ptr,
+                                                  (const float *)v->ptr, (const float *)map->ptr);
+    } else {
+        kernel_ergo_rows<<<((uint64_t)p->rows + 3) / 4, 128>>>(*p, (float *)out->ptr, (float *)aux->ptr,
+                                                               (const float *)x->ptr, (const float *)w->ptr,
+                                                               (const float *)v->ptr, (const int *)map->ptr);
+    }
 #ifdef __HIPCC__
     return hipGetLastError() == hipSuccess;
 #else
@@ -144,3 +288,956 @@ int ds4_gpu_ergo_rows(const ds4_ergo_args *p, ds4_gpu_tensor *out, ds4_gpu_tenso
 #endif
 #endif
 }
+
+int ds4_gpu_ergo_project_relu2(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight,
+                               const ds4_gpu_tensor *input, uint32_t type, uint32_t width,
+                               uint32_t rows, uint32_t batch) {
+#ifndef __OBJC__
+    if (batch == 1 && (type == 8 || type == 10 || type == 12 || type == 16)) {
+        uint32_t stride = 0;
+        if (!ergo_project_validate(out, weight, input, type, width, rows, batch, &stride))
+            return 0;
+        if (rows >= 8192 && (rows & 3u) == 0)
+            return ergo_launch_b1_4r<true>(out, weight, input, type, width, rows, stride);
+        dim3 grid(((uint64_t)rows + 7) / 8, 1);
+        float *y = (float *)out->ptr;
+        const unsigned char *w = (const unsigned char *)weight->ptr;
+        const float *x = (const float *)input->ptr;
+        if (type == 8)
+            kernel_ergo_project_t_act<8, true><<<grid, 256>>>(y, w, x, width, rows, stride);
+        else if (type == 10)
+            kernel_ergo_project_t_act<10, true><<<grid, 256>>>(y, w, x, width, rows, stride);
+        else if (type == 12)
+            kernel_ergo_project_t_act<12, true><<<grid, 256>>>(y, w, x, width, rows, stride);
+        else
+            kernel_ergo_project_t_act<16, true><<<grid, 256>>>(y, w, x, width, rows, stride);
+#ifdef __HIPCC__
+        return hipGetLastError() == hipSuccess;
+#else
+        return cudaGetLastError() == cudaSuccess;
+#endif
+    }
+#endif
+    if (!ds4_gpu_ergo_project(out, weight, input, type, width, rows, batch))
+        return 0;
+    ds4_ergo_args args = {};
+    args.op = ERGO_RELU2;
+    args.dim = rows;
+    args.rows = batch;
+    return ds4_gpu_ergo_rows(&args, out, NULL, out, NULL, NULL, NULL);
+}
+
+#ifndef __OBJC__
+template <bool RELU2>
+static inline int ergo_launch_multi_b1(ergo_multi_b1_ptrs ptrs, uint32_t count, uint32_t type,
+                                       uint32_t width, uint32_t rows, uint32_t stride) {
+    if (rows >= 8192 && (rows & 3u) == 0) {
+        dim3 grid((unsigned)(((uint64_t)rows + 31u) / 32u), count);
+        if (type == 8)
+            kernel_ergo_project_multi_b1_4r<8, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+        else if (type == 10)
+            kernel_ergo_project_multi_b1_4r<10, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+        else if (type == 12)
+            kernel_ergo_project_multi_b1_4r<12, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+        else
+            kernel_ergo_project_multi_b1_4r<16, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+    } else {
+        dim3 grid((unsigned)(((uint64_t)rows + 7u) / 8u), count);
+        if (type == 8)
+            kernel_ergo_project_multi_b1_1r<8, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+        else if (type == 10)
+            kernel_ergo_project_multi_b1_1r<10, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+        else if (type == 12)
+            kernel_ergo_project_multi_b1_1r<12, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+        else
+            kernel_ergo_project_multi_b1_1r<16, RELU2><<<grid, 256>>>(ptrs, width, rows, stride);
+    }
+#ifdef __HIPCC__
+    return hipGetLastError() == hipSuccess;
+#else
+    return cudaGetLastError() == cudaSuccess;
+#endif
+}
+#endif
+
+int ds4_gpu_ergo_project_multi_b1(ds4_gpu_tensor *const *outs, const ds4_gpu_tensor *const *weights,
+                                  const ds4_gpu_tensor *const *inputs, uint32_t count,
+                                  uint32_t type, uint32_t width, uint32_t rows, int relu2,
+                                  int shared_input) {
+    if (!outs || !weights || !inputs || !count)
+        return 0;
+#ifndef __OBJC__
+    if (count <= DS4_ERGO_MULTI_MAX && (type == 8 || type == 10 || type == 12 || type == 16)) {
+        ergo_multi_b1_ptrs ptrs = {};
+        uint32_t stride = 0;
+        for (uint32_t i = 0; i < count; i++) {
+            const ds4_gpu_tensor *inp = inputs[shared_input ? 0 : i];
+            if (!outs[i] || !weights[i] || !inp ||
+                !ergo_project_validate(outs[i], weights[i], inp, type, width, rows, 1, &stride))
+                return 0;
+            ptrs.out[i] = (float *)outs[i]->ptr;
+            ptrs.w[i] = (const unsigned char *)weights[i]->ptr;
+            ptrs.x[i] = (const float *)inp->ptr;
+        }
+        return relu2 ? ergo_launch_multi_b1<true>(ptrs, count, type, width, rows, stride)
+                     : ergo_launch_multi_b1<false>(ptrs, count, type, width, rows, stride);
+    }
+#endif
+    for (uint32_t i = 0; i < count; i++) {
+        const ds4_gpu_tensor *inp = inputs[shared_input ? 0 : i];
+        int ok = relu2 ? ds4_gpu_ergo_project_relu2(outs[i], weights[i], inp, type, width, rows, 1)
+                       : ds4_gpu_ergo_project(outs[i], weights[i], inp, type, width, rows, 1);
+        if (!ok)
+            return 0;
+    }
+    return 1;
+}
+
+int ds4_gpu_ergo_mix_norm(ds4_gpu_tensor *state, ds4_gpu_tensor *norm_out, const ds4_gpu_tensor *branch,
+                          const ds4_gpu_tensor *w_post, const ds4_gpu_tensor *w_res,
+                          const ds4_gpu_tensor *w_next_norm, uint32_t dim, uint32_t rows, float eps) {
+    if (!state || !norm_out || !branch || !w_post || !w_res || !w_next_norm || !dim || !rows)
+        return 0;
+#ifndef __OBJC__
+    if (rows <= 8u && (dim & 3u) == 0u && dim <= 8192u) {
+        kernel_ergo_mix_norm_fast<<<rows, 512>>>(
+            (float *)state->ptr, (float *)norm_out->ptr, (const float *)branch->ptr,
+            (const float *)w_post->ptr, (const float *)w_res->ptr,
+            (const float *)w_next_norm->ptr, dim, eps);
+#ifdef __HIPCC__
+        return hipGetLastError() == hipSuccess;
+#else
+        return cudaGetLastError() == cudaSuccess;
+#endif
+    }
+#endif
+    ds4_ergo_args mix = {};
+    mix.op = ERGO_MIX;
+    mix.dim = dim;
+    mix.rows = rows;
+    mix.eps = eps;
+    if (!ds4_gpu_ergo_rows(&mix, state, state, branch, w_post, w_res, NULL))
+        return 0;
+    ds4_ergo_args norm = {};
+    norm.op = ERGO_NORM;
+    norm.dim = dim;
+    norm.rows = rows;
+    norm.eps = eps;
+    return ds4_gpu_ergo_rows(&norm, norm_out, NULL, state, w_next_norm, NULL, NULL);
+}
+
+int ds4_gpu_ergo_route_batch_b1(ds4_gpu_tensor *routes, const ds4_gpu_tensor *w_expn,
+                                const ds4_gpu_tensor *prob, const ds4_gpu_tensor *route_exps,
+                                uint32_t dim, uint32_t used, float eps) {
+    if (!routes || !w_expn || !prob || !route_exps || !dim || !used || (dim & 3u) != 0u)
+        return 0;
+#ifdef __OBJC__
+    (void)eps;
+    return 0;
+#else
+    kernel_ergo_route_batch_b1<<<used, 512>>>(
+        (float *)routes->ptr, (const float *)w_expn->ptr, (const float *)prob->ptr,
+        (const uint32_t *)route_exps->ptr, dim, used, eps);
+#ifdef __HIPCC__
+    return hipGetLastError() == hipSuccess;
+#else
+    return cudaGetLastError() == cudaSuccess;
+#endif
+#endif
+}
+
+int ds4_gpu_ergo_sum_mix_norm_b1(ds4_gpu_tensor *state, ds4_gpu_tensor *norm_out,
+                                 const ds4_gpu_tensor *routes, const ds4_gpu_tensor *shared,
+                                 const ds4_gpu_tensor *w_post, const ds4_gpu_tensor *w_res,
+                                 const ds4_gpu_tensor *w_next_norm, uint32_t dim, uint32_t used,
+                                 float eps) {
+    if (!state || !norm_out || !routes || !shared || !w_post || !w_res || !w_next_norm || !dim)
+        return 0;
+#ifndef __OBJC__
+    if ((dim & 3u) == 0u && dim <= 8192u && used >= 1u && used <= 16u) {
+        kernel_ergo_sum_mix_norm_b1<<<1, 512>>>(
+            (float *)state->ptr, (float *)norm_out->ptr, (const float *)routes->ptr,
+            (const float *)shared->ptr, (const float *)w_post->ptr, (const float *)w_res->ptr,
+            (const float *)w_next_norm->ptr, dim, used, eps);
+#ifdef __HIPCC__
+        return hipGetLastError() == hipSuccess;
+#else
+        return cudaGetLastError() == cudaSuccess;
+#endif
+    }
+#endif
+    (void)used;
+    (void)eps;
+    return 0;
+}
+
+#if !defined(__OBJC__) && !defined(__HIPCC__)
+struct ds4_ergo_uploader {
+    int device;
+    cudaStream_t stream;
+    void *buf[2];
+    uint64_t cap;
+    int pinned[2];
+};
+
+ds4_ergo_uploader *ds4_gpu_ergo_uploader_create(int device, uint64_t staging_bytes) {
+    if (!staging_bytes)
+        return NULL;
+    if (!cuda_ok(cudaSetDevice(device), "Ergo uploader set device"))
+        return NULL;
+    ds4_ergo_uploader *u = (ds4_ergo_uploader *)calloc(1, sizeof(*u));
+    if (!u)
+        return NULL;
+    u->device = device;
+    u->cap = staging_bytes;
+    if (!cuda_ok(cudaStreamCreateWithFlags(&u->stream, cudaStreamNonBlocking), "Ergo uploader stream")) {
+        free(u);
+        return NULL;
+    }
+    for (unsigned i = 0; i < 2; i++) {
+        if (cudaMallocHost(&u->buf[i], (size_t)staging_bytes) == cudaSuccess) {
+            u->pinned[i] = 1;
+        } else {
+            (void)cudaGetLastError();
+            u->buf[i] = NULL;
+            if (posix_memalign(&u->buf[i], 4096, (size_t)staging_bytes) != 0)
+                u->buf[i] = malloc((size_t)staging_bytes);
+            if (!u->buf[i]) {
+                ds4_gpu_ergo_uploader_free(u);
+                return NULL;
+            }
+            u->pinned[i] = 0;
+        }
+    }
+    return u;
+}
+
+void ds4_gpu_ergo_uploader_free(ds4_ergo_uploader *u) {
+    if (!u)
+        return;
+    (void)cudaSetDevice(u->device);
+    (void)cudaStreamDestroy(u->stream);
+    for (unsigned i = 0; i < 2; i++) {
+        if (u->buf[i]) {
+            if (u->pinned[i])
+                (void)cudaFreeHost(u->buf[i]);
+            else
+                free(u->buf[i]);
+        }
+    }
+    free(u);
+}
+
+void *ds4_gpu_ergo_uploader_buf(ds4_ergo_uploader *u) {
+    return u ? u->buf[0] : NULL;
+}
+
+void *ds4_gpu_ergo_uploader_buf_slot(ds4_ergo_uploader *u, unsigned slot) {
+    return (u && slot < 2) ? u->buf[slot] : NULL;
+}
+
+uint64_t ds4_gpu_ergo_uploader_cap(const ds4_ergo_uploader *u) {
+    return u ? u->cap : 0;
+}
+
+int ds4_gpu_ergo_uploader_queue(ds4_ergo_uploader *u, unsigned slot, ds4_gpu_tensor *dst,
+                                uint64_t dst_offset, uint64_t bytes) {
+    if (!u || slot >= 2 || !dst || !u->buf[slot] || !dst->ptr || dst_offset > dst->bytes ||
+        bytes > dst->bytes - dst_offset || bytes > u->cap)
+        return 0;
+    if (bytes == 0)
+        return 1;
+    if (!cuda_ok(cudaSetDevice(u->device), "Ergo uploader queue set device"))
+        return 0;
+    return cuda_ok(cudaMemcpyAsync((char *)dst->ptr + dst_offset, u->buf[slot], (size_t)bytes,
+                                   cudaMemcpyHostToDevice, u->stream),
+                   "Ergo uploader H2D copy");
+}
+
+int ds4_gpu_ergo_uploader_sync(ds4_ergo_uploader *u) {
+    if (!u)
+        return 0;
+    if (!cuda_ok(cudaSetDevice(u->device), "Ergo uploader sync set device"))
+        return 0;
+    return cuda_ok(cudaStreamSynchronize(u->stream), "Ergo uploader stream sync");
+}
+
+int ds4_gpu_ergo_uploader_copy(ds4_ergo_uploader *u, ds4_gpu_tensor *dst, uint64_t dst_offset,
+                               uint64_t bytes) {
+    return ds4_gpu_ergo_uploader_queue(u, 0, dst, dst_offset, bytes) &&
+           ds4_gpu_ergo_uploader_sync(u);
+}
+
+int ds4_gpu_ergo_uploader_copy_from(ds4_ergo_uploader *u, ds4_gpu_tensor *dst, uint64_t dst_offset,
+                                    const void *pinned_src, uint64_t bytes) {
+    if (!u || !dst || !pinned_src || !dst->ptr || dst_offset > dst->bytes ||
+        bytes > dst->bytes - dst_offset)
+        return 0;
+    if (bytes == 0)
+        return 1;
+    if (!cuda_ok(cudaSetDevice(u->device), "Ergo uploader copy_from set device"))
+        return 0;
+    return cuda_ok(cudaMemcpyAsync((char *)dst->ptr + dst_offset, pinned_src, (size_t)bytes,
+                                   cudaMemcpyHostToDevice, u->stream),
+                   "Ergo uploader copy_from H2D") &&
+           cuda_ok(cudaStreamSynchronize(u->stream), "Ergo uploader copy_from sync");
+}
+
+struct ds4_ergo_dma {
+    int device;
+    cudaStream_t stream;
+    cudaEvent_t events[DS4_ERGO_DMA_EVENTS];
+};
+
+ds4_ergo_dma *ds4_gpu_ergo_dma_create(int device) {
+    if (!cuda_ok(cudaSetDevice(device), "Ergo DMA set device"))
+        return NULL;
+    ds4_ergo_dma *d = (ds4_ergo_dma *)calloc(1, sizeof(*d));
+    if (!d)
+        return NULL;
+    d->device = device;
+    if (!cuda_ok(cudaStreamCreateWithFlags(&d->stream, cudaStreamNonBlocking), "Ergo DMA stream")) {
+        free(d);
+        return NULL;
+    }
+    for (unsigned i = 0; i < DS4_ERGO_DMA_EVENTS; i++) {
+        if (!cuda_ok(cudaEventCreateWithFlags(&d->events[i], cudaEventDisableTiming),
+                     "Ergo DMA event")) {
+            for (unsigned j = 0; j < i; j++)
+                (void)cudaEventDestroy(d->events[j]);
+            (void)cudaStreamDestroy(d->stream);
+            free(d);
+            return NULL;
+        }
+    }
+    return d;
+}
+
+void ds4_gpu_ergo_dma_free(ds4_ergo_dma *dma) {
+    if (!dma)
+        return;
+    (void)cudaSetDevice(dma->device);
+    for (unsigned i = 0; i < DS4_ERGO_DMA_EVENTS; i++) {
+        if (dma->events[i])
+            (void)cudaEventDestroy(dma->events[i]);
+    }
+    if (dma->stream)
+        (void)cudaStreamDestroy(dma->stream);
+    free(dma);
+}
+
+int ds4_gpu_ergo_dma_enqueue_pair(ds4_ergo_dma *dma, uint32_t event_idx,
+                                  ds4_gpu_tensor *up_dst, const void *up_src, uint64_t up_bytes,
+                                  ds4_gpu_tensor *down_dst, const void *down_src, uint64_t down_bytes) {
+    if (!dma || event_idx >= DS4_ERGO_DMA_EVENTS)
+        return 0;
+    if (up_bytes > 0 && (!up_dst || !up_dst->ptr || !up_src || up_bytes > up_dst->bytes))
+        return 0;
+    if (down_bytes > 0 && (!down_dst || !down_dst->ptr || !down_src || down_bytes > down_dst->bytes))
+        return 0;
+    if (!cuda_ok(cudaSetDevice(dma->device), "Ergo DMA enqueue set device"))
+        return 0;
+    if (up_bytes > 0 &&
+        !cuda_ok(cudaMemcpyAsync(up_dst->ptr, up_src, (size_t)up_bytes, cudaMemcpyHostToDevice,
+                                 dma->stream),
+                 "Ergo DMA H2D up"))
+        return 0;
+    if (down_bytes > 0 &&
+        !cuda_ok(cudaMemcpyAsync(down_dst->ptr, down_src, (size_t)down_bytes, cudaMemcpyHostToDevice,
+                                 dma->stream),
+                 "Ergo DMA H2D down"))
+        return 0;
+    return cuda_ok(cudaEventRecord(dma->events[event_idx], dma->stream), "Ergo DMA event record");
+}
+
+int ds4_gpu_ergo_dma_wait_event(ds4_ergo_dma *dma, uint32_t event_idx) {
+    if (!dma || event_idx >= DS4_ERGO_DMA_EVENTS)
+        return 0;
+    if (!cuda_ok(cudaSetDevice(dma->device), "Ergo DMA wait set device"))
+        return 0;
+    return cuda_ok(cudaStreamWaitEvent(0, dma->events[event_idx], 0), "Ergo DMA stream wait event");
+}
+
+int ds4_gpu_ergo_dma_sync(ds4_ergo_dma *dma) {
+    if (!dma)
+        return 0;
+    if (!cuda_ok(cudaSetDevice(dma->device), "Ergo DMA sync set device"))
+        return 0;
+    return cuda_ok(cudaStreamSynchronize(dma->stream), "Ergo DMA stream sync");
+}
+
+int ds4_gpu_ergo_dma_copy_d2d_pair(ds4_gpu_tensor *up_dst, const ds4_gpu_tensor *up_src, uint64_t up_bytes,
+                                   ds4_gpu_tensor *down_dst, const ds4_gpu_tensor *down_src, uint64_t down_bytes) {
+    if (up_bytes > 0 && (!up_dst || !up_dst->ptr || !up_src || !up_src->ptr ||
+                         up_bytes > up_dst->bytes || up_bytes > up_src->bytes))
+        return 0;
+    if (down_bytes > 0 && (!down_dst || !down_dst->ptr || !down_src || !down_src->ptr ||
+                           down_bytes > down_dst->bytes || down_bytes > down_src->bytes))
+        return 0;
+    if (up_bytes == 0 && down_bytes == 0)
+        return 1;
+    int d = up_bytes > 0 ? ds4_tensor_device_idx(up_dst) : ds4_tensor_device_idx(down_dst);
+    if (d < 0 || d >= DS4_MAX_GPUS)
+        return 0;
+    if (up_bytes > 0 && (ds4_tensor_device_idx(up_dst) != d || ds4_tensor_device_idx(up_src) != d))
+        return 0;
+    if (down_bytes > 0 && (ds4_tensor_device_idx(down_dst) != d || ds4_tensor_device_idx(down_src) != d))
+        return 0;
+    int ok = 1;
+    WITH_DEVICE(g_gpu[d].device_id) {
+        if (up_bytes > 0 &&
+            !cuda_ok(cudaMemcpyAsync(up_dst->ptr, up_src->ptr, (size_t)up_bytes,
+                                     cudaMemcpyDeviceToDevice, 0),
+                     "Ergo DMA D2D up"))
+            ok = 0;
+        if (ok && down_bytes > 0 &&
+            !cuda_ok(cudaMemcpyAsync(down_dst->ptr, down_src->ptr, (size_t)down_bytes,
+                                     cudaMemcpyDeviceToDevice, 0),
+                     "Ergo DMA D2D down"))
+            ok = 0;
+    }
+    return ok;
+}
+
+void *ds4_gpu_ergo_host_alloc(uint64_t bytes) {
+    void *p = NULL;
+    size_t sz = bytes ? (size_t)bytes : 1u;
+    if (cudaHostAlloc(&p, sz, cudaHostAllocDefault) == cudaSuccess) {
+        memset(p, 0, sz);
+        return p;
+    }
+    (void)cudaGetLastError();
+    return NULL;
+}
+
+void *ds4_gpu_ergo_host_alloc_raw(uint64_t bytes) {
+    void *p = NULL;
+    size_t sz = bytes ? (size_t)bytes : 1u;
+    if (cudaMallocHost(&p, sz) == cudaSuccess)
+        return p;
+    (void)cudaGetLastError();
+    return NULL;
+}
+
+void ds4_gpu_ergo_host_free(void *ptr) {
+    if (ptr)
+        (void)cudaFreeHost(ptr);
+}
+
+int ds4_gpu_ergo_tensor_write_async(ds4_gpu_tensor *dst, uint64_t offset,
+                                    const void *src, uint64_t bytes) {
+    if (!dst || !src || offset > dst->bytes || bytes > dst->bytes - offset)
+        return 0;
+    if (bytes == 0)
+        return 1;
+    int d = ds4_tensor_device_idx(dst);
+    int ok = 0;
+    WITH_DEVICE(g_gpu[d].device_id) {
+        ok = cuda_ok(cudaMemcpyAsync((char *)dst->ptr + offset, src, (size_t)bytes,
+                                   cudaMemcpyHostToDevice, 0),
+                     "Ergo async tensor write");
+    }
+    return ok;
+}
+
+static cudaStream_t g_ergo_d2h_stream[DS4_MAX_GPUS];
+static cudaEvent_t  g_ergo_d2h_event[DS4_MAX_GPUS];
+static int          g_ergo_d2h_ready[DS4_MAX_GPUS];
+static int          g_ergo_d2h_last_tier = -1;
+
+static int ergo_ensure_d2h_ready(int d) {
+    if (!g_ergo_d2h_ready[d]) {
+        if (cuda_ok(cudaStreamCreateWithFlags(&g_ergo_d2h_stream[d], cudaStreamNonBlocking),
+                    "Ergo D2H stream")) {
+            if (cuda_ok(cudaEventCreateWithFlags(&g_ergo_d2h_event[d], cudaEventDisableTiming),
+                        "Ergo D2H event")) {
+                g_ergo_d2h_ready[d] = 1;
+            } else {
+                (void)cudaStreamDestroy(g_ergo_d2h_stream[d]);
+                g_ergo_d2h_stream[d] = NULL;
+            }
+        }
+    }
+    return g_ergo_d2h_ready[d];
+}
+
+int ds4_gpu_ergo_read_async(const ds4_gpu_tensor *src, uint64_t offset, void *dst, uint64_t bytes) {
+    if (!src || (!dst && bytes != 0) || offset > src->bytes || bytes > src->bytes - offset)
+        return 0;
+    if (bytes == 0)
+        return 1;
+    int d = ds4_tensor_device_idx(src);
+    if (d < 0 || d >= DS4_MAX_GPUS)
+        return 0;
+    int ok = 0;
+    WITH_DEVICE(g_gpu[d].device_id) {
+        if (ergo_ensure_d2h_ready(d) &&
+            cuda_ok(cudaEventRecord(g_ergo_d2h_event[d], 0), "Ergo D2H event record") &&
+            cuda_ok(cudaStreamWaitEvent(g_ergo_d2h_stream[d], g_ergo_d2h_event[d], 0),
+                    "Ergo D2H stream wait") &&
+            cuda_ok(cudaMemcpyAsync(dst, (const char *)src->ptr + offset, (size_t)bytes,
+                                    cudaMemcpyDeviceToHost, g_ergo_d2h_stream[d]),
+                    "Ergo D2H async read")) {
+            g_ergo_d2h_last_tier = d;
+            ok = 1;
+        }
+    }
+    return ok;
+}
+
+int ds4_gpu_ergo_read_async2(const ds4_gpu_tensor *src1, uint64_t off1, void *dst1, uint64_t bytes1,
+                             const ds4_gpu_tensor *src2, uint64_t off2, void *dst2, uint64_t bytes2) {
+    if (!src1 || (!dst1 && bytes1 != 0) || off1 > src1->bytes || bytes1 > src1->bytes - off1)
+        return 0;
+    if (bytes2 > 0 && (!src2 || !dst2 || off2 > src2->bytes || bytes2 > src2->bytes - off2))
+        return 0;
+    if (bytes1 == 0 && bytes2 == 0)
+        return 1;
+    int d = ds4_tensor_device_idx(bytes1 > 0 ? src1 : src2);
+    if (d < 0 || d >= DS4_MAX_GPUS)
+        return 0;
+    if (bytes1 > 0 && bytes2 > 0 && ds4_tensor_device_idx(src2) != d)
+        return 0;
+    int ok = 0;
+    WITH_DEVICE(g_gpu[d].device_id) {
+        if (ergo_ensure_d2h_ready(d) &&
+            cuda_ok(cudaEventRecord(g_ergo_d2h_event[d], 0), "Ergo D2H event record") &&
+            cuda_ok(cudaStreamWaitEvent(g_ergo_d2h_stream[d], g_ergo_d2h_event[d], 0),
+                    "Ergo D2H stream wait") &&
+            (bytes1 == 0 ||
+             cuda_ok(cudaMemcpyAsync(dst1, (const char *)src1->ptr + off1, (size_t)bytes1,
+                                     cudaMemcpyDeviceToHost, g_ergo_d2h_stream[d]),
+                     "Ergo D2H async read 1")) &&
+            (!(src2 && dst2 && bytes2 > 0) ||
+             cuda_ok(cudaMemcpyAsync(dst2, (const char *)src2->ptr + off2, (size_t)bytes2,
+                                     cudaMemcpyDeviceToHost, g_ergo_d2h_stream[d]),
+                     "Ergo D2H async read 2"))) {
+            g_ergo_d2h_last_tier = d;
+            ok = 1;
+        }
+    }
+    return ok;
+}
+
+int ds4_gpu_ergo_read_sync(void) {
+    int d = g_ergo_d2h_last_tier;
+    if (d < 0 || d >= DS4_MAX_GPUS || !g_ergo_d2h_ready[d])
+        return 1;
+    int ok = 0;
+    WITH_DEVICE(g_gpu[d].device_id) {
+        ok = cuda_ok(cudaStreamSynchronize(g_ergo_d2h_stream[d]), "Ergo D2H stream sync");
+    }
+    return ok;
+}
+#elif defined(__HIPCC__)
+struct ds4_ergo_uploader {
+    int device;
+    hipStream_t stream;
+    void *buf[2];
+    uint64_t cap;
+    int pinned[2];
+};
+
+ds4_ergo_uploader *ds4_gpu_ergo_uploader_create(int device, uint64_t staging_bytes) {
+    if (!staging_bytes)
+        return NULL;
+    if (hipSetDevice(device) != hipSuccess)
+        return NULL;
+    ds4_ergo_uploader *u = (ds4_ergo_uploader *)calloc(1, sizeof(*u));
+    if (!u)
+        return NULL;
+    u->device = device;
+    u->cap = staging_bytes;
+    if (hipStreamCreateWithFlags(&u->stream, hipStreamNonBlocking) != hipSuccess) {
+        free(u);
+        return NULL;
+    }
+    for (unsigned i = 0; i < 2; i++) {
+        if (hipHostMalloc(&u->buf[i], (size_t)staging_bytes, 0) == hipSuccess) {
+            u->pinned[i] = 1;
+        } else {
+            (void)hipGetLastError();
+            u->buf[i] = malloc((size_t)staging_bytes);
+            if (!u->buf[i]) {
+                ds4_gpu_ergo_uploader_free(u);
+                return NULL;
+            }
+            u->pinned[i] = 0;
+        }
+    }
+    return u;
+}
+
+void ds4_gpu_ergo_uploader_free(ds4_ergo_uploader *u) {
+    if (!u)
+        return;
+    (void)hipSetDevice(u->device);
+    (void)hipStreamDestroy(u->stream);
+    for (unsigned i = 0; i < 2; i++) {
+        if (u->buf[i]) {
+            if (u->pinned[i])
+                (void)hipFreeHost(u->buf[i]);
+            else
+                free(u->buf[i]);
+        }
+    }
+    free(u);
+}
+
+void *ds4_gpu_ergo_uploader_buf(ds4_ergo_uploader *u) {
+    return u ? u->buf[0] : NULL;
+}
+
+void *ds4_gpu_ergo_uploader_buf_slot(ds4_ergo_uploader *u, unsigned slot) {
+    return (u && slot < 2) ? u->buf[slot] : NULL;
+}
+
+uint64_t ds4_gpu_ergo_uploader_cap(const ds4_ergo_uploader *u) {
+    return u ? u->cap : 0;
+}
+
+int ds4_gpu_ergo_uploader_queue(ds4_ergo_uploader *u, unsigned slot, ds4_gpu_tensor *dst,
+                                uint64_t dst_offset, uint64_t bytes) {
+    if (!u || slot >= 2 || !dst || !u->buf[slot] || !dst->ptr || dst_offset > dst->bytes ||
+        bytes > dst->bytes - dst_offset || bytes > u->cap)
+        return 0;
+    if (bytes == 0)
+        return 1;
+    if (hipSetDevice(u->device) != hipSuccess)
+        return 0;
+    return hipMemcpyAsync((char *)dst->ptr + dst_offset, u->buf[slot], (size_t)bytes,
+                          hipMemcpyHostToDevice, u->stream) == hipSuccess;
+}
+
+int ds4_gpu_ergo_uploader_sync(ds4_ergo_uploader *u) {
+    if (!u)
+        return 0;
+    if (hipSetDevice(u->device) != hipSuccess)
+        return 0;
+    return hipStreamSynchronize(u->stream) == hipSuccess;
+}
+
+int ds4_gpu_ergo_uploader_copy(ds4_ergo_uploader *u, ds4_gpu_tensor *dst, uint64_t dst_offset,
+                               uint64_t bytes) {
+    return ds4_gpu_ergo_uploader_queue(u, 0, dst, dst_offset, bytes) &&
+           ds4_gpu_ergo_uploader_sync(u);
+}
+
+int ds4_gpu_ergo_uploader_copy_from(ds4_ergo_uploader *u, ds4_gpu_tensor *dst, uint64_t dst_offset,
+                                    const void *pinned_src, uint64_t bytes) {
+    if (!u || !dst || !pinned_src || !dst->ptr || dst_offset > dst->bytes ||
+        bytes > dst->bytes - dst_offset)
+        return 0;
+    if (bytes == 0)
+        return 1;
+    if (hipSetDevice(u->device) != hipSuccess)
+        return 0;
+    if (hipMemcpyAsync((char *)dst->ptr + dst_offset, pinned_src, (size_t)bytes,
+                       hipMemcpyHostToDevice, u->stream) != hipSuccess)
+        return 0;
+    return hipStreamSynchronize(u->stream) == hipSuccess;
+}
+
+struct ds4_ergo_dma {
+    int device;
+    hipStream_t stream;
+    hipEvent_t events[DS4_ERGO_DMA_EVENTS];
+};
+
+ds4_ergo_dma *ds4_gpu_ergo_dma_create(int device) {
+    if (hipSetDevice(device) != hipSuccess)
+        return NULL;
+    ds4_ergo_dma *d = (ds4_ergo_dma *)calloc(1, sizeof(*d));
+    if (!d)
+        return NULL;
+    d->device = device;
+    if (hipStreamCreateWithFlags(&d->stream, hipStreamNonBlocking) != hipSuccess) {
+        free(d);
+        return NULL;
+    }
+    for (unsigned i = 0; i < DS4_ERGO_DMA_EVENTS; i++) {
+        if (hipEventCreateWithFlags(&d->events[i], hipEventDisableTiming) != hipSuccess) {
+            for (unsigned j = 0; j < i; j++)
+                (void)hipEventDestroy(d->events[j]);
+            (void)hipStreamDestroy(d->stream);
+            free(d);
+            return NULL;
+        }
+    }
+    return d;
+}
+
+void ds4_gpu_ergo_dma_free(ds4_ergo_dma *dma) {
+    if (!dma)
+        return;
+    (void)hipSetDevice(dma->device);
+    for (unsigned i = 0; i < DS4_ERGO_DMA_EVENTS; i++) {
+        if (dma->events[i])
+            (void)hipEventDestroy(dma->events[i]);
+    }
+    if (dma->stream)
+        (void)hipStreamDestroy(dma->stream);
+    free(dma);
+}
+
+int ds4_gpu_ergo_dma_enqueue_pair(ds4_ergo_dma *dma, uint32_t event_idx,
+                                  ds4_gpu_tensor *up_dst, const void *up_src, uint64_t up_bytes,
+                                  ds4_gpu_tensor *down_dst, const void *down_src, uint64_t down_bytes) {
+    if (!dma || event_idx >= DS4_ERGO_DMA_EVENTS)
+        return 0;
+    if (up_bytes > 0 && (!up_dst || !up_dst->ptr || !up_src || up_bytes > up_dst->bytes))
+        return 0;
+    if (down_bytes > 0 && (!down_dst || !down_dst->ptr || !down_src || down_bytes > down_dst->bytes))
+        return 0;
+    if (hipSetDevice(dma->device) != hipSuccess)
+        return 0;
+    if (up_bytes > 0 &&
+        hipMemcpyAsync(up_dst->ptr, up_src, (size_t)up_bytes, hipMemcpyHostToDevice,
+                       dma->stream) != hipSuccess)
+        return 0;
+    if (down_bytes > 0 &&
+        hipMemcpyAsync(down_dst->ptr, down_src, (size_t)down_bytes, hipMemcpyHostToDevice,
+                       dma->stream) != hipSuccess)
+        return 0;
+    return hipEventRecord(dma->events[event_idx], dma->stream) == hipSuccess;
+}
+
+int ds4_gpu_ergo_dma_wait_event(ds4_ergo_dma *dma, uint32_t event_idx) {
+    if (!dma || event_idx >= DS4_ERGO_DMA_EVENTS)
+        return 0;
+    if (hipSetDevice(dma->device) != hipSuccess)
+        return 0;
+    return hipStreamWaitEvent(0, dma->events[event_idx], 0) == hipSuccess;
+}
+
+int ds4_gpu_ergo_dma_sync(ds4_ergo_dma *dma) {
+    if (!dma)
+        return 0;
+    if (hipSetDevice(dma->device) != hipSuccess)
+        return 0;
+    return hipStreamSynchronize(dma->stream) == hipSuccess;
+}
+
+int ds4_gpu_ergo_dma_copy_d2d_pair(ds4_gpu_tensor *up_dst, const ds4_gpu_tensor *up_src, uint64_t up_bytes,
+                                   ds4_gpu_tensor *down_dst, const ds4_gpu_tensor *down_src, uint64_t down_bytes) {
+    if (up_bytes > 0 && (!up_dst || !up_dst->ptr || !up_src || !up_src->ptr ||
+                         up_bytes > up_dst->bytes || up_bytes > up_src->bytes))
+        return 0;
+    if (down_bytes > 0 && (!down_dst || !down_dst->ptr || !down_src || !down_src->ptr ||
+                           down_bytes > down_dst->bytes || down_bytes > down_src->bytes))
+        return 0;
+    if (up_bytes == 0 && down_bytes == 0)
+        return 1;
+    if (up_bytes > 0 &&
+        hipMemcpyAsync(up_dst->ptr, up_src->ptr, (size_t)up_bytes, hipMemcpyDeviceToDevice, 0) != hipSuccess)
+        return 0;
+    if (down_bytes > 0 &&
+        hipMemcpyAsync(down_dst->ptr, down_src->ptr, (size_t)down_bytes, hipMemcpyDeviceToDevice, 0) != hipSuccess)
+        return 0;
+    return 1;
+}
+
+void *ds4_gpu_ergo_host_alloc(uint64_t bytes) {
+    void *p = NULL;
+    size_t sz = bytes ? (size_t)bytes : 1u;
+    if (hipHostMalloc(&p, sz, 0) == hipSuccess) {
+        memset(p, 0, sz);
+        return p;
+    }
+    (void)hipGetLastError();
+    return NULL;
+}
+
+void *ds4_gpu_ergo_host_alloc_raw(uint64_t bytes) {
+    void *p = NULL;
+    size_t sz = bytes ? (size_t)bytes : 1u;
+    if (hipHostMalloc(&p, sz, 0) == hipSuccess)
+        return p;
+    (void)hipGetLastError();
+    return NULL;
+}
+
+void ds4_gpu_ergo_host_free(void *ptr) {
+    if (ptr)
+        (void)hipFreeHost(ptr);
+}
+
+int ds4_gpu_ergo_tensor_write_async(ds4_gpu_tensor *dst, uint64_t offset,
+                                    const void *src, uint64_t bytes) {
+    return ds4_gpu_tensor_write(dst, offset, src, bytes);
+}
+
+int ds4_gpu_ergo_read_async(const ds4_gpu_tensor *src, uint64_t offset, void *dst, uint64_t bytes) {
+    return ds4_gpu_tensor_read(src, offset, dst, bytes);
+}
+
+int ds4_gpu_ergo_read_async2(const ds4_gpu_tensor *src1, uint64_t off1, void *dst1, uint64_t bytes1,
+                             const ds4_gpu_tensor *src2, uint64_t off2, void *dst2, uint64_t bytes2) {
+    if (bytes2 > 0 && (!src2 || !dst2))
+        return 0;
+    if (!ds4_gpu_tensor_read(src1, off1, dst1, bytes1))
+        return 0;
+    if (src2 && dst2 && bytes2 > 0)
+        return ds4_gpu_tensor_read(src2, off2, dst2, bytes2);
+    return 1;
+}
+
+int ds4_gpu_ergo_read_sync(void) {
+    return 1;
+}
+#else
+struct ds4_ergo_uploader {
+    void *buf[2];
+    uint64_t cap;
+};
+
+ds4_ergo_uploader *ds4_gpu_ergo_uploader_create(int device, uint64_t staging_bytes) {
+    (void)device;
+    if (!staging_bytes)
+        return NULL;
+    ds4_ergo_uploader *u = (ds4_ergo_uploader *)calloc(1, sizeof(*u));
+    if (!u)
+        return NULL;
+    for (unsigned i = 0; i < 2; i++) {
+        u->buf[i] = malloc((size_t)staging_bytes);
+        if (!u->buf[i]) {
+            ds4_gpu_ergo_uploader_free(u);
+            return NULL;
+        }
+    }
+    u->cap = staging_bytes;
+    return u;
+}
+
+void ds4_gpu_ergo_uploader_free(ds4_ergo_uploader *u) {
+    if (!u)
+        return;
+    free(u->buf[0]);
+    free(u->buf[1]);
+    free(u);
+}
+
+void *ds4_gpu_ergo_uploader_buf(ds4_ergo_uploader *u) {
+    return u ? u->buf[0] : NULL;
+}
+
+void *ds4_gpu_ergo_uploader_buf_slot(ds4_ergo_uploader *u, unsigned slot) {
+    return (u && slot < 2) ? u->buf[slot] : NULL;
+}
+
+uint64_t ds4_gpu_ergo_uploader_cap(const ds4_ergo_uploader *u) {
+    return u ? u->cap : 0;
+}
+
+int ds4_gpu_ergo_uploader_queue(ds4_ergo_uploader *u, unsigned slot, ds4_gpu_tensor *dst,
+                                uint64_t dst_offset, uint64_t bytes) {
+    if (!u || slot >= 2 || !dst || !u->buf[slot] || dst_offset > ds4_gpu_tensor_bytes(dst) ||
+        bytes > ds4_gpu_tensor_bytes(dst) - dst_offset || bytes > u->cap)
+        return 0;
+    if (bytes == 0)
+        return 1;
+    return ds4_gpu_tensor_write(dst, dst_offset, u->buf[slot], bytes);
+}
+
+int ds4_gpu_ergo_uploader_sync(ds4_ergo_uploader *u) {
+    return u != NULL;
+}
+
+int ds4_gpu_ergo_uploader_copy(ds4_ergo_uploader *u, ds4_gpu_tensor *dst, uint64_t dst_offset,
+                               uint64_t bytes) {
+    return ds4_gpu_ergo_uploader_queue(u, 0, dst, dst_offset, bytes) &&
+           ds4_gpu_ergo_uploader_sync(u);
+}
+
+int ds4_gpu_ergo_uploader_copy_from(ds4_ergo_uploader *u, ds4_gpu_tensor *dst, uint64_t dst_offset,
+                                    const void *pinned_src, uint64_t bytes) {
+    (void)u;
+    (void)dst;
+    (void)dst_offset;
+    (void)pinned_src;
+    (void)bytes;
+    return 0;
+}
+
+ds4_ergo_dma *ds4_gpu_ergo_dma_create(int device) {
+    (void)device;
+    return NULL;
+}
+
+void ds4_gpu_ergo_dma_free(ds4_ergo_dma *dma) {
+    (void)dma;
+}
+
+int ds4_gpu_ergo_dma_enqueue_pair(ds4_ergo_dma *dma, uint32_t event_idx,
+                                  ds4_gpu_tensor *up_dst, const void *up_src, uint64_t up_bytes,
+                                  ds4_gpu_tensor *down_dst, const void *down_src, uint64_t down_bytes) {
+    (void)dma;
+    (void)event_idx;
+    (void)up_dst;
+    (void)up_src;
+    (void)up_bytes;
+    (void)down_dst;
+    (void)down_src;
+    (void)down_bytes;
+    return 0;
+}
+
+int ds4_gpu_ergo_dma_wait_event(ds4_ergo_dma *dma, uint32_t event_idx) {
+    (void)dma;
+    (void)event_idx;
+    return 0;
+}
+
+int ds4_gpu_ergo_dma_sync(ds4_ergo_dma *dma) {
+    (void)dma;
+    return 0;
+}
+
+void *ds4_gpu_ergo_host_alloc(uint64_t bytes) {
+    return calloc(1, bytes ? (size_t)bytes : 1u);
+}
+
+void *ds4_gpu_ergo_host_alloc_raw(uint64_t bytes) {
+    (void)bytes;
+    return NULL;
+}
+
+void ds4_gpu_ergo_host_free(void *ptr) {
+    free(ptr);
+}
+
+int ds4_gpu_ergo_tensor_write_async(ds4_gpu_tensor *dst, uint64_t offset,
+                                    const void *src, uint64_t bytes) {
+    return ds4_gpu_tensor_write(dst, offset, src, bytes);
+}
+
+int ds4_gpu_ergo_read_async(const ds4_gpu_tensor *src, uint64_t offset, void *dst, uint64_t bytes) {
+    return ds4_gpu_tensor_read(src, offset, dst, bytes);
+}
+
+int ds4_gpu_ergo_read_async2(const ds4_gpu_tensor *src1, uint64_t off1, void *dst1, uint64_t bytes1,
+                             const ds4_gpu_tensor *src2, uint64_t off2, void *dst2, uint64_t bytes2) {
+    if (bytes2 > 0 && (!src2 || !dst2))
+        return 0;
+    if (!ds4_gpu_tensor_read(src1, off1, dst1, bytes1))
+        return 0;
+    if (src2 && dst2 && bytes2 > 0)
+        return ds4_gpu_tensor_read(src2, off2, dst2, bytes2);
+    return 1;
+}
+
+int ds4_gpu_ergo_dma_copy_d2d_pair(ds4_gpu_tensor *up_dst, const ds4_gpu_tensor *up_src, uint64_t up_bytes,
+                                   ds4_gpu_tensor *down_dst, const ds4_gpu_tensor *down_src, uint64_t down_bytes) {
+    (void)up_dst;
+    (void)up_src;
+    (void)up_bytes;
+    (void)down_dst;
+    (void)down_src;
+    (void)down_bytes;
+    return 0;
+}
+
+int ds4_gpu_ergo_read_sync(void) {
+    return 1;
+}
+#endif
