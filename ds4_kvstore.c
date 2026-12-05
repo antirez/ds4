@@ -12,6 +12,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -1195,6 +1196,13 @@ bool ds4_kvstore_maybe_store_continued(ds4_kvstore *kc,
 
 int ds4_kvstore_find_text_prefix(ds4_kvstore *kc, const char *prompt_text,
                                  int model_id, int quant_bits, int ctx_size) {
+    return ds4_kvstore_find_text_prefix_below(kc, prompt_text, model_id, quant_bits,
+                                              ctx_size, UINT64_MAX, INT_MAX);
+}
+
+int ds4_kvstore_find_text_prefix_below(ds4_kvstore *kc, const char *prompt_text,
+                                       int model_id, int quant_bits, int ctx_size,
+                                       uint64_t below_text_bytes, int max_tokens) {
     if (!prompt_text) return -1;
     const size_t prompt_bytes = strlen(prompt_text);
     kv_cache_refresh(kc);
@@ -1202,6 +1210,8 @@ int ds4_kvstore_find_text_prefix(ds4_kvstore *kc, const char *prompt_text,
     for (int i = 0; i < kc->len; i++) {
         ds4_kvstore_entry *e = &kc->entry[i];
         if (e->text_bytes > prompt_bytes || e->text_bytes > SIZE_MAX) continue;
+        if (e->text_bytes >= below_text_bytes) continue;
+        if (e->tokens > (uint32_t)max_tokens) continue;
         if ((int)e->tokens < kc->opt.min_tokens) continue;
         if (e->model_id != (uint8_t)model_id) continue;
         if ((uint32_t)ctx_size < e->ctx_size) continue;
@@ -1226,6 +1236,21 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
                               ds4_kvstore_load_result *result,
                               const ds4_kvstore_trailer_hooks *hooks,
                               bool responses_protocol) {
+    return ds4_kvstore_try_load_text_below(kc, engine, session, prompt_text,
+                                           effective_prompt, result, hooks,
+                                           responses_protocol, UINT64_MAX, INT_MAX);
+}
+
+int ds4_kvstore_try_load_text_below(ds4_kvstore *kc,
+                                    ds4_engine *engine,
+                                    ds4_session *session,
+                                    const char *prompt_text,
+                                    ds4_tokens *effective_prompt,
+                                    ds4_kvstore_load_result *result,
+                                    const ds4_kvstore_trailer_hooks *hooks,
+                                    bool responses_protocol,
+                                    uint64_t below_text_bytes,
+                                    int max_tokens) {
     if (result) memset(result, 0, sizeof(*result));
     if (effective_prompt) effective_prompt->len = 0;
     if (!kc->enabled || !prompt_text) return 0;
@@ -1233,8 +1258,9 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
     if (!ds4_kvstore_quant_bits_supported(quant_bits)) return 0;
     const int model_id = ds4_engine_model_id(engine);
     const size_t prompt_bytes = strlen(prompt_text);
-    int idx = ds4_kvstore_find_text_prefix(kc, prompt_text, model_id, quant_bits,
-                                           ds4_session_ctx(session));
+    int idx = ds4_kvstore_find_text_prefix_below(kc, prompt_text, model_id, quant_bits,
+                                                 ds4_session_ctx(session),
+                                                 below_text_bytes, max_tokens);
     if (idx < 0) return 0;
 
     ds4_kvstore_entry e = kc->entry[idx];
