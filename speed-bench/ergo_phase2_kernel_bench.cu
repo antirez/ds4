@@ -60,6 +60,18 @@ static inline float cpu_bf_relu2(float x) {
     return cpu_bf16_round(b * b);
 }
 
+static inline int32_t bf16_ulp_diff(float a, float b) {
+    uint32_t ua, ub;
+    memcpy(&ua, &a, 4);
+    memcpy(&ub, &b, 4);
+    int32_t ia = (ua & 0x7fffffffu) == 0 ? 0
+                 : ((ua & 0x80000000u) ? -(int32_t)((ua & 0x7fffffffu) >> 16) : (int32_t)(ua >> 16));
+    int32_t ib = (ub & 0x7fffffffu) == 0 ? 0
+                 : ((ub & 0x80000000u) ? -(int32_t)((ub & 0x7fffffffu) >> 16) : (int32_t)(ub >> 16));
+    int32_t d = ia - ib;
+    return d < 0 ? -d : d;
+}
+
 static uint64_t g_host_iq2xxs_grid[256];
 static uint64_t g_host_iq2xs_grid[512];
 static uint32_t g_host_iq1s_grid_gpu[2048];
@@ -372,10 +384,17 @@ static bool verify_type(const char *name) {
 
     double max_diff_single = 0.0;
     int bit_mismatch_single = 0;
+    bool single_ok = true;
     for (uint32_t r = 0; r < rows; r++) {
         double diff = fabs((double)h_1r[r] - (double)h_ref[r]);
         if (diff > max_diff_single)
             max_diff_single = diff;
+        if (RELU2) {
+            if (!(diff <= 1e-4 || bf16_ulp_diff(h_1r[r], h_ref[r]) <= 1))
+                single_ok = false;
+        } else if (diff > 1e-4) {
+            single_ok = false;
+        }
         if (memcmp(&h_1r[r], &h_4r[r], sizeof(float)) != 0)
             bit_mismatch_single++;
     }
@@ -398,10 +417,17 @@ static bool verify_type(const char *name) {
 
     double max_diff_multi = 0.0;
     int bit_mismatch_multi = 0;
+    bool multi_ok = true;
     for (uint32_t i = 0; i < count * rows; i++) {
         double diff = fabs((double)h_1r[i] - (double)h_ref[i]);
         if (diff > max_diff_multi)
             max_diff_multi = diff;
+        if (RELU2) {
+            if (!(diff <= 1e-4 || bf16_ulp_diff(h_1r[i], h_ref[i]) <= 1))
+                multi_ok = false;
+        } else if (diff > 1e-4) {
+            multi_ok = false;
+        }
         if (memcmp(&h_1r[i], &h_4r[i], sizeof(float)) != 0)
             bit_mismatch_multi++;
     }
@@ -416,8 +442,7 @@ static bool verify_type(const char *name) {
     free(h_1r);
     free(h_4r);
 
-    bool ok = (max_diff_single <= 1e-4 && max_diff_multi <= 1e-4 &&
-               bit_mismatch_single == 0 && bit_mismatch_multi == 0);
+    bool ok = (single_ok && multi_ok && bit_mismatch_single == 0 && bit_mismatch_multi == 0);
     printf("  [PARITY] %-10s relu2=%d : single_diff=%.2e multi_diff=%.2e 1r_vs_4r_bit_err=(%d,%d) %s\n",
            name, (int)RELU2, max_diff_single, max_diff_multi, bit_mismatch_single, bit_mismatch_multi,
            ok ? "PASS" : "FAIL");

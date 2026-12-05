@@ -719,7 +719,7 @@ speed-bench/ergo_phase2_kernel_bench: speed-bench/ergo_phase2_kernel_bench.cu ds
 
 .PHONY: ergo-phase2-bench
 ergo-phase2-bench: speed-bench/ergo_phase2_kernel_bench
-	./tests/test_cuda_attn_side
+	./speed-bench/ergo_phase2_kernel_bench
 
 tests/test_cuda_mxfp4_split.o: tests/test_cuda_mxfp4_split.c ds4_gpu.h ds4_gpu_tp.h
 	$(CC) $(QUALITY_CFLAGS) -D_GNU_SOURCE -I. -c -o $@ $<
