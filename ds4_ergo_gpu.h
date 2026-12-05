@@ -81,10 +81,36 @@ void ds4_gpu_ergo_dma_free(ds4_ergo_dma *dma);
 int ds4_gpu_ergo_dma_enqueue_pair(ds4_ergo_dma *dma, uint32_t event_idx,
                                   ds4_gpu_tensor *up_dst, const void *up_src, uint64_t up_bytes,
                                   ds4_gpu_tensor *down_dst, const void *down_src, uint64_t down_bytes);
+int ds4_gpu_ergo_dma_enqueue_one(ds4_ergo_dma *dma, uint32_t event_idx,
+                                 ds4_gpu_tensor *dst, const void *src, uint64_t bytes);
+int ds4_gpu_ergo_dma_record_compute_guard(ds4_ergo_dma *dma, uint32_t buf_idx);
+int ds4_gpu_ergo_dma_wait_compute_guard(ds4_ergo_dma *dma, uint32_t buf_idx);
 int ds4_gpu_ergo_dma_wait_event(ds4_ergo_dma *dma, uint32_t event_idx);
 int ds4_gpu_ergo_dma_sync(ds4_ergo_dma *dma);
 int ds4_gpu_ergo_dma_copy_d2d_pair(ds4_gpu_tensor *up_dst, const ds4_gpu_tensor *up_src, uint64_t up_bytes,
                                    ds4_gpu_tensor *down_dst, const ds4_gpu_tensor *down_src, uint64_t down_bytes);
+
+typedef struct ds4_ergo_router_ctx ds4_ergo_router_ctx;
+ds4_ergo_router_ctx *ds4_gpu_ergo_router_create(int device, uint32_t total_pinned,
+                                                ds4_gpu_tensor *const *pinned_up,
+                                                ds4_gpu_tensor *const *pinned_down,
+                                                ds4_gpu_tensor *const *mid_views,
+                                                ds4_gpu_tensor *const *route_views,
+                                                const ds4_gpu_tensor *norm_tensor);
+void ds4_gpu_ergo_router_free(ds4_ergo_router_ctx *ctx);
+int ds4_gpu_ergo_router_topk_b1(ds4_ergo_router_ctx *ctx,
+                                const ds4_gpu_tensor *scores, const ds4_gpu_tensor *bias,
+                                ds4_gpu_tensor *prob_out, ds4_gpu_tensor *route_exps_out,
+                                uint32_t n_experts, uint32_t used, float weight_scale,
+                                const ds4_gpu_tensor *spec_scores, const ds4_gpu_tensor *spec_bias,
+                                uint32_t spec_n_experts, uint32_t spec_k,
+                                int signal_host, uint64_t *seq_out);
+int ds4_gpu_ergo_router_wait_mapped(ds4_ergo_router_ctx *ctx, uint64_t seq,
+                                    uint32_t *top8_out, uint32_t *spec_top8_out, uint32_t spec_k);
+int ds4_gpu_ergo_pinned_multi_b1(ds4_ergo_router_ctx *ctx, uint32_t expert_base,
+                                 const ds4_gpu_tensor *route_exps,
+                                 uint32_t up_type, uint32_t down_type,
+                                 uint32_t dim, uint32_t ff_dim, uint32_t count);
 
 typedef enum {
     DS4_ERGO_PROF_ATTN_QKV = 0,
