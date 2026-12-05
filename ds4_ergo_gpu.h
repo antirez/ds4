@@ -145,6 +145,12 @@ int ds4_gpu_ergo_graph_begin_capture(int device);
 ds4_ergo_graph_exec *ds4_gpu_ergo_graph_end_capture(int device);
 int ds4_gpu_ergo_graph_launch(ds4_ergo_graph_exec *g);
 void ds4_gpu_ergo_graph_free(ds4_ergo_graph_exec *g);
+int ds4_gpu_ergo_write_u32_async(ds4_gpu_tensor *dst, uint32_t val);
+int ds4_gpu_ergo_prep_attn_b1_dpos(const ds4_ergo_args *p_prep, ds4_gpu_tensor *q, ds4_gpu_tensor *kv,
+                                   const ds4_gpu_tensor *qkv, const ds4_gpu_tensor *qn,
+                                   const ds4_gpu_tensor *kn, const ds4_gpu_tensor *rope,
+                                   const ds4_gpu_tensor *d_pos, ds4_gpu_tensor *attn_out,
+                                   ds4_gpu_tensor *attn_scratch, uint32_t fixed_splits);
 #ifdef __cplusplus
 }
 #endif

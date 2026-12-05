@@ -1434,6 +1434,53 @@ void ds4_gpu_ergo_graph_free(ds4_ergo_graph_exec *g) {
         (void)cudaGraphDestroy(g->graph);
     free(g);
 }
+
+int ds4_gpu_ergo_write_u32_async(ds4_gpu_tensor *dst, uint32_t val) {
+    if (!dst || dst->bytes < sizeof(uint32_t))
+        return 0;
+    int d = ds4_tensor_device_idx(dst);
+    int ok = 0;
+    WITH_DEVICE(g_gpu[d].device_id) {
+        ok = cuda_ok(cudaMemcpyAsync(dst->ptr, &val, sizeof(uint32_t),
+                                     cudaMemcpyHostToDevice,
+                                     ergo_compute_stream(g_gpu[d].device_id)),
+                     "Ergo async u32 write");
+    }
+    return ok;
+}
+
+int ds4_gpu_ergo_prep_attn_b1_dpos(const ds4_ergo_args *p_prep, ds4_gpu_tensor *q, ds4_gpu_tensor *kv,
+                                   const ds4_gpu_tensor *qkv, const ds4_gpu_tensor *qn,
+                                   const ds4_gpu_tensor *kn, const ds4_gpu_tensor *rope,
+                                   const ds4_gpu_tensor *d_pos, ds4_gpu_tensor *attn_out,
+                                   ds4_gpu_tensor *attn_scratch, uint32_t fixed_splits) {
+    if (!p_prep || !q || !kv || !qkv || !qn || !kn || !rope || !d_pos || !attn_out || !attn_scratch)
+        return 0;
+    if (fixed_splits == 0u || fixed_splits > 32u || d_pos->bytes < sizeof(uint32_t))
+        return 0;
+    if (p_prep->kv_heads == 0u || (p_prep->head_dim & 3u) != 0u || p_prep->head_dim > 128u ||
+        (p_prep->heads % p_prep->kv_heads) != 0u)
+        return 0;
+    uint32_t group = p_prep->heads / p_prep->kv_heads;
+    if (group == 0u || group > 32u || p_prep->rows != p_prep->heads + 2u * p_prep->kv_heads)
+        return 0;
+    if (attn_scratch->bytes < (uint64_t)p_prep->heads * fixed_splits * 132u * sizeof(float))
+        return 0;
+    cudaStream_t stream = ergo_tensor_stream(attn_out);
+    kernel_ergo_prep_b1_dpos<<<p_prep->rows, 32, 0, stream>>>(
+        *p_prep, (float *)q->ptr, (float *)kv->ptr, (const float *)qkv->ptr,
+        (const float *)qn->ptr, (const float *)kn->ptr, (const float *)rope->ptr,
+        (const uint32_t *)d_pos->ptr);
+    ds4_ergo_args p_attn = *p_prep;
+    p_attn.op = ERGO_ATTN;
+    p_attn.rows = p_prep->heads;
+    kernel_ergo_attn_split_gqa_dpos<<<dim3(p_attn.kv_heads, fixed_splits), group * 32u, 0, stream>>>(
+        p_attn, (float *)attn_scratch->ptr, (const float *)kv->ptr, (const float *)q->ptr,
+        fixed_splits, (const uint32_t *)d_pos->ptr);
+    kernel_ergo_attn_reduce<<<p_attn.heads, 32, 0, stream>>>(
+        p_attn, (float *)attn_out->ptr, (const float *)attn_scratch->ptr, fixed_splits);
+    return cudaGetLastError() == cudaSuccess;
+}
 #elif defined(__HIPCC__)
 struct ds4_ergo_uploader {
     int device;
@@ -1760,6 +1807,16 @@ int ds4_gpu_ergo_graph_begin_capture(int device) { (void)device; return 0; }
 ds4_ergo_graph_exec *ds4_gpu_ergo_graph_end_capture(int device) { (void)device; return NULL; }
 int ds4_gpu_ergo_graph_launch(ds4_ergo_graph_exec *g) { (void)g; return 0; }
 void ds4_gpu_ergo_graph_free(ds4_ergo_graph_exec *g) { (void)g; }
+int ds4_gpu_ergo_write_u32_async(ds4_gpu_tensor *dst, uint32_t val) { (void)dst; (void)val; return 0; }
+int ds4_gpu_ergo_prep_attn_b1_dpos(const ds4_ergo_args *p_prep, ds4_gpu_tensor *q, ds4_gpu_tensor *kv,
+                                   const ds4_gpu_tensor *qkv, const ds4_gpu_tensor *qn,
+                                   const ds4_gpu_tensor *kn, const ds4_gpu_tensor *rope,
+                                   const ds4_gpu_tensor *d_pos, ds4_gpu_tensor *attn_out,
+                                   ds4_gpu_tensor *attn_scratch, uint32_t fixed_splits) {
+    (void)p_prep; (void)q; (void)kv; (void)qkv; (void)qn; (void)kn; (void)rope;
+    (void)d_pos; (void)attn_out; (void)attn_scratch; (void)fixed_splits;
+    return 0;
+}
 #else
 struct ds4_ergo_uploader {
     void *buf[2];
@@ -1985,4 +2042,14 @@ int ds4_gpu_ergo_graph_begin_capture(int device) { (void)device; return 0; }
 ds4_ergo_graph_exec *ds4_gpu_ergo_graph_end_capture(int device) { (void)device; return NULL; }
 int ds4_gpu_ergo_graph_launch(ds4_ergo_graph_exec *g) { (void)g; return 0; }
 void ds4_gpu_ergo_graph_free(ds4_ergo_graph_exec *g) { (void)g; }
+int ds4_gpu_ergo_write_u32_async(ds4_gpu_tensor *dst, uint32_t val) { (void)dst; (void)val; return 0; }
+int ds4_gpu_ergo_prep_attn_b1_dpos(const ds4_ergo_args *p_prep, ds4_gpu_tensor *q, ds4_gpu_tensor *kv,
+                                   const ds4_gpu_tensor *qkv, const ds4_gpu_tensor *qn,
+                                   const ds4_gpu_tensor *kn, const ds4_gpu_tensor *rope,
+                                   const ds4_gpu_tensor *d_pos, ds4_gpu_tensor *attn_out,
+                                   ds4_gpu_tensor *attn_scratch, uint32_t fixed_splits) {
+    (void)p_prep; (void)q; (void)kv; (void)qkv; (void)qn; (void)kn; (void)rope;
+    (void)d_pos; (void)attn_out; (void)attn_scratch; (void)fixed_splits;
+    return 0;
+}
 #endif

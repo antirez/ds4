@@ -1471,6 +1471,19 @@ static __global__ void kernel_ergo_attn_split(ds4_ergo_args p, float *scratch,
         entry[2u + i] = acc[i / 32];
 }
 
+static __global__ void kernel_ergo_attn_split_gqa(ds4_ergo_args p, float *scratch,
+                                                  const float *kv, const float *q_in,
+                                                  unsigned splits) {
+    ergo_attn_split_gqa_impl(p, scratch, kv, q_in, splits);
+}
+
+static __global__ void kernel_ergo_attn_split_gqa_dpos(ds4_ergo_args p, float *scratch,
+                                                       const float *kv, const float *q_in,
+                                                       unsigned splits, const uint32_t *d_pos) {
+    p.pos = *d_pos;
+    ergo_attn_split_gqa_impl(p, scratch, kv, q_in, splits);
+}
+
 static __global__ void kernel_ergo_attn_reduce(ds4_ergo_args p, float *out,
                                                const float *scratch, unsigned splits) {
     unsigned h = blockIdx.x, lane = threadIdx.x, d = p.head_dim;
@@ -1478,14 +1491,14 @@ static __global__ void kernel_ergo_attn_reduce(ds4_ergo_args p, float *out,
     float gmax = -1.e30f;
     for (unsigned s = 0; s < splits; s++) {
         const float *entry = base + (size_t)s * 132u;
-        if (entry[1] > 0.f)
+        if (entry[1] > 0.f && entry[0] > -1.e29f)
             gmax = fmaxf(gmax, entry[0]);
     }
     float gdenom = 0.f, acc[4] = {0.f, 0.f, 0.f, 0.f};
     for (unsigned s = 0; s < splits; s++) {
         const float *entry = base + (size_t)s * 132u;
         float m = entry[0], l = entry[1];
-        if (l > 0.f) {
+        if (l > 0.f && m > -1.e29f) {
             float scale = expf(m - gmax);
             gdenom += l * scale;
             for (unsigned i = lane; i < d; i += 32)
@@ -1496,9 +1509,9 @@ static __global__ void kernel_ergo_attn_reduce(ds4_ergo_args p, float *out,
         out[(size_t)h * d + i] = ergo_bf(acc[i / 32] / gdenom);
 }
 
-static __global__ void kernel_ergo_attn_split_gqa(ds4_ergo_args p, float *scratch,
-                                                  const float *kv, const float *q_in,
-                                                  unsigned splits) {
+static __device__ __forceinline__ void ergo_attn_split_gqa_impl(ds4_ergo_args p, float *scratch,
+                                                                const float *kv, const float *q_in,
+                                                                unsigned splits) {
     unsigned kh = blockIdx.x, s = blockIdx.y;
     unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
     unsigned group = p.heads / p.kv_heads;
@@ -1642,6 +1655,19 @@ static __global__ void kernel_ergo_attn_split_gqa(ds4_ergo_args p, float *scratc
     }
     for (unsigned i = lane; i < d; i += 32)
         entry[2u + i] = acc[i / 32];
+}
+
+static __global__ void kernel_ergo_attn_split_gqa(ds4_ergo_args p, float *scratch,
+                                                  const float *kv, const float *q_in,
+                                                  unsigned splits) {
+    ergo_attn_split_gqa_impl(p, scratch, kv, q_in, splits);
+}
+
+static __global__ void kernel_ergo_attn_split_gqa_dpos(ds4_ergo_args p, float *scratch,
+                                                       const float *kv, const float *q_in,
+                                                       unsigned splits, const uint32_t *d_pos) {
+    p.pos = *d_pos;
+    ergo_attn_split_gqa_impl(p, scratch, kv, q_in, splits);
 }
 
 static __global__ void kernel_ergo_mix_norm_fast(float *state, float *norm_out,
@@ -1898,9 +1924,9 @@ static __global__ void kernel_ergo_route_batch_b1(float *routes, const float *w_
     }
 }
 
-static __global__ void kernel_ergo_prep_b1_fast(ds4_ergo_args p, float *out, float *aux,
-                                                const float *x, const float *w,
-                                                const float *v, const float *map) {
+static __device__ __forceinline__ void ergo_prep_b1_impl(ds4_ergo_args p, float *out, float *aux,
+                                                         const float *x, const float *w,
+                                                         const float *v, const float *map) {
     unsigned h = blockIdx.x, lane = threadIdx.x;
     if (h >= p.rows)
         return;
@@ -2056,6 +2082,20 @@ static __global__ void kernel_ergo_prep_b1_fast(ds4_ergo_args p, float *out, flo
             ((float4 *)dest)[i4] = res4;
         }
     }
+}
+
+static __global__ void kernel_ergo_prep_b1_fast(ds4_ergo_args p, float *out, float *aux,
+                                                const float *x, const float *w,
+                                                const float *v, const float *map) {
+    ergo_prep_b1_impl(p, out, aux, x, w, v, map);
+}
+
+static __global__ void kernel_ergo_prep_b1_dpos(ds4_ergo_args p, float *out, float *aux,
+                                                const float *x, const float *w,
+                                                const float *v, const float *map,
+                                                const uint32_t *d_pos) {
+    p.pos = *d_pos;
+    ergo_prep_b1_impl(p, out, aux, x, w, v, map);
 }
 #endif
 #undef ERGO_PTR

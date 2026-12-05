@@ -166,7 +166,10 @@ typedef struct ergo_session {
     bool opt_zero_copy_spec, opt_split_dma, opt_gpu_router, opt_emb_mmap, opt_cuda_graph;
     ds4_ergo_graph_exec **pinned_graphs;
     bool *pinned_graph_fused_tail;
+    bool *pinned_graph_norm_ready;
     uint32_t pinned_graph_count;
+    ds4_gpu_tensor *d_pos;
+    ds4_gpu_tensor *attn_scratch;
     ds4_ergo_prof *prof;
     bool prof_enabled;
     bool prof_active;
@@ -1047,6 +1050,10 @@ static void ergo_session_free(ergo_session *s) {
         free(s->pinned_graph_fused_tail);
         s->pinned_graph_fused_tail = NULL;
     }
+    if (s->pinned_graph_norm_ready) {
+        free(s->pinned_graph_norm_ready);
+        s->pinned_graph_norm_ready = NULL;
+    }
     if (s->dma) {
         (void)ds4_gpu_ergo_dma_sync(s->dma);
         ds4_gpu_ergo_dma_free(s->dma);
@@ -1081,7 +1088,7 @@ static void ergo_session_free(ergo_session *s) {
     ds4_gpu_tensor *buffers[] = {s->rope,      s->state,  s->norm,     s->qkv,      s->q,        s->attn,
                                  s->branch,    s->mid,    s->shared,   s->expert_x, s->expert_y, s->routes,
                                  s->map,       s->scores, s->prob,     s->route_exps, s->head,   s->spec_norm,
-                                 s->spec_scores};
+                                 s->spec_scores, s->d_pos, s->attn_scratch};
     for (size_t j = 0; j < sizeof(buffers) / sizeof(*buffers); j++)
         ds4_gpu_tensor_free(buffers[j]);
     free(s->directory);
@@ -1834,13 +1841,16 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
     if (s->opt_cuda_graph) {
         s->pinned_graphs = (ds4_ergo_graph_exec **)calloc(DS4_N_LAYER, sizeof(*s->pinned_graphs));
         s->pinned_graph_fused_tail = (bool *)calloc(DS4_N_LAYER, sizeof(*s->pinned_graph_fused_tail));
-        if (s->pinned_graphs && s->pinned_graph_fused_tail) {
+        s->pinned_graph_norm_ready = (bool *)calloc(DS4_N_LAYER, sizeof(*s->pinned_graph_norm_ready));
+        if (s->pinned_graphs && s->pinned_graph_fused_tail && s->pinned_graph_norm_ready) {
             s->pinned_graph_count = DS4_N_LAYER;
         } else {
             free(s->pinned_graphs);
             free(s->pinned_graph_fused_tail);
+            free(s->pinned_graph_norm_ready);
             s->pinned_graphs = NULL;
             s->pinned_graph_fused_tail = NULL;
+            s->pinned_graph_norm_ready = NULL;
             s->opt_cuda_graph = false;
         }
     }
@@ -2130,6 +2140,17 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
         !s->route_exps || !s->scores || !s->head || !s->map_host || !s->router_ids || !s->router_cursor ||
         !s->route_exps_host || !s->scores_host || !s->prob_host || !s->emb_host || !s->rope_host)
         return false;
+    if (s->opt_cuda_graph) {
+        s->d_pos = ds4_gpu_tensor_alloc(sizeof(uint32_t));
+        s->attn_scratch = ds4_gpu_tensor_alloc((uint64_t)DS4_N_HEAD * 16u * 132u * sizeof(float));
+        if (!s->d_pos || !s->attn_scratch) {
+            ds4_gpu_tensor_free(s->d_pos);
+            ds4_gpu_tensor_free(s->attn_scratch);
+            s->d_pos = NULL;
+            s->attn_scratch = NULL;
+            s->opt_cuda_graph = false;
+        }
+    }
     if (io->use_device && !s->all_resident) {
         s->spec_norm = ergo_alloc(d);
         s->spec_scores = ergo_alloc(n);
@@ -3749,6 +3770,10 @@ static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsig
     }
     if (do_prof)
         s->prof_emb_rope_ms += (now_sec() - prof_emb_t0) * 1000.0;
+    if (b == 1 && s->opt_cuda_graph && s->d_pos != NULL) {
+        if (!ds4_gpu_ergo_write_u32_async(s->d_pos, (uint32_t)pos))
+            return false;
+    }
     uint32_t n = DS4_N_EXPERT;
     /* Apple SSDs benefit from sequentially reading entire expert matrices
      * at high route density. CUDA and ROCm keep reading the exact miss set. */
@@ -3792,21 +3817,6 @@ static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsig
 #ifndef __APPLE__
         ergo_hint_next(s, il + 1, b);
 #endif
-        int pm_qkv = do_prof ? ds4_gpu_ergo_prof_mark(s->prof) : -1;
-        if ((!norm_ready &&
-             !ergo_rows(s, ERGO_NORM, b, d, s->norm, NULL, s->state, l->w[E_AN], NULL, NULL, 0, 0)) ||
-            !ds4_gpu_ergo_project(s->qkv, l->w[E_QKV], s->norm, l->wtype[E_QKV], d, total * hd, b))
-            goto done;
-        if (pm_qkv >= 0)
-            pm_qkv = ds4_gpu_ergo_prof_span(s->prof, DS4_ERGO_PROF_ATTN_QKV, pm_qkv);
-        if (!ds4_gpu_ergo_rows(&p, s->q, s->kv[il], s->qkv, l->w[E_QN], l->w[E_KN], s->rope))
-            goto done;
-        p.op = ERGO_ATTN;
-        p.rows = b * heads;
-        if (!ds4_gpu_ergo_rows(&p, s->attn, s->kv[il], s->q, NULL, NULL, NULL))
-            goto done;
-        if (pm_qkv >= 0)
-            pm_qkv = ds4_gpu_ergo_prof_span(s->prof, DS4_ERGO_PROF_ATTN_PREP_FLASH, pm_qkv);
         bool fused_tail = false;
         bool shared_done = false;
         const float alpha = (!s->all_resident && !s->disable_reuse_gating && s->reuse_gating_alpha > 0.0f)
@@ -3837,10 +3847,15 @@ static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsig
                               next_l->expert_base + next_l->n_experts > s->pinned_slots &&
                               next_l->w[E_BIAS] != NULL && next_l->n_experts <= 256u);
             pinned_eligible = (layer_pinned && s->opt_cuda_graph && s->pinned_graphs != NULL &&
+                               s->pinned_graph_fused_tail != NULL && s->pinned_graph_norm_ready != NULL &&
+                               s->d_pos != NULL && s->attn_scratch != NULL &&
                                il < s->pinned_graph_count && il + 1 < DS4_N_LAYER &&
+                               (hd & 3u) == 0u && hd <= 128u && kv > 0u &&
+                               (heads % kv) == 0u && (heads / kv) <= 32u &&
                                !do_prof && !need_spec_here);
         }
-        if (pinned_eligible && s->pinned_graphs[il] != NULL) {
+        if (pinned_eligible && s->pinned_graphs[il] != NULL &&
+            s->pinned_graph_norm_ready[il] == norm_ready) {
             if (!ds4_gpu_ergo_graph_launch(s->pinned_graphs[il]))
                 goto done;
             fused_tail = s->pinned_graph_fused_tail[il];
@@ -3850,6 +3865,34 @@ static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsig
         } else {
         bool graph_capturing = (pinned_eligible && s->pinned_graphs[il] == NULL &&
                                 ds4_gpu_ergo_graph_begin_capture(s->io.device_id));
+        int pm_qkv = do_prof ? ds4_gpu_ergo_prof_mark(s->prof) : -1;
+        if ((!norm_ready &&
+             !ergo_rows(s, ERGO_NORM, b, d, s->norm, NULL, s->state, l->w[E_AN], NULL, NULL, 0, 0)) ||
+            !ds4_gpu_ergo_project(s->qkv, l->w[E_QKV], s->norm, l->wtype[E_QKV], d, total * hd, b)) {
+            if (graph_capturing)
+                ds4_gpu_ergo_graph_free(ds4_gpu_ergo_graph_end_capture(s->io.device_id));
+            goto done;
+        }
+        if (pm_qkv >= 0)
+            pm_qkv = ds4_gpu_ergo_prof_span(s->prof, DS4_ERGO_PROF_ATTN_QKV, pm_qkv);
+        if (graph_capturing) {
+            uint32_t fixed_splits = (p.window > 0u) ? 8u : 16u;
+            if (!ds4_gpu_ergo_prep_attn_b1_dpos(&p, s->q, s->kv[il], s->qkv, l->w[E_QN], l->w[E_KN],
+                                                s->rope, s->d_pos, s->attn, s->attn_scratch,
+                                                fixed_splits)) {
+                ds4_gpu_ergo_graph_free(ds4_gpu_ergo_graph_end_capture(s->io.device_id));
+                goto done;
+            }
+        } else {
+            if (!ds4_gpu_ergo_rows(&p, s->q, s->kv[il], s->qkv, l->w[E_QN], l->w[E_KN], s->rope))
+                goto done;
+            p.op = ERGO_ATTN;
+            p.rows = b * heads;
+            if (!ds4_gpu_ergo_rows(&p, s->attn, s->kv[il], s->q, NULL, NULL, NULL))
+                goto done;
+        }
+        if (pm_qkv >= 0)
+            pm_qkv = ds4_gpu_ergo_prof_span(s->prof, DS4_ERGO_PROF_ATTN_PREP_FLASH, pm_qkv);
         if (!ds4_gpu_ergo_project(s->branch, l->w[E_O], s->attn, l->wtype[E_O], d, d, b) ||
             !ds4_gpu_ergo_mix_norm(s->state, s->norm, s->branch, l->w[E_AP], l->w[E_AR], l->w[E_FN], d, b,
                                    g_ds4_shape.rms_eps)) {
@@ -3941,6 +3984,7 @@ static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsig
                     if (!s->pinned_graphs[il] || !ds4_gpu_ergo_graph_launch(s->pinned_graphs[il]))
                         goto done;
                     s->pinned_graph_fused_tail[il] = fused_tail;
+                    s->pinned_graph_norm_ready[il] = norm_ready;
                 }
                 s->hits += DS4_N_EXPERT_USED;
                 if (need_spec_here) {
