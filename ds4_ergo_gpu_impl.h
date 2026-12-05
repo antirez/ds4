@@ -540,6 +540,7 @@ int ds4_gpu_ergo_sum_mix_norm_b1(ds4_gpu_tensor *state, ds4_gpu_tensor *norm_out
 }
 
 #if !defined(__OBJC__) && !defined(__HIPCC__)
+#include "ds4_ergo_router_cuda.cuh"
 struct ds4_ergo_uploader {
     int device;
     cudaStream_t stream;
@@ -655,6 +656,7 @@ struct ds4_ergo_dma {
     int device;
     cudaStream_t stream;
     cudaEvent_t events[DS4_ERGO_DMA_EVENTS];
+    cudaEvent_t guard_events[2];
 };
 
 ds4_ergo_dma *ds4_gpu_ergo_dma_create(int device) {
@@ -678,6 +680,18 @@ ds4_ergo_dma *ds4_gpu_ergo_dma_create(int device) {
             return NULL;
         }
     }
+    for (unsigned i = 0; i < 2; i++) {
+        if (!cuda_ok(cudaEventCreateWithFlags(&d->guard_events[i], cudaEventDisableTiming),
+                     "Ergo DMA guard event")) {
+            for (unsigned j = 0; j < i; j++)
+                (void)cudaEventDestroy(d->guard_events[j]);
+            for (unsigned j = 0; j < DS4_ERGO_DMA_EVENTS; j++)
+                (void)cudaEventDestroy(d->events[j]);
+            (void)cudaStreamDestroy(d->stream);
+            free(d);
+            return NULL;
+        }
+    }
     return d;
 }
 
@@ -685,6 +699,10 @@ void ds4_gpu_ergo_dma_free(ds4_ergo_dma *dma) {
     if (!dma)
         return;
     (void)cudaSetDevice(dma->device);
+    for (unsigned i = 0; i < 2; i++) {
+        if (dma->guard_events[i])
+            (void)cudaEventDestroy(dma->guard_events[i]);
+    }
     for (unsigned i = 0; i < DS4_ERGO_DMA_EVENTS; i++) {
         if (dma->events[i])
             (void)cudaEventDestroy(dma->events[i]);
@@ -716,6 +734,41 @@ int ds4_gpu_ergo_dma_enqueue_pair(ds4_ergo_dma *dma, uint32_t event_idx,
                  "Ergo DMA H2D down"))
         return 0;
     return cuda_ok(cudaEventRecord(dma->events[event_idx], dma->stream), "Ergo DMA event record");
+}
+
+int ds4_gpu_ergo_dma_enqueue_one(ds4_ergo_dma *dma, uint32_t event_idx,
+                                 ds4_gpu_tensor *dst, const void *src, uint64_t bytes) {
+    if (!dma || (event_idx != UINT32_MAX && event_idx >= DS4_ERGO_DMA_EVENTS))
+        return 0;
+    if (bytes > 0 && (!dst || !dst->ptr || !src || bytes > dst->bytes))
+        return 0;
+    if (!cuda_ok(cudaSetDevice(dma->device), "Ergo DMA enqueue_one set device"))
+        return 0;
+    if (bytes > 0 &&
+        !cuda_ok(cudaMemcpyAsync(dst->ptr, src, (size_t)bytes, cudaMemcpyHostToDevice, dma->stream),
+                 "Ergo DMA H2D one"))
+        return 0;
+    if (event_idx != UINT32_MAX &&
+        !cuda_ok(cudaEventRecord(dma->events[event_idx], dma->stream), "Ergo DMA one event record"))
+        return 0;
+    return 1;
+}
+
+int ds4_gpu_ergo_dma_record_compute_guard(ds4_ergo_dma *dma, uint32_t buf_idx) {
+    if (!dma || buf_idx >= 2u)
+        return 0;
+    if (!cuda_ok(cudaSetDevice(dma->device), "Ergo DMA guard record set device"))
+        return 0;
+    return cuda_ok(cudaEventRecord(dma->guard_events[buf_idx], 0), "Ergo DMA guard record");
+}
+
+int ds4_gpu_ergo_dma_wait_compute_guard(ds4_ergo_dma *dma, uint32_t buf_idx) {
+    if (!dma || buf_idx >= 2u)
+        return 0;
+    if (!cuda_ok(cudaSetDevice(dma->device), "Ergo DMA guard wait set device"))
+        return 0;
+    return cuda_ok(cudaStreamWaitEvent(dma->stream, dma->guard_events[buf_idx], 0),
+                   "Ergo DMA guard wait");
 }
 
 int ds4_gpu_ergo_dma_wait_event(ds4_ergo_dma *dma, uint32_t event_idx) {
@@ -990,6 +1043,217 @@ void ds4_gpu_ergo_prof_end_token(ds4_ergo_prof *p, double *buckets_ms, int num_b
         }
     }
 }
+
+struct ds4_ergo_router_ctx {
+    int device;
+    uint32_t total_pinned;
+    ds4_ergo_router_signal *sig_host;
+    ds4_ergo_router_signal *sig_dev;
+    uint64_t seq;
+    const unsigned char **d_pinned_up;
+    const unsigned char **d_pinned_down;
+    float **d_mid_ptrs;
+    float **d_route_ptrs;
+    const float *norm_ptr;
+    ergo_multi_b1_ptrs *d_up_ptrs;
+    ergo_multi_b1_ptrs *d_dn_ptrs;
+};
+
+ds4_ergo_router_ctx *ds4_gpu_ergo_router_create(int device, uint32_t total_pinned,
+                                                ds4_gpu_tensor *const *pinned_up,
+                                                ds4_gpu_tensor *const *pinned_down,
+                                                ds4_gpu_tensor *const *mid_views,
+                                                ds4_gpu_tensor *const *route_views,
+                                                const ds4_gpu_tensor *norm_tensor) {
+    if (!cuda_ok(cudaSetDevice(device), "Ergo router set device"))
+        return NULL;
+    ds4_ergo_router_ctx *ctx = (ds4_ergo_router_ctx *)calloc(1, sizeof(*ctx));
+    if (!ctx)
+        return NULL;
+    ctx->device = device;
+    ctx->total_pinned = total_pinned;
+    ctx->norm_ptr = norm_tensor ? (const float *)norm_tensor->ptr : NULL;
+    if (!cuda_ok(cudaHostAlloc((void **)&ctx->sig_host, sizeof(ds4_ergo_router_signal),
+                               cudaHostAllocMapped),
+                 "Ergo router mapped alloc") ||
+        !cuda_ok(cudaHostGetDevicePointer((void **)&ctx->sig_dev, ctx->sig_host, 0),
+                 "Ergo router mapped dev ptr")) {
+        ds4_gpu_ergo_router_free(ctx);
+        return NULL;
+    }
+    memset(ctx->sig_host, 0, sizeof(*ctx->sig_host));
+    if (!cuda_ok(cudaMalloc((void **)&ctx->d_up_ptrs, sizeof(ergo_multi_b1_ptrs)), "Ergo router up ptrs") ||
+        !cuda_ok(cudaMalloc((void **)&ctx->d_dn_ptrs, sizeof(ergo_multi_b1_ptrs)), "Ergo router dn ptrs")) {
+        ds4_gpu_ergo_router_free(ctx);
+        return NULL;
+    }
+    if (mid_views && route_views) {
+        float *h_mid[DS4_ERGO_MULTI_MAX] = {};
+        float *h_route[DS4_ERGO_MULTI_MAX] = {};
+        for (unsigned i = 0; i < DS4_ERGO_MULTI_MAX; i++) {
+            h_mid[i] = mid_views[i] ? (float *)mid_views[i]->ptr : NULL;
+            h_route[i] = route_views[i] ? (float *)route_views[i]->ptr : NULL;
+        }
+        if (!cuda_ok(cudaMalloc((void **)&ctx->d_mid_ptrs, sizeof(h_mid)), "Ergo router mid ptrs") ||
+            !cuda_ok(cudaMalloc((void **)&ctx->d_route_ptrs, sizeof(h_route)), "Ergo router route ptrs") ||
+            !cuda_ok(cudaMemcpy(ctx->d_mid_ptrs, h_mid, sizeof(h_mid), cudaMemcpyHostToDevice),
+                     "Ergo router mid copy") ||
+            !cuda_ok(cudaMemcpy(ctx->d_route_ptrs, h_route, sizeof(h_route), cudaMemcpyHostToDevice),
+                     "Ergo router route copy")) {
+            ds4_gpu_ergo_router_free(ctx);
+            return NULL;
+        }
+    }
+    if (total_pinned > 0 && pinned_up && pinned_down) {
+        const unsigned char **h_up = (const unsigned char **)malloc(total_pinned * sizeof(*h_up));
+        const unsigned char **h_dn = (const unsigned char **)malloc(total_pinned * sizeof(*h_dn));
+        if (!h_up || !h_dn) {
+            free(h_up);
+            free(h_dn);
+            ds4_gpu_ergo_router_free(ctx);
+            return NULL;
+        }
+        for (uint32_t i = 0; i < total_pinned; i++) {
+            h_up[i] = pinned_up[i] ? (const unsigned char *)pinned_up[i]->ptr : NULL;
+            h_dn[i] = pinned_down[i] ? (const unsigned char *)pinned_down[i]->ptr : NULL;
+        }
+        int ok = cuda_ok(cudaMalloc((void **)&ctx->d_pinned_up, total_pinned * sizeof(*h_up)),
+                         "Ergo router pinned up") &&
+                 cuda_ok(cudaMalloc((void **)&ctx->d_pinned_down, total_pinned * sizeof(*h_dn)),
+                         "Ergo router pinned dn") &&
+                 cuda_ok(cudaMemcpy(ctx->d_pinned_up, h_up, total_pinned * sizeof(*h_up),
+                                    cudaMemcpyHostToDevice),
+                         "Ergo router pinned up copy") &&
+                 cuda_ok(cudaMemcpy(ctx->d_pinned_down, h_dn, total_pinned * sizeof(*h_dn),
+                                    cudaMemcpyHostToDevice),
+                         "Ergo router pinned dn copy");
+        free(h_up);
+        free(h_dn);
+        if (!ok) {
+            ds4_gpu_ergo_router_free(ctx);
+            return NULL;
+        }
+    }
+    return ctx;
+}
+
+void ds4_gpu_ergo_router_free(ds4_ergo_router_ctx *ctx) {
+    if (!ctx)
+        return;
+    (void)cudaSetDevice(ctx->device);
+    if (ctx->d_pinned_up)
+        (void)cudaFree((void *)ctx->d_pinned_up);
+    if (ctx->d_pinned_down)
+        (void)cudaFree((void *)ctx->d_pinned_down);
+    if (ctx->d_mid_ptrs)
+        (void)cudaFree(ctx->d_mid_ptrs);
+    if (ctx->d_route_ptrs)
+        (void)cudaFree(ctx->d_route_ptrs);
+    if (ctx->d_up_ptrs)
+        (void)cudaFree(ctx->d_up_ptrs);
+    if (ctx->d_dn_ptrs)
+        (void)cudaFree(ctx->d_dn_ptrs);
+    if (ctx->sig_host)
+        (void)cudaFreeHost(ctx->sig_host);
+    free(ctx);
+}
+
+int ds4_gpu_ergo_router_topk_b1(ds4_ergo_router_ctx *ctx,
+                                const ds4_gpu_tensor *scores, const ds4_gpu_tensor *bias,
+                                ds4_gpu_tensor *prob_out, ds4_gpu_tensor *route_exps_out,
+                                uint32_t n_experts, uint32_t used, float weight_scale,
+                                const ds4_gpu_tensor *spec_scores, const ds4_gpu_tensor *spec_bias,
+                                uint32_t spec_n_experts, uint32_t spec_k,
+                                int signal_host, uint64_t *seq_out) {
+    if (!ctx || !scores || !bias || !prob_out || !route_exps_out ||
+        !n_experts || n_experts > 256u || !used || used > 8u ||
+        (spec_scores && (!spec_bias || !spec_n_experts || spec_n_experts > 256u || spec_k > 8u)))
+        return 0;
+    if (!cuda_ok(cudaSetDevice(ctx->device), "Ergo router topk set device"))
+        return 0;
+    uint64_t seq = signal_host ? ++ctx->seq : 0;
+    if (seq_out)
+        *seq_out = seq;
+    kernel_ergo_router_topk_b1<<<1, 256>>>(
+        (const float *)scores->ptr, (const float *)bias->ptr,
+        (float *)prob_out->ptr, (uint32_t *)route_exps_out->ptr,
+        n_experts, used, weight_scale,
+        spec_scores ? (const float *)spec_scores->ptr : NULL,
+        spec_bias ? (const float *)spec_bias->ptr : NULL,
+        spec_n_experts, spec_k,
+        signal_host ? ctx->sig_dev : NULL, seq);
+    return cuda_ok(cudaGetLastError(), "Ergo router topk launch");
+}
+
+int ds4_gpu_ergo_router_wait_mapped(ds4_ergo_router_ctx *ctx, uint64_t seq,
+                                    uint32_t *top8_out, uint32_t *spec_top8_out, uint32_t spec_k) {
+    if (!ctx || !ctx->sig_host)
+        return 0;
+    if (seq > 0) {
+        if (!cuda_ok(cudaSetDevice(ctx->device), "Ergo router wait set device"))
+            return 0;
+        uint64_t spins = 0;
+        while (ctx->sig_host->done_seq < seq) {
+            ergo_router_cpu_pause();
+            if ((++spins & ((1u << 20) - 1u)) == 0u) {
+                cudaError_t q = cudaStreamQuery(0);
+                if (q == cudaSuccess) {
+                    __sync_synchronize();
+                    if (ctx->sig_host->done_seq < seq) {
+                        if (!cuda_ok(cudaStreamSynchronize(0), "Ergo router fallback sync"))
+                            return 0;
+                    }
+                    break;
+                } else if (q != cudaErrorNotReady) {
+                    return cuda_ok(q, "Ergo router stream query");
+                }
+            }
+        }
+        __sync_synchronize();
+    }
+    if (top8_out) {
+        for (unsigned i = 0; i < 8u; i++)
+            top8_out[i] = ctx->sig_host->top8[i];
+    }
+    if (spec_top8_out && spec_k > 0) {
+        uint32_t n = spec_k > 8u ? 8u : spec_k;
+        for (uint32_t i = 0; i < n; i++)
+            spec_top8_out[i] = ctx->sig_host->spec_top8[i];
+    }
+    return 1;
+}
+
+int ds4_gpu_ergo_pinned_multi_b1(ds4_ergo_router_ctx *ctx, uint32_t expert_base,
+                                 const ds4_gpu_tensor *route_exps,
+                                 uint32_t up_type, uint32_t down_type,
+                                 uint32_t dim, uint32_t ff_dim, uint32_t count) {
+    if (!ctx || !route_exps || !count || count > DS4_ERGO_MULTI_MAX ||
+        !ctx->d_pinned_up || !ctx->d_pinned_down || !ctx->d_mid_ptrs ||
+        !ctx->d_route_ptrs || !ctx->norm_ptr ||
+        (up_type != 8 && up_type != 10 && up_type != 12 && up_type != 16) ||
+        (down_type != 8 && down_type != 10 && down_type != 12 && down_type != 16))
+        return 0;
+    if (!cuda_ok(cudaSetDevice(ctx->device), "Ergo pinned multi set device"))
+        return 0;
+    uint32_t up_stride = up_type == 8  ? (dim / 32) * 34
+                       : up_type == 10 ? (dim / 256) * 84
+                       : up_type == 12 ? (dim / 256) * 144
+                                       : (dim / 256) * 66;
+    uint32_t dn_stride = down_type == 8  ? (ff_dim / 32) * 34
+                       : down_type == 10 ? (ff_dim / 256) * 84
+                       : down_type == 12 ? (ff_dim / 256) * 144
+                                         : (ff_dim / 256) * 66;
+    kernel_ergo_fill_pinned_ptrs<<<1, 8>>>(
+        ctx->d_up_ptrs, ctx->d_dn_ptrs,
+        ctx->d_pinned_up + expert_base, ctx->d_pinned_down + expert_base,
+        (const uint32_t *)route_exps->ptr, ctx->d_mid_ptrs, ctx->d_route_ptrs,
+        ctx->norm_ptr, count);
+    if (!cuda_ok(cudaGetLastError(), "Ergo fill pinned ptrs"))
+        return 0;
+    if (!ergo_launch_multi_b1_indirect<true>(ctx->d_up_ptrs, count, up_type, dim, ff_dim, up_stride))
+        return 0;
+    return ergo_launch_multi_b1_indirect<false>(ctx->d_dn_ptrs, count, down_type, ff_dim, dim, dn_stride);
+}
 #elif defined(__HIPCC__)
 struct ds4_ergo_uploader {
     int device;
@@ -1260,6 +1524,56 @@ int ds4_gpu_ergo_prof_span(ds4_ergo_prof *p, int bucket, int start_mark) {
 void ds4_gpu_ergo_prof_end_token(ds4_ergo_prof *p, double *buckets_ms, int num_buckets) {
     (void)p; (void)buckets_ms; (void)num_buckets;
 }
+
+int ds4_gpu_ergo_dma_enqueue_one(ds4_ergo_dma *dma, uint32_t event_idx,
+                                 ds4_gpu_tensor *dst, const void *src, uint64_t bytes) {
+    (void)dma; (void)event_idx; (void)dst; (void)src; (void)bytes;
+    return 0;
+}
+int ds4_gpu_ergo_dma_record_compute_guard(ds4_ergo_dma *dma, uint32_t buf_idx) {
+    (void)dma; (void)buf_idx;
+    return 0;
+}
+int ds4_gpu_ergo_dma_wait_compute_guard(ds4_ergo_dma *dma, uint32_t buf_idx) {
+    (void)dma; (void)buf_idx;
+    return 0;
+}
+ds4_ergo_router_ctx *ds4_gpu_ergo_router_create(int device, uint32_t total_pinned,
+                                                ds4_gpu_tensor *const *pinned_up,
+                                                ds4_gpu_tensor *const *pinned_down,
+                                                ds4_gpu_tensor *const *mid_views,
+                                                ds4_gpu_tensor *const *route_views,
+                                                const ds4_gpu_tensor *norm_tensor) {
+    (void)device; (void)total_pinned; (void)pinned_up; (void)pinned_down;
+    (void)mid_views; (void)route_views; (void)norm_tensor;
+    return NULL;
+}
+void ds4_gpu_ergo_router_free(ds4_ergo_router_ctx *ctx) { (void)ctx; }
+int ds4_gpu_ergo_router_topk_b1(ds4_ergo_router_ctx *ctx,
+                                const ds4_gpu_tensor *scores, const ds4_gpu_tensor *bias,
+                                ds4_gpu_tensor *prob_out, ds4_gpu_tensor *route_exps_out,
+                                uint32_t n_experts, uint32_t used, float weight_scale,
+                                const ds4_gpu_tensor *spec_scores, const ds4_gpu_tensor *spec_bias,
+                                uint32_t spec_n_experts, uint32_t spec_k,
+                                int signal_host, uint64_t *seq_out) {
+    (void)ctx; (void)scores; (void)bias; (void)prob_out; (void)route_exps_out;
+    (void)n_experts; (void)used; (void)weight_scale; (void)spec_scores; (void)spec_bias;
+    (void)spec_n_experts; (void)spec_k; (void)signal_host; (void)seq_out;
+    return 0;
+}
+int ds4_gpu_ergo_router_wait_mapped(ds4_ergo_router_ctx *ctx, uint64_t seq,
+                                    uint32_t *top8_out, uint32_t *spec_top8_out, uint32_t spec_k) {
+    (void)ctx; (void)seq; (void)top8_out; (void)spec_top8_out; (void)spec_k;
+    return 0;
+}
+int ds4_gpu_ergo_pinned_multi_b1(ds4_ergo_router_ctx *ctx, uint32_t expert_base,
+                                 const ds4_gpu_tensor *route_exps,
+                                 uint32_t up_type, uint32_t down_type,
+                                 uint32_t dim, uint32_t ff_dim, uint32_t count) {
+    (void)ctx; (void)expert_base; (void)route_exps; (void)up_type; (void)down_type;
+    (void)dim; (void)ff_dim; (void)count;
+    return 0;
+}
 #else
 struct ds4_ergo_uploader {
     void *buf[2];
@@ -1428,5 +1742,55 @@ int ds4_gpu_ergo_prof_span(ds4_ergo_prof *p, int bucket, int start_mark) {
 }
 void ds4_gpu_ergo_prof_end_token(ds4_ergo_prof *p, double *buckets_ms, int num_buckets) {
     (void)p; (void)buckets_ms; (void)num_buckets;
+}
+
+int ds4_gpu_ergo_dma_enqueue_one(ds4_ergo_dma *dma, uint32_t event_idx,
+                                 ds4_gpu_tensor *dst, const void *src, uint64_t bytes) {
+    (void)dma; (void)event_idx; (void)dst; (void)src; (void)bytes;
+    return 0;
+}
+int ds4_gpu_ergo_dma_record_compute_guard(ds4_ergo_dma *dma, uint32_t buf_idx) {
+    (void)dma; (void)buf_idx;
+    return 0;
+}
+int ds4_gpu_ergo_dma_wait_compute_guard(ds4_ergo_dma *dma, uint32_t buf_idx) {
+    (void)dma; (void)buf_idx;
+    return 0;
+}
+ds4_ergo_router_ctx *ds4_gpu_ergo_router_create(int device, uint32_t total_pinned,
+                                                ds4_gpu_tensor *const *pinned_up,
+                                                ds4_gpu_tensor *const *pinned_down,
+                                                ds4_gpu_tensor *const *mid_views,
+                                                ds4_gpu_tensor *const *route_views,
+                                                const ds4_gpu_tensor *norm_tensor) {
+    (void)device; (void)total_pinned; (void)pinned_up; (void)pinned_down;
+    (void)mid_views; (void)route_views; (void)norm_tensor;
+    return NULL;
+}
+void ds4_gpu_ergo_router_free(ds4_ergo_router_ctx *ctx) { (void)ctx; }
+int ds4_gpu_ergo_router_topk_b1(ds4_ergo_router_ctx *ctx,
+                                const ds4_gpu_tensor *scores, const ds4_gpu_tensor *bias,
+                                ds4_gpu_tensor *prob_out, ds4_gpu_tensor *route_exps_out,
+                                uint32_t n_experts, uint32_t used, float weight_scale,
+                                const ds4_gpu_tensor *spec_scores, const ds4_gpu_tensor *spec_bias,
+                                uint32_t spec_n_experts, uint32_t spec_k,
+                                int signal_host, uint64_t *seq_out) {
+    (void)ctx; (void)scores; (void)bias; (void)prob_out; (void)route_exps_out;
+    (void)n_experts; (void)used; (void)weight_scale; (void)spec_scores; (void)spec_bias;
+    (void)spec_n_experts; (void)spec_k; (void)signal_host; (void)seq_out;
+    return 0;
+}
+int ds4_gpu_ergo_router_wait_mapped(ds4_ergo_router_ctx *ctx, uint64_t seq,
+                                    uint32_t *top8_out, uint32_t *spec_top8_out, uint32_t spec_k) {
+    (void)ctx; (void)seq; (void)top8_out; (void)spec_top8_out; (void)spec_k;
+    return 0;
+}
+int ds4_gpu_ergo_pinned_multi_b1(ds4_ergo_router_ctx *ctx, uint32_t expert_base,
+                                 const ds4_gpu_tensor *route_exps,
+                                 uint32_t up_type, uint32_t down_type,
+                                 uint32_t dim, uint32_t ff_dim, uint32_t count) {
+    (void)ctx; (void)expert_base; (void)route_exps; (void)up_type; (void)down_type;
+    (void)dim; (void)ff_dim; (void)count;
+    return 0;
 }
 #endif
