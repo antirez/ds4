@@ -829,6 +829,99 @@ int ds4_gpu_ergo_read_sync(void) {
     }
     return ok;
 }
+
+enum { DS4_ERGO_PROF_MAX_EVENTS = 4096, DS4_ERGO_PROF_MAX_SPANS = 4096 };
+typedef struct {
+    int bucket;
+    int start;
+    int end;
+} ds4_ergo_prof_span_t;
+
+struct ds4_ergo_prof {
+    int device;
+    cudaEvent_t events[DS4_ERGO_PROF_MAX_EVENTS];
+    int n_events;
+    ds4_ergo_prof_span_t spans[DS4_ERGO_PROF_MAX_SPANS];
+    int n_spans;
+};
+
+ds4_ergo_prof *ds4_gpu_ergo_prof_create(int device) {
+    if (!cuda_ok(cudaSetDevice(device), "Ergo prof set device"))
+        return NULL;
+    ds4_ergo_prof *p = (ds4_ergo_prof *)calloc(1, sizeof(*p));
+    if (!p)
+        return NULL;
+    p->device = device;
+    for (int i = 0; i < DS4_ERGO_PROF_MAX_EVENTS; i++) {
+        if (!cuda_ok(cudaEventCreate(&p->events[i]), "Ergo prof event")) {
+            for (int j = 0; j < i; j++)
+                (void)cudaEventDestroy(p->events[j]);
+            free(p);
+            return NULL;
+        }
+    }
+    return p;
+}
+
+void ds4_gpu_ergo_prof_free(ds4_ergo_prof *p) {
+    if (!p)
+        return;
+    (void)cudaSetDevice(p->device);
+    for (int i = 0; i < DS4_ERGO_PROF_MAX_EVENTS; i++) {
+        if (p->events[i])
+            (void)cudaEventDestroy(p->events[i]);
+    }
+    free(p);
+}
+
+void ds4_gpu_ergo_prof_begin_token(ds4_ergo_prof *p) {
+    if (!p)
+        return;
+    p->n_events = 0;
+    p->n_spans = 0;
+}
+
+int ds4_gpu_ergo_prof_mark(ds4_ergo_prof *p) {
+    if (!p || p->n_events >= DS4_ERGO_PROF_MAX_EVENTS)
+        return -1;
+    int idx = p->n_events++;
+    if (cudaEventRecord(p->events[idx], 0) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -1;
+    }
+    return idx;
+}
+
+int ds4_gpu_ergo_prof_span(ds4_ergo_prof *p, int bucket, int start_mark) {
+    if (!p || start_mark < 0 || bucket < 0 || bucket >= DS4_ERGO_PROF_NUM_BUCKETS ||
+        p->n_events >= DS4_ERGO_PROF_MAX_EVENTS || p->n_spans >= DS4_ERGO_PROF_MAX_SPANS)
+        return -1;
+    int end_mark = p->n_events++;
+    if (cudaEventRecord(p->events[end_mark], 0) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -1;
+    }
+    p->spans[p->n_spans].bucket = bucket;
+    p->spans[p->n_spans].start = start_mark;
+    p->spans[p->n_spans].end = end_mark;
+    p->n_spans++;
+    return end_mark;
+}
+
+void ds4_gpu_ergo_prof_end_token(ds4_ergo_prof *p, double *buckets_ms, int num_buckets) {
+    if (!p || !buckets_ms)
+        return;
+    for (int i = 0; i < p->n_spans; i++) {
+        const ds4_ergo_prof_span_t *sp = &p->spans[i];
+        float ms = 0.0f;
+        if (cudaEventElapsedTime(&ms, p->events[sp->start], p->events[sp->end]) == cudaSuccess) {
+            if (sp->bucket >= 0 && sp->bucket < num_buckets)
+                buckets_ms[sp->bucket] += (double)ms;
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
+}
 #elif defined(__HIPCC__)
 struct ds4_ergo_uploader {
     int device;
@@ -1085,6 +1178,20 @@ int ds4_gpu_ergo_read_async2(const ds4_gpu_tensor *src1, uint64_t off1, void *ds
 int ds4_gpu_ergo_read_sync(void) {
     return 1;
 }
+
+ds4_ergo_prof *ds4_gpu_ergo_prof_create(int device) {
+    (void)device;
+    return NULL;
+}
+void ds4_gpu_ergo_prof_free(ds4_ergo_prof *p) { (void)p; }
+void ds4_gpu_ergo_prof_begin_token(ds4_ergo_prof *p) { (void)p; }
+int ds4_gpu_ergo_prof_mark(ds4_ergo_prof *p) { (void)p; return -1; }
+int ds4_gpu_ergo_prof_span(ds4_ergo_prof *p, int bucket, int start_mark) {
+    (void)p; (void)bucket; (void)start_mark; return -1;
+}
+void ds4_gpu_ergo_prof_end_token(ds4_ergo_prof *p, double *buckets_ms, int num_buckets) {
+    (void)p; (void)buckets_ms; (void)num_buckets;
+}
 #else
 struct ds4_ergo_uploader {
     void *buf[2];
@@ -1239,5 +1346,19 @@ int ds4_gpu_ergo_dma_copy_d2d_pair(ds4_gpu_tensor *up_dst, const ds4_gpu_tensor 
 
 int ds4_gpu_ergo_read_sync(void) {
     return 1;
+}
+
+ds4_ergo_prof *ds4_gpu_ergo_prof_create(int device) {
+    (void)device;
+    return NULL;
+}
+void ds4_gpu_ergo_prof_free(ds4_ergo_prof *p) { (void)p; }
+void ds4_gpu_ergo_prof_begin_token(ds4_ergo_prof *p) { (void)p; }
+int ds4_gpu_ergo_prof_mark(ds4_ergo_prof *p) { (void)p; return -1; }
+int ds4_gpu_ergo_prof_span(ds4_ergo_prof *p, int bucket, int start_mark) {
+    (void)p; (void)bucket; (void)start_mark; return -1;
+}
+void ds4_gpu_ergo_prof_end_token(ds4_ergo_prof *p, double *buckets_ms, int num_buckets) {
+    (void)p; (void)buckets_ms; (void)num_buckets;
 }
 #endif

@@ -713,6 +713,12 @@ tests/test_cuda_attn_side: tests/test_cuda_attn_side.o ds4_cuda.o ds4_image.o $(
 
 .PHONY: test-cuda-attn-side
 test-cuda-attn-side: tests/test_cuda_attn_side
+
+speed-bench/ergo_phase2_kernel_bench: speed-bench/ergo_phase2_kernel_bench.cu ds4_ergo_gpu.h ds4_iq2_tables_cuda.inc metal/ergo.metal
+	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -o $@ $< $(CUDA_LDLIBS)
+
+.PHONY: ergo-phase2-bench
+ergo-phase2-bench: speed-bench/ergo_phase2_kernel_bench
 	./tests/test_cuda_attn_side
 
 tests/test_cuda_mxfp4_split.o: tests/test_cuda_mxfp4_split.c ds4_gpu.h ds4_gpu_tp.h

@@ -85,6 +85,31 @@ int ds4_gpu_ergo_dma_wait_event(ds4_ergo_dma *dma, uint32_t event_idx);
 int ds4_gpu_ergo_dma_sync(ds4_ergo_dma *dma);
 int ds4_gpu_ergo_dma_copy_d2d_pair(ds4_gpu_tensor *up_dst, const ds4_gpu_tensor *up_src, uint64_t up_bytes,
                                    ds4_gpu_tensor *down_dst, const ds4_gpu_tensor *down_src, uint64_t down_bytes);
+
+typedef enum {
+    DS4_ERGO_PROF_ATTN_QKV = 0,
+    DS4_ERGO_PROF_ATTN_PREP_FLASH,
+    DS4_ERGO_PROF_ATTN_O_MIX,
+    DS4_ERGO_PROF_ROUTER_PROJ,
+    DS4_ERGO_PROF_SHARED,
+    DS4_ERGO_PROF_HIT_UP,
+    DS4_ERGO_PROF_HIT_DOWN,
+    DS4_ERGO_PROF_DMA_WAIT,
+    DS4_ERGO_PROF_D2D_PROMOTE,
+    DS4_ERGO_PROF_MISS_UP,
+    DS4_ERGO_PROF_MISS_DOWN,
+    DS4_ERGO_PROF_ROUTE_SUM_MIX,
+    DS4_ERGO_PROF_LM_HEAD,
+    DS4_ERGO_PROF_NUM_BUCKETS
+} ds4_ergo_prof_bucket;
+
+typedef struct ds4_ergo_prof ds4_ergo_prof;
+ds4_ergo_prof *ds4_gpu_ergo_prof_create(int device);
+void ds4_gpu_ergo_prof_free(ds4_ergo_prof *p);
+void ds4_gpu_ergo_prof_begin_token(ds4_ergo_prof *p);
+int ds4_gpu_ergo_prof_mark(ds4_ergo_prof *p);
+int ds4_gpu_ergo_prof_span(ds4_ergo_prof *p, int bucket, int start_mark);
+void ds4_gpu_ergo_prof_end_token(ds4_ergo_prof *p, double *buckets_ms, int num_buckets);
 #ifdef __cplusplus
 }
 #endif
