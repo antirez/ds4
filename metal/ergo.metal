@@ -944,6 +944,7 @@ enum ds4_ergo_op { ERGO_NORM, ERGO_MIX, ERGO_RELU2, ERGO_GATHER, ERGO_ROUTE, ERG
 struct ds4_ergo_args {
     uint op, dim, rows, heads, kv_heads, head_dim, pos, cap, window, used, expert;
     float eps, theta;
+    uint kv_dtype;
 };
 #define ERGO_PTR device
 #define ERGO_FN inline
@@ -972,6 +973,77 @@ ERGO_FN float ergo_sum32(float x) {
 #endif
     }
     return x;
+}
+ERGO_FN float ergo_max32(float x) {
+    for (unsigned d = 16; d; d /= 2) {
+#ifdef __HIPCC__
+        x = fmaxf(x, __shfl_xor(x, d, 32));
+#else
+        x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, d));
+#endif
+    }
+    return x;
+}
+ERGO_FN size_t ergo_kv_scale_off(unsigned cap, unsigned kv_heads, unsigned head_dim) {
+    return ((size_t)2 * cap * kv_heads * head_dim + 15u) & ~15ull;
+}
+ERGO_FN uint16_t ergo_f32_to_bf16_bits(float v) {
+    return (uint16_t)(__float_as_uint(ERGO_BF(v)) >> 16);
+}
+ERGO_FN float ergo_bf16_bits_to_f32(uint16_t u) {
+    return __uint_as_float((uint32_t)u << 16);
+}
+ERGO_FN uint8_t ergo_f32_to_e4m3(float x) {
+    uint32_t bits = __float_as_uint(x);
+    uint32_t sign = (bits >> 24) & 0x80u;
+    uint32_t abs_bits = bits & 0x7fffffffu;
+    if (abs_bits > 0x7f800000u)
+        return (uint8_t)(sign | 0x7fu);
+    if (abs_bits >= 0x43e00000u)
+        return (uint8_t)(sign | 0x7eu);
+    uint32_t exp_f32 = abs_bits >> 23;
+    uint32_t mant_f32 = abs_bits & 0x7fffffu;
+    if (exp_f32 >= 121u) {
+        uint32_t exp_e4m3 = exp_f32 - 120u;
+        uint32_t m3 = mant_f32 >> 20;
+        uint32_t rem = mant_f32 & 0xfffffu;
+        if (rem > 0x80000u || (rem == 0x80000u && (m3 & 1u))) {
+            m3++;
+            if (m3 == 8u) {
+                m3 = 0u;
+                exp_e4m3++;
+            }
+        }
+        return (uint8_t)(sign | (exp_e4m3 << 3) | m3);
+    }
+    if (exp_f32 < 117u || (exp_f32 == 117u && mant_f32 == 0u))
+        return (uint8_t)sign;
+    uint32_t sig = 0x800000u | mant_f32;
+    uint32_t shift = 141u - exp_f32;
+    uint32_t m3 = sig >> shift;
+    uint32_t rem = sig & ((1u << shift) - 1u);
+    uint32_t half = 1u << (shift - 1u);
+    if (rem > half || (rem == half && (m3 & 1u)))
+        m3++;
+    return (uint8_t)(sign | m3);
+}
+ERGO_FN float ergo_e4m3_to_f32(uint8_t u) {
+    uint32_t sign = ((uint32_t)(u & 0x80u)) << 24;
+    uint32_t exp = (u >> 3) & 0xfu;
+    uint32_t mant = u & 0x7u;
+    if (exp == 0u) {
+        if (mant == 0u)
+            return __uint_as_float(sign);
+        uint32_t e = 120u;
+        while (!(mant & 4u)) {
+            mant <<= 1;
+            e--;
+        }
+        return __uint_as_float(sign | (e << 23) | ((mant & 3u) << 21));
+    }
+    if (exp == 15u && mant == 7u)
+        return __uint_as_float(sign | 0x7fc00000u);
+    return __uint_as_float(sign | ((exp + 120u) << 23) | (mant << 20));
 }
 #define ERGO_REDUCE(x) ergo_sum32(x)
 #endif
@@ -1029,6 +1101,34 @@ ERGO_FN void ergo_row(ERGO_ROW_PARAMS, unsigned row, unsigned lane) {
         unsigned kh = h < p.heads ? 0 : (h - p.heads) % p.kv_heads;
         size_t cached = (((size_t)value * p.cap + (pos % p.cap)) * p.kv_heads + kh) * d;
         if (value) {
+#ifndef __METAL_VERSION__
+            if (p.kv_dtype == 1u) {
+                uint16_t *dst16 = (uint16_t *)aux + cached;
+                for (unsigned i = lane; i < d; i += 32)
+                    dst16[i] = ergo_f32_to_bf16_bits(x[src + i]);
+                return;
+            }
+            if (p.kv_dtype == 2u) {
+                float vbuf[4] = {0.f, 0.f, 0.f, 0.f};
+                float local_amax = 0.f;
+                for (unsigned i = lane; i < d; i += 32) {
+                    float val = ergo_bf(x[src + i]);
+                    vbuf[i / 32] = val;
+                    local_amax = fmaxf(local_amax, fabsf(val));
+                }
+                float amax = ergo_max32(local_amax);
+                float q_scale = (amax > 0.f) ? (amax / 448.f) : 1.f;
+                float inv_scale = (amax > 0.f) ? (448.f / amax) : 0.f;
+                if (lane == 0) {
+                    float *scales = (float *)((uint8_t *)aux + ergo_kv_scale_off(p.cap, p.kv_heads, d));
+                    scales[(size_t)p.cap * p.kv_heads + (size_t)(pos % p.cap) * p.kv_heads + kh] = q_scale;
+                }
+                uint8_t *dst8 = (uint8_t *)aux + cached;
+                for (unsigned i = lane; i < d; i += 32)
+                    dst8[i] = ergo_f32_to_e4m3(vbuf[i / 32] * inv_scale);
+                return;
+            }
+#endif
             for (unsigned i = lane; i < d; i += 32)
                 aux[cached + i] = ergo_bf(x[src + i]);
             return;
@@ -1040,6 +1140,58 @@ ERGO_FN void ergo_row(ERGO_ROW_PARAMS, unsigned row, unsigned lane) {
         }
         float inv = ERGO_RSQRT(ERGO_REDUCE(sum) / d + p.eps);
         ERGO_PTR const float *scale = key ? v : w;
+#ifndef __METAL_VERSION__
+        if (key && p.kv_dtype == 1u) {
+            uint16_t *dst16 = (uint16_t *)aux + cached;
+            for (unsigned i = lane; i < d / 2; i += 32) {
+                float a = ergo_bf(ergo_bf(x[src + 2 * i]) * inv * scale[2 * i]);
+                float b = ergo_bf(ergo_bf(x[src + 2 * i + 1]) * inv * scale[2 * i + 1]);
+                if (p.window) {
+                    const float *cs = (const float *)map + (size_t)token * d + 2 * i;
+                    float c = cs[0], s = cs[1];
+                    dst16[2 * i] = ergo_f32_to_bf16_bits(a * c - b * s);
+                    dst16[2 * i + 1] = ergo_f32_to_bf16_bits(b * c + a * s);
+                } else {
+                    dst16[2 * i] = ergo_f32_to_bf16_bits(a);
+                    dst16[2 * i + 1] = ergo_f32_to_bf16_bits(b);
+                }
+            }
+            return;
+        }
+        if (key && p.kv_dtype == 2u) {
+            float kbuf[4] = {0.f, 0.f, 0.f, 0.f};
+            float local_amax = 0.f;
+            for (unsigned i = lane; i < d / 2; i += 32) {
+                float a = ergo_bf(ergo_bf(x[src + 2 * i]) * inv * scale[2 * i]);
+                float b = ergo_bf(ergo_bf(x[src + 2 * i + 1]) * inv * scale[2 * i + 1]);
+                float r0 = a, r1 = b;
+                if (p.window) {
+                    const float *cs = (const float *)map + (size_t)token * d + 2 * i;
+                    float c = cs[0], s = cs[1];
+                    r0 = ergo_bf(a * c - b * s);
+                    r1 = ergo_bf(b * c + a * s);
+                }
+                unsigned t = i / 32;
+                kbuf[2 * t] = r0;
+                kbuf[2 * t + 1] = r1;
+                local_amax = fmaxf(local_amax, fmaxf(fabsf(r0), fabsf(r1)));
+            }
+            float amax = ergo_max32(local_amax);
+            float q_scale = (amax > 0.f) ? (amax / 448.f) : 1.f;
+            float inv_scale = (amax > 0.f) ? (448.f / amax) : 0.f;
+            if (lane == 0) {
+                float *scales = (float *)((uint8_t *)aux + ergo_kv_scale_off(p.cap, p.kv_heads, d));
+                scales[(size_t)(pos % p.cap) * p.kv_heads + kh] = q_scale;
+            }
+            uint8_t *dst8 = (uint8_t *)aux + cached;
+            for (unsigned i = lane; i < d / 2; i += 32) {
+                unsigned t = i / 32;
+                dst8[2 * i] = ergo_f32_to_e4m3(kbuf[2 * t] * inv_scale);
+                dst8[2 * i + 1] = ergo_f32_to_e4m3(kbuf[2 * t + 1] * inv_scale);
+            }
+            return;
+        }
+#endif
         ERGO_PTR float *dest = key ? aux + cached : out + ((size_t)token * p.heads + h) * d;
         for (unsigned i = lane; i < d / 2; i += 32) {
             float a = ergo_bf(ergo_bf(x[src + 2 * i]) * inv * scale[2 * i]);
@@ -1065,6 +1217,36 @@ ERGO_FN void ergo_row(ERGO_ROW_PARAMS, unsigned row, unsigned lane) {
         for (unsigned j = first; j <= pos; j++) {
             size_t k = ((size_t)(j % p.cap) * p.kv_heads + kh) * d;
             float dot = 0;
+#ifndef __METAL_VERSION__
+            if (p.kv_dtype == 1u) {
+                const uint16_t *kv16 = (const uint16_t *)aux;
+                for (unsigned i = lane; i < d; i += 32)
+                    dot += q[i / 32] * ergo_bf16_bits_to_f32(kv16[k + i]);
+                float score = ERGO_REDUCE(dot) * ERGO_RSQRT((float)d);
+                float next = fmaxf(maximum, score), a = expf(maximum - next), b = expf(score - next);
+                denom = denom * a + b;
+                for (unsigned i = lane; i < d; i += 32)
+                    acc[i / 32] = acc[i / 32] * a + b * ergo_bf16_bits_to_f32(kv16[span + k + i]);
+                maximum = next;
+                continue;
+            }
+            if (p.kv_dtype == 2u) {
+                const uint8_t *kv8 = (const uint8_t *)aux;
+                const float *scales =
+                    (const float *)((const uint8_t *)aux + ergo_kv_scale_off(p.cap, p.kv_heads, d));
+                size_t sidx = (size_t)(j % p.cap) * p.kv_heads + kh;
+                float ks = scales[sidx], vs = scales[(size_t)p.cap * p.kv_heads + sidx];
+                for (unsigned i = lane; i < d; i += 32)
+                    dot += q[i / 32] * (ergo_e4m3_to_f32(kv8[k + i]) * ks);
+                float score = ERGO_REDUCE(dot) * ERGO_RSQRT((float)d);
+                float next = fmaxf(maximum, score), a = expf(maximum - next), b = expf(score - next);
+                denom = denom * a + b;
+                for (unsigned i = lane; i < d; i += 32)
+                    acc[i / 32] = acc[i / 32] * a + b * (ergo_e4m3_to_f32(kv8[span + k + i]) * vs);
+                maximum = next;
+                continue;
+            }
+#endif
             for (unsigned i = lane; i < d; i += 32)
                 dot += q[i / 32] * aux[k + i];
             float score = ERGO_REDUCE(dot) * ERGO_RSQRT((float)d);
@@ -1245,14 +1427,40 @@ static __global__ void kernel_ergo_attn_split(ds4_ergo_args p, float *scratch,
     for (unsigned j = j0; j < j1; j++) {
         size_t k = ((size_t)(j % p.cap) * p.kv_heads + kh) * d;
         float dot = 0.f;
-        for (unsigned i = lane; i < d; i += 32)
-            dot += q[i / 32] * kv[k + i];
-        float score = ERGO_REDUCE(dot) * inv_sqrt_d;
-        float next = fmaxf(maximum, score), a = expf(maximum - next), b = expf(score - next);
-        denom = denom * a + b;
-        for (unsigned i = lane; i < d; i += 32)
-            acc[i / 32] = acc[i / 32] * a + b * kv[span + k + i];
-        maximum = next;
+        if (p.kv_dtype == 1u) {
+            const uint16_t *kv16 = (const uint16_t *)kv;
+            for (unsigned i = lane; i < d; i += 32)
+                dot += q[i / 32] * ergo_bf16_bits_to_f32(kv16[k + i]);
+            float score = ERGO_REDUCE(dot) * inv_sqrt_d;
+            float next = fmaxf(maximum, score), a = expf(maximum - next), b = expf(score - next);
+            denom = denom * a + b;
+            for (unsigned i = lane; i < d; i += 32)
+                acc[i / 32] = acc[i / 32] * a + b * ergo_bf16_bits_to_f32(kv16[span + k + i]);
+            maximum = next;
+        } else if (p.kv_dtype == 2u) {
+            const uint8_t *kv8 = (const uint8_t *)kv;
+            const float *scales =
+                (const float *)((const uint8_t *)kv + ergo_kv_scale_off(p.cap, p.kv_heads, d));
+            size_t sidx = (size_t)(j % p.cap) * p.kv_heads + kh;
+            float ks = scales[sidx], vs = scales[(size_t)p.cap * p.kv_heads + sidx];
+            for (unsigned i = lane; i < d; i += 32)
+                dot += q[i / 32] * (ergo_e4m3_to_f32(kv8[k + i]) * ks);
+            float score = ERGO_REDUCE(dot) * inv_sqrt_d;
+            float next = fmaxf(maximum, score), a = expf(maximum - next), b = expf(score - next);
+            denom = denom * a + b;
+            for (unsigned i = lane; i < d; i += 32)
+                acc[i / 32] = acc[i / 32] * a + b * (ergo_e4m3_to_f32(kv8[span + k + i]) * vs);
+            maximum = next;
+        } else {
+            for (unsigned i = lane; i < d; i += 32)
+                dot += q[i / 32] * kv[k + i];
+            float score = ERGO_REDUCE(dot) * inv_sqrt_d;
+            float next = fmaxf(maximum, score), a = expf(maximum - next), b = expf(score - next);
+            denom = denom * a + b;
+            for (unsigned i = lane; i < d; i += 32)
+                acc[i / 32] = acc[i / 32] * a + b * kv[span + k + i];
+            maximum = next;
+        }
     }
     float *entry = scratch + ((size_t)h * splits + s) * 132u;
     if (lane == 0) {
@@ -1311,7 +1519,88 @@ static __global__ void kernel_ergo_attn_split_gqa(ds4_ergo_args p, float *scratc
     unsigned nthreads = group * 32u;
     for (unsigned jb = j0; jb < j1; jb += 4u) {
         unsigned cnt = (j1 - jb < 4u) ? (j1 - jb) : 4u;
-        if ((d & 3u) == 0u) {
+        if (p.kv_dtype == 1u) {
+            if ((d & 3u) == 0u) {
+                unsigned d4 = d >> 2;
+                unsigned total_f4 = cnt * d4;
+                size_t span4 = span >> 2;
+                for (unsigned idx = threadIdx.x; idx < total_f4; idx += nthreads) {
+                    unsigned t = idx / d4;
+                    unsigned i4 = idx % d4;
+                    size_t k4 = (((size_t)((jb + t) % p.cap) * p.kv_heads + kh) * d) >> 2;
+                    uint2 pk = ((const uint2 *)kv)[k4 + i4];
+                    uint2 pv = ((const uint2 *)kv)[span4 + k4 + i4];
+                    float4 fk = {
+                        ergo_bf16_bits_to_f32((uint16_t)(pk.x & 0xffffu)),
+                        ergo_bf16_bits_to_f32((uint16_t)(pk.x >> 16)),
+                        ergo_bf16_bits_to_f32((uint16_t)(pk.y & 0xffffu)),
+                        ergo_bf16_bits_to_f32((uint16_t)(pk.y >> 16)),
+                    };
+                    float4 fv = {
+                        ergo_bf16_bits_to_f32((uint16_t)(pv.x & 0xffffu)),
+                        ergo_bf16_bits_to_f32((uint16_t)(pv.x >> 16)),
+                        ergo_bf16_bits_to_f32((uint16_t)(pv.y & 0xffffu)),
+                        ergo_bf16_bits_to_f32((uint16_t)(pv.y >> 16)),
+                    };
+                    ((float4 *)sk[t])[i4] = fk;
+                    ((float4 *)sv[t])[i4] = fv;
+                }
+            } else {
+                const uint16_t *kv16 = (const uint16_t *)kv;
+                unsigned total_elems = cnt * d;
+                for (unsigned idx = threadIdx.x; idx < total_elems; idx += nthreads) {
+                    unsigned t = idx / d;
+                    unsigned i = idx % d;
+                    size_t k = ((size_t)((jb + t) % p.cap) * p.kv_heads + kh) * d;
+                    sk[t][i] = ergo_bf16_bits_to_f32(kv16[k + i]);
+                    sv[t][i] = ergo_bf16_bits_to_f32(kv16[span + k + i]);
+                }
+            }
+        } else if (p.kv_dtype == 2u) {
+            const float *scales =
+                (const float *)((const uint8_t *)kv + ergo_kv_scale_off(p.cap, p.kv_heads, d));
+            size_t kv_plane_scales = (size_t)p.cap * p.kv_heads;
+            if ((d & 3u) == 0u) {
+                unsigned d4 = d >> 2;
+                unsigned total_f4 = cnt * d4;
+                size_t span4 = span >> 2;
+                for (unsigned idx = threadIdx.x; idx < total_f4; idx += nthreads) {
+                    unsigned t = idx / d4;
+                    unsigned i4 = idx % d4;
+                    size_t sidx = (size_t)((jb + t) % p.cap) * p.kv_heads + kh;
+                    float ks = scales[sidx], vs = scales[kv_plane_scales + sidx];
+                    size_t k4 = (sidx * d) >> 2;
+                    uint32_t pk = ((const uint32_t *)kv)[k4 + i4];
+                    uint32_t pv = ((const uint32_t *)kv)[span4 + k4 + i4];
+                    float4 fk = {
+                        ergo_e4m3_to_f32((uint8_t)(pk & 0xffu)) * ks,
+                        ergo_e4m3_to_f32((uint8_t)((pk >> 8) & 0xffu)) * ks,
+                        ergo_e4m3_to_f32((uint8_t)((pk >> 16) & 0xffu)) * ks,
+                        ergo_e4m3_to_f32((uint8_t)((pk >> 24) & 0xffu)) * ks,
+                    };
+                    float4 fv = {
+                        ergo_e4m3_to_f32((uint8_t)(pv & 0xffu)) * vs,
+                        ergo_e4m3_to_f32((uint8_t)((pv >> 8) & 0xffu)) * vs,
+                        ergo_e4m3_to_f32((uint8_t)((pv >> 16) & 0xffu)) * vs,
+                        ergo_e4m3_to_f32((uint8_t)((pv >> 24) & 0xffu)) * vs,
+                    };
+                    ((float4 *)sk[t])[i4] = fk;
+                    ((float4 *)sv[t])[i4] = fv;
+                }
+            } else {
+                const uint8_t *kv8 = (const uint8_t *)kv;
+                unsigned total_elems = cnt * d;
+                for (unsigned idx = threadIdx.x; idx < total_elems; idx += nthreads) {
+                    unsigned t = idx / d;
+                    unsigned i = idx % d;
+                    size_t sidx = (size_t)((jb + t) % p.cap) * p.kv_heads + kh;
+                    float ks = scales[sidx], vs = scales[kv_plane_scales + sidx];
+                    size_t k = sidx * d;
+                    sk[t][i] = ergo_e4m3_to_f32(kv8[k + i]) * ks;
+                    sv[t][i] = ergo_e4m3_to_f32(kv8[span + k + i]) * vs;
+                }
+            }
+        } else if ((d & 3u) == 0u) {
             unsigned d4 = d >> 2;
             unsigned total_f4 = cnt * d4;
             for (unsigned idx = threadIdx.x; idx < total_f4; idx += nthreads) {
@@ -1623,6 +1912,44 @@ static __global__ void kernel_ergo_prep_b1_fast(ds4_ergo_args p, float *out, flo
     size_t cached = (((size_t)value * p.cap + (pos % p.cap)) * p.kv_heads + kh) * d;
     if (value) {
         size_t cached4 = cached >> 2;
+        if (p.kv_dtype == 1u) {
+            for (unsigned i4 = lane; i4 < d4; i4 += 32u) {
+                float4 a4 = ((const float4 *)x)[src4 + i4];
+                uint32_t b0 = (uint32_t)ergo_f32_to_bf16_bits(a4.x) |
+                              ((uint32_t)ergo_f32_to_bf16_bits(a4.y) << 16);
+                uint32_t b1 = (uint32_t)ergo_f32_to_bf16_bits(a4.z) |
+                              ((uint32_t)ergo_f32_to_bf16_bits(a4.w) << 16);
+                ((uint2 *)aux)[cached4 + i4] = make_uint2(b0, b1);
+            }
+            return;
+        }
+        if (p.kv_dtype == 2u) {
+            float4 r4 = {0.f, 0.f, 0.f, 0.f};
+            float local_amax = 0.f;
+            if (lane < d4) {
+                float4 a4 = ((const float4 *)x)[src4 + lane];
+                r4.x = ergo_bf(a4.x);
+                r4.y = ergo_bf(a4.y);
+                r4.z = ergo_bf(a4.z);
+                r4.w = ergo_bf(a4.w);
+                local_amax = fmaxf(fmaxf(fabsf(r4.x), fabsf(r4.y)), fmaxf(fabsf(r4.z), fabsf(r4.w)));
+            }
+            float amax = ergo_max32(local_amax);
+            float q_scale = (amax > 0.f) ? (amax / 448.f) : 1.f;
+            float inv_scale = (amax > 0.f) ? (448.f / amax) : 0.f;
+            if (lane == 0) {
+                float *scales = (float *)((uint8_t *)aux + ergo_kv_scale_off(p.cap, p.kv_heads, d));
+                scales[(size_t)p.cap * p.kv_heads + (size_t)(pos % p.cap) * p.kv_heads + kh] = q_scale;
+            }
+            if (lane < d4) {
+                uint32_t packed = (uint32_t)ergo_f32_to_e4m3(r4.x * inv_scale) |
+                                  ((uint32_t)ergo_f32_to_e4m3(r4.y * inv_scale) << 8) |
+                                  ((uint32_t)ergo_f32_to_e4m3(r4.z * inv_scale) << 16) |
+                                  ((uint32_t)ergo_f32_to_e4m3(r4.w * inv_scale) << 24);
+                ((uint32_t *)aux)[cached4 + lane] = packed;
+            }
+            return;
+        }
         for (unsigned i4 = lane; i4 < d4; i4 += 32u) {
             float4 a4 = ((const float4 *)x)[src4 + i4];
             float4 res4 = { ergo_bf(a4.x), ergo_bf(a4.y), ergo_bf(a4.z), ergo_bf(a4.w) };
@@ -1641,6 +1968,72 @@ static __global__ void kernel_ergo_prep_b1_fast(ds4_ergo_args p, float *out, flo
     }
     float inv = ERGO_RSQRT(ergo_sum32(sum) / (float)d + p.eps);
     const float *scale = key ? v : w;
+    if (key && p.kv_dtype == 1u) {
+        size_t cached4 = cached >> 2;
+        for (unsigned i4 = lane; i4 < d4; i4 += 32u) {
+            float4 a4 = ((const float4 *)x)[src4 + i4];
+            float4 w4 = ((const float4 *)scale)[i4];
+            float a0 = ergo_bf(ergo_bf(a4.x) * inv * w4.x);
+            float b0 = ergo_bf(ergo_bf(a4.y) * inv * w4.y);
+            float a1 = ergo_bf(ergo_bf(a4.z) * inv * w4.z);
+            float b1 = ergo_bf(ergo_bf(a4.w) * inv * w4.w);
+            float r0 = a0, r1 = b0, r2 = a1, r3 = b1;
+            if (p.window) {
+                float4 cs4 = ((const float4 *)map)[i4];
+                r0 = a0 * cs4.x - b0 * cs4.y;
+                r1 = b0 * cs4.x + a0 * cs4.y;
+                r2 = a1 * cs4.z - b1 * cs4.w;
+                r3 = b1 * cs4.z + a1 * cs4.w;
+            }
+            uint32_t p0 = (uint32_t)ergo_f32_to_bf16_bits(r0) |
+                          ((uint32_t)ergo_f32_to_bf16_bits(r1) << 16);
+            uint32_t p1 = (uint32_t)ergo_f32_to_bf16_bits(r2) |
+                          ((uint32_t)ergo_f32_to_bf16_bits(r3) << 16);
+            ((uint2 *)aux)[cached4 + i4] = make_uint2(p0, p1);
+        }
+        return;
+    }
+    if (key && p.kv_dtype == 2u) {
+        size_t cached4 = cached >> 2;
+        float4 r4 = {0.f, 0.f, 0.f, 0.f};
+        float local_amax = 0.f;
+        if (lane < d4) {
+            float4 a4 = ((const float4 *)x)[src4 + lane];
+            float4 w4 = ((const float4 *)scale)[lane];
+            float a0 = ergo_bf(ergo_bf(a4.x) * inv * w4.x);
+            float b0 = ergo_bf(ergo_bf(a4.y) * inv * w4.y);
+            float a1 = ergo_bf(ergo_bf(a4.z) * inv * w4.z);
+            float b1 = ergo_bf(ergo_bf(a4.w) * inv * w4.w);
+            if (p.window) {
+                float4 cs4 = ((const float4 *)map)[lane];
+                r4.x = ergo_bf(a0 * cs4.x - b0 * cs4.y);
+                r4.y = ergo_bf(b0 * cs4.x + a0 * cs4.y);
+                r4.z = ergo_bf(a1 * cs4.z - b1 * cs4.w);
+                r4.w = ergo_bf(b1 * cs4.z + a1 * cs4.w);
+            } else {
+                r4.x = a0;
+                r4.y = b0;
+                r4.z = a1;
+                r4.w = b1;
+            }
+            local_amax = fmaxf(fmaxf(fabsf(r4.x), fabsf(r4.y)), fmaxf(fabsf(r4.z), fabsf(r4.w)));
+        }
+        float amax = ergo_max32(local_amax);
+        float q_scale = (amax > 0.f) ? (amax / 448.f) : 1.f;
+        float inv_scale = (amax > 0.f) ? (448.f / amax) : 0.f;
+        if (lane == 0) {
+            float *scales = (float *)((uint8_t *)aux + ergo_kv_scale_off(p.cap, p.kv_heads, d));
+            scales[(size_t)(pos % p.cap) * p.kv_heads + kh] = q_scale;
+        }
+        if (lane < d4) {
+            uint32_t packed = (uint32_t)ergo_f32_to_e4m3(r4.x * inv_scale) |
+                              ((uint32_t)ergo_f32_to_e4m3(r4.y * inv_scale) << 8) |
+                              ((uint32_t)ergo_f32_to_e4m3(r4.z * inv_scale) << 16) |
+                              ((uint32_t)ergo_f32_to_e4m3(r4.w * inv_scale) << 24);
+            ((uint32_t *)aux)[cached4 + lane] = packed;
+        }
+        return;
+    }
     float *dest = key ? aux + cached : out + (size_t)h * d;
     for (unsigned i4 = lane; i4 < d4; i4 += 32u) {
         float4 a4 = ((const float4 *)x)[src4 + i4];

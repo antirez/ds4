@@ -36,6 +36,7 @@ enum ds4_ergo_op { ERGO_NORM, ERGO_MIX, ERGO_RELU2, ERGO_GATHER, ERGO_ROUTE, ERG
 typedef struct {
     uint32_t op, dim, rows, heads, kv_heads, head_dim, pos, cap, window, used, expert;
     float eps, theta;
+    uint32_t kv_dtype; /* 0 = F32, 1 = BF16, 2 = FP8_E4M3 */
 } ds4_ergo_args;
 
 int ds4_gpu_ergo_rows(const ds4_ergo_args *args, ds4_gpu_tensor *out, ds4_gpu_tensor *aux,
