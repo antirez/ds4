@@ -114,7 +114,9 @@ typedef struct ergo_session {
     ergo_slot banks[2]; /* Last 2*n cache entries are views when allocated. */
     uint32_t batch, nslots, pinned_slots, ctx, kv_dtype;
     uint32_t tier0_begin, tier0_end, tier1_begin, tier1_end;
-    uint32_t planned_pin_layers, planned_pin_slots;
+    uint32_t planned_pin_layers, planned_pin_slots, planned_pin_count;
+    uint32_t planned_pin_order[DS4_MAX_LAYER];
+    int32_t pinned_layer_base[DS4_MAX_LAYER];
     uint64_t small_up, small_down;
     bool two_tier;
     int32_t prob_head[2], prob_tail[2], prot_head[2], prot_tail[2];
@@ -1377,7 +1379,7 @@ static void ergo_host_cache_init(ergo_session *s, uint64_t host_bytes, uint64_t 
     uint64_t total_small_experts = 0, total_large_experts = 0, total_unpinned_experts = 0;
     for (uint32_t l = g_ds4_shape.n_leading_dense; l < DS4_N_LAYER; l++) {
         const ergo_layer *layer = &s->m->layers[l];
-        if (layer->expert_base < s->pinned_slots)
+        if (s->pinned_layer_base[l] >= 0)
             continue;
         unpinned_bytes += layer->up->bytes + layer->down->bytes;
         total_unpinned_experts += layer->n_experts;
@@ -1592,7 +1594,7 @@ static void ergo_host_cache_init(ergo_session *s, uint64_t host_bytes, uint64_t 
             uint32_t n_items = 0;
             for (uint32_t l = g_ds4_shape.n_leading_dense; l < DS4_N_LAYER; l++) {
                 const ergo_layer *layer = &s->m->layers[l];
-                if (layer->expert_base < s->pinned_slots)
+                if (s->pinned_layer_base[l] >= 0)
                     continue;
                 int htier =
                     (s->two_tier && !(layer->up_bytes <= s->small_up && layer->down_bytes <= s->small_down))
@@ -1706,84 +1708,213 @@ static bool ergo_parse_pin_max_layers(uint32_t *out) {
     return true;
 }
 
+static bool ergo_pin_is_smallest(void) {
+    const char *env = getenv("DS4_ERGO_PIN_POLICY");
+    if (env && strcmp(env, "leading") == 0)
+        return false;
+    return true;
+}
+
+static double ergo_parse_pin_frac(bool smallest) {
+    double def = smallest ? 0.55 : 0.50;
+    const char *env = getenv("DS4_ERGO_PIN_FRAC");
+    if (!env || !env[0])
+        return def;
+    char *end = NULL;
+    errno = 0;
+    double val = strtod(env, &end);
+    if (errno != 0 || end == env || *end != '\0' || val != val)
+        return def;
+    if (val <= 0.0)
+        return 0.0;
+    if (val > 0.90)
+        return 0.90;
+    return val;
+}
+
+typedef struct ergo_pin_cand {
+    uint32_t layer;
+    uint64_t bytes;
+} ergo_pin_cand;
+
+static int ergo_pin_cand_cmp(const void *a, const void *b) {
+    const ergo_pin_cand *ca = (const ergo_pin_cand *)a;
+    const ergo_pin_cand *cb = (const ergo_pin_cand *)b;
+    if (ca->bytes < cb->bytes)
+        return -1;
+    if (ca->bytes > cb->bytes)
+        return 1;
+    if (ca->layer < cb->layer)
+        return -1;
+    if (ca->layer > cb->layer)
+        return 1;
+    return 0;
+}
+
+static void ergo_plan_pin_order(const ergo_session *s, bool pin_smallest, uint64_t max_pin_bytes,
+                                uint32_t max_pin_slots, uint64_t need_pin, uint32_t pin_max_layers,
+                                uint32_t *out_order, uint32_t *out_count, uint32_t *out_slots,
+                                uint64_t *out_bytes, uint64_t *out_up_bytes,
+                                uint64_t *out_down_bytes) {
+    *out_count = 0;
+    *out_slots = 0;
+    *out_bytes = 0;
+    *out_up_bytes = 0;
+    *out_down_bytes = 0;
+    ergo_pin_cand cands[DS4_MAX_LAYER];
+    uint32_t n_cand = 0;
+    for (uint32_t l = g_ds4_shape.n_leading_dense; l < DS4_N_LAYER && l < DS4_MAX_LAYER; l++) {
+        const ergo_layer *layer = &s->m->layers[l];
+        if (layer->n_experts == 0)
+            continue;
+        uint64_t l_bytes = (uint64_t)layer->n_experts * (layer->up_bytes + layer->down_bytes);
+        cands[n_cand++] = (ergo_pin_cand){.layer = l, .bytes = l_bytes};
+    }
+    if (pin_smallest && n_cand > 1)
+        qsort(cands, n_cand, sizeof(cands[0]), ergo_pin_cand_cmp);
+    for (uint32_t i = 0; i < n_cand; i++) {
+        if (*out_count >= pin_max_layers)
+            break;
+        if (!pin_smallest && *out_bytes >= need_pin)
+            break;
+        uint32_t l = cands[i].layer;
+        const ergo_layer *layer = &s->m->layers[l];
+        uint32_t nl = layer->n_experts;
+        uint64_t l_up = (uint64_t)nl * layer->up_bytes;
+        uint64_t l_down = (uint64_t)nl * layer->down_bytes;
+        uint64_t l_bytes = l_up + l_down;
+        if (*out_bytes + l_bytes > max_pin_bytes || *out_slots + nl > max_pin_slots) {
+            if (pin_smallest)
+                continue;
+            break;
+        }
+        out_order[(*out_count)++] = l;
+        *out_slots += nl;
+        *out_bytes += l_bytes;
+        *out_up_bytes += l_up;
+        *out_down_bytes += l_down;
+    }
+}
+
+static bool ergo_pin_layer_range(ergo_session *s, uint32_t l, uint32_t slot_base) {
+    const ergo_layer *layer = &s->m->layers[l];
+    uint32_t nl = layer->n_experts;
+    for (uint32_t e = 0; e < nl; e++) {
+        uint32_t slot_idx = slot_base + e;
+        ergo_slot *slot = &s->io.slots[slot_idx];
+        uint32_t key = layer->expert_base + e;
+        slot->key = (int)key;
+        slot->age = UINT64_MAX;
+        s->directory[key] = (int)slot_idx;
+        s->io.jobs[e] = (ergo_job){
+            .up_off = layer->up->abs_offset + (uint64_t)e * layer->up_bytes,
+            .down_off = layer->down->abs_offset + (uint64_t)e * layer->down_bytes,
+            .up_bytes = layer->up_bytes,
+            .down_bytes = layer->down_bytes,
+            .up_ptr = slot->up_ptr,
+            .down_ptr = slot->down_ptr,
+            .up_tensor = slot->up,
+            .down_tensor = slot->down,
+            .up_dst_off = 0,
+            .down_dst_off = 0,
+            .pairs = 1,
+            .index = e};
+    }
+    ergo_start_reads(&s->io, nl);
+    if (!ergo_wait_reads(&s->io, nl, NULL))
+        return false;
+#ifdef __linux__
+    (void)posix_fadvise(s->io.fd, (off_t)layer->up->abs_offset, (off_t)layer->up->bytes,
+                        POSIX_FADV_DONTNEED);
+    (void)posix_fadvise(s->io.fd, (off_t)layer->down->abs_offset, (off_t)layer->down->bytes,
+                        POSIX_FADV_DONTNEED);
+#endif
+    s->pinned_layer_base[l] = (int32_t)slot_base;
+    return true;
+}
+
 static bool ergo_pin_leading_layers(ergo_session *s, uint64_t host_bytes) {
+    if (!s->io.use_device || getenv("DS4_ERGO_NO_PIN"))
+        return true;
+    if (s->all_resident) {
+        uint32_t pinned_slots = 0;
+        uint64_t pinned_bytes = 0;
+        uint32_t n_pinned_layers = 0;
+        for (uint32_t l = g_ds4_shape.n_leading_dense; l < DS4_N_LAYER && l < DS4_MAX_LAYER; l++) {
+            const ergo_layer *layer = &s->m->layers[l];
+            if (layer->n_experts == 0)
+                continue;
+            if (!ergo_pin_layer_range(s, l, layer->expert_base))
+                return false;
+            pinned_slots += layer->n_experts;
+            pinned_bytes += layer->up->bytes + layer->down->bytes;
+            n_pinned_layers++;
+        }
+        s->pinned_slots = pinned_slots;
+        if (pinned_slots > 0)
+            fprintf(stderr,
+                    "ds4: pinned %u Ergo expert pairs (policy=all-resident, %u layers, %.2f GiB) in VRAM, "
+                    "0.00 GiB remaining for page cache\n",
+                    pinned_slots, n_pinned_layers, ds4_bytes_to_gib(pinned_bytes));
+        return true;
+    }
 #ifdef __linux__
     uint64_t reserve = ergo_host_pin_reserve(host_bytes);
-    if (!s->io.use_device || s->all_resident || host_bytes <= reserve ||
-        getenv("DS4_ERGO_NO_PIN"))
+    if (host_bytes <= reserve)
+        return true;
+    bool pin_smallest = ergo_pin_is_smallest();
+    double pin_frac = ergo_parse_pin_frac(pin_smallest);
+    if (pin_frac <= 0.0)
         return true;
     uint32_t pin_max_layers = UINT32_MAX;
     bool has_pin_max = ergo_parse_pin_max_layers(&pin_max_layers);
     if (has_pin_max && pin_max_layers == 0)
         return true;
     uint64_t target_ram = host_bytes - reserve;
-    if (s->m->total_expert_bytes <= target_ram)
+    if (!pin_smallest && s->m->total_expert_bytes <= target_ram)
         return true;
-    uint64_t need_pin = s->m->total_expert_bytes - target_ram;
-    if (s->two_tier && s->planned_pin_layers == 0)
-        return true;
-    if (!s->two_tier && s->nslots <= DS4_N_EXPERT_USED * 4)
-        return true;
-    uint32_t max_pin_slots = s->nslots / 2;
-    if (max_pin_slots > s->nslots - DS4_N_EXPERT_USED * 4)
-        max_pin_slots = s->nslots - DS4_N_EXPERT_USED * 4;
-    if (s->two_tier)
-        max_pin_slots = s->planned_pin_slots;
+    if (s->two_tier) {
+        if (s->planned_pin_count == 0)
+            return true;
+    } else {
+        if (s->nslots <= DS4_N_EXPERT_USED * 4)
+            return true;
+        uint32_t max_pin_slots = (uint32_t)((double)s->nslots * pin_frac);
+        if (max_pin_slots > s->nslots - DS4_N_EXPERT_USED * 4)
+            max_pin_slots = s->nslots - DS4_N_EXPERT_USED * 4;
+        uint64_t need_pin = (!pin_smallest && s->m->total_expert_bytes > target_ram)
+                                ? (s->m->total_expert_bytes - target_ram)
+                                : 0;
+        uint32_t dummy_slots = 0;
+        uint64_t dummy_bytes = 0, dummy_up = 0, dummy_down = 0;
+        ergo_plan_pin_order(s, pin_smallest, UINT64_MAX, max_pin_slots, need_pin, pin_max_layers,
+                            s->planned_pin_order, &s->planned_pin_count, &dummy_slots,
+                            &dummy_bytes, &dummy_up, &dummy_down);
+        if (s->planned_pin_count == 0)
+            return true;
+    }
     uint32_t pinned_slots = 0;
     uint64_t pinned_bytes = 0;
-    uint32_t last_layer = 0;
-    uint32_t max_layer = s->two_tier ? g_ds4_shape.n_leading_dense + s->planned_pin_layers : DS4_N_LAYER;
-    if (has_pin_max && max_layer > g_ds4_shape.n_leading_dense + pin_max_layers)
-        max_layer = g_ds4_shape.n_leading_dense + pin_max_layers;
-    for (uint32_t l = g_ds4_shape.n_leading_dense; l < max_layer; l++) {
-        if (!s->two_tier && pinned_bytes >= need_pin)
-            break;
+    for (uint32_t i = 0; i < s->planned_pin_count; i++) {
+        uint32_t l = s->planned_pin_order[i];
         const ergo_layer *layer = &s->m->layers[l];
-        uint32_t nl = layer->n_experts;
-        if (pinned_slots + nl > max_pin_slots)
-            break;
-        for (uint32_t e = 0; e < nl; e++) {
-            uint32_t slot_idx = pinned_slots + e;
-            ergo_slot *slot = &s->io.slots[slot_idx];
-            uint32_t key = layer->expert_base + e;
-            slot->key = (int)key;
-            slot->age = UINT64_MAX;
-            s->directory[key] = (int)slot_idx;
-            s->io.jobs[e] = (ergo_job){
-                .up_off = layer->up->abs_offset + (uint64_t)e * layer->up_bytes,
-                .down_off = layer->down->abs_offset + (uint64_t)e * layer->down_bytes,
-                .up_bytes = layer->up_bytes,
-                .down_bytes = layer->down_bytes,
-                .up_ptr = slot->up_ptr,
-                .down_ptr = slot->down_ptr,
-                .up_tensor = slot->up,
-                .down_tensor = slot->down,
-                .up_dst_off = 0,
-                .down_dst_off = 0,
-                .pairs = 1,
-                .index = e};
-        }
-        ergo_start_reads(&s->io, nl);
-        if (!ergo_wait_reads(&s->io, nl, NULL))
+        if (!ergo_pin_layer_range(s, l, pinned_slots))
             return false;
-        (void)posix_fadvise(s->io.fd, (off_t)layer->up->abs_offset, (off_t)layer->up->bytes,
-                            POSIX_FADV_DONTNEED);
-        (void)posix_fadvise(s->io.fd, (off_t)layer->down->abs_offset, (off_t)layer->down->bytes,
-                            POSIX_FADV_DONTNEED);
-        pinned_slots += nl;
+        pinned_slots += layer->n_experts;
         pinned_bytes += layer->up->bytes + layer->down->bytes;
-        last_layer = l;
     }
     s->pinned_slots = pinned_slots;
     if (pinned_slots > 0)
         fprintf(stderr,
-                "ds4: pinned %u Ergo expert pairs (layers %u..%u, %.2f GiB) in VRAM, %.2f GiB remaining "
-                "for page cache\n",
-                pinned_slots, g_ds4_shape.n_leading_dense, last_layer, ds4_bytes_to_gib(pinned_bytes),
-                ds4_bytes_to_gib(s->m->total_expert_bytes - pinned_bytes));
+                "ds4: pinned %u Ergo expert pairs (policy=%s, %u layers, %.2f GiB) in VRAM, %.2f GiB "
+                "remaining for page cache\n",
+                pinned_slots, pin_smallest ? "smallest" : "leading", s->planned_pin_count,
+                ds4_bytes_to_gib(pinned_bytes),
+                ds4_bytes_to_gib(s->m->total_expert_bytes > pinned_bytes
+                                     ? s->m->total_expert_bytes - pinned_bytes
+                                     : 0));
     return true;
 #else
-    (void)s;
     (void)host_bytes;
     return true;
 #endif
@@ -1798,6 +1929,8 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
     session->ergo = s;
     s->m = e->ergo;
     s->ctx = ctx;
+    for (uint32_t l = 0; l < DS4_MAX_LAYER; l++)
+        s->pinned_layer_base[l] = -1;
     for (unsigned i = 0; i < 1024u; i++)
         s->miss_host_slot[i] = -1;
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
@@ -1968,36 +2101,41 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
             wanted = (available + 4) / 5;
         } else if (io->use_device && avail_bytes >= per) {
             uint64_t plan_pin_bytes = 0;
+            uint32_t plan_order[DS4_MAX_LAYER];
+            uint32_t plan_count = 0;
 #ifdef __linux__
             uint64_t reserve = ergo_host_pin_reserve(host_bytes);
-            if (host_bytes > reserve && full_bytes > host_bytes - reserve &&
-                !getenv("DS4_ERGO_NO_PIN")) {
-                uint64_t need_pin = full_bytes - (host_bytes - reserve);
-                uint32_t pin_max_layers = UINT32_MAX;
-                bool has_pin_max = ergo_parse_pin_max_layers(&pin_max_layers);
-                for (uint32_t l = g_ds4_shape.n_leading_dense; l < DS4_N_LAYER; l++) {
-                    if (has_pin_max && plan_pin_layers >= pin_max_layers)
-                        break;
-                    if (plan_pin_bytes >= need_pin)
-                        break;
-                    const ergo_layer *layer = &s->m->layers[l];
-                    uint64_t l_up = (uint64_t)layer->n_experts * layer->up_bytes;
-                    uint64_t l_down = (uint64_t)layer->n_experts * layer->down_bytes;
-                    uint64_t l_bytes = l_up + l_down;
-                    if (plan_pin_bytes + l_bytes > avail_bytes / 2)
-                        break;
-                    plan_pin_layers++;
-                    plan_pin_slots += layer->n_experts;
-                    plan_pin_bytes += l_bytes;
-                    plan_pin_up_bytes += l_up;
-                    plan_pin_down_bytes += l_down;
-                }
+            bool pin_smallest = ergo_pin_is_smallest();
+            double pin_frac = ergo_parse_pin_frac(pin_smallest);
+            uint32_t pin_max_layers = UINT32_MAX;
+            bool has_pin_max = ergo_parse_pin_max_layers(&pin_max_layers);
+            if (host_bytes > reserve && !getenv("DS4_ERGO_NO_PIN") && pin_frac > 0.0 &&
+                !(has_pin_max && pin_max_layers == 0) &&
+                (pin_smallest || full_bytes > host_bytes - reserve)) {
+                uint64_t need_pin = (!pin_smallest && full_bytes > host_bytes - reserve)
+                                        ? (full_bytes - (host_bytes - reserve))
+                                        : 0;
+                uint64_t max_pin_bytes = (uint64_t)((double)avail_bytes * pin_frac);
+                uint64_t min_dyn_bytes = (uint64_t)DS4_N_EXPERT_USED * 4 * per;
+                if (avail_bytes > min_dyn_bytes && max_pin_bytes > avail_bytes - min_dyn_bytes)
+                    max_pin_bytes = avail_bytes - min_dyn_bytes;
+                uint32_t max_pin_slots = available > DS4_N_EXPERT_USED * 4
+                                             ? (uint32_t)(available - DS4_N_EXPERT_USED * 4)
+                                             : 0;
+                ergo_plan_pin_order(s, pin_smallest, max_pin_bytes, max_pin_slots, need_pin,
+                                    pin_max_layers, plan_order, &plan_count, &plan_pin_slots,
+                                    &plan_pin_bytes, &plan_pin_up_bytes, &plan_pin_down_bytes);
+                plan_pin_layers = plan_count;
             }
 #endif
-            uint32_t first_unpinned = g_ds4_shape.n_leading_dense + plan_pin_layers;
+            bool is_pinned[DS4_MAX_LAYER] = {0};
+            for (uint32_t i = 0; i < plan_count; i++)
+                is_pinned[plan_order[i]] = true;
             small_up = UINT64_MAX;
             small_down = UINT64_MAX;
-            for (uint32_t l = first_unpinned; l < DS4_N_LAYER; l++) {
+            for (uint32_t l = g_ds4_shape.n_leading_dense; l < DS4_N_LAYER && l < DS4_MAX_LAYER; l++) {
+                if (is_pinned[l])
+                    continue;
                 const ergo_layer *layer = &s->m->layers[l];
                 if (layer->up_bytes < small_up)
                     small_up = layer->up_bytes;
@@ -2010,7 +2148,9 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
             }
             uint32_t n_small_layers = 0, n_large_layers = 0;
             uint64_t total_small_experts = 0, total_large_experts = 0;
-            for (uint32_t l = first_unpinned; l < DS4_N_LAYER; l++) {
+            for (uint32_t l = g_ds4_shape.n_leading_dense; l < DS4_N_LAYER && l < DS4_MAX_LAYER; l++) {
+                if (is_pinned[l])
+                    continue;
                 const ergo_layer *layer = &s->m->layers[l];
                 if (layer->up_bytes <= small_up && layer->down_bytes <= small_down) {
                     n_small_layers++;
@@ -2049,6 +2189,9 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
                 s->two_tier = true;
                 s->planned_pin_layers = plan_pin_layers;
                 s->planned_pin_slots = plan_pin_slots;
+                s->planned_pin_count = plan_count;
+                for (uint32_t i = 0; i < plan_count; i++)
+                    s->planned_pin_order[i] = plan_order[i];
                 s->tier0_begin = plan_pin_slots;
                 s->tier0_end = plan_pin_slots + (uint32_t)tier0_slots;
                 s->tier1_begin = s->tier0_end;
@@ -2213,8 +2356,8 @@ static bool ergo_session_create(ds4_session *session, ds4_engine *e, uint32_t ct
         } else if (s->two_tier) {
             uint64_t up_off = 0, down_off = 0;
             uint32_t slot_idx = 0;
-            for (uint32_t li = 0; li < plan_pin_layers; li++) {
-                const ergo_layer *layer = &s->m->layers[g_ds4_shape.n_leading_dense + li];
+            for (uint32_t li = 0; li < s->planned_pin_count; li++) {
+                const ergo_layer *layer = &s->m->layers[s->planned_pin_order[li]];
                 for (uint32_t j = 0; j < layer->n_experts; j++, slot_idx++) {
                     ergo_slot *slot = &io->slots[slot_idx];
                     slot->up = ds4_gpu_tensor_view(s->slot_up_slab, up_off, layer->up_bytes);
@@ -3834,7 +3977,7 @@ static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsig
             use_gpu_router = (shared_done && s->opt_gpu_router && s->router_ctx != NULL &&
                               alpha == 0.0f && l->w[E_BIAS] != NULL && l->n_experts <= 256u &&
                               DS4_N_EXPERT_USED <= 8u);
-            layer_pinned = (use_gpu_router && l->expert_base + l->n_experts <= s->pinned_slots &&
+            layer_pinned = (use_gpu_router && il < DS4_MAX_LAYER && s->pinned_layer_base[il] >= 0 &&
                             s->mid_row_views[0] != NULL && s->routes_row_views[0] != NULL &&
                             (d & 3u) == 0u &&
                             (l->up_type == 8 || l->up_type == 10 || l->up_type == 11 ||
@@ -3844,7 +3987,7 @@ static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsig
                              l->down_type == 12 || l->down_type == 16 || l->down_type == 17 ||
                              l->down_type == 19 || l->down_type == 29));
             need_spec_here = (layer_pinned && spec_enabled && next_l != NULL &&
-                              next_l->expert_base + next_l->n_experts > s->pinned_slots &&
+                              il + 1 < DS4_MAX_LAYER && s->pinned_layer_base[il + 1] < 0 &&
                               next_l->w[E_BIAS] != NULL && next_l->n_experts <= 256u);
             pinned_eligible = (layer_pinned && s->opt_cuda_graph && s->pinned_graphs != NULL &&
                                s->pinned_graph_fused_tail != NULL && s->pinned_graph_norm_ready != NULL &&
@@ -3952,7 +4095,7 @@ static bool ergo_forward(ds4_session *session, const int *ids, unsigned b, unsig
                 if (pm_rt >= 0)
                     pm_rt = ds4_gpu_ergo_prof_span(s->prof, DS4_ERGO_PROF_SHARED, pm_rt);
                 if (!ds4_gpu_ergo_pinned_multi_b1(
-                        s->router_ctx, l->expert_base, s->route_exps,
+                        s->router_ctx, (uint32_t)s->pinned_layer_base[il], s->route_exps,
                         l->up_type, l->down_type, d, DS4_N_FF_EXP, DS4_N_EXPERT_USED)) {
                     if (graph_capturing)
                         ds4_gpu_ergo_graph_free(ds4_gpu_ergo_graph_end_capture(s->io.device_id));
