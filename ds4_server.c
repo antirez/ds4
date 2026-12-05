@@ -16025,6 +16025,11 @@ int main(int argc, char **argv) {
                       cfg.kv_cache_reject_different_quant, cfg.kv_cache);
         s.kv.fixed_overhead_bytes =
             ds4_engine_checkpoint_fixed_overhead_bytes(engine, cfg.ctx_size);
+        if (s.kv.fixed_overhead_bytes) {
+            server_log(DS4_LOG_KVCACHE,
+                       "ds4-server: KV disk cache fixed payload per checkpoint %.3f MiB (eviction scoring)",
+                       (double)s.kv.fixed_overhead_bytes / (1024.0 * 1024.0));
+        }
     }
     if (s.disable_exact_dsml_tool_replay) {
         server_log(DS4_LOG_DEFAULT,
