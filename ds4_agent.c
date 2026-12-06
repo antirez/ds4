@@ -129,6 +129,15 @@ typedef struct {
 } agent_hints;
 
 typedef struct {
+    FILE *fp;
+    char *path;
+    unsigned turn;
+    bool midline;
+} agent_chatlog;
+
+static void chatlog_byte(agent_chatlog *log, const char *role, unsigned char c);
+
+typedef struct {
     ds4_engine *engine;
     agent_config *cfg;
     ds4_session *session;
@@ -136,6 +145,8 @@ typedef struct {
     ds4_vision_span *images;
     size_t image_count;
     size_t image_cap;
+    agent_chatlog chatlog;
+    bool chatlog_needs_prompt;
     char *cache_dir;
     char *sysprompt_path;
     char session_sha[41];
@@ -210,6 +221,8 @@ typedef struct agent_syntax agent_syntax;
 typedef struct {
     ds4_engine *engine;
     agent_worker *worker;
+    agent_chatlog *chatlog;
+    bool log_only;
     bool format_thinking;
     bool format_markdown;
     bool in_think;
@@ -1443,7 +1456,12 @@ static char *agent_build_qwen_tools_prompt(bool edit_upto, bool vision) {
 
 static char *agent_dsml41_tools_prompt(const char *source);
 
-static char *agent_build_tools_prompt(ds4_engine *engine, bool edit_upto) {
+static const char chatlog_instruction[] =
+    "The conversation log is available in the bash tool at \"$DS4_CHAT_LOG\". "
+    "It keeps earlier turns across compaction. Use grep -nF or tail to recall them. "
+    "Each line starts with a turn number and <user>, <agent>, <tool>, or <event>.\n";
+
+static char *agent_model_tools_prompt(ds4_engine *engine, bool edit_upto) {
     if (agent_tool_syntax_for_engine(engine) == AGENT_TOOL_SYNTAX_QWEN)
         return agent_build_qwen_tools_prompt(edit_upto, ds4_engine_has_vision(engine));
     if (agent_tool_syntax_for_engine(engine) == AGENT_TOOL_SYNTAX_GLM)
@@ -1455,6 +1473,15 @@ static char *agent_build_tools_prompt(ds4_engine *engine, bool edit_upto) {
         prompt = next;
     }
     return prompt;
+}
+
+static char *agent_build_tools_prompt(ds4_engine *engine, bool edit_upto) {
+    char *model = agent_model_tools_prompt(engine, edit_upto);
+    size_t n = strlen(model);
+    model = xrealloc(model, n + 1 + sizeof(chatlog_instruction));
+    model[n] = '\n';
+    memcpy(model + n + 1, chatlog_instruction, sizeof(chatlog_instruction));
+    return model;
 }
 
 static const char agent_dsml_syntax_reminder[] =
@@ -2530,6 +2557,7 @@ static char *agent_tail_capture_take(agent_tail_capture *t, size_t *len) {
 }
 
 static void renderer_write(agent_token_renderer *r, const char *s, size_t n) {
+    if (r->log_only) return;
     if (r->capture) agent_tail_capture_append(r->capture, s, n);
     else agent_publish(r->worker, s, n);
 }
@@ -3566,6 +3594,8 @@ static void renderer_markdown_finish(agent_token_renderer *r) {
 }
 
 static void renderer_write_char(agent_token_renderer *r, char c) {
+    if (r->chatlog && !r->in_think) chatlog_byte(r->chatlog, "agent", (unsigned char)c);
+    if (r->log_only) return;
     if (!r->format_markdown || r->in_think) {
         renderer_markdown_emit_pending_literals(r);
         renderer_hint_end(r);
@@ -4703,6 +4733,139 @@ static bool agent_mkdir_p(const char *path) {
     return ok;
 }
 
+/* Each live conversation has its own append-only file, including after a
+ * switch. A saved KV records a point in history; a small, separate bookmark
+ * identifies its exact log prefix without changing the KV format. */
+static void chatlog_close(agent_chatlog *log) {
+    if (log->fp) {
+        if (log->midline) fputc('\n', log->fp);
+        fclose(log->fp);
+    }
+    free(log->path);
+    memset(log, 0, sizeof(*log));
+}
+
+static bool chatlog_new(agent_chatlog *log) {
+    const char *home = getenv("HOME");
+    char *dir = ds4_kvstore_path_join(home && *home ? home : ".", ".ds4/chatlogs");
+    struct stat st;
+    bool ok = agent_mkdir_p(dir) && lstat(dir, &st) == 0;
+    if (ok && (!S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077))) {
+        errno = EACCES;
+        ok = false;
+    }
+    char *absolute = ok ? realpath(dir, NULL) : NULL;
+    free(dir);
+    if (!absolute) return false;
+    char *path = ds4_kvstore_path_join(absolute, "chat-XXXXXX");
+    free(absolute);
+    int fd = mkstemp(path);
+    if (fd >= 0) {
+        if (fcntl(fd, F_SETFD, FD_CLOEXEC) == 0)
+            log->fp = fdopen(fd, "w");
+        if (!log->fp) {
+            int saved = errno;
+            close(fd);
+            unlink(path);
+            errno = saved;
+        }
+    }
+    if (!log->fp) { free(path); return false; }
+    setvbuf(log->fp, NULL, _IOLBF, 0);
+    log->path = path;
+    return true;
+}
+
+static void chatlog_byte(agent_chatlog *log, const char *role, unsigned char c) {
+    if (!log->midline) fprintf(log->fp, "%04u <%s> ", log->turn, role);
+    if ((c < 32 && c != '\n' && c != '\t') || c == 127)
+        fprintf(log->fp, "\\x%02x", c);
+    else
+        fputc(c, log->fp);
+    log->midline = c != '\n';
+}
+
+static bool chatlog_finish_line(agent_chatlog *log) {
+    if (log->midline) fputc('\n', log->fp);
+    log->midline = false;
+    return fflush(log->fp) == 0 && !ferror(log->fp);
+}
+
+static void chatlog_record(agent_chatlog *log, const char *role, const char *s, size_t n) {
+    if (!log->fp) return;
+    if (log->midline) chatlog_finish_line(log);
+    for (size_t i = 0; i < n; i++) chatlog_byte(log, role, (unsigned char)s[i]);
+    if (!n) chatlog_byte(log, role, '\n');
+    chatlog_finish_line(log);
+}
+
+static char *chatlog_sibling(agent_chatlog *log, const char *name) {
+    const char *slash = strrchr(log->path, '/');
+    char *dir = xstrndup(log->path, (size_t)(slash - log->path));
+    char *path = ds4_kvstore_path_join(dir, name);
+    free(dir);
+    return path;
+}
+
+static char *chatlog_bookmark(agent_chatlog *log, const char *id, const char *digest) {
+    char name[96];
+    snprintf(name, sizeof(name), "%s-%s.ref", id, digest);
+    return chatlog_sibling(log, name);
+}
+
+static bool chatlog_checkpoint(agent_chatlog *log, const char *id, const char *digest) {
+    if (!chatlog_finish_line(log)) return false;
+    off_t end = ftello(log->fp);
+    if (end < 0) return false;
+    char *tmp = chatlog_sibling(log, ".save-XXXXXX");
+    int fd = mkstemp(tmp);
+    if (fd < 0) { free(tmp); return false; }
+    const char *base = strrchr(log->path, '/') + 1;
+    bool ok = dprintf(fd, "%s %lld %u\n", base, (long long)end, log->turn) > 0;
+    if (close(fd) != 0) ok = false;
+    char *ref = chatlog_bookmark(log, id, digest);
+    if (ok) ok = rename(tmp, ref) == 0;
+    if (!ok) unlink(tmp);
+    free(ref);
+    free(tmp);
+    return ok;
+}
+
+/* Return 0 for an old save or a removed log, 1 for a restored prefix, and
+ * -1 for an unreadable or damaged checkpoint. Never mix in a later branch. */
+static int chatlog_restore(agent_chatlog *log, const char *id, const char *digest) {
+    char *ref = chatlog_bookmark(log, id, digest);
+    FILE *f = fopen(ref, "r");
+    free(ref);
+    if (!f) return errno == ENOENT ? 0 : -1;
+    char suffix[7], extra;
+    long long end;
+    unsigned turn;
+    int n = fscanf(f, "chat-%6[a-zA-Z0-9] %lld %u %c", suffix, &end, &turn, &extra);
+    fclose(f);
+    if (n != 3 || strlen(suffix) != 6 || end < 0) { errno = EINVAL; return -1; }
+    char base[12];
+    snprintf(base, sizeof(base), "chat-%s", suffix);
+    char *source = chatlog_sibling(log, base);
+    int fd = open(source, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    free(source);
+    if (fd < 0) return errno == ENOENT ? 0 : -1;
+    struct stat st;
+    bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= end;
+    char buf[16384];
+    while (ok && end > 0) {
+        size_t want = end > (long long)sizeof(buf) ? sizeof(buf) : (size_t)end;
+        ssize_t got = read(fd, buf, want);
+        if (got < 0 && errno == EINTR) continue;
+        ok = got > 0 && fwrite(buf, 1, (size_t)got, log->fp) == (size_t)got;
+        if (ok) end -= got;
+    }
+    close(fd);
+    if (!ok || !chatlog_finish_line(log)) { errno = EIO; return -1; }
+    log->turn = turn;
+    return 1;
+}
+
 static char *agent_default_cache_dir(void) {
     const char *home = getenv("HOME");
     if (!home || !home[0]) home = ".";
@@ -4749,6 +4912,8 @@ static void agent_worker_clear_session_identity(agent_worker *w) {
 }
 
 typedef struct {
+    char text_digest[41];
+    bool has_chatlog_prompt;
     bool has_title_trailer;
     bool legacy_identity;
     char *title;
@@ -4989,6 +5154,8 @@ static bool agent_kv_load_path(agent_worker *w, const char *path,
         }
         if (meta_out) {
             agent_kv_session_meta_free(meta_out);
+            ds4_kvstore_sha1_bytes_hex(text, text_bytes, meta_out->text_digest);
+            meta_out->has_chatlog_prompt = strstr(text, chatlog_instruction) != NULL;
             meta_out->has_title_trailer = has_title;
             meta_out->legacy_identity = !has_title;
             meta_out->created_at = hdr.created_at;
@@ -5431,6 +5598,8 @@ static bool agent_worker_reset_to_sysprompt(agent_worker *w, char *err, size_t e
     agent_wake_locked(w);
     pthread_mutex_unlock(&w->mu);
     w->datetime_context_injected = false;
+    chatlog_close(&w->chatlog);
+    w->chatlog_needs_prompt = false;
     agent_worker_clear_session_identity(w);
     free(text);
     ds4_tokens_free(&sys);
@@ -5542,6 +5711,14 @@ static bool agent_worker_save_session_now(agent_worker *w, char sha_out[41],
     agent_session_identity_sha(w->session_title, w->session_created_at, sha);
     char *path = agent_kv_path_for_sha(w->cache_dir, sha);
 
+    char digest[41];
+    ds4_kvstore_sha1_bytes_hex(text, text_len, digest);
+    if (w->chatlog.fp && !chatlog_checkpoint(&w->chatlog, sha, digest)) {
+        snprintf(err, err_len, "saving chat log: %s", strerror(errno));
+        free(path);
+        free(text);
+        return false;
+    }
     bool ok = agent_kv_save_path(w, path, &w->transcript,
                                  "agent-session", sha_out,
                                  w->session_title, w->session_created_at,
@@ -5717,6 +5894,8 @@ static agent_chat_headers agent_get_chat_headers(ds4_engine *engine) {
         if (ds4_engine_is_glm_dsa(engine)) {
             ds4_tokenize_rendered_chat(engine, "<|observation|>", &h.header[AGENT_ROLE_TOOL]);
             ds4_tokenize_rendered_chat(engine, "<|system|>", &h.header[AGENT_ROLE_SYSTEM]);
+        } else if (ds4_engine_is_deepseek41(engine)) {
+            ds4_tokenize_rendered_chat(engine, "<｜System｜>", &h.header[AGENT_ROLE_SYSTEM]);
         }
     }
     ds4_tokens_push(&h.header[AGENT_ROLE_END], ds4_token_eos(engine));
@@ -5921,15 +6100,15 @@ static void agent_history_publish_limited(agent_worker *w, const char *p,
     if (end > start && end[-1] != '\n') agent_publish(w, "\n", 1);
 }
 
-static void agent_history_render_assistant(agent_worker *w,
+static void agent_history_render_assistant(agent_worker *w, agent_chatlog *log,
                                            const char *p, const char *end) {
-    agent_history_trim(&p, &end);
+    if (!log) agent_history_trim(&p, &end);
     if (p >= end) return;
     bool source_truncated = false;
-    (void)agent_history_tail_start(p, end,
-                                   AGENT_HISTORY_ASSISTANT_MAX_LINES,
-                                   AGENT_HISTORY_ASSISTANT_MAX_BYTES,
-                                   &source_truncated);
+    if (!log) {
+        (void)agent_history_tail_start(p, end, AGENT_HISTORY_ASSISTANT_MAX_LINES,
+                                      AGENT_HISTORY_ASSISTANT_MAX_BYTES, &source_truncated);
+    }
     bool use_color = isatty(STDOUT_FILENO) != 0;
     agent_tail_capture tail = {
         .cap = source_truncated ? AGENT_HISTORY_ASSISTANT_MAX_BYTES : 0,
@@ -5942,10 +6121,12 @@ static void agent_history_render_assistant(agent_worker *w,
          * switching back to a session, not reading a different transcript
          * format.  Tool calls are still dry-rendered below, so replay never
          * executes tools or mutates transcript state. */
-        .format_markdown = true,
-        .use_color = use_color && !source_truncated,
+        .format_markdown = !log,
+        .use_color = !log && use_color && !source_truncated,
         .last_output_newline = true,
         .capture = source_truncated ? &tail : NULL,
+        .chatlog = log,
+        .log_only = log != NULL,
     };
     agent_tool_syntax tool_syntax = agent_tool_syntax_for_engine(w->engine);
     agent_dsml_parser dsml = {
@@ -6052,7 +6233,7 @@ static void agent_history_render(agent_worker *w, const char *text, size_t len,
             } else {
                 agent_publish(w, "Assistant:\n", strlen("Assistant:\n"));
             }
-            agent_history_render_assistant(w, tp, te);
+            agent_history_render_assistant(w, NULL, tp, te);
         }
     }
 
@@ -6065,19 +6246,14 @@ static void agent_history_render(agent_worker *w, const char *text, size_t len,
 }
 
 /* Render recent saved transcript text without mutating the live session. */
-static bool agent_worker_show_history(agent_worker *w, int user_turns,
-                                      char *err, size_t err_len) {
-    if (!worker_is_idle(w)) {
-        snprintf(err, err_len, "model is busy");
-        return false;
-    }
+static void agent_read_chat_history(agent_worker *w, const ds4_tokens *t, int user_turns,
+                                    agent_chatlog *log) {
     agent_chat_headers h = agent_get_chat_headers(w->engine);
     agent_history_message *messages = NULL;
     int count = 0, cap = 0;
     agent_buf text = {0};
     agent_role role = AGENT_ROLE_OTHER;
     size_t start = 0;
-    const ds4_tokens *t = &w->transcript;
     for (int i = 0; i <= t->len;) {
         agent_role next = i == t->len ? AGENT_ROLE_END :
                           agent_role_at(&h, t->v + i, t->len - i);
@@ -6108,10 +6284,39 @@ static bool agent_worker_show_history(agent_worker *w, int user_turns,
             free(piece);
         }
     }
-    agent_history_render(w, text.ptr ? text.ptr : "", text.len, messages, count, user_turns);
+    if (log) {
+        const char gap[] = "Recovered from the saved model context. Earlier compacted turns may be missing.";
+        chatlog_record(log, "event", gap, sizeof(gap) - 1);
+        for (int i = 0; i < count; i++) {
+            const agent_history_message *m = &messages[i];
+            const char *p = (text.ptr ? text.ptr : "") + m->start;
+            size_t n = m->end - m->start;
+            if (m->role == AGENT_ROLE_USER && agent_history_has_prefix(p, p + n,
+                    "[ds4-agent compacted earlier conversation. Durable task-state summary follows.]")) {
+                chatlog_record(log, "event", p, n);
+            } else if (m->role == AGENT_ROLE_USER) {
+                log->turn++;
+                chatlog_record(log, "user", p, n);
+            } else if (m->role == AGENT_ROLE_ASSISTANT) {
+                agent_history_render_assistant(w, log, p, p + n);
+                chatlog_finish_line(log);
+            }
+        }
+    } else {
+        agent_history_render(w, text.ptr ? text.ptr : "", text.len, messages, count, user_turns);
+    }
     free(text.ptr);
     free(messages);
     agent_free_chat_headers(&h);
+}
+
+static bool agent_worker_show_history(agent_worker *w, int user_turns,
+                                      char *err, size_t err_len) {
+    if (!worker_is_idle(w)) {
+        snprintf(err, err_len, "model is busy");
+        return false;
+    }
+    agent_read_chat_history(w, &w->transcript, user_turns, NULL);
     return true;
 }
 
@@ -6532,7 +6737,21 @@ static bool agent_worker_switch_session(agent_worker *w, const char *prefix,
     agent_kv_session_meta meta = {0};
     bool ok = agent_kv_load_path(w, path, sha, NULL, 0, &loaded, &meta,
                                  err, err_len);
+    agent_chatlog log = {0};
     if (ok) {
+        int restored = chatlog_new(&log) ? chatlog_restore(&log, sha, meta.text_digest) : -1;
+        if (restored == 0) agent_read_chat_history(w, &loaded, 0, &log);
+        if (restored < 0 || !chatlog_finish_line(&log)) {
+            snprintf(err, err_len, "restoring chat log: %s", strerror(errno));
+            if (log.path) unlink(log.path);
+            chatlog_close(&log);
+            ok = false;
+        }
+    }
+    if (ok) {
+        chatlog_close(&w->chatlog);
+        w->chatlog = log;
+        w->chatlog_needs_prompt = !meta.has_chatlog_prompt;
         agent_worker_images_clear(w);
         ds4_tokens_free(&w->transcript);
         w->transcript = loaded;
@@ -8911,7 +9130,7 @@ static void *agent_bash_monitor(void *arg) {
 
 /* Do not fork the inference process: copying its wired, private model mappings
  * can exhaust memory before the child gets to exec, even with copy-on-write. */
-static int agent_bash_spawn(pid_t *pid, int tmpfd, const int pipefd[2],
+static int agent_bash_spawn(pid_t *pid, int tmpfd, const int pipefd[2], const char *log_path,
                             const char *cmd) {
     posix_spawnattr_t attr;
     posix_spawn_file_actions_t actions;
@@ -8933,7 +9152,22 @@ static int agent_bash_spawn(pid_t *pid, int tmpfd, const int pipefd[2],
     if (!rc) rc = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO,
                                                  "/dev/null", O_RDONLY, 0);
     char *argv[] = {"sh", "-c", (char *)(cmd ? cmd : ""), NULL};
-    if (!rc) rc = posix_spawn(pid, "/bin/sh", &actions, &attr, argv, environ);
+    size_t nenv = 0;
+    while (environ[nenv]) nenv++;
+    char **env = xmalloc((nenv + 2) * sizeof(*env));
+    size_t n = 0;
+    for (size_t i = 0; i < nenv; i++)
+        if (strncmp(environ[i], "DS4_CHAT_LOG=", 13)) env[n++] = environ[i];
+    agent_buf binding = {0};
+    if (log_path) {
+        agent_buf_puts(&binding, "DS4_CHAT_LOG=");
+        agent_buf_puts(&binding, log_path);
+        env[n++] = binding.ptr;
+    }
+    env[n] = NULL;
+    if (!rc) rc = posix_spawn(pid, "/bin/sh", &actions, &attr, argv, env);
+    free(binding.ptr);
+    free(env);
     posix_spawn_file_actions_destroy(&actions);
     posix_spawnattr_destroy(&attr);
     return rc;
@@ -8969,7 +9203,7 @@ static agent_bash_job *agent_bash_start(agent_worker *w, const char *cmd,
                 fcntl(pipefd[0], F_SETFD, FD_CLOEXEC) < 0 ||
                 fcntl(pipefd[1], F_SETFD, FD_CLOEXEC) < 0)) rc = errno;
     pid_t pid;
-    if (!rc) rc = agent_bash_spawn(&pid, tmpfd, pipefd, cmd);
+    if (!rc) rc = agent_bash_spawn(&pid, tmpfd, pipefd, w->chatlog.path, cmd);
     if (rc) {
         snprintf(err, err_len, "failed to spawn shell: %s", strerror(rc));
         close(pipefd[0]);
@@ -9484,6 +9718,33 @@ static char *agent_execute_tool_call(agent_worker *w, const agent_tool_call *cal
     }
 }
 
+/* Record the outcome, never the command output (which may itself be log text). */
+static void chatlog_tool(agent_chatlog *log, const agent_tool_call *call, const char *result) {
+    if (!log->fp) return;
+    const char *name = call->name ? call->name : "unknown";
+    const char *path = agent_tool_arg_value(call, "path");
+    const char *status = !strncmp(result, "Tool error:", 11) ? "error" : "ok";
+    char exit_status[48];
+    if (!strncmp(result, "bash job=", 9)) {
+        const char *line = strchr(result, '\n');
+        int code;
+        if (line && sscanf(line + 1, "exit_status=%d", &code) == 1) {
+            snprintf(exit_status, sizeof(exit_status), "exit %d", code);
+            status = exit_status;
+        } else status = "job started";
+    }
+    agent_buf msg = {0};
+    agent_buf_append(&msg, name, strcspn(name, "\r\n"));
+    if (path && *path) {
+        agent_buf_puts(&msg, " ");
+        agent_buf_append(&msg, path, strcspn(path, "\r\n"));
+    }
+    agent_buf_puts(&msg, " — ");
+    agent_buf_puts(&msg, status);
+    chatlog_record(log, "tool", msg.ptr, msg.len);
+    free(msg.ptr);
+}
+
 static agent_tool_observation agent_execute_tool_observation(
         agent_worker *w, const agent_tool_calls *calls) {
     agent_tool_observation obs;
@@ -9494,10 +9755,13 @@ static agent_tool_observation agent_execute_tool_observation(
                  calls->v[i].name ? calls->v[i].name : "unknown");
         agent_tool_observation_puts(&obs, hdr);
         if (calls->v[i].name && !strcmp(calls->v[i].name, "view_image")) {
+            size_t before = obs.image_count;
             agent_tool_view_image(w, &calls->v[i], &obs);
+            chatlog_tool(&w->chatlog, &calls->v[i], obs.image_count > before ? "ok" : "Tool error:");
             continue;
         }
         char *res = agent_execute_tool_call(w, &calls->v[i]);
+        chatlog_tool(&w->chatlog, &calls->v[i], res);
         agent_tool_observation_puts(&obs, res);
         if (res[0] && res[strlen(res) - 1] != '\n')
             agent_tool_observation_puts(&obs, "\n");
@@ -10191,7 +10455,18 @@ static bool agent_worker_append_user(agent_worker *w, const char *text,
             ok = false;
         }
     }
-    if (ok) agent_tokens_append_range(&w->transcript, &message, 0, message.len);
+    if (ok && !w->chatlog.fp && !chatlog_new(&w->chatlog)) {
+        snprintf(err, err_len, "opening chat log: %s", strerror(errno));
+        ok = false;
+    }
+    if (ok) {
+        w->chatlog.turn++;
+        chatlog_record(&w->chatlog, "user", text, strlen(text));
+        if (ferror(w->chatlog.fp)) {
+            snprintf(err, err_len, "writing chat log: %s", strerror(errno));
+            ok = false;
+        } else agent_tokens_append_range(&w->transcript, &message, 0, message.len);
+    }
     ds4_tokens_free(&message);
     return ok;
 }
@@ -10366,6 +10641,10 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
     }
     agent_worker_maybe_append_datetime_context(w);
     agent_worker_append_hints_context(w);
+    if (w->chatlog_needs_prompt) {
+        ds4_chat_append_message(w->engine, &w->transcript, "system", chatlog_instruction);
+        w->chatlog_needs_prompt = false;
+    }
     agent_trace_text(w, "user", user_text ? user_text : "",
                      user_text ? strlen(user_text) : 0);
     if (!agent_worker_append_user(w, user_text, compact_err, sizeof(compact_err))) {
@@ -10497,6 +10776,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         resume_assistant = false;
         agent_token_renderer renderer = {
             .engine = w->engine,
+            .chatlog = &w->chatlog,
             .worker = w,
             .format_thinking = ds4_think_mode_enabled(think_mode),
             .format_markdown = use_color,
@@ -10697,10 +10977,17 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                                   dsml.state != AGENT_DSML_SEARCH;
         agent_stream_text(&stream, NULL, 0, true);
         renderer_finish(&renderer);
+        /* A context rebuild can resume the same sentence at the next token. */
+        if (fflush(w->chatlog.fp) != 0 || ferror(w->chatlog.fp)) {
+            agent_dsml_parser_free(&dsml);
+            agent_set_error(w, "failed to flush conversation log");
+            return 1;
+        }
         worker_set_greedy_sampling(w, false);
         if (!got_tool && dsml.state == AGENT_DSML_DONE && dsml.calls.len > 0)
             got_tool = true;
         if (interrupted) {
+            chatlog_record(&w->chatlog, "event", "Interrupted", strlen("Interrupted"));
             agent_worker_append_assistant_turn_end(w);
             agent_dsml_parser_free(&dsml);
             agent_publish_system_status(w, "Stopped by user");
@@ -10744,6 +11031,11 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             }
             continue;
         }
+        if (!chatlog_finish_line(&w->chatlog)) {
+            agent_dsml_parser_free(&dsml);
+            agent_set_error(w, "failed to finish conversation log entry");
+            return 1;
+        }
         if (stream.dsml_in_think) {
             got_tool = false;
             malformed_tool = true;
@@ -10784,6 +11076,8 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         agent_tool_observation observation;
         agent_tool_observation_init(&observation);
         if (early_tool_error) {
+            const char *event = "Edit rejected before execution";
+            chatlog_record(&w->chatlog, "event", event, strlen(event));
             agent_tool_observation_puts(&observation, "Tool error: ");
             agent_tool_observation_puts(
                 &observation, stream.tool_preflight_error_msg[0] ?
@@ -10791,6 +11085,8 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                 "edit old selector failed before new was generated");
             agent_tool_observation_puts(&observation, "\n");
         } else if (malformed_tool) {
+            const char *event = "Malformed tool call, skipped";
+            chatlog_record(&w->chatlog, "event", event, strlen(event));
             agent_tool_observation_puts(
                 &observation,
                 tool_syntax == AGENT_TOOL_SYNTAX_QWEN ? "Tool error: invalid Qwen tool call: " :
@@ -12789,6 +13085,7 @@ static void agent_worker_free(agent_worker *w) {
     ds4_session_free(w->session);
     ds4_tokens_free(&w->transcript);
     agent_worker_images_clear(w);
+    chatlog_close(&w->chatlog);
     free(w->cache_dir);
     free(w->sysprompt_path);
     free(w->session_title);

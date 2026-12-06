@@ -142,6 +142,18 @@ behind the work, and `/hints off` to stop them. Changes take effect at the next
 conversation boundary without rebuilding the cached context. New and resumed
 sessions start with hints off.
 
+The agent can look up an earlier exchange with ordinary shell commands. For
+example, `grep -nF 'build failed' "$DS4_CHAT_LOG"` finds the original lines
+even after context compaction. The file lives under `~/.ds4/chatlogs/` and
+records each line of your messages and the agent's replies with a turn number
+and a speaker. Tool entries give the name, path when available, and outcome.
+Private reasoning and tool output are omitted.
+
+Each new chat gets its own file. When you resume a saved session, the new log
+starts with the history up to that save. For sessions saved by older versions,
+the agent can recover only the messages still in the saved context. The logs
+stay on disk after exit and are readable only by your user by default.
+
 Sessions are stored in `~/.ds4/kvcache`:
 
 | Command | Action |
