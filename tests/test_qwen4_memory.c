@@ -2,6 +2,50 @@
 #include "../ds4.c"
 #include <assert.h>
 
+static void projection_pair_mapping(uint32_t type, uint64_t row_bytes) {
+    const char fused_name[] = "blk.7.hc_attn_down_inject.weight";
+    const char down_name[] = "blk.7.hc_attn_down.weight";
+    const char inject_name[] = "blk.7.hc_attn_inject.weight";
+    const char *fused_fmt = "blk.%u.hc_attn_down_inject.weight";
+    const char *down_fmt = "blk.%u.hc_attn_down.weight";
+    const char *inject_fmt = "blk.%u.hc_attn_inject.weight";
+    ds4_tensor tensors[] = {
+        {.name = {fused_name, sizeof(fused_name) - 1}, .type = type, .ndim = 2,
+         .dim = {512, 7}, .elements = 512 * 7, .bytes = 7 * row_bytes,
+         .rel_offset = 2048, .abs_offset = 10240},
+        {.name = {down_name, sizeof(down_name) - 1}},
+        {.name = {inject_name, sizeof(inject_name) - 1}},
+    };
+    const ds4_tensor *fused = &tensors[0];
+    ds4_model model = {.tensors = tensors, .n_tensors = 1, .size = fused->abs_offset + fused->bytes};
+    ds4_layer_weights layer = {0};
+    qwen4_bind_projection_pair(&model, 7, fused_fmt, down_fmt, inject_fmt, 512, 3, 4,
+            layer.hc_attn_down_inject_views, &layer.hc_attn_down, &layer.hc_attn_inject);
+    const ds4_tensor *down = layer.hc_attn_down, *inject = layer.hc_attn_inject;
+    assert(down->type == type && inject->type == type && fused->dim[1] == 7);
+    assert(down->dim[1] == 3 && inject->dim[1] == 4);
+    assert(down->elements == 3 * 512 && inject->elements == 4 * 512);
+    assert(down->bytes == 3 * row_bytes && inject->bytes == 4 * row_bytes);
+    assert(down->rel_offset == fused->rel_offset && inject->rel_offset == down->rel_offset + down->bytes);
+    assert(down->abs_offset == fused->abs_offset && inject->abs_offset == down->abs_offset + down->bytes);
+
+    ds4_model_map_span_vec spans[2] = {0};
+    model_map_span_vec_include_layer(&spans[0], &layer);
+    model_map_span_vec_include_layer_decode_static(&spans[1], &layer);
+    for (size_t i = 0; i < 2; i++) {
+        assert(spans[i].len == 2);
+        assert(spans[i].v[0].off == fused->abs_offset && spans[i].v[0].end == inject->abs_offset);
+        assert(spans[i].v[1].off == inject->abs_offset && spans[i].v[1].end == model.size);
+        free(spans[i].v);
+    }
+
+    model.tensors = &tensors[1];
+    model.n_tensors = 2;
+    qwen4_bind_projection_pair(&model, 7, fused_fmt, down_fmt, inject_fmt, 512, 3, 4,
+            layer.hc_attn_down_inject_views, &layer.hc_attn_down, &layer.hc_attn_inject);
+    assert(layer.hc_attn_down == &tensors[1] && layer.hc_attn_inject == &tensors[2]);
+}
+
 static ds4_context_memory estimate(int ctx, uint32_t chunk) {
     ds4_context_memory m = ds4_context_memory_estimate_with_prefill_mode(
         DS4_BACKEND_METAL, ctx, chunk, true);
@@ -196,6 +240,8 @@ static void attention_query_planning(void) {
 }
 
 int main(void) {
+    projection_pair_mapping(DS4_TENSOR_BF16, 512u * 2u);
+    projection_pair_mapping(DS4_TENSOR_Q8_0, 16u * 34u);
     const ds4_shape saved = g_ds4_shape;
     g_ds4_shape = DS4_SHAPE_QWEN4_EXP;
     chunk_resolution();

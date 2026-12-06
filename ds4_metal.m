@@ -51031,18 +51031,22 @@ static bool qwen4_bind_experts(qwen4_bind *b, const void *map, uint64_t size,
 enum {
     QWEN4_K_HC_NORM_F16 = 0,
     QWEN4_K_HC_NORM_F32,
+    QWEN4_K_HC_NORM_BF16,
     QWEN4_K_HC_NORM_Q8,
     QWEN4_K_HC_NORM_REUSE_F16,
     QWEN4_K_HC_NORM_REUSE_F32,
+    QWEN4_K_HC_NORM_REUSE_BF16,
     QWEN4_K_HC_NORM_REUSE_Q8,
     QWEN4_K_HC_GATE_MIX_F16,
     QWEN4_K_HC_GATE_MIX_F16_PF,
     QWEN4_K_HC_GATE_MIX_F16_REUSE,
     QWEN4_K_HC_GATE_MIX_F32,
+    QWEN4_K_HC_GATE_MIX_BF16,
     QWEN4_K_HC_GATE_MIX_Q8,
     QWEN4_K_HC_GATE_MIX_PAIR_F16,
     QWEN4_K_HC_GATE_MIX_PAIR_F16_PF,
     QWEN4_K_HC_GATE_MIX_PAIR_F32,
+    QWEN4_K_HC_GATE_MIX_PAIR_BF16,
     QWEN4_K_HC_GATE_MIX_PAIR_Q8,
     QWEN4_K_MULTI_GEMV,
     QWEN4_K_HC_COMBINE,
@@ -51155,18 +51159,22 @@ enum {
 static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_hc_norm_f16",
     "kernel_qwen4_hc_norm_f32",
+    "kernel_qwen4_hc_norm_bf16",
     "kernel_qwen4_hc_norm_q8",
     "kernel_qwen4_hc_norm_reuse_f16",
     "kernel_qwen4_hc_norm_reuse_f32",
+    "kernel_qwen4_hc_norm_reuse_bf16",
     "kernel_qwen4_hc_norm_reuse_q8",
     "kernel_qwen4_hc_gate_mix_f16",
     "kernel_qwen4_hc_gate_mix_f16_pf",
     "kernel_qwen4_hc_gate_mix_f16_reuse",
     "kernel_qwen4_hc_gate_mix_f32",
+    "kernel_qwen4_hc_gate_mix_bf16",
     "kernel_qwen4_hc_gate_mix_q8",
     "kernel_qwen4_hc_gate_mix_pair_f16",
     "kernel_qwen4_hc_gate_mix_pair_f16_pf",
     "kernel_qwen4_hc_gate_mix_pair_f32",
+    "kernel_qwen4_hc_gate_mix_pair_bf16",
     "kernel_qwen4_hc_gate_mix_pair_q8",
     "kernel_qwen4_multi_gemv",
     "kernel_qwen4_hc_combine",
@@ -51530,13 +51538,23 @@ static int qwen4_dispatch(int kernel, const void *args, size_t args_len,
     return qwen4_dispatch_resident(kernel, args, args_len, binds, n_binds, grid, tg, tg_mem, NULL, 0u);
 }
 
-/* bytes of one hc mixer row of n elements: f16, f32 or q8_0 */
+/* Bytes of one HC mixer row in the weight tensor. */
 static uint64_t qwen4_hc_row_bytes(uint32_t weight_type, uint64_t n) {
-    return weight_type == 1u ? n * 2u : weight_type == 0u ? n * 4u : weight_type == 8u ? (n / 32u) * 34u : 0u;
+    switch (weight_type) {
+    case 0u: return n * 4u;     /* F32 */
+    case 1u: case 30u: return n * 2u;  /* F16, BF16 */
+    case 8u: return (n / 32u) * 34u;   /* Q8_0 */
+    default: return 0u;
+    }
 }
 
-static int qwen4_hc_kernel(uint32_t weight_type, int k16, int k32, int kq8) {
-    return weight_type == 1u ? k16 : weight_type == 0u ? k32 : kq8;
+static int qwen4_hc_kernel(uint32_t weight_type, int k16, int k32, int kbf16, int kq8) {
+    switch (weight_type) {
+    case 0u: return k32;
+    case 1u: return k16;
+    case 30u: return kbf16;
+    default: return kq8; /* caller checked the row size */
+    }
 }
 
 static uint32_t qwen4_expert_row_bytes(uint32_t weight_type, uint32_t in_dim) {
@@ -51641,8 +51659,8 @@ int ds4_gpu_qwen4_hc_norm_tensor(
         }
     }
     const int kernel = reuse
-        ? qwen4_hc_kernel(weight_type, QWEN4_K_HC_NORM_REUSE_F16, QWEN4_K_HC_NORM_REUSE_F32, QWEN4_K_HC_NORM_REUSE_Q8)
-        : qwen4_hc_kernel(weight_type, QWEN4_K_HC_NORM_F16, QWEN4_K_HC_NORM_F32, QWEN4_K_HC_NORM_Q8);
+        ? qwen4_hc_kernel(weight_type, QWEN4_K_HC_NORM_REUSE_F16, QWEN4_K_HC_NORM_REUSE_F32, QWEN4_K_HC_NORM_REUSE_BF16, QWEN4_K_HC_NORM_REUSE_Q8)
+        : qwen4_hc_kernel(weight_type, QWEN4_K_HC_NORM_F16, QWEN4_K_HC_NORM_F32, QWEN4_K_HC_NORM_BF16, QWEN4_K_HC_NORM_Q8);
     return qwen4_dispatch(kernel, &args, sizeof(args), b, 5,
                           MTLSizeMake(reuse ? n_hc : n_hc * DS4_QWEN4_HC_CHUNKS, n_tokens, 1), MTLSizeMake(128, 1, 1), 0);
 }
@@ -51675,11 +51693,11 @@ int ds4_gpu_qwen4_hc_gate_mix_tensor(
         (prefetch_override >= 0 ? prefetch_override > 0 : ds4_gpu_device_is_m5_or_m6_apple_silicon());
     const int kernel = pair ? (prefetch ? QWEN4_K_HC_GATE_MIX_PAIR_F16_PF
                                         : qwen4_hc_kernel(weight_type, QWEN4_K_HC_GATE_MIX_PAIR_F16,
-                                              QWEN4_K_HC_GATE_MIX_PAIR_F32, QWEN4_K_HC_GATE_MIX_PAIR_Q8))
+                                              QWEN4_K_HC_GATE_MIX_PAIR_F32, QWEN4_K_HC_GATE_MIX_PAIR_BF16, QWEN4_K_HC_GATE_MIX_PAIR_Q8))
                             : reuse ? QWEN4_K_HC_GATE_MIX_F16_REUSE
                             : prefetch ? QWEN4_K_HC_GATE_MIX_F16_PF
                             : qwen4_hc_kernel(weight_type, QWEN4_K_HC_GATE_MIX_F16, QWEN4_K_HC_GATE_MIX_F32,
-                                       QWEN4_K_HC_GATE_MIX_Q8);
+                                       QWEN4_K_HC_GATE_MIX_BF16, QWEN4_K_HC_GATE_MIX_Q8);
     /* More independent output rows share the activated inputs in MTP and
      * the legacy single-token mixer. Each SIMD still owns exactly one row
      * with the original lane mapping and reduction order. */
@@ -52053,9 +52071,9 @@ int ds4_gpu_qwen4_ple_conv_tensor(
         uint32_t weight_type, uint32_t n_tokens, uint32_t n_channels, uint32_t conv_kernel, uint32_t dilation,
         ds4_gpu_tensor *snap_history, uint32_t snap_tok,
         ds4_gpu_tensor *snap2_history, uint32_t snap2_tok) {
-    const uint32_t wsize = weight_type == 1u ? 2u : weight_type == 0u ? 4u : 0u;
-    struct { uint32_t n_tokens, n_channels, conv_kernel, dilation, weight_f16, snap_tok, snap2_tok, pad2; } args =
-        { n_tokens, n_channels, conv_kernel, dilation, weight_type == 1u ? 1u : 0u,
+    const uint32_t wsize = weight_type == 0u ? 4u : (weight_type == 1u || weight_type == 30u) ? 2u : 0u;
+    struct { uint32_t n_tokens, n_channels, conv_kernel, dilation, weight_type, snap_tok, snap2_tok, pad2; } args =
+        { n_tokens, n_channels, conv_kernel, dilation, weight_type,
           snap_history ? snap_tok : UINT32_MAX, snap2_history ? snap2_tok : UINT32_MAX, 0 };
     if (wsize == 0) return 0;
     const uint64_t rows = (uint64_t)n_tokens * n_channels * sizeof(float);

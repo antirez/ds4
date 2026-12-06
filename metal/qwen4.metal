@@ -42,11 +42,16 @@ struct ds4_metal_args_qwen4_hc_norm {
 
 #define QWEN4_HC_CHUNKS 8   /* threadgroups per stream; each recomputes the stream RMS */
 
-/* element readers for the hc mixer weights: f16, f32 and q8_0 rows */
+/* Element readers for HC mixer weights. Read BF16 as bits on all Metal devices. */
 struct qwen4_w_f16 {
     device const half *p;
     qwen4_w_f16(device const char *base) : p((device const half *)base) {}
     float at(uint64_t i) const { return (float)p[i]; }
+};
+struct qwen4_w_bf16 {
+    device const ushort *p;
+    qwen4_w_bf16(device const char *base) : p((device const ushort *)base) {}
+    float at(uint64_t i) const { return as_type<float>((uint)p[i] << 16); }
 };
 struct qwen4_w_f32 {
     device const float *p;
@@ -133,6 +138,7 @@ kernel void kernel_qwen4_hc_norm<W>(constant ds4_metal_args_qwen4_hc_norm &, dev
         device const float *, device const char *, device float *, device float *, uint3, ushort, ushort3, ushort, ushort);
 QWEN4_HC_NORM_INSTANCE(f16, qwen4_w_f16)
 QWEN4_HC_NORM_INSTANCE(f32, qwen4_w_f32)
+QWEN4_HC_NORM_INSTANCE(bf16, qwen4_w_bf16)
 QWEN4_HC_NORM_INSTANCE(q8, qwen4_w_q8)
 
 /* Large batches have enough (token, stream) groups to compute the stream RMS
@@ -204,6 +210,7 @@ kernel void kernel_qwen4_hc_norm_reuse<W>(constant ds4_metal_args_qwen4_hc_norm 
         device const float *, device const char *, device float *, device float *, uint3, ushort, ushort3, ushort, ushort);
 QWEN4_HC_NORM_REUSE_INSTANCE(f16, qwen4_w_f16)
 QWEN4_HC_NORM_REUSE_INSTANCE(f32, qwen4_w_f32)
+QWEN4_HC_NORM_REUSE_INSTANCE(bf16, qwen4_w_bf16)
 QWEN4_HC_NORM_REUSE_INSTANCE(q8, qwen4_w_q8)
 
 /* 2*sigmoid(inj/hc) with inj[s] = sum of the hc*chunks norm partials for s */
@@ -283,6 +290,7 @@ kernel void kernel_qwen4_hc_gate_mix<W>(constant ds4_metal_args_qwen4_hc_gate_mi
         device const float *, device const char *, device float *, uint3, ushort3, ushort, ushort);
 QWEN4_HC_MIX_INSTANCE(f16, qwen4_w_f16)
 QWEN4_HC_MIX_INSTANCE(f32, qwen4_w_f32)
+QWEN4_HC_MIX_INSTANCE(bf16, qwen4_w_bf16)
 QWEN4_HC_MIX_INSTANCE(q8, qwen4_w_q8)
 
 /* F16 gate/mix with eight terms loaded ahead per lane round. The generic,
@@ -513,6 +521,7 @@ kernel void kernel_qwen4_hc_gate_mix_pair<W>(constant ds4_metal_args_qwen4_hc_ga
         device const float *, device const char *, device float *, threadgroup float2 *, uint3, ushort, ushort3, ushort, ushort);
 QWEN4_HC_MIX_PAIR_INSTANCE(f16, qwen4_w_f16)
 QWEN4_HC_MIX_PAIR_INSTANCE(f32, qwen4_w_f32)
+QWEN4_HC_MIX_PAIR_INSTANCE(bf16, qwen4_w_bf16)
 QWEN4_HC_MIX_PAIR_INSTANCE(q8, qwen4_w_q8)
 
 struct ds4_metal_args_qwen4_hc_combine {
@@ -1136,7 +1145,7 @@ struct ds4_metal_args_qwen4_ple_conv {
     uint32_t n_channels;
     uint32_t conv_kernel;
     uint32_t dilation;
-    uint32_t weight_f16;   /* taps stored as half */
+    uint32_t weight_type;  /* GGML F32, F16 or BF16 */
     uint32_t snap_tok;     /* copy the history after this token into snap_history */
     uint32_t snap2_tok;    /* second snapshot point for 3-row MTP verifies */
     uint32_t pad2;
@@ -1151,7 +1160,7 @@ kernel void kernel_qwen4_ple_conv(
         device const float *gated,      /* [T][C] */
         device const float *normed,     /* [T][C] */
         device float       *history,    /* [(K-1)*dil][C] */
-        device const char  *weight,     /* [C][K] taps, f32 or f16 */
+        device const char  *weight,     /* [C][K] taps */
         device float       *snap_history,
         device float       *snap2_history,
         uint3 tgpig [[threadgroup_position_in_grid]],
@@ -1167,7 +1176,12 @@ kernel void kernel_qwen4_ple_conv(
     float hist[9];
     for (uint t = 0; t < H; t++) hist[t] = history[t * C + c];
     float taps[4];
-    for (uint t = 0; t < K; t++) taps[t] = (args.weight_f16 ? (float)((device const half *)weight)[c * K + t] : ((device const float *)weight)[c * K + t]);
+    for (uint t = 0; t < K; t++) {
+        const uint i = c * K + t;
+        if (args.weight_type == 30u) taps[t] = qwen4_w_bf16(weight).at(i);
+        else if (args.weight_type == 1u) taps[t] = (float)((device const half *)weight)[i];
+        else taps[t] = ((device const float *)weight)[i];
+    }
 
     for (uint tok = 0; tok < args.n_tokens; tok++) {
         const float cur = normed[tok * C + c];

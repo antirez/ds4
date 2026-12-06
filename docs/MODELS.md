@@ -140,6 +140,20 @@ or the [server image API](SERVER.md#images). V4 Flash vision encoders do not
 work with V4.1. See [conversion](../gguf-tools/README.md#convert-deepseek-v41-flash)
 to build the GGUFs from safetensors.
 
+## Qwen4-35B-A3B
+
+The Metal CLI runs `Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf` directly. This
+pack stores all routed expert matrices in Q4_K and the shared expert
+matrices in BF16. Its 38.15 GiB BF16 n-gram table is read from disk on
+demand. On a 64 GiB M1 Max, a 512-token context and a prefill chunk of
+64 use 22.70 GiB of resident weights and about 0.32 GiB of context buffers.
+
+```sh
+make ds4
+./ds4 -m /path/to/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf --metal \
+  --ctx 512 --prefill-chunk 64 --nothink --temp 0 -p "What is two plus two?"
+```
+
 ## Qwen3.8 Flash Next
 
 `./download_model.sh qwen38-q2` downloads one **137.10 GiB** GGUF: 41.73 GiB

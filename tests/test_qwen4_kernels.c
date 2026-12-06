@@ -508,23 +508,27 @@ static float *rand_vec(uint64_t n, float scale) {
 
 /* ---- hyper-connections ---- */
 
+static uint64_t arena_control_weight(arena_t *a, uint32_t type, uint64_t rows, uint64_t cols,
+                                double **shadow, float scale) {
+    switch (type) {
+    case 0u:  return arena_f32(a, rows * cols, shadow, -scale, scale);
+    case 1u:  return arena_f16(a, rows * cols, shadow, scale);
+    case 8u:  return arena_q8_0(a, rows, cols, shadow, scale);
+    case 30u: return arena_bf16(a, rows * cols, shadow, scale);
+    default: abort();
+    }
+}
+
 static void test_hc(arena_t *a, uint32_t E, uint32_t rank, uint32_t T, uint32_t wtype) {
     const bool f16 = wtype == 1u, q8 = wtype == 8u;
     const uint32_t hc = 4, dim = E * hc, CH = DS4_QWEN4_HC_CHUNKS;
     const float eps = 1e-6f;
     double *g_gamma, *g_down, *g_up, *g_inj;
     const uint64_t gamma_off = arena_f32(a, dim, &g_gamma, 0.5f, 1.5f);
-    const uint64_t down_off = q8 ? arena_q8_0(a, rank, dim, &g_down, 0.05f)
-                            : f16 ? arena_f16(a, (uint64_t)rank * dim, &g_down, 0.05f)
-                                  : arena_f32(a, (uint64_t)rank * dim, &g_down, -0.05f, 0.05f);
-    /* q8 up rows need rank % 32; smaller ranks keep f16 like the converter does */
-    const uint32_t up_type = q8 && (rank % 32) == 0 ? 8u : q8 ? 1u : wtype;
-    const uint64_t up_off = up_type == 8u ? arena_q8_0(a, dim, rank, &g_up, 0.2f)
-                          : up_type == 1u ? arena_f16(a, (uint64_t)dim * rank, &g_up, 0.2f)
-                                          : arena_f32(a, (uint64_t)dim * rank, &g_up, -0.2f, 0.2f);
-    const uint64_t inj_off = q8 ? arena_q8_0(a, hc, dim, &g_inj, 0.05f)
-                           : f16 ? arena_f16(a, (uint64_t)hc * dim, &g_inj, 0.05f)
-                                 : arena_f32(a, (uint64_t)hc * dim, &g_inj, -0.05f, 0.05f);
+    const uint32_t up_type = q8 && rank % 32u ? 1u : wtype;
+    const uint64_t down_off = arena_control_weight(a, wtype, rank, dim, &g_down, 0.05f);
+    const uint64_t up_off = arena_control_weight(a, up_type, dim, rank, &g_up, 0.2f);
+    const uint64_t inj_off = arena_control_weight(a, wtype, hc, dim, &g_inj, 0.05f);
     float *R = rand_vec((uint64_t)T * dim, 1.0f);
     float *blk = rand_vec((uint64_t)T * E, 1.0f);
 
@@ -583,9 +587,15 @@ static void test_hc(arena_t *a, uint32_t E, uint32_t rank, uint32_t T, uint32_t 
     require_ok(ds4_gpu_qwen4_hc_norm_tensor(gxn, ginj, gR, a->base, a->size, gamma_off, inj_off, wtype, T, E, hc, hc, eps),
                "hc norm");
 #ifdef __APPLE__
-    require_ok(q8 ? ds4_gpu_matmul_q8_0_tensor(glo, a->base, a->size, down_off, dim, rank, gxn, T)
-             : f16 ? ds4_gpu_matmul_f16_tensor(glo, a->base, a->size, down_off, dim, rank, gxn, T)
-                   : ds4_gpu_matmul_f32_tensor(glo, a->base, a->size, down_off, dim, rank, gxn, T), "hc down gemv");
+    if (wtype == 30u) {
+        ds4_gpu_tensor *out[] = { glo };
+        require_ok(ds4_gpu_qwen4_multi_gemv_tensor(gxn, T, dim, 1, out, a->base, a->size,
+                        &down_off, &wtype, &rank), "hc BF16 down projection");
+    } else {
+        require_ok(q8 ? ds4_gpu_matmul_q8_0_tensor(glo, a->base, a->size, down_off, dim, rank, gxn, T)
+                 : f16 ? ds4_gpu_matmul_f16_tensor(glo, a->base, a->size, down_off, dim, rank, gxn, T)
+                       : ds4_gpu_matmul_f32_tensor(glo, a->base, a->size, down_off, dim, rank, gxn, T), "hc down gemv");
+    }
 #else
     require_ok(ds4_gpu_qwen4_dense_mm_tensor(glo, gxn, a->base, a->size,
                     down_off, wtype, T, dim, rank), "hc down projection");
@@ -594,7 +604,7 @@ static void test_hc(arena_t *a, uint32_t E, uint32_t rank, uint32_t T, uint32_t 
                "hc gate mix");
     require_ok(ds4_gpu_qwen4_hc_combine_tensor(gR, gblk, ginj, T, E, hc), "hc combine");
     char name[96];
-    const char *tname = q8 ? "q8_0" : f16 ? "f16" : "f32";
+    const char *tname = q8 ? "q8_0" : f16 ? "f16" : wtype == 30u ? "bf16" : "f32";
     snprintf(name, sizeof(name), "hc E=%u rank=%u T=%u %s: xn", E, rank, T, tname);
     check_tensor(name, gxn, xn, (uint64_t)T * dim, 1e-5);
     snprintf(name, sizeof(name), "hc E=%u rank=%u T=%u %s: lowrank", E, rank, T, tname);
@@ -1113,14 +1123,14 @@ static void test_attn_groups(void) {
 
 /* ---- PLE ---- */
 
-static void test_ple(arena_t *a, uint32_t E, uint32_t T) {
+static void test_ple(arena_t *a, uint32_t E, uint32_t T, uint32_t tap_type) {
     const uint32_t hc = 4, dim = E * hc, K = 4, dil = 3, H = (K - 1) * dil;
     const float eps = 1e-6f;
     double *gk, *gq, *gc, *cw;
     const uint64_t gk_off = arena_f32(a, dim, &gk, 0.5f, 1.5f);
     const uint64_t gq_off = arena_f32(a, dim, &gq, 0.5f, 1.5f);
     const uint64_t gc_off = arena_f32(a, dim, &gc, 0.5f, 1.5f);
-    const uint64_t cw_off = arena_f32(a, (uint64_t)dim * K, &cw, -0.4f, 0.4f);
+    const uint64_t cw_off = arena_control_weight(a, tap_type, dim, K, &cw, 0.4f);
     float *R = rand_vec((uint64_t)T * dim, 1.0f);
     float *key = rand_vec((uint64_t)T * dim, 1.0f);
     float *value = rand_vec((uint64_t)T * E, 1.0f);
@@ -1178,7 +1188,7 @@ static void test_ple(arena_t *a, uint32_t E, uint32_t T) {
             ds4_gpu_tensor *vn = ds4_gpu_tensor_view(gnormed, (uint64_t)t0 * dim * 4, (uint64_t)step * dim * 4);
             require_ok(ds4_gpu_qwen4_ple_gate_tensor(vg, vn, vR, vkey, vval, a->base, a->size, gk_off, gq_off, gc_off,
                                                      step, E, hc, eps), "ple gate");
-            require_ok(ds4_gpu_qwen4_ple_conv_tensor(vR, vg, vn, ghist, a->base, a->size, cw_off, 0u, step, dim, K, dil, NULL, 0u, NULL, 0u), "ple conv");
+            require_ok(ds4_gpu_qwen4_ple_conv_tensor(vR, vg, vn, ghist, a->base, a->size, cw_off, tap_type, step, dim, K, dil, NULL, 0u, NULL, 0u), "ple conv");
             ds4_gpu_tensor_free(vn); ds4_gpu_tensor_free(vg); ds4_gpu_tensor_free(vval);
             ds4_gpu_tensor_free(vkey); ds4_gpu_tensor_free(vR);
         }
@@ -1193,6 +1203,15 @@ static void test_ple(arena_t *a, uint32_t E, uint32_t T) {
     free(normed); free(gated); free(ref_hist); free(ref_R); free(hist0); free(value); free(key); free(R);
     free(gk); free(gq); free(gc); free(cw);
 }
+
+#ifdef __APPLE__
+static void test_bf16_controls(arena_t *a) {
+    /* One token selects the decode mixer; two select the paired MTP mixer. */
+    test_hc(a, 2048, 256, 1, 30u);
+    test_hc(a, 2048, 256, 2, 30u);
+    test_ple(a, 2048, 12, 30u);
+}
+#endif
 
 /* ---- router ---- */
 
@@ -4383,7 +4402,8 @@ int main(void) {
     arena_t arena;
     arena.size = (uint64_t)(run_reuse || bench_reuse || run_mtp || run_prep ? 96u : 1536u) << 20;
 #ifdef __APPLE__
-    if (run_q8_rows) arena.size = 128ull << 20;
+    const bool run_bf16 = getenv("DS4_TEST_QWEN4_BF16_CONTROLS_ONLY") != NULL;
+    if (run_bf16 || run_q8_rows) arena.size = 128ull << 20;
 #endif
     arena.base = mmap(NULL, arena.size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     arena.used = 0;
@@ -4391,6 +4411,12 @@ int main(void) {
     setenv("DS4_QWEN4_ATTN_SPLIT_KEYS", "8", 1);
     require_ok(ds4_gpu_init(), "GPU initialization");
     require_ok(ds4_gpu_set_model_map(arena.base, arena.size), "model map registration");
+#ifdef __APPLE__
+    if (run_bf16) {
+        test_bf16_controls(&arena);
+        return 0;
+    }
+#endif
     if (getenv("DS4_TEST_QWEN4_RAW16_ONLY")) { test_raw16_prefetch(&arena); return 0; }
 
 #ifdef __APPLE__
@@ -4540,8 +4566,8 @@ int main(void) {
     test_gdn(&arena, 2, 6, 64, 9);
     test_gdn(&arena, 2, 6, 96, 17);
     printf("ple\n");
-    test_ple(&arena, 2560, 3);
-    test_ple(&arena, 64, 12);
+    test_ple(&arena, 2560, 3, 0u);
+    test_ple(&arena, 64, 12, 0u);
     printf("router\n");
     test_router(&arena, 512, 10, 3);
     test_router(&arena, 32, 10, 5);
@@ -4621,6 +4647,9 @@ int main(void) {
     test_mtp(&arena, 64, 4);
     test_hc_norm_reuse(&arena);
     test_gdn_prefill_dispatch();
+#ifdef __APPLE__
+    test_bf16_controls(&arena);
+#endif
     printf("all qwen4 kernel tests passed\n");
     return 0;
 }

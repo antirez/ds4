@@ -7314,6 +7314,37 @@ static void test_server_unit_group(void) {
     ds4_server_unit_tests_run();
 }
 
+#ifndef DS4_NO_GPU
+static void test_qwen4_35b_chat(void) {
+    ds4_engine *e = test_get_engine(false);
+    if (!e || !ds4_model_is_qwen4_35b()) {
+        puts("qwen4-35b-chat: Qwen4-35B-A3B model required, skipped");
+        return;
+    }
+
+    /* Qwen's reference chat encoder, revision 849378c8. In the user
+     * message, the literal <think> is text. In the assistant prefix it
+     * is a control token followed immediately by the no-thinking marker. */
+    const int expected[] = {
+        248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 974, 13, 248046, 198,
+        248045, 846, 198, 361, 26003, 29, 248046, 198,
+        248045, 74455, 198, 248068, 248069
+    };
+    ds4_tokens prompt = {0}, transcript = {0};
+    ds4_encode_chat_prompt(e, NULL, " <think>", DS4_THINK_NONE, &prompt);
+    ds4_chat_begin(e, &transcript);
+    ds4_chat_append_think_prefix(e, &transcript, DS4_THINK_NONE);
+    ds4_chat_append_message(e, &transcript, "user", " <think>");
+    ds4_chat_append_assistant_prefix(e, &transcript, DS4_THINK_NONE);
+    TEST_ASSERT((size_t)prompt.len == sizeof(expected) / sizeof(*expected) &&
+                !memcmp(prompt.v, expected, sizeof(expected)));
+    TEST_ASSERT((size_t)transcript.len == sizeof(expected) / sizeof(*expected) &&
+                !memcmp(transcript.v, expected, sizeof(expected)));
+    ds4_tokens_free(&prompt);
+    ds4_tokens_free(&transcript);
+}
+#endif
+
 typedef void (*test_fn)(void);
 
 typedef struct {
@@ -7325,6 +7356,7 @@ typedef struct {
 
 static const ds4_test_entry test_entries[] = {
 #ifndef DS4_NO_GPU
+    {"--qwen4-35b-chat", "qwen4-35b-chat", "Qwen4-35B-A3B one-shot and incremental chat token IDs", test_qwen4_35b_chat},
     {"--qwen4-prefill-checkpoints", "qwen4-prefill-checkpoints", "Qwen chunk checkpoints restore matching logits and state", test_qwen_prefill_checkpoints},
     {"--qwen4-restore-reuse", "qwen4-restore-reuse", "Qwen restore discards old verifier state and rejects truncated payloads", test_qwen_restore_reused_session},
     {"--session-snapshot", "session-snapshot", "session snapshot and recurrent-state round trip", test_session_snapshot_roundtrip},
