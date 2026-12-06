@@ -3495,6 +3495,39 @@ static void test_mtp(arena_t *a, uint32_t E, uint32_t hc) {
     free(R_ref); free(cat); free(proj); free(R); free(e); free(g_e); free(g_h);
 }
 
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+/* A one-token final tile needs two history rows from its predecessor.
+ * Compare with the serial convolution, including the exact rounding. */
+static void test_conv_tiles(arena_t *a) {
+    enum { C = 259, T = 129, K = 4, H = (K-1)*C };
+    double *shadow;
+    const uint64_t off = arena_f32(a, C*K, &shadow, -0.5f, 0.5f);
+    free(shadow);
+    float *x = rand_vec(T*C, 1.0f), *initial = rand_vec(H, 1.0f);
+    for (int activate = 0; activate <= 1; activate++) {
+        ds4_gpu_tensor *batch = upload(x, T*C), *serial = upload(x, T*C);
+        ds4_gpu_tensor *bh = upload(initial, H), *sh = upload(initial, H);
+        require_ok(ds4_gpu_qwen4_conv_stream_tensor(batch, bh, a->base, a->size, off,
+                                                    T, C, K, activate), "tiled convolution");
+        for (unsigned t = 0; t < T; t += 64) {
+            const unsigned n = T-t < 64 ? T-t : 64;
+            ds4_gpu_tensor *v = ds4_gpu_tensor_view(serial, t*C*sizeof(float), n*C*sizeof(float));
+            require_ok(v && ds4_gpu_qwen4_conv_stream_tensor(v, sh, a->base, a->size, off,
+                                                             n, C, K, activate), "serial convolution");
+            ds4_gpu_tensor_free(v);
+        }
+        float *b = download(batch, T*C), *s = download(serial, T*C);
+        float *bstate = download(bh, H), *sstate = download(sh, H);
+        require_ok(!memcmp(b, s, T*C*sizeof(float)) && !memcmp(bstate, sstate, H*sizeof(float)),
+                   "tiled convolution output and history must match serial execution");
+        free(b); free(s); free(bstate); free(sstate);
+        ds4_gpu_tensor_free(batch); ds4_gpu_tensor_free(serial);
+        ds4_gpu_tensor_free(bh); ds4_gpu_tensor_free(sh);
+    }
+    free(x); free(initial);
+}
+#endif
+
 /* A split immediately below a prefill boundary uses the smaller
  * scan geometry. Compare every output and state value across that boundary,
  * including the first-token snapshot used by speculative verification. */
@@ -4773,6 +4806,9 @@ int main(void) {
     test_hc_norm_reuse(&arena);
     test_gdn_prefill_dispatch(32u, 9u);
     test_gdn_prefill_dispatch(48u, 8192u);
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+    test_conv_tiles(&arena);
+#endif
     printf("all qwen4 kernel tests passed\n");
     return 0;
 }

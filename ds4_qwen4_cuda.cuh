@@ -1647,26 +1647,70 @@ __global__ void hc_rows(float *dst, const float *up, const float *xn, unsigned E
 
 namespace qwen4_cuda {
 
-__global__ void conv(float *x, float *history, const float *w, unsigned T,
-                     unsigned C, unsigned K, bool activate,
-                     float *snap, unsigned snap_t, float *snap2, unsigned snap2_t) {
+/* Save the three input rows crossing each tile boundary before the
+ * in-place convolution overwrites them. Only the last tile updates history. */
+static constexpr unsigned conv_tile = 64;
+__global__ void conv_boundary(float *halo, const float *x, const float *history, unsigned C) {
     const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
+    const unsigned start = blockIdx.y * conv_tile;
+    const float *src = start ? x + (uint64_t)(start - 3) * C : history;
+    for (unsigned i = 0; i < 3; i++)
+        halo[((uint64_t)blockIdx.y * 3 + i) * C + c] = src[(uint64_t)i * C + c];
+}
+
+template<bool tiled>
+__global__ void conv(float *x, float *history, const float *w, unsigned T,
+                     unsigned C, unsigned K, bool activate,
+                     float *snap, unsigned snap_t, float *snap2, unsigned snap2_t,
+                     const float *halo) {
+    const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const unsigned start = tiled ? blockIdx.y * conv_tile : 0;
+    const unsigned end = tiled ? start + min(T - start, conv_tile) : T;
+    if (tiled) K = 4;
+    const float *initial = tiled ? halo + (uint64_t)blockIdx.y * 3 * C : history;
     float win[3], taps[4];
-    for (unsigned i = 0; i < K - 1; i++) win[i] = history[(uint64_t)i * C + c];
+    for (unsigned i = 0; i < K - 1; i++) win[i] = initial[(uint64_t)i * C + c];
     for (unsigned i = 0; i < K; i++) taps[i] = w[c * K + i];
-    for (unsigned t = 0; t < T; t++) {
+    #pragma unroll (tiled ? 4 : 1)
+    for (unsigned t = start; t < end; t++) {
         const uint64_t pos = (uint64_t)t * C + c;
         const float raw = x[pos];
         float v = taps[K - 1] * raw;
-        for (unsigned i = 0; i < K - 1; i++) v += taps[i] * win[i];
+        /* With four known taps nvcc can fuse the first two products the
+         * other way around. Keep the same rounding as the streaming loop. */
+        for (unsigned i = 0; i < K - 1; i++) {
+            if (tiled) v = __fmaf_rn(taps[i], win[i], v);
+            else v += taps[i] * win[i];
+        }
         for (unsigned i = 0; i + 2 < K; i++) win[i] = win[i + 1];
         win[K - 2] = raw;
         x[pos] = activate ? silu(v) : v;
-        if (snap && t == snap_t) for (unsigned i = 0; i < K - 1; i++) snap[(uint64_t)i * C + c] = win[i];
-        if (snap2 && t == snap2_t) for (unsigned i = 0; i < K - 1; i++) snap2[(uint64_t)i * C + c] = win[i];
+        if (!tiled && snap && t == snap_t) for (unsigned i = 0; i < K - 1; i++) snap[(uint64_t)i * C + c] = win[i];
+        if (!tiled && snap2 && t == snap2_t) for (unsigned i = 0; i < K - 1; i++) snap2[(uint64_t)i * C + c] = win[i];
     }
+    if (end != T) return;
     for (unsigned i = 0; i < K - 1; i++) history[(uint64_t)i * C + c] = win[i];
+}
+
+static int launch_conv(float *x, float *history, const float *w, unsigned T, unsigned C,
+        unsigned K, bool activate, float *snap, unsigned st, float *snap2, unsigned st2) {
+    const cudaStream_t stream = cuda_decode_stream();
+    const unsigned tiles = (T - 1) / conv_tile + 1;
+    if (tiles > 1 && tiles <= 65535 && K == 4 && !snap && !snap2) {
+        const uint64_t bytes = (uint64_t)tiles * 3 * C * sizeof(float);
+        float *halo = (float *)cuda_tmp_alloc(bytes, "Qwen convolution boundaries");
+        if (halo) {
+            const dim3 grid((C+127)/128, tiles);
+            conv_boundary<<<grid,128,0,stream>>>(halo,x,history,C);
+            if (!launched()) return 0;
+            conv<true><<<grid,128,0,stream>>>(x,history,w,T,C,K,activate,NULL,0,NULL,0,halo);
+            return launched();
+        }
+    }
+    conv<false><<<(C+255)/256,256,0,stream>>>(x,history,w,T,C,K,activate,snap,st,snap2,st2,NULL);
+    return launched();
 }
 
 __global__ void gdn_prep(float *qkv, float *a, float *b, const float *A, const float *bias,
@@ -1794,9 +1838,8 @@ extern "C" int ds4_gpu_qwen4_conv_stream_tensor(ds4_gpu_tensor *x, ds4_gpu_tenso
     if (!T || !C || K < 2 || K > 4 || !tensor(x, (uint64_t)T * C * 4) || !tensor(history, (uint64_t)(K - 1) * C * 4)) return 0;
     const char *w = weight(map, size, offset, (uint64_t)C * K * 4);
     if (!w) return 0;
-    conv<<<(C + 255) / 256, 256, 0, cuda_decode_stream()>>>((float *)x->ptr, (float *)history->ptr,
+    return launch_conv((float *)x->ptr, (float *)history->ptr,
         (const float *)w, T, C, K, activate, NULL, UINT_MAX, NULL, UINT_MAX);
-    return launched();
 }
 
 extern "C" int ds4_gpu_qwen4_gdn_prep_tensor(ds4_gpu_tensor *qkv, ds4_gpu_tensor *a, ds4_gpu_tensor *b,
@@ -2215,9 +2258,9 @@ extern "C" int ds4_gpu_qwen4_gdn_front_tensor(ds4_gpu_tensor *qkv, ds4_gpu_tenso
     const char *w = weight(map,size,co,C*CK*4);
     if (!w || !ds4_gpu_qwen4_dense_mm_tensor(ga,mixed,map,size,ao,type,T,K,Hv) ||
               !ds4_gpu_qwen4_dense_mm_tensor(gb,mixed,map,size,bo,type,T,K,Hv)) return 0;
-    conv<<<(C+255)/256,256,0,cuda_decode_stream()>>>((float *)qkv->ptr,(float *)state->ptr,(const float *)w,
-        T,C,CK,true,snap ? (float *)snap->ptr : NULL,st,snap2 ? (float *)snap2->ptr : NULL,st2);
-    return launched() && ds4_gpu_qwen4_gdn_prep_tensor(qkv,ga,gb,map,size,so,dto,T,Hk,Hv,D);
+    return launch_conv((float *)qkv->ptr,(float *)state->ptr,(const float *)w,
+        T,C,CK,true,snap ? (float *)snap->ptr : NULL,st,snap2 ? (float *)snap2->ptr : NULL,st2) &&
+        ds4_gpu_qwen4_gdn_prep_tensor(qkv,ga,gb,map,size,so,dto,T,Hk,Hv,D);
 }
 
 extern "C" int ds4_gpu_qwen4_decode_fusions_enabled(void) { return 1; }
