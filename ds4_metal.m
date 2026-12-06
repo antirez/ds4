@@ -51181,8 +51181,8 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_hc_gate_mix_pair_q8",
     "kernel_qwen4_multi_gemv",
     "kernel_qwen4_bf16_prefill_gemv",
-    "kernel_qwen4_bf16_prefill_pack",
-    "kernel_qwen4_bf16_prefill_mm",
+    "kernel_qwen4_bf16_prefill_pack_w16",
+    "kernel_qwen4_bf16_prefill_mm_w16",
     "kernel_qwen4_hc_combine",
     "kernel_qwen4_conv_stream",
     "kernel_qwen4_gdn_prep",
@@ -54111,16 +54111,21 @@ static id<MTLBuffer> g_qwen4_bf16_prefill_scratch;
 static NSUInteger g_qwen4_bf16_prefill_scratch_bytes;
 
 static bool qwen4_bf16_prefill_panels(uint32_t in_dim, uint32_t n_tokens, uint32_t rows,
-                                      qwen4_bind panels[2], NSUInteger *pack_groups) {
-    if (g_batch_encoder_concurrent || in_dim < 1024u || in_dim % 256u != 0u || rows < 128u ||
+                                      qwen4_bind panels[2], uint32_t *slice_tokens) {
+    if (g_batch_encoder_concurrent || in_dim < 256u || in_dim % 256u != 0u || rows < 128u ||
         ds4_gpu_env_bool("DS4_QWEN4_BF16_PREFILL_PACKED") == 0) return false;
 
     const uint64_t w_tiles = ((uint64_t)rows + 7u) / 8u;
-    const uint64_t x_tiles = ((uint64_t)n_tokens + 7u) / 8u;
-    const uint64_t tile_bytes = 8ull * in_dim * sizeof(float);
-    if (w_tiles > (64u << 20) / tile_bytes || x_tiles > (16u << 20) / tile_bytes) return false;
-    const NSUInteger x_bytes = (NSUInteger)(x_tiles * tile_bytes);
-    const NSUInteger bytes = x_bytes + (NSUInteger)(w_tiles * tile_bytes);
+    const uint64_t x_tile_bytes = 8ull * in_dim * sizeof(float);
+    const uint64_t w_tile_bytes = 8ull * in_dim * sizeof(uint16_t);
+    /* Fit complete 32-token matrix tiles in the 16 MiB activation panel. */
+    const uint32_t max_tokens = ((16u << 20) / sizeof(float) / in_dim) & ~31u;
+    /* Hold the same maximum number of weights as the former 64 MiB FP32 panel. */
+    if (w_tiles > (32u << 20) / w_tile_bytes || max_tokens == 0) return false;
+    *slice_tokens = MIN(n_tokens, max_tokens);
+    const uint64_t x_tiles = (*slice_tokens + 7u) / 8u;
+    const NSUInteger x_bytes = (NSUInteger)(x_tiles * x_tile_bytes);
+    const NSUInteger bytes = x_bytes + (NSUInteger)(w_tiles * w_tile_bytes);
     if (!ds4_gpu_ensure_scratch_buffer(&g_qwen4_bf16_prefill_scratch,
             &g_qwen4_bf16_prefill_scratch_bytes, bytes, "Qwen BF16 prefill panels")) return false;
 
@@ -54128,7 +54133,6 @@ static bool qwen4_bf16_prefill_panels(uint32_t in_dim, uint32_t n_tokens, uint32
     [g_transient_buffers addObject:g_qwen4_bf16_prefill_scratch];
     panels[0] = (qwen4_bind){g_qwen4_bf16_prefill_scratch, 0};
     panels[1] = (qwen4_bind){g_qwen4_bf16_prefill_scratch, x_bytes};
-    *pack_groups = (NSUInteger)((x_tiles + w_tiles) * (in_dim / 256u) * 8u);
     return true;
 }
 
@@ -54167,18 +54171,28 @@ int ds4_gpu_qwen4_multi_gemv_tensor(
     }
     if (!g_metal_math_safe && n_out == 1u && types[0] == 30u && n_tokens >= 8u) {
         const int override = ds4_gpu_env_bool("DS4_QWEN4_BF16_PREFILL");
-        const bool m1_prefill = n_tokens >= 64u && ds4_gpu_device_name_contains("M1 Max");
+        const bool m1_prefill = n_tokens >= 32u && ds4_gpu_device_name_contains("M1 Max");
         if (override > 0 || (override < 0 && m1_prefill)) {
             qwen4_bind panels[2];
-            NSUInteger pack_groups;
-            if (m1_prefill && qwen4_bf16_prefill_panels(in_dim, n_tokens, total, panels, &pack_groups)) {
-                const qwen4_bind pack[] = {b[0], b[1], panels[0], panels[1]};
-                if (!qwen4_dispatch(QWEN4_K_BF16_PREFILL_PACK, &args, sizeof(args), pack, 4,
-                        MTLSizeMake(pack_groups, 1, 1), MTLSizeMake(128, 1, 1), 0)) return 0;
-                const qwen4_bind mm[] = {panels[0], panels[1], b[5]};
-                return qwen4_dispatch(QWEN4_K_BF16_PREFILL_MM, &args, sizeof(args), mm, 3,
-                        MTLSizeMake((total + 15u) / 16u, (n_tokens + 31u) / 32u, 1),
-                        MTLSizeMake(256, 1, 1), 0);
+            uint32_t slice_tokens;
+            if (m1_prefill && qwen4_bf16_prefill_panels(in_dim, n_tokens, total, panels, &slice_tokens)) {
+                qwen4_bind pack[] = {b[0], b[1], panels[0], panels[1]};
+                qwen4_bind mm[] = {panels[0], panels[1], b[5]};
+                const NSUInteger groups_per_tile = (in_dim / 256u) * 8u;
+                for (uint32_t first = 0; first < n_tokens; first += args.n_tokens) {
+                    args.n_tokens = MIN(n_tokens - first, slice_tokens);
+                    pack[0].off = b[0].off + (uint64_t)first * in_dim * sizeof(float);
+                    mm[2].off = b[5].off + (uint64_t)first * total * sizeof(float);
+                    /* The pack kernel visits activation tiles first. Later slices only replace those tiles. */
+                    NSUInteger tiles = (args.n_tokens + 7u) / 8u;
+                    if (first == 0) tiles += (total + 7u) / 8u;
+                    if (!qwen4_dispatch(QWEN4_K_BF16_PREFILL_PACK, &args, sizeof(args), pack, 4,
+                            MTLSizeMake(tiles * groups_per_tile, 1, 1), MTLSizeMake(128, 1, 1), 0) ||
+                        !qwen4_dispatch(QWEN4_K_BF16_PREFILL_MM, &args, sizeof(args), mm, 3,
+                            MTLSizeMake((total + 15u) / 16u, (args.n_tokens + 31u) / 32u, 1),
+                            MTLSizeMake(256, 1, 1), 0)) return 0;
+                }
+                return 1;
             }
             const qwen4_bind projection[] = { b[0], b[1], b[5] };
             return qwen4_dispatch(QWEN4_K_BF16_PREFILL_GEMV, &args, sizeof(args), projection, 3,

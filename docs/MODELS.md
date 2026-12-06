@@ -155,14 +155,18 @@ make ds4
 ```
 
 On M1 Max, Metal tiles single-matrix BF16 projections for prefill batches
-of at least 64 tokens. For projections with at least 128 output rows and
-an input width of at least 1024 divisible by 256, Metal can pack both
-operands into FP32 matrix fragments. Each threadgroup computes 32 tokens
-by 16 output rows. Packing preserves the order of the four-element column
-groups that each lane accumulates before the final SIMD sum.
+of at least 32 tokens. For projections with at least 128 output rows and
+an input width divisible by 256, Metal packs FP32 activations and pairs
+of BF16 weights. Each threadgroup computes 32 tokens by 16 output rows,
+expanding the weights to FP32 in registers. Each SIMD group computes four
+adjacent lane sums in the original column order. The groups exchange
+their partial results once to complete the M1 Max SIMD reduction tree.
 
-The packed path uses a reusable scratch buffer capped at 80 MiB per allocation.
-Shapes outside its limits use the four-token tiled kernel from `1b9b30d`.
+The packed path reserves up to 16 MiB for activations and 32 MiB for
+weights in a reusable scratch buffer. When the activations exceed
+16 MiB, Metal processes the tokens in slices and packs the weights once
+for the entire projection. Shapes outside the packing limits use the
+four-token tiled kernel from `1b9b30d`.
 `DS4_QWEN4_BF16_PREFILL_PACKED=0` selects that earlier path for comparison.
 `DS4_QWEN4_BF16_PREFILL=0` selects the original multi-GEMV kernel, which
 also handles safe math and single-token decode.
@@ -192,6 +196,45 @@ median CLI prefill time from interleaved runs with identical settings.
 Generated output matched within each configuration. On a separate
 106-position sequence, all 248,320 FP32 vocabulary logits at each position
 matched bit for bit in both batched prefill and single-token continuation.
+
+On the same M1 Max, `ds4-bench` measured the additional prefill savings
+from the 32-token threshold and slicing relative to `6def213`. Each
+frontier started with an empty context, using `speed-bench/promessi_sposi.txt`
+and `--ctx-alloc 8192 --teacher-forced-decode --gen-tokens 64`.
+Times are medians of four interleaved runs per build after one warm-up per
+build and frontier.
+
+| Input tokens | Prefill chunk | At `6def213` | With short batches and slicing | Prefill time saved |
+| ---: | ---: | ---: | ---: | ---: |
+| 48 | 4,096 | 0.705 s | 0.523 s | 25.8% |
+| 2,048 | 1,024 | 6.991 s | 6.821 s | 2.4% |
+| 4,096 | 4,096 | 19.166 s | 13.098 s | 31.7% |
+
+Both builds produced identical logits for all 248,320 vocabulary entries
+at all three frontiers. In separate greedy CLI runs, all 224 generated token
+IDs and their top-eight log probabilities matched across five prompts
+of 43 to 3,742 tokens. The gains depend on the batch size submitted to
+Metal. A smaller `--prefill-chunk` can keep the activation panel below
+16 MiB even on a long prompt.
+
+The compact BF16 panels and revised reduction were also measured against
+the preceding local build, which already used the 32-token threshold and
+sliced activations. With 6,144 input tokens from the same text and
+`--ctx-alloc 8192 --prefill-chunk 1024 --gen-tokens 32 --teacher-forced-decode`,
+median prefill time fell from 18.66 s to 13.92 s (25.4% less time, four
+interleaved runs per build). All 248,320 frontier logits matched. Separate
+greedy runs on the five prompts above matched all 224 generated token IDs
+and their top-eight log probabilities. Full FP32 vocabulary dumps also
+matched byte for byte for batched prefill and single-token continuation.
+
+With the same 1,024-token chunk, a separate `ds4-bench` sweep doubled
+the context from 2,048 to 32,768 and decoded 128 teacher-forced tokens at
+each frontier. Summing the five incremental prefill times gave 107.35 s
+and 111.13 s on the preceding build, and 81.82 s and 92.03 s with
+compact panels. The median fell from 109.24 s to 86.92 s (20.4%).
+The paired runs saved 23.8% and 17.2%, with the build order reversed for
+the second pair. Both builds produced identical full-vocabulary logits
+at all five frontiers.
 
 ## Qwen3.8 Flash Next
 

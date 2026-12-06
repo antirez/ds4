@@ -4195,7 +4195,16 @@ static void test_bf16_prefill_exact(arena_t *a) {
         { 4096, 65, 11 }, { 8192, 256, 17 }, { 96, 7, 64 }, { 160, 19, 65 },
         /* Grow the packed scratch buffer, then reuse it with different weights and inputs. */
         { 1024, 128, 64 }, { 3072, 513, 73 }, { 1280, 129, 65 },
-        { 1024, 127, 65 }, { 1056, 129, 65 }, { 1024, 129, 63 },
+        { 1024, 127, 65 }, { 1056, 129, 65 },
+        /* Short prefill boundary and a partial token tile. */
+        { 1024, 129, 31 }, { 1024, 129, 32 }, { 256, 257, 47 }, { 1024, 129, 63 },
+        /* Narrow packed projections: row threshold, nondivisible width,
+         * and the final token after a 5440-token slice at K=768. */
+        { 256, 127, 32 }, { 256, 128, 32 }, { 288, 129, 35 },
+        { 512, 129, 65 }, { 768, 129, 5441 },
+        /* At K=8192, 512 input rows occupy exactly 16 MiB. Exercise a
+         * one-row tail, then two full slices and a nine-row tail. */
+        { 8192, 129, 513 }, { 8192, 129, 1033 },
     };
     enum { n_cases = sizeof(cases) / sizeof(cases[0]), guard = 3 };
     struct {
@@ -4206,11 +4215,31 @@ static void test_bf16_prefill_exact(arena_t *a) {
     const uint32_t type = 30u;
     for (size_t i = 0; i < n_cases; i++) {
         const uint32_t k = cases[i].width, rows = cases[i].rows, tokens = cases[i].tokens;
-        double *shadow;
-        f[i].offset = arena_bf16(a, (uint64_t)k * rows, &shadow, 0.125f);
-        free(shadow);
+        /* Adjacent projections of the same matrix see different activations. */
+        if (i > 0 && k == cases[i - 1].width && rows == cases[i - 1].rows) {
+            f[i].offset = f[i - 1].offset;
+        } else {
+            double *shadow;
+            f[i].offset = arena_bf16(a, (uint64_t)k * rows, &shadow, 0.125f);
+            free(shadow);
+        }
         const uint64_t input_count = (uint64_t)tokens * k;
         float *input = rand_vec(input_count + 1u, 1.0f);
+        if (k >= 256u && k < 1024u && k % 256u == 0u && tokens >= 32u) {
+            /* Unit BF16 weights expose cancellation within one lane, between
+             * adjacent lanes, and across K steps in the last (possibly sliced)
+             * token. The last residual also detects half-rounded activations. */
+            uint16_t *first_weight_row = (uint16_t *)(a->base + f[i].offset);
+            for (uint32_t j = 0; j < k; j++) first_weight_row[j] = 0x3f80u;
+            float *first = input + 1, *second = first + k;
+            float *last = first + (uint64_t)(tokens - 1u) * k;
+            memset(first, 0, 2u * k * sizeof(float));
+            memset(last, 0, k * sizeof(float));
+            first[0] = second[0] = last[0] = 0x1p25f;
+            first[1] = second[4] = last[128] = 1.0f;
+            first[2] = second[8] = last[k - 128u + 1u] = -0x1p25f;
+            last[k - 1u] = 0x1.000002p-3f;
+        }
         f[i].input_storage = upload(input, input_count + 1u);
         f[i].input = ds4_gpu_tensor_view(f[i].input_storage, sizeof(float), input_count * sizeof(float));
         free(input);
