@@ -4181,53 +4181,90 @@ static void bench_dispatch(arena_t *a) {
 
 #ifdef __APPLE__
 static void test_bf16_prefill_exact(arena_t *a) {
-    const char *knob = "DS4_QWEN4_BF16_PREFILL";
-    const char *previous = getenv(knob);
-    char *saved = previous ? strdup(previous) : NULL;
-    require_ok(!previous || saved, "save BF16 prefill setting");
+    const char *knobs[] = { "DS4_QWEN4_BF16_PREFILL", "DS4_QWEN4_BF16_PREFILL_PACKED" };
+    char *saved[2] = {0};
+    for (size_t i = 0; i < 2; i++) {
+        const char *value = getenv(knobs[i]);
+        if (value) {
+            saved[i] = strdup(value);
+            require_ok(saved[i] != NULL, "save BF16 prefill setting");
+        }
+    }
     const struct { uint32_t width, rows, tokens; } cases[] = {
         { 256, 512, 8 }, { 512, 257, 9 }, { 2048, 513, 10 },
         { 4096, 65, 11 }, { 8192, 256, 17 }, { 96, 7, 64 }, { 160, 19, 65 },
+        /* Grow the packed scratch buffer, then reuse it with different weights and inputs. */
+        { 1024, 128, 64 }, { 3072, 513, 73 }, { 1280, 129, 65 },
+        { 1024, 127, 65 }, { 1056, 129, 65 }, { 1024, 129, 63 },
     };
-    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    enum { n_cases = sizeof(cases) / sizeof(cases[0]), guard = 3 };
+    struct {
+        uint64_t offset, count;
+        ds4_gpu_tensor *input_storage, *input, *output_storage, *output;
+        float *reference;
+    } f[n_cases] = {0};
+    const uint32_t type = 30u;
+    for (size_t i = 0; i < n_cases; i++) {
         const uint32_t k = cases[i].width, rows = cases[i].rows, tokens = cases[i].tokens;
-        const uint32_t type = 30u, guard = 4u;
-        const uint64_t count = (uint64_t)rows * tokens, total = count + 2u * guard;
         double *shadow;
-        const uint64_t off = arena_bf16(a, (uint64_t)k * rows, &shadow, 0.125f);
+        f[i].offset = arena_bf16(a, (uint64_t)k * rows, &shadow, 0.125f);
         free(shadow);
-        /* A view can start at a scalar-aligned offset inside a larger buffer. */
         const uint64_t input_count = (uint64_t)tokens * k;
         float *input = rand_vec(input_count + 1u, 1.0f);
-        ds4_gpu_tensor *input_storage = upload(input, input_count + 1u);
-        ds4_gpu_tensor *gx = ds4_gpu_tensor_view(input_storage, sizeof(float), input_count * sizeof(float));
+        f[i].input_storage = upload(input, input_count + 1u);
+        f[i].input = ds4_gpu_tensor_view(f[i].input_storage, sizeof(float), input_count * sizeof(float));
         free(input);
-        float *ref = malloc(total * sizeof(float)), *got = malloc(total * sizeof(float));
-        ds4_gpu_tensor *storage = upload(NULL, total);
-        ds4_gpu_tensor *out = ds4_gpu_tensor_view(storage, guard * sizeof(float), count * sizeof(float));
-        require_ok(gx && out && ref && got, "BF16 prefill fixture allocation");
-        for (int mode = 0; mode < 2; mode++) {
-            require_ok(setenv(knob, mode ? "1" : "0", 1) == 0, "select BF16 prefill kernel");
-            const float sentinel = 12345.25f;
-            float *data = mode ? got : ref;
-            require_ok(ds4_gpu_tensor_fill_f32(storage, sentinel, total) &&
-                       ds4_gpu_qwen4_multi_gemv_tensor(gx, tokens, k, 1, &out, a->base, a->size,
-                                                       &off, &type, &rows) &&
-                       ds4_gpu_tensor_read(storage, 0, data, total * sizeof(float)),
-                       "BF16 prefill output");
-            for (uint32_t j = 0; j < guard; j++)
-                require_ok(data[j] == sentinel && data[guard + count + j] == sentinel, "BF16 prefill guard");
-        }
-        check_exact_f32("BF16 prefill vs original multi-GEMV", got, ref, total);
-        ds4_gpu_tensor_free(out);
-        ds4_gpu_tensor_free(storage);
-        ds4_gpu_tensor_free(gx);
-        ds4_gpu_tensor_free(input_storage);
-        free(ref); free(got);
+        f[i].count = (uint64_t)rows * tokens;
+        f[i].output_storage = upload(NULL, f[i].count + 2u * guard);
+        f[i].output = ds4_gpu_tensor_view(f[i].output_storage, guard * sizeof(float), f[i].count * sizeof(float));
+        require_ok(f[i].input && f[i].output, "BF16 prefill fixture views");
     }
-    require_ok((saved ? setenv(knob, saved, 1) : unsetenv(knob)) == 0, "restore BF16 prefill setting");
-    free(saved);
-    puts("BF16 prefill exactly matches multi-GEMV across tiles and tails");
+    /* Submit every projection before reading any output, as in a full layer batch. */
+    const char *settings[][2] = { { "0", "0" }, { "1", "0" }, { NULL, NULL } };
+    const char *names[] = { "original multi-GEMV", "tiled BF16 prefill", "automatic BF16 prefill" };
+    for (size_t mode = 0; mode < sizeof(settings) / sizeof(settings[0]); mode++) {
+        const float sentinel = 12345.25f + (float)mode;
+        for (size_t j = 0; j < 2; j++) {
+            const char *value = settings[mode][j];
+            require_ok((value ? setenv(knobs[j], value, 1) : unsetenv(knobs[j])) == 0,
+                       "select BF16 prefill kernel");
+        }
+        require_ok(ds4_gpu_begin_commands(), "begin queued BF16 prefill");
+        for (size_t i = 0; i < n_cases; i++) {
+            require_ok(ds4_gpu_tensor_fill_f32(f[i].output_storage, sentinel, f[i].count + 2u * guard) &&
+                       ds4_gpu_qwen4_multi_gemv_tensor(f[i].input, cases[i].tokens, cases[i].width, 1,
+                                                       &f[i].output, a->base, a->size, &f[i].offset,
+                                                       &type, &cases[i].rows), "queue BF16 prefill");
+        }
+        require_ok(ds4_gpu_end_commands(), "complete queued BF16 prefill");
+        for (size_t i = 0; i < n_cases; i++) {
+            float *data = download(f[i].output_storage, f[i].count + 2u * guard);
+            for (size_t j = 0; j < guard; j++)
+                require_ok(data[j] == sentinel && data[guard + f[i].count + j] == sentinel, "BF16 prefill guard");
+            if (mode == 0) {
+                f[i].reference = data;
+            } else {
+                char label[96];
+                snprintf(label, sizeof(label), "%s K=%u N=%u T=%u", names[mode],
+                         cases[i].width, cases[i].rows, cases[i].tokens);
+                check_exact_f32(label, data + guard, f[i].reference + guard, f[i].count);
+                free(data);
+            }
+        }
+    }
+    for (size_t i = 0; i < n_cases; i++) {
+        free(f[i].reference);
+        ds4_gpu_tensor_free(f[i].output);
+        ds4_gpu_tensor_free(f[i].output_storage);
+        ds4_gpu_tensor_free(f[i].input);
+        ds4_gpu_tensor_free(f[i].input_storage);
+    }
+    for (size_t j = 0; j < 2; j++) {
+        require_ok((saved[j] ? setenv(knobs[j], saved[j], 1) : unsetenv(knobs[j])) == 0,
+                   "restore BF16 prefill setting");
+        free(saved[j]);
+    }
+    puts("BF16 prefill exactly matches multi-GEMV across tiles, tails and queued projections");
 }
 #endif
 

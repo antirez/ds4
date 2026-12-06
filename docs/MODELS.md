@@ -154,14 +154,21 @@ make ds4
   --ctx 512 --prefill-chunk 64 --nothink --temp 0 -p "What is two plus two?"
 ```
 
-On M1 Max, a tiled Metal kernel handles single-matrix BF16 projections
-for prefill batches of at least 64 tokens. It reuses weights across four
-tokens and preserves the FP32 accumulation order. Safe math and single-token
-decode use the original kernel. Set `DS4_QWEN4_BF16_PREFILL=0` to compare
-against the original path.
+On M1 Max, Metal tiles single-matrix BF16 projections for prefill batches
+of at least 64 tokens. For projections with at least 128 output rows and
+an input width of at least 1024 divisible by 256, Metal can pack both
+operands into FP32 matrix fragments. Each threadgroup computes 32 tokens
+by 16 output rows. Packing preserves the order of the four-element column
+groups that each lane accumulates before the final SIMD sum.
+
+The packed path uses a reusable scratch buffer capped at 80 MiB per allocation.
+Shapes outside its limits use the four-token tiled kernel from `1b9b30d`.
+`DS4_QWEN4_BF16_PREFILL_PACKED=0` selects that earlier path for comparison.
+`DS4_QWEN4_BF16_PREFILL=0` selects the original multi-GEMV kernel, which
+also handles safe math and single-token decode.
 
 On a 64 GiB M1 Max with resident weights, a 753-token Italian prompt took
-7.67 s to prefill at commit `8cfe3d3` and 4.25 s with the tiled kernel
+7.67 s to prefill at commit `8cfe3d3` and 4.25 s at `1b9b30d`
 (44.6% less time). These are medians of four interleaved runs per build
 with `--ctx 2048 --prefill-chunk 512 --nothink --temp 0 -n 64`.
 All 64 generated tokens matched. A separate 106-position comparison found
@@ -171,6 +178,20 @@ A second prompt used the first 7,500 characters of this repository's README
 with an English summary request (1,909 input tokens). With `--ctx 4096`
 and the same 512-token chunk, two runs per build gave median prefill times
 of 22.56 s and 11.33 s (49.8% less time). The 16-token outputs matched.
+
+A fresh comparison against `1b9b30d` measured the additional improvement
+from packing on the same M1 Max and resident GGUF. Each row gives the
+median CLI prefill time from interleaved runs with identical settings.
+
+| Input tokens | Prefill chunk | Runs per build | At `1b9b30d` | With packing | Time saved |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 753 | 512 | 6 | 4.16 s | 2.99 s | 28.2% |
+| 753 | Automatic (753) | 2 | 3.97 s | 2.85 s | 28.3% |
+| 1,909 | 512 | 2 | 10.56 s | 7.63 s | 27.7% |
+
+Generated output matched within each configuration. On a separate
+106-position sequence, all 248,320 FP32 vocabulary logits at each position
+matched bit for bit in both batched prefill and single-token continuation.
 
 ## Qwen3.8 Flash Next
 

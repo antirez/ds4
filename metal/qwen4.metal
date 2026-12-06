@@ -3025,6 +3025,113 @@ kernel void kernel_qwen4_bf16_prefill_gemv(
     }
 }
 
+/* Each SIMD group packs an 8x8 FP32 fragment in Metal's register layout.
+ * The eight K coordinates belong to the same lane of the reference dot:
+ * four adjacent columns, then four more 128 columns later. */
+kernel void kernel_qwen4_bf16_prefill_pack(
+        constant ds4_metal_args_qwen4_gemv &args,
+        device const float *x, device const ushort *w,
+        device float2 *packed_x, device float2 *packed_w,
+        uint3 group [[threadgroup_position_in_grid]],
+        ushort simd [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    const uint fragment_id = group.x * 4u + simd;
+    const uint steps = args.in_dim / 256u;
+    const uint fragments_per_tile = 32u * steps;
+    const uint tile = fragment_id / fragments_per_tile;
+    const uint token_tiles = (args.n_tokens + 7u) / 8u;
+    const uint row_tiles = (args.out_rows[0] + 7u) / 8u;
+    const uint part = fragment_id / steps % 32u;
+    const uint column = fragment_id % steps * 256u + part * 4u;
+    const ushort2 xy = ushort2(dsv41_mma_coord(lane));
+    if (tile < token_tiles) {
+        const uint token = min(tile * 8u + xy.y, args.n_tokens - 1u);
+        const uint k = column + xy.x % 4u + xy.x / 4u * 128u;
+        packed_x[fragment_id * 32u + lane] = *(device const packed_float2 *)(x + (uint64_t)token * args.in_dim + k);
+    } else if (tile < token_tiles + row_tiles) {
+        const uint row = (tile - token_tiles) * 8u + xy.x;
+        const uint k = column + xy.y % 4u + xy.y / 4u * 128u;
+        const uint2 raw(w[(uint64_t)min(row, args.out_rows[0] - 1u) * args.in_dim + k],
+                        w[(uint64_t)min(row + 1u, args.out_rows[0] - 1u) * args.in_dim + k]);
+        const uint weight_fragment = fragment_id - token_tiles * fragments_per_tile;
+        packed_w[weight_fragment * 32u + lane] = as_type<float2>(raw << 16u);
+    }
+}
+
+/* A threadgroup computes 32 tokens x 16 output rows. Each matrix product
+ * advances one of the reference dot's 32 lane accumulators in K order.
+ * Transpose the partials back into those lanes before the final simd_sum. */
+kernel void kernel_qwen4_bf16_prefill_mm(
+        constant ds4_metal_args_qwen4_gemv &args,
+        device const float2 *packed_x, device const float2 *packed_w, device float *out,
+        uint3 group [[threadgroup_position_in_grid]],
+        ushort simd [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr uint token_tiles = 4, row_tiles = 2, simds = 8, parts_per_simd = 32 / simds;
+    const uint first_token_tile = group.y * token_tiles;
+    const uint first_row_tile = group.x * row_tiles;
+    const uint rows = args.out_rows[0];
+    const uint steps = args.in_dim / 256u;
+    const uint tile_stride = args.in_dim * 4u;  /* float2 per eight-row tile */
+    float2 partials[parts_per_simd][token_tiles][row_tiles];
+    threadgroup float2 exchange[32][32];
+
+#pragma clang loop unroll(full)
+    for (uint p = 0; p < parts_per_simd; p++) {
+        const uint part = p * simds + simd;
+        simdgroup_float8x8 acc[token_tiles][row_tiles];
+        for (uint t = 0; t < token_tiles; t++) {
+            for (uint r = 0; r < row_tiles; r++)
+                acc[t][r] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+        for (uint step = 0; step < steps; step++) {
+            const uint offset = (part * steps + step) * 32u + lane;
+            simdgroup_float8x8 weights[row_tiles];
+#pragma clang loop unroll(full)
+            for (uint r = 0; r < row_tiles; r++) {
+                const uint tile = min(first_row_tile + r, (rows - 1u) / 8u);
+                const float2 v = packed_w[tile * tile_stride + offset];
+                weights[r].thread_elements()[0] = v.x;
+                weights[r].thread_elements()[1] = v.y;
+            }
+#pragma clang loop unroll(full)
+            for (uint t = 0; t < token_tiles; t++) {
+                const uint tile = min(first_token_tile + t, (args.n_tokens - 1u) / 8u);
+                const float2 v = packed_x[tile * tile_stride + offset];
+                simdgroup_float8x8 inputs;
+                inputs.thread_elements()[0] = v.x;
+                inputs.thread_elements()[1] = v.y;
+#pragma clang loop unroll(full)
+                for (uint r = 0; r < row_tiles; r++)
+                    simdgroup_multiply_accumulate(acc[t][r], inputs, weights[r], acc[t][r]);
+            }
+        }
+        for (uint t = 0; t < token_tiles; t++) {
+            for (uint r = 0; r < row_tiles; r++)
+                partials[p][t][r] = float2(acc[t][r].thread_elements()[0], acc[t][r].thread_elements()[1]);
+        }
+    }
+    for (uint t = 0; t < token_tiles; t++) {
+        for (uint r = 0; r < row_tiles; r++) {
+            for (uint p = 0; p < parts_per_simd; p++)
+                exchange[p * simds + simd][lane] = partials[p][t][r];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint pair = simd; pair < 32u; pair += simds) {
+                const ushort2 xy = ushort2(dsv41_mma_coord(pair));
+                const uint token = (first_token_tile + t) * 8u + xy.y;
+                const uint row = (first_row_tile + r) * 8u + xy.x;
+                const float2 v = exchange[lane][pair];
+                const float lo = simd_sum(v.x), hi = simd_sum(v.y);
+                if (lane == 0 && token < args.n_tokens && row < rows) {
+                    out[(uint64_t)token * rows + row] = lo;
+                    if (row + 1u < rows) out[(uint64_t)token * rows + row + 1u] = hi;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
 /* Decode specialization keeps the original per-lane accumulation order. */
 constant uint qwen4_mv_type [[function_constant(901)]];
 constant uint qwen4_mv_shared_type [[function_constant(902)]];

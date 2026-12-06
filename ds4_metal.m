@@ -51050,6 +51050,8 @@ enum {
     QWEN4_K_HC_GATE_MIX_PAIR_Q8,
     QWEN4_K_MULTI_GEMV,
     QWEN4_K_BF16_PREFILL_GEMV,
+    QWEN4_K_BF16_PREFILL_PACK,
+    QWEN4_K_BF16_PREFILL_MM,
     QWEN4_K_HC_COMBINE,
     QWEN4_K_CONV_STREAM,
     QWEN4_K_GDN_PREP,
@@ -51179,6 +51181,8 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_hc_gate_mix_pair_q8",
     "kernel_qwen4_multi_gemv",
     "kernel_qwen4_bf16_prefill_gemv",
+    "kernel_qwen4_bf16_prefill_pack",
+    "kernel_qwen4_bf16_prefill_mm",
     "kernel_qwen4_hc_combine",
     "kernel_qwen4_conv_stream",
     "kernel_qwen4_gdn_prep",
@@ -54103,6 +54107,31 @@ int ds4_gpu_qwen4_gdn_front_tensor(
                           MTLSizeMake(n_k_head, 1, 1), MTLSizeMake((NSUInteger)(nth / 32u * 32u), 1, 1), 0);
 }
 
+static id<MTLBuffer> g_qwen4_bf16_prefill_scratch;
+static NSUInteger g_qwen4_bf16_prefill_scratch_bytes;
+
+static bool qwen4_bf16_prefill_panels(uint32_t in_dim, uint32_t n_tokens, uint32_t rows,
+                                      qwen4_bind panels[2], NSUInteger *pack_groups) {
+    if (g_batch_encoder_concurrent || in_dim < 1024u || in_dim % 256u != 0u || rows < 128u ||
+        ds4_gpu_env_bool("DS4_QWEN4_BF16_PREFILL_PACKED") == 0) return false;
+
+    const uint64_t w_tiles = ((uint64_t)rows + 7u) / 8u;
+    const uint64_t x_tiles = ((uint64_t)n_tokens + 7u) / 8u;
+    const uint64_t tile_bytes = 8ull * in_dim * sizeof(float);
+    if (w_tiles > (64u << 20) / tile_bytes || x_tiles > (16u << 20) / tile_bytes) return false;
+    const NSUInteger x_bytes = (NSUInteger)(x_tiles * tile_bytes);
+    const NSUInteger bytes = x_bytes + (NSUInteger)(w_tiles * tile_bytes);
+    if (!ds4_gpu_ensure_scratch_buffer(&g_qwen4_bf16_prefill_scratch,
+            &g_qwen4_bf16_prefill_scratch_bytes, bytes, "Qwen BF16 prefill panels")) return false;
+
+    /* A later projection may grow scratch while this command buffer is in flight. */
+    [g_transient_buffers addObject:g_qwen4_bf16_prefill_scratch];
+    panels[0] = (qwen4_bind){g_qwen4_bf16_prefill_scratch, 0};
+    panels[1] = (qwen4_bind){g_qwen4_bf16_prefill_scratch, x_bytes};
+    *pack_groups = (NSUInteger)((x_tiles + w_tiles) * (in_dim / 256u) * 8u);
+    return true;
+}
+
 int ds4_gpu_qwen4_multi_gemv_tensor(
         const ds4_gpu_tensor *x, uint32_t n_tokens, uint32_t in_dim, uint32_t n_out,
         ds4_gpu_tensor *const *outs, const void *model_map, uint64_t model_size,
@@ -54138,7 +54167,19 @@ int ds4_gpu_qwen4_multi_gemv_tensor(
     }
     if (!g_metal_math_safe && n_out == 1u && types[0] == 30u && n_tokens >= 8u) {
         const int override = ds4_gpu_env_bool("DS4_QWEN4_BF16_PREFILL");
-        if (override > 0 || (override < 0 && n_tokens >= 64u && ds4_gpu_device_name_contains("M1 Max"))) {
+        const bool m1_prefill = n_tokens >= 64u && ds4_gpu_device_name_contains("M1 Max");
+        if (override > 0 || (override < 0 && m1_prefill)) {
+            qwen4_bind panels[2];
+            NSUInteger pack_groups;
+            if (m1_prefill && qwen4_bf16_prefill_panels(in_dim, n_tokens, total, panels, &pack_groups)) {
+                const qwen4_bind pack[] = {b[0], b[1], panels[0], panels[1]};
+                if (!qwen4_dispatch(QWEN4_K_BF16_PREFILL_PACK, &args, sizeof(args), pack, 4,
+                        MTLSizeMake(pack_groups, 1, 1), MTLSizeMake(128, 1, 1), 0)) return 0;
+                const qwen4_bind mm[] = {panels[0], panels[1], b[5]};
+                return qwen4_dispatch(QWEN4_K_BF16_PREFILL_MM, &args, sizeof(args), mm, 3,
+                        MTLSizeMake((total + 15u) / 16u, (n_tokens + 31u) / 32u, 1),
+                        MTLSizeMake(256, 1, 1), 0);
+            }
             const qwen4_bind projection[] = { b[0], b[1], b[5] };
             return qwen4_dispatch(QWEN4_K_BF16_PREFILL_GEMV, &args, sizeof(args), projection, 3,
                                   MTLSizeMake((total + 15u) / 16u, (n_tokens + 3u) / 4u, 1),
@@ -54153,6 +54194,8 @@ static ds4_gpu_tensor *g_qwen4_dense_mm_partials;
 static uint64_t g_qwen4_dense_mm_partials_bytes;
 
 static void qwen4_batch_release_scratch(void) {
+    g_qwen4_bf16_prefill_scratch = nil;
+    g_qwen4_bf16_prefill_scratch_bytes = 0;
     ds4_gpu_tensor_free(g_qwen4_dense_mm_partials);
     ds4_gpu_tensor_free(g_qwen4_gdn_slots);
     g_qwen4_dense_mm_partials = g_qwen4_gdn_slots = NULL;
