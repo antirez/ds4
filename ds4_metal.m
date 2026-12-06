@@ -51049,6 +51049,7 @@ enum {
     QWEN4_K_HC_GATE_MIX_PAIR_BF16,
     QWEN4_K_HC_GATE_MIX_PAIR_Q8,
     QWEN4_K_MULTI_GEMV,
+    QWEN4_K_BF16_PREFILL_GEMV,
     QWEN4_K_HC_COMBINE,
     QWEN4_K_CONV_STREAM,
     QWEN4_K_GDN_PREP,
@@ -51177,6 +51178,7 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_hc_gate_mix_pair_bf16",
     "kernel_qwen4_hc_gate_mix_pair_q8",
     "kernel_qwen4_multi_gemv",
+    "kernel_qwen4_bf16_prefill_gemv",
     "kernel_qwen4_hc_combine",
     "kernel_qwen4_conv_stream",
     "kernel_qwen4_gdn_prep",
@@ -54132,6 +54134,15 @@ int ds4_gpu_qwen4_multi_gemv_tensor(
         } else {
             b[1 + i] = b[1];
             b[5 + i] = b[5];
+        }
+    }
+    if (!g_metal_math_safe && n_out == 1u && types[0] == 30u && n_tokens >= 8u) {
+        const int override = ds4_gpu_env_bool("DS4_QWEN4_BF16_PREFILL");
+        if (override > 0 || (override < 0 && n_tokens >= 64u && ds4_gpu_device_name_contains("M1 Max"))) {
+            const qwen4_bind projection[] = { b[0], b[1], b[5] };
+            return qwen4_dispatch(QWEN4_K_BF16_PREFILL_GEMV, &args, sizeof(args), projection, 3,
+                                  MTLSizeMake((total + 15u) / 16u, (n_tokens + 3u) / 4u, 1),
+                                  MTLSizeMake(128, 1, 1), 0);
         }
     }
     return qwen4_dispatch(QWEN4_K_MULTI_GEMV, &args, sizeof(args), b, 9,

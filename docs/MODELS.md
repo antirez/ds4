@@ -154,6 +154,24 @@ make ds4
   --ctx 512 --prefill-chunk 64 --nothink --temp 0 -p "What is two plus two?"
 ```
 
+On M1 Max, a tiled Metal kernel handles single-matrix BF16 projections
+for prefill batches of at least 64 tokens. It reuses weights across four
+tokens and preserves the FP32 accumulation order. Safe math and single-token
+decode use the original kernel. Set `DS4_QWEN4_BF16_PREFILL=0` to compare
+against the original path.
+
+On a 64 GiB M1 Max with resident weights, a 753-token Italian prompt took
+7.67 s to prefill at commit `8cfe3d3` and 4.25 s with the tiled kernel
+(44.6% less time). These are medians of four interleaved runs per build
+with `--ctx 2048 --prefill-chunk 512 --nothink --temp 0 -n 64`.
+All 64 generated tokens matched. A separate 106-position comparison found
+bit-identical FP32 logits across the full vocabulary.
+
+A second prompt used the first 7,500 characters of this repository's README
+with an English summary request (1,909 input tokens). With `--ctx 4096`
+and the same 512-token chunk, two runs per build gave median prefill times
+of 22.56 s and 11.33 s (49.8% less time). The 16-token outputs matched.
+
 ## Qwen3.8 Flash Next
 
 `./download_model.sh qwen38-q2` downloads one **137.10 GiB** GGUF: 41.73 GiB

@@ -2970,6 +2970,61 @@ kernel void kernel_qwen4_multi_gemv(
     }
 }
 
+/* Each SIMD group computes four weight rows for four tokens. In fast math
+ * the BF16 branch of qwen4_row_dot accumulates four ordered FMAs per lane
+ * before simd_sum. Keep that order for every output in the tile. */
+kernel void kernel_qwen4_bf16_prefill_gemv(
+        constant ds4_metal_args_qwen4_gemv & args,
+        device const float *x,
+        device const char *weight,
+        device float *out,
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const uint first_row = (tgpig.x * 4u + sgitg) * 4u;
+    const uint first_token = tgpig.y * 4u;
+    const uint rows = args.out_rows[0];
+    if (first_row >= rows || first_token >= args.n_tokens) return;
+    if (rows - first_row < 4u || args.n_tokens - first_token < 4u) {
+        for (uint r = first_row; r < min(first_row + 4u, rows); r++) {
+            for (uint t = first_token; t < min(first_token + 4u, args.n_tokens); t++) {
+                const float v = qwen4_row_dot(weight + (uint64_t)r * args.row_bytes[0],
+                                              x + (uint64_t)t * args.in_dim, 30u, args.in_dim, tiisg);
+                if (tiisg == 0) out[(uint64_t)t * rows + r] = v;
+            }
+        }
+        return;
+    }
+    float acc[4][4] = {};
+    for (uint i = tiisg * 4u; i < args.in_dim; i += 128u) {
+        float4 inputs[4];
+#pragma clang loop unroll(full)
+        for (uint t = 0; t < 4u; t++) {
+            device const float *xt = x + (uint64_t)(first_token + t) * args.in_dim;
+            inputs[t] = float4(*(device const packed_float4 *)(xt + i));
+        }
+#pragma clang loop unroll(full)
+        for (uint r = 0; r < 4u; r++) {
+            device const char *row = weight + (uint64_t)(first_row + r) * args.row_bytes[0];
+            const ushort4 raw = *(device const packed_ushort4 *)(row + i * sizeof(ushort));
+            const float4 w = as_type<float4>(uint4(raw) << 16u);
+#pragma clang loop unroll(full)
+            for (uint t = 0; t < 4u; t++) {
+                acc[r][t] = fma(w.x, inputs[t].x, acc[r][t]);
+                acc[r][t] = fma(w.y, inputs[t].y, acc[r][t]);
+                acc[r][t] = fma(w.z, inputs[t].z, acc[r][t]);
+                acc[r][t] = fma(w.w, inputs[t].w, acc[r][t]);
+            }
+        }
+    }
+    for (uint r = 0; r < 4u; r++) {
+        for (uint t = 0; t < 4u; t++) {
+            const float v = simd_sum(acc[r][t]);
+            if (tiisg == 0) out[(uint64_t)(first_token + t) * rows + first_row + r] = v;
+        }
+    }
+}
+
 /* Decode specialization keeps the original per-lane accumulation order. */
 constant uint qwen4_mv_type [[function_constant(901)]];
 constant uint qwen4_mv_shared_type [[function_constant(902)]];

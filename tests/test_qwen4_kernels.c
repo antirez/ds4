@@ -4179,6 +4179,58 @@ static void bench_dispatch(arena_t *a) {
     bench_run("moe_down mxfp4 10+1 slots T=2", bench_moe_down_mxfp4, &c, 100);
 }
 
+#ifdef __APPLE__
+static void test_bf16_prefill_exact(arena_t *a) {
+    const char *knob = "DS4_QWEN4_BF16_PREFILL";
+    const char *previous = getenv(knob);
+    char *saved = previous ? strdup(previous) : NULL;
+    require_ok(!previous || saved, "save BF16 prefill setting");
+    const struct { uint32_t width, rows, tokens; } cases[] = {
+        { 256, 512, 8 }, { 512, 257, 9 }, { 2048, 513, 10 },
+        { 4096, 65, 11 }, { 8192, 256, 17 }, { 96, 7, 64 }, { 160, 19, 65 },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const uint32_t k = cases[i].width, rows = cases[i].rows, tokens = cases[i].tokens;
+        const uint32_t type = 30u, guard = 4u;
+        const uint64_t count = (uint64_t)rows * tokens, total = count + 2u * guard;
+        double *shadow;
+        const uint64_t off = arena_bf16(a, (uint64_t)k * rows, &shadow, 0.125f);
+        free(shadow);
+        /* A view can start at a scalar-aligned offset inside a larger buffer. */
+        const uint64_t input_count = (uint64_t)tokens * k;
+        float *input = rand_vec(input_count + 1u, 1.0f);
+        ds4_gpu_tensor *input_storage = upload(input, input_count + 1u);
+        ds4_gpu_tensor *gx = ds4_gpu_tensor_view(input_storage, sizeof(float), input_count * sizeof(float));
+        free(input);
+        float *ref = malloc(total * sizeof(float)), *got = malloc(total * sizeof(float));
+        ds4_gpu_tensor *storage = upload(NULL, total);
+        ds4_gpu_tensor *out = ds4_gpu_tensor_view(storage, guard * sizeof(float), count * sizeof(float));
+        require_ok(gx && out && ref && got, "BF16 prefill fixture allocation");
+        for (int mode = 0; mode < 2; mode++) {
+            require_ok(setenv(knob, mode ? "1" : "0", 1) == 0, "select BF16 prefill kernel");
+            const float sentinel = 12345.25f;
+            float *data = mode ? got : ref;
+            require_ok(ds4_gpu_tensor_fill_f32(storage, sentinel, total) &&
+                       ds4_gpu_qwen4_multi_gemv_tensor(gx, tokens, k, 1, &out, a->base, a->size,
+                                                       &off, &type, &rows) &&
+                       ds4_gpu_tensor_read(storage, 0, data, total * sizeof(float)),
+                       "BF16 prefill output");
+            for (uint32_t j = 0; j < guard; j++)
+                require_ok(data[j] == sentinel && data[guard + count + j] == sentinel, "BF16 prefill guard");
+        }
+        check_exact_f32("BF16 prefill vs original multi-GEMV", got, ref, total);
+        ds4_gpu_tensor_free(out);
+        ds4_gpu_tensor_free(storage);
+        ds4_gpu_tensor_free(gx);
+        ds4_gpu_tensor_free(input_storage);
+        free(ref); free(got);
+    }
+    require_ok((saved ? setenv(knob, saved, 1) : unsetenv(knob)) == 0, "restore BF16 prefill setting");
+    free(saved);
+    puts("BF16 prefill exactly matches multi-GEMV across tiles and tails");
+}
+#endif
+
 /* four projections of one input, mixed weight types (q8_0, bf16, q4_0, f16) */
 static void test_multi_gemv(arena_t *a, uint32_t E, uint32_t T) {
     const uint32_t rows[4] = { 64, 48, 32, 16 };
@@ -4403,7 +4455,8 @@ int main(void) {
     arena.size = (uint64_t)(run_reuse || bench_reuse || run_mtp || run_prep ? 96u : 1536u) << 20;
 #ifdef __APPLE__
     const bool run_bf16 = getenv("DS4_TEST_QWEN4_BF16_CONTROLS_ONLY") != NULL;
-    if (run_bf16 || run_q8_rows) arena.size = 128ull << 20;
+    const bool run_bf16_prefill = getenv("DS4_TEST_QWEN4_BF16_PREFILL_ONLY") != NULL;
+    if (run_bf16 || run_bf16_prefill || run_q8_rows) arena.size = 128ull << 20;
 #endif
     arena.base = mmap(NULL, arena.size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     arena.used = 0;
@@ -4412,6 +4465,10 @@ int main(void) {
     require_ok(ds4_gpu_init(), "GPU initialization");
     require_ok(ds4_gpu_set_model_map(arena.base, arena.size), "model map registration");
 #ifdef __APPLE__
+    if (run_bf16_prefill) {
+        test_bf16_prefill_exact(&arena);
+        return 0;
+    }
     if (run_bf16) {
         test_bf16_controls(&arena);
         return 0;
@@ -4649,6 +4706,7 @@ int main(void) {
     test_gdn_prefill_dispatch();
 #ifdef __APPLE__
     test_bf16_controls(&arena);
+    test_bf16_prefill_exact(&arena);
 #endif
     printf("all qwen4 kernel tests passed\n");
     return 0;
