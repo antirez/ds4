@@ -1747,19 +1747,31 @@ __global__ void gdn_scan(float *out, float *state, const float *qkv,
     for (unsigned r = 0; r < ROWS; r++)
         #pragma unroll
         for (unsigned i = 0; i < npt; i++) s[r][i] = state[idx+(uint64_t)r*D+i];
+    #pragma unroll 1
     for (unsigned t = 0; t < T; t++) {
         const float *q = qkv + (uint64_t)t * C + kh * D + k0, *k = q + Hk * D;
+        /* Each lane needs four consecutive elements at D=128. Fetch them
+         * together and reuse them across value rows. Views may be unaligned. */
+        float qv[4], kv[4];
+        if (D == 128 && ROWS == 2) {
+            const float4 q4 = *(const float4 *)q, k4 = *(const float4 *)k;
+            memcpy(qv, &q4, sizeof(q4));
+            memcpy(kv, &k4, sizeof(k4));
+        } else {
+            #pragma unroll
+            for (unsigned i = 0; i < npt; i++) { qv[i] = q[i]; kv[i] = k[i]; }
+        }
         const float decay = a[(uint64_t)t * Hv + h], beta = b[(uint64_t)t * Hv + h];
         #pragma unroll
         for (unsigned r = 0; r < ROWS; r++) {
             const float v = qkv[(uint64_t)t*C+2*Hk*D+h*D+dv+r];
             float u = 0;
             #pragma unroll
-            for (unsigned i = 0; i < npt; i++) { s[r][i] *= decay; u += s[r][i]*k[i]; }
+            for (unsigned i = 0; i < npt; i++) { s[r][i] *= decay; u += s[r][i]*kv[i]; }
             const float delta = (v-sum(u))*beta;
             float o = 0;
             #pragma unroll
-            for (unsigned i = 0; i < npt; i++) { s[r][i] += k[i]*delta; o += s[r][i]*q[i]; }
+            for (unsigned i = 0; i < npt; i++) { s[r][i] += kv[i]*delta; o += s[r][i]*qv[i]; }
             o = sum(o);
             if (!(threadIdx.x&31)) out[((uint64_t)t*Hv+h)*D+dv+r] = o;
             if (snap && t == st) for (unsigned i = 0; i < npt; i++) snap[idx+(uint64_t)r*D+i] = s[r][i];
@@ -1872,7 +1884,13 @@ extern "C" int ds4_gpu_qwen4_gdn_scan_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor
         (float *)state->ptr,(const float *)qkv->ptr,(const float *)a->ptr,(const float *)b->ptr, \
         T,Hk,Hv,snap ? (float *)snap->ptr : NULL,st,snap2 ? (float *)snap2->ptr : NULL,st2)
 #define QWEN_GDN_DIM(DIM) case DIM: if (T > 8) { QWEN_GDN(4,DIM); } else { QWEN_GDN(1,DIM); } break
-    switch (D) { QWEN_GDN_DIM(32); QWEN_GDN_DIM(64); QWEN_GDN_DIM(96); QWEN_GDN_DIM(128); }
+    /* Two rows per warp leave more independent warps to hide the latency
+     * of the recurrent update. Each row still uses the same reduction. */
+    if (D == 128 && T > 8 && !((uintptr_t)qkv->ptr & 15)) {
+        QWEN_GDN(2,128);
+    } else {
+        switch (D) { QWEN_GDN_DIM(32); QWEN_GDN_DIM(64); QWEN_GDN_DIM(96); QWEN_GDN_DIM(128); }
+    }
 #undef QWEN_GDN_DIM
 #undef QWEN_GDN
     return launched();
