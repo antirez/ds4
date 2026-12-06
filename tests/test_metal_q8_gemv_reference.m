@@ -59,6 +59,11 @@ static const shape kQwenShapes[] = {
     {6144, 2560, 1},  /* GDN/attention output */
     {2560, 12288, 1}, /* Attention query + gate */
 };
+/* The K1024 kernel replaces NSG=4 single-token matvecs with K=1024 and rows
+ * divisible by four, such as the V4 Flash q_b projection. */
+static const shape kK1024Shapes[] = {
+    {1024, 4, 1}, {1024, 68, 1}, {1024, 32768, 1},
+};
 static const short kGroups[] = {1, 2, 4, 8};
 enum { kGroupCount = sizeof(kGroups) / sizeof(kGroups[0]) };
 static const uint32_t kCanary = UINT32_C(0x7f24d13b);
@@ -283,19 +288,23 @@ static NSString *candidate_source(NSString *repo, NSString *override) {
     NSError *error = nil;
     NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:&error];
     if (!text) fail([NSString stringWithFormat:@"cannot read %@: %@", path, error]);
-    /* Select only the production plain Q8 implementation and its NR2/NR4
-     * entry points. The adjacent BF16/RoPE/HC variants have their own
-     * arithmetic and need not become dependencies of this frozen oracle. */
+    /* Select only the production plain Q8 implementation, the short-K helper
+     * and the NR2/NR4/K1024 entry points. The adjacent BF16/RoPE/HC variants
+     * have their own arithmetic and need not become dependencies of this
+     * frozen oracle. */
     NSString *declarationsEnd = @"template<short NR0, bool ROUND = false>\nstatic inline void helper_mv_reduce_and_write(";
     NSString *plainBegin = @"template<short NR0>\nstatic inline void helper_q8_mv_reduce_and_write(";
     NSString *plainImpl = @"template<short NR0, typename args_t>\nvoid kernel_mul_mv_q8_0_f32_plain_impl(";
     NSString *plainEnd = @"// Rope folded into a matvec:";
+    NSString *shortBegin = @"/* Short Q8 projections have only a few eight-block K tiles";
+    NSString *shortEnd = @"// One simdgroup group per activation row";
     NSString *kernelsBegin = @"// Decode-time Q8_0 matrix-vector multiply.";
     NSString *kernelsEnd = @"[[host_name(\"kernel_mul_mv_q8_0_f32_bf16\")]]";
     for (NSString *anchor in @[declarationsEnd, plainBegin, plainImpl, plainEnd,
-                               kernelsBegin, kernelsEnd,
+                               shortBegin, shortEnd, kernelsBegin, kernelsEnd,
                                @"[[host_name(\"kernel_mul_mv_q8_0_f32\")]]",
-                               @"[[host_name(\"kernel_mul_mv_q8_0_f32_nr4\")]]"]) {
+                               @"[[host_name(\"kernel_mul_mv_q8_0_f32_nr4\")]]",
+                               @"[[host_name(\"kernel_mul_mv_q8_0_f32_k1024\")]]"]) {
         if ([text componentsSeparatedByString:anchor].count != 2)
             fail(@"candidate source anchors missing/non-unique; update extraction explicitly");
     }
@@ -303,14 +312,18 @@ static NSString *candidate_source(NSString *repo, NSString *override) {
     const NSUInteger plainStart = [text rangeOfString:plainBegin].location;
     const NSUInteger implStart = [text rangeOfString:plainImpl].location;
     const NSUInteger plainStop = [text rangeOfString:plainEnd].location;
+    const NSUInteger shortStart = [text rangeOfString:shortBegin].location;
+    const NSUInteger shortStop = [text rangeOfString:shortEnd].location;
     const NSUInteger kernelsStart = [text rangeOfString:kernelsBegin].location;
     const NSUInteger kernelsStop = [text rangeOfString:kernelsEnd].location;
     if (!(declarationsStop < plainStart && plainStart < implStart && implStart < plainStop &&
-          plainStop < kernelsStart && kernelsStart < kernelsStop))
-        fail(@"invalid candidate declarations/plain/kernel source ranges");
-    return [NSString stringWithFormat:@"%@%@%@",
+          plainStop < shortStart && shortStart < shortStop &&
+          shortStop < kernelsStart && kernelsStart < kernelsStop))
+        fail(@"invalid candidate declarations/plain/short/kernel source ranges");
+    return [NSString stringWithFormat:@"%@%@%@%@",
         [text substringToIndex:declarationsStop],
         [text substringWithRange:NSMakeRange(plainStart, plainStop - plainStart)],
+        [text substringWithRange:NSMakeRange(shortStart, shortStop - shortStart)],
         [text substringWithRange:NSMakeRange(kernelsStart, kernelsStop - kernelsStart)]];
 }
 
@@ -332,17 +345,22 @@ static id<MTLLibrary> make_library(id<MTLDevice> device, NSString *body, bool sa
     return lib;
 }
 
-static id<MTLComputePipelineState> make_pipeline(id<MTLDevice> device, id<MTLLibrary> library, short nsg, short nr0) {
+static id<MTLComputePipelineState> make_named_pipeline(id<MTLDevice> device, id<MTLLibrary> library,
+                                                      NSString *name, short nsg, short nr0) {
     MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
     [values setConstantValue:&nsg type:MTLDataTypeShort atIndex:600];
     NSError *error = nil;
-    NSString *name = nr0 == 4 ? @"kernel_mul_mv_q8_0_f32_nr4" : @"kernel_mul_mv_q8_0_f32";
     id<MTLFunction> fn = [library newFunctionWithName:name constantValues:values error:&error];
     id<MTLComputePipelineState> pipeline = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
     if (!pipeline) fail([NSString stringWithFormat:@"Metal pipeline NR0=%d NSG=%d: %@", nr0, nsg, error]);
     if (pipeline.threadExecutionWidth != 32 || pipeline.maxTotalThreadsPerThreadgroup < (NSUInteger)(32*nsg))
         fail(@"device cannot execute the required Q8 SIMD geometry");
     return pipeline;
+}
+
+static id<MTLComputePipelineState> make_pipeline(id<MTLDevice> device, id<MTLLibrary> library, short nsg, short nr0) {
+    NSString *name = nr0 == 4 ? @"kernel_mul_mv_q8_0_f32_nr4" : @"kernel_mul_mv_q8_0_f32";
+    return make_named_pipeline(device, library, name, nsg, nr0);
 }
 
 static uint32_t mix_bits(uint32_t x) {
@@ -580,6 +598,7 @@ int main(int argc, const char **argv) {
         if (!device) fail(@"Metal device unavailable");
         NSString *candidate = candidate_source(repo, override);
         NSMutableArray<id<MTLComputePipelineState>> *pipelines = [NSMutableArray new];
+        NSMutableArray<id<MTLComputePipelineState>> *k1024 = [NSMutableArray new];
         for (int mode = 0; mode < 2; ++mode) {
             id<MTLLibrary> legacy = make_library(device, kFrozenE37, mode != 0);
             id<MTLLibrary> current = make_library(device, candidate, mode != 0);
@@ -588,7 +607,8 @@ int main(int argc, const char **argv) {
                 [pipelines addObject:make_pipeline(device, current, kGroups[group], 2)];
                 [pipelines addObject:make_pipeline(device, current, kGroups[group], 4)];
             }
-            printf("PASS compile %s: frozen e37 NR2 and candidate NR2/NR4, NSG=1/2/4/8\n", mode ? "safe" : "default");
+            [k1024 addObject:make_named_pipeline(device, current, @"kernel_mul_mv_q8_0_f32_k1024", 4, 4)];
+            printf("PASS compile %s: frozen e37 NR2 and candidate NR2/NR4, NSG=1/2/4/8, K1024\n", mode ? "safe" : "default");
         }
         if (compile_only) {
             printf("PASS compile-only: %lu pipelines; no GPU queue, buffers or dispatches created\n",
@@ -617,6 +637,16 @@ int main(int argc, const char **argv) {
                     for (size_t p = 0; p < sizeof(patterns)/sizeof(patterns[0]); ++p) @autoreleasepool {
                         NSDictionary *result = run_case(device, queue, pipelines[pi], pipelines[pi + nr0/2],
                                                        kQwenShapes[shape_id], 4, nr0, mode != 0, patterns[p]);
+                        [results addObject:result];
+                        mismatches += [result[@"different_bits"] unsignedLongLongValue];
+                        values += [result[@"values"] unsignedLongLongValue];
+                    }
+                /* Four rows per threadgroup, one per simdgroup: the NR0=4
+                 * grid with the NSG=4 reference sums. */
+                for (size_t shape_id = 0; shape_id < sizeof(kK1024Shapes)/sizeof(kK1024Shapes[0]); ++shape_id)
+                    for (int pattern = 0; pattern < kPatterns; ++pattern) @autoreleasepool {
+                        NSDictionary *result = run_case(device, queue, pipelines[pi], k1024[mode],
+                                                       kK1024Shapes[shape_id], 4, 4, mode != 0, pattern);
                         [results addObject:result];
                         mismatches += [result[@"different_bits"] unsignedLongLongValue];
                         values += [result[@"values"] unsignedLongLongValue];

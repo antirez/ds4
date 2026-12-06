@@ -20206,6 +20206,13 @@ static int ds4_gpu_matmul_q8_0_legacy_tensor(
                 mv_dispatch.nr0 = 4;
                 mv_dispatch.smem = 32u * 4u * sizeof(float);
             }
+            /* V4 Flash q_b (1024 -> 32768) is 1.5 GB of every decode token.
+             * Same sums as the NSG=4 kernel, one row per simdgroup. */
+            if (in_dim == 1024u && (out_dim & 3u) == 0 && mv_dispatch.nsg == 4 &&
+                !round_bf16 && !strcmp(mv_dispatch.function_name, "kernel_mul_mv_q8_0_f32")) {
+                mv_dispatch.function_name = "kernel_mul_mv_q8_0_f32_k1024";
+                mv_dispatch.nr0 = 4;
+            }
             mv_args.nr0 = mv_dispatch.nr0;
             const char *mv_fn = mv_dispatch.function_name;
             if (round_bf16 && !strcmp(mv_fn, "kernel_mul_mv_q8_0_f32")) {
