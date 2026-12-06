@@ -61721,7 +61721,11 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
     }
     const double t0 = timing ? (inputs_staged ? stage_start : now_sec()) : 0.0;
 #ifdef __APPLE__
-    const bool ple_overlap = !inputs_staged && T == 1 && !getenv("DS4_QWEN4_NO_PLE_OVERLAP");
+    /* Layer zero does not use the n-grams. Let Metal run it while the
+     * CPU reads the prompt rows from disk, just as it does for decode.
+     * Multi-chunk prefill can already have the next rows staged. */
+    const bool ple_overlap = !inputs_staged && (T == 1 || (!m->ngram_memory && T >= 128)) &&
+                             !getenv("DS4_QWEN4_NO_PLE_OVERLAP");
 #else
     const bool ple_overlap = false;
 #endif
