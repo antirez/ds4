@@ -1193,29 +1193,48 @@ bool ds4_kvstore_maybe_store_continued(ds4_kvstore *kc,
     return false;
 }
 
+/* Match the longest rendered prefix first. Keep directory order as the
+ * final tie-break for entries with the same byte length and token count. */
+static int longest_text_prefix_first(const void *left, const void *right) {
+    const ds4_kvstore_entry *a = *(const ds4_kvstore_entry *const *)left;
+    const ds4_kvstore_entry *b = *(const ds4_kvstore_entry *const *)right;
+    if (a->text_bytes != b->text_bytes) return a->text_bytes > b->text_bytes ? -1 : 1;
+    if (a->tokens != b->tokens) return a->tokens > b->tokens ? -1 : 1;
+    return (a > b) - (a < b);
+}
+
 int ds4_kvstore_find_text_prefix(ds4_kvstore *kc, const char *prompt_text,
                                  int model_id, int quant_bits, int ctx_size) {
     if (!prompt_text) return -1;
     const size_t prompt_bytes = strlen(prompt_text);
     kv_cache_refresh(kc);
-    int best = -1;
+    if (!kc->len) return -1;
+    const ds4_kvstore_entry **candidates = kv_xmalloc((size_t)kc->len * sizeof(*candidates));
+    int count = 0;
     for (int i = 0; i < kc->len; i++) {
-        ds4_kvstore_entry *e = &kc->entry[i];
-        if (e->text_bytes > prompt_bytes || e->text_bytes > SIZE_MAX) continue;
+        const ds4_kvstore_entry *e = &kc->entry[i];
+        if (e->text_bytes > prompt_bytes) continue;
         if ((int)e->tokens < kc->opt.min_tokens) continue;
         if (e->model_id != (uint8_t)model_id) continue;
         if ((uint32_t)ctx_size < e->ctx_size) continue;
         if (kc->reject_different_quant && e->quant_bits != (uint8_t)quant_bits) continue;
-        if (best >= 0) {
-            ds4_kvstore_entry *b = &kc->entry[best];
-            if (e->text_bytes < b->text_bytes) continue;
-            if (e->text_bytes == b->text_bytes && e->tokens <= b->tokens) continue;
-        }
-        char sha[41];
-        ds4_kvstore_sha1_bytes_hex(prompt_text, (size_t)e->text_bytes, sha);
-        if (!strcmp(sha, e->sha)) best = i;
+        candidates[count++] = e;
     }
-    return best;
+    if (count > 1) qsort(candidates, (size_t)count, sizeof(*candidates), longest_text_prefix_first);
+    int match = -1;
+    char sha[41];
+    for (int i = 0; i < count; i++) {
+        const ds4_kvstore_entry *e = candidates[i];
+        if (i == 0 || e->text_bytes != candidates[i - 1]->text_bytes) {
+            ds4_kvstore_sha1_bytes_hex(prompt_text, (size_t)e->text_bytes, sha);
+        }
+        if (!strcmp(sha, e->sha)) {
+            match = (int)(e - kc->entry);
+            break;
+        }
+    }
+    free(candidates);
+    return match;
 }
 
 int ds4_kvstore_try_load_text(ds4_kvstore *kc,

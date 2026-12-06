@@ -21792,6 +21792,9 @@ static void test_kv_cache_lookup_uses_longest_text_prefix(void) {
 
     const char *short_text = "transcript prefix";
     const char *long_text = "transcript prefix with sampled token bytes";
+    const char *sibling = "transcript prefix with sampled token byteX";
+    TEST_ASSERT(strlen(sibling) == strlen(long_text));
+    test_kv_text_stub_file(dir, sibling, KV_REASON_COLD, 1024, 0);
     test_kv_text_stub_file(dir, short_text, KV_REASON_COLD, 512, 0);
     test_kv_text_stub_file(dir, long_text, KV_REASON_COLD, 768, 0);
 
@@ -21808,6 +21811,16 @@ static void test_kv_cache_lookup_uses_longest_text_prefix(void) {
     TEST_ASSERT(idx >= 0 && kc.entry[idx].text_bytes == strlen(long_text));
     TEST_ASSERT(kv_cache_find_text_prefix(&kc, "transcript prefiX", 2, 32768) < 0);
 
+    idx = kv_cache_find_text_prefix(&kc, sibling, 2, 32768);
+    TEST_ASSERT(idx >= 0 && kc.entry[idx].tokens == 1024);
+    idx = kv_cache_find_text_prefix(&kc, "transcript prefix with sampled token byte?", 2, 32768);
+    TEST_ASSERT(idx >= 0 && kc.entry[idx].tokens == 512);
+
+    char sibling_sha[41];
+    sha1_bytes_hex(sibling, strlen(sibling), sibling_sha);
+    char *sibling_path = ds4_kvstore_path_for_sha(&kc, sibling_sha);
+    unlink(sibling_path);
+    free(sibling_path);
     kv_cache_close(&kc);
     char short_sha[41], long_sha[41];
     sha1_bytes_hex(short_text, strlen(short_text), short_sha);
