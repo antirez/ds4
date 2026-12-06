@@ -853,13 +853,25 @@ static void test_idx_select(uint32_t T, uint32_t n, uint32_t k, uint32_t visible
 #else
         qsort_r(order, n, 4, cmp_desc_idx, sc + (uint64_t)t * n);
 #endif
-        /* the k selected must equal the reference top-k as a set */
         int32_t *g = got + (uint64_t)t * k;
+#ifndef __APPLE__
+        /* CUDA and ROCm accumulate attention in this order. A set comparison
+         * would miss changes to the sum when several scores tie at the cut. */
+        const float *row = sc + (uint64_t)t * n;
+        const float cutoff = row[order[k-1]];
+        uint32_t pos = 0;
+        for (uint32_t b = 0; b < n && pos < k; b++)
+            if (row[b] > cutoff) bad += g[pos++] != (int32_t)b;
+        for (uint32_t b = 0; b < n && pos < k; b++)
+            if (row[b] == cutoff) bad += g[pos++] != (int32_t)b;
+        bad += pos != k;
+#else
         for (uint32_t i = 0; i < k; i++) {
             bool found = false;
             for (uint32_t j = 0; j < k && !found; j++) found = g[j] == order[i];
             bad += !found;
         }
+#endif
     }
     char name[96];
     snprintf(name, sizeof(name), "idx select T=%u n=%u k=%u visible=%u", T, n, k, visible);
@@ -4644,6 +4656,10 @@ int main(void) {
     test_idx_select(4, 70001, 512, 69000);
     test_idx_select(3, 600, 512, 599);
     test_idx_select(2, 3000, 512, 520);
+#ifndef __APPLE__
+    test_idx_select(2, 32769, 512, 32769);
+    test_idx_select(1, 1025, 512, 0); /* all tied */
+#endif
     test_attn_mm(40, 0, false);
     test_attn_mm(37, 3000, true);
     test_attn_mm(3, 100, true);
