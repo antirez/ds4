@@ -1153,55 +1153,76 @@ static int dense_half_product(float *out, const __half *w, const __half *x,
         CUBLAS_GEMM_DEFAULT), label);
 }
 
-/* Eight waves cover 64 rows by 32 tokens. Each wave reuses its weight
- * fragment for both BF16 pieces of the FP32 activation. */
+/* Four waves across rows, two across tokens. With enough work to keep
+ * the GPU busy, compute 2x2 fragments per wave and reuse both operands.
+ * Halve the depth of each load in that case to keep shared memory bounded.
+ * The two BF16 parts still accumulate separately in the same order. */
+template<unsigned F>
 __global__ __launch_bounds__(256) void dense_bf16_wmma(float *out, const float *x,
         const __bf16 *w, unsigned T, unsigned K, unsigned M) {
     using bfloat16x16 = __bf16 __attribute__((ext_vector_type(16)));
     using bfloat16x4 = __bf16 __attribute__((ext_vector_type(4)));
     using float32x4 = float __attribute__((ext_vector_type(4)));
     const unsigned tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
-    const unsigned r0 = blockIdx.x * 64, t0 = blockIdx.y * 32;
-    __shared__ __bf16 a[64][72], hi[32][72], lo[32][72];
-    float8 major = {}, minor = {};
-    for (unsigned k0 = 0; k0 < K; k0 += 64) {
-        for (unsigned i = tid * 4; i < 64 * 64; i += 1024) {
-            const unsigned r = i / 64, k = i % 64;
+    constexpr unsigned rows = 64 * F, tokens = 32 * F, depth = 64 / F;
+    const unsigned r0 = blockIdx.x * rows, t0 = blockIdx.y * tokens;
+    const unsigned wr = (wave % 4) * 16 * F, wt = (wave / 4) * 16 * F;
+    __shared__ __bf16 a[rows][depth+8], hi[tokens][depth+8], lo[tokens][depth+8];
+    float8 major[F][F] = {}, minor[F][F] = {};
+    for (unsigned k0 = 0; k0 < K; k0 += depth) {
+        for (unsigned i = tid * 4; i < rows * depth; i += 1024) {
+            const unsigned r = i / depth, k = i % depth;
             bfloat16x4 weights = {};
             if (r0+r < M) __builtin_memcpy(&weights, w + (uint64_t)(r0+r)*K + k0+k, sizeof(weights));
             __builtin_memcpy(&a[r][k], &weights, sizeof(weights));
         }
-        for (unsigned i = tid * 4; i < 32 * 64; i += 1024) {
-            const unsigned t = i / 64, k = i % 64;
+        for (unsigned i = tid * 4; i < tokens * depth; i += 1024) {
+            const unsigned t = i / depth, k = i % depth;
             float32x4 v = {};
             if (t0+t < T) __builtin_memcpy(&v, x + (uint64_t)(t0+t)*K + k0+k, sizeof(v));
+            bfloat16x4 high, low;
             #pragma unroll
             for (unsigned j = 0; j < 4; j++) {
                 const float h = __uint_as_float(__float_as_uint(v[j]) & 0xffff0000u);
-                hi[t][k+j] = (__bf16)h;
-                lo[t][k+j] = (__bf16)(v[j] - h);
+                high[j] = (__bf16)h;
+                low[j] = (__bf16)(v[j] - h);
             }
+            __builtin_memcpy(&hi[t][k], &high, sizeof(high));
+            __builtin_memcpy(&lo[t][k], &low, sizeof(low));
         }
         __syncthreads();
         #pragma unroll
-        for (unsigned k = 0; k < 64; k += 16) {
-            bfloat16x16 av, high, low;
+        for (unsigned k = 0; k < depth; k += 16) {
+            bfloat16x16 av[F], high[F], low[F];
             #pragma unroll
-            for (unsigned j = 0; j < 16; j++) {
-                av[j] = a[(wave%4)*16+lane%16][k+j];
-                high[j] = hi[(wave/4)*16+lane%16][k+j];
-                low[j] = lo[(wave/4)*16+lane%16][k+j];
+            for (unsigned i = 0; i < F; i++) {
+                const unsigned r = wr + i*16 + lane%16, t = wt + i*16 + lane%16;
+                __builtin_memcpy(&av[i], &a[r][k], sizeof(av[i]));
+                __builtin_memcpy(&high[i], &hi[t][k], sizeof(high[i]));
+                __builtin_memcpy(&low[i], &lo[t][k], sizeof(low[i]));
             }
-            major = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(av, high, major);
-            minor = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(av, low, minor);
+            #pragma unroll
+            for (unsigned i = 0; i < F; i++) {
+                #pragma unroll
+                for (unsigned j = 0; j < F; j++) {
+                    major[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(av[i], high[j], major[i][j]);
+                    minor[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(av[i], low[j], minor[i][j]);
+                }
+            }
         }
         __syncthreads();
     }
-    const unsigned t = t0+(wave/4)*16+lane%16;
     #pragma unroll
-    for (unsigned j = 0; j < 8; j++) {
-        const unsigned r = r0+(wave%4)*16+j*2+lane/16;
-        if (t<T && r<M) out[(uint64_t)t*M+r] = major[j] + minor[j];
+    for (unsigned i = 0; i < F; i++) {
+        #pragma unroll
+        for (unsigned j = 0; j < F; j++) {
+            const unsigned t = t0 + wt + j*16 + lane%16;
+            #pragma unroll
+            for (unsigned l = 0; l < 8; l++) {
+                const unsigned r = r0 + wr + i*16 + l*2 + lane/16;
+                if (t<T && r<M) out[(uint64_t)t*M+r] = major[i][j][l] + minor[i][j][l];
+            }
+        }
     }
 }
 
@@ -1940,8 +1961,13 @@ extern "C" int ds4_gpu_qwen4_dense_mm_tensor(ds4_gpu_tensor *out, const ds4_gpu_
     const uint64_t bf16_tiles = ((uint64_t)M + 63) / 64 * (((uint64_t)T + 63) / 64);
     if (type == 30 && T >= 32 && M >= 32 && bf16_tiles >= 8 && !(K % 64) &&
         ds4_rocm_is_gfx1151() && !g_quality_mode) {
-        dense_bf16_wmma<<<dim3((M+63)/64, (T+31)/32),256,0,0>>>(
-            (float *)out->ptr, (const float *)x->ptr, (const __bf16 *)w, T, K, M);
+        if (T >= 64 && M >= 128 && bf16_tiles >= 128) {
+            dense_bf16_wmma<2><<<dim3((M+127)/128, (T+63)/64),256,0,0>>>(
+                (float *)out->ptr, (const float *)x->ptr, (const __bf16 *)w, T, K, M);
+        } else {
+            dense_bf16_wmma<1><<<dim3((M+63)/64, (T+31)/32),256,0,0>>>(
+                (float *)out->ptr, (const float *)x->ptr, (const __bf16 *)w, T, K, M);
+        }
         return launched();
     }
     if (type == 1 && T >= 32 && T <= INT_MAX && K <= INT_MAX && M <= INT_MAX &&
