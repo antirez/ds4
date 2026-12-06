@@ -18286,6 +18286,11 @@ static void test_chat_ignore_eos_contract(void) {
 static void test_reasoning_effort_mapping(void) {
     ds4_think_mode mode = DS4_THINK_NONE;
     TEST_ASSERT(parse_reasoning_effort_name("low", &mode) && mode == DS4_THINK_LOW);
+    ds4_think_mode numeric_low;
+    TEST_ASSERT(ds4_think_mode_parse_level("50", &numeric_low));
+    const char *low = ds4_deepseek41_reasoning_effort_text(mode);
+    TEST_ASSERT(low && strstr(low, "Reasoning Effort: 50 ("));
+    TEST_ASSERT(strstr(ds4_deepseek41_reasoning_effort_text(numeric_low), "Reasoning Effort: 50 ("));
     TEST_ASSERT(parse_reasoning_effort_name("minimal", &mode) && mode == DS4_THINK_LOW);
     TEST_ASSERT(parse_reasoning_effort_name("medium", &mode) && mode == DS4_THINK_MEDIUM);
     TEST_ASSERT(parse_reasoning_effort_name("high", &mode) && mode == DS4_THINK_HIGH);
