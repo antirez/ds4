@@ -450,12 +450,22 @@ __global__ void router(int *selected, float *weights, const float *logits,
     if (tid < NS) weights[(uint64_t)t * NS + tid] /= red[tid];
 }
 
-template<unsigned TYPE, bool DOWN, bool BF16_SHARED = false>
+/* Keep the same four dependent FMAs when the compiler unrolls several
+ * quantized blocks together under -ffast-math. */
+__device__ __forceinline__ float moe_accumulate(float acc, float4 w, float4 x) {
+    acc = fmaf(w.x, x.x, acc);
+    acc = fmaf(w.y, x.y, acc);
+    acc = fmaf(w.z, x.z, acc);
+    return fmaf(w.w, x.w, acc);
+}
+
+template<unsigned TYPE, bool DOWN, bool BF16_SHARED = false, unsigned WIDTH = 0>
 __global__ void moe_mv(float *out, const float *x, const int *selected,
         const char *w0, const char *w1, const char *sh0, const char *sh1,
         unsigned shared_type, unsigned NE, unsigned NS, unsigned K, unsigned M,
         uint64_t rb, uint64_t srb) {
     if (BF16_SHARED) shared_type = 30;
+    if (WIDTH) K = WIDTH;
     const unsigned row = blockIdx.x * 4 + threadIdx.x / 32, slot = blockIdx.y, t = blockIdx.z;
     __shared__ uint64_t grid_table[TYPE == 16 ? 256 : 1];
     __shared__ uint8_t sign_table[TYPE == 16 ? 128 : 1];
@@ -471,6 +481,7 @@ __global__ void moe_mv(float *out, const float *x, const int *selected,
     const float *xt = x + (DOWN ? pair : t) * K;
     float a = 0, b = 0;
     if (shared) {
+        #pragma clang loop unroll_count(WIDTH ? 8 : 1)
         for (unsigned i = threadIdx.x & 31; i < K; i += 32) {
             a += scalar(sh0 + row * srb, i, shared_type) * xt[i];
             if (!DOWN) b += scalar(sh1 + row * srb, i, shared_type) * xt[i];
@@ -481,13 +492,16 @@ __global__ void moe_mv(float *out, const float *x, const int *selected,
         if (e >= 0 && (unsigned)e < NE) {
             const uint64_t off = ((uint64_t)e * M + row) * rb;
             if ((TYPE == 16 || TYPE == 10 || TYPE == 12 || TYPE == 39) && !((uintptr_t)xt&15)) {
+                #pragma clang loop unroll_count(WIDTH ? 4 : 1)
                 for (unsigned i = (threadIdx.x&31)*4; i < K; i += 128) {
                     const float4 xv = *(const float4 *)(xt+i);
                     const float4 av = value4<TYPE>(w0+off,i,grid_table,sign_table);
-                    a += av.x*xv.x; a += av.y*xv.y; a += av.z*xv.z; a += av.w*xv.w;
+                    if (WIDTH) a = moe_accumulate(a, av, xv);
+                    else { a += av.x*xv.x; a += av.y*xv.y; a += av.z*xv.z; a += av.w*xv.w; }
                     if (!DOWN) {
                         const float4 bv = value4<TYPE>(w1+off,i,grid_table,sign_table);
-                        b += bv.x*xv.x; b += bv.y*xv.y; b += bv.z*xv.z; b += bv.w*xv.w;
+                        if (WIDTH) b = moe_accumulate(b, bv, xv);
+                        else { b += bv.x*xv.x; b += bv.y*xv.y; b += bv.z*xv.z; b += bv.w*xv.w; }
                     }
                 }
                 a = sum(a); b = sum(b);
@@ -505,15 +519,18 @@ static int moe_mv_dispatch(float *out, const float *x, const int *sel,
         unsigned type, unsigned st, unsigned NE, unsigned T, unsigned NS, unsigned K, unsigned M, bool down) {
     const uint64_t rb = expert_row_bytes(type, K), srb = row_bytes(st, K);
     const dim3 grid((M + 3) / 4, NS + (st != UINT_MAX), T);
-#define QWEN_MOE_CALL(TYPE, BF16) \
-    if (down) moe_mv<TYPE, true, BF16><<<grid,128,0,0>>>(out,x,sel,w0,w1,s0,s1,st,NE,NS,K,M,rb,srb); \
-    else moe_mv<TYPE, false, BF16><<<grid,128,0,0>>>(out,x,sel,w0,w1,s0,s1,st,NE,NS,K,M,rb,srb)
+#define QWEN_MOE_WIDTH(TYPE, BF16, DOWN_K, UP_K) \
+    if (down) moe_mv<TYPE, true, BF16, DOWN_K><<<grid,128,0,0>>>(out,x,sel,w0,w1,s0,s1,st,NE,NS,K,M,rb,srb); \
+    else moe_mv<TYPE, false, BF16, UP_K><<<grid,128,0,0>>>(out,x,sel,w0,w1,s0,s1,st,NE,NS,K,M,rb,srb)
+#define QWEN_MOE_CALL(TYPE, BF16) QWEN_MOE_WIDTH(TYPE, BF16, 0, 0)
 #define QWEN_MOE(TYPE) case TYPE: QWEN_MOE_CALL(TYPE, false); break
     switch (type) {
     QWEN_MOE(0); QWEN_MOE(1); QWEN_MOE(2); QWEN_MOE(8); QWEN_MOE(10);
     case 12:
-        /* Fold the shared expert's BF16 load into the matvec loop. */
-        if (st == 30) { QWEN_MOE_CALL(12, true); }
+        /* Qwen4-35B has fixed projection widths. Unroll independent loads
+         * across blocks while keeping the per-lane FP32 sums in order. */
+        if (st == 30 && K == (down ? 512u : 2048u)) { QWEN_MOE_WIDTH(12, true, 512, 2048); }
+        else if (st == 30) { QWEN_MOE_CALL(12, true); }
         else { QWEN_MOE_CALL(12, false); }
         break;
     QWEN_MOE(16); QWEN_MOE(30); QWEN_MOE(39);
@@ -521,6 +538,7 @@ static int moe_mv_dispatch(float *out, const float *x, const int *sel,
     }
 #undef QWEN_MOE
 #undef QWEN_MOE_CALL
+#undef QWEN_MOE_WIDTH
     return launched();
 }
 
