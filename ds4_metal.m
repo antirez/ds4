@@ -51157,6 +51157,14 @@ enum {
     QWEN4_K_VIS_ATTENTION,
     QWEN4_K_VIS_BIAS_RESIDUAL,
     QWEN4_K_VIS_BIAS_ACT,
+    QWEN4_K_VERIFY_BF16_2,
+    QWEN4_K_VERIFY_BF16_3,
+    QWEN4_K_VERIFY_MID_2,
+    QWEN4_K_VERIFY_MID_3,
+    QWEN4_K_VERIFY_MID_NR1_2,
+    QWEN4_K_VERIFY_MID_NR1_3,
+    QWEN4_K_VERIFY_DOWN_2,
+    QWEN4_K_VERIFY_DOWN_3,
     QWEN4_K_COUNT,
 };
 
@@ -51289,6 +51297,14 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_vis_attention",
     "kernel_qwen4_vis_bias_residual",
     "kernel_qwen4_vis_bias_act",
+    "kernel_qwen4_multi_gemv_t2",
+    "kernel_qwen4_multi_gemv_t3",
+    "kernel_qwen4_moe_mid_q4k_t2",
+    "kernel_qwen4_moe_mid_q4k_t3",
+    "kernel_qwen4_moe_mid_q4k_nr1_t2",
+    "kernel_qwen4_moe_mid_q4k_nr1_t3",
+    "kernel_qwen4_moe_down_t2",
+    "kernel_qwen4_moe_down_t3",
 };
 
 typedef struct {
@@ -51413,12 +51429,14 @@ static int qwen4_dispatch_resident(int kernel, const void *args, size_t args_len
     if (!g_initialized && !ds4_gpu_init()) return 0;
     @autoreleasepool {
         const bool addresses = g_qwen4_stream_weights && g_qwen4_stream_weights->addresses;
-        const bool q4_mid = kernel == QWEN4_K_MOE_MID_Q4K || kernel == QWEN4_K_MOE_MID_Q4K_NR1;
+        const bool q4_mid = kernel == QWEN4_K_MOE_MID_Q4K || kernel == QWEN4_K_MOE_MID_Q4K_NR1 ||
+            (kernel >= QWEN4_K_VERIFY_MID_2 && kernel <= QWEN4_K_VERIFY_MID_NR1_3);
+        const bool verify_down = kernel == QWEN4_K_VERIFY_DOWN_2 || kernel == QWEN4_K_VERIFY_DOWN_3;
         const bool iq2_mid = kernel == QWEN4_K_MOE_MID_IQ2 || kernel == QWEN4_K_MOE_MID_IQ2_NR1;
         const bool q2_down = kernel == QWEN4_K_MOE_DOWN_Q2K;
         id<MTLComputePipelineState> pipeline = nil;
         if (kernel == QWEN4_K_MOE_MID || kernel == QWEN4_K_MOE_DOWN || kernel == QWEN4_K_MOE_DOWN_MXFP4_PF ||
-            kernel == QWEN4_K_MOE_MID_IQ2XXS || kernel == QWEN4_K_MOE_DOWN_REDUCE || q4_mid || iq2_mid || q2_down) {
+            kernel == QWEN4_K_MOE_MID_IQ2XXS || kernel == QWEN4_K_MOE_DOWN_REDUCE || q4_mid || iq2_mid || q2_down || verify_down) {
             const qwen4_moe_args *a = args;
             const bool specialize = !q4_mid && !iq2_mid && !q2_down && qwen4_moe_mv_specialize(a->weight_type);
             const uint32_t values[] = {a->weight_type, a->shared_type, specialize ? a->in_dim : 0u, specialize ? qwen4_moe_mv_rows(a->weight_type) : 0u};
@@ -52696,6 +52714,22 @@ int ds4_gpu_qwen4_attn_decode_rows_tensor(
                           MTLSizeMake(n_head, n_rows, 1), MTLSizeMake(head_dim, 1, 1), 0);
 }
 
+/* These kernels have separate Metal entry points for each verifier width.
+ * Ordinary decode, strict math and three-token prefill keep the original
+ * pipeline, with all verification code removed at compile time. */
+static bool qwen4_m1_verify_rows(uint32_t tokens) {
+    return (tokens == 2u || (tokens == 3u && g_qwen4_verify_rows_exact)) &&
+        !g_metal_math_safe && !g_ssd_streaming_mode && !g_qwen4_stream_weights &&
+        !g_batch_encoder_concurrent && ds4_gpu_device_name_contains("M1 Max");
+}
+
+static bool qwen4_m1_verify_experts(const qwen4_moe_args *args, uint32_t experts,
+                                    uint32_t width, uint32_t hidden) {
+    return args->weight_type == 12u && args->has_shared && args->shared_type == 30u &&
+        experts == 256u && args->n_slots == 8u && width == 2048u && hidden == 512u &&
+        qwen4_m1_verify_rows(args->n_tokens);
+}
+
 int ds4_gpu_qwen4_moe_mid_tensor(
         ds4_gpu_tensor *mid, const ds4_gpu_tensor *x, const ds4_gpu_tensor *selected,
         const void *model_map, uint64_t model_size, uint64_t gate_offset, uint64_t up_offset,
@@ -52765,8 +52799,12 @@ int ds4_gpu_qwen4_moe_mid_tensor(
         n_tokens == 1u && in_dim == 2560u && ff_dim == 640u && dispatch_slots >= 8u;
     const bool iq2xxs = weight_type == 16u && !g_qwen4_stream_weights && !getenv("DS4_QWEN4_NO_IQ2XXS_MID");
     const uint32_t rows_per_tg = (iq2_nr1 ? 1u : nr) * nsg;
-    const int kernel = iq2_nr1 ? QWEN4_K_MOE_MID_IQ2_NR1 : iq2 ? QWEN4_K_MOE_MID_IQ2 :
+    int kernel = iq2_nr1 ? QWEN4_K_MOE_MID_IQ2_NR1 : iq2 ? QWEN4_K_MOE_MID_IQ2 :
         iq2xxs ? QWEN4_K_MOE_MID_IQ2XXS : !q4k ? QWEN4_K_MOE_MID : nr == 1u ? QWEN4_K_MOE_MID_Q4K_NR1 : QWEN4_K_MOE_MID_Q4K;
+    if (q4k && qwen4_m1_verify_experts(&args, n_total_expert, in_dim, ff_dim)) {
+        if (nr == 1u) kernel = n_tokens == 2u ? QWEN4_K_VERIFY_MID_NR1_2 : QWEN4_K_VERIFY_MID_NR1_3;
+        else kernel = n_tokens == 2u ? QWEN4_K_VERIFY_MID_2 : QWEN4_K_VERIFY_MID_3;
+    }
     return qwen4_dispatch(kernel, &args, sizeof(args), b, 7,
                           MTLSizeMake((ff_dim + rows_per_tg - 1) / rows_per_tg, dispatch_slots, n_tokens),
                           MTLSizeMake(32u * nsg, 1, 1), 0);
@@ -52822,7 +52860,11 @@ int ds4_gpu_qwen4_moe_down_tensor(
          (ff_dim == 640u && out_dim == 2560u && ds4_gpu_qwen4_legacy_moe_tuning()));
     const uint32_t dispatch_slots = qwen4_moe_dispatch_slots(&args, n_out);
     if (!dispatch_slots) return 1;
-    return qwen4_dispatch(q2 ? QWEN4_K_MOE_DOWN_Q2K : prefetch ? QWEN4_K_MOE_DOWN_MXFP4_PF : QWEN4_K_MOE_DOWN, &args, sizeof(args), b, 5,
+    int kernel = q2 ? QWEN4_K_MOE_DOWN_Q2K : prefetch ? QWEN4_K_MOE_DOWN_MXFP4_PF : QWEN4_K_MOE_DOWN;
+    if (qwen4_m1_verify_experts(&args, n_total_expert, out_dim, ff_dim)) {
+        kernel = n_tokens == 2u ? QWEN4_K_VERIFY_DOWN_2 : QWEN4_K_VERIFY_DOWN_3;
+    }
+    return qwen4_dispatch(kernel, &args, sizeof(args), b, 5,
                           MTLSizeMake((out_dim + rows_per_tg - 1) / rows_per_tg, dispatch_slots, n_tokens),
                           MTLSizeMake(32u * nsg, 1, 1), 0);
 }
@@ -54159,6 +54201,7 @@ int ds4_gpu_qwen4_multi_gemv_tensor(
     args.n_tokens = n_tokens;
     args.in_dim = in_dim;
     args.n_out = n_out;
+    bool all_bf16 = true;
     uint32_t total = 0;
     for (uint32_t i = 0; i < 4; i++) {
         if (i < n_out) {
@@ -54170,6 +54213,7 @@ int ds4_gpu_qwen4_multi_gemv_tensor(
                                    "multi gemv output")) {
                 return 0;
             }
+            all_bf16 = all_bf16 && types[i] == 30u;
             args.rows[i] = out_rows[i];
             args.types[i] = types[i];
             args.row_bytes[i] = rb;
@@ -54209,6 +54253,11 @@ int ds4_gpu_qwen4_multi_gemv_tensor(
                                   MTLSizeMake((total + 15u) / 16u, (n_tokens + 3u) / 4u, 1),
                                   MTLSizeMake(128, 1, 1), 0);
         }
+    }
+    if (all_bf16 && qwen4_m1_verify_rows(n_tokens)) {
+        const int kernel = n_tokens == 2u ? QWEN4_K_VERIFY_BF16_2 : QWEN4_K_VERIFY_BF16_3;
+        return qwen4_dispatch(kernel, &args, sizeof(args), b, 9,
+                              MTLSizeMake((total + 7) / 8, 1, 1), MTLSizeMake(128, 1, 1), 0);
     }
     return qwen4_dispatch(QWEN4_K_MULTI_GEMV, &args, sizeof(args), b, 9,
                           MTLSizeMake((total + 7) / 8, n_tokens, 1), MTLSizeMake(128, 1, 1), 0);

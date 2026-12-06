@@ -2938,9 +2938,63 @@ struct ds4_metal_args_qwen4_gemv {
     uint32_t row_bytes[4];
 };
 
+/* Share each activation across adjacent output rows and each BF16 weight
+ * across short verify tokens. Each dot keeps the M1 Max fast-math sequence. */
+template<uint Tokens, uint Rows, uint FixedWidth>
+static inline void qwen4_bf16_verify_tile(device const char *row, device const float *x,
+        device float *out, uint width, uint out_rows, uint out_row, ushort lane) {
+    device const ushort *w = (device const ushort *)row;
+    const uint k = FixedWidth ? FixedWidth : width;
+    float sums[Rows][Tokens] = {};
+    for (uint col = 4u * lane; col < k; col += 128u) {
+        float4 acts[Tokens];
+#pragma unroll
+        for (uint t = 0; t < Tokens; t++) {
+            acts[t] = float4(*(device const packed_float4 *)(x + (uint64_t)t * k + col));
+        }
+#pragma unroll
+        for (uint r = 0; r < Rows; r++) {
+            const ushort4 raw = ushort4(*(device const packed_ushort4 *)(w + (uint64_t)r * k + col));
+            const float4 v = as_type<float4>(uint4(raw) << 16u);
+#pragma unroll
+            for (uint t = 0; t < Tokens; t++) {
+                sums[r][t] = fma(v.x, acts[t].x, sums[r][t]);
+                sums[r][t] = fma(v.y, acts[t].y, sums[r][t]);
+                sums[r][t] = fma(v.z, acts[t].z, sums[r][t]);
+                sums[r][t] = fma(v.w, acts[t].w, sums[r][t]);
+            }
+        }
+    }
+    for (uint r = 0; r < Rows; r++) {
+        for (uint t = 0; t < Tokens; t++) {
+            const float sum = simd_sum(sums[r][t]);
+            if (lane == 0) out[(uint64_t)t * out_rows + out_row + r] = sum;
+        }
+    }
+}
+
+template<uint Tokens>
+static inline void qwen4_bf16_verify_rows(device const char *w, device const float *x, device float *out,
+                                         uint k, uint rows, uint row, bool two, ushort lane) {
+    if (!two) {
+        qwen4_bf16_verify_tile<Tokens, 1, 0>(w, x, out, k, rows, row, lane);
+        return;
+    }
+    switch (k) {
+    case 256: qwen4_bf16_verify_tile<Tokens, 2, 256>(w, x, out, k, rows, row, lane); break;
+    case 512: qwen4_bf16_verify_tile<Tokens, 2, 512>(w, x, out, k, rows, row, lane); break;
+    case 1024: qwen4_bf16_verify_tile<Tokens, 2, 1024>(w, x, out, k, rows, row, lane); break;
+    case 2048: qwen4_bf16_verify_tile<Tokens, 2, 2048>(w, x, out, k, rows, row, lane); break;
+    case 4096: qwen4_bf16_verify_tile<Tokens, 2, 4096>(w, x, out, k, rows, row, lane); break;
+    case 8192: qwen4_bf16_verify_tile<Tokens, 2, 8192>(w, x, out, k, rows, row, lane); break;
+    default: qwen4_bf16_verify_tile<Tokens, 2, 0>(w, x, out, k, rows, row, lane); break;
+    }
+}
+
 /* Up to four projections of the same input in one dispatch (e.g. the
  * attention k/v/indexer-q/indexer-k rows); also the fallback for weight types
  * the tuned dense GEMV lacks (bf16).  One simdgroup per two rows. */
+template<uint VerifyTokens>
 kernel void kernel_qwen4_multi_gemv(
         constant ds4_metal_args_qwen4_gemv & args,
         device const float *x,          /* [T][in_dim] */
@@ -2965,10 +3019,28 @@ kernel void kernel_qwen4_multi_gemv(
         while (i + 1 < args.n_out && local >= args.out_rows[i]) { local -= args.out_rows[i]; i++; }
         device const char *w = i == 0 ? w0 : i == 1 ? w1 : i == 2 ? w2 : w3;
         device float *o = i == 0 ? o0 : i == 1 ? o1 : i == 2 ? o2 : o3;
-        const float v = qwen4_row_dot(w + (uint64_t)local * args.row_bytes[i], xt, args.types[i], args.in_dim, tiisg);
+        device const char *row = w + (uint64_t)local * args.row_bytes[i];
+        if constexpr (VerifyTokens != 0u) {
+            /* A SIMD group's two rows may straddle adjacent projections. */
+            const bool two = r == r0 && local + 1u < args.out_rows[i];
+            qwen4_bf16_verify_rows<VerifyTokens>(row, x, o, args.in_dim, args.out_rows[i], local, two, tiisg);
+            if (two) break;
+            continue;
+        }
+        const float v = qwen4_row_dot(row, xt, args.types[i], args.in_dim, tiisg);
         if (tiisg == 0) o[(uint64_t)tok * args.out_rows[i] + local] = v;
     }
 }
+
+#define QWEN4_MULTI_GEMV_INSTANCE(T_, NAME_) \
+template [[host_name(NAME_)]] kernel void kernel_qwen4_multi_gemv<T_>( \
+    constant ds4_metal_args_qwen4_gemv &, device const float *, device const char *, device const char *, \
+    device const char *, device const char *, device float *, device float *, device float *, device float *, \
+    uint3, ushort, ushort);
+QWEN4_MULTI_GEMV_INSTANCE(0, "kernel_qwen4_multi_gemv")
+QWEN4_MULTI_GEMV_INSTANCE(2, "kernel_qwen4_multi_gemv_t2")
+QWEN4_MULTI_GEMV_INSTANCE(3, "kernel_qwen4_multi_gemv_t3")
+#undef QWEN4_MULTI_GEMV_INSTANCE
 
 /* Each SIMD group computes four weight rows for four tokens. In fast math
  * the BF16 branch of qwen4_row_dot accumulates four ordered FMAs per lane
@@ -3371,11 +3443,103 @@ QWEN4_MOE_MID_IQ2_INSTANCE(1, "kernel_qwen4_moe_mid_iq2_nr1")
 #undef QWEN4_MOE_MID_IQ2_INSTANCE
 
 
+
+/* The shared BF16 expert serves every verifier token. Each token keeps the
+ * four ordered FMAs and SIMD reduction of the single-token row dot. */
+template<uint Width, uint Tokens, bool GateUp>
+static inline void qwen4_verify_shared_row(
+        device const char *gate, device const char *up, device const float *input, device float *out,
+        uint row, uint input_stride, uint output_stride, ushort lane) {
+    device const ushort *gate_row = (device const ushort *)gate + row * Width;
+    device const ushort *up_row = (device const ushort *)up + row * Width;
+    float gate_sum[Tokens] = {}, up_sum[Tokens] = {};
+    for (uint col = 4u * lane; col < Width; col += 128u) {
+        const float4 g = as_type<float4>(uint4(*(device const packed_ushort4 *)(gate_row + col)) << 16u);
+        const float4 u = GateUp
+            ? as_type<float4>(uint4(*(device const packed_ushort4 *)(up_row + col)) << 16u)
+            : float4(0.0f);
+        for (uint t = 0; t < Tokens; t++) {
+            const float4 x = float4(*(device const packed_float4 *)(input + t * input_stride + col));
+            gate_sum[t] = fma(g.x, x.x, gate_sum[t]);
+            gate_sum[t] = fma(g.y, x.y, gate_sum[t]);
+            gate_sum[t] = fma(g.z, x.z, gate_sum[t]);
+            gate_sum[t] = fma(g.w, x.w, gate_sum[t]);
+            if constexpr (GateUp) {
+                up_sum[t] = fma(u.x, x.x, up_sum[t]);
+                up_sum[t] = fma(u.y, x.y, up_sum[t]);
+                up_sum[t] = fma(u.z, x.z, up_sum[t]);
+                up_sum[t] = fma(u.w, x.w, up_sum[t]);
+            }
+        }
+    }
+    for (uint t = 0; t < Tokens; t++) {
+        const float g = simd_sum(gate_sum[t]);
+        const float u = GateUp ? simd_sum(up_sum[t]) : 0.0f;
+        if (lane == 0) out[t * output_stride + row] = GateUp ? qwen4_silu(g) * u : g;
+    }
+}
+
+/* The first (token, slot) picking this expert computes every matching row.
+ * Output strides include a ninth slot for the shared expert, while selection
+ * has eight slots per token. A duplicate within one token uses the original
+ * per-slot kernel, so every occurrence keeps its own input and output. */
+static inline uint qwen4_verify_expert_pairs(
+        device const int32_t *selected, uint expert, uint token, uint slot, uint tokens,
+        ushort lane, thread uint *pairs) {
+    const bool match = lane / 8u < tokens && (uint)selected[lane] == expert;
+    const uint matches = simd_sum(match ? 1u << lane : 0u);
+    uint count = 0;
+    for (uint t = 0; t < tokens; t++) {
+        const uint mask = (matches >> (8u * t)) & 255u;
+        if (mask & (mask - 1u)) return 1u;
+        if (mask) pairs[count++] = t * 9u + ctz(mask);
+    }
+    return pairs[0] == token * 9u + slot ? count : 0u;
+}
+
+/* Dequantize the weights once. Each token accumulates its own eight nibbles
+ * per lane, in the same block and nibble order as qwen4_row_dot. */
+template<uint Width, uint Tokens, bool GateUp>
+static inline void qwen4_verify_expert_row(
+        device const char *gate, device const char *up, device const float *input, device float *out,
+        thread const uint *pairs, uint row, ushort lane) {
+    const uint group = lane / 4u, start = (lane % 4u) * 8u, shift = (group % 2u) * 4u;
+    const uint row_bytes = (Width / 256u) * 144u;
+    const uint out_rows = GateUp ? 512u : 2048u;
+    device const block_q4_K *g = (device const block_q4_K *)(gate + row * row_bytes);
+    device const block_q4_K *u = (device const block_q4_K *)(up + row * row_bytes);
+    float gate_sum[Tokens] = {}, up_sum[Tokens] = {};
+    for (uint block = 0; block < Width / 256u; block++) {
+        const uchar2 gs = get_scale_min_k4_just2(group, 0, g[block].scales);
+        const float gate_scale = (float)g[block].d * (float)gs.x;
+        const float gate_min = (float)g[block].dmin * (float)gs.y;
+        const uchar2 us = GateUp ? get_scale_min_k4_just2(group, 0, u[block].scales) : uchar2(0);
+        const float up_scale = GateUp ? (float)u[block].d * (float)us.x : 0.0f;
+        const float up_min = GateUp ? (float)u[block].dmin * (float)us.y : 0.0f;
+        for (uint j = 0; j < 8u; j++) {
+            const uint i = (group / 2u) * 32u + start + j;
+            const float gw = fma(gate_scale, float((g[block].qs[i] >> shift) & 15u), -gate_min);
+            const float uw = GateUp ? fma(up_scale, float((u[block].qs[i] >> shift) & 15u), -up_min) : 0.0f;
+            for (uint t = 0; t < Tokens; t++) {
+                const uint input_row = GateUp ? pairs[t] / 9u : pairs[t];
+                const float x = input[input_row * Width + block * 256u + group * 32u + start + j];
+                gate_sum[t] = fma(gw, x, gate_sum[t]);
+                if constexpr (GateUp) up_sum[t] = fma(uw, x, up_sum[t]);
+            }
+        }
+    }
+    for (uint t = 0; t < Tokens; t++) {
+        const float gval = simd_sum(gate_sum[t]);
+        const float uval = GateUp ? simd_sum(up_sum[t]) : 0.0f;
+        if (lane == 0) out[pairs[t] * out_rows + row] = GateUp ? qwen4_silu(gval) * uval : gval;
+    }
+}
+
 /* Q4_K gate/up input reuse with the original qwen4_row_dot lane mapping
  * and accumulation order.  Each lane still visits every block in order and
  * adds its eight elements individually; only independent rows/projections
  * are interleaved.  NR output rows per SIMD group. */
-template <uint NR>
+template <uint NR, uint VerifyTokens>
 kernel void kernel_qwen4_moe_mid_q4k(
         constant ds4_metal_args_qwen4_moe & args,
         device const char *gate_base,
@@ -3395,6 +3559,18 @@ kernel void kernel_qwen4_moe_mid_q4k(
     if (row0 >= args.out_rows || slot >= n_out || tok >= args.n_tokens) return;
     device const float *xt = x + (uint64_t)tok * args.in_dim;
     const uint64_t mid_base = ((uint64_t)tok * n_out + slot) * args.out_rows;
+
+    if constexpr (VerifyTokens != 0u) {
+        if (slot == args.n_slots) {
+            if (tok != 0u) return;
+            device float *out = mid + slot * 512u;
+            for (uint row = row0; row < row0 + NR && row < args.out_rows; row++) {
+                qwen4_verify_shared_row<2048, VerifyTokens, true>(sh_gate, sh_up, x, out, row, 2048u,
+                                                                   n_out * 512u, tiisg);
+            }
+            return;
+        }
+    }
     if (slot == args.n_slots) {
         for (uint r = row0; r < row0 + NR && r < args.out_rows; r++) {
             const uint64_t off = (uint64_t)r * args.shared_row_bytes;
@@ -3416,6 +3592,19 @@ kernel void kernel_qwen4_moe_mid_q4k(
     }
     device const char *gb = qwen4_expert_base(gate_base, (uint)expert, args.expert_bytes);
     device const char *ub = qwen4_expert_base(up_base, (uint)expert, args.expert_bytes);
+
+    if constexpr (VerifyTokens != 0u) {
+        uint pairs[3];
+        const uint count = qwen4_verify_expert_pairs(selected, (uint)expert, tok, slot, VerifyTokens, tiisg, pairs);
+        if (count == 0u) return;
+        if (count > 1u) {
+            for (uint row = row0; row < row0 + NR && row < 512u; row++) {
+                if (VerifyTokens == 2u || count == 2u) qwen4_verify_expert_row<2048, 2, true>(gb, ub, x, mid, pairs, row, tiisg);
+                else qwen4_verify_expert_row<2048, 3, true>(gb, ub, x, mid, pairs, row, tiisg);
+            }
+            return;
+        }
+    }
     const uint nb = args.in_dim / 256;
     const uint group = tiisg / 4, l = (tiisg % 4) * 8;
     const uint shift = (group & 1u) * 4u;
@@ -3466,13 +3655,17 @@ kernel void kernel_qwen4_moe_mid_q4k(
     }
 }
 
-#define QWEN4_MOE_MID_Q4K_INSTANCE(NR_, NAME_) \
+#define QWEN4_MOE_MID_Q4K_INSTANCE(NR_, T_, NAME_) \
 template [[host_name(NAME_)]] \
-kernel void kernel_qwen4_moe_mid_q4k<NR_>(constant ds4_metal_args_qwen4_moe &, \
+kernel void kernel_qwen4_moe_mid_q4k<NR_, T_>(constant ds4_metal_args_qwen4_moe &, \
         device const char *, device const char *, device const int32_t *, device const float *, \
         device float *, device const char *, device const char *, uint3, ushort3, ushort, ushort);
-QWEN4_MOE_MID_Q4K_INSTANCE(2, "kernel_qwen4_moe_mid_q4k")
-QWEN4_MOE_MID_Q4K_INSTANCE(1, "kernel_qwen4_moe_mid_q4k_nr1")
+QWEN4_MOE_MID_Q4K_INSTANCE(2, 0, "kernel_qwen4_moe_mid_q4k")
+QWEN4_MOE_MID_Q4K_INSTANCE(1, 0, "kernel_qwen4_moe_mid_q4k_nr1")
+QWEN4_MOE_MID_Q4K_INSTANCE(2, 2, "kernel_qwen4_moe_mid_q4k_t2")
+QWEN4_MOE_MID_Q4K_INSTANCE(2, 3, "kernel_qwen4_moe_mid_q4k_t3")
+QWEN4_MOE_MID_Q4K_INSTANCE(1, 2, "kernel_qwen4_moe_mid_q4k_nr1_t2")
+QWEN4_MOE_MID_Q4K_INSTANCE(1, 3, "kernel_qwen4_moe_mid_q4k_nr1_t3")
 
 /* A decode batch over its distinct experts: the threadgroup of the first
  * (token, slot) pair in an expert's list computes its rows for every pair in
@@ -3623,6 +3816,7 @@ kernel void kernel_qwen4_moe_mid_q4k_grouped<2>(constant ds4_metal_args_qwen4_mo
         device float *, device const int32_t *, device const int32_t *, uint3, ushort3, ushort, ushort);
 
 /* part[t][s][r] = down_row . mid[t][s]; slot n_slots is the shared expert */
+template<uint VerifyTokens>
 kernel void kernel_qwen4_moe_down(
         constant ds4_metal_args_qwen4_moe & args,
         device const char    *down_base,
@@ -3650,11 +3844,43 @@ kernel void kernel_qwen4_moe_down(
     const uint expert = shared ? 0u : (uint)selected[(uint64_t)tok * args.n_slots + slot];
     device const char *db = shared ? sh_down : qwen4_expert_base(down_base, expert, args.expert_bytes);
     device const float *m = mid + pair * args.in_dim;
+
+    if constexpr (VerifyTokens != 0u) {
+        if (shared) {
+            if (tok != 0u) return;
+            device const float *input = mid + slot * 512u;
+            device float *out = part + slot * 2048u;
+            for (uint row = row0; row < row0 + nr && row < args.out_rows; row++) {
+                qwen4_verify_shared_row<512, VerifyTokens, false>(db, db, input, out, row, n_out * 512u,
+                                                                  n_out * 2048u, tiisg);
+            }
+            return;
+        }
+        uint pairs[3];
+        const uint count = qwen4_verify_expert_pairs(selected, expert, tok, slot, VerifyTokens, tiisg, pairs);
+        if (count == 0u) return;
+        if (count > 1u) {
+            for (uint row = row0; row < row0 + nr && row < 2048u; row++) {
+                if (VerifyTokens == 2u || count == 2u) qwen4_verify_expert_row<512, 2, false>(db, db, mid, part, pairs, row, tiisg);
+                else qwen4_verify_expert_row<512, 3, false>(db, db, mid, part, pairs, row, tiisg);
+            }
+            return;
+        }
+    }
     for (uint r = row0; r < row0 + nr && r < args.out_rows; r++) {
         const float v = qwen4_row_dot(db + (uint64_t)r * row_bytes, m, type, dim, tiisg);
         if (tiisg == 0) part[pair * args.out_rows + r] = v;
     }
 }
+
+#define QWEN4_MOE_DOWN_INSTANCE(T_, NAME_) \
+template [[host_name(NAME_)]] kernel void kernel_qwen4_moe_down<T_>( \
+    constant ds4_metal_args_qwen4_moe &, device const char *, device const int32_t *, device const float *, \
+    device float *, device const char *, uint3, ushort, ushort, ushort3);
+QWEN4_MOE_DOWN_INSTANCE(0, "kernel_qwen4_moe_down")
+QWEN4_MOE_DOWN_INSTANCE(2, "kernel_qwen4_moe_down_t2")
+QWEN4_MOE_DOWN_INSTANCE(3, "kernel_qwen4_moe_down_t3")
+#undef QWEN4_MOE_DOWN_INSTANCE
 
 /* Single-token routed down rows with the weighted reduce folded in.  A
  * threadgroup holds one simdgroup per slot (the shared expert last) over the

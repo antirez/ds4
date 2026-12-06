@@ -1493,7 +1493,7 @@ static void same_bytes(const char *what, uint32_t row, const ds4_gpu_tensor *ta,
     require_ok(ds4_gpu_tensor_read(ta, offa, a, bytes) && ds4_gpu_tensor_read(tb, offb, b, bytes), "rows read");
     for (uint64_t i = 0; i < bytes; i++) {
         if (a[i] != b[i]) {
-            fprintf(stderr, "attention rows: %s differs for row %u at byte %llu (%02x vs %02x)\n",
+            fprintf(stderr, "%s differs for row %u at byte %llu (%02x vs %02x)\n",
                     what, row, (unsigned long long)i, a[i], b[i]);
             exit(1);
         }
@@ -4192,6 +4192,138 @@ static void bench_dispatch(arena_t *a) {
 }
 
 #ifdef __APPLE__
+/* Two BF16 matrices share one input. Odd output counts exercise SIMD groups
+ * crossing the boundary between the two projections. */
+static void test_verify_bf16_rows(arena_t *a, uint32_t width, uint32_t tokens) {
+    const uint32_t rows[] = {7, 9}, types[] = {30, 30};
+    ds4_gpu_tensor *out[2], *one[2];
+    uint64_t offsets[2];
+    for (uint32_t i = 0; i < 2; i++) {
+        double *shadow;
+        offsets[i] = arena_bf16(a, width * rows[i], &shadow, 0.125f);
+        free(shadow);
+        out[i] = upload(NULL, tokens * rows[i]);
+        one[i] = upload(NULL, rows[i]);
+    }
+    const uint64_t input_bytes = width * sizeof(float);
+    float *inputs = rand_vec(tokens * width + 1u, 1.0f);
+    ds4_gpu_tensor *storage = upload(inputs, tokens * width + 1u);
+    ds4_gpu_tensor *x = ds4_gpu_tensor_view(storage, sizeof(float), tokens * input_bytes);
+    free(inputs);
+    ds4_gpu_qwen4_set_verify_rows_exact(tokens == 3u);
+    require_ok(x && ds4_gpu_qwen4_multi_gemv_tensor(x, tokens, width, 2, out, a->base, a->size,
+                                                     offsets, types, rows), "BF16 verify projection");
+    ds4_gpu_qwen4_set_verify_rows_exact(false);
+    for (uint32_t t = 0; t < tokens; t++) {
+        ds4_gpu_tensor *row = ds4_gpu_tensor_view(x, t * input_bytes, input_bytes);
+        require_ok(row && ds4_gpu_qwen4_multi_gemv_tensor(row, 1, width, 2, one, a->base, a->size,
+                                                           offsets, types, rows), "single-token BF16 projection");
+        for (uint32_t i = 0; i < 2; i++) {
+            const uint64_t bytes = rows[i] * sizeof(float);
+            same_bytes("BF16 verify projection", t, out[i], t * bytes, one[i], 0, bytes);
+        }
+        ds4_gpu_tensor_free(row);
+    }
+    ds4_gpu_tensor_free(x);
+    ds4_gpu_tensor_free(storage);
+    for (uint32_t i = 0; i < 2; i++) {
+        ds4_gpu_tensor_free(one[i]);
+        ds4_gpu_tensor_free(out[i]);
+    }
+}
+
+/* Reserve room for all 256 experts, initializing the blocks for the 16
+ * chosen in the fixture. Vary both half scales and the packed Q4_K bytes. */
+static uint64_t verify_q4k_weights(arena_t *a, uint32_t *state) {
+    const uint64_t expert_bytes = (2048u * 512u / 256u) * 144u;
+    const uint64_t offset = arena_alloc(a, 256u * expert_bytes);
+    for (uint64_t i = 0; i < 16u * expert_bytes; i += 144u) {
+        uint8_t *block = a->base + offset + i;
+        const uint16_t scale[2] = { 7168u + (*state % 4000u), 6168u + (*state % 4500u) };
+        memcpy(block, scale, sizeof(scale));
+        for (uint32_t byte = 4; byte < 144; byte += 4) {
+            *state = 1664525u * *state + 1013904223u;
+            memcpy(block + byte, state, sizeof(*state));
+        }
+    }
+    return offset;
+}
+
+static void test_mtp_verify_weights(arena_t fixture) {
+    /* The fixture reuses the start of the test arena once these commands
+     * have completed. The map only needs physical weight pages for active experts. */
+    test_verify_bf16_rows(&fixture, 160, 2);
+    test_verify_bf16_rows(&fixture, 2048, 3);
+
+    enum { width = 2048, hidden = 512, slots = 8, total_slots = 9, experts = 256 };
+    uint32_t state = 0xb891dc55u;
+    const uint64_t gate = verify_q4k_weights(&fixture, &state);
+    const uint64_t up = verify_q4k_weights(&fixture, &state);
+    const uint64_t down = verify_q4k_weights(&fixture, &state);
+    uint64_t shared[3];
+    for (uint32_t i = 0; i < 3; i++) {
+        double *shadow;
+        shared[i] = arena_bf16(&fixture, width * hidden, &shadow, 0.125f);
+        free(shadow);
+    }
+    const uint64_t x_bytes = width * sizeof(float);
+    const uint64_t mid_bytes = total_slots * hidden * sizeof(float);
+    const uint64_t part_bytes = total_slots * width * sizeof(float);
+    /* Expert 7 appears in every token at different slot indices. Other
+     * experts appear once or twice. A second T=3 pass duplicates expert 1
+     * within a token and must still produce an independent down row per slot. */
+    int32_t ids[3][slots] = {
+        {0, 1, 2, 3, 4, 5, 6, 7},
+        {1, 8, 7, 9, 3, 11, 12, 13},
+        {0, 8, 7, 14, 9, 10, 5, 3},
+    };
+    float *input = rand_vec(3u * width, 1.0f);
+    ds4_gpu_tensor *x = upload(input, 3u * width);
+    free(input);
+    input = rand_vec(3u * total_slots * hidden, 1.0f);
+    ds4_gpu_tensor *down_input = upload(input, 3u * total_slots * hidden);
+    free(input);
+    ds4_gpu_tensor *selected = ds4_gpu_tensor_alloc(sizeof(ids));
+    ds4_gpu_tensor *mid = upload(NULL, 3u * total_slots * hidden);
+    ds4_gpu_tensor *part = upload(NULL, 3u * total_slots * width);
+    ds4_gpu_tensor *single_mid = upload(NULL, total_slots * hidden);
+    ds4_gpu_tensor *single_part = upload(NULL, total_slots * width);
+    for (uint32_t pass = 0; pass < 3; pass++) {
+        const uint32_t tokens = pass == 0 ? 2 : 3;
+        if (pass == 2) ids[1][1] = ids[1][0];
+        require_ok(selected && ds4_gpu_tensor_write(selected, 0, ids, sizeof(ids)), "verify expert selection");
+        ds4_gpu_qwen4_set_verify_rows_exact(tokens == 3u);
+        require_ok(ds4_gpu_qwen4_moe_mid_tensor(mid, x, selected, fixture.base, fixture.size, gate, up,
+                       12, experts, tokens, slots, width, hidden, shared[0], shared[1], 30) &&
+                   ds4_gpu_qwen4_moe_down_tensor(part, down_input, selected, fixture.base, fixture.size, down,
+                       12, experts, tokens, slots, hidden, width, shared[2], 30), "verify expert rows");
+        ds4_gpu_qwen4_set_verify_rows_exact(false);
+        for (uint32_t t = 0; t < tokens; t++) {
+            ds4_gpu_tensor *token = ds4_gpu_tensor_view(x, t * x_bytes, x_bytes);
+            ds4_gpu_tensor *activations = ds4_gpu_tensor_view(down_input, t * mid_bytes, mid_bytes);
+            ds4_gpu_tensor *selection = ds4_gpu_tensor_view(selected, t * sizeof(ids[0]), sizeof(ids[0]));
+            require_ok(token && activations && selection &&
+                       ds4_gpu_qwen4_moe_mid_tensor(single_mid, token, selection, fixture.base, fixture.size, gate, up,
+                           12, experts, 1, slots, width, hidden, shared[0], shared[1], 30) &&
+                       ds4_gpu_qwen4_moe_down_tensor(single_part, activations, selection, fixture.base, fixture.size,
+                           down, 12, experts, 1, slots, hidden, width, shared[2], 30), "single-token expert rows");
+            same_bytes("verify expert gate/up", t, mid, t * mid_bytes, single_mid, 0, mid_bytes);
+            same_bytes("verify expert down", t, part, t * part_bytes, single_part, 0, part_bytes);
+            ds4_gpu_tensor_free(selection);
+            ds4_gpu_tensor_free(activations);
+            ds4_gpu_tensor_free(token);
+        }
+    }
+    ds4_gpu_tensor_free(single_part);
+    ds4_gpu_tensor_free(single_mid);
+    ds4_gpu_tensor_free(part);
+    ds4_gpu_tensor_free(mid);
+    ds4_gpu_tensor_free(selected);
+    ds4_gpu_tensor_free(down_input);
+    ds4_gpu_tensor_free(x);
+    puts("BF16 projections and Q4_K experts match single-token rows during MTP verification");
+}
+
 static void test_bf16_prefill_exact(arena_t *a) {
     const char *knobs[] = { "DS4_QWEN4_BF16_PREFILL", "DS4_QWEN4_BF16_PREFILL_PACKED" };
     char *saved[2] = {0};
@@ -4536,6 +4668,7 @@ int main(void) {
     const bool run_bf16 = getenv("DS4_TEST_QWEN4_BF16_CONTROLS_ONLY") != NULL;
     const bool run_bf16_prefill = getenv("DS4_TEST_QWEN4_BF16_PREFILL_ONLY") != NULL;
     if (run_bf16 || run_bf16_prefill || run_q8_rows) arena.size = 128ull << 20;
+    if (run_mtp) arena.size = 512ull << 20;
 #endif
     arena.base = mmap(NULL, arena.size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     arena.used = 0;
@@ -4587,6 +4720,7 @@ int main(void) {
 #endif
     if (run_mtp) {
 #ifdef __APPLE__
+        test_mtp_verify_weights(arena);
         test_attention_cache_prep(&arena);
         test_mtp_project(&arena);
 #endif
@@ -4655,6 +4789,9 @@ int main(void) {
         bench_dispatch(&arena);
         return 0;
     }
+#ifdef __APPLE__
+    test_mtp_verify_weights(arena);
+#endif
     printf("hyper-connections\n");
     test_decode_fusions(&arena);
 #ifdef __APPLE__
