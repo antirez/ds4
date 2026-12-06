@@ -155,7 +155,7 @@ make ds4
 ```
 
 On M1 Max, Metal tiles single-matrix BF16 projections for prefill batches
-of at least 32 tokens. For projections with at least 128 output rows and
+of at least 24 tokens. For projections with at least 128 output rows and
 an input width divisible by 256, Metal packs FP32 activations and pairs
 of BF16 weights. Each threadgroup computes 32 tokens by 16 output rows,
 expanding the weights to FP32 in registers. Each SIMD group computes four
@@ -170,6 +170,32 @@ four-token tiled kernel from `1b9b30d`.
 `DS4_QWEN4_BF16_PREFILL_PACKED=0` selects that earlier path for comparison.
 `DS4_QWEN4_BF16_PREFILL=0` selects the original multi-GEMV kernel, which
 also handles safe math and single-token decode.
+
+On the resident Q4_K model, batches of 24–64 tokens can reuse routed
+expert weights across up to four token/slot pairs on M1 Max. Each pair
+accumulates its own gate, up and down projections in the original FP32
+order. Batches above 64 tokens use the existing expert matrix kernels.
+
+On the 64 GiB M1 Max, `ds4-bench` measured the following end-to-end
+prefill times against commit `5d34917` with the same GGUF. Each value is
+the median of four alternating runs per build after a warm-up, starting
+from an empty session on `speed-bench/promessi_sposi.txt` with
+`--ctx-alloc 8192 --gen-tokens 16 --teacher-forced-decode`.
+
+| Input tokens | Prefill chunk | At `5d34917` | With short-batch kernels | Time saved |
+| ---: | ---: | ---: | ---: | ---: |
+| 24 | 1,024 | 0.370 s | 0.217 s | 41.4% |
+| 43 | 1,024 | 0.451 s | 0.337 s | 25.4% |
+| 64 | 1,024 | 0.598 s | 0.427 s | 28.6% |
+| 512 | 64 | 4.084 s | 3.000 s | 26.6% |
+
+The 512-token measurement uses eight 64-token batches. At 2,048 tokens
+with a chunk of 1,024, two runs per build gave 5.312 s and 5.305 s.
+Separate CLI runs
+matched all 272 greedy token IDs and their top-eight log probabilities
+with resident weights, plus eight tokens with SSD streaming. Raw FP32
+logits matched bit for bit over the full vocabulary at 348 positions,
+including batches on either side of the dispatch thresholds.
 
 On a 64 GiB M1 Max with resident weights, a 753-token Italian prompt took
 7.67 s to prefill at commit `8cfe3d3` and 4.25 s at `1b9b30d`
