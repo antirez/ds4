@@ -5249,6 +5249,33 @@ static inline void qwen4_dm_stage8(device const char *row, uint k0, uint k_end, 
 
 /* out[t][r] = w[r] . x[t] as 32-row x 32-token tiles; weights are read once
  * per 32 tokens.  Grid (rows/32, tokens/32), 128 threads. */
+#ifdef DS4_METAL_HAS_TENSOR
+/* The dense weight and activation rows already have the layout required
+ * by Metal 4. Read BF16 directly and keep the activations in FP32.
+ * The caller sends only complete output tiles here. */
+kernel void kernel_qwen4_dense_bf16_64(
+        constant ds4_metal_args_qwen4_dense_mm & args,
+        device bfloat *w, device float *x, device float *out,
+        uint2 tg [[threadgroup_position_in_grid]]) {
+    const int K = args.in_dim, M = args.out_rows, T = args.n_tokens;
+    const int r0 = tg.x * 64, t0 = tg.y * 64;
+    auto weights = tensor(w, dextents<int32_t, 2>(K, M));
+    auto inputs = tensor(x, dextents<int32_t, 2>(K, T));
+    auto outputs = tensor(out, dextents<int32_t, 2>(M, T));
+    matmul2d<matmul2d_descriptor(64, 64, dynamic_extent, false, true, false,
+             matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroups<4>> mm;
+    auto c = mm.template get_destination_cooperative_tensor<decltype(inputs), decltype(weights), float>();
+    for (uint16_t i = 0; i < c.get_capacity(); i++) {
+        if (c.is_valid_element(i)) c[i] = 0.0f;
+    }
+    auto a = inputs.slice(0, t0);
+    auto b = weights.slice(0, r0);
+    mm.run(a, b, c);
+    auto d = outputs.slice(r0, t0);
+    c.store(d);
+}
+#endif
+
 kernel void kernel_qwen4_dense_mm(
         constant ds4_metal_args_qwen4_dense_mm & args,
         device const char  *w,          /* [out_rows] rows */

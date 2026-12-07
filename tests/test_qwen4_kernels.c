@@ -4846,6 +4846,12 @@ int main(void) {
     test_dense_mm(&arena, 64, 32, 70, 0u);
     test_dense_mm(&arena, 72, 33, 65, 30u);
     test_dense_mm(&arena, 512, 211, 131, 30u);
+#ifdef __APPLE__
+    /* Full Metal tensor tiles followed by a partial token tile. */
+    test_dense_mm(&arena, 256, 2048, 64, 30u);
+    test_dense_mm(&arena, 256, 2048, 65, 30u);
+    test_dense_mm(&arena, 256, 1024, 145, 30u);
+#endif
     test_dense_mm(&arena, 128, 961, 449, 30u); /* partial row and token tiles on the large ROCm path */
 #ifndef __APPLE__
     for (uint32_t t = 1; t <= 8; t *= 2) test_dense_mm(&arena, 2048, 41, t, 30u);

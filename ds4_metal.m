@@ -51180,6 +51180,7 @@ enum {
     QWEN4_K_MOE_MM_MID_NAXC64,
     QWEN4_K_MOE_MM_DOWN_NAXC64,
     QWEN4_K_ROWS_F32_TO_F16,
+    QWEN4_K_DENSE_BF16_64,
     QWEN4_K_DENSE_MM,
     QWEN4_K_DENSE_MM_REDUCE,
     QWEN4_K_BATCH_MM_Q8_T1,
@@ -51309,6 +51310,7 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_moe_mm_mid_naxc64",
     "kernel_qwen4_moe_mm_down_naxc64",
     "kernel_qwen4_rows_f32_to_f16",
+    "kernel_qwen4_dense_bf16_64",
     "kernel_qwen4_dense_mm",
     "kernel_qwen4_dense_mm_reduce",
     "kernel_qwen4_batch_mm_q8_t1",
@@ -54260,6 +54262,20 @@ int ds4_gpu_qwen4_dense_mm_tensor(
     }
     args.n_split = n_split;
     if (n_split <= 1u) {
+        if (weight_type == 30u && !(in_dim % 32u) && !(out_rows % 64u) &&
+            n_tokens >= 64u && in_dim <= INT32_MAX && out_rows <= INT32_MAX && n_tokens <= INT32_MAX &&
+            !((b[0].off | b[1].off | b[2].off) & 15u) && ds4_gpu_mpp_available() &&
+            ds4_gpu_device_is_m5_or_m6_apple_silicon()) {
+            const uint32_t full = n_tokens / 64u * 64u;
+            if (!qwen4_dispatch(QWEN4_K_DENSE_BF16_64, &args, sizeof(args), b, 3,
+                                MTLSizeMake(out_rows / 64u, full / 64u, 1), MTLSizeMake(128, 1, 1), 0)) return 0;
+            if (full == n_tokens) return 1;
+            /* Leave the last partial tile to the bounded FP32 kernel. */
+            b[1].off += (uint64_t)full * in_dim * sizeof(float);
+            b[2].off += (uint64_t)full * out_rows * sizeof(float);
+            n_tokens -= full;
+            args.n_tokens = n_tokens;
+        }
         return qwen4_dispatch(QWEN4_K_DENSE_MM, &args, sizeof(args), b, 3,
                               MTLSizeMake(tiles, (n_tokens + 31) / 32, 1), MTLSizeMake(128, 1, 1), 0);
     }
