@@ -4395,6 +4395,9 @@ static void test_bf16_prefill_exact(arena_t *a) {
     const struct { uint32_t width, rows, tokens; } cases[] = {
         { 256, 512, 8 }, { 512, 257, 9 }, { 2048, 513, 10 },
         { 4096, 65, 11 }, { 8192, 256, 17 }, { 96, 7, 64 }, { 160, 19, 65 },
+        /* Direct 16x16 BF16 tile, including both ends of its token range. */
+        { 256, 16, 7 }, { 256, 16, 8 }, { 256, 16, 9 }, { 2048, 32, 16 },
+        { 512, 48, 23 }, { 512, 48, 24 },
         /* Grow the packed scratch buffer, then reuse it with different weights and inputs. */
         { 1024, 128, 64 }, { 3072, 513, 73 }, { 1280, 129, 65 },
         { 1024, 127, 65 }, { 1056, 129, 65 },
@@ -4428,7 +4431,7 @@ static void test_bf16_prefill_exact(arena_t *a) {
         }
         const uint64_t input_count = (uint64_t)tokens * k;
         float *input = rand_vec(input_count + 1u, 1.0f);
-        if (k >= 256u && k < 1024u && k % 256u == 0u && tokens >= 32u) {
+        if (k >= 256u && k < 1024u && k % 256u == 0u && tokens >= 8u) {
             /* Unit BF16 weights expose cancellation within one lane, between
              * adjacent lanes, and across K steps in the last (possibly sliced)
              * token. The last residual also detects half-rounded activations. */

@@ -51104,6 +51104,7 @@ enum {
     QWEN4_K_HC_GATE_MIX_PAIR_Q8,
     QWEN4_K_HC_GATE_MIX_PAIR_BF16,
     QWEN4_K_MULTI_GEMV,
+    QWEN4_K_BF16_PREFILL_SHORT,
     QWEN4_K_BF16_PREFILL_GEMV,
     QWEN4_K_BF16_PREFILL_PACK,
     QWEN4_K_BF16_PREFILL_MM,
@@ -51244,6 +51245,7 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_hc_gate_mix_pair_q8",
     "kernel_qwen4_hc_gate_mix_pair_bf16",
     "kernel_qwen4_multi_gemv",
+    "kernel_qwen4_bf16_prefill_short",
     "kernel_qwen4_bf16_prefill_gemv",
     "kernel_qwen4_bf16_prefill_pack_w16",
     "kernel_qwen4_bf16_prefill_mm_w16",
@@ -52953,9 +52955,10 @@ int ds4_gpu_qwen4_moe_mid_grouped_tensor(
 }
 
 int ds4_gpu_qwen4_group_q4k_prefill(uint32_t n_tokens) {
-    /* At 24 rows the batch typically reuses enough experts to pay for
-     * building the lists. Larger than 64 rows already use the MoE GEMM. */
-    return n_tokens >= 24u && n_tokens <= 64u &&
+    /* Keep the established SSD threshold. Above 64 rows the graph uses
+     * the expert matrix kernels. */
+    const uint32_t first = (g_ssd_streaming_mode || g_qwen4_stream_weights) ? 24u : 9u;
+    return n_tokens >= first && n_tokens <= 64u &&
            !g_metal_math_safe && ds4_gpu_device_name_contains("M1 Max");
 }
 
@@ -54276,7 +54279,16 @@ int ds4_gpu_qwen4_multi_gemv_tensor(
     }
     if (!g_metal_math_safe && n_out == 1u && types[0] == 30u && n_tokens >= 8u) {
         const int override = ds4_gpu_env_bool("DS4_QWEN4_BF16_PREFILL");
-        const bool m1_prefill = n_tokens >= 24u && ds4_gpu_device_name_contains("M1 Max");
+        const bool m1_max = ds4_gpu_device_name_contains("M1 Max");
+        if (override != 0 && m1_max && n_tokens < 24u &&
+            ds4_gpu_env_bool("DS4_QWEN4_BF16_PREFILL_PACKED") != 0 &&
+            !g_ssd_streaming_mode && !g_qwen4_stream_weights && in_dim % 256u == 0u && total % 16u == 0u) {
+            const qwen4_bind projection[] = { b[0], b[1], b[5] };
+            return qwen4_dispatch(QWEN4_K_BF16_PREFILL_SHORT, &args, sizeof(args), projection, 3,
+                                  MTLSizeMake(total / 16u, (n_tokens + 15u) / 16u, 1),
+                                  MTLSizeMake(256, 1, 1), 0);
+        }
+        const bool m1_prefill = n_tokens >= 24u && m1_max;
         if (override > 0 || (override < 0 && m1_prefill)) {
             qwen4_bind panels[2];
             uint32_t slice_tokens;

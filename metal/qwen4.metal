@@ -3168,6 +3168,91 @@ static inline float2 qwen4_bf16_partial_sum(float2 lhs, float2 rhs) {
     return lhs + rhs;
 }
 
+/* Compute a 16-token by 16-row projection directly from the GGUF. Each
+ * SIMD group evaluates four adjacent lanes of the reference FP32 dot.
+ * Transposed half-matrix loads move the original bits of the BF16 weights.
+ * The shuffle pairs four columns with the four columns 128 positions later,
+ * just as in the packed prefill kernel. */
+kernel void kernel_qwen4_bf16_prefill_short(
+        constant ds4_metal_args_qwen4_gemv &args,
+        device const float *x, device const ushort *w, device float *out,
+        uint3 group [[threadgroup_position_in_grid]],
+        ushort simd [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    const uint k = args.in_dim, rows = args.out_rows[0];
+    const uint first_token = group.y * 16u, first_row = group.x * 16u;
+    const ushort2 xy = ushort2(dsv41_mma_coord(lane));
+    simdgroup_float8x8 acc[4][2][2];
+    for (uint p = 0; p < 4; p++)
+        for (uint t = 0; t < 2; t++)
+            for (uint r = 0; r < 2; r++)
+                acc[p][t][r] = make_filled_simdgroup_matrix<float, 8, 8>(0.f);
+
+    for (uint step = 0; step < k; step += 256u) {
+#pragma clang loop unroll(full)
+        for (uint pair = 0; pair < 2; pair++) {
+            const uint col = step + simd * 16u + pair * 8u;
+            simdgroup_float8x8 weights[2][2];
+#pragma clang loop unroll(full)
+            for (uint r = 0; r < 2; r++) {
+                device const half *addr = (device const half *)(w + (uint64_t)(first_row + r * 8u) * k + col);
+                simdgroup_half8x8 low, high;
+                simdgroup_load(low, addr, k, 0, true);
+                simdgroup_load(high, addr + 128u, k, 0, true);
+                const uint lo = as_type<uint>(half2(low.thread_elements()[0], low.thread_elements()[1]));
+                const uint hi = as_type<uint>(half2(high.thread_elements()[0], high.thread_elements()[1]));
+                const bool low_row = xy.y < 4u;
+                const uint other = simd_shuffle_xor(low_row ? hi : lo, 16u);
+                const uint2 words(low_row ? lo : other, low_row ? other : hi);
+#pragma clang loop unroll(full)
+                for (uint p = 0; p < 2; p++) {
+                    weights[p][r].thread_elements()[0] = as_type<float>(words[p] << 16u);
+                    weights[p][r].thread_elements()[1] = as_type<float>(words[p] & 0xffff0000u);
+                }
+            }
+#pragma clang loop unroll(full)
+            for (uint t = 0; t < 2; t++) {
+                const uint token = min(first_token + t * 8u + xy.y, args.n_tokens - 1u);
+                const device float *addr = x + (uint64_t)token * k + col + xy.x % 4u + xy.x / 4u * 128u;
+#pragma clang loop unroll(full)
+                for (uint p = 0; p < 2; p++) {
+                    const float2 values = *(device const packed_float2 *)(addr + p * 4u);
+                    simdgroup_float8x8 inputs;
+                    inputs.thread_elements()[0] = values.x;
+                    inputs.thread_elements()[1] = values.y;
+#pragma clang loop unroll(full)
+                    for (uint r = 0; r < 2; r++) {
+                        simdgroup_multiply_accumulate(acc[2u * pair + p][t][r], inputs, weights[p][r],
+                                                      acc[2u * pair + p][t][r]);
+                    }
+                }
+            }
+        }
+    }
+
+    threadgroup float2 partials[4][8][32];
+    for (uint t = 0; t < 2; t++) {
+        for (uint r = 0; r < 2; r++) {
+            float2 v[4];
+            for (uint p = 0; p < 4; p++)
+                v[p] = float2(acc[p][t][r].thread_elements()[0], acc[p][t][r].thread_elements()[1]);
+            partials[t * 2u + r][simd][lane] =
+                qwen4_bf16_partial_sum(qwen4_bf16_partial_sum(v[0], v[1]), qwen4_bf16_partial_sum(v[2], v[3]));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd < 4u) {
+        const float2 s01 = qwen4_bf16_partial_sum(partials[simd][0][lane], partials[simd][1][lane]);
+        const float2 s23 = qwen4_bf16_partial_sum(partials[simd][2][lane], partials[simd][3][lane]);
+        const float2 s45 = qwen4_bf16_partial_sum(partials[simd][4][lane], partials[simd][5][lane]);
+        const float2 s67 = qwen4_bf16_partial_sum(partials[simd][6][lane], partials[simd][7][lane]);
+        const float2 sum = qwen4_bf16_partial_sum(qwen4_bf16_partial_sum(s01, s23), qwen4_bf16_partial_sum(s45, s67));
+        const uint token = first_token + (simd / 2u) * 8u + xy.y;
+        const uint row = first_row + (simd % 2u) * 8u + xy.x;
+        if (token < args.n_tokens) *(device packed_float2 *)(out + (uint64_t)token * rows + row) = packed_float2(sum);
+    }
+}
+
 /* Each SIMD group computes four adjacent lanes of the reference dot for
  * all 32 tokens x 16 output rows. Combine those four locally, then share
  * the eight subtrees so one SIMD group can write each 8x8 output tile. */

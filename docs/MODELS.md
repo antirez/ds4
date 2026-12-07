@@ -154,8 +154,14 @@ make ds4
   --ctx 512 --prefill-chunk 64 --nothink --temp 0 -p "What is two plus two?"
 ```
 
-On M1 Max, Metal tiles single-matrix BF16 projections for prefill batches
-of at least 24 tokens. For projections with at least 128 output rows and
+On M1 Max with resident weights, prefill batches of 8–23 tokens use a
+16-token by 16-row kernel for single BF16 projections whose input width
+is divisible by 256 and whose output row count is divisible by 16. The
+kernel loads BF16 weights directly from the GGUF into SIMD registers and
+uses the original FP32 accumulation order.
+
+At 24 tokens and above, Metal tiles single-matrix BF16 projections on
+M1 Max. For projections with at least 128 output rows and
 an input width divisible by 256, Metal packs FP32 activations and pairs
 of BF16 weights. Each threadgroup computes 32 tokens by 16 output rows,
 expanding the weights to FP32 in registers. Each SIMD group computes four
@@ -167,14 +173,46 @@ weights in a reusable scratch buffer. When the activations exceed
 16 MiB, Metal processes the tokens in slices and packs the weights once
 for the entire projection. Shapes outside the packing limits use the
 four-token tiled kernel from `1b9b30d`.
-`DS4_QWEN4_BF16_PREFILL_PACKED=0` selects that earlier path for comparison.
+`DS4_QWEN4_BF16_PREFILL_PACKED=0` disables the direct and packed tiles.
 `DS4_QWEN4_BF16_PREFILL=0` selects the original multi-GEMV kernel, which
 also handles safe math and single-token decode.
 
-On the resident Q4_K model, batches of 24–64 tokens can reuse routed
+On the resident Q4_K model, batches of 9–64 tokens can reuse routed
 expert weights across up to four token/slot pairs on M1 Max. Each pair
 accumulates its own gate, up and down projections in the original FP32
 order. Batches above 64 tokens use the existing expert matrix kernels.
+
+On the 64 GiB M1 Max, the direct BF16 tile and the lower threshold for
+expert reuse gave the following end-to-end prefill times against `3f13d3c`.
+Each entry is the median of four interleaved runs per build after one
+warm-up per build. Each run started a fresh process and session with
+`--ctx-alloc 32897 --gen-tokens 32`. The 23-token prompt used the
+repository README. The other prompts used `speed-bench/promessi_sposi.txt`.
+
+| Input tokens | Prefill chunk | At `3f13d3c` | With direct BF16 tiles and expert reuse | Time saved |
+| ---: | ---: | ---: | ---: | ---: |
+| 8 | 1,024 | 0.146 s | 0.127 s | 12.8% |
+| 9 | 1,024 | 0.173 s | 0.123 s | 28.9% |
+| 16 | 1,024 | 0.253 s | 0.140 s | 44.7% |
+| 23 | 1,024 | 0.335 s | 0.196 s | 41.4% |
+| 1,024 | 16 | 15.529 s | 5.899 s | 62.0% |
+
+Both builds produced identical FP32 logits across all 248,320 vocabulary
+entries after each prompt and identical sequences of 32 greedy token IDs.
+The last row measures 64 consecutive 16-token batches. With a normal
+1,024-token chunk, only a final batch of 8–23 tokens takes the new path.
+
+Extending a cached 1,024-token prefix from the same Italian text by 16
+tokens took 0.216 s at `3f13d3c` and 0.095 s with the new kernels
+(55.8% less time, four interleaved runs per build). Both builds used
+`--prefill-chunk 1024`. The timing covers the 16 new tokens. The full
+vocabulary logits after the extension and all 32 generated IDs matched.
+
+For the 32,768-token sweep with full 1,024-token chunks, the last
+consecutive runs took 85.97 s at `3f13d3c` and 85.41 s with the new
+build. Timings across the session ranged from 70.86 to 85.97 s at
+`3f13d3c` and from 85.41 to 95.89 s with the new build. All five
+frontiers matched for full-vocabulary logits and 128 greedy IDs each.
 
 On the 64 GiB M1 Max, `ds4-bench` measured the following end-to-end
 prefill times against commit `5d34917` with the same GGUF. Each value is
