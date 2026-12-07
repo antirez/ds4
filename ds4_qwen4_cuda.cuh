@@ -1123,6 +1123,30 @@ __global__ void matvec_rows(float *out, const char *w, const float *x,
     }
 }
 
+/* Qwen4-35B projections. Issue several independent BF16 loads together.
+ * A two-token verification reads each weight once for both rows. */
+template<unsigned K, unsigned T>
+__global__ void matvec_bf16(float *out, const char *w, const float *x, unsigned M) {
+    const unsigned row = blockIdx.x * 4 + threadIdx.x / 32;
+    if (row >= M) return;
+    const char *wr = w + (uint64_t)row * K * 2;
+    float acc[T] = {};
+    #pragma unroll 4
+    for (unsigned i = (threadIdx.x & 31) * 4; i < K; i += 128) {
+        const float4 b = value4<30>(wr, i, NULL, NULL);
+        #pragma unroll
+        for (unsigned t = 0; t < T; ++t) {
+            const float4 v = *(const float4 *)(x + t * K + i);
+            acc[t] += b.x*v.x; acc[t] += b.y*v.y; acc[t] += b.z*v.z; acc[t] += b.w*v.w;
+        }
+    }
+    #pragma unroll
+    for (unsigned t = 0; t < T; ++t) {
+        const float v = sum(acc[t]);
+        if (!(threadIdx.x & 31)) out[(uint64_t)t * M + row] = v;
+    }
+}
+
 template<unsigned ROWS>
 __global__ void matvec_q8(float *out, const char *w, const float *x,
         unsigned T, unsigned K, unsigned M, uint64_t stride) {
@@ -1164,6 +1188,18 @@ static int matvec_dispatch(float *out, const char *w, const float *x,
     const dim3 grid((M + 3) / 4, T);
     const uint64_t stride = row_bytes(type, K);
     if (!stride) return 0;
+    if (type == 30 && T <= 2 && !((uintptr_t)x & 15) && !((uintptr_t)w & 7)) {
+#define QWEN_BF16_WIDTH(N) case N: \
+        if (T == 1) matvec_bf16<N,1><<<(M+3)/4,128,0,cuda_decode_stream()>>>(out, w, x, M); \
+        else matvec_bf16<N,2><<<(M+3)/4,128,0,cuda_decode_stream()>>>(out, w, x, M); \
+        return launched()
+        switch (K) {
+        QWEN_BF16_WIDTH(2048);
+        QWEN_BF16_WIDTH(4096);
+        QWEN_BF16_WIDTH(8192);
+        }
+#undef QWEN_BF16_WIDTH
+    }
     if (type == 8 && T <= 8 && !((uintptr_t)x&15)) {
 #define QWEN_Q8_ROWS(N) matvec_q8<N><<<(M+3)/4,128,0,cuda_decode_stream()>>>(out,w,x,T,K,M,stride)
         if (T == 1) { QWEN_Q8_ROWS(1); }
