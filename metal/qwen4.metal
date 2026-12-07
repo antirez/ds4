@@ -2783,21 +2783,23 @@ static inline float qwen4_bf16_dot4(device const ushort *w, device const float *
 
 /* Issue four independent sets of loads in order. Neighboring output rows
  * use the same activations; each dot keeps its own lane accumulator. */
-template<bool PAIR>
+template<bool PAIR, bool TWO_TOKENS = false>
 static inline float2 qwen4_bf16_rows(device const ushort *w, device const float *x,
                                      uint in_dim, ushort lane) {
     float a = 0, b = 0;
+    device const ushort *w2 = PAIR && !TWO_TOKENS ? w + in_dim : w;
+    device const float *x2 = TWO_TOKENS ? x + in_dim : x;
     uint i = lane * 4;
     for (; i + 384 < in_dim; i += 512) {
         for (uint j = 0; j < 4; j++) {
             const uint k = i + j * 128;
             a += qwen4_bf16_dot4(w + k, x + k);
-            if (PAIR) b += qwen4_bf16_dot4(w + in_dim + k, x + k);
+            if (PAIR) b += qwen4_bf16_dot4(w2 + k, x2 + k);
         }
     }
     for (; i < in_dim; i += 128) {
         a += qwen4_bf16_dot4(w + i, x + i);
-        if (PAIR) b += qwen4_bf16_dot4(w + in_dim + i, x + i);
+        if (PAIR) b += qwen4_bf16_dot4(w2 + i, x2 + i);
     }
     return float2(simd_sum(a), PAIR ? simd_sum(b) : 0.0f);
 }
@@ -2980,6 +2982,19 @@ kernel void kernel_qwen4_multi_gemv(
     if (tok >= args.n_tokens) return;
     const uint total = args.out_rows[0] + args.out_rows[1] + args.out_rows[2] + args.out_rows[3];
     device const float *xt = x + (uint64_t)tok * args.in_dim;
+    /* Verification shares a weight row across the two input tokens.
+     * Each dot still visits its four-element groups in the same order. */
+    if (args.n_tokens == 2 && args.n_out == 1 && args.types[0] == 30) {
+        const uint row = tgpig.x * 4 + (uint)sgitg;
+        if (row >= total) return;
+        device const ushort *w = (device const ushort *)w0 + (uint64_t)row * args.in_dim;
+        const float2 v = qwen4_bf16_rows<true, true>(w, x, args.in_dim, tiisg);
+        if (tiisg == 0) {
+            o0[row] = v.x;
+            o0[(uint64_t)total + row] = v.y;
+        }
+        return;
+    }
     const uint r0 = (tgpig.x * 4 + (uint)sgitg) * 2;
     if (args.n_out == 1 && args.types[0] == 30 && r0 + 1 < total) {
         device const ushort *w = (device const ushort *)w0 + (uint64_t)r0 * args.in_dim;

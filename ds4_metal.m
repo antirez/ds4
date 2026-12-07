@@ -54181,6 +54181,10 @@ int ds4_gpu_qwen4_multi_gemv_tensor(
             b[5 + i] = b[5];
         }
     }
+    if (n_tokens == 2 && n_out == 1 && types[0] == 30) {
+        return qwen4_dispatch(QWEN4_K_MULTI_GEMV, &args, sizeof(args), b, 9,
+                              MTLSizeMake((total + 3) / 4, 1, 1), MTLSizeMake(128, 1, 1), 0);
+    }
     return qwen4_dispatch(QWEN4_K_MULTI_GEMV, &args, sizeof(args), b, 9,
                           MTLSizeMake((total + 7) / 8, n_tokens, 1), MTLSizeMake(128, 1, 1), 0);
 }
