@@ -1018,6 +1018,27 @@ __global__ __launch_bounds__(128) void matvec_bf16(float *out, const char *w,
     }
 }
 
+/* The 35B router projects 2048 features onto just 256 experts. The
+ * short grid needs several loads in flight per lane. Keep the scalar
+ * dot's stride and reduction order for the top-k decision. */
+template<unsigned T>
+__global__ void router_logits(float *out, const float *w, const float *x) {
+    const unsigned row = blockIdx.x * 4 + threadIdx.x / 32;
+    float a[T] = {};
+    #pragma unroll 8
+    for (unsigned i = threadIdx.x & 31; i < 2048; i += 32) {
+        const float v = w[row * 2048 + i];
+        #pragma unroll
+        for (unsigned t = 0; t < T; ++t)
+            a[t] = fmaf(v, x[t * 2048 + i], a[t]);
+    }
+    #pragma unroll
+    for (unsigned t = 0; t < T; ++t) {
+        const float v = sum(a[t]);
+        if (!(threadIdx.x & 31)) out[t * 256 + row] = v;
+    }
+}
+
 template<unsigned ROWS>
 __global__ void matvec_q8(float *out, const char *w, const float *x,
         unsigned T, unsigned K, unsigned M, uint64_t stride) {
@@ -1064,6 +1085,13 @@ static int matvec_dispatch(float *out, const char *w, const float *x,
         QWEN_BF16_WIDTH(8192);
         }
 #undef QWEN_BF16_WIDTH
+    }
+    if (type == 0 && K == 2048 && M == 256 && T <= 3) {
+        const float *gate = (const float *)w;
+        if (T == 1) router_logits<1><<<64,128>>>(out, gate, x);
+        else if (T == 2) router_logits<2><<<64,128>>>(out, gate, x);
+        else router_logits<3><<<64,128>>>(out, gate, x);
+        return launched();
     }
     if (type == 8 && T <= 8 && !((uintptr_t)x&15)) {
 #define QWEN_Q8_ROWS(N) matvec_q8<N><<<(M+3)/4,128,0,0>>>(out,w,x,T,K,M,stride)
