@@ -136,36 +136,54 @@ __global__ void idx_expand(int *out, unsigned *count, const int *blocks,
     if (!threadIdx.x) count[t] = K * ratio + pos + 1 - tail;
 }
 
-template<unsigned D>
+/* Neighboring queries share a KV head. For long prefills a wave reads
+ * each K/V pair once for four queries with independent online softmaxes. */
+template<unsigned D, unsigned Q>
 __global__ void attention(float *out, float *partial, const float *q, const float *gate,
         const __half *kc, const __half *vc, const int *sel, const unsigned *counts,
         unsigned H, unsigned Hkv, unsigned pos0, unsigned stride, bool sparse,
         unsigned splits, unsigned per, float scale) {
-    const unsigned h = blockIdx.x * 4 + threadIdx.x / 32, t = blockIdx.y, split = blockIdx.z;
+    const unsigned h = (blockIdx.x * 4 + threadIdx.x / 32) * Q;
     if (h >= H) return;
-    const unsigned lane = threadIdx.x & 31, kh = h / (H / Hkv), n = sparse ? counts[t] : pos0 + t + 1;
-    float qv[D / 32], acc[D / 32] = {}, m = -3e38f, denom = 0;
-    for (unsigned i = 0; i < D / 32; i++) qv[i] = q[((uint64_t)t * H + h) * D + lane + 32 * i] * scale;
+    const unsigned lane = threadIdx.x & 31, kh = h / (H / Hkv);
+    const unsigned t = blockIdx.y, split = blockIdx.z, n = sparse ? counts[t] : pos0 + t + 1;
+    const uint64_t base = ((uint64_t)t * H + h) * D + lane;
+    float qv[Q][D / 32], acc[Q][D / 32] = {}, m[Q], denom[Q] = {};
+    #pragma unroll
+    for (unsigned u = 0; u < Q; ++u) {
+        m[u] = -3e38f;
+        for (unsigned i = 0; i < D / 32; ++i) qv[u][i] = q[base + u * D + 32 * i] * scale;
+    }
     for (unsigned j = split * per; j < min(n, (split + 1) * per); j++) {
         const unsigned p = sparse ? (unsigned)sel[(uint64_t)t * stride + j] : j;
         if (p > pos0 + t) continue;
-        float score = 0;
-        for (unsigned i = 0; i < D / 32; i++) score += qv[i] * __half2float(kc[((uint64_t)p * Hkv + kh) * D + lane + 32 * i]);
-        score = sum(score);
-        const float nm = fmaxf(m, score), correction = expf(m - nm), w = expf(score - nm);
-        denom = denom * correction + w;
-        for (unsigned i = 0; i < D / 32; i++) acc[i] = acc[i] * correction + w * __half2float(vc[((uint64_t)p * Hkv + kh) * D + lane + 32 * i]);
-        m = nm;
-    }
-    if (splits == 1) {
-        for (unsigned i = 0; i < D / 32; i++) {
-            const uint64_t p = ((uint64_t)t * H + h) * D + lane + 32 * i;
-            out[p] = (denom > 0 ? acc[i] / denom : 0) * sigmoid(gate[p]);
+        const uint64_t row = ((uint64_t)p * Hkv + kh) * D + lane;
+        #pragma unroll
+        for (unsigned u = 0; u < Q; ++u) {
+            float score = 0;
+            for (unsigned i = 0; i < D / 32; i++) score += qv[u][i] * __half2float(kc[row + 32 * i]);
+            score = sum(score);
+            const float nm = fmaxf(m[u], score), correction = expf(m[u] - nm), w = expf(score - nm);
+            denom[u] = denom[u] * correction + w;
+            /* Match the original single-head rounding. The previous
+             * accumulator is rescaled before the new value is added. */
+            for (unsigned i = 0; i < D / 32; i++)
+                acc[u][i] = fmaf(w, __half2float(vc[row + 32 * i]), acc[u][i] * correction);
+            m[u] = nm;
         }
-    } else {
-        float *dst = partial + (((uint64_t)t * H + h) * splits + split) * (D + 2);
-        if (!lane) { dst[0] = m; dst[1] = denom; }
-        for (unsigned i = 0; i < D / 32; i++) dst[2 + lane + 32 * i] = acc[i];
+    }
+    #pragma unroll
+    for (unsigned u = 0; u < Q; ++u) {
+        if (Q > 1 || splits == 1) {
+            for (unsigned i = 0; i < D / 32; i++) {
+                const uint64_t p = base + u * D + 32 * i;
+                out[p] = (denom[u] > 0 ? acc[u][i] / denom[u] : 0) * sigmoid(gate[p]);
+            }
+        } else {
+            float *dst = partial + (((uint64_t)t * H + h) * splits + split) * (D + 2);
+            if (!lane) { dst[0] = m[u]; dst[1] = denom[u]; }
+            for (unsigned i = 0; i < D / 32; i++) dst[2 + lane + 32 * i] = acc[u][i];
+        }
     }
 }
 
@@ -2282,14 +2300,18 @@ extern "C" int ds4_gpu_qwen4_attn_decode_tensor(ds4_gpu_tensor *out, const ds4_g
     const unsigned keys = sparse ? stride : pos0 + T;
     const unsigned splits = partial ? std::min(64u, (keys + 31) / 32) : 1;
     if (partial && !tensor(partial, (uint64_t)T * H * splits * (D + 2) * 4)) return 0;
-    const dim3 grid((H + 3) / 4, T, splits);
-#define QWEN_ATTN(DIM) attention<DIM><<<grid, 128, 0, 0>>>((float *)out->ptr, \
+    const bool grouped = splits == 1 && T >= 64 && D == 256 && (H / Hkv) % 4 == 0 &&
+                         ds4_rocm_is_gfx1151() && !getenv("DS4_QWEN4_NO_ATTN_MM");
+    const unsigned heads = grouped ? 16 : 4;
+    const dim3 grid((H + heads - 1) / heads, T, splits);
+#define QWEN_ATTN(DIM, Q) attention<DIM, Q><<<grid, 128, 0, 0>>>((float *)out->ptr, \
         partial ? (float *)partial->ptr : NULL, (const float *)q->ptr, (const float *)gate->ptr, \
         (const __half *)kc->ptr, (const __half *)vc->ptr, sparse ? (const int *)sel->ptr : NULL, \
         sparse ? (const unsigned *)count->ptr : NULL, H, Hkv, pos0, stride, sparse, splits, (keys + splits - 1) / splits, scale)
-    if (D == 32) { QWEN_ATTN(32); }
-    else if (D == 128) { QWEN_ATTN(128); }
-    else { QWEN_ATTN(256); }
+    if (D == 32) { QWEN_ATTN(32, 1); }
+    else if (D == 128) { QWEN_ATTN(128, 1); }
+    else if (grouped) { QWEN_ATTN(256, 4); }
+    else { QWEN_ATTN(256, 1); }
 #undef QWEN_ATTN
     if (!launched()) return 0;
     if (splits > 1) attn_merge<<<dim3(H, T), D, 0, 0>>>((float *)out->ptr,

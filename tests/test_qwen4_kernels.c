@@ -935,6 +935,10 @@ static void test_attn_mm_keys(uint32_t T, uint32_t pos0, bool sparse, uint32_t k
     unsetenv("DS4_QWEN4_NO_ATTN_MM");
     require_ok(ds4_gpu_qwen4_attn_decode_tensor(go_new, gq, ggate, gk, gv, gsel, gcnt, partial, T, H, Hkv, D, pos0, sparse, sel_stride, 0.0625f), "attn mm");
     float *ref = download(go_ref, qn), *got = download(go_new, qn);
+#ifdef DS4_ROCM_BUILD
+    if (!split && T >= 64 && (H / Hkv) % 4 == 0)
+        require_ok(!memcmp(got, ref, qn * sizeof(*got)), "grouped attention must match one head at a time");
+#endif
     double worst = 0.0, scale = 0.0;
     for (uint64_t i = 0; i < qn; i++) {
         require_ok(isfinite(got[i]) && isfinite(ref[i]), "finite attention output");
@@ -1123,6 +1127,10 @@ static void test_attn_groups(void) {
     test_attn_mm_keys(2, 8193, true, 511, 24, true);
     test_attn_mm_keys(8, 8193, true, 511, 32, true);
     test_attn_mm_keys(2, 32769, false, 6, 24, true);
+#ifdef DS4_ROCM_BUILD
+    test_attn_mm_keys(64, 73, false, 6, 16, false);
+    test_attn_mm_keys(67, 8193, true, 511, 24, false);
+#endif
 }
 #endif
 
