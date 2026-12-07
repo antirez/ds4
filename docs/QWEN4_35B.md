@@ -66,44 +66,80 @@ We also tested the coding agent on four successive requests in the same reposito
 
 ## Measure throughput
 
-The benchmark takes the first 8,192 tokens of Italian prose and generates 96 ordinary greedy tokens.
+We used the start of *I promessi sposi* as the prompt, from 128 to
+16,384 tokens, and asked the Q4 model for another 96 tokens with greedy
+decoding. The last two columns show generation after the 8,192-token
+prompt. All speeds are in tokens per second.
+
+| Machine | Prefill 128 | Prefill 512 | Prefill 2,048 | Prefill 8,192 | Prefill 16,384 | Generate | With `--mtp` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| M5 Max | 915 | 1,647 | 1,906 | 1,832 | 1,780 | 69.2 | 79.3 |
+| DGX Spark | 983 | 1,879 | 2,330 | 2,300 | 2,233 | 35.7 | 40.5 |
+| Gorgon Halo | 630 | 1,177 | 1,428 | 1,445 | 1,374 | 25.5 | 30.1 |
+
+We kept the model loaded and started a fresh session for each run. The
+routed experts were in memory, the n-grams on disk and the OS page cache
+warm. We measured prefill with MTP off and the default chunk size. The
+table gives the median of three runs at 128 and 512 tokens and two at
+each longer length.
+
+You can try the 8,192-token test without MTP like this.
 
 ```sh
 ./ds4-bench -m gguf/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf \
     --prompt-file speed-bench/promessi_sposi.txt --ctx-start 8192 --ctx-max 8192 --gen-tokens 96
 ```
 
-The table gives tokens per second with the default prefill chunk, resident routed experts, disk-backed n-grams and a warm OS page cache. Each run starts a fresh process. Model loading is outside the timed interval. At 2,048 and 8,192 tokens we ran the old, new, new and old builds in that order and report the mean for each build.
+This starts a new process. The first prompt can be slower, especially if
+the OS has to read the n-grams from disk. In an earlier test on the Spark,
+evicting the n-grams from the page cache took prefill down to 1,122 tokens/s.
+An immediate repeat reached 1,624.
 
-| Backend | Prefill 128 | Prefill 512 | Prefill 2,048 | Prefill 8,192 | Prefill 16,384 | Decode after 8,192 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| M5 Max, 40-core GPU, Metal | 961 | 1,500 | 1,758 | 1,586 | 1,614 | 70.0 |
-| DGX Spark, GB10, CUDA | 347 | 934 | 1,519 | 1,758 | 1,752 | 33.9 |
-| Gorgon Halo, Radeon 8065S, ROCm | 292 | 619 | 802 | 848 | 837 | 21.6 |
+### Generation with MTP
 
-In the same 8,192-token runs, the starting build `3adc0b56` gave 1,381 prefill and 59.8 decode on M5 Max, 1,631 and 31.9 on Spark, and 651 and 20.9 on Gorgon. On each backend, all 45 full-vocabulary logit vectors matched the starting build byte for byte with both the routed Q4 and original BF16 models. Switching Q4 n-grams from disk to RAM also preserved every tested logit. On Spark we also compared CUDA graph replay with ordinary execution across interleaved sessions, batched decode, session recreation and a forced capture failure. All 48 full-vocabulary predictions in each comparison matched.
+The predictor usually scores the first 98,304 vocabulary entries. This
+saves reading about 600 MB of weights per guess. If two of the last 32
+tokens fall outside that range, it goes back to the full vocabulary.
+Chat delimiters don’t count.
 
-On the M5 Max, `--prefill-chunk 4096` reached 1,789 tokens/s at 8,192 tokens with disk-backed Q4 n-grams. Earlier paired tests also found an improvement for BF16. Both chunk sizes kept all 45 tested top-token choices, with small differences in individual scores on the longest two prompts. With routed expert streaming also enabled (`--ssd-streaming --ssd-streaming-cache-experts 4GB`), a separate 256-token prompt ran at 510 tokens/s prefill and 39.9 tokens/s decode for 40 generated tokens.
+The main model checks every proposal against all 248,320 tokens. When
+you use temperature sampling it accepts a guess only if it would have
+sampled that token. A wrong guess leaves the draw for the next step.
 
-Prompt reuse affects the disk results. On the starting Spark build, advising Linux to evict the n-gram region before an 8,192-token run gave 1,122 tokens/s. An immediate repeat reached 1,624. On Gorgon, the pinned llama.cpp reference ran the same Q4 weights and prompt at 1,073 tokens/s prefill and 26.3 tokens/s decode.
-
-With `--mtp`, the small predictor can save a read of about 600 MB per draft. It normally scores the first 98,304 vocabulary entries. If two of the last 32 tokens are outside this range, it goes back to the full vocabulary. Chat delimiters don’t count. This helps on code and lets the predictor keep up when the reply switches languages. The main model always checks every proposal against all 248,320 tokens. Temperature sampling uses the target distribution automatically.
-
-Use `DS4_QWEN4_MTP_DRAFT_ROWS=0` for the full draft head, or give it a fixed number of rows. The comparison below used 65,536.
+Try this prompt with greedy decoding to see how often the predictor
+guesses right.
 
 ```sh
-DS4_QWEN4_MTP_DRAFT_ROWS=65536 ./ds4 -m gguf/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf \
+./ds4 -m gguf/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf \
     --ctx 1024 --nothink --mtp --temp 0 --presence-penalty 0 --mtp-timing -n 96 \
     -p 'In three paragraphs, explain why a B-tree reduces the number of disk reads. Include a numerical example.'
 ```
 
-Two greedy prompts were capped at 96 new tokens. The 65,536-row draft reproduced the ordinary output byte for byte on both prompts and all three devices. A longer ROCm prose test found a different greedy word when a near tie changed the eighth expert selected by the target model. [Speculative generation QA](QWEN4_AGENT_QA.md#optional-speculative-generation)
+Omit both `--mtp` and `--mtp-timing` for the ordinary run. To make the
+predictor score the whole vocabulary, set `DS4_QWEN4_MTP_DRAFT_ROWS=0`.
+A positive value fixes the number of rows.
 
-| Backend | B-tree, ordinary | B-tree, MTP | Count, ordinary | Count, MTP |
-| --- | ---: | ---: | ---: | ---: |
-| M5 Max | 74.0 | 96.4 | 73.9 | 135.7 |
-| DGX Spark | 35.4 | 44.6 | 36.7 | 66.2 |
-| Gorgon Halo | 21.9 | 17.1 | 22.2 | 22.1 |
+We tried 12 prompts with the non-thinking defaults, then repeated four
+with top-k disabled. With the same seeds, ordinary decoding and MTP gave
+the same 1,248 tokens on each machine. A close call can still go the
+other way. On a longer ROCm run a small rounding difference changed which
+expert came eighth and eventually changed the next word.
+[Speculative generation QA](QWEN4_AGENT_QA.md#optional-speculative-generation)
+
+### Earlier measurements
+
+In an earlier build, the M5 Max reached 1,789 tokens/s at 8,192 tokens
+with `--prefill-chunk 4096`. The top token matched the default chunk size
+at all 45 positions we tested. Some scores differed slightly on the two
+longest prompts. With routed expert streaming also enabled
+(`--ssd-streaming --ssd-streaming-cache-experts 4GB`), a 256-token prompt
+ran at 510 tokens/s prefill and 39.9 tokens/s decode for 40 generated tokens.
+
+On Spark, CUDA graph replay and ordinary execution agreed on all 48
+full-vocabulary predictions in tests with interleaved sessions, batched
+decode, session recreation and a forced capture failure. On Gorgon, the
+pinned llama.cpp reference ran the same Q4 weights and 8,192-token prose
+prompt at 1,073 tokens/s prefill and 26.3 tokens/s decode.
 
 ### Hardware comparison
 

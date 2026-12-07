@@ -207,30 +207,31 @@ See [Qwen setup](docs/QWEN38_FLASH_NEXT.md) for details.
 
 With **Qwen4-35B-A3B** we keep just the routed experts at 4 bits. The n-gram
 table takes up 38 GiB of the 61 GiB GGUF, but you can leave it on the SSD.
-That's how we ran it on the three machines we used for development. We gave
-it 8,192 tokens of Italian prose and asked it for 96 more, with MTP off and
-the disk cache warm.
+That's how we ran it on the three machines we used for development. We fed
+it the first 8,192 tokens of *I promessi sposi* and let it write another 96.
+We used greedy decoding and a warm disk cache. Speeds are in tokens/s.
 
-| Machine | Read the prompt (tokens/s) | Generate (tokens/s) |
-| --- | ---: | ---: |
-| M5 Max (40 GPU cores, Metal) | 1,586 | 70 |
-| DGX Spark (CUDA) | 1,758 | 34 |
-| Gorgon Halo (Radeon 8065S, ROCm) | 848 | 22 |
+| Machine | Read the prompt | Generate | Generate with `--mtp` |
+| --- | ---: | ---: | ---: |
+| M5 Max (40 GPU cores, Metal) | 1,832 | 69.2 | 79.3 |
+| DGX Spark (CUDA) | 2,300 | 35.7 | 40.5 |
+| Gorgon Halo (Radeon 8065S, ROCm) | 1,445 | 25.5 | 30.1 |
 
 ```sh
 ./download_model.sh qwen4-35b-q4k
 ./ds4 -m gguf/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf
 ```
 
-On the Mac and the Spark, try `--mtp` too. On six short prose prompts we got
-about 88 and 39 tokens/s respectively with greedy decoding. On Gorgon we got
-better results with MTP off. See the [Qwen4 guide](docs/QWEN4_35B.md) for the
-draft settings, other prompt lengths and the original BF16 model.
+How much `--mtp` helps depends on the text. When we tried 1,024 tokens
+of C from Redis, the Mac went from 71 to 105 tokens/s, the Spark from
+36 to 50 and Gorgon from 26 to 38.
+See the [Qwen4 guide](docs/QWEN4_35B.md) for other prompt lengths, the
+draft settings and the original BF16 model.
 
-Speculative decoding is opt-in. GLM and Qwen use `--mtp`; V4 Flash DSpark needs a matching
-support GGUF. It can improve generation, but not every workload benefits.
-Read [speculative decoding](docs/SPECULATIVE_DECODING.md) for setup and the
-difference between default opportunistic sampling and `--mtp-exact-sampling`.
+Speculative decoding is opt-in. GLM and Qwen use `--mtp`. V4 Flash DSpark
+needs a matching support GGUF. Qwen4-35B uses exact sampling automatically.
+See [speculative decoding](docs/SPECULATIVE_DECODING.md) for setup and
+when to use `--mtp-exact-sampling` with the other models.
 
 ### Output and power
 
