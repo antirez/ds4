@@ -1015,18 +1015,22 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
     const uint64_t rb = expert_row_bytes(type, K);
     if (ds4_cuda_attn_tokentile_arch_ok() && !getenv("DS4_CUDA_NO_TF32")) {
         if (lists && !g_quality_mode && (type == 16 || type == 10 || type == 12 || type == 39)) {
-            const unsigned nt = T < 2048 ? 32 : type == 12 ? 96 : 64;
+            /* The 35B routes eight slots over 256 experts. At 1536 tokens
+             * and up, 64x64 tiles balance token padding and weight reuse. */
+            const bool q4_35b = type == 12 && NE == 256 && NS == 8;
+            const unsigned nt = q4_35b ? (T < 1536 ? 32 : 64) :
+                                T < 2048 ? 32 : type == 12 ? 96 : 64;
             unsigned *tiles = (unsigned *)cuda_tmp_alloc(((uint64_t)NE+1)*4,"Qwen expert tiles");
             if (!tiles) return 0;
             expert_tiles<<<1,1,0,cuda_decode_stream()>>>(tiles,counts,NE,nt);
             if (!launched()) return 0;
             /* Wider rows reuse activations; Q2_K down is faster at 64 rows. */
-            const unsigned nr = nt == 64 && type != 10 ? 128 : 64;
+            const unsigned nr = nt == 64 && type != 10 && type != 12 ? 128 : 64;
             const uint64_t blocks = (((uint64_t)T*NS+nt-1)/nt+NE)*((M+nr-1)/nr);
             if (blocks > INT_MAX) return 0;
 #define QWEN_HALF(TYPE, DOWN) \
             if (TYPE == 12 && nt == 96) matrix_half_tile<12,DOWN,96><<<blocks,256,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
-            else if (nt == 64) matrix_half_tile<TYPE,DOWN,64,(TYPE == 10 ? 64 : 128)><<<blocks,256,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
+            else if (nt == 64) matrix_half_tile<TYPE,DOWN,64,(TYPE == 10 || TYPE == 12 ? 64 : 128)><<<blocks,256,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
             else matrix_half_tile<TYPE,DOWN,32><<<blocks,256,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb)
 #define QWEN_HALF_TYPE(TYPE) case TYPE: if (down) { QWEN_HALF(TYPE,true); } else { QWEN_HALF(TYPE,false); } break
             switch (type) { QWEN_HALF_TYPE(16); QWEN_HALF_TYPE(10); QWEN_HALF_TYPE(12); QWEN_HALF_TYPE(39); }
