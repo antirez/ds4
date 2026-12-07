@@ -60353,6 +60353,7 @@ typedef struct ds4_qwen4_gpu_graph {
     int32_t *draft_ids;
     uint32_t draft_rows;
     bool draft_head_tried;
+    uint32_t draft_prefix; /* automatic proposal limit for this MTP cycle */
     ds4_gpu_tensor *snap_lin_state[DS4_MAX_LAYER];
     ds4_gpu_tensor *snap_lin_hist[DS4_MAX_LAYER];
     ds4_gpu_tensor *snap_ple_hist;
@@ -60959,12 +60960,6 @@ static bool qwen4_gemv(ds4_gpu_tensor *out, const ds4_model *m, const ds4_tensor
     return qwen4_gemv_rows(out, m, w, x, n_tok, 0u);
 }
 
-/* The MTP draft only needs its argmax, and the tokenizer assigns ids in
- * merge order, so the frequent tokens sit at low ids: DS4_QWEN4_MTP_DRAFT_ROWS
- * scores the draft over that leading prefix of the output head only.  The
- * verify rows always use the full head, so committed tokens and every
- * teacher-forced logit are unchanged; only which draft is proposed can differ
- * when the true argmax lies beyond the prefix.  Default: the full vocabulary. */
 /* DS4_QWEN4_MTP_DRAFT_VOCAB=<file>: token ids, one per line, most frequent
  * first (the MTPLX FR-Spec idea).  The draft head becomes a gathered copy of
  * those output rows, so the draft is scored over that subset and the argmax
@@ -61031,12 +61026,14 @@ static bool qwen4_graph_fused(const ds4_qwen4_gpu_graph *g, uint32_t T) {
     return T == 3u && g->verify_rows_exact;
 }
 
-static uint32_t qwen4_mtp_draft_rows(void) {
-    /* read per cycle so the A/B harnesses can switch it per step */
+static uint32_t qwen4_mtp_draft_rows(const ds4_qwen4_gpu_graph *g) {
+    /* An explicit row count overrides the policy. Zero means the full head. */
     const char *env = getenv("DS4_QWEN4_MTP_DRAFT_ROWS");
-    const long long v = env && env[0] ? strtoll(env, NULL, 10) : 0;
+    if (!env || !env[0]) return g->draft_prefix ? g->draft_prefix : DS4_N_VOCAB;
+    const long long v = strtoll(env, NULL, 10);
     return v > 0 && v < (long long)DS4_N_VOCAB ? (uint32_t)v : DS4_N_VOCAB;
 }
+
 /* top-k blocks per query: radix select (DS4_QWEN4_NO_IDX_SELECT=1 restores the argsort path) */
 static int qwen4_idx_select(ds4_gpu_tensor *sel, const ds4_gpu_tensor *score, const ds4_gpu_tensor *tile_max,
                             uint32_t n_blocks, uint32_t n_tokens, uint32_t top_k) {
@@ -62288,7 +62285,7 @@ static bool qwen4_graph_mtp_steps(ds4_qwen4_gpu_graph *g, const ds4_model *m, co
         (!argmax_env || strcmp(argmax_env, "0") != 0);
     /* draft-only rows: host logits consumers always see the full head */
     const bool gathered = gpu_argmax && qwen4_mtp_draft_head_load(g, m, w->output);
-    const uint32_t head_rows = gathered ? g->draft_rows : gpu_argmax ? qwen4_mtp_draft_rows() : DS4_N_VOCAB;
+    const uint32_t head_rows = gathered ? g->draft_rows : gpu_argmax ? qwen4_mtp_draft_rows(g) : DS4_N_VOCAB;
     if (ok && want_logits) {
         last = ds4_gpu_tensor_view(g->mtp_R, (T - 1u) * hc * emb_bytes, hc * emb_bytes);
         g->R = last;
@@ -62384,7 +62381,7 @@ static bool qwen4_graph_mtp_chain_step(ds4_qwen4_gpu_graph *g, const ds4_model *
     if (ok) ok = qwen4_graph_moe(g, m, l, il, 1);
     /* the chained draft only needs its argmax; DS4_QWEN4_MTP_DRAFT_ROWS can
      * score the frequent-token prefix exactly like the first draft's head */
-    const uint32_t chain_head_rows = qwen4_mtp_draft_rows();
+    const uint32_t chain_head_rows = qwen4_mtp_draft_rows(g);
     if (ok) {
         last = ds4_gpu_tensor_view(g->mtp_R, 0, hc * emb_bytes);
         g->R = last;
@@ -78071,6 +78068,26 @@ static void qwen4_session_draft(ds4_session *s, uint32_t row, int parent, uint32
     }
 }
 
+/* Most code and English text uses the early BPE merges. As in Gufo's
+ * Qwen4 drafter, look at the last 32 tokens before limiting the proposal
+ * head. Switch back to the full head after two tokens outside that range.
+ * Chat delimiters carry no language information. The target still verifies
+ * every proposal with all rows, including for exact sampling. */
+static uint32_t qwen4_draft_prefix(const ds4_session *s, int first_token) {
+    const uint32_t prefix = 98304u;
+    if (DS4_MODEL_VARIANT != DS4_VARIANT_QWEN4_35B || s->engine->quality ||
+        qwen4_spec_force_accept() || getenv("DS4_QWEN4_MTP_DRAFT_VOCAB")) return 0;
+    const ds4_vocab *v = &s->engine->vocab;
+    unsigned misses = 0;
+    for (int i = 0; i < 32 && i <= s->checkpoint.len; ++i) {
+        const int id = i ? s->checkpoint.v[s->checkpoint.len - i] : first_token;
+        if ((uint32_t)id < prefix || id == v->im_start_id || id == v->im_end_id ||
+            id == v->think_start_id || id == v->think_end_id) continue;
+        if (++misses == 2) return 0;
+    }
+    return prefix;
+}
+
 /* Draft depth policy for the Qwen3.8 cycle: DS4_QWEN4_MTP_DEPTH=2 or =3
  * forces a fixed depth (read per cycle so the A/B harnesses can switch it
  * per step); 0/auto, the default, drafts two tokens while the rolling
@@ -78120,6 +78137,7 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
     const ds4_model *m = &e->model;
     const ds4_weights *w = &e->weights;
     if (qwen4_session_replay_if_stale(s, err, errlen) != 0) return -1;
+    g->draft_prefix = qwen4_draft_prefix(s, first_token);
     const uint32_t pos = g->pos;
     const uint32_t V = DS4_N_VOCAB;
     const int depth = (exact_sampling && temperature > 0.0f) || getenv("DS4_QWEN4_NO_MTP_BATCH") != NULL

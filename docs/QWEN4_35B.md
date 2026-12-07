@@ -87,7 +87,9 @@ On the M5 Max, `--prefill-chunk 4096` reached 1,789 tokens/s at 8,192 tokens wit
 
 Prompt reuse affects the disk results. On the starting Spark build, advising Linux to evict the n-gram region before an 8,192-token run gave 1,122 tokens/s. An immediate repeat reached 1,624. On Gorgon, the pinned llama.cpp reference ran the same Q4 weights and prompt at 1,073 tokens/s prefill and 26.3 tokens/s decode.
 
-The embedded MTP layer can draft tokens for the main model to verify. For greedy generation, the following command limits the draft output projection to the first 65,536 vocabulary rows. The target still scores the full vocabulary. Acceptance depends on the prompt and language. For temperature sampling on this model, `--mtp` verifies drafts against the target sampling distribution automatically.
+With `--mtp`, the small predictor can save a read of about 600 MB per draft. It normally scores the first 98,304 vocabulary entries. If two of the last 32 tokens are outside this range, it goes back to the full vocabulary. Chat delimiters don’t count. This helps on code and lets the predictor keep up when the reply switches languages. The main model always checks every proposal against all 248,320 tokens. Temperature sampling uses the target distribution automatically.
+
+Use `DS4_QWEN4_MTP_DRAFT_ROWS=0` for the full draft head, or give it a fixed number of rows. The comparison below used 65,536.
 
 ```sh
 DS4_QWEN4_MTP_DRAFT_ROWS=65536 ./ds4 -m gguf/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf \

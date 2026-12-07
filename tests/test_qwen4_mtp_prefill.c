@@ -164,7 +164,7 @@ static bool reference_mtp_steps(ds4_qwen4_gpu_graph *g, const ds4_model *m, cons
         (!argmax_env || strcmp(argmax_env, "0") != 0);
     /* draft-only rows: host logits consumers always see the full head */
     const bool gathered = gpu_argmax && qwen4_mtp_draft_head_load(g, m, w->output);
-    const uint32_t head_rows = gathered ? g->draft_rows : gpu_argmax ? qwen4_mtp_draft_rows() : DS4_N_VOCAB;
+    const uint32_t head_rows = gathered ? g->draft_rows : gpu_argmax ? qwen4_mtp_draft_rows(g) : DS4_N_VOCAB;
     if (ok && want_logits) {
         last = ds4_gpu_tensor_view(g->mtp_R, (T - 1u) * hc * emb_bytes, hc * emb_bytes);
         g->R = last;
@@ -1062,6 +1062,22 @@ int main(int argc, char **argv) {
     need(ds4_session_create(&live, engine, TEST_CTX) == 0 &&
          ds4_session_create(&reference, engine, TEST_CTX) == 0, "allocate two bounded sessions");
     need(live->qwen4_graph.cap_tokens == TEST_CHUNK, "requested chunk size");
+    if (ds4_engine_is_qwen4_35b(engine)) {
+        ds4_qwen4_gpu_graph *g = &live->qwen4_graph;
+        ds4_tokens_push(&live->checkpoint, engine->vocab.im_start_id);
+        ds4_tokens_push(&live->checkpoint, engine->vocab.think_end_id);
+        ds4_tokens_push(&live->checkpoint, 98304);
+        g->draft_prefix = qwen4_draft_prefix(live, 17);
+        need(qwen4_mtp_draft_rows(g) == 98304, "one rare token and chat delimiters");
+        need(setenv("DS4_QWEN4_MTP_DRAFT_ROWS", "0", 1) == 0 &&
+             qwen4_mtp_draft_rows(g) == DS4_N_VOCAB, "explicit full draft head");
+        need(unsetenv("DS4_QWEN4_MTP_DRAFT_ROWS") == 0, "restore automatic draft head");
+        g->draft_prefix = qwen4_draft_prefix(live, 98305);
+        need(qwen4_mtp_draft_rows(g) == DS4_N_VOCAB, "repeated rare tokens");
+        for (int i = 0; i < 31; i++) ds4_tokens_push(&live->checkpoint, 17);
+        need(qwen4_draft_prefix(live, 98305) == 98304, "expired rare token");
+        live->checkpoint.len = 0;
+    }
     ds4_tokens prompt = {0};
     ds4_encode_chat_prompt(engine, NULL, "Count from one to ten and explain the pattern.", DS4_THINK_NONE, &prompt);
     need(prompt.len > TEST_APPEND, "enough real prompt and lookahead token IDs");
