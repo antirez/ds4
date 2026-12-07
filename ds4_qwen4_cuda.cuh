@@ -924,7 +924,7 @@ __global__ void matrix_half_tile(float *out, const float *x, const char *w0, con
     constexpr unsigned NC = NT/(8/(NR/16));
     union Tile {
         __half ab[(NR+(DOWN ? 0 : NR)+NT)*72];
-        float c[NR][NT];
+        float c[NT][NR];
     };
     __shared__ __align__(32) Tile tile;
     __half (*a)[72] = (__half (*)[72])tile.ab;
@@ -993,14 +993,16 @@ __global__ void matrix_half_tile(float *out, const float *x, const char *w0, con
     for (unsigned j = 0; j < NC/16; j++) {
         if (!DOWN) for (unsigned i = 0; i < acc[j].num_elements; i++)
             acc[j].x[i] = silu(acc[j].x[i])*up[j].x[i];
-        wm::store_matrix_sync(&tile.c[wr*16][wc*NC+j*16],acc[j],NT,wm::mem_row_major);
+        /* Store each token's outputs together so a warp writes consecutive
+         * features even when the expert list scatters tokens across the batch. */
+        wm::store_matrix_sync(&tile.c[wc*NC+j*16][wr*16],acc[j],NR,wm::mem_col_major);
     }
     __syncthreads();
     for (unsigned i = tid; i < NR*NT; i += 256) {
-        const unsigned row = r0+i/NT, item = t0+i%NT;
+        const unsigned row = r0+i%NR, item = t0+i/NR;
         if (row < M && item < count) {
             const unsigned pair = lists[(uint64_t)e*cap+item];
-            out[((uint64_t)(pair/NS)*NO+pair%NS)*M+row] = tile.c[i/NT][i%NT];
+            out[((uint64_t)(pair/NS)*NO+pair%NS)*M+row] = tile.c[i/NR][i%NR];
         }
     }
 #endif
