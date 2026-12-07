@@ -770,7 +770,7 @@ __global__ void matrix_half_tile(float *out, const float *x, const char *w0, con
     }
 }
 
-/* Stage the next gate block in registers while consuming the LDS tile. */
+/* Stage the next expert block in registers while consuming the LDS tile. */
 template<unsigned TYPE, bool DOWN, unsigned NT, unsigned NR = 64>
 __launch_bounds__(256)
 __global__ void matrix_half_tile_prefetch(float *out, const float *x, const char *w0, const char *w1,
@@ -796,10 +796,10 @@ __global__ void matrix_half_tile_prefetch(float *out, const float *x, const char
     }
     float8 acc[NC/16]={}, up[NC/16]={};
     constexpr unsigned NW = NR*64/(256*4), NX = NT*64/256;
-    half16 next_a, next_u;
+    half16 next_a[NW/4], next_u[NW/4];
     const bool vector_b = TYPE == 12 && !((uintptr_t)x & 15);
     half16 next_b[NX/16];
-    static_assert(NW == 4 && NX%16 == 0, "prefetch tile shape");
+    static_assert(NW % 4 == 0 && NX%16 == 0, "prefetch tile shape");
     // Bootstrap iteration stores the first block. Later iterations prefetch
     // the next block into registers while WMMA consumes the shared tile.
     for (unsigned step=0;step<=K;step+=64) {
@@ -823,8 +823,8 @@ __global__ void matrix_half_tile_prefetch(float *out, const float *x, const char
             }
             #pragma unroll
             for (unsigned j=0;j<4;j++) {
-                next_a[slot*4+j]=(_Float16)((float *)&av)[j];
-                if (!DOWN) next_u[slot*4+j]=(_Float16)((float *)&uv)[j];
+                next_a[slot/4][(slot%4)*4+j]=(_Float16)((float *)&av)[j];
+                if (!DOWN) next_u[slot/4][(slot%4)*4+j]=(_Float16)((float *)&uv)[j];
             }
         }
         if (vector_b) {
@@ -872,8 +872,8 @@ __global__ void matrix_half_tile_prefetch(float *out, const float *x, const char
                 const unsigned i=tid*4+slot*256*4;
                 #pragma unroll
                 for (unsigned j=0;j<4;j++) {
-                    a[i/64][i%64+j]=next_a[slot*4+j];
-                    if (!DOWN) u[i/64][i%64+j]=next_u[slot*4+j];
+                    a[i/64][i%64+j]=next_a[slot/4][(slot%4)*4+j];
+                    if (!DOWN) u[i/64][i%64+j]=next_u[slot/4][(slot%4)*4+j];
                 }
             }
             #pragma unroll
@@ -931,6 +931,7 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
 #define QWEN_HALF(TYPE, DOWN) \
                 if (nt == 128 && (TYPE == 16 || TYPE == 12) && !DOWN && !(K%64)) matrix_half_tile_prefetch<TYPE,DOWN,128,64><<<blocks,256,0,0>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
                 else if (nt == 128) matrix_half_tile<TYPE,DOWN,128,64><<<blocks,256,0,0>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
+                else if (nt == 64 && TYPE == 12 && DOWN && !(K%64)) matrix_half_tile_prefetch<TYPE,DOWN,64,128><<<blocks,256,0,0>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
                 else if (nt == 64) matrix_half_tile<TYPE,DOWN,64,((!DOWN || TYPE == 10 || TYPE == 16) ? 64 : 128)><<<blocks,256,0,0>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
                 else if (nt == 16) matrix_half_tile<TYPE,DOWN,16,64,4><<<blocks,128,0,0>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
                 else matrix_half_tile<TYPE,DOWN,32><<<blocks,256,0,0>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb)
