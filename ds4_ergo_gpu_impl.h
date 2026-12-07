@@ -267,7 +267,13 @@ int ds4_gpu_ergo_project(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight, cons
         return cudaGetLastError() == cudaSuccess;
     }
 #endif
-    {
+    if (type == 30 && batch == 1 && (width & 7u) == 0u && (stride & 15u) == 0u &&
+        (((uintptr_t)weight->ptr & 15u) == 0u) && (((uintptr_t)input->ptr & 15u) == 0u)) {
+        float *y = (float *)out->ptr;
+        const unsigned char *w = (const unsigned char *)weight->ptr;
+        const float *x = (const float *)input->ptr;
+        kernel_ergo_project_bf16_b1<<<rows, 32 ERGO_LAUNCH_STREAM(stream)>>>(y, w, x, width, rows, stride);
+    } else {
         dim3 grid(((uint64_t)rows + 7) / 8, batch);
         float *y = (float *)out->ptr;
         const unsigned char *w = (const unsigned char *)weight->ptr;
@@ -347,9 +353,21 @@ int ds4_gpu_ergo_rows(const ds4_ergo_args *p, ds4_gpu_tensor *out, ds4_gpu_tenso
 #ifndef __HIPCC__
     cudaStream_t stream = ergo_tensor_stream(out);
     if (p->op == ERGO_ATTN && p->rows == p->heads && p->head_dim <= 128) {
+        uint32_t group = p->heads / p->kv_heads;
         uint32_t first = p->window && p->pos + 1u > p->window ? p->pos + 1u - p->window : 0u;
         uint32_t len = p->pos + 1u - first;
-        if (len >= 64u) {
+        if (group >= 2u && group <= 16u) {
+            unsigned splits = (p->window > 0u) ? 8u : 16u;
+            float *scratch = (float *)cuda_tmp_alloc_on(
+                ds4_tensor_device_idx(out), (uint64_t)p->heads * splits * 132u * sizeof(float),
+                "Ergo attn split scratch");
+            if (!scratch)
+                return 0;
+            kernel_ergo_attn_split_gqa<<<dim3(p->kv_heads, splits), group * 32u, 0, stream>>>(
+                *p, scratch, (const float *)aux->ptr, (const float *)x->ptr, splits);
+            kernel_ergo_attn_reduce<<<p->heads, 32, 0, stream>>>(*p, (float *)out->ptr, scratch, splits);
+            return cudaGetLastError() == cudaSuccess;
+        } else if (len >= 64u) {
             unsigned splits = (len + 31u) / 32u;
             if (splits > 32u)
                 splits = 32u;
@@ -358,14 +376,8 @@ int ds4_gpu_ergo_rows(const ds4_ergo_args *p, ds4_gpu_tensor *out, ds4_gpu_tenso
                 "Ergo attn split scratch");
             if (!scratch)
                 return 0;
-            uint32_t group = p->heads / p->kv_heads;
-            if (group >= 2u && group <= 16u) {
-                kernel_ergo_attn_split_gqa<<<dim3(p->kv_heads, splits), group * 32u, 0, stream>>>(
-                    *p, scratch, (const float *)aux->ptr, (const float *)x->ptr, splits);
-            } else {
-                kernel_ergo_attn_split<<<dim3(p->heads, splits), 32, 0, stream>>>(
-                    *p, scratch, (const float *)aux->ptr, (const float *)x->ptr, splits);
-            }
+            kernel_ergo_attn_split<<<dim3(p->heads, splits), 32, 0, stream>>>(
+                *p, scratch, (const float *)aux->ptr, (const float *)x->ptr, splits);
             kernel_ergo_attn_reduce<<<p->heads, 32, 0, stream>>>(*p, (float *)out->ptr, scratch, splits);
             return cudaGetLastError() == cudaSuccess;
         }

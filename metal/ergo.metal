@@ -492,6 +492,29 @@ static __global__ void kernel_ergo_project_t_act(float *out, const unsigned char
                                       x + (size_t)blockIdx.y * width, width, rows, lane,
                                       ergo_iq2_shmem<TYPE>::lo(smem), ergo_iq2_shmem<TYPE>::hi(smem));
 }
+static __global__ void kernel_ergo_project_bf16_b1(float *out, const unsigned char *weight, const float *x,
+                                                   unsigned width, unsigned rows, unsigned stride) {
+    unsigned row = blockIdx.x;
+    if (row >= rows)
+        return;
+    unsigned lane = threadIdx.x & 31u;
+    const uint4 *w4 = reinterpret_cast<const uint4 *>(weight + (size_t)row * stride);
+    const float4 *x4 = reinterpret_cast<const float4 *>(x);
+    unsigned n8 = width >> 3;
+    float sum = 0.f;
+    for (unsigned i = lane; i < n8; i += 32u) {
+        uint4 wv = ERGO_LDG(&w4[i]);
+        float4 x0 = ERGO_LDG(&x4[2u * i]);
+        float4 x1 = ERGO_LDG(&x4[2u * i + 1u]);
+        sum += ERGO_FLOAT((wv.x & 0xffffu) << 16) * x0.x + ERGO_FLOAT(wv.x & 0xffff0000u) * x0.y +
+               ERGO_FLOAT((wv.y & 0xffffu) << 16) * x0.z + ERGO_FLOAT(wv.y & 0xffff0000u) * x0.w +
+               ERGO_FLOAT((wv.z & 0xffffu) << 16) * x1.x + ERGO_FLOAT(wv.z & 0xffff0000u) * x1.y +
+               ERGO_FLOAT((wv.w & 0xffffu) << 16) * x1.z + ERGO_FLOAT(wv.w & 0xffff0000u) * x1.w;
+    }
+    float value = ergo_dot_reduce(sum);
+    if (!lane)
+        out[row] = value;
+}
 #ifndef __HIPCC__
 template <unsigned TYPE>
 static __global__ void kernel_ergo_project4_t(float *out, const unsigned char *weight, const float *x,
