@@ -947,6 +947,7 @@ static NSUInteger g_moe_q4_down_slots_bytes;
 static NSUInteger g_attn_out_group_ids_bytes;
 static int g_initialized;
 static bool g_metal_math_safe;
+static bool g_qwen4_fast_simd;
 static int g_quality_mode;
 static int g_mpp_invalid_env_reported;
 #define DS4_METAL_MAX_ROUTED_EXPERT_USED 8
@@ -2860,10 +2861,6 @@ static bool ds4_gpu_qwen4_legacy_tuning(void) {
  * Keep that policy ahead of the M1-derived MoE choices. */
 static bool ds4_gpu_qwen4_legacy_moe_tuning(void) {
     return ds4_metal_device_name_uses_qwen_legacy_moe_tuning(g_metal_device_name);
-}
-
-int ds4_gpu_device_is_m1_max(void) {
-    return ds4_gpu_device_name_contains("M1 Max");
 }
 
 int ds4_gpu_device_is_pre_m5_apple_silicon(void) {
@@ -9309,6 +9306,8 @@ int ds4_gpu_init(void) {
             return 0;
         }
 
+        /* Apple7 introduced SIMD-group matrices on 32-lane Apple GPUs. */
+        g_qwen4_fast_simd = !g_metal_math_safe && [g_device supportsFamily:MTLGPUFamilyApple7];
         g_initialized = 1;
     }
 
@@ -12311,6 +12310,7 @@ void ds4_gpu_cleanup(void) {
         g_library = nil;
         g_queue = nil;
         g_device = nil;
+        g_qwen4_fast_simd = false;
         g_initialized = 0;
     }
 }
@@ -51422,6 +51422,10 @@ static id<MTLComputePipelineState> g_qwen4_pipelines[QWEN4_K_COUNT];
 #define QWEN4_ATTN_ROWS_MAX 64     /* decode batch rows the attention rows kernels take */
 
 typedef struct {
+    uint32_t n_tokens, in_dim, n_out, pad, rows[4], types[4], row_bytes[4];
+} qwen4_gemv_args;
+
+typedef struct {
     uint32_t n_tokens, n_slots, in_dim, out_rows, weight_type, row_bytes;
     uint64_t expert_bytes;
     uint32_t has_shared, shared_type, shared_row_bytes, n_total_expert;
@@ -51492,8 +51496,8 @@ static int qwen4_dispatch_resident(int kernel, const void *args, size_t args_len
     if (!g_initialized && !ds4_gpu_init()) return 0;
     @autoreleasepool {
         const bool addresses = g_qwen4_stream_weights && g_qwen4_stream_weights->addresses;
-        const bool q4_mid = kernel == QWEN4_K_MOE_MID_Q4K || kernel == QWEN4_K_MOE_MID_Q4K_NR1 ||
-            (kernel >= QWEN4_K_VERIFY_MID_2 && kernel <= QWEN4_K_VERIFY_MID_NR1_3);
+        const bool verify_mid = kernel >= QWEN4_K_VERIFY_MID_2 && kernel <= QWEN4_K_VERIFY_MID_NR1_3;
+        const bool q4_mid = kernel == QWEN4_K_MOE_MID_Q4K || kernel == QWEN4_K_MOE_MID_Q4K_NR1 || verify_mid;
         const bool verify_down = kernel == QWEN4_K_VERIFY_DOWN_2 || kernel == QWEN4_K_VERIFY_DOWN_3;
         const bool iq2_mid = kernel == QWEN4_K_MOE_MID_IQ2 || kernel == QWEN4_K_MOE_MID_IQ2_NR1;
         const bool q2_down = kernel == QWEN4_K_MOE_DOWN_Q2K;
@@ -51527,6 +51531,16 @@ static int qwen4_dispatch_resident(int kernel, const void *args, size_t args_len
                     return 0;
                 }
                 [g_pipeline_cache setObject:pipeline forKey:key];
+            }
+            /* Wider verifier variants can have a lower thread limit than the
+             * single-token pipeline used to tune this device's geometry. */
+            if ((verify_mid || verify_down) && tg.width > pipeline.maxTotalThreadsPerThreadgroup) {
+                const NSUInteger simds = pipeline.maxTotalThreadsPerThreadgroup / 32u;
+                if (!simds) return 0;
+                const NSUInteger rows_per_simd = verify_down ? (specialize ? values[3] : 2u) :
+                    (kernel >= QWEN4_K_VERIFY_MID_NR1_2 ? 1u : 2u);
+                tg.width = 32u * simds;
+                grid.width = (a->out_rows + simds * rows_per_simd - 1u) / (simds * rows_per_simd);
             }
         } else if (kernel >= QWEN4_K_MOE_MM_MID && kernel <= QWEN4_K_MOE_MM_DOWN_NAXC64) {
             /* Keep each quantization's dequantizer constant through the K
@@ -51625,6 +51639,94 @@ static int qwen4_dispatch(int kernel, const void *args, size_t args_len,
                           const qwen4_bind *binds, int n_binds,
                           MTLSize grid, MTLSize tg, NSUInteger tg_mem) {
     return qwen4_dispatch_resident(kernel, args, args_len, binds, n_binds, grid, tg, tg_mem, NULL, 0u);
+}
+
+static int g_qwen4_bf16_matrix_tiles_supported = -1;
+
+/* The tile kernels use the matrix register layout and reconstruct simd_sum's
+ * FP32 reduction tree. Check both against this device's actual multi-GEMV
+ * before using them. A separate queue can run while a graph batch is open. */
+static bool qwen4_bf16_probe_matrix_tiles(void) {
+    enum { width = 512, rows = 16, tokens = 32 };
+    typedef struct {
+        float x[tokens * width];
+        uint16_t w[rows * width];
+        float packed_x[tokens * width];
+        uint16_t packed_w[rows * width];
+        float reference[tokens * rows], direct[tokens * rows], packed[tokens * rows];
+    } probe_data;
+    const NSUInteger x = offsetof(probe_data, x), w = offsetof(probe_data, w);
+    const NSUInteger px = offsetof(probe_data, packed_x), pw = offsetof(probe_data, packed_w);
+    const NSUInteger reference = offsetof(probe_data, reference);
+    const struct {
+        int kernel;
+        NSUInteger threads, groups_x, groups_y, count, offsets[9];
+    } passes[] = {
+        { QWEN4_K_MULTI_GEMV, 128, rows / 8, tokens, 9,
+          { x, w, w, w, w, reference, reference, reference, reference } },
+        { QWEN4_K_BF16_PREFILL_SHORT, 256, rows / 16, tokens / 16, 3,
+          { x, w, offsetof(probe_data, direct) } },
+        { QWEN4_K_BF16_PREFILL_PACK, 128, ((tokens + rows) / 8) * (width / 256) * 8, 1, 4,
+          { x, w, px, pw } },
+        { QWEN4_K_BF16_PREFILL_MM, 256, rows / 16, tokens / 32, 3,
+          { px, pw, offsetof(probe_data, packed) } },
+    };
+    const qwen4_gemv_args args =
+        { tokens, width, 1, 0, { rows }, { 30u }, { width * sizeof(uint16_t) } };
+    @autoreleasepool {
+        id<MTLBuffer> buf = [g_device newBufferWithLength:sizeof(probe_data) options:MTLResourceStorageModeShared];
+        id<MTLCommandQueue> queue = [g_device newCommandQueue];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        if (!buf || !cb) return false;
+        probe_data *data = buf.contents;
+        uint32_t state = 0x51bf1601u;
+        for (size_t i = 0; i < tokens * width; i++) {
+            state = state * 1664525u + 1013904223u;
+            data->x[i] = ((int32_t)(state >> 8u) - 0x800000) * 0x1p-23f;
+        }
+        for (size_t i = 0; i < rows * width; i++) {
+            state = state * 1664525u + 1013904223u;
+            data->w[i] = 0x3e00u + ((state >> 16u) & 0x81ffu);
+        }
+        /* Cancellation both within a lane and across lanes exposes changes
+         * to the addition order. Other rows check the full matrix layout. */
+        for (size_t i = 0; i < width; i++) data->w[i] = 0x3f80u;
+        memset(data->x, 0, 2 * width * sizeof(float));
+        data->x[0] = data->x[width] = 0x1p25f;
+        data->x[1] = data->x[width + 4] = 1.f;
+        data->x[2] = data->x[width + 8] = -0x1p25f;
+        memset(data->direct, 0xff, sizeof(data->direct));
+        memset(data->packed, 0xff, sizeof(data->packed));
+
+        for (size_t i = 0; i < sizeof(passes) / sizeof(passes[0]); i++) {
+            id<MTLComputePipelineState> p = ds4_gpu_get_pipeline(qwen4_kernel_names[passes[i].kernel]);
+            if (!p || p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < passes[i].threads ||
+                p.staticThreadgroupMemoryLength > g_device.maxThreadgroupMemoryLength) return false;
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            if (!enc) return false;
+            [enc setComputePipelineState:p];
+            [enc setBytes:&args length:sizeof(args) atIndex:0];
+            for (NSUInteger j = 0; j < passes[i].count; j++)
+                [enc setBuffer:buf offset:passes[i].offsets[j] atIndex:j + 1];
+            [enc dispatchThreadgroups:MTLSizeMake(passes[i].groups_x, passes[i].groups_y, 1)
+                threadsPerThreadgroup:MTLSizeMake(passes[i].threads, 1, 1)];
+            [enc endEncoding];
+        }
+        [cb commit];
+        [cb waitUntilCompleted];
+        return cb.status == MTLCommandBufferStatusCompleted &&
+            memcmp(data->reference, data->direct, sizeof(data->reference)) == 0 &&
+            memcmp(data->reference, data->packed, sizeof(data->reference)) == 0;
+    }
+}
+
+static bool qwen4_bf16_matrix_tiles_supported(void) {
+    if (g_qwen4_bf16_matrix_tiles_supported < 0) {
+        g_qwen4_bf16_matrix_tiles_supported = qwen4_bf16_probe_matrix_tiles();
+        if (!g_qwen4_bf16_matrix_tiles_supported)
+            fprintf(stderr, "ds4: Qwen BF16 matrix tile check failed on %s, using fallback kernels\n", g_metal_device_name);
+    }
+    return g_qwen4_bf16_matrix_tiles_supported != 0;
 }
 
 /* Bytes of one HC mixer row in the weight tensor. */
@@ -52770,17 +52872,17 @@ int ds4_gpu_qwen4_attn_decode_rows_tensor(
 /* These kernels have separate Metal entry points for each verifier width.
  * Ordinary decode, strict math and three-token prefill keep the original
  * pipeline, with all verification code removed at compile time. */
-static bool qwen4_m1_verify_rows(uint32_t tokens) {
+static bool qwen4_use_verify_rows(uint32_t tokens) {
     return (tokens == 2u || (tokens == 3u && g_qwen4_verify_rows_exact)) &&
-        !g_metal_math_safe && !g_ssd_streaming_mode && !g_qwen4_stream_weights &&
-        !g_batch_encoder_concurrent && ds4_gpu_device_name_contains("M1 Max");
+        g_qwen4_fast_simd && !g_ssd_streaming_mode && !g_qwen4_stream_weights &&
+        !g_batch_encoder_concurrent;
 }
 
-static bool qwen4_m1_verify_experts(const qwen4_moe_args *args, uint32_t experts,
+static bool qwen4_use_verify_experts(const qwen4_moe_args *args, uint32_t experts,
                                     uint32_t width, uint32_t hidden) {
     return args->weight_type == 12u && args->has_shared && args->shared_type == 30u &&
         experts == 256u && args->n_slots == 8u && width == 2048u && hidden == 512u &&
-        qwen4_m1_verify_rows(args->n_tokens);
+        qwen4_use_verify_rows(args->n_tokens);
 }
 
 int ds4_gpu_qwen4_moe_mid_tensor(
@@ -52854,7 +52956,7 @@ int ds4_gpu_qwen4_moe_mid_tensor(
     const uint32_t rows_per_tg = (iq2_nr1 ? 1u : nr) * nsg;
     int kernel = iq2_nr1 ? QWEN4_K_MOE_MID_IQ2_NR1 : iq2 ? QWEN4_K_MOE_MID_IQ2 :
         iq2xxs ? QWEN4_K_MOE_MID_IQ2XXS : !q4k ? QWEN4_K_MOE_MID : nr == 1u ? QWEN4_K_MOE_MID_Q4K_NR1 : QWEN4_K_MOE_MID_Q4K;
-    if (q4k && qwen4_m1_verify_experts(&args, n_total_expert, in_dim, ff_dim)) {
+    if (q4k && qwen4_use_verify_experts(&args, n_total_expert, in_dim, ff_dim)) {
         if (nr == 1u) kernel = n_tokens == 2u ? QWEN4_K_VERIFY_MID_NR1_2 : QWEN4_K_VERIFY_MID_NR1_3;
         else kernel = n_tokens == 2u ? QWEN4_K_VERIFY_MID_2 : QWEN4_K_VERIFY_MID_3;
     }
@@ -52914,7 +53016,7 @@ int ds4_gpu_qwen4_moe_down_tensor(
     const uint32_t dispatch_slots = qwen4_moe_dispatch_slots(&args, n_out);
     if (!dispatch_slots) return 1;
     int kernel = q2 ? QWEN4_K_MOE_DOWN_Q2K : prefetch ? QWEN4_K_MOE_DOWN_MXFP4_PF : QWEN4_K_MOE_DOWN;
-    if (qwen4_m1_verify_experts(&args, n_total_expert, out_dim, ff_dim)) {
+    if (qwen4_use_verify_experts(&args, n_total_expert, out_dim, ff_dim)) {
         kernel = n_tokens == 2u ? QWEN4_K_VERIFY_DOWN_2 : QWEN4_K_VERIFY_DOWN_3;
     }
     return qwen4_dispatch(kernel, &args, sizeof(args), b, 5,
@@ -52958,8 +53060,7 @@ int ds4_gpu_qwen4_group_q4k_prefill(uint32_t n_tokens) {
     /* Keep the established SSD threshold. Above 64 rows the graph uses
      * the expert matrix kernels. */
     const uint32_t first = (g_ssd_streaming_mode || g_qwen4_stream_weights) ? 24u : 9u;
-    return n_tokens >= first && n_tokens <= 64u &&
-           !g_metal_math_safe && ds4_gpu_device_name_contains("M1 Max");
+    return n_tokens >= first && n_tokens <= 64u && g_qwen4_fast_simd;
 }
 
 /* Group the down projection on the same expert lists as gate and up. */
@@ -54216,6 +54317,24 @@ int ds4_gpu_qwen4_gdn_front_tensor(
 static id<MTLBuffer> g_qwen4_bf16_prefill_scratch;
 static NSUInteger g_qwen4_bf16_prefill_scratch_bytes;
 
+static int qwen4_bf16_prefill_kernel(uint32_t n_tokens, uint64_t in_dim, uint64_t rows) {
+    if (!g_qwen4_fast_simd || n_tokens < 8u || in_dim % 32u != 0u) return QWEN4_K_MULTI_GEMV;
+    const int override = ds4_gpu_env_bool("DS4_QWEN4_BF16_PREFILL");
+    if (override == 0) return QWEN4_K_MULTI_GEMV;
+    if (n_tokens < 24u && !g_ssd_streaming_mode && !g_qwen4_stream_weights &&
+        in_dim % 256u == 0u && rows % 16u == 0u &&
+        ds4_gpu_env_bool("DS4_QWEN4_BF16_PREFILL_PACKED") != 0 && qwen4_bf16_matrix_tiles_supported())
+        return QWEN4_K_BF16_PREFILL_SHORT;
+    return n_tokens >= 24u || override > 0 ? QWEN4_K_BF16_PREFILL_GEMV : QWEN4_K_MULTI_GEMV;
+}
+
+bool ds4_gpu_qwen4_use_bf16_dense_mm(uint32_t n_tokens, uint64_t in_dim, uint64_t rows) {
+    /* With no eligible tile, preserve the previous graph's reduction order:
+     * plain multi-GEMV on M1 Max and dense MM on the other Macs. */
+    return qwen4_bf16_prefill_kernel(n_tokens, in_dim, rows) == QWEN4_K_MULTI_GEMV &&
+           !ds4_gpu_device_name_contains("M1 Max");
+}
+
 static bool qwen4_bf16_prefill_panels(uint32_t in_dim, uint32_t n_tokens, uint32_t rows,
                                       qwen4_bind panels[2], uint32_t *slice_tokens) {
     if (g_batch_encoder_concurrent || in_dim < 256u || in_dim % 256u != 0u || rows < 128u ||
@@ -54227,7 +54346,8 @@ static bool qwen4_bf16_prefill_panels(uint32_t in_dim, uint32_t n_tokens, uint32
     /* Fit complete 32-token matrix tiles in the 16 MiB activation panel. */
     const uint32_t max_tokens = ((16u << 20) / sizeof(float) / in_dim) & ~31u;
     /* Hold the same maximum number of weights as the former 64 MiB FP32 panel. */
-    if (w_tiles > (32u << 20) / w_tile_bytes || max_tokens == 0) return false;
+    if (w_tiles > (32u << 20) / w_tile_bytes || max_tokens == 0 || !qwen4_bf16_matrix_tiles_supported())
+        return false;
     *slice_tokens = MIN(n_tokens, max_tokens);
     const uint64_t x_tiles = (*slice_tokens + 7u) / 8u;
     const NSUInteger x_bytes = (NSUInteger)(x_tiles * x_tile_bytes);
@@ -54246,7 +54366,7 @@ int ds4_gpu_qwen4_multi_gemv_tensor(
         const ds4_gpu_tensor *x, uint32_t n_tokens, uint32_t in_dim, uint32_t n_out,
         ds4_gpu_tensor *const *outs, const void *model_map, uint64_t model_size,
         const uint64_t *offsets, const uint32_t *types, const uint32_t *out_rows) {
-    struct { uint32_t n_tokens, in_dim, n_out, pad0, rows[4], types[4], row_bytes[4]; } args = {0};
+    qwen4_gemv_args args = {0};
     qwen4_bind b[9];
     if (!x || n_tokens == 0 || in_dim == 0 || (in_dim % 32) != 0 || n_out == 0 || n_out > 4 ||
         !qwen4_bind_tensor(&b[0], x, (uint64_t)n_tokens * in_dim * sizeof(float), "multi gemv input")) {
@@ -54277,22 +54397,18 @@ int ds4_gpu_qwen4_multi_gemv_tensor(
             b[5 + i] = b[5];
         }
     }
-    if (!g_metal_math_safe && n_out == 1u && types[0] == 30u && n_tokens >= 8u) {
-        const int override = ds4_gpu_env_bool("DS4_QWEN4_BF16_PREFILL");
-        const bool m1_max = ds4_gpu_device_name_contains("M1 Max");
-        if (override != 0 && m1_max && n_tokens < 24u &&
-            ds4_gpu_env_bool("DS4_QWEN4_BF16_PREFILL_PACKED") != 0 &&
-            !g_ssd_streaming_mode && !g_qwen4_stream_weights && in_dim % 256u == 0u && total % 16u == 0u) {
+    if (n_out == 1u && all_bf16 && n_tokens >= 8u) {
+        const int kernel = qwen4_bf16_prefill_kernel(n_tokens, in_dim, total);
+        if (kernel == QWEN4_K_BF16_PREFILL_SHORT) {
             const qwen4_bind projection[] = { b[0], b[1], b[5] };
             return qwen4_dispatch(QWEN4_K_BF16_PREFILL_SHORT, &args, sizeof(args), projection, 3,
                                   MTLSizeMake(total / 16u, (n_tokens + 15u) / 16u, 1),
                                   MTLSizeMake(256, 1, 1), 0);
         }
-        const bool m1_prefill = n_tokens >= 24u && m1_max;
-        if (override > 0 || (override < 0 && m1_prefill)) {
+        if (kernel == QWEN4_K_BF16_PREFILL_GEMV) {
             qwen4_bind panels[2];
             uint32_t slice_tokens;
-            if (m1_prefill && qwen4_bf16_prefill_panels(in_dim, n_tokens, total, panels, &slice_tokens)) {
+            if (n_tokens >= 24u && qwen4_bf16_prefill_panels(in_dim, n_tokens, total, panels, &slice_tokens)) {
                 qwen4_bind pack[] = {b[0], b[1], panels[0], panels[1]};
                 qwen4_bind mm[] = {panels[0], panels[1], b[5]};
                 const NSUInteger groups_per_tile = (in_dim / 256u) * 8u;
@@ -54317,7 +54433,7 @@ int ds4_gpu_qwen4_multi_gemv_tensor(
                                   MTLSizeMake(128, 1, 1), 0);
         }
     }
-    if (all_bf16 && qwen4_m1_verify_rows(n_tokens)) {
+    if (all_bf16 && qwen4_use_verify_rows(n_tokens)) {
         const int kernel = n_tokens == 2u ? QWEN4_K_VERIFY_BF16_2 : QWEN4_K_VERIFY_BF16_3;
         return qwen4_dispatch(kernel, &args, sizeof(args), b, 9,
                               MTLSizeMake((total + 7) / 8, 1, 1), MTLSizeMake(128, 1, 1), 0);
@@ -54330,6 +54446,7 @@ static ds4_gpu_tensor *g_qwen4_dense_mm_partials;
 static uint64_t g_qwen4_dense_mm_partials_bytes;
 
 static void qwen4_batch_release_scratch(void) {
+    g_qwen4_bf16_matrix_tiles_supported = -1;
     g_qwen4_bf16_prefill_scratch = nil;
     g_qwen4_bf16_prefill_scratch_bytes = 0;
     ds4_gpu_tensor_free(g_qwen4_dense_mm_partials);

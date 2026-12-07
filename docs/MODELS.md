@@ -154,19 +154,31 @@ make ds4
   --ctx 512 --prefill-chunk 64 --nothink --temp 0 -p "What is two plus two?"
 ```
 
-On M1 Max with resident weights, prefill batches of 8–23 tokens use a
-16-token by 16-row kernel for single BF16 projections whose input width
-is divisible by 256 and whose output row count is divisible by 16. The
-kernel loads BF16 weights directly from the GGUF into SIMD registers and
-uses the original FP32 accumulation order.
+In fast-math mode, Metal selects the Qwen4 prefill and verification
+kernels on Apple Silicon Macs with GPU family Apple7 or later. These
+kernels use 32-lane SIMD groups. Before using the direct or packed BF16
+matrix tiles, DS4 runs a one-time check on the GPU. It compares each
+tile's output on synthetic inputs bit for bit with the BF16 multi-GEMV
+kernel and uses a fallback if the check fails.
 
-At 24 tokens and above, Metal tiles single-matrix BF16 projections on
-M1 Max. For projections with at least 128 output rows and
+The timings and full-model logit comparisons below were measured on M1
+Max. Earlier builds used a dense BF16 kernel for eligible batches above
+eight tokens on other Macs. That kernel sums in a different order, so
+logits and generated tokens can differ from those earlier builds even when
+the multi-GEMV check passes.
+
+With resident weights, prefill batches of 8–23 tokens can use a 16-token
+by 16-row kernel for single BF16 projections whose input width is
+divisible by 256 and whose output row count is divisible by 16. The
+kernel loads BF16 weights directly from the GGUF into SIMD registers.
+
+At 24 tokens and above, Metal tiles single-matrix BF16 projections.
+For projections with at least 128 output rows and
 an input width divisible by 256, Metal packs FP32 activations and pairs
 of BF16 weights. Each threadgroup computes 32 tokens by 16 output rows,
 expanding the weights to FP32 in registers. Each SIMD group computes four
 adjacent lane sums in the original column order. The groups exchange
-their partial results once to complete the M1 Max SIMD reduction tree.
+their partial results once, pairing adjacent lane sums at each level.
 
 The packed path reserves up to 16 MiB for activations and 32 MiB for
 weights in a reusable scratch buffer. When the activations exceed
@@ -174,13 +186,13 @@ weights in a reusable scratch buffer. When the activations exceed
 for the entire projection. Shapes outside the packing limits use the
 four-token tiled kernel from `1b9b30d`.
 `DS4_QWEN4_BF16_PREFILL_PACKED=0` disables the direct and packed tiles.
-`DS4_QWEN4_BF16_PREFILL=0` selects the original multi-GEMV kernel, which
-also handles safe math and single-token decode.
+`DS4_QWEN4_BF16_PREFILL=0` disables all three tiled BF16 prefill
+kernels. Safe math uses the existing projection kernels for each Mac.
 
 On the resident Q4_K model, batches of 9–64 tokens can reuse routed
-expert weights across up to four token/slot pairs on M1 Max. Each pair
-accumulates its own gate, up and down projections in the original FP32
-order. Batches above 64 tokens use the existing expert matrix kernels.
+expert weights across up to four token/slot pairs. Each pair accumulates
+its own gate, up and down projections in the original FP32 order. Batches
+above 64 tokens use the existing expert matrix kernels.
 
 On the 64 GiB M1 Max, the direct BF16 tile and the lower threshold for
 expert reuse gave the following end-to-end prefill times against `3f13d3c`.

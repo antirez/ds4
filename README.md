@@ -288,7 +288,7 @@ DGX Spark results, comparison conditions, and benchmark commands.
 - [Models and vision](docs/MODELS.md): Flash, PRO, GLM, Qwen, and matching encoders.
 - [Qwen3.8 Flash Next](docs/QWEN38_FLASH_NEXT.md): model setup, MTP, vision, and validation.
 - [Qwen4-35B-A3B](docs/QWEN4_35B.md) covers the original BF16 model, calibrated Q4 expert weights and n-gram memory options.
-- [Qwen4 on M1 Max](docs/MODELS.md#qwen4-35b-a3b) covers Metal prefill kernels and benchmarks for the Q4_K routed-expert GGUF.
+- For the Q4_K routed-expert GGUF, see [Metal kernel selection and M1 Max benchmarks](docs/MODELS.md#qwen4-35b-a3b).
 - [SSD streaming](docs/SSD_STREAMING.md): run larger than RAM and size the cache.
 - [Inference across machines](docs/DISTRIBUTED.md): two-Mac TP/RDMA and layer pipelines.
 - [Speculative decoding](docs/SPECULATIVE_DECODING.md): DSpark, GLM and Qwen MTP, and sampling.

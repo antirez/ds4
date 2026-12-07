@@ -4464,6 +4464,17 @@ static void test_bf16_prefill_exact(arena_t *a) {
             require_ok((value ? setenv(knobs[j], value, 1) : unsetenv(knobs[j])) == 0,
                        "select BF16 prefill kernel");
         }
+#if defined(__arm64__)
+        /* Checking output alone also passes if every dispatch uses the reference. */
+        const char *safe_math = getenv("DS4_METAL_MATH_SAFE");
+        if (settings[mode][0] == NULL && (!safe_math || strcmp(safe_math, "0") == 0)) {
+            require_ok(!ds4_gpu_qwen4_use_bf16_dense_mm(24u, 2048u, 128u),
+                       "Apple Silicon graph routes BF16 prefill to the tiled kernels");
+            require_ok(!ds4_gpu_qwen4_group_q4k_prefill(8u) && ds4_gpu_qwen4_group_q4k_prefill(9u) &&
+                       ds4_gpu_qwen4_group_q4k_prefill(64u) && !ds4_gpu_qwen4_group_q4k_prefill(65u),
+                       "Apple Silicon resident Q4_K grouped prefill range");
+        }
+#endif
         require_ok(ds4_gpu_begin_commands(), "begin queued BF16 prefill");
         for (size_t i = 0; i < n_cases; i++) {
             require_ok(ds4_gpu_tensor_fill_f32(f[i].output_storage, sentinel, f[i].count + 2u * guard) &&

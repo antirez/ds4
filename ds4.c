@@ -60918,9 +60918,8 @@ static bool qwen4_gemv_rows(ds4_gpu_tensor *out, const ds4_model *m, const ds4_t
     const bool legacy = getenv("DS4_QWEN4_DENSE_MM_LEGACY") != NULL;
     const bool f16_batch = !legacy && n_tok > 3u && w->type == DS4_TENSOR_F16 &&
         n_tok <= 64u && (out_dim <= 512u || n_tok > 8u);
-    /* M1 Max uses the BF16 multi-GEMV reduction order for every batch size. */
     const bool dense_prefill = n_tok > 8u && (w->type == DS4_TENSOR_F32 ||
-        (w->type == DS4_TENSOR_BF16 && !ds4_gpu_device_is_m1_max()));
+        (w->type == DS4_TENSOR_BF16 && ds4_gpu_qwen4_use_bf16_dense_mm(n_tok, in_dim, out_dim)));
     if ((dense_prefill || f16_batch) && (in_dim % 32) == 0) {
         rc = ds4_gpu_qwen4_dense_mm_tensor(out, x, m->map, m->size, w->abs_offset, w->type, n_tok,
                                            (uint32_t)in_dim, (uint32_t)out_dim);
