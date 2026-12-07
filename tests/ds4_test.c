@@ -6912,9 +6912,10 @@ static bool test_generate_chat_turn(ds4_engine *engine, ds4_session *session,
     dsml_decode_tracker_init(&tracker);
     tracker.model_syntax = r->model_syntax;
 
+    ds4_session_begin_sampling(session, r->sampling.presence_penalty);
     for (int i = 0; i < r->max_tokens; i++) {
-        int token = ds4_session_sample(session, r->temperature, r->top_k,
-                                       r->top_p, r->min_p, &rng);
+        int token = ds4_session_sample(session, r->sampling.temperature, r->sampling.top_k,
+                                       r->sampling.top_p, r->sampling.min_p, &rng);
         if (ds4_token_is_stop_for_think_mode(engine, token, r->think_mode)) {
             finish = "stop";
             break;
@@ -6925,6 +6926,7 @@ static bool test_generate_chat_turn(ds4_engine *engine, ds4_session *session,
             break;
         }
 
+        ds4_session_note_output(session, token);
         size_t piece_len = 0;
         char *piece = ds4_token_text(engine, token, &piece_len);
         buf_append(&text, piece, piece_len);
@@ -7317,7 +7319,7 @@ static void test_server_unit_group(void) {
 #ifndef DS4_NO_GPU
 static void test_qwen4_35b_chat(void) {
     ds4_engine *e = test_get_engine(false);
-    if (!e || !ds4_model_is_qwen4_35b()) {
+    if (!e || !ds4_engine_is_qwen4_35b(e)) {
         puts("qwen4-35b-chat: Qwen4-35B-A3B model required, skipped");
         return;
     }

@@ -2862,6 +2862,10 @@ static bool ds4_gpu_qwen4_legacy_moe_tuning(void) {
     return ds4_metal_device_name_uses_qwen_legacy_moe_tuning(g_metal_device_name);
 }
 
+int ds4_gpu_device_is_m1_max(void) {
+    return ds4_gpu_device_name_contains("M1 Max");
+}
+
 int ds4_gpu_device_is_pre_m5_apple_silicon(void) {
     return strncmp(g_metal_device_name, "Apple M", 7) == 0 &&
            g_metal_device_name[7] >= '1' &&
@@ -13638,14 +13642,8 @@ static int ds4_gpu_stream_expert_readahead_enabled(void) {
            getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_READAHEAD") == NULL;
 }
 
-static void ds4_gpu_stream_expert_readahead_range(uint64_t offset, uint64_t len) {
-    if (!ds4_gpu_stream_expert_readahead_enabled() || g_model_fd < 0 || len == 0) {
-        return;
-    }
-
+static void ds4_gpu_advise_file_range(int fd, uint64_t offset, uint64_t len) {
 #if defined(F_RDADVISE)
-    const int timing = ds4_gpu_stream_expert_timing_summary_enabled();
-    const double t0 = timing ? ds4_gpu_now_ms() : 0.0;
     uint64_t pos = offset;
     uint64_t rem = len;
     while (rem > 0) {
@@ -13656,11 +13654,25 @@ static void ds4_gpu_stream_expert_readahead_range(uint64_t offset, uint64_t len)
         struct radvisory ra;
         ra.ra_offset = (off_t)pos;
         ra.ra_count = (int)chunk64;
-        (void)fcntl(g_model_fd, F_RDADVISE, &ra);
+        (void)fcntl(fd, F_RDADVISE, &ra);
 
         pos += chunk64;
         rem -= chunk64;
     }
+#else
+    (void)fd; (void)offset; (void)len;
+#endif
+}
+
+static void ds4_gpu_stream_expert_readahead_range(uint64_t offset, uint64_t len) {
+    if (!ds4_gpu_stream_expert_readahead_enabled() || g_model_fd < 0 || len == 0) {
+        return;
+    }
+
+#if defined(F_RDADVISE)
+    const int timing = ds4_gpu_stream_expert_timing_summary_enabled();
+    const double t0 = timing ? ds4_gpu_now_ms() : 0.0;
+    ds4_gpu_advise_file_range(g_model_fd, offset, len);
     if (timing) {
         g_stream_expert_timing_readahead_calls++;
         g_stream_expert_timing_readahead_bytes += len;
@@ -17007,6 +17019,49 @@ static int ds4_gpu_stream_expert_pending_load_matches(
         if (p->selected_ids[i] != selected_ids[i]) return 0;
     }
     return 1;
+}
+
+void ds4_gpu_dsv41_hint_experts(const ds4_gpu_stream_expert_table *table,
+                                 ds4_gpu_tensor *selected, uint64_t ready) {
+    if (!ds4_gpu_stream_expert_readahead_enabled() || !g_selected_readback_event ||
+        g_selected_readback_event.signaledValue < ready || !table ||
+        table->model_map != g_model_map_ptr || table->model_size != g_model_map_size ||
+        table->layer >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER ||
+        table->n_total_expert > DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT) return;
+    const int32_t *ids = ds4_gpu_tensor_contents(selected);
+    if (!ids) return;
+    struct { uint32_t count, id[DS4_V41_LOOKAHEAD_EXPERTS]; } cold = {0};
+    for (uint32_t i = 0; i < DS4_V41_LOOKAHEAD_EXPERTS; i++) {
+        const uint32_t e = (uint32_t)ids[i];
+        if (e >= table->n_total_expert) continue;
+        const uint64_t gate = table->gate_offset + e * table->gate_expert_bytes;
+        const uint64_t up = table->up_offset + e * table->gate_expert_bytes;
+        const uint64_t down = table->down_offset + e * table->down_expert_bytes;
+        if (!ds4_gpu_stream_expert_cache_entry_matches(&g_stream_expert_cache[table->layer][e],
+                table->model_map, table->model_size, gate, up, down,
+                table->gate_expert_bytes, table->down_expert_bytes)) cold.id[cold.count++] = e;
+    }
+    if (!cold.count) return;
+    /* One outstanding hint batch. The worker owns its fd and offsets even
+     * if the session closes or the next token reuses the prediction buffer. */
+    static dispatch_once_t once;
+    static dispatch_semaphore_t idle;
+    dispatch_once(&once, ^{ idle = dispatch_semaphore_create(1); });
+    if (dispatch_semaphore_wait(idle, DISPATCH_TIME_NOW) != 0) return;
+    const int fd = fcntl(g_model_fd, F_DUPFD_CLOEXEC, 0);
+    if (fd < 0) { dispatch_semaphore_signal(idle); return; }
+    const uint64_t gate = table->gate_offset, up = table->up_offset, down = table->down_offset;
+    const uint64_t gate_bytes = table->gate_expert_bytes, down_bytes = table->down_expert_bytes;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        for (uint32_t i = 0; i < cold.count; i++) {
+            const uint32_t e = cold.id[i];
+            ds4_gpu_advise_file_range(fd, gate + e * gate_bytes, gate_bytes);
+            ds4_gpu_advise_file_range(fd, up + e * gate_bytes, gate_bytes);
+            ds4_gpu_advise_file_range(fd, down + e * down_bytes, down_bytes);
+        }
+        close(fd);
+        dispatch_semaphore_signal(idle);
+    });
 }
 
 int ds4_gpu_stream_expert_cache_begin_selected_load(
@@ -51031,23 +51086,23 @@ static bool qwen4_bind_experts(qwen4_bind *b, const void *map, uint64_t size,
 enum {
     QWEN4_K_HC_NORM_F16 = 0,
     QWEN4_K_HC_NORM_F32,
-    QWEN4_K_HC_NORM_BF16,
     QWEN4_K_HC_NORM_Q8,
+    QWEN4_K_HC_NORM_BF16,
     QWEN4_K_HC_NORM_REUSE_F16,
     QWEN4_K_HC_NORM_REUSE_F32,
-    QWEN4_K_HC_NORM_REUSE_BF16,
     QWEN4_K_HC_NORM_REUSE_Q8,
+    QWEN4_K_HC_NORM_REUSE_BF16,
     QWEN4_K_HC_GATE_MIX_F16,
     QWEN4_K_HC_GATE_MIX_F16_PF,
     QWEN4_K_HC_GATE_MIX_F16_REUSE,
     QWEN4_K_HC_GATE_MIX_F32,
-    QWEN4_K_HC_GATE_MIX_BF16,
     QWEN4_K_HC_GATE_MIX_Q8,
+    QWEN4_K_HC_GATE_MIX_BF16,
     QWEN4_K_HC_GATE_MIX_PAIR_F16,
     QWEN4_K_HC_GATE_MIX_PAIR_F16_PF,
     QWEN4_K_HC_GATE_MIX_PAIR_F32,
-    QWEN4_K_HC_GATE_MIX_PAIR_BF16,
     QWEN4_K_HC_GATE_MIX_PAIR_Q8,
+    QWEN4_K_HC_GATE_MIX_PAIR_BF16,
     QWEN4_K_MULTI_GEMV,
     QWEN4_K_BF16_PREFILL_GEMV,
     QWEN4_K_BF16_PREFILL_PACK,
@@ -51171,23 +51226,23 @@ enum {
 static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_hc_norm_f16",
     "kernel_qwen4_hc_norm_f32",
-    "kernel_qwen4_hc_norm_bf16",
     "kernel_qwen4_hc_norm_q8",
+    "kernel_qwen4_hc_norm_bf16",
     "kernel_qwen4_hc_norm_reuse_f16",
     "kernel_qwen4_hc_norm_reuse_f32",
-    "kernel_qwen4_hc_norm_reuse_bf16",
     "kernel_qwen4_hc_norm_reuse_q8",
+    "kernel_qwen4_hc_norm_reuse_bf16",
     "kernel_qwen4_hc_gate_mix_f16",
     "kernel_qwen4_hc_gate_mix_f16_pf",
     "kernel_qwen4_hc_gate_mix_f16_reuse",
     "kernel_qwen4_hc_gate_mix_f32",
-    "kernel_qwen4_hc_gate_mix_bf16",
     "kernel_qwen4_hc_gate_mix_q8",
+    "kernel_qwen4_hc_gate_mix_bf16",
     "kernel_qwen4_hc_gate_mix_pair_f16",
     "kernel_qwen4_hc_gate_mix_pair_f16_pf",
     "kernel_qwen4_hc_gate_mix_pair_f32",
-    "kernel_qwen4_hc_gate_mix_pair_bf16",
     "kernel_qwen4_hc_gate_mix_pair_q8",
+    "kernel_qwen4_hc_gate_mix_pair_bf16",
     "kernel_qwen4_multi_gemv",
     "kernel_qwen4_bf16_prefill_gemv",
     "kernel_qwen4_bf16_prefill_pack_w16",
@@ -51391,27 +51446,33 @@ static uint32_t qwen4_moe_dispatch_slots(qwen4_moe_args *args, uint32_t n_out) {
     return slots;
 }
 
-static bool qwen4_moe_mv_specialize(uint32_t type) {
+/* Qwen4-35B down rows span two Q4_K blocks. Specializing the width lets the
+ * compiler unroll both blocks while keeping the original dot-product order. */
+static bool qwen4_m5_q4_down(uint32_t type, uint32_t width) {
+    return type == 12u && width == 512u && ds4_gpu_device_is_m5_apple_silicon();
+}
+
+static bool qwen4_moe_mv_specialize(uint32_t type, uint32_t width) {
     /* Constant quantization and logical width remove the generic decode
      * branches. Keep the original per-lane reduction order and padded stride.
      * M3 Ultra and M5 use low-bit and MXFP4 down rows; M6 also uses MXFP4. */
     const int override = ds4_gpu_env_bool("DS4_QWEN4_MOE_MV_SPECIALIZE");
-    return override >= 0 ? override != 0 :
+    return override >= 0 ? override != 0 : qwen4_m5_q4_down(type, width) ||
         ((type == 16u || type == 10u || type == 39u) &&
         (ds4_gpu_device_name_contains("M3 Ultra") || ds4_gpu_device_is_m5_apple_silicon())) ||
         (type == 39u && ds4_gpu_device_is_m5_or_m6_apple_silicon());
 }
 
-static uint32_t qwen4_moe_mv_rows(uint32_t type) {
+static uint32_t qwen4_moe_mv_rows(uint32_t type, uint32_t width) {
     char name[40];
     snprintf(name, sizeof(name), "DS4_QWEN4_MOE_MV_NR_%u", type);
-    return (uint32_t)ds4_gpu_env_u64(name, ds4_gpu_env_u64("DS4_QWEN4_MOE_MV_NR", 1u, 1u, 4u), 1u, 4u);
+    return (uint32_t)ds4_gpu_env_u64(name, ds4_gpu_env_u64("DS4_QWEN4_MOE_MV_NR", qwen4_m5_q4_down(type, width) ? 4u : 1u, 1u, 4u), 1u, 4u);
 }
 
-static uint32_t qwen4_moe_mv_groups(uint32_t type) {
+static uint32_t qwen4_moe_mv_groups(uint32_t type, uint32_t width) {
     /* Q2_K and MXFP4 use sixteen groups on M3 Ultra; MXFP4 also does on M5/M6.
      * Each group keeps its own rows and unchanged per-lane reduction order. */
-    const uint32_t default_nsg =
+    const uint32_t default_nsg = qwen4_m5_q4_down(type, width) ||
         ((type == 10u || type == 39u) && ds4_gpu_device_name_contains("M3 Ultra")) ||
         (type == 39u && ds4_gpu_device_is_m5_or_m6_apple_silicon()) ? 16u : 8u;
     char name[40];
@@ -51438,8 +51499,8 @@ static int qwen4_dispatch_resident(int kernel, const void *args, size_t args_len
         if (kernel == QWEN4_K_MOE_MID || kernel == QWEN4_K_MOE_DOWN || kernel == QWEN4_K_MOE_DOWN_MXFP4_PF ||
             kernel == QWEN4_K_MOE_MID_IQ2XXS || kernel == QWEN4_K_MOE_DOWN_REDUCE || q4_mid || iq2_mid || q2_down || verify_down) {
             const qwen4_moe_args *a = args;
-            const bool specialize = !q4_mid && !iq2_mid && !q2_down && qwen4_moe_mv_specialize(a->weight_type);
-            const uint32_t values[] = {a->weight_type, a->shared_type, specialize ? a->in_dim : 0u, specialize ? qwen4_moe_mv_rows(a->weight_type) : 0u};
+            const bool specialize = !q4_mid && !iq2_mid && !q2_down && qwen4_moe_mv_specialize(a->weight_type, a->in_dim);
+            const uint32_t values[] = {a->weight_type, a->shared_type, specialize ? a->in_dim : 0u, specialize ? qwen4_moe_mv_rows(a->weight_type, a->in_dim) : 0u};
             /* Legacy batched MXFP4 shares loads across two rows.
              * Compile it out of single-token decode to retain its occupancy. */
             const bool pair_rows = kernel == QWEN4_K_MOE_DOWN_MXFP4_PF && a->n_tokens > 1u &&
@@ -51566,21 +51627,11 @@ static int qwen4_dispatch(int kernel, const void *args, size_t args_len,
 
 /* Bytes of one HC mixer row in the weight tensor. */
 static uint64_t qwen4_hc_row_bytes(uint32_t weight_type, uint64_t n) {
-    switch (weight_type) {
-    case 0u: return n * 4u;     /* F32 */
-    case 1u: case 30u: return n * 2u;  /* F16, BF16 */
-    case 8u: return (n / 32u) * 34u;   /* Q8_0 */
-    default: return 0u;
-    }
+    return (weight_type == 1u || weight_type == 30u) ? n * 2u : weight_type == 0u ? n * 4u : weight_type == 8u ? (n / 32u) * 34u : 0u;
 }
 
-static int qwen4_hc_kernel(uint32_t weight_type, int k16, int k32, int kbf16, int kq8) {
-    switch (weight_type) {
-    case 0u: return k32;
-    case 1u: return k16;
-    case 30u: return kbf16;
-    default: return kq8; /* caller checked the row size */
-    }
+static int qwen4_hc_kernel(uint32_t weight_type, int k16, int k32, int kq8, int kbf16) {
+    return weight_type == 1u ? k16 : weight_type == 0u ? k32 : weight_type == 30u ? kbf16 : kq8;
 }
 
 static uint32_t qwen4_expert_row_bytes(uint32_t weight_type, uint32_t in_dim) {
@@ -51685,8 +51736,8 @@ int ds4_gpu_qwen4_hc_norm_tensor(
         }
     }
     const int kernel = reuse
-        ? qwen4_hc_kernel(weight_type, QWEN4_K_HC_NORM_REUSE_F16, QWEN4_K_HC_NORM_REUSE_F32, QWEN4_K_HC_NORM_REUSE_BF16, QWEN4_K_HC_NORM_REUSE_Q8)
-        : qwen4_hc_kernel(weight_type, QWEN4_K_HC_NORM_F16, QWEN4_K_HC_NORM_F32, QWEN4_K_HC_NORM_BF16, QWEN4_K_HC_NORM_Q8);
+        ? qwen4_hc_kernel(weight_type, QWEN4_K_HC_NORM_REUSE_F16, QWEN4_K_HC_NORM_REUSE_F32, QWEN4_K_HC_NORM_REUSE_Q8, QWEN4_K_HC_NORM_REUSE_BF16)
+        : qwen4_hc_kernel(weight_type, QWEN4_K_HC_NORM_F16, QWEN4_K_HC_NORM_F32, QWEN4_K_HC_NORM_Q8, QWEN4_K_HC_NORM_BF16);
     return qwen4_dispatch(kernel, &args, sizeof(args), b, 5,
                           MTLSizeMake(reuse ? n_hc : n_hc * DS4_QWEN4_HC_CHUNKS, n_tokens, 1), MTLSizeMake(128, 1, 1), 0);
 }
@@ -51719,11 +51770,11 @@ int ds4_gpu_qwen4_hc_gate_mix_tensor(
         (prefetch_override >= 0 ? prefetch_override > 0 : ds4_gpu_device_is_m5_or_m6_apple_silicon());
     const int kernel = pair ? (prefetch ? QWEN4_K_HC_GATE_MIX_PAIR_F16_PF
                                         : qwen4_hc_kernel(weight_type, QWEN4_K_HC_GATE_MIX_PAIR_F16,
-                                              QWEN4_K_HC_GATE_MIX_PAIR_F32, QWEN4_K_HC_GATE_MIX_PAIR_BF16, QWEN4_K_HC_GATE_MIX_PAIR_Q8))
+                                              QWEN4_K_HC_GATE_MIX_PAIR_F32, QWEN4_K_HC_GATE_MIX_PAIR_Q8, QWEN4_K_HC_GATE_MIX_PAIR_BF16))
                             : reuse ? QWEN4_K_HC_GATE_MIX_F16_REUSE
                             : prefetch ? QWEN4_K_HC_GATE_MIX_F16_PF
                             : qwen4_hc_kernel(weight_type, QWEN4_K_HC_GATE_MIX_F16, QWEN4_K_HC_GATE_MIX_F32,
-                                       QWEN4_K_HC_GATE_MIX_BF16, QWEN4_K_HC_GATE_MIX_Q8);
+                                       QWEN4_K_HC_GATE_MIX_Q8, QWEN4_K_HC_GATE_MIX_BF16);
     /* More independent output rows share the activated inputs in MTP and
      * the legacy single-token mixer. Each SIMD still owns exactly one row
      * with the original lane mapping and reduction order. */
@@ -52097,7 +52148,7 @@ int ds4_gpu_qwen4_ple_conv_tensor(
         uint32_t weight_type, uint32_t n_tokens, uint32_t n_channels, uint32_t conv_kernel, uint32_t dilation,
         ds4_gpu_tensor *snap_history, uint32_t snap_tok,
         ds4_gpu_tensor *snap2_history, uint32_t snap2_tok) {
-    const uint32_t wsize = weight_type == 0u ? 4u : (weight_type == 1u || weight_type == 30u) ? 2u : 0u;
+    const uint32_t wsize = (weight_type == 1u || weight_type == 30u) ? 2u : weight_type == 0u ? 4u : 0u;
     struct { uint32_t n_tokens, n_channels, conv_kernel, dilation, weight_type, snap_tok, snap2_tok, pad2; } args =
         { n_tokens, n_channels, conv_kernel, dilation, weight_type,
           snap_history ? snap_tok : UINT32_MAX, snap2_history ? snap2_tok : UINT32_MAX, 0 };
@@ -52773,16 +52824,16 @@ int ds4_gpu_qwen4_moe_mid_tensor(
     const bool m5_m6_single = q4k && (n_tokens <= 2u || (n_tokens == 3u && g_qwen4_verify_rows_exact)) &&
         ds4_gpu_device_is_m5_or_m6_apple_silicon();
     const uint32_t default_nr = (m3_ultra && n_tokens <= 2u) || m5_m6_single ? 1u : 2u;
-    const bool specialize = !q4k && qwen4_moe_mv_specialize(weight_type);
+    const bool specialize = !q4k && qwen4_moe_mv_specialize(weight_type, in_dim);
     const uint64_t nr_env = q4k ?
         ds4_gpu_env_u64("DS4_QWEN4_Q4K_MID_NR", default_nr, 1u, UINT64_MAX) :
-        (specialize ? qwen4_moe_mv_rows(weight_type) : 2u);
+        (specialize ? qwen4_moe_mv_rows(weight_type, in_dim) : 2u);
     const uint32_t nr = nr_env >= 1u && nr_env <= (q4k ? 2u : 4u) ? (uint32_t)nr_env : default_nr;
     /* NR2 without an NSG override restores the former ordered dispatch. */
     const uint32_t default_nsg = nr != 1u ? 2u : m3_ultra ? 8u : m5_m6_single ? 4u : 2u;
     const uint32_t nsg = q4k ?
         (uint32_t)ds4_gpu_env_u64("DS4_QWEN4_Q4K_MID_NSG", default_nsg, 1u, 8u) :
-        (specialize ? qwen4_moe_mv_groups(weight_type) : 4u);
+        (specialize ? qwen4_moe_mv_groups(weight_type, in_dim) : 4u);
     /* Identify the established IQ2 NR2 fast path before considering
      * the narrower single-row dispatch policy below. */
     const bool iq2 = weight_type == 16u && nr == 2u &&
@@ -52841,8 +52892,8 @@ int ds4_gpu_qwen4_moe_down_tensor(
     } else {
         b[4] = b[0];
     }
-    const uint32_t nsg = qwen4_moe_mv_specialize(weight_type) ? qwen4_moe_mv_groups(weight_type) : 4u;
-    const uint32_t rows_per_tg = nsg * (qwen4_moe_mv_specialize(weight_type) ? qwen4_moe_mv_rows(weight_type) : 2u);
+    const uint32_t nsg = qwen4_moe_mv_specialize(weight_type, ff_dim) ? qwen4_moe_mv_groups(weight_type, ff_dim) : 4u;
+    const uint32_t rows_per_tg = nsg * (qwen4_moe_mv_specialize(weight_type, ff_dim) ? qwen4_moe_mv_rows(weight_type, ff_dim) : 2u);
     /* Reuse activations across two Q2_K down rows without changing their
      * accumulation order. Keep other widths, row tiles and devices unchanged. */
     const bool q2 = weight_type == 10u && ff_dim == 640u && rows_per_tg == nsg * 2u &&
@@ -53218,7 +53269,7 @@ int ds4_gpu_qwen4_moe_mm_mid_tensor(
     if (tails) args.tail_base = nt * 8u;
     qwen4_bind b[8];
     if (n_tokens == 0 || n_slots == 0 || n_out < n_slots || row_bytes == 0 ||
-        (weight_type != 8u && weight_type != 39u && weight_type != 12u && weight_type != 10u && weight_type != 16u && weight_type != 2u) ||
+        (weight_type != 8u && weight_type != 39u && weight_type != 12u && weight_type != 10u && weight_type != 16u && weight_type != 2u && weight_type != 30u) ||
         (in_dim % 64) != 0 || ff_dim == 0 || n_expert == 0 || n_expert > 512 ||
         !qwen4_bind_experts(&b[0], model_map, model_size, gate_offset, expert_bytes * n_expert, "moe gate experts") ||
         !qwen4_bind_experts(&b[1], model_map, model_size, up_offset, expert_bytes * n_expert, "moe up experts") ||
@@ -53341,7 +53392,7 @@ int ds4_gpu_qwen4_moe_mm_down_tensor(
     if (tails) args.tail_base = nt * 8u;
     qwen4_bind b[6];
     if (n_tokens == 0 || n_slots == 0 || n_out < n_slots || row_bytes == 0 ||
-        (weight_type != 8u && weight_type != 39u && weight_type != 12u && weight_type != 10u && weight_type != 16u && weight_type != 2u) ||
+        (weight_type != 8u && weight_type != 39u && weight_type != 12u && weight_type != 10u && weight_type != 16u && weight_type != 2u && weight_type != 30u) ||
         (ff_dim % 64) != 0 || out_dim == 0 || n_expert == 0 || n_expert > 512 ||
         !qwen4_bind_experts(&b[0], model_map, model_size, down_offset, expert_bytes * n_expert, "moe down experts") ||
         !qwen4_bind_tensor(&b[1], lists, (uint64_t)n_expert * list_cap * sizeof(int32_t), "moe lists") ||
@@ -54298,12 +54349,12 @@ int ds4_gpu_qwen4_dense_mm_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         const void *model_map, uint64_t model_size, uint64_t weight_offset, uint32_t weight_type,
         uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows) {
-    const uint32_t row_bytes = weight_type == 0u ? in_dim * 4u : weight_type == 1u ? in_dim * 2u :
+    const uint32_t row_bytes = weight_type == 0u ? in_dim * 4u : (weight_type == 1u || weight_type == 30u) ? in_dim * 2u :
                                qwen4_expert_row_bytes(weight_type, in_dim);
     struct { uint32_t n_tokens, in_dim, out_rows, weight_type, row_bytes, n_split, pad1, pad2; } args =
         { n_tokens, in_dim, out_rows, weight_type, row_bytes, 1, 0, 0 };
     qwen4_bind b[3];
-    if (n_tokens == 0 || row_bytes == 0 || (weight_type != 0u && weight_type != 1u && weight_type != 8u) ||
+    if (n_tokens == 0 || row_bytes == 0 || (weight_type != 0u && weight_type != 1u && weight_type != 8u && weight_type != 30u) ||
         (weight_type == 8u && (in_dim % 32) != 0) || (in_dim % 8) != 0 || out_rows == 0) {
         fprintf(stderr, "ds4: Qwen3.8 dense mm rejected type %u in %u out %u tokens %u\n",
                 weight_type, in_dim, out_rows, n_tokens);

@@ -7,6 +7,7 @@ GLM53_REPO="antirez/glm-5.3-flash-gguf"
 GLM53_FULL_REPO="antirez/glm-5.3-gguf"
 QWEN38_REPO="antirez/qwen3.8-flash-next-gguf"
 QWEN38_MMPROJ_REPO="ggml-org/Qwen3.8-Flash-Next-GGUF"
+QWEN4_35B_REPO="antirez/qwen4-35b-a3b-gguf"
 REPO="antirez/deepseek-v4-gguf"
 DS41_REPO="antirez/deepseek-v4.1-flash-gguf"
 DS41_Q2_FILE="DeepSeek-V4.1-Flash-1017-IQ2_XXS-Q2_K-imatrix.gguf"
@@ -40,6 +41,7 @@ GLM53_VISION_FILE="GLM-5.3-Flash-Vision-Encoder.gguf"
 QWEN38_Q4_FILE="Qwen3.8-Flash-Next-Q4.gguf"
 QWEN38_Q2_FILE="Qwen3.8-Flash-Next-Q2.gguf"
 QWEN38_VISION_FILE="mmproj-Qwen3.8-Flash-Next-Q8_0.gguf"
+QWEN4_35B_Q4_FILE="Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf"
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 OUT_DIR=${DS4_GGUF_DIR:-"$ROOT/gguf"}
@@ -84,6 +86,7 @@ Usage:
   ./download_model.sh qwen38-q2 [--token TOKEN]
   ./download_model.sh qwen38-q4k [--token TOKEN]
   ./download_model.sh qwen38-vision [--token TOKEN]
+  ./download_model.sh qwen4-35b-q4k [--token TOKEN]
 
 Targets:
 
@@ -223,6 +226,10 @@ Targets:
   qwen38-vision
        Qwen3.8-Flash-Next vision encoder, about 0.6 GB on disk. Load it
        with --vision; this target does not update ./ds4flash.gguf.
+
+  qwen4-35b-q4k
+       Qwen4-35B-A3B with Q4_K routed experts. The 60.86 GiB GGUF includes
+       the MTP layer and the BF16 n-gram table, which can stay on SSD.
 
 Options:
   --token TOKEN  Hugging Face token. Otherwise HF_TOKEN or the local HF token
@@ -393,6 +400,11 @@ case "$MODEL" in
         FORCE_HF_DOWNLOAD=1
         LINK_MODEL=0
         ;;
+    qwen4-35b-q4k)
+        REPO=$QWEN4_35B_REPO
+        MODEL_FILE=$QWEN4_35B_Q4_FILE
+        FORCE_HF_DOWNLOAD=1
+        ;;
     -h|--help|help)
         usage
         exit 0
@@ -472,6 +484,10 @@ artifact_identity() {
         "$QWEN38_Q4_FILE")
             expected_bytes=177280286720
             expected_sha=680944460a8cbe93ba8b6d7b6107213ffb7e22320bd913000e563ca0a0f25a8a
+            ;;
+        "$QWEN4_35B_Q4_FILE")
+            expected_bytes=65350746112
+            expected_sha=53075caab1fd45822600dddcfe3ffcf9ba4de7b10ebcafacf9b69a1e47bb64b3
             ;;
         "$DS41_Q2_FILE")
             expected_bytes=365713686528

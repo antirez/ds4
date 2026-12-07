@@ -860,13 +860,25 @@ static void test_idx_select(uint32_t T, uint32_t n, uint32_t k, uint32_t visible
 #else
         qsort_r(order, n, 4, cmp_desc_idx, sc + (uint64_t)t * n);
 #endif
-        /* the k selected must equal the reference top-k as a set */
         int32_t *g = got + (uint64_t)t * k;
+#ifndef __APPLE__
+        /* CUDA and ROCm accumulate attention in this order. A set comparison
+         * would miss changes to the sum when several scores tie at the cut. */
+        const float *row = sc + (uint64_t)t * n;
+        const float cutoff = row[order[k-1]];
+        uint32_t pos = 0;
+        for (uint32_t b = 0; b < n && pos < k; b++)
+            if (row[b] > cutoff) bad += g[pos++] != (int32_t)b;
+        for (uint32_t b = 0; b < n && pos < k; b++)
+            if (row[b] == cutoff) bad += g[pos++] != (int32_t)b;
+        bad += pos != k;
+#else
         for (uint32_t i = 0; i < k; i++) {
             bool found = false;
             for (uint32_t j = 0; j < k && !found; j++) found = g[j] == order[i];
             bad += !found;
         }
+#endif
     }
     char name[96];
     snprintf(name, sizeof(name), "idx select T=%u n=%u k=%u visible=%u", T, n, k, visible);
@@ -1505,6 +1517,8 @@ static void same_bytes(const char *what, uint32_t row, const ds4_gpu_tensor *ta,
  * bit for bit: the caches written, the block key, scores, selection, token
  * list and output.  Rows: dense, dense completing a block, sparse completing
  * a block on the plain selector's width, sparse on the prefiltered width. */
+#ifdef __APPLE__
+/* These native session-batch APIs currently have a Metal implementation only. */
 static void test_attention_rows(arena_t *a) {
     const uint32_t H = 8, Hkv = 2, D = 256, n_rot = 64, Hi = 4, Di = 128, k_blocks = 4, ratio = 4, R = 4;
     const uint32_t sparse_pos = (k_blocks + 1) * ratio - 1;
@@ -1660,6 +1674,7 @@ static void test_attention_rows(arena_t *a) {
     free(ik); free(iq); free(vp); free(kp); free(qg);
     free(gq_w); free(gk_w); free(giq_w); free(gik_w);
 }
+#endif
 
 #endif
 
@@ -2335,8 +2350,14 @@ static void test_mv_ext_groups(arena_t *a) {
                 for (uint32_t mode = 0; mode < 4u; mode++) {
                     require_ok(setenv("DS4_METAL_MV_EXT_NSG", groups[mode], 1) == 0, "mv_ext groups override");
                     require_ok(ds4_gpu_tensor_fill_f32(go, 127.25f, n + guard) &&
+#if !defined(__APPLE__)
+                        ds4_gpu_qwen4_dense_mm_tensor(go, gx, a->base, a->size,
+                            off, wt ? 1u : 8u, T, in_dim, rows)
+#else
                         (wt ? ds4_gpu_matmul_f16_tensor(go, a->base, a->size, off, in_dim, rows, gx, T)
-                            : ds4_gpu_qwen4_matmul_q8_0_tensor(go, a->base, a->size, off, in_dim, rows, gx, T)) &&
+                            : ds4_gpu_qwen4_matmul_q8_0_tensor(go, a->base, a->size, off, in_dim, rows, gx, T))
+#endif
+                        &&
                         ds4_gpu_tensor_read(go, 0, mode ? got : ref, (n + guard) * sizeof(float)), "mv_ext groups dispatch/read");
                     if (mode) check_exact_f32(wt ? "F16 mv_ext groups and guard" : "Q8 mv_ext groups and guard", got, ref, n + guard);
                     else check_exact_f32("mv_ext groups reference finite", ref, ref, n + guard);
@@ -2403,7 +2424,6 @@ static void test_moe_grouped(arena_t *a, uint32_t down_type) {
     ds4_gpu_tensor_free(gcounts); ds4_gpu_tensor_free(glists); ds4_gpu_tensor_free(gsel); ds4_gpu_tensor_free(gx);
     free(sel); free(x);
 }
-
 #endif
 
 static void test_hc_pair_groups(arena_t *a) {
@@ -2464,6 +2484,7 @@ static void test_hc_norm_reuse_case(arena_t *a, uint32_t type, uint32_t E,
     if (n_inject) {
         inject_off = type == 8u ? arena_q8_0(a, n_inject, dim, &shadow, 0.05f)
                    : type == 1u ? arena_f16(a, (uint64_t)n_inject * dim, &shadow, 0.05f)
+                   : type == 30u ? arena_bf16(a, (uint64_t)n_inject * dim, &shadow, 0.05f)
                                 : arena_f32(a, (uint64_t)n_inject * dim, &shadow, -0.05f, 0.05f);
         free(shadow);
     }
@@ -2565,6 +2586,10 @@ static void test_hc_norm_reuse(arena_t *a) {
     const char *value = getenv("DS4_QWEN4_HC_NORM_REUSE");
     char *saved = value ? strdup(value) : NULL;
     require_ok(!value || saved != NULL, "save HC norm reuse environment");
+    const uint32_t qwen35_tokens[] = {31, 32, 129};
+    for (size_t i = 0; i < sizeof(qwen35_tokens)/sizeof(qwen35_tokens[0]); i++) {
+        test_hc_norm_reuse_case(a, 30, 2048, 4, qwen35_tokens[i], 4);
+    }
     const uint32_t types[] = {0u, 1u, 8u};
     const uint32_t shapes[][4] = {
         {2560u, 4u, 3u, 4u},
@@ -3493,13 +3518,46 @@ static void test_mtp(arena_t *a, uint32_t E, uint32_t hc) {
     free(R_ref); free(cat); free(proj); free(R); free(e); free(g_e); free(g_h);
 }
 
-/* A split immediately below the large-prefill boundary uses the original
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+/* A one-token final tile needs two history rows from its predecessor.
+ * Compare with the serial convolution, including the exact rounding. */
+static void test_conv_tiles(arena_t *a) {
+    enum { C = 259, T = 129, K = 4, H = (K-1)*C };
+    double *shadow;
+    const uint64_t off = arena_f32(a, C*K, &shadow, -0.5f, 0.5f);
+    free(shadow);
+    float *x = rand_vec(T*C, 1.0f), *initial = rand_vec(H, 1.0f);
+    for (int activate = 0; activate <= 1; activate++) {
+        ds4_gpu_tensor *batch = upload(x, T*C), *serial = upload(x, T*C);
+        ds4_gpu_tensor *bh = upload(initial, H), *sh = upload(initial, H);
+        require_ok(ds4_gpu_qwen4_conv_stream_tensor(batch, bh, a->base, a->size, off,
+                                                    T, C, K, activate), "tiled convolution");
+        for (unsigned t = 0; t < T; t += 64) {
+            const unsigned n = T-t < 64 ? T-t : 64;
+            ds4_gpu_tensor *v = ds4_gpu_tensor_view(serial, t*C*sizeof(float), n*C*sizeof(float));
+            require_ok(v && ds4_gpu_qwen4_conv_stream_tensor(v, sh, a->base, a->size, off,
+                                                             n, C, K, activate), "serial convolution");
+            ds4_gpu_tensor_free(v);
+        }
+        float *b = download(batch, T*C), *s = download(serial, T*C);
+        float *bstate = download(bh, H), *sstate = download(sh, H);
+        require_ok(!memcmp(b, s, T*C*sizeof(float)) && !memcmp(bstate, sstate, H*sizeof(float)),
+                   "tiled convolution output and history must match serial execution");
+        free(b); free(s); free(bstate); free(sstate);
+        ds4_gpu_tensor_free(batch); ds4_gpu_tensor_free(serial);
+        ds4_gpu_tensor_free(bh); ds4_gpu_tensor_free(sh);
+    }
+    free(x); free(initial);
+}
+#endif
+
+/* A split immediately below a prefill boundary uses the smaller
  * scan geometry. Compare every output and state value across that boundary,
  * including the first-token snapshot used by speculative verification. */
-static void test_gdn_prefill_dispatch(void) {
-    const uint32_t Hk = 16u, Hv = 48u, D = 128u;
+static void test_gdn_prefill_dispatch(uint32_t Hv, uint32_t boundary) {
+    const uint32_t Hk = 16u, D = 128u;
     const uint64_t C = (2u * Hk + Hv) * D, V = Hv * D, S = V * D;
-    for (uint32_t T = 8191u; T <= 8193u; T++) {
+    for (uint32_t T = boundary - 1u; T <= boundary + 1u; T++) {
         float *qkv = rand_vec(T * C, 0.05f);
         float *initial = rand_vec(S, 0.01f);
         ds4_gpu_tensor *gqkv = upload(qkv, T * C);
@@ -4547,9 +4605,84 @@ static void test_half_expert_tiles(arena_t *a, uint32_t T, uint32_t type, uint32
 }
 #endif
 
-#ifdef __APPLE__
+#ifdef DS4_ROCM_BUILD
+/* Default bulk F16/Q8 projections use power-of-two-scaled F16 operands and
+ * FP32 accumulation/output. The CPU oracle rounds operands independently and
+ * accumulates in double; every output and guard is checked. Original FP32
+ * differences are reported separately. Model-quality tests are also required.
+ * Quality-mode projections retain the original double-reference checks below. */
+static double dense_half_reference_scale(const float *p, unsigned n) {
+    float mx=0; for(unsigned k=0;k<n;k++) mx=fmaxf(mx,fabsf(p[k]));
+    int exponent=0; if(mx) { frexpf(mx,&exponent); exponent--; }
+    if (exponent < -120) exponent = -120;
+    if (exponent > 120) exponent = 120;
+    return ldexp(1.0,exponent);
+}
+static void test_dense_half_operands(arena_t *a,unsigned type,unsigned K,unsigned M,unsigned T) {
+    const unsigned P=17,guard=64;const uint64_t n=(uint64_t)T*M;
+    double *w;uint64_t off=type==8?arena_q8_0(a,M,K,&w,.05f):arena_f16(a,(uint64_t)M*K,&w,.05f);
+    float *patterns=rand_vec((uint64_t)P*K,1.0f),*x=malloc((uint64_t)T*K*4),*wr=malloc((uint64_t)K*4);
+    double *rounded=calloc((uint64_t)P*M,sizeof(double)),*original=calloc((uint64_t)P*M,sizeof(double));
+    double *sx=malloc(P*sizeof(double)),*sw=malloc(M*sizeof(double));
+    require_ok(patterns&&x&&wr&&rounded&&original&&sx&&sw,"leading oracle allocation");
+    for(unsigned p=0;p<P;p++) {
+        // Include representable scale extremes; scaled F16 stays finite.
+        const float multiplier=p==0?0x1p20f:p==1?0x1p-20f:1.0f;
+        for(unsigned k=0;k<K;k++) patterns[(uint64_t)p*K+k]*=multiplier;
+        sx[p]=dense_half_reference_scale(patterns+(uint64_t)p*K,K);
+    }
+    for(unsigned m=0;m<M;m++) {
+        for(unsigned k=0;k<K;k++) wr[k]=(float)w[(uint64_t)m*K+k];
+        sw[m]=type==8?dense_half_reference_scale(wr,K):1;
+        for(unsigned p=0;p<P;p++) {
+            double z=0,full=0;
+            for(unsigned k=0;k<K;k++) {
+                const double xv=patterns[(uint64_t)p*K+k],wv=wr[k];
+                const double xh=(double)(_Float16)(float)(xv/sx[p]);
+                const double wh=type==8?(double)(_Float16)(float)(wv/sw[m]):wv;
+                z+=xh*wh;full+=xv*wv;
+            }
+            rounded[(uint64_t)p*M+m]=z*sx[p]*sw[m];original[(uint64_t)p*M+m]=full;
+        }
+    }
+    for(unsigned t=0;t<T;t++) memcpy(x+(uint64_t)t*K,patterns+(uint64_t)(t%P)*K,K*4);
+    ds4_gpu_tensor *gx=upload(x,(uint64_t)T*K),*go=upload(NULL,n+guard);
+    double absmax=0,scale=1e-30,fp32diff=0,scales[P],worst_relative=0;
+    for(unsigned p=0;p<P;p++) { scales[p]=1e-30;for(unsigned m=0;m<M;m++) scales[p]=fmax(scales[p],fabs(rounded[(uint64_t)p*M+m])); }
+    for(unsigned repeat=0;repeat<2;repeat++) {
+        require_ok(ds4_gpu_tensor_fill_f32(go,17.25f,n+guard),"leading fill");
+        require_ok(ds4_gpu_qwen4_dense_mm_tensor(go,gx,a->base,a->size,off,type,T,K,M)&&ds4_gpu_synchronize(),"leading projection");
+        float *got=download(go,n+guard);
+        for(unsigned t=0;t<T;t++) for(unsigned m=0;m<M;m++) {
+            const double expected=rounded[(uint64_t)(t%P)*M+m],v=got[(uint64_t)t*M+m];
+            require_ok(isfinite(v),"finite leading output");
+            absmax=fmax(absmax,fabs(v-expected));scale=fmax(scale,fabs(expected));
+            worst_relative=fmax(worst_relative,fabs(v-expected)/scales[t%P]);
+            fp32diff=fmax(fp32diff,fabs(v-original[(uint64_t)(t%P)*M+m]));
+        }
+        for(unsigned g=0;g<guard;g++) require_ok(got[n+g]==17.25f,"leading output guard");
+        free(got);
+    }
+    printf("leading type=%u K=%u M=%u T=%u outputs=%llu error=%.9g scale=%.9g relative=%.9g fp32_max_diff=%.9g\n",type,K,M,T,(unsigned long long)n,absmax,scale,worst_relative,fp32diff);
+    require_ok(worst_relative<=3e-5,"per-pattern half-operand accumulation bound");
+    ds4_gpu_tensor_free(gx);ds4_gpu_tensor_free(go);free(w);free(patterns);free(x);free(wr);free(rounded);free(original);free(sx);free(sw);
+}
+static void test_dense_half_suite(arena_t *a) {
+    test_dense_half_operands(a,1,10240,320,33);
+    test_dense_half_operands(a,1,320,10240,40);
+    test_dense_half_operands(a,8,2560,6144,33);
+    test_dense_half_operands(a,8,10240,1700,32);
+    test_dense_half_operands(a,1,67,97,35);
+    test_dense_half_operands(a,8,96,129,35);
+    test_dense_half_operands(a,1,64,2051,8201);
+    test_dense_half_operands(a,8,64,2051,8201);
+}
+#endif
+
 /* The decode-batch Q8 GEMM: reference in double, and the same sums the
  * per-token matvec finds, to rounding. */
+#ifdef __APPLE__
+/* These native session-batch APIs currently have a Metal implementation only. */
 static void test_batch_mm_q8(arena_t *a, uint32_t in_dim, uint32_t rows, uint32_t T) {
     double *sh;
     const uint64_t off = arena_q8_0(a, rows, in_dim, &sh, 0.05f);
@@ -4579,13 +4712,13 @@ static void test_batch_mm_q8(arena_t *a, uint32_t in_dim, uint32_t rows, uint32_
     free(bm); free(am); free(ref); free(x); free(sh);
     ds4_gpu_tensor_free(gmv); ds4_gpu_tensor_free(gout); ds4_gpu_tensor_free(gx);
 }
-
 #endif
 
 /* dense tiled GEMM against a double reference for f32, f16 and q8_0 rows */
 static void test_dense_mm(arena_t *a, uint32_t in_dim, uint32_t rows, uint32_t T, uint32_t wtype) {
     double *sh;
     uint64_t off = wtype == 8u ? arena_q8_0(a, rows, in_dim, &sh, 0.05f)
+                 : wtype == 30u ? arena_bf16(a, (uint64_t)rows * in_dim, &sh, 0.05f)
                  : wtype == 1u ? arena_f16(a, (uint64_t)rows * in_dim, &sh, 0.05f)
                                : arena_f32(a, (uint64_t)rows * in_dim, &sh, -0.05f, 0.05f);
     float *x = rand_vec((uint64_t)T * in_dim, 1.0f);
@@ -4598,10 +4731,18 @@ static void test_dense_mm(arena_t *a, uint32_t in_dim, uint32_t rows, uint32_t T
         }
     ds4_gpu_tensor *gx = upload(x, (uint64_t)T * in_dim);
     ds4_gpu_tensor *gout = upload(NULL, (uint64_t)T * rows);
+#ifdef DS4_ROCM_BUILD
+    /* Default half-operand bulk arithmetic is checked independently above. */
+    const int quality = T >= 32 && (wtype == 1 || wtype == 8);
+    if (quality) ds4_gpu_set_quality(true);
+#endif
     require_ok(ds4_gpu_qwen4_dense_mm_tensor(gout, gx, a->base, a->size, off, wtype, T, in_dim, rows), "dense mm");
     char name[96];
     snprintf(name, sizeof(name), "dense mm type %u %ux%u T=%u", wtype, rows, in_dim, T);
     check_tensor(name, gout, ref, (uint64_t)T * rows, 3e-5);
+#ifdef DS4_ROCM_BUILD
+    if (quality) ds4_gpu_set_quality(false);
+#endif
     free(ref); free(x); free(sh);
     ds4_gpu_tensor_free(gout); ds4_gpu_tensor_free(gx);
 }
@@ -4632,6 +4773,9 @@ static void test_dense_mm_large(arena_t *a, uint32_t wtype) {
     for (uint32_t i = 0; i < guard; i++) ref[count+i] = 17.25;
     ds4_gpu_tensor *gx = upload(x, (uint64_t)T*K);
     ds4_gpu_tensor *out = upload(NULL, count+guard);
+#ifdef DS4_ROCM_BUILD
+    ds4_gpu_set_quality(true);
+#endif
     for (unsigned repeat = 0; repeat < 2; repeat++) {
         require_ok(ds4_gpu_tensor_fill_f32(out, 17.25f, count+guard), "large dense guard fill");
         require_ok(ds4_gpu_qwen4_dense_mm_tensor(out, gx, a->base, a->size,
@@ -4642,6 +4786,9 @@ static void test_dense_mm_large(arena_t *a, uint32_t wtype) {
         require_ok(ds4_gpu_tensor_read(out, count*4u, got_guard, sizeof(got_guard)), "large dense guard read");
         for (unsigned i = 0; i < guard; i++) require_ok(got_guard[i] == 17.25f, "large dense output guard");
     }
+#ifdef DS4_ROCM_BUILD
+    ds4_gpu_set_quality(false);
+#endif
     ds4_gpu_tensor_free(out); ds4_gpu_tensor_free(gx);
     free(ref); free(dots); free(x); free(rows); free(weights);
 }
@@ -4734,6 +4881,9 @@ int main(void) {
 #ifndef __APPLE__
     if (getenv("DS4_TEST_QWEN4_ATTN_GROUPS")) { test_attn_groups(); return 0; }
     if (getenv("DS4_TEST_QWEN4_DENSE_ONLY")) {
+#ifdef DS4_ROCM_BUILD
+        test_dense_half_suite(&arena);
+#endif
         test_dense_mm_large(&arena, 1u);
         test_dense_mm_large(&arena, 8u);
         test_dense_mm(&arena, 10240, 1700, 32, 8u);
@@ -4791,6 +4941,8 @@ int main(void) {
     }
 #ifdef __APPLE__
     test_mtp_verify_weights(arena);
+#else
+    printf("Metal-only session-batch kernel tests are not applicable on this backend.\n");
 #endif
     printf("hyper-connections\n");
     test_decode_fusions(&arena);
@@ -4814,6 +4966,9 @@ int main(void) {
     test_hc(&arena, 2560, 320, 1, 8u);
     test_hc(&arena, 64, 8, 5, 1u);
     test_hc(&arena, 64, 8, 2, 0u);
+#ifndef __APPLE__
+    test_hc(&arena, 64, 32, 3, 30u);
+#endif
     test_hc(&arena, 64, 8, 1, 8u);
     test_hc(&arena, 64, 8, 3, 8u);
     printf("gated delta net\n");
@@ -4825,6 +4980,10 @@ int main(void) {
     test_idx_select(4, 70001, 512, 69000);
     test_idx_select(3, 600, 512, 599);
     test_idx_select(2, 3000, 512, 520);
+#ifndef __APPLE__
+    test_idx_select(2, 32769, 512, 32769);
+    test_idx_select(1, 1025, 512, 0); /* all tied */
+#endif
     test_attn_mm(40, 0, false);
     test_attn_mm(37, 3000, true);
     test_attn_mm(3, 100, true);
@@ -4842,6 +5001,7 @@ int main(void) {
     printf("ple\n");
     test_ple(&arena, 2560, 3, 0u);
     test_ple(&arena, 64, 12, 0u);
+    test_ple(&arena, 64, 12, 30u);
     printf("router\n");
     test_router(&arena, 512, 10, 3);
     test_router(&arena, 32, 10, 5);
@@ -4874,10 +5034,17 @@ int main(void) {
     test_moe_mm_tiles_exact(&arena, 39u);
     test_moe_mm_tiles_iq2(&arena);
     printf("dense mm\n");
+#ifdef DS4_ROCM_BUILD
+    test_dense_half_suite(&arena);
+#endif
     test_dense_mm(&arena, 2560, 512, 37, 0u);
 #ifdef __APPLE__
     test_batch_mm_q8(&arena, 2560, 640, 16);
+#endif
+#ifdef __APPLE__
     test_batch_mm_q8(&arena, 6144, 2560, 16);
+#endif
+#ifdef __APPLE__
     test_batch_mm_q8(&arena, 2560, 128, 8);
 #endif
     test_dense_mm(&arena, 10240, 320, 33, 1u);
@@ -4909,6 +5076,14 @@ int main(void) {
     }
 #endif
     test_dense_mm(&arena, 64, 32, 70, 0u);
+    test_dense_mm(&arena, 72, 33, 65, 30u);
+    test_dense_mm(&arena, 512, 211, 131, 30u);
+    test_dense_mm(&arena, 128, 961, 449, 30u); /* partial row and token tiles on the large ROCm path */
+#ifndef __APPLE__
+    for (uint32_t t = 1; t <= 8; t *= 2) test_dense_mm(&arena, 2048, 41, t, 30u);
+    test_dense_mm(&arena, 4096, 41, 1, 30u);
+    test_dense_mm(&arena, 8192, 41, 1, 30u);
+#endif
     printf("multi gemv\n");
     test_multi_gemv(&arena, 2560, 2);
     test_multi_gemv(&arena, 64, 3);
@@ -4920,10 +5095,13 @@ int main(void) {
     test_mtp(&arena, 2560, 4);
     test_mtp(&arena, 64, 4);
     test_hc_norm_reuse(&arena);
-    test_gdn_prefill_dispatch();
+    test_gdn_prefill_dispatch(32u, 9u);
+    test_gdn_prefill_dispatch(48u, 8192u);
 #ifdef __APPLE__
     test_bf16_controls(&arena);
     test_bf16_prefill_exact(&arena);
+#elif !defined(DS4_ROCM_BUILD)
+    test_conv_tiles(&arena);
 #endif
     printf("all qwen4 kernel tests passed\n");
     return 0;

@@ -203,12 +203,74 @@ static void test_streaming_file_tools(void) {
     free(text);
 }
 
+static void test_chatlog(void) {
+    char home[] = "/tmp/ds4-agent-chatlog-XXXXXX";
+    const char *old = getenv("HOME");
+    char *oldhome = old ? xstrdup(old) : NULL;
+    AGENT_TEST_ASSERT(mkdtemp(home) != NULL);
+    setenv("HOME", home, 1);
+    agent_chatlog original = {0}, resumed = {0};
+    AGENT_TEST_ASSERT(chatlog_new(&original) && chatlog_new(&resumed));
+    if (oldhome) setenv("HOME", oldhome, 1);
+    else unsetenv("HOME");
+    free(oldhome);
+    if (!original.fp || !resumed.fp) return;
+
+    struct stat st;
+    AGENT_TEST_ASSERT(stat(original.path, &st) == 0 && (st.st_mode & 0777) == 0600);
+    original.turn = 1;
+    const char input[] = "first line\n<agent> literal\ttext\033";
+    chatlog_record(&original, "user", input, sizeof(input) - 1);
+
+    agent_token_renderer r = {.chatlog = &original, .log_only = true};
+    agent_dsml_parser parser = {.syntax = AGENT_TOOL_SYNTAX_QWEN, .state = AGENT_DSML_SEARCH};
+    agent_stream_renderer stream = {.renderer = &r, .parser = &parser,
+        .syntax = AGENT_TOOL_SYNTAX_QWEN, .replay = true};
+    const char reply[] = "<think>hidden</think>déjà **done**\n"
+        "<tool_call>\n<function=list>\n<parameter=path>\n.\n</parameter>\n</function>\n</tool_call>";
+    for (size_t i = 0; i < sizeof(reply) - 1; i++)
+        agent_stream_text(&stream, reply + i, 1, false);
+    agent_stream_text(&stream, NULL, 0, true);
+    renderer_finish(&r);
+    AGENT_TEST_ASSERT(parser.calls.len == 1);
+    if (parser.calls.len == 1) chatlog_tool(&original, &parser.calls.v[0], "tool output omitted");
+    agent_dsml_parser_free(&parser);
+    AGENT_TEST_ASSERT(chatlog_restore(&resumed, "test", "digest") == 0);
+    AGENT_TEST_ASSERT(chatlog_checkpoint(&original, "test", "digest"));
+    original.turn++;
+    chatlog_record(&original, "user", "later", 5);
+    AGENT_TEST_ASSERT(chatlog_restore(&resumed, "test", "digest") == 1);
+    AGENT_TEST_ASSERT(resumed.turn == 1 && strcmp(original.path, resumed.path));
+    char *data = NULL, err[128];
+    size_t len = 0;
+    const char expected[] = "0001 <user> first line\n0001 <user> <agent> literal\ttext\\x1b\n"
+                            "0001 <agent> déjà **done**\n0001 <tool> list . — ok\n";
+    AGENT_TEST_ASSERT(agent_read_file_bytes(resumed.path, &data, &len, err, sizeof(err)) == 0);
+    AGENT_TEST_ASSERT(len == sizeof(expected) - 1 && !memcmp(data, expected, len));
+    free(data);
+    AGENT_TEST_ASSERT(stat(original.path, &st) == 0 && (size_t)st.st_size > len);
+    char *ref = chatlog_bookmark(&original, "test", "digest");
+    AGENT_TEST_ASSERT(truncate(original.path, 0) == 0);
+    AGENT_TEST_ASSERT(chatlog_restore(&resumed, "test", "digest") == -1);
+    unlink(ref); free(ref);
+    unlink(resumed.path); unlink(original.path);
+    chatlog_close(&resumed); chatlog_close(&original);
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/.ds4/chatlogs", home); rmdir(path);
+    snprintf(path, sizeof(path), "%s/.ds4", home); rmdir(path);
+    rmdir(home);
+}
+
 static void test_shell_spawn(void) {
     agent_worker w = {0};
     pthread_mutex_init(&w.mu, NULL);
     w.wake_fd[0] = w.wake_fd[1] = -1;
     char err[256], cwd[PATH_MAX];
     AGENT_TEST_ASSERT(getcwd(cwd, sizeof(cwd)) != NULL);
+    w.chatlog.path = "/tmp/ds4-agent-test/active chat";
+    const char *inherited = getenv("DS4_CHAT_LOG");
+    char *old_log = inherited ? xstrdup(inherited) : NULL;
+    setenv("DS4_CHAT_LOG", "unrelated parent session", 1);
     setenv("DS4_TEST_SHELL_ENV", "inherited", 1);
     for (int closed_stdio = 0; closed_stdio <= 1; closed_stdio++) {
         int saved[3];
@@ -224,6 +286,7 @@ static void test_shell_spawn(void) {
         agent_bash_job *job = agent_bash_start(&w,
             "read line || printf 'stdin-eof\\n'; pwd; "
             "printf 'env=%s\\n' \"$DS4_TEST_SHELL_ENV\"; "
+            "printf 'chat=%s\\n' \"$DS4_CHAT_LOG\"; "
             "printf 'stderr-captured\\n' >&2; sleep 0.1; exit 23",
             5, err, sizeof(err));
         bool group_ok = job && getpgid(job->pid) == job->pid;
@@ -249,10 +312,15 @@ static void test_shell_spawn(void) {
             AGENT_TEST_ASSERT(strstr(obs, cwd));
             AGENT_TEST_ASSERT(strstr(obs, "env=inherited"));
             AGENT_TEST_ASSERT(strstr(obs, "stderr-captured"));
+            AGENT_TEST_ASSERT(strstr(obs, "chat=/tmp/ds4-agent-test/active chat"));
+            AGENT_TEST_ASSERT(!strcmp(getenv("DS4_CHAT_LOG"), "unrelated parent session"));
         }
         free(obs);
     }
     unsetenv("DS4_TEST_SHELL_ENV");
+    if (old_log) setenv("DS4_CHAT_LOG", old_log, 1);
+    else unsetenv("DS4_CHAT_LOG");
+    free(old_log);
     free(w.out);
     pthread_mutex_destroy(&w.mu);
 }
@@ -763,18 +831,39 @@ static void test_compaction_boundaries(void) {
     stream.dsml_active = false;
     parser.state = AGENT_DSML_PARAM_VALUE;
     AGENT_TEST_ASSERT(!agent_stream_compaction_needs_lookahead(&stream));
+    int id = 42;
+    ds4_tokens user = {.v = &id, .len = 1};
     int data[1000] = {0};
     ds4_tokens tokens = {.v = data, .len = 1000};
-    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 1000, 100, 100, 42) == 900);
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 1000, 100, 100, &user) == 900);
     data[850] = 42;
-    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 1000, 100, 100, 42) == 850);
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 1000, 100, 100, &user) == 850);
     data[950] = 42;
-    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 1000, 100, 100, 42) == 950);
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 1000, 100, 100, &user) == 950);
     data[850] = data[950] = 0;
     data[799] = 42;
-    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 1000, 100, 100, 42) == 900);
-    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 150, 100, 100, 42) == 100);
-    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 1000, 100, 100, -1) == 900);
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 1000, 100, 100, &user) == 900);
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 150, 100, 100, &user) == 100);
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 1000, 100, 100, &(ds4_tokens){0}) == 900);
+    int chatml[] = {50, 51, 52};
+    ds4_tokens header = {.v = chatml, .len = 3};
+    memcpy(data + 875, chatml, sizeof(chatml));
+    data[945] = data[999] = chatml[0]; /* another role and a truncated header */
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 1000, 100, 100, &header) == 875);
+    agent_chat_headers h = {0};
+    h.header[AGENT_ROLE_USER] = header;
+    AGENT_TEST_ASSERT(agent_role_at(&h, data + 875, 3) == AGENT_ROLE_USER);
+    AGENT_TEST_ASSERT(agent_role_at(&h, data + 999, 1) == AGENT_ROLE_OTHER);
+    agent_history_message history[] = {{.role=AGENT_ROLE_ASSISTANT}, {.role=AGENT_ROLE_TOOL},
+                                       {.role=AGENT_ROLE_USER}, {.role=AGENT_ROLE_TOOL}};
+    bool tool_only;
+    AGENT_TEST_ASSERT(agent_history_start(history, 4, 1, &tool_only) == 2 && !tool_only);
+    AGENT_TEST_ASSERT(agent_history_start(history, 2, 1, &tool_only) == 0 && tool_only);
+    memcpy(data + 930, chatml, sizeof(chatml));
+    AGENT_TEST_ASSERT(agent_compact_call_boundary(&tokens, 1000, 100, 1000, 100, 900, &header) == 875);
+    AGENT_TEST_ASSERT(agent_compact_call_boundary(&tokens, 1000, 100, 1000, 100, 920, &header) == 930);
+    AGENT_TEST_ASSERT(agent_compact_call_boundary(&tokens, 1000, 100, 910, 100, 910, &header) == 875);
+    AGENT_TEST_ASSERT(agent_compact_call_boundary(&tokens, 1000, 100, 850, 100, 850, &header) == 850);
     AGENT_TEST_ASSERT(agent_compact_summary_budget(4096) == 512);
     AGENT_TEST_ASSERT(agent_compact_summary_budget(100000) == 4096);
     AGENT_TEST_ASSERT(agent_compact_summary_budget(1024) == 256);
@@ -1024,6 +1113,7 @@ int main(int argc, char **argv) {
     test_observation_error_is_not_context_exhaustion();
     test_atomic_file_tools();
     test_streaming_file_tools();
+    test_chatlog();
     test_shell_spawn();
     test_background_jobs();
     test_fragmented_terminal_input();

@@ -810,16 +810,7 @@ typedef struct {
     char *prompt_text;
     tool_schema_orders tool_orders;
     int max_tokens;
-    int top_k;
-    float temperature;
-    float top_p;
-    float min_p;
-    /* Explicit client sampling wins even in thinking mode; the fixed
-     * DeepSeek-style thinking defaults apply only to omitted knobs. */
-    bool temperature_set;
-    bool top_p_set;
-    bool min_p_set;
-    bool top_k_set;
+    ds4_sampling_options sampling;
     uint64_t seed;
     bool stream;
     bool stream_include_usage;
@@ -988,10 +979,10 @@ static void request_init(request *r, req_kind kind, int max_tokens) {
     r->model_syntax = SERVER_MODEL_SYNTAX_DEEPSEEK;
     r->model = xstrdup("deepseek-v4-flash");
     r->max_tokens = max_tokens;
-    r->top_k = 0;
-    r->temperature = DS4_DEFAULT_TEMPERATURE;
-    r->top_p = DS4_DEFAULT_TOP_P;
-    r->min_p = DS4_DEFAULT_MIN_P;
+    r->sampling.top_k = 0;
+    r->sampling.temperature = DS4_DEFAULT_TEMPERATURE;
+    r->sampling.top_p = DS4_DEFAULT_TOP_P;
+    r->sampling.min_p = DS4_DEFAULT_MIN_P;
     r->think_mode = DS4_THINK_HIGH;
 }
 
@@ -1002,7 +993,7 @@ static bool parse_ignore_eos_value(const char **p, request *r) {
 static bool request_validate_ignore_eos(const request *r,
                                         char *err, size_t errlen) {
     if (!r || !r->ignore_eos) return true;
-    if (r->temperature_set && r->temperature == 0.0f) return true;
+    if (r->sampling.temperature_set && r->sampling.temperature == 0.0f) return true;
     snprintf(err, errlen,
              "ignore_eos requires an explicit temperature of 0");
     return false;
@@ -1036,7 +1027,7 @@ static ds4_think_mode think_mode_from_enabled(bool enabled, ds4_think_mode effor
 
 static bool parse_reasoning_effort_name(const char *s, ds4_think_mode *out) {
     if (!s) return false;
-    if (!strcmp(s, "max")) {
+    if (!strcmp(s, "max") || (ds4_engine_is_qwen4_35b(NULL) && !strcmp(s, "xhigh"))) {
         *out = DS4_THINK_MAX;
         return true;
     }
@@ -1184,7 +1175,17 @@ static bool parse_output_config_effort(const char **p, ds4_think_mode *effort) {
     return true;
 }
 
+static const char *qwen4_35b_alias_suffix(const char *model) {
+    const char base[] = "qwen4-35b-a3b";
+    if (!model) return NULL;
+    if (!strncmp(model, "qwen/", 5)) model += 5;
+    return !strncmp(model, base, sizeof(base) - 1) ? model + sizeof(base) - 1 : NULL;
+}
+
 static bool model_alias_disables_thinking(const char *model) {
+    const char *suffix = qwen4_35b_alias_suffix(model);
+    if (suffix) return !strcmp(suffix, "-chat") || !strcmp(suffix, "-no-think") ||
+                       !strcmp(suffix, "-nothink");
     return model &&
            (!strcmp(model, "deepseek-chat") ||
             !strcmp(model, "qwen3.8-flash-next-chat") ||
@@ -1202,6 +1203,8 @@ static bool model_alias_disables_thinking(const char *model) {
 }
 
 static bool model_alias_enables_thinking(const char *model) {
+    const char *suffix = qwen4_35b_alias_suffix(model);
+    if (suffix) return !strcmp(suffix, "-reasoner");
     return model &&
            (!strcmp(model, "deepseek-reasoner") ||
             !strcmp(model, "qwen3.8-flash-next-reasoner") ||
@@ -1221,7 +1224,10 @@ static server_model_syntax server_model_syntax_for_engine(ds4_engine *engine) {
 
 static const char *server_model_id_from_engine(ds4_engine *engine) {
     if (ds4_engine_is_deepseek41(engine)) return "deepseek-v4.1-flash";
-    if (ds4_engine_is_qwen4(engine)) return "qwen3.8-flash-next";
+    if (ds4_engine_is_qwen4(engine)) {
+        if (ds4_engine_is_qwen4_35b(engine)) return "qwen4-35b-a3b";
+        return "qwen3.8-flash-next";
+    }
     if (ds4_engine_is_glm53(engine)) return "glm-5.3-flash";
     if (ds4_engine_is_glm_dsa(engine)) return "glm-5.2";
     return ds4_engine_model_id(engine) == 1 ?
@@ -1229,6 +1235,8 @@ static const char *server_model_id_from_engine(ds4_engine *engine) {
 }
 
 static bool server_model_alias_known(const char *id) {
+    const char *suffix = qwen4_35b_alias_suffix(id);
+    if (suffix) return !*suffix || model_alias_disables_thinking(id) || model_alias_enables_thinking(id);
     return id &&
            (!strcmp(id, "deepseek-v4-flash") ||
             !strcmp(id, "deepseek-v4.1-flash") ||
@@ -3591,6 +3599,126 @@ static void append_qwen_conversation(buf *out, const chat_msgs *msgs, int start,
     if (pending_assistant) append_qwen_generation_prompt(out, think);
 }
 
+/* Qwen4 encodes each protocol field separately. In particular, '<think>' in
+ * user text or a tool result is ordinary BPE data, not a control token. */
+typedef struct {
+    buf text;
+    ds4_engine *engine;
+    ds4_tokens *ids;
+} qwen4_prompt;
+
+static void qwen4_segment(qwen4_prompt *p, const char *s, bool control) {
+    if (!s || !*s) return;
+    buf_puts(&p->text, s);
+    if (!p->ids) return;
+    if (control) ds4_tokenize_rendered_chat(p->engine, s, p->ids);
+    else ds4_tokenize_text(p->engine, s, p->ids);
+}
+
+/* Match the separators in Python's json.dumps(ensure_ascii=False). */
+static void qwen4_json(buf *out, const char *raw) {
+    const char *s = raw;
+    while (*s) {
+        if (*s == '"') {
+            char *value = NULL;
+            if (!json_string(&s, &value)) return;
+            json_escape(out, value);
+            free(value);
+        } else {
+            char c = *s++;
+            if (isspace((unsigned char)c)) continue;
+            buf_putc(out, c);
+            if (c == ':' || c == ',') buf_putc(out, ' ');
+        }
+    }
+}
+
+static void qwen4_tools(qwen4_prompt *p, const char *schemas) {
+    qwen4_segment(p, "\n\n", true);
+    qwen4_segment(p, "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+        "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n", true);
+    const char *s = schemas;
+    json_ws(&s);
+    while (*s) {
+        char *raw = NULL;
+        if (!json_raw_value(&s, &raw)) break;
+        buf schema = {0};
+        buf_puts(&schema, "{\"type\": \"function\", \"function\": ");
+        qwen4_json(&schema, raw);
+        buf_putc(&schema, '}');
+        qwen4_segment(p, schema.ptr, false);
+        qwen4_segment(p, "\n", true);
+        free(raw);
+        buf_free(&schema);
+        json_ws(&s);
+    }
+    qwen4_segment(p, "</tools>\n\nIf you choose to call a function, use exactly this format:\n", true);
+    qwen4_segment(p, "<tool_call>\n", true);
+    qwen4_segment(p, "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n"
+        "</parameter>\n</function>\n", false);
+    qwen4_segment(p, "</tool_call>", true);
+}
+
+static void qwen4_assistant_call(qwen4_prompt *p, const tool_call *tc) {
+    qwen4_segment(p, "<tool_call>\n", true);
+    buf body = {0};
+    buf_printf(&body, "<function=%s>\n", tc->name ? tc->name : "");
+    json_args args = {0};
+    if (json_args_parse(tc->arguments, &args)) {
+        for (int j = 0; j < args.len; j++) {
+            const json_arg *a = &args.v[j];
+            buf_printf(&body, "<parameter=%s>\n", a->key);
+            if (a->is_string) buf_puts(&body, a->value);
+            else qwen4_json(&body, a->value);
+            buf_puts(&body, "\n</parameter>\n");
+        }
+    }
+    json_args_free(&args);
+    buf_puts(&body, "</function>\n");
+    qwen4_segment(p, body.ptr, false);
+    buf_free(&body);
+    qwen4_segment(p, "</tool_call>", true);
+}
+
+static char *render_qwen4_protocol(ds4_engine *e, ds4_tokens *ids, const chat_msgs *msgs,
+                                   int start, const char *schemas, ds4_think_mode mode, bool tail) {
+    qwen4_prompt p = {.engine = e, .ids = ids};
+    if (!tail) {
+        qwen4_segment(&p, "<|im_start|>system\n", true);
+        qwen4_segment(&p, ds4_qwen4_reasoning_effort_text(mode), false);
+        if (schemas && *schemas) qwen4_tools(&p, schemas);
+    }
+    qwen4_segment(&p, "<|im_end|>\n", true);
+    for (int i = start; msgs && i < msgs->len; i++) {
+        const chat_msg *m = &msgs->v[i];
+        if (!strcmp(m->role, "assistant")) {
+            buf reasoning = {0}, answer = {0};
+            append_trimmed_text(&reasoning, m->reasoning);
+            append_trimmed_text(&answer, m->content);
+            qwen4_segment(&p, "<|im_start|>assistant\n", true);
+            qwen4_segment(&p, "<think>", true);
+            qwen4_segment(&p, reasoning.ptr, false);
+            qwen4_segment(&p, "</think>", true);
+            qwen4_segment(&p, answer.ptr, false);
+            for (int j = 0; j < m->calls.len; j++) qwen4_assistant_call(&p, &m->calls.v[j]);
+            buf_free(&reasoning);
+            buf_free(&answer);
+        } else if (chat_msg_is_glm_tool_result(m)) {
+            qwen4_segment(&p, "<|im_start|>tool\n", true);
+            qwen4_segment(&p, m->content, false);
+            qwen4_segment(&p, "\n", true);
+        } else {
+            qwen4_segment(&p, role_is_system(m->role) ? "<|im_start|>system\n" : "<|im_start|>user\n", true);
+            qwen4_segment(&p, m->content, false);
+        }
+        qwen4_segment(&p, "<|im_end|>\n", true);
+    }
+    qwen4_segment(&p, "<|im_start|>assistant\n", true);
+    qwen4_segment(&p, "<think>", true);
+    if (!ds4_think_mode_enabled(mode)) qwen4_segment(&p, "</think>", true);
+    return buf_take(&p.text);
+}
+
 static char *render_qwen_chat_prompt_text(const chat_msgs *msgs,
                                           const char *tool_schemas,
                                           const tool_schema_orders *tool_orders,
@@ -3647,6 +3775,16 @@ static char *render_chat_prompt_text_for_syntax(server_model_syntax syntax,
                                             tool_orders, think_mode);
 }
 
+static void render_request_chat(ds4_engine *e, request *r, const chat_msgs *msgs, const char *schemas) {
+    if (ds4_engine_is_qwen4_35b(e)) {
+        bool has_images = false;
+        for (int i = 0; i < msgs->len; i++) has_images |= msgs->v[i].images.len != 0;
+        r->prompt_text = render_qwen4_protocol(e, has_images ? NULL : &r->prompt, msgs, 0, schemas, r->think_mode, false);
+    } else {
+        r->prompt_text = render_chat_prompt_text_for_syntax(r->model_syntax, msgs, schemas, &r->tool_orders, r->think_mode);
+    }
+}
+
 static DS4_SERVER_MAYBE_UNUSED char *render_chat_prompt_text(
         const chat_msgs *msgs,
         const char *tool_schemas,
@@ -3667,7 +3805,7 @@ static bool request_tokenize_multimodal_prompt(ds4_engine *e, server *s,
     size_t count = 0;
     for (int i = 0; msgs && i < msgs->len; i++) count += msgs->v[i].images.len;
     if (count == 0) {
-        ds4_tokenize_rendered_chat(e, r->prompt_text, &r->prompt);
+        if (!ds4_engine_is_qwen4_35b(e)) ds4_tokenize_rendered_chat(e, r->prompt_text, &r->prompt);
         return true;
     }
     if (count > SERVER_MAX_IMAGES) {
@@ -3854,6 +3992,7 @@ static char *render_glm_live_tool_tail(const chat_msgs *msgs, int start,
 static char *render_qwen_live_tool_tail(const chat_msgs *msgs, int start,
                                         const tool_schema_orders *tool_orders,
                                         ds4_think_mode think_mode) {
+    if (ds4_engine_is_qwen4_35b(NULL)) return render_qwen4_protocol(NULL, NULL, msgs, start, NULL, think_mode, true);
     buf out = {0};
     buf_puts(&out, "<|im_end|>\n");
     append_qwen_conversation(&out, msgs, start, tool_orders, ds4_think_mode_enabled(think_mode));
@@ -4112,6 +4251,38 @@ static void anthropic_prepare_live_continuation(server *s, request *r,
         render_request_live_tool_tail(s, r, msgs, tail_start, &r->anthropic_live_call_ids);
 }
 
+/* Each API accepts the same sampling controls and ignores unknown fields. */
+static bool request_parse_sampling_or_skip(const char **p, const char *key,
+                                           ds4_sampling_options *o) {
+    if (!strcmp(key, "temperature")) {
+        double v = 0.0;
+        if (!json_number(p, &v)) return false;
+        o->temperature = (float)v;
+        o->temperature_set = true;
+    } else if (!strcmp(key, "top_p")) {
+        double v = 0.0;
+        if (!json_number(p, &v)) return false;
+        o->top_p = (float)v;
+        o->top_p_set = true;
+    } else if (!strcmp(key, "min_p")) {
+        double v = 0.0;
+        if (!json_number(p, &v)) return false;
+        o->min_p = (float)v;
+        o->min_p_set = true;
+    } else if (!strcmp(key, "presence_penalty")) {
+        double v;
+        if (!json_number(p, &v) || !(v >= -2 && v <= 2)) return false;
+        o->presence_penalty = (float)v;
+        o->presence_penalty_set = true;
+    } else if (!strcmp(key, "top_k")) {
+        if (!json_int(p, &o->top_k)) return false;
+        o->top_k_set = true;
+    } else {
+        return json_skip_value(p);
+    }
+    return true;
+}
+
 /* The API parsers are intentionally selective JSON parsers: they keep only
  * fields that affect model semantics, rendering, streaming, or cache keys, and
  * skip extension fields.  The output is always a rendered DS4 chat/completion
@@ -4181,36 +4352,6 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
                 free(key);
                 goto bad;
             }
-        } else if (!strcmp(key, "temperature")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
-                free(key);
-                goto bad;
-            }
-            r->temperature = (float)v;
-            r->temperature_set = true;
-        } else if (!strcmp(key, "top_p")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
-                free(key);
-                goto bad;
-            }
-            r->top_p = (float)v;
-            r->top_p_set = true;
-        } else if (!strcmp(key, "min_p")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
-                free(key);
-                goto bad;
-            }
-            r->min_p = (float)v;
-            r->min_p_set = true;
-        } else if (!strcmp(key, "top_k")) {
-            if (!json_int(&p, &r->top_k)) {
-                free(key);
-                goto bad;
-            }
-            r->top_k_set = true;
         } else if (!strcmp(key, "seed")) {
             double v = 0.0;
             if (!json_number(&p, &v)) {
@@ -4260,7 +4401,7 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
                 free(key);
                 goto bad;
             }
-        } else if (!json_skip_value(&p)) {
+        } else if (!request_parse_sampling_or_skip(&p, key, &r->sampling)) {
             free(key);
             goto bad;
         }
@@ -4288,14 +4429,13 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
     if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
     r->think_mode = ds4_think_mode_for_context(
         think_mode_from_enabled(thinking_enabled, reasoning_effort), ctx_size);
+    ds4_apply_qwen4_sampling_defaults(e, r->think_mode, &r->sampling);
     kv_cache_restore_tool_memory_for_messages(s, &msgs);
     tool_memory_attach_to_messages(s, &msgs, &r->tool_replay);
     const char *active_tool_schemas = r->has_tools ? tool_schemas : NULL;
     r->prompt_preserves_reasoning =
         chat_history_uses_tool_context(&msgs, active_tool_schemas);
-    r->prompt_text = render_chat_prompt_text_for_syntax(
-        r->model_syntax, &msgs, active_tool_schemas,
-        &r->tool_orders, r->think_mode);
+    render_request_chat(e, r, &msgs, active_tool_schemas);
     if (!request_tokenize_multimodal_prompt(e, s, r, &msgs, err, errlen)) {
         chat_msgs_free(&msgs);
         free(tool_schemas);
@@ -4420,28 +4560,6 @@ static bool parse_anthropic_request(ds4_engine *e, server *s, const char *body, 
                 free(key);
                 goto bad;
             }
-        } else if (!strcmp(key, "temperature")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
-                free(key);
-                goto bad;
-            }
-            r->temperature = (float)v;
-            r->temperature_set = true;
-        } else if (!strcmp(key, "top_p")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
-                free(key);
-                goto bad;
-            }
-            r->top_p = (float)v;
-            r->top_p_set = true;
-        } else if (!strcmp(key, "top_k")) {
-            if (!json_int(&p, &r->top_k)) {
-                free(key);
-                goto bad;
-            }
-            r->top_k_set = true;
         } else if (!strcmp(key, "stream")) {
             if (!json_bool(&p, &r->stream)) {
                 free(key);
@@ -4468,7 +4586,7 @@ static bool parse_anthropic_request(ds4_engine *e, server *s, const char *body, 
                 free(key);
                 goto bad;
             }
-        } else if (!json_skip_value(&p)) {
+        } else if (!request_parse_sampling_or_skip(&p, key, &r->sampling)) {
             free(key);
             goto bad;
         }
@@ -4504,6 +4622,7 @@ static bool parse_anthropic_request(ds4_engine *e, server *s, const char *body, 
     if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
     r->think_mode = ds4_think_mode_for_context(
         think_mode_from_enabled(thinking_enabled, reasoning_effort), ctx_size);
+    ds4_apply_qwen4_sampling_defaults(e, r->think_mode, &r->sampling);
     if (!anthropic_validate_tool_results(s, &msgs,
                                          &r->anthropic_requires_live_tool_state,
                                          err, errlen))
@@ -4520,9 +4639,7 @@ static bool parse_anthropic_request(ds4_engine *e, server *s, const char *body, 
     const char *active_tool_schemas = r->has_tools ? tool_schemas : NULL;
     r->prompt_preserves_reasoning =
         chat_history_uses_tool_context(&msgs, active_tool_schemas);
-    r->prompt_text = render_chat_prompt_text_for_syntax(
-        r->model_syntax, &msgs, active_tool_schemas,
-        &r->tool_orders, r->think_mode);
+    render_request_chat(e, r, &msgs, active_tool_schemas);
     if (!request_tokenize_multimodal_prompt(e, s, r, &msgs, err, errlen)) {
         chat_msgs_free(&msgs);
         free(system);
@@ -5419,22 +5536,6 @@ static bool parse_responses_request(ds4_engine *e, server *s, const char *body, 
                 free(key);
                 goto bad;
             }
-        } else if (!strcmp(key, "temperature")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
-                free(key);
-                goto bad;
-            }
-            r->temperature = (float)v;
-            r->temperature_set = true;
-        } else if (!strcmp(key, "top_p")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
-                free(key);
-                goto bad;
-            }
-            r->top_p = (float)v;
-            r->top_p_set = true;
         } else if (!strcmp(key, "stream")) {
             if (!json_bool(&p, &r->stream)) {
                 free(key);
@@ -5483,7 +5584,7 @@ static bool parse_responses_request(ds4_engine *e, server *s, const char *body, 
                 request_free(r);
                 return false;
             }
-        } else if (!json_skip_value(&p)) {
+        } else if (!request_parse_sampling_or_skip(&p, key, &r->sampling)) {
             free(key);
             goto bad;
         }
@@ -5533,6 +5634,7 @@ static bool parse_responses_request(ds4_engine *e, server *s, const char *body, 
     if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
     r->think_mode = ds4_think_mode_for_context(
         think_mode_from_enabled(thinking_enabled, reasoning_effort), ctx_size);
+    ds4_apply_qwen4_sampling_defaults(e, r->think_mode, &r->sampling);
     if (!responses_validate_tool_outputs(s, &msgs, r->think_mode,
                                          &r->responses_requires_live_tool_state,
                                          &r->responses_requires_live_reasoning,
@@ -5550,9 +5652,7 @@ static bool parse_responses_request(ds4_engine *e, server *s, const char *body, 
     r->prompt_preserves_reasoning =
         chat_history_uses_tool_context(&msgs, active_tool_schemas);
     responses_prepare_live_continuation(s, r, &msgs);
-    r->prompt_text = render_chat_prompt_text_for_syntax(
-        r->model_syntax, &msgs, active_tool_schemas,
-        &r->tool_orders, r->think_mode);
+    render_request_chat(e, r, &msgs, active_tool_schemas);
     if (!request_tokenize_multimodal_prompt(e, s, r, &msgs, err, errlen)) {
         chat_msgs_free(&msgs);
         buf_free(&combined_tool_schemas);
@@ -5651,36 +5751,6 @@ static bool parse_completion_request(ds4_engine *e, const char *body, int def_to
                 free(key);
                 goto bad;
             }
-        } else if (!strcmp(key, "temperature")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
-                free(key);
-                goto bad;
-            }
-            r->temperature = (float)v;
-            r->temperature_set = true;
-        } else if (!strcmp(key, "top_p")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
-                free(key);
-                goto bad;
-            }
-            r->top_p = (float)v;
-            r->top_p_set = true;
-        } else if (!strcmp(key, "min_p")) {
-            double v = 0.0;
-            if (!json_number(&p, &v)) {
-                free(key);
-                goto bad;
-            }
-            r->min_p = (float)v;
-            r->min_p_set = true;
-        } else if (!strcmp(key, "top_k")) {
-            if (!json_int(&p, &r->top_k)) {
-                free(key);
-                goto bad;
-            }
-            r->top_k_set = true;
         } else if (!strcmp(key, "seed")) {
             double v = 0.0;
             if (!json_number(&p, &v)) {
@@ -5720,7 +5790,7 @@ static bool parse_completion_request(ds4_engine *e, const char *body, int def_to
                 free(key);
                 goto bad;
             }
-        } else if (!json_skip_value(&p)) {
+        } else if (!request_parse_sampling_or_skip(&p, key, &r->sampling)) {
             free(key);
             goto bad;
         }
@@ -5739,6 +5809,7 @@ static bool parse_completion_request(ds4_engine *e, const char *body, int def_to
     if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
     r->think_mode = ds4_think_mode_for_context(
         think_mode_from_enabled(thinking_enabled, reasoning_effort), ctx_size);
+    ds4_apply_qwen4_sampling_defaults(e, r->think_mode, &r->sampling);
     chat_msgs msgs = {0};
     chat_msg sys = {0};
     sys.role = xstrdup("system");
@@ -5749,9 +5820,8 @@ static bool parse_completion_request(ds4_engine *e, const char *body, int def_to
     user_msg.content = prompt;
     prompt = NULL;
     chat_msgs_push(&msgs, user_msg);
-    r->prompt_text = render_chat_prompt_text_for_syntax(
-        r->model_syntax, &msgs, NULL, NULL, r->think_mode);
-    ds4_tokenize_rendered_chat(e, r->prompt_text, &r->prompt);
+    render_request_chat(e, r, &msgs, NULL);
+    if (!ds4_engine_is_qwen4_35b(e)) ds4_tokenize_rendered_chat(e, r->prompt_text, &r->prompt);
     chat_msgs_free(&msgs);
     free(prompt);
     return true;
@@ -12001,7 +12071,7 @@ static uint64_t trace_begin(
     fprintf(s->trace, "\n===== request %llu ", (unsigned long long)id);
     trace_time(s->trace);
     fprintf(s->trace,
-            " =====\nkind: %s\nmodel: %s\nstream: %d\ntools: %d\nthink_mode: %s\nprompt_tokens: %d\neffective_prompt_tokens: %d\ncached_tokens: %d\nmax_tokens: %d\ntemperature: %.3f\ntop_k: %d\ntop_p: %.3f\nmin_p: %.3f\nignore_eos: %d\nseed: %llu\n",
+            " =====\nkind: %s\nmodel: %s\nstream: %d\ntools: %d\nthink_mode: %s\nprompt_tokens: %d\neffective_prompt_tokens: %d\ncached_tokens: %d\nmax_tokens: %d\ntemperature: %.3f\ntop_k: %d\ntop_p: %.3f\nmin_p: %.3f\npresence_penalty: %.3f\nignore_eos: %d\nseed: %llu\n",
             j->req.kind == REQ_CHAT ? "chat" : "completion",
             j->req.model ? j->req.model : "",
             j->req.stream ? 1 : 0,
@@ -12011,10 +12081,11 @@ static uint64_t trace_begin(
             effective_prompt_tokens,
             cached,
             j->req.max_tokens,
-            j->req.temperature,
-            j->req.top_k,
-            j->req.top_p,
-            j->req.min_p,
+            j->req.sampling.temperature,
+            j->req.sampling.top_k,
+            j->req.sampling.top_p,
+            j->req.sampling.min_p,
+            j->req.sampling.presence_penalty,
             j->req.ignore_eos ? 1 : 0,
             (unsigned long long)j->req.seed);
     fprintf(s->trace, "stream_include_usage: %d\n",
@@ -13956,6 +14027,8 @@ decode_again:
     dsml_decode_tracker_init(&dsml_tracker);
     dsml_tracker.model_syntax = j->req.model_syntax;
 
+    const bool sample_tool_syntax = ds4_engine_is_qwen4_35b(s->engine);
+    ds4_session_begin_sampling(slot->session, j->req.sampling.presence_penalty);
     server_generation_enter(s);
     while (!g_stop_requested && !job_cancelled(j) && completion < max_tokens &&
            ds4_session_pos(slot->session) < ds4_session_ctx(slot->session)) {
@@ -13965,21 +14038,11 @@ decode_again:
         if (!(j->req.kind == REQ_CHAT && j->req.has_tools && (saw_tool_start || in_tool_call))) {
             if (!multimodal) kv_cache_maybe_store_continued(s, slot);
         }
-        float temperature = j->req.temperature;
-        int top_k = j->req.top_k;
-        float top_p = j->req.top_p;
-        float min_p = j->req.min_p;
-        if (ds4_think_mode_enabled(j->req.think_mode)) {
-            /* Thinking keeps the fixed DeepSeek-style sampling defaults, but
-             * only for knobs the client left out: an explicit request value
-             * (e.g. temperature 0 from a benchmark harness) must win, or the
-             * same greedy request returns different text on every call. */
-            if (!j->req.temperature_set) temperature = DS4_DEFAULT_TEMPERATURE;
-            if (!j->req.top_k_set) top_k = 0;
-            if (!j->req.top_p_set) top_p = DS4_DEFAULT_TOP_P;
-            if (!j->req.min_p_set) min_p = DS4_DEFAULT_MIN_P;
-        }
-        const bool greedy_tool_syntax = !thinking.inside && in_tool_call &&
+        float temperature = j->req.sampling.temperature;
+        int top_k = j->req.sampling.top_k;
+        float top_p = j->req.sampling.top_p;
+        float min_p = j->req.sampling.min_p;
+        const bool greedy_tool_syntax = !sample_tool_syntax && !thinking.inside && in_tool_call &&
             !dsml_decode_state_uses_payload_sampling(dsml_state);
         const float payload_temperature = temperature;
         if (greedy_tool_syntax) {
@@ -14073,6 +14136,7 @@ decode_again:
 
             size_t piece_len = 0;
             char *piece = ds4_token_text(s->engine, token, &piece_len);
+            ds4_session_note_output(slot->session, token);
             completion++;
             kept++;
 
@@ -14260,7 +14324,7 @@ decode_again:
                 stop_decode = true;
                 break;
             }
-            const bool next_greedy = !thinking.inside &&
+            const bool next_greedy = !sample_tool_syntax && !thinking.inside &&
                 dsml_decode_state_is_tool(dsml_tracker.decode) &&
                 !dsml_decode_state_uses_payload_sampling(dsml_tracker.decode);
             /* Opportunistic drafts are greedy under both parser modes.
@@ -15140,6 +15204,7 @@ static void append_model_json_values(buf *b, const char *id, const char *name,
             "\"temperature\","
             "\"top_p\","
             "\"top_k\","
+            "\"presence_penalty\","
             "\"min_p\","
             "\"ignore_eos\","
             "\"stop\","
@@ -15175,13 +15240,7 @@ static bool send_models(server *s, int fd) {
     buf_puts(&b, "{\"object\":\"list\",\"data\":[");
     if (ds4_engine_is_deepseek41(s->engine)) {
         append_model_json(&b, s, server_model_id_from_engine(s->engine));
-    } else if (ds4_engine_is_qwen4(s->engine)) {
-        append_model_json(&b, s, "qwen3.8-flash-next");
-        buf_putc(&b, ',');
-        append_model_json(&b, s, "qwen3.8-flash-next-chat");
-        buf_putc(&b, ',');
-        append_model_json(&b, s, "qwen3.8-flash-next-reasoner");
-    } else if (ds4_engine_is_glm_dsa(s->engine)) {
+    } else if (ds4_engine_is_qwen4(s->engine) || ds4_engine_is_glm_dsa(s->engine)) {
         const char *base = server_model_id_from_engine(s->engine);
         char variant[64];
         append_model_json(&b, s, base);
@@ -15730,6 +15789,8 @@ static server_config parse_options(int argc, char **argv) {
             c.tool_memory_max_ids = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--quality")) {
             c.engine.quality = true;
+        } else if (!strcmp(arg, "--ngrams-in-ram")) {
+            c.engine.ngrams_in_ram = true;
         } else if (!strcmp(arg, "--ssd-streaming")) {
             c.engine.ssd_streaming = true;
         } else if (!strcmp(arg, "--ssd-streaming-cold")) {
@@ -18172,10 +18233,10 @@ static void test_request_defaults_use_min_p_filtering(void) {
     request r;
     request_init(&r, REQ_CHAT, 128);
     TEST_ASSERT(r.think_mode == DS4_THINK_HIGH);
-    TEST_ASSERT(r.temperature == DS4_DEFAULT_TEMPERATURE);
-    TEST_ASSERT(r.top_p == DS4_DEFAULT_TOP_P);
-    TEST_ASSERT(r.top_k == 0);
-    TEST_ASSERT(r.min_p == DS4_DEFAULT_MIN_P);
+    TEST_ASSERT(r.sampling.temperature == DS4_DEFAULT_TEMPERATURE);
+    TEST_ASSERT(r.sampling.top_p == DS4_DEFAULT_TOP_P);
+    TEST_ASSERT(r.sampling.top_k == 0);
+    TEST_ASSERT(r.sampling.min_p == DS4_DEFAULT_MIN_P);
     TEST_ASSERT(!r.ignore_eos);
     request_free(&r);
 }
@@ -18192,8 +18253,8 @@ static void test_chat_ignore_eos_contract(void) {
     TEST_ASSERT(!request_validate_ignore_eos(&r, err, sizeof(err)));
     TEST_ASSERT(strstr(err, "temperature") != NULL);
 
-    r.temperature_set = true;
-    r.temperature = 0.0f;
+    r.sampling.temperature_set = true;
+    r.sampling.temperature = 0.0f;
     TEST_ASSERT(request_validate_ignore_eos(&r, err, sizeof(err)));
 
     p = "false";
@@ -18225,6 +18286,11 @@ static void test_chat_ignore_eos_contract(void) {
 static void test_reasoning_effort_mapping(void) {
     ds4_think_mode mode = DS4_THINK_NONE;
     TEST_ASSERT(parse_reasoning_effort_name("low", &mode) && mode == DS4_THINK_LOW);
+    ds4_think_mode numeric_low;
+    TEST_ASSERT(ds4_think_mode_parse_level("50", &numeric_low));
+    const char *low = ds4_deepseek41_reasoning_effort_text(mode);
+    TEST_ASSERT(low && strstr(low, "Reasoning Effort: 50 ("));
+    TEST_ASSERT(strstr(ds4_deepseek41_reasoning_effort_text(numeric_low), "Reasoning Effort: 50 ("));
     TEST_ASSERT(parse_reasoning_effort_name("minimal", &mode) && mode == DS4_THINK_LOW);
     TEST_ASSERT(parse_reasoning_effort_name("medium", &mode) && mode == DS4_THINK_MEDIUM);
     TEST_ASSERT(parse_reasoning_effort_name("high", &mode) && mode == DS4_THINK_HIGH);
