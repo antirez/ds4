@@ -38,11 +38,15 @@ int ds4_gpu_ergo_project(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight, cons
         return 0;
 #ifdef __OBJC__
     @autoreleasepool {
-        bool use_matrix =
-            batch >= 16 && rows % 64 == 0 && width % 32 == 0 && ds4_gpu_mpp_available();
         const char *name = "kernel_ergo_project";
-        if (use_matrix)
+        MTLSize groups = MTLSizeMake(((uint64_t)rows + 3) / 4, batch, 1);
+        if (batch >= 16 && rows % 64 == 0 && width % 32 == 0 && ds4_gpu_mpp_available()) {
             name = type == 30 ? "kernel_ergo_bf16_mm" : "kernel_ergo_quant_mm";
+            groups = MTLSizeMake(rows / 64, ((uint64_t)batch + 31) / 32, 1);
+        } else if (type != 30 && batch >= 4 && rows % 8 == 0) {
+            name = "kernel_ergo_quant_mm8";
+            groups = MTLSizeMake(rows / 8, ((uint64_t)batch + 7) / 8, 1);
+        }
         id<MTLComputePipelineState> pipeline = ds4_gpu_get_pipeline(name);
         if (!pipeline || pipeline.threadExecutionWidth != 32)
             return 0;
@@ -57,8 +61,6 @@ int ds4_gpu_ergo_project(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight, cons
         [enc setBuffer:ds4_gpu_tensor_buffer(input) offset:ds4_gpu_tensor_offset(input) atIndex:2];
         uint32_t p[] = {type, width, rows, stride, batch};
         [enc setBytes:p length:sizeof(p) atIndex:3];
-        MTLSize groups = use_matrix ? MTLSizeMake(rows / 64, (batch + 31) / 32, 1)
-                                    : MTLSizeMake(((uint64_t)rows + 3) / 4, batch, 1);
         [enc dispatchThreadgroups:groups threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         ds4_gpu_end_compute_encoder(cb, enc);
         return ds4_gpu_finish_command_buffer(cb, owned, "Ergo projection");
@@ -96,9 +98,15 @@ int ds4_gpu_ergo_project(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight, cons
 int ds4_gpu_ergo_rows(const ds4_ergo_args *p, ds4_gpu_tensor *out, ds4_gpu_tensor *aux,
                       const ds4_gpu_tensor *x, const ds4_gpu_tensor *w, const ds4_gpu_tensor *v,
                       const ds4_gpu_tensor *map) {
-    if (!p || p->op > ERGO_ATTN || !out || !x || !p->rows || !p->dim ||
-        (p->op >= ERGO_PREP && (!p->cap || !p->head_dim || p->head_dim > 128 || !p->kv_heads || !p->heads ||
-                                p->heads % p->kv_heads)))
+    if (!p || p->op > ERGO_ROUTER || !out || !x || !p->rows || !p->dim ||
+        ((p->op == ERGO_PREP || p->op == ERGO_ATTN) &&
+         (!p->cap || !p->head_dim || p->head_dim > 128 || !p->kv_heads || !p->heads || p->heads % p->kv_heads)))
+        return 0;
+    if (p->op == ERGO_ROUTER &&
+        (!w || !p->used || p->used > p->dim || p->dim > 1024 ||
+         ds4_gpu_tensor_bytes(x) < (uint64_t)p->rows * p->dim * sizeof(float) ||
+         ds4_gpu_tensor_bytes(w) < (uint64_t)p->dim * sizeof(float) ||
+         ds4_gpu_tensor_bytes(out) < (uint64_t)p->rows * p->used * sizeof(ds4_ergo_choice)))
         return 0;
     /* Bind every argument even on validation-enabled Metal devices. Kernels
      * only dereference the buffers their operation uses. */
@@ -112,7 +120,8 @@ int ds4_gpu_ergo_rows(const ds4_ergo_args *p, ds4_gpu_tensor *out, ds4_gpu_tenso
         map = x;
 #ifdef __OBJC__
     @autoreleasepool {
-        id<MTLComputePipelineState> pipe = ds4_gpu_get_pipeline("kernel_ergo_rows");
+        const char *name = p->op == ERGO_ROUTER ? "kernel_ergo_router" : "kernel_ergo_rows";
+        id<MTLComputePipelineState> pipe = ds4_gpu_get_pipeline(name);
         int owned = 0;
         if (!pipe || pipe.threadExecutionWidth != 32)
             return 0;
@@ -123,7 +132,7 @@ int ds4_gpu_ergo_rows(const ds4_ergo_args *p, ds4_gpu_tensor *out, ds4_gpu_tenso
         [enc setComputePipelineState:pipe];
         [enc setBytes:p length:sizeof(*p) atIndex:0];
         const ds4_gpu_tensor *buffers[] = {out, aux, x, w, v, map};
-        for (NSUInteger i = 0; i < 6; i++) {
+        for (NSUInteger i = 0; i < (p->op == ERGO_ROUTER ? 4u : 6u); i++) {
             [enc setBuffer:ds4_gpu_tensor_buffer(buffers[i])
                     offset:ds4_gpu_tensor_offset(buffers[i])
                    atIndex:i + 1];
@@ -134,9 +143,12 @@ int ds4_gpu_ergo_rows(const ds4_ergo_args *p, ds4_gpu_tensor *out, ds4_gpu_tenso
         return ds4_gpu_finish_command_buffer(cb, owned, "Ergo layer rows");
     }
 #else
-    kernel_ergo_rows<<<((uint64_t)p->rows + 3) / 4, 128>>>(*p, (float *)out->ptr, (float *)aux->ptr,
-                                                           (const float *)x->ptr, (const float *)w->ptr,
-                                                           (const float *)v->ptr, (const int *)map->ptr);
+    unsigned blocks = (unsigned)(((uint64_t)p->rows + 3) / 4);
+    if (p->op == ERGO_ROUTER)
+        kernel_ergo_router<<<blocks, 128>>>(*p, (int *)out->ptr, (const float *)x->ptr, (const float *)w->ptr);
+    else
+        kernel_ergo_rows<<<blocks, 128>>>(*p, (float *)out->ptr, (float *)aux->ptr, (const float *)x->ptr,
+                                         (const float *)w->ptr, (const float *)v->ptr, (const int *)map->ptr);
 #ifdef __HIPCC__
     return hipGetLastError() == hipSuccess;
 #else

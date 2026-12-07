@@ -96,13 +96,60 @@ static int check(uint32_t type, unsigned R, unsigned B) {
     return ok;
 }
 
+static int check_router(unsigned n, unsigned k) {
+    enum { B = 5 };
+    float logits[B * n], bias[n];
+    ds4_ergo_choice got[B * k];
+    for (unsigned i = 0; i < n; i++) {
+        bias[i] = (i % 2) ? -0x1.2p-23f : 0;
+        for (unsigned r = 0; r < B; r++)
+            logits[r * n + i] = 4.f * ((i + 7 * r) % n) / n - 2.f;
+        logits[2 * n + i] = -12;
+        logits[3 * n + i] = 0;
+    }
+    /* GPU and CPU sigmoid can disagree on the order of this pair. */
+    logits[2 * n] = -0x1.cabd50p0f;
+    logits[2 * n + 1] = -0x1.cabd3cp0f;
+    logits[4 * n + 1] = NAN;
+    const ds4_ergo_args p = {.op = ERGO_ROUTER, .dim = n, .rows = B, .used = k};
+    ds4_gpu_tensor *x = ds4_gpu_tensor_alloc(sizeof(logits)), *b = ds4_gpu_tensor_alloc(sizeof(bias));
+    ds4_gpu_tensor *selected = ds4_gpu_tensor_alloc(sizeof(got));
+    int ok = x && b && selected && ds4_gpu_tensor_write(x, 0, logits, sizeof(logits)) &&
+             ds4_gpu_tensor_write(b, 0, bias, sizeof(bias)) &&
+             ds4_gpu_ergo_rows(&p, selected, NULL, x, b, NULL, NULL) &&
+             ds4_gpu_tensor_read(selected, 0, got, sizeof(got));
+    for (unsigned r = 0; r < 2 && ok; r++) {
+        float rank[n];
+        for (unsigned i = 0; i < n; i++)
+            rank[i] = 1.f / (1.f + expf(-logits[r * n + i])) + bias[i];
+        for (unsigned j = 0; j < k; j++) {
+            unsigned best = 0;
+            for (unsigned i = 1; i < n; i++)
+                if (rank[i] > rank[best])
+                    best = i;
+            rank[best] = -INFINITY;
+            if (got[r * k + j].expert != (int)best || got[r * k + j].logit != logits[r * n + best])
+                ok = 0;
+        }
+    }
+    for (unsigned r = 2; r < B && ok; r++)
+        ok = got[r * k].expert < 0;
+    printf("router top %u of %u: %s\n", k, n, ok ? "pass" : "FAIL");
+    ds4_gpu_tensor_free(selected);
+    ds4_gpu_tensor_free(b);
+    ds4_gpu_tensor_free(x);
+    return ok;
+}
+
 int main(void) {
     if (!ds4_gpu_init())
         return 1;
     int ok = check(30, 7, 3) && check(16, 7, 3) && check(10, 7, 3) && check(30, 64, 17) &&
-             check(16, 11, 7) && check(10, 11, 7) && check(16, 8, 16) && check(10, 8, 16) &&
+             check(16, 8, 4) && check(10, 8, 4) && check(16, 11, 7) && check(10, 11, 7) &&
+             check(16, 8, 16) && check(10, 8, 16) &&
              check(16, 11, 33) && check(10, 11, 33) && check(16, 64, 17) && check(10, 64, 17) &&
              check(16, 32, 13) && check(10, 32, 13) && check(16, 128, 33) && check(10, 128, 33);
+    ok = ok && check_router(256, 8) && check_router(273, 37) && check_router(5, 5) && check_router(2, 1);
     ds4_gpu_cleanup();
     return !ok;
 }
