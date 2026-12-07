@@ -1008,6 +1008,118 @@ __global__ void matrix_half_tile(float *out, const float *x, const char *w0, con
 #endif
 }
 
+/* Keep the packed Q4_K codes in the warp that consumes them. A 16x8
+ * instruction computes eight gate rows and the matching up rows, or 16
+ * down rows. Only the gathered activations use shared memory. */
+template<bool DOWN, unsigned NT>
+__global__ __launch_bounds__(256) void matrix_q4_register(float *out, const float *x,
+        const char *w0, const char *w1, const int *lists, const int *counts,
+        const unsigned *tiles, unsigned NE, unsigned cap) {
+#if __CUDA_ARCH__ >= 800
+    constexpr unsigned K = DOWN ? 512 : 2048, M = DOWN ? 2048 : 512;
+    constexpr unsigned NR = DOWN ? 128 : 64, cols = M/NR;
+    const unsigned tid = threadIdx.x, warp = tid/32, lane = tid%32;
+    const unsigned job = blockIdx.x/cols;
+    if (job >= tiles[NE]) return;
+    unsigned e = 0, end = NE;
+    while (e < end) {
+        const unsigned mid = (e+end)/2;
+        if (tiles[mid+1] <= job) e=mid+1; else end=mid;
+    }
+    const unsigned count = counts[e], t0 = (job-tiles[e])*NT;
+    const int *list = lists + (uint64_t)e*cap;
+    const unsigned r = blockIdx.x%cols*NR + warp*(NR/8) + lane/4;
+    constexpr unsigned rb = (K/256)*sizeof(cuda_block_q4_K);
+    const char *rows[2] = {w0 + ((uint64_t)e*M+r)*rb,
+        (DOWN ? w0 : w1) + ((uint64_t)e*M+r+(DOWN?8:0))*rb};
+    __shared__ __align__(32) __half act[NT][72];
+    float acc[NT/8][4] = {};
+    uint4 header[2];
+    // Each group of four lanes shares one weight row. Together they
+    // load 32 bytes and use both nibbles before moving to the next group.
+    unsigned codes[2][4], pairs[NT/16];
+    float4 vec[NT/16];
+    #pragma unroll
+    for (unsigned j = 0; j < NT/16; ++j) {
+        const unsigned item = t0+j*16+tid/16;
+        // Pad with a valid input row. Only real pairs are stored below.
+        pairs[j] = item<count ? list[item] : 0;
+    }
+    auto fetch = [&](unsigned k) {
+        #pragma unroll
+        for (unsigned i = 0; i < 2; ++i) {
+            const char *p = rows[i] + (k/256)*sizeof(cuda_block_q4_K);
+            if (!(k%256)) header[i] = *(const uint4 *)p;
+            #pragma unroll
+            for (unsigned j = 0; j < 4; ++j)
+                codes[i][j] = *(const uint16_t *)(p+16+(k%256/64)*32+j*8+lane%4*2);
+        }
+        #pragma unroll
+        for (unsigned j = 0; j < NT/16; ++j) {
+            const unsigned p = DOWN ? pairs[j] : pairs[j]/8;
+            vec[j] = *(const float4 *)(x+(uint64_t)p*K+k+tid%16*4);
+        }
+    };
+    fetch(0);
+    for (unsigned k = 0; k < K; k += 64) {
+        uint4 h[2]={header[0],header[1]};
+        unsigned q[2][4];
+        memcpy(q,codes,sizeof(q));
+        #pragma unroll
+        for (unsigned j = 0; j < NT/16; ++j) {
+            const float4 v=vec[j];
+            __half *p=&act[j*16+tid/16][tid%16*4];
+            *(__half2 *)p = __floats2half2_rn(v.x,v.y);
+            *(__half2 *)(p+2) = __floats2half2_rn(v.z,v.w);
+        }
+        __syncthreads();
+        if (k+64<K) fetch(k+64);
+        #pragma unroll
+        for (unsigned side=0;side<2;side++) {
+            const unsigned shift = ((k/32+side)%4)*8;
+            uint32_t av[2][4];
+            #pragma unroll
+            for (unsigned i = 0; i < 2; i++) {
+                const unsigned low = h[i].y>>shift, high = h[i].z>>shift, packed = h[i].w>>shift;
+                const unsigned sc = k%256<128 ? low&63 : (packed&15) | ((low>>6 & 3)<<4);
+                const unsigned mn = k%256<128 ? high&63 : (packed>>4&15) | ((high>>6 & 3)<<4);
+                const float scale = dev_f16_to_f32(h[i].x) * sc;
+                const float offset = dev_f16_to_f32(h[i].x>>16) * mn;
+                #pragma unroll
+                for (unsigned j=0;j<4;j++) {
+                    const unsigned bits = q[i][j]>>(side*4);
+                    __half2 v = __floats2half2_rn(scale*(bits&15)-offset,scale*((bits>>8)&15)-offset);
+                    memcpy(&av[j/2][(j%2)*2+i], &v, sizeof(v));
+                }
+            }
+            #pragma unroll
+            for (unsigned d=0;d<2;d++) {
+                #pragma unroll
+                for (unsigned j=0;j<NT/8;j++) {
+                    uint32_t bv[2];
+                    tt_ldmatrix_x2(bv, &act[j*8+lane%8][side*32+d*16+((lane%16)/8)*8]);
+                    tt_mma_m16n8k16_f16_f32(acc[j],av[d],bv);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (unsigned i=0;i<NT/8;i++) {
+        #pragma unroll
+        for (unsigned j=0;j<2;j++) {
+            const unsigned t=t0+i*8+lane%4*2+j;
+            if (t<count) {
+                float *o=out+(uint64_t)list[t]*M+r;
+                if (DOWN) { o[0]=acc[i][j]; o[8]=acc[i][j+2]; }
+                else o[0]=silu(acc[i][j])*acc[i][j+2];
+            }
+        }
+    }
+#endif
+}
+
+
 static int matrix_dispatch(float *out, const float *x, const char *w0, const char *w1,
         const int *lists, const int *counts, unsigned type, unsigned NE, unsigned T,
         unsigned NS, unsigned NO, unsigned K, unsigned M, unsigned cap, bool down) {
@@ -1025,9 +1137,25 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
             expert_tiles<<<1,1,0,cuda_decode_stream()>>>(tiles,counts,NE,nt);
             if (!launched()) return 0;
             /* Wider rows reuse activations; Q2_K down is faster at 64 rows. */
-            const unsigned nr = nt == 64 && type != 10 && type != 12 ? 128 : 64;
+            const bool reg = q4_35b && NO == 8 &&
+                !(((uintptr_t)x | (uintptr_t)w0 | (uintptr_t)w1) & 15) &&
+                (down ? K == 512 && M == 2048 : K == 2048 && M == 512);
+            const unsigned nr = reg ? (down ? 128 : 64) :
+                nt == 64 && type != 10 && type != 12 ? 128 : 64;
             const uint64_t blocks = (((uint64_t)T*NS+nt-1)/nt+NE)*((M+nr-1)/nr);
             if (blocks > INT_MAX) return 0;
+            if (reg) {
+#define QWEN_Q4(DOWN, NT) matrix_q4_register<DOWN,NT><<<blocks,256,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,tiles,NE,cap)
+                if (down) {
+                    if (nt == 64) QWEN_Q4(true,64);
+                    else QWEN_Q4(true,32);
+                } else {
+                    if (nt == 64) QWEN_Q4(false,64);
+                    else QWEN_Q4(false,32);
+                }
+#undef QWEN_Q4
+                return launched();
+            }
 #define QWEN_HALF(TYPE, DOWN) \
             if (TYPE == 12 && nt == 96) matrix_half_tile<12,DOWN,96><<<blocks,256,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
             else if (nt == 64) matrix_half_tile<TYPE,DOWN,64,(TYPE == 10 || TYPE == 12 ? 64 : 128)><<<blocks,256,0,cuda_decode_stream()>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
