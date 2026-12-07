@@ -1656,6 +1656,7 @@ ds4-kernel-qwen-production: tests/test_qwen4_rocm_production.o ds4_rocm.o ds4_ro
 .PHONY: test-qwen4-rocm-production
 test-qwen4-rocm-production: ds4-kernel-qwen-production
 	@for quant in Q2 Q4; do for rows in 33 2049 8193; do ./ds4-kernel-qwen-production $$quant $$rows || exit 1; done; done
+	@for rows in 33 769 2049 8193; do ./ds4-kernel-qwen-production Q4-35B $$rows || exit 1; done
 
 # Build Qwen model-backed QA with the same HIP objects as the frontends.
 .PHONY: qwen4-rocm-qa-build
