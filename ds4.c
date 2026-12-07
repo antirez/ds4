@@ -60081,13 +60081,14 @@ static bool qwen4_ngram_row(const ds4_model *m, uint32_t row, float *out) {
     return true;
 }
 
+enum { QWEN4_NGRAM_READERS = 64 };
 typedef struct { uint32_t row, output; } qwen4_ngram_request;
 typedef struct {
     const ds4_model *model;
     qwen4_ngram_request *request;
     float *out;
     size_t count, readers;
-    int error[16];
+    int error[QWEN4_NGRAM_READERS];
 } qwen4_ngram_batch;
 
 static int qwen4_ngram_order(const void *a, const void *b) {
@@ -60112,12 +60113,17 @@ static void qwen4_ngram_part(void *context, size_t part) {
     }
 }
 
-#ifndef __APPLE__
 typedef struct {
     qwen4_ngram_batch *batch;
     size_t part;
 } qwen4_ngram_reader;
 
+#ifdef __APPLE__
+static void qwen4_ngram_async(void *context) {
+    qwen4_ngram_reader *reader = context;
+    qwen4_ngram_part(reader->batch, reader->part);
+}
+#else
 static void *qwen4_ngram_thread(void *context) {
     qwen4_ngram_reader *reader = context;
     qwen4_ngram_part(reader->batch,reader->part);
@@ -60150,20 +60156,37 @@ static bool qwen4_ngram_read(const ds4_model *m, const uint32_t *rows, size_t co
         return true;
     }
 #endif
-    enum { MAX_ROWS = 4096 };
-    qwen4_ngram_request *request = malloc(MAX_ROWS * sizeof(*request));
+    /* At most 1 MiB of requests, enough for all 16 heads of an 8K prompt. */
+    const size_t limit = 8192u * 16u;
+    const size_t max_rows = count < limit ? count : limit;
+    qwen4_ngram_request *request = malloc(max_rows * sizeof(*request));
     if (!request) return false;
     bool ok = true;
-    for (size_t off = 0; ok && off < count; off += MAX_ROWS) {
-        size_t n = count-off < MAX_ROWS ? count-off : MAX_ROWS;
+    for (size_t off = 0; ok && off < count; off += max_rows) {
+        size_t n = count-off < max_rows ? count-off : max_rows;
         for (size_t i = 0; i < n; i++) request[i] = (qwen4_ngram_request){rows[off+i], (uint32_t)i};
         qsort(request, n, sizeof(*request), qwen4_ngram_order);
         qwen4_ngram_batch batch = {.model = m, .request = request, .count = n,
             .out = out + off * m->ngram_tensor->dim[0], .readers = 16};
 #ifdef __APPLE__
-        batch.readers = n < 16 ? n : 16;
-        dispatch_apply_f(batch.readers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
-                         &batch, qwen4_ngram_part);
+        dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        if (n < 2048) {
+            batch.readers = n < 16 ? n : 16;
+            dispatch_apply_f(batch.readers, queue, &batch, qwen4_ngram_part);
+        } else {
+            /* Uncached pread calls block. Let GCD run more reads than there
+             * are CPU cores, while keeping the number in flight bounded. */
+            qwen4_ngram_reader readers[QWEN4_NGRAM_READERS];
+            batch.readers = sizeof(readers) / sizeof(*readers);
+            dispatch_group_t group = dispatch_group_create();
+            for (size_t part = 1; part < batch.readers; part++) {
+                readers[part] = (qwen4_ngram_reader){&batch, part};
+                dispatch_group_async_f(group, queue, &readers[part], qwen4_ngram_async);
+            }
+            qwen4_ngram_part(&batch, 0);
+            dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+            dispatch_release(group);
+        }
 #else
         pthread_t threads[15];
         qwen4_ngram_reader readers[15];
@@ -61565,23 +61588,50 @@ typedef struct {
     double read_sec;
 } qwen4_ple_prefetch;
 
+/* Sort reads across the prompt chunk so more repeated n-grams can
+ * share a single disk read. Keep short runs and resident rows on the
+ * stack. A prefetch worker advances its private history without a graph.
+ * When rows are already staged we only advance the live history. */
+static bool qwen4_ple_gather(const ds4_model *m, const int *tokens, uint32_t T,
+                            int *prev, float *rows, ds4_qwen4_gpu_graph *g) {
+    uint32_t small[256 * DS4_MAX_PLE_HEADS];
+    uint32_t chunk = T < 8192 ? T : 8192;
+    uint32_t *ids = NULL;
+    if (chunk > 256 && rows && !m->ngram_memory)
+        ids = malloc((size_t)chunk * DS4_N_PLE_HEADS * sizeof(*ids));
+    if (!ids) { ids = small; chunk = 256; }
+    bool ok = true;
+    for (uint32_t start = 0; start < T; start += chunk) {
+        const uint32_t n = T - start < chunk ? T - start : chunk;
+        for (uint32_t i = 0; i < n; i++) {
+            const uint32_t t = start + i;
+            qwen4_ple_step(tokens[t], prev, ids + i * DS4_N_PLE_HEADS);
+            if (t == 0 && g && g->snap_after_first) {
+                memcpy(g->snap_ple_prev, prev, sizeof(g->snap_ple_prev));
+                g->snap_pos = g->pos + 1u;
+            }
+            if (t == 1 && g && g->snap_after_second) {
+                memcpy(g->snap2_ple_prev, prev, sizeof(g->snap2_ple_prev));
+                g->snap2_pos = g->pos + 2u;
+            }
+        }
+        if (rows && !qwen4_ngram_read(m, ids, n * DS4_N_PLE_HEADS,
+                                      rows + (uint64_t)start * DS4_N_EMBD)) {
+            ok = false;
+            break;
+        }
+    }
+    const int error = errno;
+    if (ids != small) free(ids);
+    if (!ok) errno = error;
+    return ok;
+}
+
 static void *qwen4_ple_prefetch_run(void *context) {
     qwen4_ple_prefetch *p = context;
     const double started = now_sec();
-    uint32_t ids[256 * DS4_MAX_PLE_HEADS];
-    for (uint32_t t = 0; t < p->count; t++) {
-        qwen4_ple_step(p->tokens[t], p->ple_prev, ids + (t % 256u) * DS4_N_PLE_HEADS);
-        if (t % 256u == 255u || t + 1u == p->count) {
-            const uint32_t start = t / 256u * 256u;
-            if (!qwen4_ngram_read(p->model, ids, (t - start + 1u) * DS4_N_PLE_HEADS,
-                                  p->rows + (uint64_t)start * DS4_N_EMBD)) {
-                p->error = errno;
-                p->read_sec = now_sec() - started;
-                return NULL;
-            }
-        }
-    }
-    p->ok = true;
+    p->ok = qwen4_ple_gather(p->model, p->tokens, p->count, p->ple_prev, p->rows, NULL);
+    if (!p->ok) p->error = errno;
     p->read_sec = now_sec() - started;
     return NULL;
 }
@@ -61660,25 +61710,9 @@ static bool qwen4_graph_stage_ple(ds4_qwen4_gpu_graph *g, const ds4_model *m, co
                                   uint32_t T, const float *prefetched_ple) {
     const uint32_t E = DS4_N_EMBD;
     float *row = g->host_row;
-    uint32_t ids[256 * DS4_MAX_PLE_HEADS];
-    for (uint32_t t = 0; t < T; t++) {
-        qwen4_ple_step(tokens[t], g->ple_prev, ids + (t % 256u) * DS4_N_PLE_HEADS);
-        if (t == 0 && g->snap_after_first) {
-            memcpy(g->snap_ple_prev, g->ple_prev, sizeof(g->snap_ple_prev));
-            g->snap_pos = g->pos + 1u;
-        }
-        if (t == 1u && g->snap_after_second) {
-            memcpy(g->snap2_ple_prev, g->ple_prev, sizeof(g->snap2_ple_prev));
-            g->snap2_pos = g->pos + 2u;
-        }
-        if (!prefetched_ple && (t % 256u == 255u || t + 1 == T)) {
-            const uint32_t start = t / 256u * 256u;
-            if (!qwen4_ngram_read(m, ids, (t-start+1u) * DS4_N_PLE_HEADS,
-                                  row + (uint64_t)start * E)) {
-                fprintf(stderr, "ds4: n-gram read failed: %s\n", strerror(errno));
-                return false;
-            }
-        }
+    if (!qwen4_ple_gather(m, tokens, T, g->ple_prev, prefetched_ple ? NULL : row, g)) {
+        fprintf(stderr, "ds4: n-gram read failed: %s\n", strerror(errno));
+        return false;
     }
     return ds4_gpu_tensor_write(g->ple_emb, 0, prefetched_ple ? prefetched_ple : row,
                                 (uint64_t)T * E * sizeof(float)) != 0;
