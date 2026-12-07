@@ -1130,18 +1130,18 @@ __global__ void matvec_rows(float *out, const char *w, const float *x,
 }
 
 /* These are the input widths of the 35B attention, DeltaNet, output and
- * residual projections. Unrolling advances four aligned loads at a time
- * while retaining the per-lane accumulation and wave reduction of dot(). */
+ * residual projections. One wave per block distributes
+ * narrow matrices across more compute units. Keep eight loads in flight
+ * for each decode or verification row without changing the dot order. */
 template<unsigned K, unsigned T>
-__global__ __launch_bounds__(128) void matvec_bf16(float *out, const char *w,
+__global__ __launch_bounds__(32) void matvec_bf16(float *out, const char *w,
         const float *x, unsigned M) {
-    const unsigned row = blockIdx.x * 4 + threadIdx.x / 32;
-    if (row >= M) return;
+    const unsigned row = blockIdx.x;
     const char *weights = w + (uint64_t)row * K * 2;
     /* Reuse each weight across the verification rows. */
     float a[T] = {};
-    #pragma unroll 4
-    for (unsigned i = (threadIdx.x & 31) * 4; i < K; i += 128) {
+    #pragma clang loop unroll_count(T == 3 ? 4 : 8)
+    for (unsigned i = threadIdx.x * 4; i < K; i += 128) {
         const float4 b = value4<30>(weights, i, NULL, NULL);
         #pragma unroll
         for (unsigned t = 0; t < T; ++t) {
@@ -1152,7 +1152,7 @@ __global__ __launch_bounds__(128) void matvec_bf16(float *out, const char *w,
     #pragma unroll
     for (unsigned t = 0; t < T; ++t) {
         const float v = sum(a[t]);
-        if (!(threadIdx.x & 31)) out[(uint64_t)t * M + row] = v;
+        if (!threadIdx.x) out[(uint64_t)t * M + row] = v;
     }
 }
 
@@ -1213,9 +1213,9 @@ static int matvec_dispatch(float *out, const char *w, const float *x,
     if (!stride) return 0;
     if (type == 30 && T <= 3 && !((uintptr_t)x & 15) && !((uintptr_t)w & 7)) {
 #define QWEN_BF16_WIDTH(N) case N: \
-        if (T == 1) matvec_bf16<N,1><<<(M+3)/4,128>>>(out, w, x, M); \
-        else if (T == 2) matvec_bf16<N,2><<<(M+3)/4,128>>>(out, w, x, M); \
-        else matvec_bf16<N,3><<<(M+3)/4,128>>>(out, w, x, M); \
+        if (T == 1) matvec_bf16<N,1><<<M,32>>>(out, w, x, M); \
+        else if (T == 2) matvec_bf16<N,2><<<M,32>>>(out, w, x, M); \
+        else matvec_bf16<N,3><<<M,32>>>(out, w, x, M); \
         return launched()
         switch (K) {
         QWEN_BF16_WIDTH(2048);
