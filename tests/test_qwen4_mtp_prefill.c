@@ -1083,11 +1083,23 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < n; i++) free_frontier(frames + i);
     puts("PASS cache-only prefix against full MTP: chunk lookahead and final retained row");
 
+    /* The next answer must not inherit the previous draft policy, whether
+     * the previous answer was highly predictable or rejected extra drafts. */
+    for (unsigned i = 0; i < 8; i++) qwen4_spec_note_first_draft(live, true);
+    need(qwen4_spec_depth(live) == 3, "predictable answer enables a second draft");
+    need(ds4_session_sync(live, &prefix, error, sizeof(error)) == 0 &&
+         qwen4_spec_depth(live) == 3, "identical prefix keeps active depth");
+    live->qwen4_reject2_streak = 2;
+
     /* Force the deferred row to use a real next input, not a guessed argmax. */
     prompt.v[TEST_PREFIX] = (ds4_session_argmax(reference) + 1) % (int)DS4_N_VOCAB;
     prefix.len = TEST_APPEND;
     n = reference_sync(reference, &prefix, TEST_PREFIX, frames);
     checked_sync(live, &prefix, frames, n);
+    need(!live->qwen4_depth3_engaged && !live->qwen4_depth_window &&
+         !live->qwen4_depth_cycles && !live->qwen4_depth_accepted &&
+         !live->qwen4_reject2_streak && qwen4_spec_depth(live) == 2,
+         "appended prompt starts a fresh draft policy");
     ds4_session_snapshot snapshot = {0};
     need(ds4_session_save_snapshot(live, &snapshot, error, sizeof(error)) == 0, "save prepared prefix");
     /* Load into a graph containing unrelated nextn rows and a different tail. */

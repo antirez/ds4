@@ -79363,6 +79363,15 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
                 return 1;
             }
         }
+        if (start < prompt->len) {
+            /* New prompt tokens start a new answer. Do not let the previous
+             * answer's acceptance window decide its initial draft depth. */
+            s->qwen4_depth_window = 0u;
+            s->qwen4_depth_cycles = 0u;
+            s->qwen4_depth_accepted = 0u;
+            s->qwen4_reject2_streak = 0u;
+            s->qwen4_depth3_engaged = false;
+        }
         s->qwen4_graph.vis_spans = s->sync_images;
         s->qwen4_graph.vis_span_count = s->sync_image_count;
         /* A one-token prefill tail is still a prompt row. Speculative verify
