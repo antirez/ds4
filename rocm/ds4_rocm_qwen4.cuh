@@ -898,6 +898,108 @@ __global__ void matrix_half_tile_prefetch(float *out, const float *x, const char
     }
 }
 
+/* Each wave holds one tile of Q4_K weights in registers. Two half waves
+ * read complementary halves of each 32-byte code group. A gate row and
+ * its matching up row occupy the same matrix fragment. */
+template<bool DOWN, unsigned NT>
+__global__ __launch_bounds__(256) void matrix_q4_register(float *out, const float *x,
+        const char *w0, const char *w1, const int *lists, const int *counts,
+        const unsigned *tiles, unsigned NE, unsigned cap) {
+    static_assert(NT == 16 || NT == 32 || NT == 64, "Q4_K token tile");
+    constexpr unsigned K = DOWN ? 512 : 2048, M = DOWN ? 2048 : 512;
+    constexpr unsigned NR = DOWN ? 128 : 64, cols = M / NR, nvec = NT / 16;
+    const unsigned tid = threadIdx.x, wave = tid / 32, lane = tid % 32, l = lane % 16;
+    const unsigned job = blockIdx.x / cols;
+    if (job >= tiles[NE]) return;
+    unsigned e = 0, end = NE;
+    while (e < end) {
+        const unsigned mid = (e+end)/2;
+        if (tiles[mid+1] <= job) e=mid+1; else end=mid;
+    }
+    const unsigned count = counts[e], t0 = (job - tiles[e])*NT;
+    const int *list = lists + (uint64_t)e * cap;
+    const unsigned r = blockIdx.x%cols*NR + wave*(NR/8) + (DOWN ? l : l%8);
+    const char *row = (!DOWN && l >= 8 ? w1 : w0) +
+        ((uint64_t)e*M+r)*(K/256*sizeof(cuda_block_q4_K));
+    __shared__ _Float16 b[NT][72];
+    float8 acc[nvec] = {};
+    typedef unsigned uintx4 __attribute__((ext_vector_type(4)));
+    uintx4 header, codes;
+    half4 act[nvec];
+    auto fetch = [&](unsigned k) {
+        const char *block = row + (k/256)*sizeof(cuda_block_q4_K);
+        if (!(k % 256)) __builtin_memcpy(&header, block, 16);
+        __builtin_memcpy(&codes, block + 16 + (k%256/64)*32 + lane/16*16, 16);
+        #pragma unroll
+        for (unsigned i = 0; i < nvec; ++i)
+            act[i] = gather_half4<DOWN>(x, list, t0 + tid/16 + i*16, count, 8, 8, K, k + tid%16*4);
+    };
+    fetch(0);
+    for (unsigned k = 0; k < K; k += 64) {
+        const uintx4 h = header, q = codes;
+        #pragma unroll
+        for (unsigned i = 0; i < nvec; ++i)
+            *(half4 *)&b[tid/16 + i*16][tid%16*4] = act[i];
+        __syncthreads();
+        if (k + 64 < K) fetch(k + 64);
+        // WMMA requires the same 16 elements in both halves of a wave.
+        // Shuffle the packed bytes before widening them to half.
+        uintx4 other;
+        #pragma unroll
+        for (unsigned i = 0; i < 4; ++i) other[i] = __shfl_xor(q[i], 16, 32);
+        #pragma unroll
+        for (unsigned half = 0; half < 2; ++half) {
+            // The last four scales and minima share their high bits with
+            // the first four bytes of each scale and minimum field.
+            const unsigned shift = ((k/32 + half)%4)*8;
+            const unsigned low = h[1] >> shift, high = h[2] >> shift, packed = h[3] >> shift;
+            const unsigned sc = k%256 < 128 ? low&63 : (packed&15) | ((low>>6 & 3)<<4);
+            const unsigned mn = k%256 < 128 ? high&63 : (packed>>4&15) | ((high>>6 & 3)<<4);
+            const float scale = qwen_f16_to_f32(h[0]) * sc;
+            const float offset = qwen_f16_to_f32(h[0] >> 16) * mn;
+            #pragma unroll
+            for (unsigned side = 0; side < 2; ++side) {
+                half16 av;
+                const uintx4 v = lane/16 == side ? q : other;
+                #pragma unroll
+                for (unsigned i = 0; i < 16; ++i)
+                    av[i] = (_Float16)(scale*((v[i/4]>>(8*(i%4)+4*half))&15)-offset);
+                #pragma unroll
+                for (unsigned i = 0; i < nvec; ++i) {
+                    half16 bv;
+                    __builtin_memcpy(&bv, b[i*16+l] + 32*half + side*16, sizeof(bv));
+                    acc[i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(bv, av, acc[i]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (unsigned i = 0; i < nvec; ++i) {
+        #pragma unroll
+        for (unsigned j = 0; j < 8; ++j) {
+            const unsigned t = t0 + 16*i + 2*j + lane/16;
+            const float a = acc[i][j];
+            const float u = DOWN ? 0.0f : __shfl_xor(a, 8, 32);
+            if ((DOWN || l < 8) && t < count) {
+                float v = a;
+                if (!DOWN && NT == 16) {
+                    // In the small tile the original gate multiplies by up
+                    // before applying the sigmoid denominator. Keep this
+                    // order even when the compiler reassociates products.
+                    const float e = expf(-fabsf(a)), d = 1.0f + e;
+                    const float gu = __fmul_rn(a, u);
+                    v = a >= 0 ? gu / d : __fmul_rn(gu, e) / d;
+                } else if (!DOWN) {
+                    v = silu(a)*u;
+                }
+                out[(uint64_t)list[t]*M+r] = v;
+            }
+        }
+    }
+}
+
+
 static int matrix_dispatch(float *out, const float *x, const char *w0, const char *w1,
         const int *lists, const int *counts, unsigned type, unsigned NE, unsigned T,
         unsigned NS, unsigned NO, unsigned K, unsigned M, unsigned cap, bool down) {
@@ -907,12 +1009,14 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
             // Keep bulk Q2 prefetch and wide down tiles; group the remaining
             // matrix work by actual expert occupancy instead of padding every
             // expert to the same tile width.
+            const bool reg = type == 12 && NE == 256 && NS == 8 && NO == 8 && !((uintptr_t)x & 15) &&
+                (down ? K == 512 && M == 2048 : K == 2048 && M == 512);
             const bool grouped = T > 256 &&
                 (T < 2048 || (type == 12 && !down && T < 7168));
-            const unsigned passes = grouped ? (down ? 3 : 4) : 1;
+            const unsigned passes = grouped ? (down || reg ? 3 : 4) : 1;
             for (unsigned pass = 0; pass < passes; pass++) {
                 const unsigned nt = grouped ? 16u << pass :
-                    T >= 2048 ? (down ? 64 : 128) : T <= 256 ? 16 : 32;
+                    T >= 2048 ? (down || reg ? 64 : 128) : T <= 256 ? 16 : 32;
                 const unsigned lo = !grouped || pass == 0 ? 0 :
                     pass == 1 ? 16 : pass == 2 ? 64 : 128;
                 const unsigned hi = !grouped || pass + 1 == passes ? UINT_MAX :
@@ -923,11 +1027,26 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
                 else expert_tiles<<<1,1,0,0>>>(tiles,counts,NE,nt);
                 if (!launched()) return 0;
                 /* Wider rows reuse activations; keep Q2_K down at the smaller row tile. */
-                const unsigned nr = down && nt == 64 && type != 10 && type != 16 ? 128 : 64;
+                const unsigned nr = down && (reg || nt == 64) && type != 10 && type != 16 ? 128 : 64;
                 const uint64_t jobs = std::min(((uint64_t)T*NS+nt-1)/nt+NE,
                     (uint64_t)NE * (((uint64_t)hi+nt-1)/nt));
                 const uint64_t blocks = jobs*((M+nr-1)/nr);
                 if (blocks > INT_MAX) return 0;
+                if (reg) {
+#define QWEN_Q4(DOWN, NT) matrix_q4_register<DOWN,NT><<<blocks,256,0,0>>>(out,x,w0,w1,lists,counts,tiles,NE,cap)
+                    if (down) {
+                        if (nt == 64) QWEN_Q4(true,64);
+                        else if (nt == 32) QWEN_Q4(true,32);
+                        else QWEN_Q4(true,16);
+                    } else {
+                        if (nt == 64) QWEN_Q4(false,64);
+                        else if (nt == 32) QWEN_Q4(false,32);
+                        else QWEN_Q4(false,16);
+                    }
+#undef QWEN_Q4
+                    if (!launched()) return 0;
+                    continue;
+                }
 #define QWEN_HALF(TYPE, DOWN) \
                 if (nt == 128 && (TYPE == 16 || TYPE == 12) && !DOWN && !(K%64)) matrix_half_tile_prefetch<TYPE,DOWN,128,64><<<blocks,256,0,0>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
                 else if (nt == 128) matrix_half_tile<TYPE,DOWN,128,64><<<blocks,256,0,0>>>(out,x,w0,w1,lists,counts,tiles,NE,NS,NO,K,M,cap,rb); \
