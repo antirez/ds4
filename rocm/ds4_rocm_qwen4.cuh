@@ -1337,40 +1337,42 @@ static int dense_half_product(float *out, const __half *w, const __half *x,
  * Fetch the next 64 columns into registers while computing this tile.
  * Putting the weights on the right makes output stores contiguous.
  * The two BF16 parts still accumulate separately in the same order. */
-template<unsigned F>
+template<unsigned F, bool Full = false>
 __global__ __launch_bounds__(256) void dense_bf16_wmma(float *out, const float *x,
         const __bf16 *w, unsigned T, unsigned K, unsigned M) {
     using bfloat16x16 = __bf16 __attribute__((ext_vector_type(16)));
+    using bfloat16x8 = __bf16 __attribute__((ext_vector_type(8)));
     using bfloat16x4 = __bf16 __attribute__((ext_vector_type(4)));
     using float32x4 = float __attribute__((ext_vector_type(4)));
     const unsigned tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
     constexpr unsigned rows = 64 * F, tokens = 32 * F, depth = 64;
-    const unsigned r0 = blockIdx.x * rows, t0 = blockIdx.y * tokens;
+    const unsigned r0 = (blockIdx.x + blockIdx.z * gridDim.x) * rows;
+    const unsigned t0 = blockIdx.y * tokens;
     const unsigned wr = (wave % 4) * 16 * F, wt = (wave / 4) * 16 * F;
     __shared__ __bf16 a[rows][depth+8], hi[tokens][depth+8], lo[tokens][depth+8];
     float8 major[F][F] = {}, minor[F][F] = {};
-    constexpr unsigned na = rows * depth / 1024, nb = tokens * depth / 1024;
-    bfloat16x4 aw[na];
+    constexpr unsigned na = rows * depth / 2048, nb = tokens * depth / 1024;
+    bfloat16x8 aw[na];
     float32x4 bx[nb];
     auto fetch = [&](unsigned k0) {
         #pragma unroll
         for (unsigned i = 0; i < na; ++i) {
-            const unsigned idx = tid * 4 + i * 1024, r = r0 + idx / depth;
+            const unsigned idx = tid * 8 + i * 2048, r = r0 + idx / depth;
             aw[i] = {};
-            if (r < M) __builtin_memcpy(&aw[i], w + (uint64_t)r*K + k0 + idx%depth, sizeof(aw[i]));
+            if (Full || r < M) __builtin_memcpy(&aw[i], w + (uint64_t)r*K + k0 + idx%depth, sizeof(aw[i]));
         }
         #pragma unroll
         for (unsigned i = 0; i < nb; ++i) {
             const unsigned idx = tid * 4 + i * 1024, t = t0 + idx / depth;
             bx[i] = {};
-            if (t < T) __builtin_memcpy(&bx[i], x + (uint64_t)t*K + k0 + idx%depth, sizeof(bx[i]));
+            if (Full || t < T) __builtin_memcpy(&bx[i], x + (uint64_t)t*K + k0 + idx%depth, sizeof(bx[i]));
         }
     };
     fetch(0);
     for (unsigned k0 = 0; k0 < K; k0 += depth) {
         #pragma unroll
         for (unsigned i = 0; i < na; ++i) {
-            const unsigned idx = tid * 4 + i * 1024;
+            const unsigned idx = tid * 8 + i * 2048;
             __builtin_memcpy(&a[idx/depth][idx%depth], &aw[i], sizeof(aw[i]));
         }
         #pragma unroll
@@ -1380,8 +1382,9 @@ __global__ __launch_bounds__(256) void dense_bf16_wmma(float *out, const float *
             bfloat16x4 high, low;
             #pragma unroll
             for (unsigned j = 0; j < 4; j++) {
-                const float h = __uint_as_float(__float_as_uint(v[j]) & 0xffff0000u);
-                high[j] = (__bf16)h;
+                const unsigned bits = __float_as_uint(v[j]);
+                const float h = __uint_as_float(bits & 0xffff0000u);
+                high[j] = __builtin_bit_cast(__bf16, (uint16_t)(bits >> 16));
                 low[j] = (__bf16)(v[j] - h);
             }
             __builtin_memcpy(&hi[t][k], &high, sizeof(high));
@@ -1418,7 +1421,7 @@ __global__ __launch_bounds__(256) void dense_bf16_wmma(float *out, const float *
             #pragma unroll
             for (unsigned l = 0; l < 8; l++) {
                 const unsigned t = t0 + wt + j*16 + l*2 + lane/16;
-                if (t<T && r<M) out[(uint64_t)t*M+r] = major[i][j][l] + minor[i][j][l];
+                if (Full || (t < T && r < M)) out[(uint64_t)t*M+r] = major[i][j][l] + minor[i][j][l];
             }
         }
     }
@@ -2195,7 +2198,13 @@ extern "C" int ds4_gpu_qwen4_dense_mm_tensor(ds4_gpu_tensor *out, const ds4_gpu_
     const uint64_t bf16_tiles = ((uint64_t)M + 63) / 64 * (((uint64_t)T + 63) / 64);
     if (type == 30 && T >= 32 && M >= 32 && bf16_tiles >= 8 && !(K % 64) &&
         ds4_rocm_is_gfx1151() && !g_quality_mode) {
-        if (T >= 64 && M >= 128 && bf16_tiles >= 128) {
+        if (!(T % 64) && !(M % 128) && bf16_tiles >= 128) {
+            /* Sweep the tokens before moving to the next 2048 output
+             * rows of a wide projection, while the weights are hot. */
+            const unsigned groups = M > 4096 && !(M % 2048) ? M / 2048 : 1;
+            dense_bf16_wmma<2,true><<<dim3(M/128/groups, T/64, groups),256,0,0>>>(
+                (float *)out->ptr, (const float *)x->ptr, (const __bf16 *)w, T, K, M);
+        } else if (T >= 64 && M >= 128 && bf16_tiles >= 128) {
             dense_bf16_wmma<2><<<dim3((M+127)/128, (T+63)/64),256,0,0>>>(
                 (float *)out->ptr, (const float *)x->ptr, (const __bf16 *)w, T, K, M);
         } else {

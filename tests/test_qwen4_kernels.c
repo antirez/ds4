@@ -4852,6 +4852,7 @@ int main(void) {
     test_dense_mm(&arena, 256, 2048, 65, 30u);
     test_dense_mm(&arena, 256, 1024, 145, 30u);
 #endif
+    test_dense_mm(&arena, 64, 8192, 128, 30u); /* four groups of full ROCm tiles */
     test_dense_mm(&arena, 128, 961, 449, 30u); /* partial row and token tiles on the large ROCm path */
 #ifndef __APPLE__
     for (uint32_t t = 1; t <= 8; t *= 2) test_dense_mm(&arena, 2048, 41, t, 30u);
