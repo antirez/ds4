@@ -994,21 +994,28 @@ __global__ void matvec_rows(float *out, const char *w, const float *x,
 /* These are the input widths of the 35B attention, DeltaNet, output and
  * residual projections. Unrolling advances four aligned loads at a time
  * while retaining the per-lane accumulation and wave reduction of dot(). */
-template<unsigned K>
+template<unsigned K, unsigned T>
 __global__ __launch_bounds__(128) void matvec_bf16(float *out, const char *w,
         const float *x, unsigned M) {
     const unsigned row = blockIdx.x * 4 + threadIdx.x / 32;
     if (row >= M) return;
     const char *weights = w + (uint64_t)row * K * 2;
-    float a = 0;
+    /* Reuse each weight across the verification rows. */
+    float a[T] = {};
     #pragma unroll 4
     for (unsigned i = (threadIdx.x & 31) * 4; i < K; i += 128) {
-        const float4 v = *(const float4 *)(x + i);
         const float4 b = value4<30>(weights, i, NULL, NULL);
-        a += b.x*v.x; a += b.y*v.y; a += b.z*v.z; a += b.w*v.w;
+        #pragma unroll
+        for (unsigned t = 0; t < T; ++t) {
+            const float4 v = *(const float4 *)(x + t * K + i);
+            a[t] += b.x*v.x; a[t] += b.y*v.y; a[t] += b.z*v.z; a[t] += b.w*v.w;
+        }
     }
-    a = sum(a);
-    if (!(threadIdx.x & 31)) out[row] = a;
+    #pragma unroll
+    for (unsigned t = 0; t < T; ++t) {
+        const float v = sum(a[t]);
+        if (!(threadIdx.x & 31)) out[(uint64_t)t * M + row] = v;
+    }
 }
 
 template<unsigned ROWS>
@@ -1045,12 +1052,18 @@ static int matvec_dispatch(float *out, const char *w, const float *x,
     const dim3 grid((M + 3) / 4, T);
     const uint64_t stride = row_bytes(type, K);
     if (!stride) return 0;
-    if (type == 30 && T == 1 && !((uintptr_t)x & 15) && !((uintptr_t)w & 7)) {
+    if (type == 30 && T <= 3 && !((uintptr_t)x & 15) && !((uintptr_t)w & 7)) {
+#define QWEN_BF16_WIDTH(N) case N: \
+        if (T == 1) matvec_bf16<N,1><<<(M+3)/4,128>>>(out, w, x, M); \
+        else if (T == 2) matvec_bf16<N,2><<<(M+3)/4,128>>>(out, w, x, M); \
+        else matvec_bf16<N,3><<<(M+3)/4,128>>>(out, w, x, M); \
+        return launched()
         switch (K) {
-        case 2048: matvec_bf16<2048><<<grid,128>>>(out,w,x,M); return launched();
-        case 4096: matvec_bf16<4096><<<grid,128>>>(out,w,x,M); return launched();
-        case 8192: matvec_bf16<8192><<<grid,128>>>(out,w,x,M); return launched();
+        QWEN_BF16_WIDTH(2048);
+        QWEN_BF16_WIDTH(4096);
+        QWEN_BF16_WIDTH(8192);
         }
+#undef QWEN_BF16_WIDTH
     }
     if (type == 8 && T <= 8 && !((uintptr_t)x&15)) {
 #define QWEN_Q8_ROWS(N) matvec_q8<N><<<(M+3)/4,128,0,0>>>(out,w,x,T,K,M,stride)
