@@ -3568,7 +3568,9 @@ static void test_gdn_prefill_dispatch(uint32_t Hv, uint32_t boundary) {
                    ds4_gpu_tensor_fill_f32(gb, 0.25f, (uint64_t)T * Hv), "GDN prefill gates");
         free(qkv);
         float *ref_out = NULL, *ref_state = NULL, *ref_snap = NULL;
-        for (uint32_t mode = 0; mode < 2u; mode++) {
+        /* Also exercise the full prefill path with no snapshot request. */
+        const unsigned modes = boundary == 64u ? 3u : 2u;
+        for (uint32_t mode = 0; mode < modes; mode++) {
             require_ok(ds4_gpu_tensor_write(gs, 0, initial, S * sizeof(float)), "GDN prefill reset");
             const uint32_t chunk = mode == 0u ? T - 2u : T;
             for (uint32_t pos = 0; pos < T; pos += chunk) {
@@ -3579,17 +3581,17 @@ static void test_gdn_prefill_dispatch(uint32_t Hv, uint32_t boundary) {
                 ds4_gpu_tensor *o = ds4_gpu_tensor_view(go, pos * V * sizeof(float), n * V * sizeof(float));
                 require_ok(q && a && b && o, "GDN prefill views");
                 require_ok(ds4_gpu_qwen4_gdn_scan_tensor(o, gs, q, a, b, n, Hk, Hv, D,
-                                                       pos == 0u ? gsnap : NULL, 0u, NULL, 0u), "GDN prefill scan");
+                                                       mode != 2u && pos == 0u ? gsnap : NULL, 0u, NULL, 0u), "GDN prefill scan");
                 ds4_gpu_tensor_free(q); ds4_gpu_tensor_free(a);
                 ds4_gpu_tensor_free(b); ds4_gpu_tensor_free(o);
             }
-            float *out = download(go, T * V), *state = download(gs, S), *snap = download(gsnap, S);
+            float *out = download(go, T * V), *state = download(gs, S), *snap = mode != 2u ? download(gsnap, S) : NULL;
             if (mode == 0u) {
                 ref_out = out; ref_state = state; ref_snap = snap;
             } else {
                 require_ok(memcmp(out, ref_out, T * V * sizeof(float)) == 0 &&
                            memcmp(state, ref_state, S * sizeof(float)) == 0 &&
-                           memcmp(snap, ref_snap, S * sizeof(float)) == 0,
+                           (!snap || memcmp(snap, ref_snap, S * sizeof(float)) == 0),
                            "GDN prefill byte-exact output/state/snapshot");
                 free(out); free(state); free(snap);
             }
@@ -4862,6 +4864,9 @@ int main(void) {
     test_mtp(&arena, 64, 4);
     test_hc_norm_reuse(&arena);
     test_gdn_prefill_dispatch(32u, 9u);
+#ifdef DS4_ROCM_BUILD
+    test_gdn_prefill_dispatch(32u, 64u);
+#endif
     test_gdn_prefill_dispatch(48u, 8192u);
 #ifndef __APPLE__
     test_conv_tiles(&arena);

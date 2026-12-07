@@ -1771,6 +1771,58 @@ __global__ void gdn_prep(float *qkv, float *a, float *b, const float *A, const f
     }
 }
 
+/* Keep the recurrent state in registers and fetch more than one
+ * query/key pair before the next dependent state update. */
+__global__ void gdn_prefill(float *out, float *state, const float *qkv,
+        const float *a, const float *b, unsigned T) {
+    constexpr unsigned ROWS = 4, P = 4, D = 128, Hk = 16, Hv = 32, C = (2*Hk + Hv)*D;
+    const unsigned dv = (blockIdx.x * 4 + threadIdx.x/32)*ROWS;
+    const unsigned h = blockIdx.y, kh = h%Hk, k0 = (threadIdx.x%32)*4;
+    const unsigned idx = (h*D + dv)*D + k0;
+    float s[ROWS][4];
+    #pragma unroll
+    for (unsigned r = 0; r < ROWS; r++) {
+        #pragma unroll
+        for (unsigned i = 0; i < 4; i++) s[r][i] = state[idx+r*D+i];
+    }
+    for (unsigned t0 = 0; t0 < T; t0 += P) {
+        float q[P][4], k[P][4], v[P][ROWS], decay[P], beta[P];
+        #pragma unroll
+        for (unsigned j = 0; j < P; j++) {
+            const unsigned t = t0+j;
+            const float *base = qkv + (uint64_t)t*C;
+            const float4 qv = *(const float4 *)(base + kh*D + k0);
+            const float4 kv = *(const float4 *)(base + (kh+Hk)*D + k0);
+            memcpy(q[j], &qv, sizeof(qv));
+            memcpy(k[j], &kv, sizeof(kv));
+            decay[j] = a[(uint64_t)t*Hv+h];
+            beta[j] = b[(uint64_t)t*Hv+h];
+            #pragma unroll
+            for (unsigned r = 0; r < ROWS; r++) v[j][r] = base[(2*Hk+h)*D+dv+r];
+        }
+        #pragma unroll
+        for (unsigned j = 0; j < P; j++) {
+            #pragma unroll
+            for (unsigned r = 0; r < ROWS; r++) {
+                float u = 0;
+                #pragma unroll
+                for (unsigned i = 0; i < 4; i++) { s[r][i] *= decay[j]; u += s[r][i]*k[j][i]; }
+                const float delta = (v[j][r]-sum(u))*beta[j];
+                float o = 0;
+                #pragma unroll
+                for (unsigned i = 0; i < 4; i++) { s[r][i] += k[j][i]*delta; o += s[r][i]*q[j][i]; }
+                o = sum(o);
+                if (!(threadIdx.x&31)) out[((uint64_t)(t0+j)*Hv+h)*D+dv+r] = o;
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned r = 0; r < ROWS; r++) {
+        #pragma unroll
+        for (unsigned i = 0; i < 4; i++) state[idx+r*D+i] = s[r][i];
+    }
+}
+
 /* One warp owns a state row across the whole chunk. In particular, MTP
  * snapshots contain the state after the requested token, not the final row. */
 template<unsigned ROWS, unsigned D>
@@ -1914,6 +1966,11 @@ extern "C" int ds4_gpu_qwen4_gdn_scan_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor
         T,Hk,Hv,snap ? (float *)snap->ptr : NULL,st,snap2 ? (float *)snap2->ptr : NULL,st2)
 #define QWEN_GDN_DIM(DIM) case DIM: if (T > 8) { QWEN_GDN(4,DIM); } else { QWEN_GDN(1,DIM); } break
     if (D == 128 && Hk == 16 && Hv == 32 && T > 8 && ds4_rocm_is_gfx1151()) {
+        if (T >= 64 && !(T % 4) && !snap && !snap2 && !((uintptr_t)qkv->ptr & 15)) {
+            gdn_prefill<<<dim3(8,Hv),128,0,0>>>((float *)out->ptr, (float *)state->ptr,
+                (const float *)qkv->ptr, (const float *)a->ptr, (const float *)b->ptr, T);
+            return launched();
+        }
         /* Two rows per wave keep twice as many waves working on the recurrent state. */
         QWEN_GDN(2,128);
     } else {
