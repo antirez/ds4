@@ -3495,7 +3495,7 @@ static void test_mtp(arena_t *a, uint32_t E, uint32_t hc) {
     free(R_ref); free(cat); free(proj); free(R); free(e); free(g_e); free(g_h);
 }
 
-#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+#ifndef __APPLE__
 /* A one-token final tile needs two history rows from its predecessor.
  * Compare with the serial convolution, including the exact rounding. */
 static void test_conv_tiles(arena_t *a) {
@@ -4806,7 +4806,7 @@ int main(void) {
     test_hc_norm_reuse(&arena);
     test_gdn_prefill_dispatch(32u, 9u);
     test_gdn_prefill_dispatch(48u, 8192u);
-#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+#ifndef __APPLE__
     test_conv_tiles(&arena);
 #endif
     printf("all qwen4 kernel tests passed\n");
