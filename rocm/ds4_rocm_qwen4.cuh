@@ -1214,7 +1214,8 @@ static int dense_half_product(float *out, const __half *w, const __half *x,
 
 /* Four waves across rows, two across tokens. With enough work to keep
  * the GPU busy, compute 2x2 fragments per wave and reuse both operands.
- * Halve the depth of each load in that case to keep shared memory bounded.
+ * Fetch the next 64 columns into registers while computing this tile.
+ * Putting the weights on the right makes output stores contiguous.
  * The two BF16 parts still accumulate separately in the same order. */
 template<unsigned F>
 __global__ __launch_bounds__(256) void dense_bf16_wmma(float *out, const float *x,
@@ -1223,22 +1224,39 @@ __global__ __launch_bounds__(256) void dense_bf16_wmma(float *out, const float *
     using bfloat16x4 = __bf16 __attribute__((ext_vector_type(4)));
     using float32x4 = float __attribute__((ext_vector_type(4)));
     const unsigned tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
-    constexpr unsigned rows = 64 * F, tokens = 32 * F, depth = 64 / F;
+    constexpr unsigned rows = 64 * F, tokens = 32 * F, depth = 64;
     const unsigned r0 = blockIdx.x * rows, t0 = blockIdx.y * tokens;
     const unsigned wr = (wave % 4) * 16 * F, wt = (wave / 4) * 16 * F;
     __shared__ __bf16 a[rows][depth+8], hi[tokens][depth+8], lo[tokens][depth+8];
     float8 major[F][F] = {}, minor[F][F] = {};
-    for (unsigned k0 = 0; k0 < K; k0 += depth) {
-        for (unsigned i = tid * 4; i < rows * depth; i += 1024) {
-            const unsigned r = i / depth, k = i % depth;
-            bfloat16x4 weights = {};
-            if (r0+r < M) __builtin_memcpy(&weights, w + (uint64_t)(r0+r)*K + k0+k, sizeof(weights));
-            __builtin_memcpy(&a[r][k], &weights, sizeof(weights));
+    constexpr unsigned na = rows * depth / 1024, nb = tokens * depth / 1024;
+    bfloat16x4 aw[na];
+    float32x4 bx[nb];
+    auto fetch = [&](unsigned k0) {
+        #pragma unroll
+        for (unsigned i = 0; i < na; ++i) {
+            const unsigned idx = tid * 4 + i * 1024, r = r0 + idx / depth;
+            aw[i] = {};
+            if (r < M) __builtin_memcpy(&aw[i], w + (uint64_t)r*K + k0 + idx%depth, sizeof(aw[i]));
         }
-        for (unsigned i = tid * 4; i < tokens * depth; i += 1024) {
-            const unsigned t = i / depth, k = i % depth;
-            float32x4 v = {};
-            if (t0+t < T) __builtin_memcpy(&v, x + (uint64_t)(t0+t)*K + k0+k, sizeof(v));
+        #pragma unroll
+        for (unsigned i = 0; i < nb; ++i) {
+            const unsigned idx = tid * 4 + i * 1024, t = t0 + idx / depth;
+            bx[i] = {};
+            if (t < T) __builtin_memcpy(&bx[i], x + (uint64_t)t*K + k0 + idx%depth, sizeof(bx[i]));
+        }
+    };
+    fetch(0);
+    for (unsigned k0 = 0; k0 < K; k0 += depth) {
+        #pragma unroll
+        for (unsigned i = 0; i < na; ++i) {
+            const unsigned idx = tid * 4 + i * 1024;
+            __builtin_memcpy(&a[idx/depth][idx%depth], &aw[i], sizeof(aw[i]));
+        }
+        #pragma unroll
+        for (unsigned i = 0; i < nb; ++i) {
+            const unsigned idx = tid * 4 + i * 1024, t = idx/depth, k = idx%depth;
+            const float32x4 v = bx[i];
             bfloat16x4 high, low;
             #pragma unroll
             for (unsigned j = 0; j < 4; j++) {
@@ -1250,6 +1268,7 @@ __global__ __launch_bounds__(256) void dense_bf16_wmma(float *out, const float *
             __builtin_memcpy(&lo[t][k], &low, sizeof(low));
         }
         __syncthreads();
+        if (k0 + depth < K) fetch(k0 + depth);
         #pragma unroll
         for (unsigned k = 0; k < depth; k += 16) {
             bfloat16x16 av[F], high[F], low[F];
@@ -1264,8 +1283,8 @@ __global__ __launch_bounds__(256) void dense_bf16_wmma(float *out, const float *
             for (unsigned i = 0; i < F; i++) {
                 #pragma unroll
                 for (unsigned j = 0; j < F; j++) {
-                    major[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(av[i], high[j], major[i][j]);
-                    minor[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(av[i], low[j], minor[i][j]);
+                    major[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(high[j], av[i], major[i][j]);
+                    minor[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(low[j], av[i], minor[i][j]);
                 }
             }
         }
@@ -1275,10 +1294,10 @@ __global__ __launch_bounds__(256) void dense_bf16_wmma(float *out, const float *
     for (unsigned i = 0; i < F; i++) {
         #pragma unroll
         for (unsigned j = 0; j < F; j++) {
-            const unsigned t = t0 + wt + j*16 + lane%16;
+            const unsigned r = r0 + wr + i*16 + lane%16;
             #pragma unroll
             for (unsigned l = 0; l < 8; l++) {
-                const unsigned r = r0 + wr + i*16 + l*2 + lane/16;
+                const unsigned t = t0 + wt + j*16 + l*2 + lane/16;
                 if (t<T && r<M) out[(uint64_t)t*M+r] = major[i][j][l] + minor[i][j][l];
             }
         }
