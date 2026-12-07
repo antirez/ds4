@@ -271,6 +271,11 @@ int main(int argc, char **argv) {
     options.ssd_streaming_cache_experts = 1;
     if (ds4_engine_create_with_gpu_config(&e, &options, &gpu) || ds4_session_create(&s, e, 24))
         goto done;
+    /* Three local rings hold window + chunk rows. The fourth layer keeps all
+     * 24 rows. Both planes use two heads of 32 BF16 elements per row. */
+    ds4_context_memory memory = ds4_context_memory_estimate_with_prefill_mode(backend, 24, 3, true);
+    if (memory.raw_bytes != (3 * (4 + 3) + 24) * 2 * 2 * 32 * sizeof(uint16_t))
+        goto done;
     ds4_tokenize_text(e, "ab ab xyz!?", &tokens);
     const int ids[] = {333, 334, 328, 289, 290, 291, 331, 332};
     const int n = ds4_engine_vocab_size(e);
