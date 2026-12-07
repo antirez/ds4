@@ -78125,9 +78125,9 @@ static void qwen4_spec_note_first_draft(ds4_session *s, bool accepted_first) {
 /* One Qwen3.8 MTP cycle: evaluate first_token, or verify [first_token, draft]
  * — plus a second chained draft when the depth policy engages it — in one
  * 2- or 3-row pass.  Greedy and opportunistic sampling accept a draft when
- * it is the target argmax; exact sampling treats it as a point-mass proposal
- * (accept with p(draft), else replay a residual sample) and always runs at
- * depth 2. */
+ * it is the target argmax. Exact sampling runs at depth two. Qwen4-35B
+ * checks the actual sample against the draft. Qwen3.8 uses point-mass
+ * acceptance and evaluates a replacement immediately on rejection. */
 static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float temperature, int top_k,
                                         float top_p, float min_p, uint64_t *rng, bool exact_sampling,
                                         int *accepted, int accepted_cap,
@@ -78140,6 +78140,8 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
     g->draft_prefix = qwen4_draft_prefix(s, first_token);
     const uint32_t pos = g->pos;
     const uint32_t V = DS4_N_VOCAB;
+    const bool match_sample = exact_sampling && temperature > 0.0f && rng &&
+        DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B;
     const int depth = (exact_sampling && temperature > 0.0f) || getenv("DS4_QWEN4_NO_MTP_BATCH") != NULL
         ? 2 : qwen4_spec_depth(s);
     if (s->glm_mtp_have && first_token != s->glm_mtp_parent) {
@@ -78238,14 +78240,24 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
     s->checkpoint_valid = true;
     s->mtp_draft_valid = false;
     const float *target = session_sampling_logits(s, rows, toks, 1);
-    bool accept = sample_argmax(target, V) == d || qwen4_spec_force_accept();
+    bool accept = !match_sample && (sample_argmax(target, V) == d || qwen4_spec_force_accept());
     bool accept2 = false;
     if (deep) {
         const float *second = session_sampling_logits(s, rows + V, toks, 2);
         accept2 = accept && (sample_argmax(second, V) == d2 || qwen4_spec_force_accept());
     }
-    int replacement = -1;
-    if (exact_sampling && temperature > 0.0f) {
+    int replacement = -1, next_parent = -1;
+    if (match_sample) {
+        /* Sample exactly as the caller would after first_token. Commit the
+         * RNG advance only with the token. On a miss the caller still owns
+         * this draw and the next cycle can verify it with a fresh draft. */
+        uint64_t after = *rng;
+        const int sampled = sample_top_p_min_p(target, V, temperature, top_k, top_p,
+                                               min_p, &after, s->sample_probs);
+        accept = sampled == d;
+        if (accept) *rng = after;
+        else next_parent = sampled;
+    } else if (exact_sampling && temperature > 0.0f) {
         if (!s->sample_probs) s->sample_probs = xmalloc((size_t)V * sizeof(s->sample_probs[0]));
         if (!rng || !sample_build_probabilities(target, V, temperature, top_k, top_p, min_p, s->sample_probs)) {
             if (errlen) snprintf(err, errlen, "Qwen3.8 mtp: target distribution failed");
@@ -78275,7 +78287,13 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
         token_vec_push(&s->checkpoint, d);
         if (deep) token_vec_push(&s->checkpoint, d2);
         memcpy(s->logits, rows + (T - 1u) * V, (size_t)V * sizeof(float));
-        const int parent = sample_argmax(s->logits, V);
+        /* Include the pending presence penalties before predicting the
+         * next call. The actual caller can still change sampler or stop. */
+        uint64_t peek = match_sample ? *rng : 0;
+        const int parent = match_sample ?
+            sample_top_p_min_p(session_sampling_logits(s, s->logits, toks, 2),
+                               V, temperature, top_k, top_p, min_p, &peek, s->sample_probs) :
+            sample_argmax(s->logits, V);
         bool have_next = false;
         int draft = -1;
         if (deep) {
@@ -78359,7 +78377,7 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
     }
     memcpy(s->logits, rows, (size_t)V * sizeof(float));
     {
-        const int parent = sample_argmax(s->logits, V);
+        const int parent = next_parent >= 0 ? next_parent : sample_argmax(s->logits, V);
         int draft = -1;
         if (qwen4_graph_mtp_step(g, m, w, 0, parent, pos, true, NULL, &draft)) {
             s->glm_mtp_draft = draft;

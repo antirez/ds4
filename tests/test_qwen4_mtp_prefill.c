@@ -421,6 +421,43 @@ static void check_cycles(ds4_session *live, ds4_session *target,
            stochastic ? "exact sampling depth2" : "greedy depth2");
 }
 
+/* Replay each target draw with the normal sampler. A rejected proposal
+ * must leave that draw to the caller, even with a presence penalty. */
+static void check_sample_draws(ds4_session *s, const ds4_session_snapshot *snapshot) {
+    if (!ds4_engine_is_qwen4_35b(s->engine) || !qwen4_graph_fused(&s->qwen4_graph, 2u)) return;
+    need(ds4_session_load_snapshot(s, snapshot, error, sizeof(error)) == 0, "restore sampling frontier");
+    s->engine->dspark_exact_sampling = true;
+    need(unsetenv("DS4_QWEN4_SPEC_FORCE_ACCEPT") == 0 &&
+         setenv("DS4_QWEN4_MTP_DEPTH", "2", 1) == 0, "select sampled verification");
+    uint64_t rng = 919279u;
+    ds4_session_begin_sampling(s, 1.5f);
+    for (int step = 0; step < 12; ++step) {
+        const int k = step < 6 ? 20 : 0;
+        const int first = ds4_session_sample(s, 0.7f, k, 0.8f, 0.0f, &rng);
+        const uint64_t before = rng, cycles = s->qwen4_spec_cycles;
+        int tokens[2];
+        const int n = ds4_session_eval_speculative(s, first, 2, -1,
+            0.7f, k, 0.8f, 0.0f, &rng, tokens, 2, error, sizeof(error));
+        need((n == 1 || n == 2) && tokens[0] == first && s->qwen4_spec_cycles > cycles,
+             "sampled cycle reached the verifier");
+        ds4_session_note_output(s, first);
+        uint64_t expected_rng = before;
+        const int expected = sample_top_p_min_p(
+            session_sampling_logits(s, s->qwen4_verify_logits, NULL, 0),
+            DS4_N_VOCAB, 0.7f, k, 0.8f, 0.0f, &expected_rng, s->sample_probs);
+        if (n == 2) {
+            need(tokens[1] == expected && rng == expected_rng, "accepted draft consumes one target draw");
+            ds4_session_note_output(s, tokens[1]);
+        } else {
+            uint64_t next_rng = rng;
+            need(rng == before && ds4_session_sample(s, 0.7f, k, 0.8f, 0.0f, &next_rng) == expected &&
+                 next_rng == expected_rng, "rejected draft leaves the target draw available");
+        }
+    }
+    ds4_session_begin_sampling(s, 0.0f);
+    puts("PASS sampled MTP against ordinary target draws with and without top-k");
+}
+
 static void check_payload_modes(ds4_session *live, ds4_session *reference,
                                 const ds4_tokens *prefix, const ds4_session_snapshot *snapshot) {
     ds4_engine *e = live->engine;
@@ -1133,6 +1170,7 @@ int main(int argc, char **argv) {
 
     check_payload_modes(live, reference, &prefix, &snapshot);
     for (unsigned mode = 0; mode < 3; mode++) check_cycles(live, reference, &snapshot, mode);
+    check_sample_draws(live, &snapshot);
     check_cold_prefill(live, reference, &prompt, &eager13, &snapshot);
     free_frontier(&eager13);
     ds4_session_snapshot_free(&snapshot);
