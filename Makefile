@@ -867,6 +867,16 @@ tests/test_qwen4_cuda: tests/test_qwen4_cuda.o ds4_cuda.o ds4_image.o $(MMQ_OBJS
 .PHONY: test-qwen4-cuda
 test-qwen4-cuda: tests/test_qwen4_cuda
 	./tests/test_qwen4_cuda
+
+tests/test_qwen4_cuda_production.o: tests/test_qwen4_production.c tests/test_qwen4_kernels.c ds4_gpu.h ds4.h
+	$(CC) $(QUALITY_CFLAGS) -D_GNU_SOURCE -Wno-unused-function -I. -c -o $@ $<
+
+tests/test_qwen4_cuda_production: tests/test_qwen4_cuda_production.o ds4_cuda.o ds4_image.o $(MMQ_OBJS)
+	$(DS4_LINK) -o $@ $^ $(DS4_LINK_LIBS)
+
+.PHONY: test-qwen4-cuda-production
+test-qwen4-cuda-production: tests/test_qwen4_cuda_production
+	@for rows in 33 769 2049 8193; do ./tests/test_qwen4_cuda_production Q4-35B $$rows || exit 1; done
 endif
 
 ds4.o: ds4.c ds4.h ds4_ssd.h ds4_distributed.h ds4_gpu.h ds4_gpu_copy.h ds4_gpu_tp.h ds4_deepseek41_gpu.h ds4_deepseek41_dspark.h ds4_linux_memory.h ds4_engram.h
@@ -1610,7 +1620,7 @@ clean:
 	rm -f tests/test_metal_tp_cancel
 	rm -f ds4 ds4-server ds4-bench ds4-eval ds4-agent ds4_cpu ds4_native ds4_server_test ds4_test ds4_agent_test gguf-tools/quality-testing/score_official gguf-tools/quality-testing/score_official.o speed-bench/metal_decode_schedule_bench speed-bench/metal_prefill_variant_bench speed-bench/*.o tests/test_q4k_dot tests/test_mxfp4_dot tests/test_mxfp4_metal tests/test_mxfp4_rocm tests/test_mxfp4_cuda tests/test_metal_session_batch tests/test_metal_moe_prefill tests/test_qwen4_moe_mm_specialize tests/test_qwen4_conv_parallel tests/test_q8_prefill_variants tests/test_metal_dense_mpp tests/test_glm53_kda tests/test_glm53_kda_rocm tests/test_glm53_vision_engine tests/test_glm53_vision_prompt tests/test_deepseek4_vision_image tests/test_prompt_prefix tests/test_gpu_xdev tests/test_gpu_model_cache tests/test_gpu_lookup_cache_strict tests/test_engine_mgpu_refusal tests/test_engine_mgpu_runtime tests/test_engine_correctness tests/test_sampling tests/test_cuda_session_batch tests/test_cuda_mixed_batch tests/*.o *.o tests/cuda_long_context_smoke tests/cuda_long_context_smoke.o
 	rm -f tests/test_image_decode
-	rm -f ds4-kernel-qwen-production tests/test_qwen4_kernels tests/test_qwen4_cuda tests/test_qwen4_rocm tests/test_qwen4_vision tests/test_qwen4_prefill
+	rm -f ds4-kernel-qwen-production tests/test_qwen4_kernels tests/test_qwen4_cuda tests/test_qwen4_cuda_production tests/test_qwen4_rocm tests/test_qwen4_vision tests/test_qwen4_prefill
 	rm -f speed-bench/session_concurrency_bench
 	rm -f tests/test_metal_q8_reduction
 	rm -f tests/test_metal_q8_gemv_reference
@@ -1647,7 +1657,7 @@ test-qwen4-rocm: tests/test_qwen4_rocm
 	./tests/test_qwen4_rocm
 
 # Full-output oracle with production dimensions, expert count and GGUF strides.
-tests/test_qwen4_rocm_production.o: tests/test_qwen4_rocm_production.c tests/test_qwen4_kernels.c ds4_gpu.h ds4.h
+tests/test_qwen4_rocm_production.o: tests/test_qwen4_production.c tests/test_qwen4_kernels.c ds4_gpu.h ds4.h
 	$(CC) $(QUALITY_CFLAGS) $(ROCM_HOST_CFLAGS) -D_GNU_SOURCE -DDS4_ROCM_BUILD -Wno-unused-function -I. -c -o $@ $<
 
 ds4-kernel-qwen-production: tests/test_qwen4_rocm_production.o ds4_rocm.o ds4_rocm_compat.o ds4_rocm_unavailable.o tests/qwen4_image_rocm.o $(ROCM_MMQ_OBJS)

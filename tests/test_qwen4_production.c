@@ -43,7 +43,7 @@ static void check_production(const char *name,const float *out,const double *ref
     require_ok(worst<=3e-5*scale,"unchanged expert tolerance");
 }
 int main(int argc,char **argv) {
-    require_ok(argc==3,"usage: ds4-kernel-qwen-production Q2|Q4|Q4-35B T");
+    require_ok(argc==3,"expected Q2|Q4|Q4-35B and a token count");
     const bool small=!strcmp(argv[1],"Q4-35B");
     const unsigned PE=small?2048:2560, PF=small?512:640, PNE=small?256:512;
     const unsigned PNS=small?8:10, PNO=small?8:11;
