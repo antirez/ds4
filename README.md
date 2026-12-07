@@ -255,6 +255,23 @@ existing KV cache. See [steering documentation](dir-steering/README.md).
 the live conversation. A turn marker must start a line, roles must alternate,
 and the last turn must be `ASSISTANT:`.
 
+### Perplexity
+
+How surprising is a piece of code to the model? You can try it on DwarfStar
+itself and compare two quantizations of the same model.
+
+```sh
+./ds4 -m gguf/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf --perplexity ds4.c -n 1000
+```
+
+DwarfStar reads the first 32 tokens as context. Then, for each of the next
+1,000 tokens, it measures the probability the model gave the token that
+actually comes next in the file. The text is used as is, without any chat
+formatting. `avg_nll` is log perplexity in nats per token and `ppl` is its
+exponential. Lower means the model found the text more predictable.
+Use the same file, tokenizer and number of scored tokens for both runs.
+The prefix and the tokens you score must fit in `--ctx`.
+
 ## Capability Evaluation
 
 `ds4-eval` runs embedded capability regression tests against a real GGUF.

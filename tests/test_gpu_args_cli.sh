@@ -71,6 +71,13 @@ for i in "${!BINS[@]}"; do
             "--dspark-confidence" "$LOG"
     fi
     if [ "$name" = "ds4" ]; then
+        "$bin" --help diagnostics > "$LOG" 2>&1 || true
+        assert_grep "ds4 documents perplexity" "--perplexity FILE" "$LOG"
+        for flag in --perplexity --perplexity-file; do
+            "$bin" "$flag" /dev/null -p test > "$LOG" 2>&1
+            assert_grep "ds4 parses $flag and rejects a second prompt" \
+                "perplexity scoring cannot be combined" "$LOG"
+        done
         "$bin" --help distributed > "$LOG" 2>&1 || true
         assert_grep "$name --help distributed mentions --tensor-parallel-token-prefill" \
             "tensor-parallel-token-prefill" "$LOG"
