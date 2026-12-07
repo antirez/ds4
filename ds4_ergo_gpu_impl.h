@@ -43,9 +43,15 @@ int ds4_gpu_ergo_project(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight, cons
         if (batch >= 16 && rows % 64 == 0 && width % 32 == 0 && ds4_gpu_mpp_available()) {
             name = type == 30 ? "kernel_ergo_bf16_mm" : "kernel_ergo_quant_mm";
             groups = MTLSizeMake(rows / 64, ((uint64_t)batch + 31) / 32, 1);
+        } else if (type == 30 && batch >= 4) {
+            name = "kernel_ergo_bf16_project4";
+            groups.height = batch / 4 + batch % 4;
         } else if (type != 30 && batch >= 4 && rows % 8 == 0) {
             name = "kernel_ergo_quant_mm8";
             groups = MTLSizeMake(rows / 8, ((uint64_t)batch + 7) / 8, 1);
+        } else if (type == 16 && batch == 1 && width >= 4096 && rows % 16 == 0) {
+            name = "kernel_ergo_iq2_mv";
+            groups.width = rows / 16;
         }
         id<MTLComputePipelineState> pipeline = ds4_gpu_get_pipeline(name);
         if (!pipeline || pipeline.threadExecutionWidth != 32)
@@ -121,6 +127,10 @@ int ds4_gpu_ergo_rows(const ds4_ergo_args *p, ds4_gpu_tensor *out, ds4_gpu_tenso
 #ifdef __OBJC__
     @autoreleasepool {
         const char *name = p->op == ERGO_ROUTER ? "kernel_ergo_router" : "kernel_ergo_rows";
+        bool decode_attn = p->op == ERGO_ATTN && p->head_dim == 128 && p->rows == p->heads &&
+                           p->pos >= 63 && (!p->window || p->window >= 64) && !g_metal_math_safe;
+        if (decode_attn)
+            name = "kernel_ergo_attn_decode";
         id<MTLComputePipelineState> pipe = ds4_gpu_get_pipeline(name);
         int owned = 0;
         if (!pipe || pipe.threadExecutionWidth != 32)
@@ -132,12 +142,14 @@ int ds4_gpu_ergo_rows(const ds4_ergo_args *p, ds4_gpu_tensor *out, ds4_gpu_tenso
         [enc setComputePipelineState:pipe];
         [enc setBytes:p length:sizeof(*p) atIndex:0];
         const ds4_gpu_tensor *buffers[] = {out, aux, x, w, v, map};
-        for (NSUInteger i = 0; i < (p->op == ERGO_ROUTER ? 4u : 6u); i++) {
+        NSUInteger nbuf = decode_attn ? 3 : (p->op == ERGO_ROUTER ? 4 : 6);
+        for (NSUInteger i = 0; i < nbuf; i++) {
             [enc setBuffer:ds4_gpu_tensor_buffer(buffers[i])
                     offset:ds4_gpu_tensor_offset(buffers[i])
                    atIndex:i + 1];
         }
-        [enc dispatchThreadgroups:MTLSizeMake(((uint64_t)p->rows + 3) / 4, 1, 1)
+        NSUInteger groups = decode_attn ? p->heads : ((uint64_t)p->rows + 3) / 4;
+        [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         ds4_gpu_end_compute_encoder(cb, enc);
         return ds4_gpu_finish_command_buffer(cb, owned, "Ergo layer rows");

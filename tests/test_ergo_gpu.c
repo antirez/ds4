@@ -35,8 +35,7 @@ static float weight_at(const uint8_t *w, uint32_t type, unsigned i) {
            ds4q_f16_to_f32(*(const uint16_t *)(w + 82)) * (w[k / 16] >> 4);
 }
 
-static int check(uint32_t type, unsigned R, unsigned B) {
-    enum { W = 768 };
+static int check_width(uint32_t type, unsigned R, unsigned B, unsigned W) {
     float src[R * W], x[B * W], out[B * R], importance[W];
     size_t stride = ds4q_row_size((ds4q_type)type, W);
     uint8_t *packed = calloc(R, stride);
@@ -73,6 +72,20 @@ static int check(uint32_t type, unsigned R, unsigned B) {
              ds4_gpu_tensor_write(input, 0, x, sizeof(x)) &&
              ds4_gpu_ergo_project(result, w, input, type, W, R, B) &&
              ds4_gpu_tensor_read(result, 0, out, sizeof(out));
+#ifdef __APPLE__
+    /* Compare the BF16 token tile and its tail with scalar projections.
+     * For IQ2, two tokens take the scalar path and one takes the cached GEMV. */
+    if ((type == 30 && R == 7 && B == 7) || (type == 16 && B == 2)) {
+        float single[R];
+        for (unsigned b = 0; b < B && ok; b++) {
+            ds4_gpu_tensor *row = ds4_gpu_tensor_view(input, (uint64_t)b * W * sizeof(float), W * sizeof(float));
+            ok = row && ds4_gpu_ergo_project(result, w, row, type, W, R, 1) &&
+                 ds4_gpu_tensor_read(result, 0, single, sizeof(single)) &&
+                 !memcmp(single, out + b * R, sizeof(single));
+            ds4_gpu_tensor_free(row);
+        }
+    }
+#endif
     double worst = 0;
     for (unsigned b = 0; b < B && ok; b++)
         for (unsigned r = 0; r < R; r++) {
@@ -94,6 +107,10 @@ static int check(uint32_t type, unsigned R, unsigned B) {
     ds4_gpu_tensor_free(w);
     free(packed);
     return ok;
+}
+
+static int check(uint32_t type, unsigned R, unsigned B) {
+    return check_width(type, R, B, 768);
 }
 
 static int check_router(unsigned n, unsigned k) {
@@ -141,15 +158,46 @@ static int check_router(unsigned n, unsigned k) {
     return ok;
 }
 
+/* Decode and the first token of a two-token prefill see the same KV history.
+ * An odd number of visible positions also exercises a partial attention tile. */
+static int check_attention(unsigned pos, unsigned window) {
+    enum { CAP = 99, HEADS = 4, KV_HEADS = 2, D = 128 };
+    uint16_t cache[2 * CAP * KV_HEADS * D];
+    float q[2 * HEADS * D], decode[HEADS * D], prefill[2 * HEADS * D];
+    for (unsigned i = 0; i < sizeof(cache) / sizeof(*cache); i++) {
+        float v = sinf(i * 0.013f) - cosf(i * 0.07f);
+        ds4q_f32_to_bf16_row(&v, &cache[i], 1);
+    }
+    for (unsigned i = 0; i < 2 * HEADS * D; i++)
+        q[i] = sinf(i * 0.09f);
+    ds4_gpu_tensor *kv = ds4_gpu_tensor_alloc(sizeof(cache)), *x = ds4_gpu_tensor_alloc(sizeof(q));
+    ds4_gpu_tensor *y = ds4_gpu_tensor_alloc(sizeof(prefill));
+    ds4_ergo_args p = {.op = ERGO_ATTN, .dim = HEADS * D, .rows = HEADS, .heads = HEADS,
+                       .kv_heads = KV_HEADS, .head_dim = D, .pos = pos, .cap = CAP, .window = window};
+    int ok = kv && x && y && ds4_gpu_tensor_write(kv, 0, cache, sizeof(cache)) &&
+             ds4_gpu_tensor_write(x, 0, q, sizeof(q)) && ds4_gpu_ergo_rows(&p, y, kv, x, NULL, NULL, NULL) &&
+             ds4_gpu_tensor_read(y, 0, decode, sizeof(decode));
+    p.rows = 2 * HEADS;
+    ok = ok && ds4_gpu_ergo_rows(&p, y, kv, x, NULL, NULL, NULL) &&
+         ds4_gpu_tensor_read(y, 0, prefill, sizeof(prefill)) && !memcmp(decode, prefill, sizeof(decode));
+    printf("attention decode at position %u, window %u: %s\n", pos, window, ok ? "pass" : "FAIL");
+    ds4_gpu_tensor_free(y);
+    ds4_gpu_tensor_free(x);
+    ds4_gpu_tensor_free(kv);
+    return ok;
+}
+
 int main(void) {
     if (!ds4_gpu_init())
         return 1;
-    int ok = check(30, 7, 3) && check(16, 7, 3) && check(10, 7, 3) && check(30, 64, 17) &&
+    int ok = check(30, 7, 3) && check(16, 7, 3) && check(10, 7, 3) && check(30, 7, 7) && check(30, 64, 17) &&
              check(16, 8, 4) && check(10, 8, 4) && check(16, 11, 7) && check(10, 11, 7) &&
              check(16, 8, 16) && check(10, 8, 16) &&
              check(16, 11, 33) && check(10, 11, 33) && check(16, 64, 17) && check(10, 64, 17) &&
              check(16, 32, 13) && check(10, 32, 13) && check(16, 128, 33) && check(10, 128, 33);
+    ok = ok && check_width(16, 32, 2, 17 * 256);
     ok = ok && check_router(256, 8) && check_router(273, 37) && check_router(5, 5) && check_router(2, 1);
+    ok = ok && check_attention(68, 0) && check_attention(147, 65);
     ds4_gpu_cleanup();
     return !ok;
 }

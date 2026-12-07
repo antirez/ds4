@@ -61,6 +61,12 @@ ERGO_INLINE float ergo_dot_reduce(float sum) {
 #endif
 }
 
+/* Each codebook entry encodes eight unsigned magnitudes and their signs. */
+ERGO_INLINE float ergo_iq2_value(uint64_t grid, unsigned signs, unsigned k) {
+    float magnitude = (float)((grid >> (8 * k)) & 255);
+    return signs & (1u << k) ? -magnitude : magnitude;
+}
+
 template <unsigned T>
 ERGO_INLINE void ergo_dot(ERGO_DEVICE float *out, ERGO_DEVICE const unsigned char *row,
                           ERGO_DEVICE const float *x, unsigned type, unsigned width, unsigned rows,
@@ -68,8 +74,11 @@ ERGO_INLINE void ergo_dot(ERGO_DEVICE float *out, ERGO_DEVICE const unsigned cha
     float sum[T] = {};
     if (type == 30) {
         ERGO_DEVICE const unsigned short *w = (ERGO_DEVICE const unsigned short *)row;
-        for (unsigned i = lane; i < width; i += 32)
-            sum[0] += ERGO_FLOAT((unsigned)w[i] << 16) * x[i];
+        for (unsigned i = lane; i < width; i += 32) {
+            float value = ERGO_FLOAT((unsigned)w[i] << 16);
+            for (unsigned t = 0; t < T; t++)
+                sum[t] += value * x[(size_t)t * width + i];
+        }
     } else if (type == 16) {
         unsigned sub = lane / 4, entry = lane % 4;
         for (unsigned base = 0; base < width; base += 256, row += 66) {
@@ -79,9 +88,7 @@ ERGO_INLINE void ergo_dot(ERGO_DEVICE float *out, ERGO_DEVICE const unsigned cha
             uint64_t grid = ERGO_GRID[row[2 + 8 * sub + entry]];
             float partial[T] = {};
             for (unsigned k = 0; k < 8; k++) {
-                float v = (float)((grid >> (8 * k)) & 255);
-                if (signs & (1u << k))
-                    v = -v;
+                float v = ergo_iq2_value(grid, signs, k);
                 for (unsigned t = 0; t < T; t++)
                     partial[t] += v * x[t * width + base + lane * 8 + k];
             }
@@ -107,7 +114,7 @@ ERGO_INLINE void ergo_dot(ERGO_DEVICE float *out, ERGO_DEVICE const unsigned cha
     for (unsigned t = 0; t < T; t++) {
         float value = ergo_dot_reduce(sum[t]);
         if (!lane)
-            out[t * rows] = value;
+            out[(size_t)t * rows] = value;
     }
 }
 
@@ -122,6 +129,66 @@ kernel void kernel_ergo_project(device float *out [[buffer(0)]],
     if (row < p[2])
         ergo_dot<1>(out + (ulong)group.y * p[2] + row, weight + (ulong)row * p[3], x + (ulong)group.y * p[1],
                     p[0], p[1], p[2], lane);
+}
+
+/* Four rows reuse the same activation loads. Group-local copies of the IQ2
+ * tables amortize independent codebook reads across the projection width. */
+kernel void kernel_ergo_iq2_mv(device float *out [[buffer(0)]], device const uchar *weight [[buffer(1)]],
+                               device const float *x [[buffer(2)]], constant uint *p [[buffer(3)]],
+                               uint group [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup ulong grids[256];
+    threadgroup uchar masks[128];
+    uint tid = 32 * simd + lane;
+    grids[tid] = ERGO_GRID[tid];
+    grids[tid + 128] = ERGO_GRID[tid + 128];
+    masks[tid] = ERGO_SIGNS[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint row = group * 16 + simd * 4;
+    uint sub = lane / 4, entry = lane % 4;
+    weight += (ulong)row * p[3];
+    float sum[4] = {};
+    for (uint base = 0; base < p[1]; base += 256, weight += 66) {
+        float values[8];
+        for (uint k = 0; k < 8; k++)
+            values[k] = x[base + lane * 8 + k];
+        for (uint r = 0; r < 4; r++) {
+            device const uchar *block = weight + (ulong)r * p[3];
+            device const ushort *words = (device const ushort *)(block + 2 + 8 * sub);
+            uint fields = words[2] | ((uint)words[3] << 16);
+            ulong grid = grids[block[2 + 8 * sub + entry]];
+            uint signs = masks[(fields >> (7 * entry)) & 127];
+            float partial = 0;
+            for (uint k = 0; k < 8; k++)
+                partial += ergo_iq2_value(grid, signs, k) * values[k];
+            float d = ERGO_HALF(*(device const ushort *)block) * (0.5f + float(fields >> 28)) * 0.25f;
+            sum[r] += partial * d;
+        }
+    }
+    for (uint r = 0; r < 4; r++) {
+        float value = simd_sum(sum[r]);
+        if (!lane)
+            out[row + r] = value;
+    }
+}
+
+/* Share a BF16 weight load across four prompt rows, keeping the scalar
+ * kernel's sequence of products and its SIMD reduction for each output. */
+kernel void kernel_ergo_bf16_project4(device float *out [[buffer(0)]], device const uchar *weight [[buffer(1)]],
+                                      device const float *x [[buffer(2)]], constant uint *p [[buffer(3)]],
+                                      uint2 group [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
+                                      uint lane [[thread_index_in_simdgroup]]) {
+    uint row = group.x * 4 + simd, quads = p[4] / 4;
+    if (row >= p[2]) return;
+    uint token = group.y < quads ? group.y * 4 : group.y + 3 * quads;
+    weight += (ulong)row * p[3];
+    x += (ulong)token * p[1];
+    out += (ulong)token * p[2] + row;
+    if (group.y < quads)
+        ergo_dot<4>(out, weight, x, 30, p[1], p[2], lane);
+    else
+        ergo_dot<1>(out, weight, x, 30, p[1], p[2], lane);
 }
 
 /* Each SIMD group computes one quarter of K for the same eight tokens and
@@ -483,6 +550,51 @@ ERGO_FN void ergo_row(ERGO_ROW_PARAMS, unsigned row, unsigned lane) {
 }
 
 #ifdef __METAL_VERSION__
+/* Each SIMD group computes scores for independent cache positions. Stage one
+ * tile so every output follows the original left-to-right softmax recurrence. */
+kernel void kernel_ergo_attn_decode(constant ds4_ergo_args &p [[buffer(0)]], device float *out [[buffer(1)]],
+                                    device const ushort *kv [[buffer(2)]], device const float *query [[buffer(3)]],
+                                    uint head [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
+                                    uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) {
+    constexpr uint D = 128, TILE = 32;
+    const uint kh = head / (p.heads / p.kv_heads);
+    const uint count = p.window ? min(p.pos + 1, p.window) : p.pos + 1;
+    const uint first = p.pos + 1 - count;
+    const size_t span = (size_t)p.cap * p.kv_heads * D, qbase = (size_t)head * D;
+    threadgroup float scores[TILE];
+    threadgroup ushort values[TILE][D];
+    float q[4];
+    for (uint i = 0; i < 4; i++)
+        q[i] = query[qbase + 32 * i + lane];
+    float acc = 0, denom = 0, maximum = -1.e30f;
+    for (uint start = 0; start < count; start += TILE) {
+        uint live = min(TILE, count - start);
+        for (uint t = simd; t < live; t += 4) {
+            uint slot = (first + start + t) % p.cap;
+            size_t k = ((size_t)slot * p.kv_heads + kh) * D;
+            float dot = 0;
+            for (uint i = lane; i < p.head_dim; i += 32) {
+                dot += q[i / 32] * ergo_expand_bf16(kv[k + i]);
+                values[t][i] = kv[span + k + i];
+            }
+            float score = simd_sum(dot) * rsqrt((float)p.head_dim);
+            if (lane == 0)
+                scores[t] = score;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint t = 0; t < live; t++) {
+            float score = scores[t], next = fmax(maximum, score);
+            float a = exp(maximum - next), b = exp(score - next);
+            denom = denom * a + b;
+            /* Match the contraction in the row kernel: round b * V first. */
+            acc = fma(acc, a, b * ergo_expand_bf16(values[t][tid]));
+            maximum = next;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    out[qbase + tid] = ergo_bf(acc / denom);
+}
+
 kernel void kernel_ergo_rows(constant ds4_ergo_args &p [[buffer(0)]], device float *out [[buffer(1)]],
                              device float *aux [[buffer(2)]], device const float *x [[buffer(3)]],
                              device const float *w [[buffer(4)]], device const float *v [[buffer(5)]],

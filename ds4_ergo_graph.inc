@@ -847,12 +847,16 @@ static bool ergo_preload(ergo_session *s, const ds4_engine *e) {
 }
 
 static bool ergo_expert(ergo_session *s, ergo_layer *l, unsigned expert, unsigned slot, unsigned first,
-                        unsigned rows) {
+                        unsigned rows, unsigned batch) {
     unsigned d = DS4_N_EMBD, inter = DS4_N_FF_EXP;
     ds4_gpu_tensor *map = ds4_gpu_tensor_view(s->map, (uint64_t)first * 8, (uint64_t)rows * 8);
     ergo_slot *weights = s->io.slots + slot;
-    bool ok = map && ergo_rows(s, ERGO_GATHER, rows, d, s->expert_x, NULL, s->norm, NULL, NULL, map, 0, 0) &&
-              ds4_gpu_ergo_project(s->mid, weights->up, s->expert_x, 16, d, inter, rows) &&
+    /* With one token every selected expert reads row zero; the map still
+     * supplies its top-k slot when scattering the result. */
+    const ds4_gpu_tensor *input = batch == 1 ? s->norm : s->expert_x;
+    bool ok = map &&
+              (batch == 1 || ergo_rows(s, ERGO_GATHER, rows, d, s->expert_x, NULL, s->norm, NULL, NULL, map, 0, 0)) &&
+              ds4_gpu_ergo_project(s->mid, weights->up, input, 16, d, inter, rows) &&
               ergo_rows(s, ERGO_RELU2, rows, inter, s->mid, NULL, s->mid, NULL, NULL, NULL, 0, 0) &&
               ds4_gpu_ergo_project(s->expert_y, weights->down, s->mid, 10, inter, d, rows) &&
               ergo_rows(s, ERGO_ROUTE, rows, d, s->routes, NULL, s->expert_y, l->w[E_EXPN], s->prob, map,
@@ -988,7 +992,7 @@ static bool ergo_moe(ergo_session *s, unsigned layer, unsigned b, bool staged) {
             return false;
         for (unsigned j = 0; j < ne; j++) {
             unsigned e = experts[j], slot = s->nslots - 2 * n + (layer % 2) * n + e;
-            if (!ergo_expert(s, l, e, slot, offsets[e], offsets[e + 1] - offsets[e]))
+            if (!ergo_expert(s, l, e, slot, offsets[e], offsets[e + 1] - offsets[e], b))
                 return false;
         }
     }
@@ -1007,7 +1011,7 @@ static bool ergo_moe(ergo_session *s, unsigned layer, unsigned b, bool staged) {
         for (unsigned j = 0; j < count; j++)
             if (hit[j]) {
                 unsigned e = experts[base + j];
-                if (!ergo_expert(s, l, e, (unsigned)slots[j], offsets[e], offsets[e + 1] - offsets[e]))
+                if (!ergo_expert(s, l, e, (unsigned)slots[j], offsets[e], offsets[e + 1] - offsets[e], b))
                     return false;
             }
         if (!ergo_submit())
@@ -1017,7 +1021,7 @@ static bool ergo_moe(ergo_session *s, unsigned layer, unsigned b, bool staged) {
             unsigned j;
             bool ok = ergo_wait_reads(io, done + 1, &j);
             unsigned e = experts[base + j];
-            if (!ok || !ergo_expert(s, l, e, (unsigned)slots[j], offsets[e], offsets[e + 1] - offsets[e]))
+            if (!ok || !ergo_expert(s, l, e, (unsigned)slots[j], offsets[e], offsets[e + 1] - offsets[e], b))
                 return false;
             if (done + 1 < io->end && (done == 0 || (done & 3u) == 3u) && !ergo_submit())
                 return false;
