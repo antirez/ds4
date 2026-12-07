@@ -261,7 +261,7 @@ How surprising is a piece of code to the model? You can try it on DwarfStar
 itself and compare two quantizations of the same model.
 
 ```sh
-./ds4 -m gguf/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf --perplexity ds4.c -n 1000
+./ds4 -m gguf/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf --perplexity-file ds4.c -n 1000
 ```
 
 DwarfStar reads the first 32 tokens as context. Then, for each of the next

@@ -1109,7 +1109,7 @@ static int run_perplexity_file(ds4_engine *engine, const cli_config *cfg) {
      * prefill path; scoring starts immediately after this fixed prefix. */
     const int prefix_len = 32;
     if (tokens.len <= prefix_len) {
-        fprintf(stderr, "ds4: perplexity scoring needs more than %d tokens\n", prefix_len);
+        fprintf(stderr, "ds4: --perplexity-file needs more than %d tokens\n", prefix_len);
         ds4_tokens_free(&tokens);
         return 1;
     }
@@ -1131,7 +1131,7 @@ static int run_perplexity_file(ds4_engine *engine, const cli_config *cfg) {
 
     ds4_session *session = NULL;
     if (ds4_session_create(&session, engine, cfg->gen.ctx_size) != 0) {
-        fprintf(stderr, "ds4: perplexity scoring requires a graph session backend\n");
+        fprintf(stderr, "ds4: --perplexity-file requires a graph session backend\n");
         ds4_tokens_free(&tokens);
         return 1;
     }
@@ -2163,7 +2163,7 @@ static cli_config parse_options(int argc, char **argv) {
             c.gen.dump_logprobs_top_k = parse_int(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--decode-consistency")) {
             c.gen.decode_consistency_tokens = parse_int(need_arg(&i, argc, argv, arg), arg);
-        } else if (!strcmp(arg, "--perplexity") || !strcmp(arg, "--perplexity-file")) {
+        } else if (!strcmp(arg, "--perplexity-file")) {
             c.gen.perplexity_file_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--imatrix-dataset")) {
             c.gen.imatrix_dataset_path = need_arg(&i, argc, argv, arg);
@@ -2246,7 +2246,7 @@ static cli_config parse_options(int argc, char **argv) {
         exit(2);
     }
     if (c.gen.perplexity_file_path && c.gen.prompt) {
-        fprintf(stderr, "ds4: perplexity scoring cannot be combined with -p or --prompt-file\n");
+        fprintf(stderr, "ds4: --perplexity-file does not use -p/--prompt-file\n");
         exit(2);
     }
     if (c.gen.prefix.count != 0 && c.gen.raw_prompt) {
