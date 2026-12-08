@@ -7,7 +7,7 @@ Qwen4-35B-A3B uses the existing Qwen GPU graph with 40 trunk layers, one MTP lay
 ./ds4 -m gguf/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf --ngrams-in-ram
 ```
 
-The original BF16 and routed Q4 builds use the same executable. The native loader also accepts a three-part BF16 GGUF with the n-gram table in the last shard. Keep the shards together and pass `-m` the `00001-of-00003.gguf` file. The server advertises `qwen4-35b-a3b`, `qwen4-35b-a3b-chat` and `qwen4-35b-a3b-reasoner`.
+The original BF16 and routed Q4 builds use the same executable on Metal, CUDA, ROCm and Vulkan (see the [Vulkan guide](VULKAN_PORT.md) for Linux/Apple Silicon builds with `make vulkan`). The native loader also accepts a three-part BF16 GGUF with the n-gram table in the last shard. Keep the shards together and pass `-m` the `00001-of-00003.gguf` file. The server advertises `qwen4-35b-a3b`, `qwen4-35b-a3b-chat` and `qwen4-35b-a3b-reasoner`.
 
 | File | Total | Weights ahead of the n-gram table |
 | --- | ---: | ---: |

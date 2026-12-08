@@ -26,7 +26,7 @@ The repository also includes tools and data for GGUF, imatrix, quality, and spee
 * **Metal**, the primary target, on Macs with 64 GB (for Qwen Flash next) and 96 GB or more (for DeepSeek and GLM). Smaller machines can use SSD streaming. SSD streaming is also needed in order to run very large models such as full GLM 5.x (not Flash) on 128GB systems.
 * **NVIDIA CUDA**, the DGX Spark is our main gaol. DwarfStar also supports multi-GPU systems that are not supported by other backends, for instance it can run DeepSeek v4 Flash on Ada Lovelace cards.
 * **ROCm** on Strix Halo systems such as the Framework Desktop.
-* **Vulkan** on the Aurora stack (the linux-aurora kernel with the Borealis Mesa Vulkan driver) on 64 GB Apple Silicon Macs running Linux, for Qwen3.8 Flash Next Q2 text and vision inference, with optional SSD expert streaming. See the [Vulkan guide](docs/VULKAN_PORT.md).
+* **Vulkan** on the Aurora stack (the linux-aurora kernel with the Borealis Mesa Vulkan driver) on Apple Silicon Macs running Linux, for Qwen3.8 Flash Next Q2 (text and vision) and Qwen4-35B-A3B (BF16 and Q4_K-Routed-BF16 text), with optional SSD expert streaming. See the [Vulkan guide](docs/VULKAN_PORT.md).
 
 This project would not exist without **llama.cpp and GGML**, make sure to read
 the acknowledgements section, a big thank you to Georgi Gerganov and all the

@@ -28,6 +28,7 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U3
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer H4 { f16vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer H { float16_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16 { uint16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer U16V4 { u16vec4 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer I8V4 { i8vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer B { uint8_t v[]; };
 
@@ -154,11 +155,26 @@ vec2 dot_pair(uint64_t wa, uint64_t wb, uint64_t xbase, uint in_dim, uint tid, b
             ab += float(db) * (dot(vec4(qb0), xa) + dot(vec4(qb1), xb));
         }
     } else if (type == 30u) {
-        U16 a = U16(wa), b = U16(wb); F x = F(xbase);
-        for (uint i = tid; i < in_dim; i += 128u) {
-            float xv = x.v[i];
-            aa += uintBitsToFloat(uint(a.v[i]) << 16u) * xv;
-            ab += uintBitsToFloat(uint(b.v[i]) << 16u) * xv;
+        if (((in_dim & 3u) == 0u) && ((xbase & 15ul) == 0ul)) {
+            V4 x4 = V4(xbase); U16V4 a4 = U16V4(wa), b4 = U16V4(wb);
+            uint n4 = in_dim >> 2u;
+            for (uint i = tid; i < n4; i += 128u) {
+                vec4 xv = x4.v[i];
+                u16vec4 av = a4.v[i], bv = b4.v[i];
+                vec4 wa4 = vec4(uintBitsToFloat(uint(av.x) << 16u), uintBitsToFloat(uint(av.y) << 16u),
+                                uintBitsToFloat(uint(av.z) << 16u), uintBitsToFloat(uint(av.w) << 16u));
+                vec4 wb4 = vec4(uintBitsToFloat(uint(bv.x) << 16u), uintBitsToFloat(uint(bv.y) << 16u),
+                                uintBitsToFloat(uint(bv.z) << 16u), uintBitsToFloat(uint(bv.w) << 16u));
+                aa += dot(wa4, xv);
+                ab += dot(wb4, xv);
+            }
+        } else {
+            U16 a = U16(wa), b = U16(wb); F x = F(xbase);
+            for (uint i = tid; i < in_dim; i += 128u) {
+                float xv = x.v[i];
+                aa += uintBitsToFloat(uint(a.v[i]) << 16u) * xv;
+                ab += uintBitsToFloat(uint(b.v[i]) << 16u) * xv;
+            }
         }
     } else {
         F x = F(xbase);

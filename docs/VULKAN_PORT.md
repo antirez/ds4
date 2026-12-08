@@ -5,13 +5,16 @@ builds `ds4`, `ds4-server`, `ds4-bench`, `ds4-eval` and `ds4-agent`, with Vulkan
 as their default backend. Model selection uses the usual `ds4flash.gguf` link
 or an explicit `-m FILE`.
 
-The current target is **Qwen3.8 Flash Next Q2 on a 64 GB M1 Max running the
-Aurora stack**: the [`aurora-silicon/linux`](https://github.com/aurora-silicon/linux)
+The current targets are **Qwen3.8 Flash Next Q2** and **Qwen4-35B-A3B** (both
+`Q4_K-Routed-BF16` with Q4_K or MXFP4 down projections and `BF16`) on Apple
+Silicon Macs running Linux with the Aurora stack: the
+[`aurora-silicon/linux`](https://github.com/aurora-silicon/linux)
 (`linux-aurora`) kernel and the Borealis Mesa Vulkan driver from
 [`aurora-silicon/mesa`](https://github.com/aurora-silicon/mesa) (`aurora-dev-mesa`).
-Vision and SSD streaming of routed experts are included. Other model families
-and multi-device execution are not implemented by this backend.
-Qwen's disk-only n-gram reads use the existing engine implementation.
+Vision (Qwen3.8) and SSD streaming of routed experts (single-file GGUFs) are
+included. Other model families and multi-device execution are not implemented
+by this backend. Qwen's disk-only and `--ngrams-in-ram` BF16 n-gram reads use
+the existing engine implementation.
 
 ## Build and run
 
@@ -27,6 +30,11 @@ make -j4 vulkan
   --model gguf/Qwen3.8-Flash-Next-Q2.gguf \
   --backend vulkan --ctx 8192 --prefill-chunk 1024 \
   --nothink -p 'What is 2 + 2?' -n 64
+
+# Qwen4-35B-A3B (22.71 GiB resident weights ahead of the 38.15 GiB n-gram table):
+./ds4 \
+  --model gguf/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf \
+  --backend vulkan --ctx 8192 -p 'Explain why the sky is blue.'
 ```
 
 When the Aurora GPU kernel module is loaded, the backend selects the Borealis
@@ -174,9 +182,22 @@ and recurrent state remain session-owned.
 - The 128-wide GDN state scan uses 32-lane subgroups and keeps state in registers
   across tokens. Its reduction preserves the original workgroup arithmetic,
   including both speculative snapshots. Other shapes use the generic kernel.
-- Q2 text GPU coverage includes dense projections, IQ2_XXS/Q2_K/Q8/Q4_K/MXFP4 expert
-  projections (grouped and direct), router/reduction, hyper-connections, GDN,
-  attention and its indexer, PLE, MTP, argmax and directional steering.
+- Qwen text GPU coverage includes dense projections (F32, F16, BF16, Q8_0,
+  Q4_0, Q4_K), IQ2_XXS/Q2_K/Q8/Q4_K/MXFP4/BF16 routed and shared expert
+  projections (grouped and direct), 256- and 512-expert router/reduction,
+  F16/BF16/Q8/F32 hyper-connections (including `E=2048, rank=256` and
+  `E=2560, rank=320`), GDN (`Hv=32` and `Hv=48`), attention and its indexer,
+  BF16/F32 PLE, MTP, argmax and directional steering.
+- Cooperative-matrix prefill attention (`qwen_attn_mm.comp`) normalizes queries
+  per head and splits query/probability operands into hi+lo FP16 pairs so
+  `Q*K^T` and `P*V` retain FP32 accuracy (`< 1e-5` against the FP64 reference)
+  across extreme query scales and long contexts without FP16 underflow or drift.
+- Multi-shard BF16 Qwen4-35B-A3B splits (`00001-of-00003.gguf`) load resident
+  weights from the contiguous mmap; SSD expert streaming (`--ssd-streaming`)
+  supports single-file IQ2_XXS/Q2_K, Q4_K, MXFP4, Q8_0 and BF16 GGUFs.
+- On devices with less than 32 KiB of compute shared memory, `vk_smem_ok()`
+  gates high-occupancy cooperative-matrix shaders cleanly against
+  `maxComputeSharedMemorySize` (overridable for testing via `DS4_VK_MAX_SMEM`).
 - Grouped expert operands and half KV writes use explicit ties-to-even rounding
   to avoid driver-dependent float-to-half conversion differences. Q2 down rows
   retain their padded physical stride but only read logical activation columns.
@@ -201,8 +222,11 @@ ROCm hardware runs were unavailable locally.
 
 ```sh
 make -j4 VULKAN=1 test
-# Focused Q2 release and small shapes:
+# Focused Q2 and Qwen4-35B-A3B kernel subsets:
 DS4_TEST_QWEN4_ONLY=q2 make test-qwen4-vulkan
+DS4_TEST_QWEN4_ONLY=qwen35b make test-qwen4-vulkan
+# Production-shape Qwen4-35B-A3B MoE oracle (Q4-35B and BF16-35B):
+make VULKAN=1 test-qwen4-vulkan-production
 
 make -j4 VULKAN=1 tests/test_qwen4_ngram_state tests/test_qwen4_prefill
 ./tests/test_qwen4_ngram_state gguf/Qwen3.8-Flash-Next-Q2.gguf
@@ -239,6 +263,9 @@ A few overrides exist for A/B experiments, not for normal use:
 `DS4_VK_NO_Q2K_128T=1` disables the 128-thread `Q2_K` down prefill kernel,
 `DS4_QWEN4_DECODE_FUSIONS=0` disables fused decode kernels,
 `DS4_QWEN4_NO_ATTN_MM=1` disables the cooperative-matrix prefill attention,
+`DS4_QWEN4_DENSE_MM_EXACT_FP32=1` forces FP32 dense prefill GEMM instead of
+FP16 cooperative matrices for BF16/F16 dense projections,
+`DS4_VK_MAX_SMEM` overrides the reported shared-memory limit for shader gating,
 `DS4_QWEN4_ATTN_NSG` and `DS4_QWEN4_ATTN_SPLIT_KEYS` change the decode
 attention layout (defaults 6 subgroups and 64 keys per split), and
 `DS4_QWEN4_FLUSH_LAYER` picks the trunk layer after which decode submits the

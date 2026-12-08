@@ -1,6 +1,8 @@
 #version 460
 #extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_KHR_shader_subgroup_basic : require
@@ -17,7 +19,9 @@ layout(constant_id = 1) const uint NINJ_C = 99u;
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer H { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16 { uint16_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer H4 { f16vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer U16V4 { u16vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer B { uint8_t v[]; };
 
 layout(push_constant) uniform PC {
@@ -26,16 +30,28 @@ layout(push_constant) uniform PC {
     float eps;
 } pc;
 
-shared float ssum[5][4];
+shared float ssum[5][32];
 shared float s_wgt;
 
+float read_ssum(uint slot) {
+    float tot = 0.0;
+    for (uint k = 0u; k < gl_NumSubgroups; k++) tot += ssum[slot][k];
+    return tot;
+}
+
 float sigmoid(float v) { return 1.0 / (1.0 + exp(-v)); }
+
+vec4 bf16x4(u16vec4 b) {
+    return vec4(uintBitsToFloat(uint(b.x) << 16u), uintBitsToFloat(uint(b.y) << 16u),
+                uintBitsToFloat(uint(b.z) << 16u), uintBitsToFloat(uint(b.w) << 16u));
+}
 
 float weight_elem(uint row, uint i) {
     uint wtype = WEIGHT_TYPE == 99u ? pc.type : WEIGHT_TYPE;
     uint64_t p = pc.w_inject + uint64_t(row) * uint64_t(pc.row_bytes);
     if (wtype == 0u) return F(p).v[i];
     if (wtype == 1u) return float(H(p).v[i]);
+    if (wtype == 30u) return uintBitsToFloat(uint(U16(p).v[i]) << 16u);
     uint64_t b = p + uint64_t(i >> 5u) * 34ul;
     return float(H(b).v[0]) * float(int8_t(B(b + 2ul).v[i & 31u]));
 }
@@ -74,10 +90,11 @@ void main() {
 
     uint per = (E + 7u) >> 3u;
     uint i0 = chunk * per, i1 = min(E, i0 + per);
-    bool fast_f16 = vec_ok && ninj != 0u && wtype == 1u && ((i0 & 3u) == 0u) && ((i1 & 3u) == 0u) &&
-                    (((pc.w_inject | uint64_t(pc.row_bytes)) & 7ul) == 0ul);
+    bool fast_16 = vec_ok && ninj != 0u && (wtype == 1u || wtype == 30u) &&
+                   ((i0 & 3u) == 0u) && ((i1 & 3u) == 0u) &&
+                   (((pc.w_inject | uint64_t(pc.row_bytes)) & 7ul) == 0ul);
     uint s4 = i0 >> 2u, e4 = i1 >> 2u;
-    bool cache_chunk = fast_f16 && s4 < e4 && (e4 - s4) <= 128u;
+    bool cache_chunk = fast_16 && s4 < e4 && (e4 - s4) <= 128u;
     vec4 my_rv = vec4(0.0);
 
     float ss = 0.0;
@@ -108,7 +125,7 @@ void main() {
     float rs = subgroupAdd(ss);
     if (lane == 0u) ssum[0][sg] = rs;
     barrier();
-    float tot_ss = ssum[0][0] + ssum[0][1] + ssum[0][2] + ssum[0][3];
+    float tot_ss = read_ssum(0u);
     float inv = inversesqrt(tot_ss / float(E) + pc.eps);
 
     if (ninj == 0u) {
@@ -142,11 +159,12 @@ void main() {
             x4.v[idx] = v;
             uint bc4 = base_col >> 2u;
             for (uint j = 0u; j < ninj; j++) {
-                vec4 wv = vec4(H4(pc.w_inject + uint64_t(j) * uint64_t(pc.row_bytes)).v[bc4 + idx]);
+                uint64_t wp = pc.w_inject + uint64_t(j) * uint64_t(pc.row_bytes);
+                vec4 wv = (wtype == 1u) ? vec4(H4(wp).v[bc4 + idx]) : bf16x4(U16V4(wp).v[bc4 + idx]);
                 acc[j] = dot(wv, v);
             }
         }
-    } else if (fast_f16) {
+    } else if (fast_16) {
         V4 r4 = V4(r_addr), nr4 = V4(nr_addr), b4 = V4(blk_addr), x4 = V4(xn_addr), g4 = V4(g_addr);
         uint bc4 = base_col >> 2u;
         for (uint i = s4 + tid; i < e4; i += 128u) {
@@ -155,7 +173,8 @@ void main() {
             vec4 v = rv * inv * g4.v[i];
             x4.v[i] = v;
             for (uint j = 0u; j < ninj; j++) {
-                vec4 wv = vec4(H4(pc.w_inject + uint64_t(j) * uint64_t(pc.row_bytes)).v[bc4 + i]);
+                uint64_t wp = pc.w_inject + uint64_t(j) * uint64_t(pc.row_bytes);
+                vec4 wv = (wtype == 1u) ? vec4(H4(wp).v[bc4 + i]) : bf16x4(U16V4(wp).v[bc4 + i]);
                 acc[j] += dot(wv, v);
             }
         }
@@ -187,7 +206,7 @@ void main() {
     }
     barrier();
     if (tid < ninj) {
-        float tot = ssum[1u + tid][0] + ssum[1u + tid][1] + ssum[1u + tid][2] + ssum[1u + tid][3];
+        float tot = read_ssum(1u + tid);
         uint64_t ioff = (((uint64_t(t) * uint64_t(pc.hc) + uint64_t(s)) * 8ul + uint64_t(chunk)) * uint64_t(ninj) + uint64_t(tid)) * 4ul;
         F(pc.inj_part + ioff).v[0] = tot;
     }

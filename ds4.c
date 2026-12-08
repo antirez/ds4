@@ -61337,14 +61337,16 @@ static bool qwen4_gemv_rows(ds4_gpu_tensor *out, const ds4_model *m, const ds4_t
      * arithmetic/performance control, not a user tuning option. */
     const bool legacy = getenv("DS4_QWEN4_DENSE_MM_LEGACY") != NULL;
 #ifdef DS4_VULKAN_BUILD
-    /* On Vulkan, n_tok >= 8 F16 uses cooperative-matrix dense_mm_f16/_32 (4-5x
-     * faster than FP32 dense_mm_f32), so avoid forcing exact_fp32 for 8..64. */
+    /* On Vulkan, n_tok > 8 F16/BF16 uses cooperative-matrix dense_mm_f16/_32
+     * via vk_matmul (2-4x faster than FP32 dense_mm_f32), unless exact FP32 is requested. */
     const bool f16_batch = false;
+    const bool bf16_exact = w->type == DS4_TENSOR_BF16 && getenv("DS4_QWEN4_DENSE_MM_EXACT_FP32") != NULL;
+    if (((n_tok > 8u && (w->type == DS4_TENSOR_F32 || bf16_exact)) || f16_batch) &&
 #else
     const bool f16_batch = !legacy && n_tok > 3u && w->type == DS4_TENSOR_F16 &&
         n_tok <= 64u && (out_dim <= 512u || n_tok > 8u);
-#endif
     if (((n_tok > 8u && (w->type == DS4_TENSOR_F32 || w->type == DS4_TENSOR_BF16)) || f16_batch) &&
+#endif
         (in_dim % 32) == 0) {
         rc = ds4_gpu_qwen4_dense_mm_tensor(out, x, m->map, m->size, w->abs_offset, w->type, n_tok,
                                            (uint32_t)in_dim, (uint32_t)out_dim);
@@ -61550,6 +61552,17 @@ static bool qwen4_graph_linear(ds4_qwen4_gpu_graph *g, const ds4_model *m, const
             l->lin_qkv->abs_offset, l->lin_gate->abs_offset, DS4_N_EMBD,
             l->lin_qkv->dim[1], l->lin_gate->dim[1], g->mixed, T) != 0;
     }
+#ifdef DS4_VULKAN_BUILD
+    if (!paired && allow_pair && pair_mtp_ok && ds4_gpu_qwen4_decode_fusions_enabled() &&
+        l->lin_qkv->type == DS4_TENSOR_BF16 && l->lin_gate->type == DS4_TENSOR_BF16) {
+        ds4_gpu_tensor *outs[2] = { g->qkv, g->z };
+        const uint64_t offs[2] = { l->lin_qkv->abs_offset, l->lin_gate->abs_offset };
+        const uint32_t types[2] = { DS4_TENSOR_BF16, DS4_TENSOR_BF16 };
+        const uint32_t rows[2] = { (uint32_t)l->lin_qkv->dim[1], (uint32_t)l->lin_gate->dim[1] };
+        paired = ds4_gpu_qwen4_multi_gemv_tensor(g->mixed, T, DS4_N_EMBD, 2u, outs,
+                                                 m->map, m->size, offs, types, rows) != 0;
+    }
+#endif
     if (!paired && !(qwen4_gemv(g->qkv, m, l->lin_qkv, g->mixed, T) &&
           qwen4_gemv(g->z, m, l->lin_gate, g->mixed, T))) {
         return false;
@@ -72375,6 +72388,10 @@ static bool ds4_engine_configure_streaming_cache_budget(ds4_engine *e, int ctx_s
     if (!e || !e->ssd_streaming) return true;
 #ifdef DS4_VULKAN_BUILD
     if (e->backend == DS4_BACKEND_VULKAN && ds4_model_is_qwen4()) {
+        if (e->model.fd < 0) {
+            fprintf(stderr,"ds4: Vulkan SSD streaming requires a single-file GGUF (not a multi-shard BF16 split)\n");
+            return false;
+        }
         if (e->ssd_streaming_full_layers) {
             fprintf(stderr,"ds4: --ssd-streaming-full-layers is GLM-only; Qwen streams selected experts\n");
             e->ssd_streaming_full_layers=0;
@@ -72384,10 +72401,10 @@ static bool ds4_engine_configure_streaming_cache_budget(ds4_engine *e, int ctx_s
         for (uint32_t il=0;il<DS4_N_LAYER;il++) {
             const ds4_layer_weights *l=&e->weights.layer[il];
             if (!l->ffn_gate_exps) continue;
-            if ((l->ffn_gate_exps->type!=DS4_TENSOR_IQ2_XXS && l->ffn_gate_exps->type!=DS4_TENSOR_Q2_K && l->ffn_gate_exps->type!=DS4_TENSOR_Q8_0 && l->ffn_gate_exps->type!=DS4_TENSOR_Q4_K && l->ffn_gate_exps->type!=DS4_TENSOR_MXFP4) ||
+            if ((l->ffn_gate_exps->type!=DS4_TENSOR_IQ2_XXS && l->ffn_gate_exps->type!=DS4_TENSOR_Q2_K && l->ffn_gate_exps->type!=DS4_TENSOR_Q8_0 && l->ffn_gate_exps->type!=DS4_TENSOR_Q4_K && l->ffn_gate_exps->type!=DS4_TENSOR_MXFP4 && l->ffn_gate_exps->type!=DS4_TENSOR_BF16) ||
                 l->ffn_up_exps->type!=l->ffn_gate_exps->type ||
-                (l->ffn_down_exps->type!=DS4_TENSOR_IQ2_XXS && l->ffn_down_exps->type!=DS4_TENSOR_Q2_K && l->ffn_down_exps->type!=DS4_TENSOR_Q8_0 && l->ffn_down_exps->type!=DS4_TENSOR_Q4_K && l->ffn_down_exps->type!=DS4_TENSOR_MXFP4)) {
-                fprintf(stderr,"ds4: Vulkan SSD streaming requires IQ2_XXS, Q2_K, Q4_K, MXFP4 or Q8_0 routed experts\n");
+                (l->ffn_down_exps->type!=DS4_TENSOR_IQ2_XXS && l->ffn_down_exps->type!=DS4_TENSOR_Q2_K && l->ffn_down_exps->type!=DS4_TENSOR_Q8_0 && l->ffn_down_exps->type!=DS4_TENSOR_Q4_K && l->ffn_down_exps->type!=DS4_TENSOR_MXFP4 && l->ffn_down_exps->type!=DS4_TENSOR_BF16)) {
+                fprintf(stderr,"ds4: Vulkan SSD streaming requires IQ2_XXS, Q2_K, Q4_K, MXFP4, Q8_0 or BF16 routed experts\n");
                 return false;
             }
             const uint64_t n=l->ffn_gate_exps->dim[2];
@@ -75002,7 +75019,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
 #ifdef DS4_VULKAN_BUILD
     if (!opt->inspect_only && e->backend != DS4_BACKEND_CPU &&
         (e->backend != DS4_BACKEND_VULKAN || !ds4_model_is_qwen4())) {
-        fprintf(stderr, "ds4: this Vulkan build supports Qwen3.8 inference\n");
+        fprintf(stderr, "ds4: this Vulkan build supports Qwen3.8 and Qwen4-35B inference\n");
         ds4_engine_close(e);
         *out = NULL;
         return 1;
