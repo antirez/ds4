@@ -205,11 +205,12 @@ Add `--mtp` for speculative decoding. The larger
 with `./download_model.sh qwen38-vision` and pass it with `--vision`.
 See [Qwen setup](docs/QWEN38_FLASH_NEXT.md) for details.
 
-With **Qwen4-35B-A3B** we keep just the routed experts at 4 bits. The n-gram
-table takes up 38 GiB of the 61 GiB GGUF, but you can leave it on the SSD.
-That's how we ran it on the three machines we used for development. We fed
-it the first 8,192 tokens of *I promessi sposi* and let it write another 96.
-We used greedy decoding and a warm disk cache. Speeds are in tokens/s.
+In the Q4 version of **Qwen4-35B-A3B** only the routed experts are quantized.
+The n-gram table takes up 38 GiB of the 61 GiB GGUF, but you can leave it
+on the SSD. That's how we ran Q4 on the three machines we used for
+development. We fed it the first 8,192 tokens of *I promessi sposi* and let
+it write another 96. We used greedy decoding and a warm disk cache.
+Speeds are in tokens/s.
 
 | Machine | Read the prompt | Generate | Generate with `--mtp` |
 | --- | ---: | ---: | ---: |
@@ -225,8 +226,17 @@ We used greedy decoding and a warm disk cache. Speeds are in tokens/s.
 How much `--mtp` helps depends on the text. When we tried 1,024 tokens
 of C from Redis, the Mac went from 71 to 105 tokens/s, the Spark from
 36 to 50 and Gorgon from 26 to 38.
-See the [Qwen4 guide](docs/QWEN4_35B.md) for other prompt lengths, the
-draft settings and the original BF16 model.
+
+If you want to keep the routed experts in BF16 too, download the
+unquantized model (105.07 GiB). You can still leave the n-grams on the SSD.
+
+```sh
+./download_model.sh qwen4-35b-bf16
+./ds4 -m gguf/Qwen4-35B-A3B-BF16.gguf
+```
+
+See the [Qwen4 guide](docs/QWEN4_35B.md) for memory requirements, more
+benchmarks and a comparison of the two models.
 
 Speculative decoding is opt-in. GLM and Qwen use `--mtp`. V4 Flash DSpark
 needs a matching support GGUF. Qwen4-35B uses exact sampling automatically.

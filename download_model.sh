@@ -42,6 +42,7 @@ QWEN38_Q4_FILE="Qwen3.8-Flash-Next-Q4.gguf"
 QWEN38_Q2_FILE="Qwen3.8-Flash-Next-Q2.gguf"
 QWEN38_VISION_FILE="mmproj-Qwen3.8-Flash-Next-Q8_0.gguf"
 QWEN4_35B_Q4_FILE="Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf"
+QWEN4_35B_BF16_FILE="Qwen4-35B-A3B-BF16.gguf"
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 OUT_DIR=${DS4_GGUF_DIR:-"$ROOT/gguf"}
@@ -87,6 +88,7 @@ Usage:
   ./download_model.sh qwen38-q4k [--token TOKEN]
   ./download_model.sh qwen38-vision [--token TOKEN]
   ./download_model.sh qwen4-35b-q4k [--token TOKEN]
+  ./download_model.sh qwen4-35b-bf16 [--token TOKEN]
 
 Targets:
 
@@ -231,6 +233,10 @@ Targets:
        Qwen4-35B-A3B with Q4_K routed experts. The 60.86 GiB GGUF includes
        the MTP layer and the BF16 n-gram table, which can stay on SSD.
 
+  qwen4-35b-bf16
+       Unquantized Qwen4-35B-A3B. The 105.07 GiB GGUF includes the MTP
+       layer and the 38.15 GiB n-gram table, which can stay on SSD.
+
 Options:
   --token TOKEN  Hugging Face token. Otherwise HF_TOKEN or the local HF token
                  cache is used if present.
@@ -246,7 +252,7 @@ Then the default commands work:
   ./ds4 -p "Hello"
   ./ds4-server --ctx 100000
 
-Qwen3.8 includes its n-grams and MTP; add --mtp to enable speculation:
+Qwen3.8 and Qwen4 include n-grams and MTP. Add --mtp to enable speculation.
   ./ds4 --mtp
 
 After downloading DSpark support, enable it explicitly:
@@ -405,6 +411,11 @@ case "$MODEL" in
         MODEL_FILE=$QWEN4_35B_Q4_FILE
         FORCE_HF_DOWNLOAD=1
         ;;
+    qwen4-35b-bf16)
+        REPO=$QWEN4_35B_REPO
+        MODEL_FILE=$QWEN4_35B_BF16_FILE
+        FORCE_HF_DOWNLOAD=1
+        ;;
     -h|--help|help)
         usage
         exit 0
@@ -488,6 +499,10 @@ artifact_identity() {
         "$QWEN4_35B_Q4_FILE")
             expected_bytes=65350746112
             expected_sha=53075caab1fd45822600dddcfe3ffcf9ba4de7b10ebcafacf9b69a1e47bb64b3
+            ;;
+        "$QWEN4_35B_BF16_FILE")
+            expected_bytes=112813490176
+            expected_sha=7a56f6d18788f3a02e300ad8ab256e0f3823c139ce8b9acffb407cfdef0fcac7
             ;;
         "$DS41_Q2_FILE")
             expected_bytes=365713686528

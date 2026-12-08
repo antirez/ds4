@@ -2,19 +2,37 @@
 
 Qwen4-35B-A3B uses the existing Qwen GPU graph with 40 trunk layers, one MTP layer, and eight selected experts out of 256. The BF16 n-gram table occupies 38.15 GiB. By default the engine reads just the requested rows from the GGUF. Add `--ngrams-in-ram` to read the entire table into host memory at startup. Both modes use the same BF16 row decoder.
 
+## Download and run
+
+Choose one of the [two GGUFs on Hugging Face](https://huggingface.co/antirez/qwen4-35b-a3b-gguf).
+Each is a single file and includes the MTP layer. Both use the same executable.
+
+| File | Download | Weights excluding the n-gram table |
+| --- | ---: | ---: |
+| `Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf` | 60.86 GiB | 22.71 GiB |
+| `Qwen4-35B-A3B-BF16.gguf` | 105.07 GiB | 66.92 GiB |
+
+For the smaller model with Q4_K routed experts, run
+
 ```sh
+./download_model.sh qwen4-35b-q4k
 ./ds4 -m gguf/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf -p 'Explain why the sky is blue.'
-./ds4 -m gguf/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf --ngrams-in-ram
 ```
 
-The original BF16 and routed Q4 builds use the same executable. The native loader also accepts a three-part BF16 GGUF with the n-gram table in the last shard. Keep the shards together and pass `-m` the `00001-of-00003.gguf` file. The server advertises `qwen4-35b-a3b`, `qwen4-35b-a3b-chat` and `qwen4-35b-a3b-reasoner`.
+For the unquantized model with BF16 routed experts, run
 
-| File | Total | Weights ahead of the n-gram table |
-| --- | ---: | ---: |
-| `Qwen4-35B-A3B-BF16.gguf` | 105.07 GiB | 66.92 GiB |
-| `Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf` | 60.86 GiB | 22.71 GiB |
+```sh
+./download_model.sh qwen4-35b-bf16
+./ds4 -m gguf/Qwen4-35B-A3B-BF16.gguf -p 'Explain why the sky is blue.'
+```
+
+The script verifies the file and points `ds4flash.gguf` at it. If you have
+both files, use `-m` as shown above to select one. Add `--mtp` to the
+`./ds4` command to enable speculative decoding.
 
 Add context buffers and runtime allocations to the mapped weights when sizing memory. The default disk mode lets the OS cache frequently used n-gram rows. `--ngrams-in-ram` allocates an extra 38.15 GiB and reads it before serving the first prompt.
+
+If you already have a three-part BF16 GGUF with the n-gram table in the last shard, keep the shards together and pass `-m` the `00001-of-00003.gguf` file. The server advertises `qwen4-35b-a3b`, `qwen4-35b-a3b-chat` and `qwen4-35b-a3b-reasoner`.
 
 ## Sampling
 

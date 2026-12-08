@@ -20,6 +20,13 @@ VISION = "DeepSeek-V4.1-Flash-Vision.gguf"
 QWEN_Q2 = "Qwen3.8-Flash-Next-Q2.gguf"
 QWEN_Q4 = "Qwen3.8-Flash-Next-Q4.gguf"
 QWEN4_35B_Q4 = "Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf"
+QWEN4_35B_BF16 = "Qwen4-35B-A3B-BF16.gguf"
+QWEN_TARGETS = {
+    "qwen38-q2": QWEN_Q2,
+    "qwen38-q4k": QWEN_Q4,
+    "qwen4-35b-q4k": QWEN4_35B_Q4,
+    "qwen4-35b-bf16": QWEN4_35B_BF16,
+}
 ARTIFACTS = {
     MX: (501609136128, "79608a69cd5bb919d8140c37105edc3a33419692d4e6caf4e68c901e4b359141"),
     MX_SHARDS[0]: (49353784544, "636918b09de6253bf41af29f06aac3ceeda220e46379d8a2058ef92c4e433ed8"),
@@ -34,6 +41,7 @@ ARTIFACTS = {
     QWEN_Q2: (147207127040, "b1b93fa69aca5f187b0fb813aca8f3ec1beb5cf8cf0bd38cf041b93e0b6ccac9"),
     QWEN_Q4: (177280286720, "680944460a8cbe93ba8b6d7b6107213ffb7e22320bd913000e563ca0a0f25a8a"),
     QWEN4_35B_Q4: (65350746112, "53075caab1fd45822600dddcfe3ffcf9ba4de7b10ebcafacf9b69a1e47bb64b3"),
+    QWEN4_35B_BF16: (112813490176, "7a56f6d18788f3a02e300ad8ab256e0f3823c139ce8b9acffb407cfdef0fcac7"),
     Q2: (365713686528, "5296e85ff64b42ecb62c8d0c0c54e1caa07e3df8e93112f2365ebbaed62ce93a"),
     Q4: (518596067328, "a5e2e2c3ada4b2e98d9f9e4b50f6d9c2a12c2c96f5da165c07e13aff9264984e"),
     PART1: (480000000000, "6442b1f9224079662c02003c0ef9ef6be6e2aff509510f681dab9e6cc41df246"),
@@ -163,8 +171,7 @@ payloads = PAYLOADS
     def test_truncated_and_corrupt_artifacts(self):
         self.out.mkdir()
         for target, name in (("ds41f-q2", Q2), ("ds41f-q4", Q4), ("ds41f-mxfp4", MX), ("ds41f-vision", VISION),
-                             ("qwen38-q2", QWEN_Q2), ("qwen38-q4k", QWEN_Q4),
-                             ("qwen4-35b-q4k", QWEN4_35B_Q4)):
+                             *QWEN_TARGETS.items()):
             with self.subTest(target=target):
                 path = self.out / name
                 path.write_bytes(b"short")
@@ -175,15 +182,16 @@ payloads = PAYLOADS
                 self.assertFalse((self.root / "ds4flash.gguf").exists())
 
     def test_qwen_is_one_verified_file(self):
-        for target, name in (("qwen38-q2", QWEN_Q2), ("qwen38-q4k", QWEN_Q4),
-                             ("qwen4-35b-q4k", QWEN4_35B_Q4)):
+        help_text = self.run_download("--help")
+        for target, name in QWEN_TARGETS.items():
+            self.assertIn("./download_model.sh " + target, help_text)
             self.assertIn("Verifying SHA-256", self.run_download(target))
             self.assertEqual((self.root / "ds4flash.gguf").resolve(), self.out / name)
             self.assertEqual((self.out / name).read_bytes(), payload(name))
-        self.assertEqual({p.name for p in self.out.iterdir()}, {QWEN_Q2, QWEN_Q4, QWEN4_35B_Q4})
+        self.assertEqual({p.name for p in self.out.iterdir()}, set(QWEN_TARGETS.values()))
         self.assertIn("Already downloaded", self.run_download("qwen38-iq2"))
         self.assertEqual((self.root / "ds4flash.gguf").resolve(), self.out / QWEN_Q2)
-        self.assertNotIn("--ple", self.run_download("--help"))
+        self.assertNotIn("--ple", help_text)
 
     def test_failure_does_not_replace_link(self):
         self.run_download("ds41f-q2")
