@@ -23,6 +23,7 @@ layout(constant_id = 1) const uint FAST_ALIGNED = 0u;
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Ref { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4Ref { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U32V4Ref { uvec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer H4Ref { f16vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer H4A16Ref { f16vec4 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer U16V4Ref { u16vec4 v[]; };
@@ -98,7 +99,7 @@ void main() {
         /* Software-pipelined loads + dequant into registers BEFORE barrier().
          * For F16 weights, wa0/wa1 stay in flight across threadgroup_barrier. */
         f16vec4 wa0, wa1, xb0, xb1;
-        if (FAST_ALIGNED != 0u && (WEIGHT_TYPE == 8u || WEIGHT_TYPE == 1u)) {
+        if (FAST_ALIGNED != 0u && (WEIGHT_TYPE == 8u || WEIGHT_TYPE == 1u || WEIGHT_TYPE == 30u)) {
             V4Ref xr = V4Ref(xp);
             vec4 v0 = xr.v[0], v1 = xr.v[1];
             xp += 128ul;
@@ -110,10 +111,17 @@ void main() {
                 wp_q8_q += 34ul;
                 wa0 = f16vec4(vec4(q0) * d);
                 wa1 = f16vec4(vec4(q1) * d);
-            } else {
+            } else if (WEIGHT_TYPE == 1u) {
                 H4A16Ref hr = H4A16Ref(wp_f16);
                 wa0 = hr.v[0]; wa1 = hr.v[1];
                 wp_f16 += 64ul;
+            } else {
+                uvec4 q = U32V4Ref(wp_f16).v[0];
+                wp_f16 += 64ul;
+                wa0 = f16vec4(vec4(uintBitsToFloat(q.x << 16u), uintBitsToFloat(q.x & 0xffff0000u),
+                                   uintBitsToFloat(q.y << 16u), uintBitsToFloat(q.y & 0xffff0000u)));
+                wa1 = f16vec4(vec4(uintBitsToFloat(q.z << 16u), uintBitsToFloat(q.z & 0xffff0000u),
+                                   uintBitsToFloat(q.w << 16u), uintBitsToFloat(q.w & 0xffff0000u)));
             }
             xb0 = f16vec4(v0);
             xb1 = f16vec4(v1);
@@ -149,14 +157,23 @@ void main() {
                 }
             }
         } else if (WEIGHT_TYPE == 30u) {
-            U16Ref br = U16Ref(wrow);
-            float16_t t[8];
-            for (uint i = 0u; i < 8u; i++) {
-                uint kk = k0 + kq0 + i;
-                t[i] = float16_t(kk < pc.cols ? uintBitsToFloat(uint(br.v[kk]) << 16u) : 0.0);
+            if (k0 + kq0 + 8u <= pc.cols) {
+                U16V4Ref br = U16V4Ref(wrow + uint64_t(k0 + kq0) * 2ul);
+                u16vec4 a = br.v[0], b = br.v[1];
+                wa0 = f16vec4(vec4(uintBitsToFloat(uint(a.x) << 16u), uintBitsToFloat(uint(a.y) << 16u),
+                                   uintBitsToFloat(uint(a.z) << 16u), uintBitsToFloat(uint(a.w) << 16u)));
+                wa1 = f16vec4(vec4(uintBitsToFloat(uint(b.x) << 16u), uintBitsToFloat(uint(b.y) << 16u),
+                                   uintBitsToFloat(uint(b.z) << 16u), uintBitsToFloat(uint(b.w) << 16u)));
+            } else {
+                U16Ref br = U16Ref(wrow);
+                float16_t t[8];
+                for (uint i = 0u; i < 8u; i++) {
+                    uint kk = k0 + kq0 + i;
+                    t[i] = float16_t(kk < pc.cols ? uintBitsToFloat(uint(br.v[kk]) << 16u) : 0.0);
+                }
+                wa0 = f16vec4(t[0], t[1], t[2], t[3]);
+                wa1 = f16vec4(t[4], t[5], t[6], t[7]);
             }
-            wa0 = f16vec4(t[0], t[1], t[2], t[3]);
-            wa1 = f16vec4(t[4], t[5], t[6], t[7]);
         } else if (WEIGHT_TYPE == 2u) {
             float16_t d = F16Ref(wp_q4).v[0];
             bool hi = (wq >= 2u);

@@ -19,7 +19,9 @@ layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U32V4 { uvec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer H { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16 { uint16_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer H4 { f16vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer U16V4 { u16vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer B { uint8_t v[]; };
 
 layout(push_constant) uniform PC {
@@ -28,25 +30,38 @@ layout(push_constant) uniform PC {
     float eps;
 } pc;
 
-shared float ssum[5][4];
+shared float ssum[5][32];
 shared float wgt[8];
 shared vec4 s_lo4[128];
+
+float read_ssum(uint slot) {
+    float tot = 0.0;
+    for (uint k = 0u; k < gl_NumSubgroups; k++) tot += ssum[slot][k];
+    return tot;
+}
 
 float wg_sum(float v) {
     float r = subgroupAdd(v);
     if (gl_SubgroupInvocationID == 0u) ssum[0][gl_SubgroupID] = r;
     barrier();
-    float tot = ssum[0][0] + ssum[0][1] + ssum[0][2] + ssum[0][3];
+    float tot = read_ssum(0u);
     barrier();
     return tot;
 }
 
 float sigmoid(float v) { return 1.0 / (1.0 + exp(-v)); }
 
+vec4 bf16x4(u16vec4 b) {
+    return vec4(uintBitsToFloat(uint(b.x) << 16u), uintBitsToFloat(uint(b.y) << 16u),
+                uintBitsToFloat(uint(b.z) << 16u), uintBitsToFloat(uint(b.w) << 16u));
+}
+
 float weight(uint row, uint i) {
+    uint wtype = WEIGHT_TYPE == 99u ? pc.type : WEIGHT_TYPE;
     uint64_t p = pc.w + uint64_t(row) * uint64_t(pc.row_bytes);
-    if (pc.type == 0u) return F(p).v[i];
-    if (pc.type == 1u) return float(H(p).v[i]);
+    if (wtype == 0u) return F(p).v[i];
+    if (wtype == 1u) return float(H(p).v[i]);
+    if (wtype == 30u) return uintBitsToFloat(uint(U16(p).v[i]) << 16u);
     uint64_t b = p + uint64_t(i >> 5u) * 34ul;
     return float(H(b).v[0]) * float(int8_t(B(b + 2ul).v[i & 31u]));
 }
@@ -73,10 +88,11 @@ void main() {
 
         uint per = (E + 7u) >> 3u;
         uint i0 = chunk * per, i1 = min(E, i0 + per);
-        bool fast_f16 = vec_ok && pc.ninj != 0u && wtype == 1u && ((i0 & 3u) == 0u) && ((i1 & 3u) == 0u) &&
-                        (((pc.w | uint64_t(pc.row_bytes)) & 7ul) == 0ul);
+        bool fast_16 = vec_ok && pc.ninj != 0u && (wtype == 1u || wtype == 30u) &&
+                       ((i0 & 3u) == 0u) && ((i1 & 3u) == 0u) &&
+                       (((pc.w | uint64_t(pc.row_bytes)) & 7ul) == 0ul);
         uint s4 = i0 >> 2u, e4 = i1 >> 2u;
-        bool cache_chunk = fast_f16 && s4 < e4 && (e4 - s4) <= 128u;
+        bool cache_chunk = fast_16 && s4 < e4 && (e4 - s4) <= 128u;
         vec4 my_r = vec4(0.0);
 
         float ss = 0.0;
@@ -104,7 +120,7 @@ void main() {
         float rs = subgroupAdd(ss);
         if (lane == 0u) ssum[0][sg] = rs;
         barrier();
-        float inv = inversesqrt((ssum[0][0] + ssum[0][1] + ssum[0][2] + ssum[0][3]) / float(E) + pc.eps);
+        float inv = inversesqrt(read_ssum(0u) / float(E) + pc.eps);
 
         if (pc.ninj == 0u) {
             if (vec_ok) {
@@ -127,18 +143,20 @@ void main() {
                 x4.v[idx] = v;
                 uint b4 = base_col >> 2u;
                 for (uint j = 0u; j < pc.ninj; j++) {
-                    vec4 wv = vec4(H4(pc.w + uint64_t(j) * uint64_t(pc.row_bytes)).v[b4 + idx]);
+                    uint64_t wp = pc.w + uint64_t(j) * uint64_t(pc.row_bytes);
+                    vec4 wv = (wtype == 1u) ? vec4(H4(wp).v[b4 + idx]) : bf16x4(U16V4(wp).v[b4 + idx]);
                     acc[j] = dot(wv, v);
                 }
             }
-        } else if (fast_f16) {
+        } else if (fast_16) {
             V4 r4 = V4(r_addr), x4 = V4(x_addr), g4 = V4(g_addr);
             uint b4 = base_col >> 2u;
             for (uint i = s4 + tid; i < e4; i += 128u) {
                 vec4 v = r4.v[i] * inv * g4.v[i];
                 x4.v[i] = v;
                 for (uint j = 0u; j < pc.ninj; j++) {
-                    vec4 wv = vec4(H4(pc.w + uint64_t(j) * uint64_t(pc.row_bytes)).v[b4 + i]);
+                    uint64_t wp = pc.w + uint64_t(j) * uint64_t(pc.row_bytes);
+                    vec4 wv = (wtype == 1u) ? vec4(H4(wp).v[b4 + i]) : bf16x4(U16V4(wp).v[b4 + i]);
                     acc[j] += dot(wv, v);
                 }
             }
@@ -168,7 +186,7 @@ void main() {
         }
         barrier();
         if (tid < pc.ninj) {
-            float tot = ssum[1u + tid][0] + ssum[1u + tid][1] + ssum[1u + tid][2] + ssum[1u + tid][3];
+            float tot = read_ssum(1u + tid);
             uint64_t ioff = (((uint64_t(t) * uint64_t(pc.hc) + uint64_t(s)) * 8ul + uint64_t(chunk)) * uint64_t(pc.ninj) + uint64_t(tid)) * 4ul;
             F(pc.inj + ioff).v[0] = tot;
         }
@@ -183,47 +201,72 @@ void main() {
         bool vec_ok = ((E & 3u) == 0u) && (((r_addr | x_addr | g_addr) & 15ul) == 0ul);
         uint per = (E + 7u) >> 3u;
         uint base_col = s * E;
-        bool fast_f16 = vec_ok && wtype == 1u && ((per & 3u) == 0u) &&
-                        (((pc.w | uint64_t(pc.row_bytes)) & 7ul) == 0ul);
-        /* Fast single-pass path for E == 2560 (8 chunks x 80 vec4s = 16 threads/chunk x 5 vec4s/thread):
-         * keeps R in 5 vec4 registers across RMS and norm/inject (cuts R DRAM reads 2x),
-         * 100% thread utilization, 1 barrier total (down from 16), zero register array spills. */
-        if (fast_f16 && E == 2560u && pc.ninj == 4u) {
+        bool fast_16 = vec_ok && (wtype == 1u || wtype == 30u) && ((per & 3u) == 0u) &&
+                       (((pc.w | uint64_t(pc.row_bytes)) & 7ul) == 0ul);
+        /* Fast single-pass path for E == 2560 or E == 2048 (16 threads/chunk):
+         * keeps R in registers across RMS and norm/inject (cuts R DRAM reads 2x),
+         * 100% thread utilization, 1 barrier total (down from 16). */
+        if (gl_SubgroupSize >= 16u && fast_16 && (E == 2560u || E == 2048u) && pc.ninj == 4u) {
             uint ch = tid >> 4u;       /* 0..7 */
             uint tc = tid & 15u;       /* 0..15 */
-            uint i0 = ch * 80u + tc;
+            uint per4 = (E == 2560u) ? 80u : 64u;
+            uint i0 = ch * per4 + tc;
             V4 r4 = V4(r_addr), x4 = V4(x_addr), g4 = V4(g_addr);
             vec4 rv0 = r4.v[i0 + 0u];
             vec4 rv1 = r4.v[i0 + 16u];
             vec4 rv2 = r4.v[i0 + 32u];
             vec4 rv3 = r4.v[i0 + 48u];
-            vec4 rv4 = r4.v[i0 + 64u];
-            float ss = dot(rv0, rv0) + dot(rv1, rv1) + dot(rv2, rv2) + dot(rv3, rv3) + dot(rv4, rv4);
+            vec4 rv4 = (E == 2560u) ? r4.v[i0 + 64u] : vec4(0.0);
+            float ss = dot(rv0, rv0) + dot(rv1, rv1) + dot(rv2, rv2) + dot(rv3, rv3)
+                     + ((E == 2560u) ? dot(rv4, rv4) : 0.0);
             float rs = subgroupAdd(ss);
             if (lane == 0u) ssum[0][sg] = rs;
             barrier();
-            float inv = inversesqrt((ssum[0][0] + ssum[0][1] + ssum[0][2] + ssum[0][3]) * (1.0 / 2560.0) + pc.eps);
+            float inv = inversesqrt(read_ssum(0u) / float(E) + pc.eps);
             uint b4 = base_col >> 2u;
-            H4 w0 = H4(pc.w + 0ul * uint64_t(pc.row_bytes));
-            H4 w1 = H4(pc.w + 1ul * uint64_t(pc.row_bytes));
-            H4 w2 = H4(pc.w + 2ul * uint64_t(pc.row_bytes));
-            H4 w3 = H4(pc.w + 3ul * uint64_t(pc.row_bytes));
             vec4 v0 = rv0 * inv * g4.v[i0 + 0u];  x4.v[i0 + 0u]  = v0;
             vec4 v1 = rv1 * inv * g4.v[i0 + 16u]; x4.v[i0 + 16u] = v1;
             vec4 v2 = rv2 * inv * g4.v[i0 + 32u]; x4.v[i0 + 32u] = v2;
             vec4 v3 = rv3 * inv * g4.v[i0 + 48u]; x4.v[i0 + 48u] = v3;
-            vec4 v4 = rv4 * inv * g4.v[i0 + 64u]; x4.v[i0 + 64u] = v4;
+            vec4 v4 = vec4(0.0);
+            if (E == 2560u) { v4 = rv4 * inv * g4.v[i0 + 64u]; x4.v[i0 + 64u] = v4; }
             uint bi = b4 + i0;
-            vec4 d_sum = vec4(dot(vec4(w0.v[bi + 0u]),  v0), dot(vec4(w1.v[bi + 0u]),  v0),
+            vec4 d_sum = vec4(0.0);
+            if (wtype == 1u) {
+                H4 w0 = H4(pc.w + 0ul * uint64_t(pc.row_bytes));
+                H4 w1 = H4(pc.w + 1ul * uint64_t(pc.row_bytes));
+                H4 w2 = H4(pc.w + 2ul * uint64_t(pc.row_bytes));
+                H4 w3 = H4(pc.w + 3ul * uint64_t(pc.row_bytes));
+                d_sum  = vec4(dot(vec4(w0.v[bi + 0u]),  v0), dot(vec4(w1.v[bi + 0u]),  v0),
                               dot(vec4(w2.v[bi + 0u]),  v0), dot(vec4(w3.v[bi + 0u]),  v0));
-            d_sum     += vec4(dot(vec4(w0.v[bi + 16u]), v1), dot(vec4(w1.v[bi + 16u]), v1),
+                d_sum += vec4(dot(vec4(w0.v[bi + 16u]), v1), dot(vec4(w1.v[bi + 16u]), v1),
                               dot(vec4(w2.v[bi + 16u]), v1), dot(vec4(w3.v[bi + 16u]), v1));
-            d_sum     += vec4(dot(vec4(w0.v[bi + 32u]), v2), dot(vec4(w1.v[bi + 32u]), v2),
+                d_sum += vec4(dot(vec4(w0.v[bi + 32u]), v2), dot(vec4(w1.v[bi + 32u]), v2),
                               dot(vec4(w2.v[bi + 32u]), v2), dot(vec4(w3.v[bi + 32u]), v2));
-            d_sum     += vec4(dot(vec4(w0.v[bi + 48u]), v3), dot(vec4(w1.v[bi + 48u]), v3),
+                d_sum += vec4(dot(vec4(w0.v[bi + 48u]), v3), dot(vec4(w1.v[bi + 48u]), v3),
                               dot(vec4(w2.v[bi + 48u]), v3), dot(vec4(w3.v[bi + 48u]), v3));
-            d_sum     += vec4(dot(vec4(w0.v[bi + 64u]), v4), dot(vec4(w1.v[bi + 64u]), v4),
-                              dot(vec4(w2.v[bi + 64u]), v4), dot(vec4(w3.v[bi + 64u]), v4));
+                if (E == 2560u) {
+                    d_sum += vec4(dot(vec4(w0.v[bi + 64u]), v4), dot(vec4(w1.v[bi + 64u]), v4),
+                                  dot(vec4(w2.v[bi + 64u]), v4), dot(vec4(w3.v[bi + 64u]), v4));
+                }
+            } else {
+                U16V4 w0 = U16V4(pc.w + 0ul * uint64_t(pc.row_bytes));
+                U16V4 w1 = U16V4(pc.w + 1ul * uint64_t(pc.row_bytes));
+                U16V4 w2 = U16V4(pc.w + 2ul * uint64_t(pc.row_bytes));
+                U16V4 w3 = U16V4(pc.w + 3ul * uint64_t(pc.row_bytes));
+                d_sum  = vec4(dot(bf16x4(w0.v[bi + 0u]),  v0), dot(bf16x4(w1.v[bi + 0u]),  v0),
+                              dot(bf16x4(w2.v[bi + 0u]),  v0), dot(bf16x4(w3.v[bi + 0u]),  v0));
+                d_sum += vec4(dot(bf16x4(w0.v[bi + 16u]), v1), dot(bf16x4(w1.v[bi + 16u]), v1),
+                              dot(bf16x4(w2.v[bi + 16u]), v1), dot(bf16x4(w3.v[bi + 16u]), v1));
+                d_sum += vec4(dot(bf16x4(w0.v[bi + 32u]), v2), dot(bf16x4(w1.v[bi + 32u]), v2),
+                              dot(bf16x4(w2.v[bi + 32u]), v2), dot(bf16x4(w3.v[bi + 32u]), v2));
+                d_sum += vec4(dot(bf16x4(w0.v[bi + 48u]), v3), dot(bf16x4(w1.v[bi + 48u]), v3),
+                              dot(bf16x4(w2.v[bi + 48u]), v3), dot(bf16x4(w3.v[bi + 48u]), v3));
+                if (E == 2560u) {
+                    d_sum += vec4(dot(bf16x4(w0.v[bi + 64u]), v4), dot(bf16x4(w1.v[bi + 64u]), v4),
+                                  dot(bf16x4(w2.v[bi + 64u]), v4), dot(bf16x4(w3.v[bi + 64u]), v4));
+                }
+            }
             d_sum += subgroupShuffleXor(d_sum, 1u);
             d_sum += subgroupShuffleXor(d_sum, 2u);
             d_sum += subgroupShuffleXor(d_sum, 4u);
@@ -249,11 +292,11 @@ void main() {
         float rs = subgroupAdd(ss);
         if (lane == 0u) ssum[0][sg] = rs;
         barrier();
-        float inv = inversesqrt((ssum[0][0] + ssum[0][1] + ssum[0][2] + ssum[0][3]) / float(E) + pc.eps);
+        float inv = inversesqrt(read_ssum(0u) / float(E) + pc.eps);
         for (uint chunk = 0u; chunk < 8u; chunk++) {
             uint i0 = chunk * per, i1 = min(E, i0 + per);
             float acc[4] = float[4](0.0, 0.0, 0.0, 0.0);
-            if (fast_f16 && ((i1 & 3u) == 0u)) {
+            if (fast_16 && ((i1 & 3u) == 0u)) {
                 V4 r4 = V4(r_addr), x4 = V4(x_addr), g4 = V4(g_addr);
                 uint b4 = base_col >> 2u;
                 uint s4 = i0 >> 2u, e4 = i1 >> 2u;
@@ -261,7 +304,8 @@ void main() {
                     vec4 v = r4.v[i] * inv * g4.v[i];
                     x4.v[i] = v;
                     for (uint j = 0u; j < pc.ninj; j++) {
-                        vec4 wv = vec4(H4(pc.w + uint64_t(j) * uint64_t(pc.row_bytes)).v[b4 + i]);
+                        uint64_t wp = pc.w + uint64_t(j) * uint64_t(pc.row_bytes);
+                        vec4 wv = (wtype == 1u) ? vec4(H4(wp).v[b4 + i]) : bf16x4(U16V4(wp).v[b4 + i]);
                         acc[j] += dot(wv, v);
                     }
                 }
@@ -291,7 +335,7 @@ void main() {
             }
             barrier();
             if (tid < pc.ninj) {
-                float tot = ssum[1u + tid][0] + ssum[1u + tid][1] + ssum[1u + tid][2] + ssum[1u + tid][3];
+                float tot = read_ssum(1u + tid);
                 uint64_t ioff = (((uint64_t(t) * uint64_t(pc.hc) + uint64_t(s)) * 8ul + uint64_t(chunk)) * uint64_t(pc.ninj) + uint64_t(tid)) * 4ul;
                 F(pc.inj + ioff).v[0] = tot;
             }
@@ -319,7 +363,8 @@ void main() {
         }
         if (d0 >= E) return;
 
-        if (pc.hc == 4u && use_shared && pc.type == 1u && ((pc.rank & 31u) == 0u) &&
+        uint wtype = WEIGHT_TYPE == 99u ? pc.type : WEIGHT_TYPE;
+        if (pc.hc == 4u && use_shared && (wtype == 1u || wtype == 30u) && ((pc.rank & 31u) == 0u) &&
             (((pc.w | uint64_t(pc.row_bytes)) & 7ul) == 0ul)) {
             uint s = lane >> 3u;
             uint l = lane & 7u;
@@ -335,8 +380,13 @@ void main() {
                 vec4 lv0 = s_lo4[k4];
                 vec4 lv1 = s_lo4[k4 + 1u];
                 for (uint r = 0u; r < NR_D; r++) {
-                    H4 wr = H4(wbase[r]);
-                    acc[r] += dot(vec4(wr.v[0]), lv0) + dot(vec4(wr.v[1]), lv1);
+                    if (wtype == 1u) {
+                        H4 wr = H4(wbase[r]);
+                        acc[r] += dot(vec4(wr.v[0]), lv0) + dot(vec4(wr.v[1]), lv1);
+                    } else {
+                        U16V4 wr = U16V4(wbase[r]);
+                        acc[r] += dot(bf16x4(wr.v[0]), lv0) + dot(bf16x4(wr.v[1]), lv1);
+                    }
                     wbase[r] += 128ul;
                 }
             }

@@ -89,6 +89,7 @@ typedef struct {
     VkPhysicalDevice16BitStorageFeatures f16s;
     VkPhysicalDeviceSubgroupProperties subgroup;
     VkPhysicalDeviceFeatures core;
+    uint32_t max_shared_mem;
     int coop_mat_f16;
     int coop_mat_f32;
     VkDevice device;
@@ -498,6 +499,15 @@ static int vulkan_init(void) {
     };
     vkGetPhysicalDeviceProperties2(chosen, &properties);
     g_vk.props = properties.properties;
+    g_vk.max_shared_mem = g_vk.props.limits.maxComputeSharedMemorySize;
+    {
+        const char *smem_env = getenv("DS4_VK_MAX_SMEM");
+        if (smem_env && smem_env[0]) {
+            long long req = atoll(smem_env);
+            if (req >= 4096 && (uint64_t)req < (uint64_t)g_vk.max_shared_mem)
+                g_vk.max_shared_mem = (uint32_t)req;
+        }
+    }
     vkGetPhysicalDeviceMemoryProperties(chosen, &g_vk.mem_props);
 
     uint32_t ext_count = 0;
@@ -667,6 +677,10 @@ static int vulkan_init(void) {
     }
     g_initialized = 1;
     return 1;
+}
+
+static bool vk_smem_ok(uint32_t bytes) {
+    return g_vk.max_shared_mem >= bytes;
 }
 
 int ds4_gpu_init(void) {
@@ -1763,19 +1777,19 @@ static int vk_matmul_impl(ds4_gpu_tensor *out, const void *model_map, uint64_t m
         const ds4_gpu_tensor *rd[] = { x };
         const ds4_gpu_tensor *wr[] = { out };
         if (n_tok >= 8u && g_vk.subgroup.subgroupSize == 32u) {
-            if (exact_fp32 && g_vk.coop_mat_f32) {
+            if (exact_fp32 && g_vk.coop_mat_f32 && vk_smem_ok(8448u)) {
                 uint32_t rb = (out_dim + 31u) / 32u;
                 uint32_t tb = (n_tok + 31u) / 32u;
                 if (tb <= g_vk.props.limits.maxComputeWorkGroupCount[2])
                     return vk_dispatch_rw("dense_mm_f32", &pc, sizeof(pc),
                                           rb < 65535u ? rb : 65535u,
                                           (rb + 65534u) / 65535u, tb, NULL, spec, rd, 1, wr, 1);
-            } else if (!exact_fp32 && n_tok > 8u && g_vk.coop_mat_f16) {
+            } else if (!exact_fp32 && n_tok > 8u && g_vk.coop_mat_f16 && vk_smem_ok(6912u)) {
                 uint32_t fast_aligned = ((in_dim & 31u) == 0u && (x->address & 15u) == 0u &&
-                    (type == 8u || (type == 1u && ((addr | rowb) & 15u) == 0u))) ? 1u : 0u;
+                    (type == 8u || ((type == 1u || type == 30u) && ((addr | rowb) & 15u) == 0u))) ? 1u : 0u;
                 const uint32_t mm_spec[] = { type, fast_aligned, 0u };
                 uint32_t rb = (out_dim + 63u) / 64u;
-                int use_t32 = (n_tok <= 32u || out_dim <= 256u);
+                int use_t32 = (n_tok <= 32u || out_dim <= 256u || !vk_smem_ok(9216u));
                 if (use_t32) {
                     uint32_t tb = (n_tok + 31u) / 32u;
                     if (tb <= g_vk.props.limits.maxComputeWorkGroupCount[0] &&
@@ -1801,9 +1815,11 @@ static int vk_matmul_impl(ds4_gpu_tensor *out, const void *model_map, uint64_t m
             (type != 0u || ((addr | rowb) & 15u) == 0u)) {
             uint32_t t_batch = (n_tok >= 2u && n_tok <= 5u) ? n_tok : 1u;
             uint32_t coop = (out_dim <= 640u && type != 2u) ? 1u : 0u;
-            uint32_t nr_sg = coop ? 2u : ((type == 8u && out_dim >= 2048u) ? 4u : 2u);
+            uint32_t nr_sg = coop ? 2u :
+                (((type == 8u && out_dim >= 2048u) ||
+                  (type == 30u && out_dim >= 2048u && t_batch == 1u)) ? 4u : 2u);
             if (type == 0u && out_dim >= 256u) {
-                coop = (t_batch > 1u && out_dim <= 640u) ? 1u : 0u;
+                coop = 0u;
                 nr_sg = 1u;
             }
             uint32_t nr = coop ? nr_sg : (4u * nr_sg);
@@ -2160,14 +2176,15 @@ int ds4_gpu_qwen4_hc_gate_mix_tensor(
     VkHcPush pc={.x=xn->address,.lo=lo->address,.w=w,.out_data=mixed->address,
         .mode=2,.tokens=n_tokens,.embd=n_embd,.hc=n_hc,.rank=n_rank,.type=weight_type,.row_bytes=rowb};
     const ds4_gpu_tensor *rd[] = { xn, lo }, *wr[] = { mixed };
-    if (n_hc == 4u && weight_type == 1u && n_rank <= 512u && (n_rank & 31u) == 0u &&
+    if (n_hc == 4u && (weight_type == 1u || weight_type == 30u) && n_rank <= 512u && (n_rank & 31u) == 0u &&
         ((w | rowb) & 7u) == 0u && g_vk.subgroup.subgroupSize == 32u &&
         g_vk.props.limits.maxComputeWorkGroupInvocations >= 512u &&
         g_vk.props.limits.maxComputeWorkGroupSize[0] >= 512u) {
         uint32_t t_batch = (n_tokens >= 2u && n_tokens <= 4u &&
                             (uint64_t)n_tokens * (n_rank >> 2u) <= 320u) ? n_tokens : 1u;
-        uint32_t rank320 = (n_rank == 320u && ((w | rowb) & 15u) == 0u) ? 1u : 0u;
-        const uint32_t mspec[3] = { rank320, t_batch, 0u };
+        uint32_t rank_spec = (n_rank == 320u && ((w | rowb) & 15u) == 0u) ? 1u
+                           : (n_rank == 256u && ((w | rowb) & 15u) == 0u) ? 2u : 0u;
+        const uint32_t mspec[3] = { rank_spec, t_batch, weight_type == 30u ? 1u : 0u };
         return vk_dispatch_rw("qwen_hc_mix", &pc, sizeof(pc), (n_embd + 15u) / 16u, t_batch > 1u ? 1u : n_tokens, 1,
                               NULL, mspec, rd, 2, wr, 1);
     }
@@ -2445,7 +2462,7 @@ int ds4_gpu_qwen4_ple_conv_tensor(
     if (history->size < (uint64_t)H * n_channels * 4) return 0;
     uint64_t rowb = type_row_bytes(weight_type, conv_kernel);
     if (!rowb) return 0;
-    if (weight_type!=0 && weight_type!=1) return 0;
+    if (weight_type!=0 && weight_type!=1 && weight_type!=30) return 0;
     VkDeviceAddress wa = model_address(model_map, model_size, weight_offset, rowb * n_channels);
     if (!wa) return 0;
     if ((snap_history && !tensor_bounds(snap_history,0,(uint64_t)H*n_channels*4)) ||
@@ -2478,7 +2495,7 @@ int ds4_gpu_qwen4_router_topk_tensor(
     if (n_expert>1024) return 0;
     VkDeviceAddress gate_addr = 0;
     if (shared_gate) {
-        if (gate_type == 0u || gate_type == 1u || gate_type == 8u) {
+        if (gate_type == 0u || gate_type == 1u || gate_type == 8u || gate_type == 30u) {
             gate_addr = model_address(model_map, model_size, gate_offset, gate_row);
             if (!gate_addr) return 0;
         } else if (!vk_matmul(shared_gate,model_map,model_size,gate_offset,gate_type,in_dim,1,x,n_tokens)) {
@@ -2492,12 +2509,12 @@ int ds4_gpu_qwen4_router_topk_tensor(
         .mode=3,.rows=n_tokens,.dim=in_dim,.slots=n_used,.stride=gate_type,.count=n_expert};
     const ds4_gpu_tensor *rd[] = { logits, gate_addr ? x : NULL };
     const ds4_gpu_tensor *wr[] = { selected, weights, gate_addr ? shared_gate : NULL };
-    if (n_expert == 512u && n_used <= 32u && (logits->address & 15u) == 0u &&
+    if ((n_expert == 512u || n_expert == 256u) && n_used <= 32u && (logits->address & 15u) == 0u &&
         g_vk.subgroup.subgroupSize == 32u &&
         (g_vk.subgroup.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) &&
-        (!gate_addr || gate_type == 0u || gate_type == 1u ||
+        (!gate_addr || gate_type == 0u || gate_type == 1u || gate_type == 30u ||
          (gate_type == 8u && (in_dim % 32u) == 0u && (x->address & 15u) == 0u))) {
-        const uint32_t rspec[3] = { gate_addr ? gate_type : 99u, gate_addr ? 64u : 32u, 0u };
+        const uint32_t rspec[3] = { gate_addr ? gate_type : 99u, gate_addr ? 64u : 32u, n_expert == 256u ? 1u : 0u };
         return vk_dispatch_rw("qwen_router_topk", &pc, sizeof(pc), n_tokens, 1, 1, NULL, rspec,
                               rd, gate_addr ? 2u : 1u, wr, gate_addr ? 3u : 2u);
     }
@@ -2657,6 +2674,8 @@ int ds4_gpu_qwen4_attn_decode_tensor(
     }
     const bool use_mm = n_tokens > 8u && head_dim == 256u && (n_head / n_head_kv) <= 16u &&
         g_vk.coop_mat_f16 && g_vk.subgroup.subgroupSize == 32u &&
+        (g_vk.subgroup.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) &&
+        vk_smem_ok(22432u) &&
         !getenv("DS4_QWEN4_NO_ATTN_MM");
     /* Split-key partials take n_head * 64 * (head_dim + 2) floats per row
      * (1.5 MiB for Qwen3.8), so a full prefill chunk would need GiBs of
@@ -3170,7 +3189,7 @@ int ds4_vulkan_repack_qwen4_moe(const void *model_map, uint64_t model_size,
         for (uint32_t i = 0; i < started; i++) pthread_join(thrs[i], NULL);
     }
     /* Phase 2: IQ2_XXS split-half across 6 threads (transient staging freed on return). */
-    {
+    if (vk_smem_ok(9344u)) {
         uint32_t n_thr = n_layers < 6u ? n_layers : 6u;
         pthread_t thrs[6];
         uint32_t started = 0;
@@ -3283,11 +3302,18 @@ static int vk_moe_launch_rw(const char *name,const VkMoePush *pc,uint32_t gx,uin
 }
 
 static int vk_moe_type(uint32_t type) {
-    return type == 8u || type == 10u || type == 12u || type == 16u || type == 39u;
+    return type == 0u || type == 1u || type == 2u || type == 8u || type == 10u ||
+           type == 12u || type == 16u || type == 30u || type == 39u;
 }
 
-static bool vk_moe_uses_matrix(uint32_t in_dim) {
-    return g_vk.coop_mat_f16 && g_vk.subgroup.subgroupSize == 32u && in_dim % 32u == 0;
+static bool vk_moe_uses_matrix(uint32_t in_dim, uint32_t down, uint32_t weight_type,
+                               uint32_t repack_kind) {
+    if (!g_vk.coop_mat_f16 || g_vk.subgroup.subgroupSize != 32u || (in_dim % 32u) != 0u)
+        return false;
+    uint32_t need = down ? 7040u
+                         : (repack_kind == VK_REPACK_IQ2_BN ? 16128u
+                            : (weight_type == 16u ? 15872u : 11648u));
+    return vk_smem_ok(need);
 }
 
 static int vk_moe_map(const void *map, uint64_t size, uint32_t type,
@@ -3323,7 +3349,7 @@ static int vk_moe_dispatch(VkMoePush *pc, uint32_t n_tokens,
     if (pc->grouped == 2) {
         /* Compact the expert tiles on the GPU. A single indirect dispatch
          * replaces the CPU count readback and hundreds of serial dispatches. */
-        bool use_mm = vk_moe_uses_matrix(pc->in_dim);
+        bool use_mm = vk_moe_uses_matrix(pc->in_dim, pc->down, pc->weight_type, repack_kind);
         uint32_t tsz = use_mm ? 32u : 8u;
         uint32_t row_groups = use_mm ? (pc->out_dim + 63u) / 64u : pc->out_dim;
         uint64_t tiles=(uint64_t)pc->n_expert*((pc->list_cap+tsz-1ull)/tsz);
@@ -3374,7 +3400,7 @@ static int vk_moe_dispatch(VkMoePush *pc, uint32_t n_tokens,
         ((pc->weight_type != 16u && pc->weight_type != 12u) || (pc->in_dim % 256u) == 0u) &&
         ((pc->shared_type != 16u && pc->shared_type != 12u) || (pc->in_dim % 256u) == 0u)) {
         uint32_t tb = (n_tokens >= 2u && n_tokens <= 4u) ? n_tokens : 1u;
-        if (!pc->down && pc->weight_type == 16u &&
+        if (!pc->down && pc->weight_type == 16u && vk_smem_ok(9344u) &&
             repack_kind == VK_REPACK_IQ2_BN && pc->in_dim <= 2560u &&
             (pc->n_out == pc->n_slots || pc->shared_type == 8u)) {
             const uint32_t bspec[3] = { pc->shared_type, 0u, 0u };
@@ -3399,7 +3425,7 @@ static int vk_moe_dispatch(VkMoePush *pc, uint32_t n_tokens,
             pc->tokens = n_tokens;
             return vk_dispatch_rw("qwen_moe_decode_iq2",pc,sizeof(*pc),(pc->out_dim+rows_per_wg-1u)/rows_per_wg,pc->n_out,n_tokens,NULL,ispec,rd,2,wr,1);
         }
-        uint32_t nr_sg = (pc->down && pc->weight_type == 10u) ? 4u : 2u;
+        uint32_t nr_sg = (pc->down && (pc->weight_type == 10u || pc->weight_type == 12u)) ? 4u : 2u;
         uint32_t rows_per_wg = 4u * nr_sg;
         pc->tokens = n_tokens;
         const uint32_t dspec[] = { pc->weight_type, pc->down | (tb << 1u), pc->shared_type };
@@ -4159,7 +4185,7 @@ int ds4_vulkan_streaming_enabled(void) { return g_stream.enabled; }
  * The weights cover one expert, so its token list can be dispatched directly. */
 static int vk_moe_stream_projection(VkMoePush *pc, uint32_t count, int no_barrier) {
     const uint32_t spec[] = { pc->weight_type, pc->down, pc->shared_type };
-    if (pc->grouped == 4 && vk_moe_uses_matrix(pc->in_dim)) {
+    if (pc->grouped == 4 && vk_moe_uses_matrix(pc->in_dim, pc->down, pc->weight_type, VK_REPACK_NONE)) {
         const char *shader = pc->down ? "qwen_moe_mm_down" : "qwen_moe_mm_mid";
         return vk_dispatch_core(shader, pc, sizeof(*pc), (pc->out_dim + 63u) / 64u, (count + 31u) / 32u, 1,
                                 NULL, spec, NULL, 0, NULL, 0, no_barrier);

@@ -2,6 +2,7 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_scalar_block_layout : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_KHR_shader_subgroup_basic : require
@@ -9,18 +10,21 @@
 
 /* Dedicated zero-barrier, 0 B shared-memory router_topk (+ parallel shared_gate):
  * - 64 threads = 2 independent subgroups running concurrently with ZERO barriers:
- *   - sg 0: loads logits[512] into registers (4 vec4s/lane), runs register-bitmask
- *           top-k (zero scratch spills), accumulates my_w in a single register.
+ *   - sg 0: loads logits[512] (or logits[256] when COUNT_256 != 0) into registers,
+ *           runs register-bitmask top-k (zero scratch spills), accumulates my_w in a single register.
  *   - sg 1: computes shared_gate dot(x, w_sh) in parallel with subgroupAdd (zero barriers). */
 layout(local_size_x = 64, local_size_x_id = 1) in;
 
-layout(constant_id = 0) const uint GATE_TYPE = 0u; /* 0=F32, 1=F16, 8=Q8_0, 99=none */
+layout(constant_id = 0) const uint GATE_TYPE = 0u; /* 0=F32, 1=F16, 8=Q8_0, 30=BF16, 99=none */
+layout(constant_id = 2) const uint COUNT_256 = 0u; /* 0=512 experts, 1=256 experts */
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer I { int v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer H { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16 { uint16_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer H4 { f16vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer U16V4 { u16vec4 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer I8V4 { i8vec4 v[]; };
 
 layout(push_constant) uniform PC {
@@ -56,6 +60,20 @@ void main() {
                 F x = F(xaddr); H gw = H(pc.e);
                 for (uint k = lane; k < pc.dim; k += 32u) acc += float(gw.v[k]) * x.v[k];
             }
+        } else if (GATE_TYPE == 30u) {
+            if (((pc.dim & 3u) == 0u) && ((xaddr & 15ul) == 0ul)) {
+                V4 x4 = V4(xaddr); U16V4 gw4 = U16V4(pc.e);
+                uint d4 = pc.dim >> 2u;
+                for (uint k = lane; k < d4; k += 32u) {
+                    u16vec4 b = gw4.v[k];
+                    vec4 wv = vec4(uintBitsToFloat(uint(b.x) << 16u), uintBitsToFloat(uint(b.y) << 16u),
+                                   uintBitsToFloat(uint(b.z) << 16u), uintBitsToFloat(uint(b.w) << 16u));
+                    acc += dot(wv, x4.v[k]);
+                }
+            } else {
+                F x = F(xaddr); U16 gw = U16(pc.e);
+                for (uint k = lane; k < pc.dim; k += 32u) acc += uintBitsToFloat(uint(gw.v[k]) << 16u) * x.v[k];
+            }
         } else if (GATE_TYPE == 8u) {
             uint ix = lane >> 2u, il = lane & 3u;
             uint nb = pc.dim >> 5u;
@@ -76,13 +94,13 @@ void main() {
         return;
     }
 
-    /* sg == 0: zero-shared-memory, zero-barrier register-bitmask top-k on 512 logits. */
-    uint64_t laddr = pc.a + uint64_t(t) * 2048ul;
+    /* sg == 0: zero-shared-memory, zero-barrier register-bitmask top-k on 256 or 512 logits. */
+    uint64_t laddr = pc.a + uint64_t(t) * (COUNT_256 != 0u ? 1024ul : 2048ul);
     V4 lv = V4(laddr);
     vec4 v0 = lv.v[0u * 32u + lane];
     vec4 v1 = lv.v[1u * 32u + lane];
-    vec4 v2 = lv.v[2u * 32u + lane];
-    vec4 v3 = lv.v[3u * 32u + lane];
+    vec4 v2 = COUNT_256 != 0u ? vec4(0.0) : lv.v[2u * 32u + lane];
+    vec4 v3 = COUNT_256 != 0u ? vec4(0.0) : lv.v[3u * 32u + lane];
     uint used = 0u;
     uint base0 = lane * 4u;
     uint base1 = (32u + lane) * 4u;
@@ -102,10 +120,12 @@ void main() {
         CHK(2u,  v0.z, base0 + 2u); CHK(3u,  v0.w, base0 + 3u);
         CHK(4u,  v1.x, base1 + 0u); CHK(5u,  v1.y, base1 + 1u);
         CHK(6u,  v1.z, base1 + 2u); CHK(7u,  v1.w, base1 + 3u);
-        CHK(8u,  v2.x, base2 + 0u); CHK(9u,  v2.y, base2 + 1u);
-        CHK(10u, v2.z, base2 + 2u); CHK(11u, v2.w, base2 + 3u);
-        CHK(12u, v3.x, base3 + 0u); CHK(13u, v3.y, base3 + 1u);
-        CHK(14u, v3.z, base3 + 2u); CHK(15u, v3.w, base3 + 3u);
+        if (COUNT_256 == 0u) {
+            CHK(8u,  v2.x, base2 + 0u); CHK(9u,  v2.y, base2 + 1u);
+            CHK(10u, v2.z, base2 + 2u); CHK(11u, v2.w, base2 + 3u);
+            CHK(12u, v3.x, base3 + 0u); CHK(13u, v3.y, base3 + 1u);
+            CHK(14u, v3.z, base3 + 2u); CHK(15u, v3.w, base3 + 3u);
+        }
         #undef CHK
         float bval = subgroupMax(v);
         uint best = subgroupMin(v == bval ? idx : 0xffffffffu);

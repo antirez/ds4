@@ -1,5 +1,6 @@
 #version 460
 #extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_KHR_shader_subgroup_basic : require
@@ -10,6 +11,7 @@ layout(local_size_x = 128) in;
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) buffer H { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16 { uint16_t v[]; };
 
 layout(push_constant) uniform PC {
     uint64_t r, key, value, gated, normed, gk, gq, gc, history, w, snap, snap2;
@@ -124,21 +126,49 @@ void main() {
         uint c = gl_GlobalInvocationID.x, C = pc.channels, K = pc.kernel, history = (K - 1u) * pc.dilation;
         if (c >= C) return;
         F r = F(pc.r), g = F(pc.gated), n = F(pc.normed), hist = F(pc.history);
-        for (uint t = 0u; t < pc.tokens; t++) {
-            float acc = 0.0;
-            for (uint k = 0u; k < K; k++) {
-                uint back = (K - 1u - k) * pc.dilation;
-                float hv = back == 0u ? n.v[t * C + c] : hist.v[(history - back) * C + c];
-                float w = pc.type == 1u ? float(H(pc.w).v[c * K + k]) : F(pc.w).v[c * K + k];
-                acc += w * hv;
+        if (history <= 16u) {
+            float hr[16];
+            for (uint h = 0u; h < history; h++) hr[h] = hist.v[h * C + c];
+            for (uint t = 0u; t < pc.tokens; t++) {
+                float acc = 0.0;
+                for (uint k = 0u; k < K; k++) {
+                    uint back = (K - 1u - k) * pc.dilation;
+                    float hv = back == 0u ? n.v[t * C + c] : hr[history - back];
+                    uint idx = c * K + k;
+                    float w = pc.type == 30u ? uintBitsToFloat(uint(U16(pc.w).v[idx]) << 16u)
+                            : pc.type == 1u ? float(H(pc.w).v[idx])
+                            : F(pc.w).v[idx];
+                    acc += w * hv;
+                }
+                r.v[t * C + c] += g.v[t * C + c] + acc * sigmoid(acc);
+                for (uint h = 0u; h + 1u < history; h++) hr[h] = hr[h + 1u];
+                hr[history - 1u] = n.v[t * C + c];
+                if (pc.snap != 0ul && t == pc.snap_tok)
+                    for (uint h = 0u; h < history; h++) F(pc.snap).v[h * C + c] = hr[h];
+                if (pc.snap2 != 0ul && t == pc.snap2_tok)
+                    for (uint h = 0u; h < history; h++) F(pc.snap2).v[h * C + c] = hr[h];
             }
-            r.v[t * C + c] += g.v[t * C + c] + acc * sigmoid(acc);
-            for (uint h = 0u; h + 1u < history; h++) hist.v[h * C + c] = hist.v[(h + 1u) * C + c];
-            hist.v[(history - 1u) * C + c] = n.v[t * C + c];
-            if (pc.snap != 0ul && t == pc.snap_tok)
-                for (uint h = 0u; h < history; h++) F(pc.snap).v[h * C + c] = hist.v[h * C + c];
-            if (pc.snap2 != 0ul && t == pc.snap2_tok)
-                for (uint h = 0u; h < history; h++) F(pc.snap2).v[h * C + c] = hist.v[h * C + c];
+            for (uint h = 0u; h < history; h++) hist.v[h * C + c] = hr[h];
+        } else {
+            for (uint t = 0u; t < pc.tokens; t++) {
+                float acc = 0.0;
+                for (uint k = 0u; k < K; k++) {
+                    uint back = (K - 1u - k) * pc.dilation;
+                    float hv = back == 0u ? n.v[t * C + c] : hist.v[(history - back) * C + c];
+                    uint idx = c * K + k;
+                    float w = pc.type == 30u ? uintBitsToFloat(uint(U16(pc.w).v[idx]) << 16u)
+                            : pc.type == 1u ? float(H(pc.w).v[idx])
+                            : F(pc.w).v[idx];
+                    acc += w * hv;
+                }
+                r.v[t * C + c] += g.v[t * C + c] + acc * sigmoid(acc);
+                for (uint h = 0u; h + 1u < history; h++) hist.v[h * C + c] = hist.v[(h + 1u) * C + c];
+                hist.v[(history - 1u) * C + c] = n.v[t * C + c];
+                if (pc.snap != 0ul && t == pc.snap_tok)
+                    for (uint h = 0u; h < history; h++) F(pc.snap).v[h * C + c] = hist.v[h * C + c];
+                if (pc.snap2 != 0ul && t == pc.snap2_tok)
+                    for (uint h = 0u; h < history; h++) F(pc.snap2).v[h * C + c] = hist.v[h * C + c];
+            }
         }
     }
 }

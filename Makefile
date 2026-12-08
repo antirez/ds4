@@ -855,6 +855,17 @@ test-qwen4-vulkan: tests/test_qwen4_kernels_vulkan
 tests/test_qwen4_kernels_vulkan: tests/test_qwen4_kernels_vulkan.o ds4_vulkan.o | $(VULKAN_SPV)
 	$(CC) $(VULKAN_CFLAGS) -o $@ tests/test_qwen4_kernels_vulkan.o ds4_vulkan.o $(VULKAN_LDLIBS)
 
+tests/test_qwen4_production_vulkan.o: tests/test_qwen4_production.c tests/test_qwen4_kernels.c ds4.h ds4_gpu.h ds4_vulkan.h
+	$(CC) $(VULKAN_CFLAGS) -I. -Wno-unused-function -c -o $@ tests/test_qwen4_production.c
+
+tests/test_qwen4_production_vulkan: tests/test_qwen4_production_vulkan.o ds4_vulkan.o | $(VULKAN_SPV)
+	$(CC) $(VULKAN_CFLAGS) -o $@ tests/test_qwen4_production_vulkan.o ds4_vulkan.o $(VULKAN_LDLIBS)
+
+.PHONY: test-qwen4-vulkan-production
+test-qwen4-vulkan-production: tests/test_qwen4_production_vulkan
+	@for rows in 33 769 2049; do ./tests/test_qwen4_production_vulkan Q4-35B $$rows || exit 1; done
+	@for rows in 33 769; do ./tests/test_qwen4_production_vulkan BF16-35B $$rows || exit 1; done
+
 tests/test_vulkan_runtime: tests/test_vulkan_runtime.c ds4_vulkan.h ds4_vulkan.o | $(VULKAN_SPV)
 	$(CC) $(VULKAN_CFLAGS) -I. -o $@ $< ds4_vulkan.o $(VULKAN_LDLIBS)
 
@@ -1628,7 +1639,7 @@ ds4_cpu_test_hooks.o ds4_cuda_test_hooks.o tests/test_session_state.o \
 tests/test_session_state_gpu.o: ds4_tool_text.h
 
 clean:
-	rm -f tests/test_qwen4_kernels_vulkan tests/test_vulkan_runtime tests/test_vulkan_streaming tests/test_vulkan_moe_repack tests/test_qwen4_vulkan_ssd vulkan/*.spv
+	rm -f tests/test_qwen4_kernels_vulkan tests/test_qwen4_production_vulkan tests/test_vulkan_runtime tests/test_vulkan_streaming tests/test_vulkan_moe_repack tests/test_qwen4_vulkan_ssd vulkan/*.spv
 	rm -f tests/test_mmvq_cuda tests/test_mmvq_rocm
 	rm -f tests/test_qwen4_ngrams
 	rm -f tests/test_qwen4_memory tests/test_qwen4_mtp_policy tests/test_qwen4_ssd_experts

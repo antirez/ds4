@@ -951,7 +951,7 @@ static void test_attn_mm_keys(uint32_t T, uint32_t pos0, bool sparse, uint32_t k
     }
     char name[96];
     snprintf(name, sizeof(name), "attn mm T=%u H=%u pos0=%u %s%s", T, H, pos0, sparse ? "sparse" : "dense", split ? " split" : "");
-#if defined(__APPLE__) || defined(DS4_VULKAN_BUILD)
+#ifdef __APPLE__
     require_ok(worst <= 4e-3 * scale, name);
 #else
     require_ok(worst <= 3e-5 * scale, name);
@@ -1274,10 +1274,11 @@ static void test_ple(arena_t *a, uint32_t E, uint32_t T, uint32_t tap_type) {
 
 /* ---- router ---- */
 
-static void test_router(arena_t *a, uint32_t NE, uint32_t k, uint32_t T) {
-    const uint32_t E = 2560;
+static void test_router_t(arena_t *a, uint32_t NE, uint32_t k, uint32_t T, uint32_t E, uint32_t gate_type) {
     double *gate_w;
-    const uint64_t gate_off = arena_f32(a, E, &gate_w, -0.05f, 0.05f);
+    const uint64_t gate_off = gate_type == 30u
+        ? arena_bf16(a, E, &gate_w, 0.05f)
+        : arena_f32(a, E, &gate_w, -0.05f, 0.05f);
     float *x = rand_vec((uint64_t)T * E, 1.0f);
     float *logits = rand_vec((uint64_t)T * NE, 3.0f);
     ds4_gpu_tensor *gl = upload(logits, (uint64_t)T * NE);
@@ -1285,7 +1286,7 @@ static void test_router(arena_t *a, uint32_t NE, uint32_t k, uint32_t T) {
     ds4_gpu_tensor *gsel = ds4_gpu_tensor_alloc((uint64_t)T * k * 4);
     ds4_gpu_tensor *gw = upload(NULL, (uint64_t)T * k);
     ds4_gpu_tensor *gsg = upload(NULL, T);
-    require_ok(ds4_gpu_qwen4_router_topk_tensor(gsel, gw, gl, gx, a->base, a->size, gate_off, 0u, E, gsg, T, NE, k), "router");
+    require_ok(ds4_gpu_qwen4_router_topk_tensor(gsel, gw, gl, gx, a->base, a->size, gate_off, gate_type, E, gsg, T, NE, k), "router");
     char name[96];
     {
         double *ref = malloc(T * sizeof(double));
@@ -1335,6 +1336,10 @@ static void test_router(arena_t *a, uint32_t NE, uint32_t k, uint32_t T) {
     snprintf(name, sizeof(name), "router NE=%u k=%u T=%u: softmax top-k", NE, k, T);
     printf("  %-44s ok  max|d|=%.2e\n", name, worst);
     free(w); free(sel); ds4_gpu_tensor_free(gw); ds4_gpu_tensor_free(gsel); ds4_gpu_tensor_free(gl); free(logits);
+}
+
+static void test_router(arena_t *a, uint32_t NE, uint32_t k, uint32_t T) {
+    test_router_t(a, NE, k, T, 2560u, 0u);
 }
 
 /* ---- attention + indexer ---- */
@@ -1728,6 +1733,7 @@ static void test_attention_rows(arena_t *a) {
 /* ---- routed experts ---- */
 
 static uint64_t arena_tier(arena_t *a, uint32_t wtype, uint64_t rows, uint64_t cols, double **shadow) {
+    if (wtype == 30u) return arena_bf16(a, rows * cols, shadow, 0.05f);
     if (wtype == 39u) return arena_mxfp4(a, rows, cols, shadow);
     return wtype == 12u ? arena_q4_K(a, rows, cols, shadow, 0.05f) :
            wtype == 10u ? arena_q2_K(a, rows, cols, shadow, 0.05f) :
@@ -1836,25 +1842,32 @@ static void test_idx_prefilter(void) {
 
 /* Routed gate/up and down types can differ; shared experts stay Q8_0
  * for quantized cases and F32 for the F32 case. */
-static void test_moe_types(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, uint32_t F,
-                           uint32_t T, uint32_t wtype, uint32_t dtype) {
+static void test_moe_types_shared(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, uint32_t F,
+                                  uint32_t T, uint32_t wtype, uint32_t dtype, uint32_t shared_type) {
     /* Nonzero random padding ensures kernels ignore the physical tail. */
     const uint32_t DF = dtype == 10u ? (F + 255u) / 256u * 256u : F;
     double *gate_w, *up_w, *down_w, *sg_w, *su_w, *sd_w;
     uint64_t gate_off, up_off, down_off, sg_off, su_off, sd_off;
     const bool q8 = wtype != 0u;
-    const char *tier_name = wtype == 12u ? "q4_K" : wtype == 10u ? "q2_K" : wtype == 16u ? "iq2_xxs" : wtype == 39u ? "mxfp4" : q8 ? "q8_0" : "f32";
+    const char *tier_name = wtype == 12u ? "q4_K" : wtype == 10u ? "q2_K" : wtype == 16u ? "iq2_xxs" : wtype == 39u ? "mxfp4" : wtype == 30u ? "bf16" : q8 ? "q8_0" : "f32";
     if (q8) {
         gate_off = arena_tier(a, wtype, (uint64_t)NE * F, E, &gate_w);
         up_off = arena_tier(a, wtype, (uint64_t)NE * F, E, &up_w);
         down_off = arena_tier(a, dtype, (uint64_t)NE * E, DF, &down_w);
-        sg_off = arena_q8_0(a, F, E, &sg_w, 0.05f);
-        su_off = arena_q8_0(a, F, E, &su_w, 0.05f);
-        sd_off = arena_q8_0(a, E, F, &sd_w, 0.05f);
     } else {
         gate_off = arena_f32(a, (uint64_t)NE * F * E, &gate_w, -0.05f, 0.05f);
         up_off = arena_f32(a, (uint64_t)NE * F * E, &up_w, -0.05f, 0.05f);
         down_off = arena_f32(a, (uint64_t)NE * E * F, &down_w, -0.05f, 0.05f);
+    }
+    if (shared_type == 30u) {
+        sg_off = arena_bf16(a, (uint64_t)F * E, &sg_w, 0.05f);
+        su_off = arena_bf16(a, (uint64_t)F * E, &su_w, 0.05f);
+        sd_off = arena_bf16(a, (uint64_t)E * F, &sd_w, 0.05f);
+    } else if (shared_type == 8u) {
+        sg_off = arena_q8_0(a, F, E, &sg_w, 0.05f);
+        su_off = arena_q8_0(a, F, E, &su_w, 0.05f);
+        sd_off = arena_q8_0(a, E, F, &sd_w, 0.05f);
+    } else {
         sg_off = arena_f32(a, (uint64_t)F * E, &sg_w, -0.05f, 0.05f);
         su_off = arena_f32(a, (uint64_t)F * E, &su_w, -0.05f, 0.05f);
         sd_off = arena_f32(a, (uint64_t)E * F, &sd_w, -0.05f, 0.05f);
@@ -1907,7 +1920,6 @@ static void test_moe_types(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, 
     ds4_gpu_tensor *gpart = upload(NULL, (uint64_t)T * n_out * E);
     ds4_gpu_tensor *gsg = upload(sgate, T);
     ds4_gpu_tensor *gout = upload(NULL, (uint64_t)T * E);
-    const uint32_t shared_type = q8 ? 8u : 0u;
     require_ok(ds4_gpu_qwen4_moe_mid_tensor(gmid, gx, gsel, a->base, a->size, gate_off, up_off, wtype, NE, T, slots, E, F,
                                             sg_off, su_off, shared_type), "moe mid");
     require_ok(ds4_gpu_qwen4_moe_down_tensor(gpart, gmid, gsel, a->base, a->size, down_off, dtype, NE, T, slots, F, E,
@@ -1997,7 +2009,7 @@ static void test_moe_types(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, 
     ds4_gpu_tensor *gR = upload(R0, (uint64_t)T * 4 * E);
     ds4_gpu_tensor *ginj = upload(injv, (uint64_t)T * 4 * CH * 4);
     require_ok(ds4_gpu_qwen4_moe_reduce_tensor(gout, gpart, gw, gsg, NULL, gR, ginj, T, slots, n_out, E, 4), "moe reduce");
-    const char *dname = dtype == 10u ? "q2_K" : dtype == 39u ? "mxfp4" : q8 ? "q8_0" : "f32";
+    const char *dname = dtype == 12u ? "q4_K" : dtype == 10u ? "q2_K" : dtype == 39u ? "mxfp4" : dtype == 30u ? "bf16" : q8 ? "q8_0" : "f32";
     snprintf(name, sizeof(name), "moe %s E=%u F=%u slots=%u T=%u: reduce+combine", dname, E, F, slots, T);
     check_tensor(name, gR, R_ref, (uint64_t)T * 4 * E, 2e-5);
     ds4_gpu_tensor_free(ginj); ds4_gpu_tensor_free(gR); free(R_ref); free(injv); free(R0);
@@ -2084,6 +2096,11 @@ static void test_moe_types(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, 
     ds4_gpu_tensor_free(gmid); ds4_gpu_tensor_free(gw); ds4_gpu_tensor_free(gsel); ds4_gpu_tensor_free(gx);
     free(out); free(part); free(mid); free(w); free(sel); free(sgate); free(x);
     free(gate_w); free(up_w); free(down_w); free(sg_w); free(su_w); free(sd_w);
+}
+
+static void test_moe_types(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, uint32_t F,
+                           uint32_t T, uint32_t wtype, uint32_t dtype) {
+    test_moe_types_shared(a, NE, slots, E, F, T, wtype, dtype, wtype ? 8u : 0u);
 }
 
 static void test_moe(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, uint32_t F, uint32_t T, uint32_t wtype) {
@@ -4768,7 +4785,7 @@ int main(void) {
     const bool run_q8_rows = q8_rows_only && strcmp(q8_rows_only, "1") == 0;
 #endif
     arena_t arena;
-    arena.size = (uint64_t)(run_reuse || bench_reuse || run_mtp || run_prep ? 96u : 1536u) << 20;
+    arena.size = (uint64_t)(run_reuse || bench_reuse || run_mtp || run_prep ? 96u : 2048u) << 20;
 #ifdef __APPLE__
     if (run_q8_rows) arena.size = 128ull << 20;
 #endif
@@ -4860,8 +4877,39 @@ int main(void) {
         return 0;
     }
     if (only && !strcmp(only, "gdnsplit")) {
-        test_gdn_prefill_dispatch();
+        test_gdn_prefill_dispatch(32u, 9u);
+        test_gdn_prefill_dispatch(48u, 8192u);
         printf("Qwen GDN prefill split subset passed\n");
+        return 0;
+    }
+    if (only && !strcmp(only, "qwen35b")) {
+        test_hc(&arena, 2048, 256, 1, 30u);
+        test_hc(&arena, 2048, 256, 2, 30u);
+        test_hc(&arena, 2048, 256, 3, 30u);
+        test_ple(&arena, 2048, 3, 30u);
+        test_router_t(&arena, 256, 8, 1, 2048, 0u);
+        test_router_t(&arena, 256, 8, 3, 2048, 0u);
+        test_router_t(&arena, 256, 8, 2, 2048, 30u);
+        test_gdn(&arena, 16, 32, 128, 5);
+        test_gdn(&arena, 16, 32, 128, 40);
+        test_attention(&arena, 16, 2, 256, 64, 4, 128, 2, 21);
+        test_attn_mm_keys(40, 0, false, 6, 16, false);
+        test_attn_mm_keys(37, 3000, true, 6, 16, false);
+        test_moe_types_shared(&arena, 16, 8, 2048, 512, 1, 12u, 12u, 30u);
+        test_moe_types_shared(&arena, 16, 8, 2048, 512, 2, 12u, 12u, 30u);
+        test_moe_types_shared(&arena, 16, 8, 2048, 512, 37, 12u, 12u, 30u);
+        test_moe_types_shared(&arena, 16, 8, 2048, 512, 1, 12u, 39u, 30u);
+        test_moe_types_shared(&arena, 16, 8, 2048, 512, 2, 12u, 39u, 30u);
+        test_moe_types_shared(&arena, 16, 8, 2048, 512, 1, 30u, 30u, 30u);
+        test_moe_types_shared(&arena, 16, 8, 2048, 512, 2, 30u, 30u, 30u);
+        test_moe_types_shared(&arena, 16, 8, 2048, 512, 37, 30u, 30u, 30u);
+        for (uint32_t t = 1; t <= 8; t *= 2) test_dense_mm(&arena, 2048, 41, t, 30u);
+        test_dense_mm(&arena, 2048, 2048, 1, 30u);
+        test_dense_mm(&arena, 2048, 2048, 3, 30u);
+        test_dense_mm(&arena, 2048, 2048, 37, 30u);
+        test_dense_mm(&arena, 8192, 256, 33, 30u);
+        test_dense_mm(&arena, 256, 8192, 40, 30u);
+        printf("Qwen4-35B-A3B subset passed\n");
         return 0;
     }
     if (only && !strcmp(only, "dense")) {
@@ -4954,8 +5002,10 @@ int main(void) {
         return 0;
     }
     if (only && !strcmp(only, "ple")) {
-        test_ple(&arena, 2560, 3);
-        test_ple(&arena, 64, 12);
+        test_ple(&arena, 2560, 3, 0u);
+        test_ple(&arena, 64, 12, 0u);
+        test_ple(&arena, 64, 12, 30u);
+        test_ple(&arena, 2048, 3, 30u);
         printf("Qwen PLE subset passed\n");
         return 0;
     }
@@ -5094,6 +5144,9 @@ int main(void) {
     test_hc(&arena, 64, 8, 2, 0u);
 #ifndef __APPLE__
     test_hc(&arena, 64, 32, 3, 30u);
+    test_hc(&arena, 2048, 256, 1, 30u);
+    test_hc(&arena, 2048, 256, 2, 30u);
+    test_hc(&arena, 2048, 256, 3, 30u);
 #endif
     test_hc(&arena, 64, 8, 1, 8u);
     test_hc(&arena, 64, 8, 3, 8u);
@@ -5132,11 +5185,16 @@ int main(void) {
     test_ple(&arena, 2560, 3, 0u);
     test_ple(&arena, 64, 12, 0u);
     test_ple(&arena, 64, 12, 30u);
+    test_ple(&arena, 2048, 3, 30u);
     printf("router\n");
     test_router(&arena, 512, 10, 3);
     test_router(&arena, 32, 10, 5);
+    test_router_t(&arena, 256, 8, 1, 2048, 0u);
+    test_router_t(&arena, 256, 8, 3, 2048, 0u);
+    test_router_t(&arena, 256, 8, 2, 2048, 30u);
     printf("attention\n");
     test_attention(&arena, 24, 2, 256, 64, 4, 128, 2, 21);
+    test_attention(&arena, 16, 2, 256, 64, 4, 128, 2, 21);
     test_attention(&arena, 4, 2, 32, 8, 4, 32, 2, 30);
 #ifdef __APPLE__
     test_attention_rows(&arena);
@@ -5145,6 +5203,12 @@ int main(void) {
     test_moe(&arena, 16, 10, 2560, 640, 2, 8u);
     test_moe(&arena, 16, 10, 2560, 640, 1, 12u);
     test_moe(&arena, 16, 10, 2560, 640, 2, 12u);
+    test_moe_types_shared(&arena, 16, 8, 2048, 512, 1, 12u, 12u, 30u);
+    test_moe_types_shared(&arena, 16, 8, 2048, 512, 2, 12u, 12u, 30u);
+    test_moe_types_shared(&arena, 16, 8, 2048, 512, 37, 12u, 12u, 30u);
+    test_moe_types_shared(&arena, 16, 8, 2048, 512, 1, 30u, 30u, 30u);
+    test_moe_types_shared(&arena, 16, 8, 2048, 512, 2, 30u, 30u, 30u);
+    test_moe_types_shared(&arena, 16, 8, 2048, 512, 37, 30u, 30u, 30u);
     test_moe_types(&arena, 16, 10, 2560, 640, 2, 12u, 39u);
     test_moe_types(&arena, 16, 10, 2560, 640, 1, 16u, 10u);
     test_moe_types(&arena, 16, 10, 2560, 640, 37, 16u, 10u);

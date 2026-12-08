@@ -2,6 +2,7 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_scalar_block_layout : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_KHR_shader_subgroup_basic : require
@@ -15,7 +16,9 @@ layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer I { int v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer H { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16 { uint16_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer H4 { f16vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer U16V4 { u16vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer B { uint8_t v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer I8V4 { i8vec4 v[]; };
 
@@ -102,6 +105,18 @@ void main() {
             } else if (pc.stride == 1u) {
                 F x = F(xaddr); H gw = H(pc.e);
                 for (uint k = l; k < pc.dim; k += 128u) acc += float(gw.v[k]) * x.v[k];
+            } else if (pc.stride == 30u && ((pc.dim & 3u) == 0u) && ((xaddr & 15ul) == 0ul)) {
+                V4 x4 = V4(xaddr); U16V4 gw4 = U16V4(pc.e);
+                uint d4 = pc.dim >> 2u;
+                for (uint k = l; k < d4; k += 128u) {
+                    u16vec4 b = gw4.v[k];
+                    vec4 wv = vec4(uintBitsToFloat(uint(b.x) << 16u), uintBitsToFloat(uint(b.y) << 16u),
+                                   uintBitsToFloat(uint(b.z) << 16u), uintBitsToFloat(uint(b.w) << 16u));
+                    acc += dot(wv, x4.v[k]);
+                }
+            } else if (pc.stride == 30u) {
+                F x = F(xaddr); U16 gw = U16(pc.e);
+                for (uint k = l; k < pc.dim; k += 128u) acc += uintBitsToFloat(uint(gw.v[k]) << 16u) * x.v[k];
             } else if (pc.stride == 8u && ((pc.dim & 31u) == 0u) && ((xaddr & 15ul) == 0ul)) {
                 uint ix = lane >> 2u, il = lane & 3u;
                 uint nb = pc.dim >> 5u;

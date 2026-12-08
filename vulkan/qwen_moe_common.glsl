@@ -1,6 +1,7 @@
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Ref { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32Ref { int v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) buffer F16Ref { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16CommonRef { uint16_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 1) buffer U8Ref { uint8_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64Ref { uint64_t v[]; };
 
@@ -17,6 +18,16 @@ layout(push_constant) uniform PC {
 } pc;
 
 float weight(uint64_t row, uint type, uint i) {
+    if (type == 0u) return F32Ref(row).v[i];
+    if (type == 1u) return float(F16Ref(row).v[i]);
+    if (type == 30u) return uintBitsToFloat(uint(U16CommonRef(row).v[i]) << 16u);
+    if (type == 2u) {
+        uint64_t b = row + uint64_t(i / 32u) * 18ul;
+        uint j = i % 32u;
+        uint byte = uint(U8Ref(b + 2ul).v[j & 15u]);
+        uint q = j < 16u ? (byte & 15u) : (byte >> 4u);
+        return float(F16Ref(b).v[0]) * (float(q) - 8.0);
+    }
     if (type == 8u) {
         uint64_t b = row + uint64_t(i / 32u) * 34ul;
         return float(F16Ref(b).v[0]) * float(int8_t(U8Ref(b + 2ul).v[i % 32u]));
