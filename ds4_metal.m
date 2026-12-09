@@ -53186,6 +53186,10 @@ static ds4_gpu_tensor *qwen4_nax_half_operand(ds4_gpu_tensor **slot, uint64_t *s
     return dst;
 }
 
+static bool qwen4_moe_mm_weight_type(uint32_t t) {
+    return t == 8u || t == 39u || t == 12u || t == 10u || t == 16u || t == 2u || t == 30u;
+}
+
 static bool qwen4_moe_mm_tails(uint32_t type, uint32_t nt) {
     /* Remainder tiles measured on M3 Ultra for the low-bit experts and on M5
      * for Q4_K gate/up with MXFP4 down. */
@@ -53216,7 +53220,7 @@ int ds4_gpu_qwen4_moe_mm_mid_tensor(
     if (tails) args.tail_base = nt * 8u;
     qwen4_bind b[8];
     if (n_tokens == 0 || n_slots == 0 || n_out < n_slots || row_bytes == 0 ||
-        (weight_type != 8u && weight_type != 39u && weight_type != 12u && weight_type != 10u && weight_type != 16u && weight_type != 2u && weight_type != 30u) ||
+        !qwen4_moe_mm_weight_type(weight_type) ||
         (in_dim % 64) != 0 || ff_dim == 0 || n_expert == 0 || n_expert > 512 ||
         !qwen4_bind_experts(&b[0], model_map, model_size, gate_offset, expert_bytes * n_expert, "moe gate experts") ||
         !qwen4_bind_experts(&b[1], model_map, model_size, up_offset, expert_bytes * n_expert, "moe up experts") ||
@@ -53339,7 +53343,7 @@ int ds4_gpu_qwen4_moe_mm_down_tensor(
     if (tails) args.tail_base = nt * 8u;
     qwen4_bind b[6];
     if (n_tokens == 0 || n_slots == 0 || n_out < n_slots || row_bytes == 0 ||
-        (weight_type != 8u && weight_type != 39u && weight_type != 12u && weight_type != 10u && weight_type != 16u && weight_type != 2u && weight_type != 30u) ||
+        !qwen4_moe_mm_weight_type(weight_type) ||
         (ff_dim % 64) != 0 || out_dim == 0 || n_expert == 0 || n_expert > 512 ||
         !qwen4_bind_experts(&b[0], model_map, model_size, down_offset, expert_bytes * n_expert, "moe down experts") ||
         !qwen4_bind_tensor(&b[1], lists, (uint64_t)n_expert * list_cap * sizeof(int32_t), "moe lists") ||
@@ -53759,8 +53763,8 @@ int ds4_gpu_qwen4_moe_stream_tensor(
         table->gate_expert_bytes > table->model_size / table->n_total_expert ||
         table->down_expert_bytes > table->model_size / table->n_total_expert ||
         (mm && ((in_dim % 64u) != 0 || (ff_dim % 64u) != 0 ||
-                (gate_type != 8u && gate_type != 39u && gate_type != 12u && gate_type != 10u && gate_type != 16u && gate_type != 2u) ||
-                (down_type != 8u && down_type != 39u && down_type != 12u && down_type != 10u && down_type != 16u && down_type != 2u)))) return 0;
+                !qwen4_moe_mm_weight_type(gate_type) ||
+                !qwen4_moe_mm_weight_type(down_type)))) return 0;
     const uint64_t gate_bytes = table->gate_expert_bytes * table->n_total_expert;
     const uint64_t down_bytes = table->down_expert_bytes * table->n_total_expert;
     if (!qwen4_stream_range(table, table->gate_offset, gate_bytes) ||
