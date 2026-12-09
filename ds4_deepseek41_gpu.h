@@ -113,7 +113,7 @@ int ds4_gpu_dsv41_pool2(ds4_gpu_tensor *out,
                       ds4_gpu_tensor *previous_kv, ds4_gpu_tensor *previous_scores,
                        uint32_t width, uint32_t rows, uint32_t start);
 /* Candidate blocks contain eight compressed positions. Produce causal block
- * maxima, pinning the newest block; filter consumes a 0/-inf block mask. */
+ * maxima, pinning the newest block. Metal also accepts a bit per block. */
 int ds4_gpu_dsv41_candidate_blocks(ds4_gpu_tensor *blocks,
                                   const ds4_gpu_tensor *scores,
                                   uint32_t width, uint32_t rows,
@@ -122,16 +122,16 @@ int ds4_gpu_dsv41_candidate_filter(ds4_gpu_tensor *scores,
                                   const ds4_gpu_tensor *block_mask,
                                   uint32_t width, uint32_t rows,
                                   uint32_t start, uint32_t ratio,
-                                  uint32_t mask_stride);
+                                  uint32_t mask_stride, bool packed);
 /* Per-row block top-2048 with the causal block count of ratio-1 rows, and
- * the 0/-inf block masks it selects at mask_stride floats per row. */
+ * the block masks it selects at mask_stride 32-bit words per row. */
 int ds4_gpu_dsv41_candidate_topk_batch(ds4_gpu_tensor *selected,
                                       const ds4_gpu_tensor *blocks,
                                       uint32_t width, uint32_t rows, uint32_t start);
 int ds4_gpu_dsv41_candidate_mask_batch(ds4_gpu_tensor *mask,
                                       const ds4_gpu_tensor *selected,
                                       uint32_t width, uint32_t rows,
-                                      uint32_t mask_stride);
+                                      uint32_t mask_stride, bool packed);
 /* Causal index scores over ratio-1/2 compressed keys, without an extra cast
  * of the already quantized FP4 queries/keys. Scores have source_rows stride. */
 int ds4_gpu_dsv41_indexer_scores_batch(ds4_gpu_tensor *scores,
@@ -168,7 +168,7 @@ int ds4_gpu_dsv41_indexer_candidates_tensor(ds4_gpu_tensor *selected, ds4_gpu_te
                                            ds4_gpu_tensor *list, const ds4_gpu_tensor *q,
                                            const ds4_gpu_tensor *weights, const ds4_gpu_tensor *keys,
                                            const ds4_gpu_tensor *block_mask, uint32_t n_comp,
-                                           float scale, uint32_t top_k, int list_ready);
+                                           float scale, uint32_t top_k, int list_ready, bool packed);
 /* list_ready != 0: list already holds block_mask's candidates (built by an earlier call since the mask was written),
  * so it is not rebuilt. */
 int ds4_gpu_dsv41_tensor_ops_available(void);
