@@ -11,7 +11,7 @@ a small native inference engine optimized first for
 and additionally **GLM 5.2 and 5.3**, **GLM 5.3 Flash** and
 **DeepSeek V4 PRO**, and **Qwen3.8 Flash Next** (Metal, CUDA and ROCm on Strix Halo).
 If you want a smaller model that answers quickly, we also support
-**Qwen4-35B-A3B** for text on Metal, CUDA and ROCm.
+**Qwen4-35B-A3B** for text and images on Metal, CUDA and ROCm.
 The code is self-contained and
 deliberately narrow, not a general GGUF runner: you need to use the
 GGUF files the project produces, that are part of the project
@@ -206,7 +206,7 @@ with `./download_model.sh qwen38-vision` and pass it with `--vision`.
 See [Qwen setup](docs/QWEN38_FLASH_NEXT.md) for details.
 
 In the Q4 version of **Qwen4-35B-A3B** only the routed experts are quantized.
-The n-gram table takes up 38 GiB of the 61 GiB GGUF, but you can leave it
+The n-gram table takes up 38 GiB of the 62 GiB GGUF, but you can leave it
 on the SSD. That's how we ran Q4 on the three machines we used for
 development. We fed it the first 8,192 tokens of *I promessi sposi* and let
 it write another 96. We used greedy decoding and a warm disk cache.
@@ -228,12 +228,17 @@ of C from Redis, the Mac went from 71 to 105 tokens/s, the Spark from
 36 to 50 and Gorgon from 26 to 38.
 
 If you want to keep the routed experts in BF16 too, download the
-unquantized model (105.07 GiB). You can still leave the n-grams on the SSD.
+unquantized model (105.91 GiB). You can still leave the n-grams on the SSD.
 
 ```sh
 ./download_model.sh qwen4-35b-bf16
 ./ds4 -m gguf/Qwen4-35B-A3B-BF16.gguf
 ```
+
+Both files include Qwen's BF16 vision encoder. Once you get the prompt,
+try `/read image.png`. If you already downloaded the text-only version,
+run the same download command again. It checks the file and downloads
+just the extra 861 MiB.
 
 See the [Qwen4 guide](docs/QWEN4_35B.md) for memory requirements, more
 benchmarks and a comparison of the two models.

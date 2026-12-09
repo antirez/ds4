@@ -5,12 +5,13 @@ Qwen4-35B-A3B uses the existing Qwen GPU graph with 40 trunk layers, one MTP lay
 ## Download and run
 
 Choose one of the [two GGUFs on Hugging Face](https://huggingface.co/antirez/qwen4-35b-a3b-gguf).
-Each is a single file and includes the MTP layer. Both use the same executable.
+Each file includes the MTP layer and Qwen's BF16 vision encoder.
+The figures in the last column include the encoder.
 
 | File | Download | Weights excluding the n-gram table |
 | --- | ---: | ---: |
-| `Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf` | 60.86 GiB | 22.71 GiB |
-| `Qwen4-35B-A3B-BF16.gguf` | 105.07 GiB | 66.92 GiB |
+| `Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf` | 61.70 GiB | 23.56 GiB |
+| `Qwen4-35B-A3B-BF16.gguf` | 105.91 GiB | 67.76 GiB |
 
 For the smaller model with Q4_K routed experts, run
 
@@ -34,6 +35,21 @@ Add context buffers and runtime allocations to the mapped weights when sizing me
 
 If you already have a three-part BF16 GGUF with the n-gram table in the last shard, keep the shards together and pass `-m` the `00001-of-00003.gguf` file. The server advertises `qwen4-35b-a3b`, `qwen4-35b-a3b-chat` and `qwen4-35b-a3b-reasoner`.
 
+## Images
+
+Start `./ds4` with either file and type `/read image.png` at the prompt.
+You can also use `view_image` in `ds4-agent` or send an image to
+[`ds4-server`](SERVER.md#images). On Metal, CUDA and ROCm the encoder
+loads at startup, even when streaming experts from the SSD on Metal.
+If you supply `--vision FILE`, DwarfStar uses that encoder instead.
+
+The filenames are the same as for the original text-only release.
+Rebuild DwarfStar and run your download command again to upgrade.
+The script uses Python 3 and curl to check your existing file and fetch
+only the extra 861 MiB. It leaves shared files alone, so make a private
+copy first if the GGUF itself is a symbolic link or has hard links.
+An older build will still see just the text model.
+
 ## Sampling
 
 DwarfStar uses the settings from the [Qwen4 model card](https://huggingface.co/Qwen/Qwen4-35B-A3B#best-practices). You can switch modes without setting the sampler by hand.
@@ -47,7 +63,9 @@ The presence penalty subtracts 1.5 from the score of a token once it has appeare
 
 ## Build the weights
 
-Use Qwen's official BF16 safetensors and its `tokenizer-compat` directory. The conversion script uses llama.cpp's layout transforms and writes the original n-gram table last, aligned to a 16 KiB page. The Q4 packer calibrates the routed gate, up and down projections and copies every other tensor byte for byte from the BF16 conversion. For an expert with no calibration observations, the packer uses the sum of squared weights in each input column. [Qwen checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/849378c8db0d4537b7c6731738147378729d8920) · [llama.cpp revision](https://github.com/ggml-org/llama.cpp/tree/a274a3948fa5c917d54a3f28fe8af74bca513688)
+Use Qwen's official BF16 safetensors and its `tokenizer-compat` directory. The conversion script uses llama.cpp's layout transforms. The last tensor in the language GGUF is the original n-gram table, aligned to a 16 KiB page. A complete vision GGUF follows it in the same file. Keeping the two tensor directories separate lets `llama-imatrix` load the language model unchanged.
+
+The Q4 packer calibrates the routed gate, up and down projections and copies every other tensor byte for byte from the BF16 conversion. For an expert with no calibration observations, the packer uses the sum of squared weights in each input column. [Qwen checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/849378c8db0d4537b7c6731738147378729d8920) · [llama.cpp revision](https://github.com/ggml-org/llama.cpp/tree/a274a3948fa5c917d54a3f28fe8af74bca513688)
 
 From the DwarfStar checkout, with the llama.cpp converter dependencies installed and `LLAMA_CPP` and `LLAMA_BUILD` pointing to its source and build directories, respectively, run the following commands. The importance collector runs the trunk and speculative layer on the GPU and keeps the n-gram table on the CPU.
 
@@ -63,7 +81,9 @@ On macOS, point `--library` at `libggml-base.dylib`. `--down mxfp4` selects the 
 
 ## Quantization and validation
 
-The Q4 build contains 123 Q4_K tensors across 41 layers. Calibration used 217,088 tokens in 424 windows of 512, including the MTP layer. It recorded activation statistics for 31,458 of the 31,488 expert projections. The other 30 used the weight-energy fallback. All 46,764,858,880 payload bytes in the 789 remaining tensors were compared with the BF16 GGUF and matched exactly.
+The Q4 build contains 123 Q4_K tensors across 41 layers. Calibration used 217,088 tokens in 424 windows of 512, including the MTP layer. It recorded activation statistics for 31,458 of the 31,488 expert projections. The other 30 used the weight-energy fallback. All 46,764,858,880 payload bytes in the 789 remaining language tensors were compared with the BF16 GGUF and matched exactly.
+
+The 334 vision tensors are identical in the two files. We compared the image embeddings for seven PNG and JPEG files on an M5 Max, a DGX Spark and a Gorgon Halo with the original Qwen encoder. The lowest cosine similarity for any image token was 0.99991. On each machine, adding the encoder left the measured text log perplexity unchanged for both models on a 256-token sample of C code.
 
 For the down projection, Q4_K gave 7.1–7.4% relative L2 weight error on 12 original BF16 experts from three layers. MXFP4 gave 11.6–11.9% on the same weights. In the final GGUF, the median relative L2 errors on 492 sampled rows per projection were 7.37% for gate, 7.34% for up and 7.32% for down.
 
