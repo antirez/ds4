@@ -137,6 +137,10 @@ int ds4_kvstore_chat_anchor_pos(const ds4_kvstore *kc,
                                 int user_token_id,
                                 int assistant_token_id);
 int ds4_kvstore_continued_store_target(const ds4_kvstore *kc, int live_tokens);
+/* First continued frontier strictly between from_tokens and to_tokens that
+ * would still be stored (0 when none): lets a prefill stop on it. */
+int ds4_kvstore_next_continued_frontier(const ds4_kvstore *kc,
+                                        int from_tokens, int to_tokens);
 void ds4_kvstore_note_store(ds4_kvstore *kc, int tokens);
 int ds4_kvstore_suppress_continued_store(ds4_kvstore *kc, int tokens);
 void ds4_kvstore_restore_suppressed_continued(ds4_kvstore *kc,

@@ -12,6 +12,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -751,6 +752,21 @@ int ds4_kvstore_continued_store_target(const ds4_kvstore *kc, int live_tokens) {
     if (live_tokens % step != 0) return 0;
     if (live_tokens <= kc->continued_last_store_tokens) return 0;
     return live_tokens;
+}
+
+int ds4_kvstore_next_continued_frontier(const ds4_kvstore *kc,
+                                        int from_tokens, int to_tokens) {
+    const int step = kv_cache_continued_step(kc);
+    if (step <= 0) return 0;
+    int floor = from_tokens > kc->continued_last_store_tokens ?
+                from_tokens : kc->continued_last_store_tokens;
+    if (floor < 0) floor = 0;
+    long long f = ((long long)floor / step + 1) * step;
+    if (f < kc->opt.min_tokens) {
+        f = (((long long)kc->opt.min_tokens + step - 1) / step) * step;
+    }
+    if (f >= to_tokens || f > INT_MAX) return 0;
+    return (int)f;
 }
 
 void ds4_kvstore_note_store(ds4_kvstore *kc, int tokens) {
