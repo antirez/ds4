@@ -1096,6 +1096,32 @@ static int test_full_context_save(const char *model) {
     return agent_test_failures ? 1 : 0;
 }
 
+static void test_generation_finished_trace(void) {
+    agent_worker w = { .trace = tmpfile() };
+    AGENT_TEST_ASSERT(w.trace != NULL);
+    if (!w.trace) return;
+    pthread_mutex_init(&w.mu, NULL);
+
+    agent_trace_generation_finished(&w, 0, 12, 0, false, 0.125);
+    agent_trace_generation_finished(&w, 1, 3, 12, true, 0.03125);
+    agent_trace_generation_finished(&w, 2, 0, 15, false, 0.0);
+    rewind(w.trace);
+
+    const char *expected[] = {
+        " generation finished tool_round=0 generated=12 carried=0 context_limited=0 decode_ms=125.000\n",
+        " generation finished tool_round=1 generated=3 carried=12 context_limited=1 decode_ms=31.250\n",
+        " generation finished tool_round=2 generated=0 carried=15 context_limited=0 decode_ms=0.000\n",
+    };
+    char line[256];
+    for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); i++) {
+        char *got = fgets(line, sizeof(line), w.trace);
+        AGENT_TEST_ASSERT(got && strstr(got, expected[i]));
+    }
+    AGENT_TEST_ASSERT(fgets(line, sizeof(line), w.trace) == NULL);
+    fclose(w.trace);
+    pthread_mutex_destroy(&w.mu);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "--full-context-save")) return test_full_context_save(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "--think-fixture")) return test_v41_thinking(argv[2]);
@@ -1123,6 +1149,7 @@ int main(int argc, char **argv) {
     test_unicode_output_and_footer();
     test_footer_only_updates();
     test_tool_contracts();
+    test_generation_finished_trace();
     if (agent_test_failures) {
         fprintf(stderr, "ds4-agent tests: %d failure(s)\n",
                 agent_test_failures);
