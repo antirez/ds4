@@ -77,6 +77,17 @@ before speculation resumes. Measure speed on your prompts: acceptance and SSD
 cache size both matter. V4.1 DSpark can still be slower than ordinary decoding,
 including in TP mode.
 
+V4.1 also drafts from the session's own history. When the last tokens repeat
+an earlier passage, the tokens that followed it are proposed: this is what
+code edits, repeated commands and quoted documents look like. A match of eight
+tokens or more is verified on its own, without running the drafter. A shorter
+match only finishes a block the drafter stopped early, and only when it agrees
+with everything the drafter proposed. Lookup proposals pass through the same
+verification as drafter proposals. Under `--mtp-exact-sampling` they are
+point-mass proposals, so the sampling distribution is unchanged. `DS4_LOOKUP=0`
+turns lookup off for comparison. `DS4_DSPARK_STATS=1` reports its cycles and
+acceptance.
+
 ## GLM: built-in MTP
 
 GLM's draft block is already in its main GGUF:
@@ -190,5 +201,6 @@ target-only path, use `--quality` or `--dspark-strict`; these disable the
 speculative acceptance path. They do not promise identical output across
 different hardware or execution configurations.
 
-Session-batched serving uses ordinary target decoding instead of combining
-DSpark/MTP with the session batch. See [serving](SERVER.md#multiple-sessions).
+Session-batched serving combines speculation with the session batch only for
+Qwen3.8 MTP and V4.1 DSpark, with greedy acceptance. Other models use ordinary
+target decoding there. See [serving](SERVER.md#multiple-sessions).
