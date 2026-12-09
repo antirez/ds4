@@ -45388,6 +45388,14 @@ int ds4_gpu_routed_moe_batch_tensor(
             getenv("DS4_METAL_DISABLE_MOE_MM_ID_PAIR_SWIGLU") == NULL &&
             getenv("DS4_METAL_MOE_WRITE_CLAMPED_ACT") == NULL &&
             getenv("DS4_METAL_GRAPH_DUMP_PREFIX") == NULL;
+        /* On M3 Ultra the V4.1 IQ2_XXS gate/up tile benefits from a smaller
+         * threadgroup, and Q2_K down can skip MMA for empty half-tiles. */
+        const bool use_v41_iq2_prefill_tiles =
+            use_mm_id_pair_swiglu && v41_packed &&
+            gate_type == DS4_METAL_TENSOR_IQ2_XXS && down_type == DS4_METAL_TENSOR_Q2_K &&
+            !g_ssd_streaming_mode && n_tokens >= 2048u &&
+            ds4_gpu_device_name_contains("M3 Ultra") &&
+            getenv("DS4_METAL_DISABLE_V41_IQ2_PREFILL_TILES") == NULL;
         /*
          * The MXFP4 32x32 specialization uses two SIMDgroups and 8 KiB of
          * threadgroup memory, and exactly culls SIMDgroup 1 on at-most-16-row
@@ -45495,7 +45503,9 @@ int ds4_gpu_routed_moe_batch_tensor(
                     ds4_gpu_mul_mm_id_map0_name(n_expert));
             gate_mm_pipeline = ds4_gpu_routed_mm_pipeline(gate_type);
             up_mm_pipeline = ds4_gpu_routed_mm_pipeline(gate_type);
-            down_mm_pipeline = use_mxfp4_mm_id_down_half_lut ?
+            down_mm_pipeline = use_v41_iq2_prefill_tiles ?
+                ds4_gpu_get_mul_mm_id_pipeline("kernel_mul_mm_id_q2_K_f16_tail_cull", false) :
+                use_mxfp4_mm_id_down_half_lut ?
                 ds4_gpu_get_mul_mm_id_pipeline(
                     use_mxfp4_mm_id_down_tail_simdgroup_cull ?
                         "kernel_mul_mm_id_mxfp4_f16_half_lut_tail_cull" :
@@ -45619,6 +45629,8 @@ int ds4_gpu_routed_moe_batch_tensor(
                                 (use_mxfp4_mm_id_pair_half_scale ?
                                     "kernel_mul_mm_id_mxfp4_pair_swiglu_f16_half_scale" :
                                     "kernel_mul_mm_id_mxfp4_pair_swiglu_f16")) :
+                        use_v41_iq2_prefill_tiles ?
+                            "kernel_mul_mm_id_iq2_xxs_pair_swiglu_f16_compact_tail_cull" :
                             "kernel_mul_mm_id_iq2_xxs_pair_swiglu_f16");
             }
             if (!map_pipeline || !gate_mm_pipeline || !up_mm_pipeline || !down_mm_pipeline ||
@@ -46004,7 +46016,8 @@ int ds4_gpu_routed_moe_batch_tensor(
                 };
                 ok = ds4_gpu_encode_mul_mm_id_iq2_pair_swiglu_f16(cb,
                                                                    pair_swiglu_mm_pipeline,
-                                                                   use_mxfp4_mm_id_pair_swiglu_compact_tile,
+                                                                   use_mxfp4_mm_id_pair_swiglu_compact_tile ||
+                                                                       use_v41_iq2_prefill_tiles,
                                                                    &gate_mm_args,
                                                                    &act_args,
                                                                    gate_buf,
