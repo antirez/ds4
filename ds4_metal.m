@@ -32106,10 +32106,15 @@ int ds4_gpu_attention_indexed_mixed_batch_heads_tensor(
             ds4_gpu_hot_pipeline(g_dsv4_sort_i32_rows_asc_pipeline,
                                     "kernel_dsv4_sort_i32_rows_asc");
         const bool decode_one_token = n_tokens == 1u;
+        /* V4.1's ratio-1/2 prefill also benefits from sharing selected KV
+         * across 16 heads on M3 Ultra. This kernel uses ordinary simdgroups. */
         const bool prefill_dual_heads =
-            !decode_one_token && !g_quality_mode && ds4_gpu_mpp_available() &&
+            !decode_one_token && !g_quality_mode &&
             (n_head == 64u || n_head == 32u) &&
-            top_k == 512u && window == 128u && head_dim == 512u;
+            top_k == 512u && window == 128u && head_dim == 512u &&
+            (ds4_gpu_mpp_available() ||
+             ((ratio == 1u || ratio == 2u) && ds4_gpu_device_name_contains("M3 Ultra") &&
+              !getenv("DS4_METAL_DISABLE_V41_PREFILL_INDEXED_DUAL")));
         const uint32_t decode_splits =
             decode_one_token && !g_quality_mode ? 12u : 1u;
         const bool split_decode = decode_splits > 1u;
