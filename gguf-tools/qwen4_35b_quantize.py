@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Build a routed-expert Q4 GGUF from an original-precision Qwen4-35B GGUF.
 
-The input comes from convert_hf_to_gguf.py on Qwen's official safetensors.
-Preserve all other payloads, including the BF16 n-grams, without conversion.
+The input comes from qwen4_35b_bf16.py on Qwen's official safetensors.
+Copy the n-grams, vision encoder and all other non-routed weights verbatim.
 """
 
 import argparse
@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
 
 import numpy as np
@@ -74,9 +75,13 @@ def quantize(args):
             meta[key] = (8, value)
     meta["ds4.qwen4.routed_down_type"] = (8, args.down)
     names = [name for name in model.tensors if name != NGRAM] + [NGRAM]
-    table_type, table_dims, _ = model.tensors[NGRAM]
+    table_type, table_dims, table_offset = model.tensors[NGRAM]
     if table_type != BF16 or table_dims != [128, 160003584]:
         raise ValueError("unexpected n-gram table")
+    vision_offset = model.data_start + table_offset + tnbytes(BF16, math.prod(table_dims))
+    model.f.seek(vision_offset)
+    if model.f.read(4) != b"GGUF":
+        raise ValueError("missing vision encoder, convert the checkpoint with qwen4_35b_bf16.py")
     layers = model.kv["qwen4exp.block_count"]
     if layers != 41 or model.kv.get("qwen4exp.nextn_predict_layers") != 1:
         raise ValueError("expected the 40 trunk layers and the embedded MTP layer")
@@ -169,6 +174,9 @@ def quantize(args):
             print(name, "MXFP4" if kind == MXFP4 else "Q4_K", flush=True)
         if out.tell() != start + pos + count:
             raise ValueError("wrong GGUF size")
+        # The table is the final language tensor. Its new end is still page aligned.
+        model.f.seek(vision_offset)
+        shutil.copyfileobj(model.f, out, 16 << 20)
         out.flush()
         os.fsync(out.fileno())
     model.f.close()

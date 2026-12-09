@@ -3027,6 +3027,23 @@ static void model_parse_directory(ds4_model *m) {
     parse_tensors(m, &c);
 }
 
+/* The single-file Qwen4 release is the original language GGUF followed by
+ * a complete vision GGUF. Keeping separate directories lets llama-imatrix
+ * load the text model unchanged. model_unmap_qwen_ngrams dropped the whole
+ * tail, so map back only the encoder, using the same open file. */
+static bool model_open_qwen_vision(ds4_model *vision, const ds4_model *m) {
+    if (m->fd < 0 || !m->ngram_tensor) return false;
+    const uint64_t end = m->ngram_file_offset + m->ngram_tensor->bytes;
+    const uint64_t offset = align_up(end, m->alignment);
+    if (offset >= m->file_size) return false;
+    const uint64_t size = m->file_size - offset;
+    void *map = mmap(NULL, (size_t)size, PROT_READ, MAP_SHARED, m->fd, (off_t)offset);
+    if (map == MAP_FAILED) ds4_die_errno("cannot mmap built-in vision encoder", "Qwen4");
+    *vision = (ds4_model){.fd = -1, .ngram_fd = -1, .map = map, .size = size, .file_size = size};
+    model_parse_directory(vision);
+    return true;
+}
+
 /* The BF16 distribution puts the network in two shards and the n-gram table
  * in a third. Map both network files into one reserved address range, so all
  * existing GPU kernels can keep using offsets from a single base address. */
@@ -7769,17 +7786,17 @@ static void deepseek4_vision_weights_bind(
     }
 }
 
-/* Qwen3.8 vision: llama.cpp's Qwen3-VL mmproj (clip / qwen3vl_merger).
- * Matmul weights may be f32, f16 or q8_0; everything else is f32. */
+/* Qwen3.8 and Qwen4 share the Qwen3-VL encoder and merger layout. */
 static uint64_t qwen4_vision_dense(const ds4_model *m, const char *name, uint64_t in_dim, uint64_t out_dim,
                                    uint32_t *type) {
     const ds4_tensor *t = required_tensor(m, name);
     uint64_t in = 1;
     for (uint32_t d = 0; d + 1 < t->ndim; d++) in *= t->dim[d];
-    if ((t->type != DS4_TENSOR_F32 && t->type != DS4_TENSOR_F16 && t->type != DS4_TENSOR_Q8_0) ||
+    if ((t->type != DS4_TENSOR_F32 && t->type != DS4_TENSOR_F16 &&
+         t->type != DS4_TENSOR_BF16 && t->type != DS4_TENSOR_Q8_0) ||
         t->ndim < 2 || in != in_dim || t->dim[t->ndim - 1] != out_dim) {
         fprintf(stderr, "ds4: vision tensor %s has type %s/shape [%" PRIu64 " x %" PRIu64 "], expected "
-                "f32|f16|q8_0 [%" PRIu64 " x %" PRIu64 "]\n", name, tensor_type_name(t->type),
+                "f32|f16|bf16|q8_0 [%" PRIu64 " x %" PRIu64 "]\n", name, tensor_type_name(t->type),
                 in, t->ndim ? t->dim[t->ndim - 1] : 0, in_dim, out_dim);
         exit(1);
     }
@@ -7791,7 +7808,7 @@ static void qwen4_vision_weights_bind(ds4_qwen4_vision_weights *w, const ds4_mod
     ds4_str arch = {0}, proj = {0};
     if (!model_get_string(m, "general.architecture", &arch) || !ds4_streq(arch, "clip") ||
         !model_get_string(m, "clip.projector_type", &proj) || !ds4_streq(proj, "qwen3vl_merger")) {
-        ds4_die("--vision file is not a Qwen3-VL mmproj GGUF (clip / qwen3vl_merger)");
+        ds4_die("expected a Qwen3-VL vision encoder (clip / qwen3vl_merger)");
     }
     memset(w, 0, sizeof(*w));
     w->n_embd = required_u32(m, "clip.vision.embedding_length");
@@ -7822,7 +7839,8 @@ static void qwen4_vision_weights_bind(ds4_qwen4_vision_weights *w, const ds4_mod
     uint32_t patch_type1 = 0;
     w->patch_w0 = qwen4_vision_dense(m, "v.patch_embd.weight", 3u * P * P, E, &w->patch_type);
     w->patch_w1 = qwen4_vision_dense(m, "v.patch_embd.weight.1", 3u * P * P, E, &patch_type1);
-    if (patch_type1 != w->patch_type || w->patch_type == DS4_TENSOR_Q8_0) ds4_die("vision patch weights must both be f32 or f16");
+    if (patch_type1 != w->patch_type || w->patch_type == DS4_TENSOR_Q8_0)
+        ds4_die("vision patch weights must have the same f32, f16 or bf16 type");
     w->patch_b = deepseek4_vision_required_offset(m, "v.patch_embd.bias", DS4_TENSOR_F32, 1, d_e);
     w->post_ln_w = deepseek4_vision_required_offset(m, "v.post_ln.weight", DS4_TENSOR_F32, 1, d_e);
     w->post_ln_b = deepseek4_vision_required_offset(m, "v.post_ln.bias", DS4_TENSOR_F32, 1, d_e);
@@ -7907,7 +7925,7 @@ static int qwen4_vision_encode_image(const ds4_model *vm, const ds4_qwen4_vision
     free(pos);
     if (!ok) {
         free(emb);
-        if (error && error_cap) snprintf(error, error_cap, "Qwen3.8 vision inference failed");
+        if (error && error_cap) snprintf(error, error_cap, "Qwen vision inference failed");
         return 0;
     }
     *out = emb;
@@ -74200,11 +74218,12 @@ static int ds4_engine_open_internal(ds4_engine **out,
     e->ssd_streaming_full_layers_set = opt->ssd_streaming_full_layers_set;
     e->distributed = opt->distributed;
     e->power_percent = opt->power_percent > 0 ? opt->power_percent : 100;
-    if (opt->vision_path && opt->vision_path[0]) {
+    const bool external_vision = opt->vision_path && opt->vision_path[0];
+    if (external_vision) {
         if (opt->backend != DS4_BACKEND_METAL &&
             opt->backend != DS4_BACKEND_CUDA) {
             fprintf(stderr,
-                    "ds4: GLM-5.3 vision requires --metal, --cuda, or --rocm\n");
+                    "ds4: vision requires --metal, --cuda, or --rocm\n");
             free(e);
             *out = NULL;
             return 1;
@@ -74218,7 +74237,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
         if (opt->backend == DS4_BACKEND_CUDA && gpu_cfg &&
             gpu_cfg->n_gpus > 1) {
             fprintf(stderr,
-                    "ds4: GLM-5.3 CUDA/ROCm vision currently requires one GPU\n");
+                    "ds4: CUDA/ROCm vision currently requires one GPU\n");
             free(e);
             *out = NULL;
             return 1;
@@ -74317,7 +74336,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
         return 1;
     }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41 &&
-        opt->vision_path && opt->vision_path[0] && e->backend != DS4_BACKEND_METAL) {
+        external_vision && e->backend != DS4_BACKEND_METAL) {
         fprintf(stderr, "ds4: V4.1 vision requires Metal\n");
         ds4_engine_close(e);
         *out = NULL;
@@ -74393,11 +74412,14 @@ static int ds4_engine_open_internal(ds4_engine **out,
     }
     if (engine_warm_full_model(opt) && DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK41)
         model_warm_weights(&e->model);
-    if (opt->vision_path && opt->vision_path[0]) {
+    const bool embedded_vision = !external_vision && graph_backend && !opt->inspect_only &&
+        DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B &&
+        model_open_qwen_vision(&e->vision_model, &e->model);
+    if (external_vision || embedded_vision) {
         if (!ds4_model_is_glm53() && !g_ds4_flash_vision_exp && !ds4_model_is_qwen4() &&
             DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK41) {
             fprintf(stderr,
-                    "ds4: --vision requires GLM-5.3, Qwen3.8-Flash-Next or the pinned "
+                    "ds4: --vision requires GLM-5.3, Qwen3.8-Flash-Next, Qwen4-35B-A3B or the pinned "
                     "DeepSeek V4 Flash Vision-Exp or V4.1 Flash model\n");
             ds4_engine_close(e);
             *out = NULL;
@@ -74409,7 +74431,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
         *out = NULL;
         return 1;
 #else
-        model_open(&e->vision_model, opt->vision_path, true, false);
+        if (external_vision) model_open(&e->vision_model, opt->vision_path, true, false);
         if (ds4_model_is_glm53()) {
             vision_weights_bind(&e->vision_weights, &e->vision_model);
             e->vision_image_token = (int)required_u32(
@@ -74427,6 +74449,13 @@ static int ds4_engine_open_internal(ds4_engine **out,
         } else if (ds4_model_is_qwen4()) {
             qwen4_vision_weights_bind(&e->qwen4_vision_weights, &e->vision_model);
             config_expect_u32("vision projection_dim", e->qwen4_vision_weights.n_out, DS4_N_EMBD);
+            if (embedded_vision) {
+                fprintf(stderr, "ds4: Qwen4 built-in vision encoder (%.2f GiB)\n",
+                        ds4_bytes_to_gib(e->vision_model.size));
+                /* Metal and integrated CUDA can use a no-copy view. Fault
+                 * in the pages now so the first image doesn't wait for disk. */
+                model_warm_weights(&e->vision_model);
+            }
             e->vision_kind = DS4_VISION_QWEN4;
         } else {
             deepseek4_vision_weights_bind(
@@ -74745,7 +74774,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
     } else if (!opt->inspect_only) {
         vocab_load(&e->vocab, &e->model);
     }
-    if (e->vision_kind == DS4_VISION_QWEN4) {
+    if (e->vision_kind == DS4_VISION_QWEN4 && !opt->inspect_only) {
         e->vision_start_token = vocab_lookup(&e->vocab, "<|vision_start|>");
         e->vision_image_token = vocab_lookup(&e->vocab, "<|image_pad|>");
         e->vision_end_token = vocab_lookup(&e->vocab, "<|vision_end|>");
@@ -75584,7 +75613,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
 #endif
             if (!e->vision_map_ready) {
                 fprintf(stderr,
-                        "ds4: %s failed to map the GLM-5.3 vision encoder\n",
+                        "ds4: %s failed to map the vision encoder\n",
                         ds4_backend_name(e->backend));
                 ds4_engine_close(e);
                 *out = NULL;
@@ -76235,7 +76264,7 @@ static int ds4_engine_vision_encode_image(
         if (error && error_cap)
             snprintf(error, error_cap, "%s vision inference failed",
                      e->vision_kind == DS4_VISION_DEEPSEEK4 ? "DeepSeek V4" :
-                     e->vision_kind == DS4_VISION_QWEN4 ? "Qwen3.8" : "GLM-5.3");
+                     e->vision_kind == DS4_VISION_QWEN4 ? "Qwen" : "GLM-5.3");
         return 0;
     }
     out->data = embedding;
@@ -76261,11 +76290,17 @@ int ds4_qwen4_vision_dump(const char *vision_path, const char *image_path, const
     ds4_model vm;
     ds4_qwen4_vision_weights w;
     model_open(&vm, vision_path, true, false);
+    ds4_model embedded;
+    if (model_open_qwen_vision(&embedded, &vm)) {
+        model_close(&vm);
+        vm = embedded;
+    }
     qwen4_vision_weights_bind(&w, &vm);
     ds4_image image = {0};
     char err[256] = {0};
     if (!ds4_image_decode_file(&image, image_path, err, sizeof(err))) {
         fprintf(stderr, "ds4: %s\n", err);
+        model_close(&vm);
         return 0;
     }
     int ok = ds4_gpu_init() && ds4_gpu_set_model_map_range(vm.map, vm.size, vm.tensor_data_pos,
@@ -76288,6 +76323,8 @@ int ds4_qwen4_vision_dump(const char *vision_path, const char *image_path, const
     free(emb);
     ds4_image_patches_free(&patches);
     ds4_image_free(&image);
+    ds4_gpu_cleanup();
+    model_close(&vm);
     return ok;
 #endif
 }
