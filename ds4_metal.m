@@ -4909,6 +4909,10 @@ static NSString *ds4_gpu_full_source(void) {
         @[@"DS4_METAL_QWEN4_VISION_SOURCE", @"metal/qwen4_vision.metal"],
     ];
 
+    /* ds4-agent can chdir into a project before initializing Metal. Prefer
+     * the shaders shipped next to the executable. Test binaries in tests/
+     * can still use the sources in the current repository. */
+    NSString *dir = [[[NSBundle mainBundle] executablePath] stringByDeletingLastPathComponent];
     NSMutableString *source = [NSMutableString stringWithString:base];
     for (NSArray<NSString *> *spec in required_sources) {
         const char *override_path = getenv([spec[0] UTF8String]);
@@ -4916,8 +4920,8 @@ static NSString *ds4_gpu_full_source(void) {
         if (override_path && override_path[0]) {
             [paths addObject:[NSString stringWithUTF8String:override_path]];
         }
+        if (dir) [paths addObject:[dir stringByAppendingPathComponent:spec[1]]];
         [paths addObject:spec[1]];
-        [paths addObject:[@"./" stringByAppendingString:spec[1]]];
 
         NSString *loaded = nil;
         NSString *loaded_path = nil;
