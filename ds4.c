@@ -76619,6 +76619,65 @@ bool ds4_engine_is_deepseek41(ds4_engine *e) {
     return DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41;
 }
 
+/* Estimate for the disk KV cache's eviction scoring (see
+ * ds4_kvstore_entry_eviction_score()): the fixed, checkpoint-length-independent
+ * portion of a saved session payload. Mirrors session_payload_live_tensor_bytes()'s
+ * per-layer terms, keeping only the ones that don't scale with checkpoint
+ * length:
+ * - the raw SWA cache, capped at raw_window rows regardless of how many
+ *   tokens the checkpoint actually holds (session_raw_live_rows()), so every
+ *   checkpoint beyond raw_window tokens -- the common case for anything past
+ *   the disk cache's default min_tokens floor -- pays roughly this many bytes
+ *   of raw-cache overhead no matter its length;
+ * - each compressed layer's attention/index *state* (layer_attn_state_bytes(),
+ *   layer_index_state_bytes()), which depends only on that layer's fixed
+ *   compress ratio, not on the number of compressed rows actually stored
+ *   (g->layer_n_comp[]/layer_n_index_comp[] scale with tokens and are
+ *   deliberately excluded here).
+ * GLM's dense KV cache scales with checkpoint length instead and has no
+ * equivalent fixed cost. */
+uint64_t ds4_engine_checkpoint_fixed_overhead_bytes(ds4_engine *e, int ctx_size) {
+#ifndef DS4_NO_GPU
+    if (!e) return 0;
+#ifdef DS4_HAS_QWEN4_GPU
+    if (ds4_model_is_qwen4()) {
+        /* Exact rather than estimated: a Qwen3.8 payload is affine in its
+         * token count (ds4_session_payload_bytes()), so the fixed part is
+         * the payload of an empty checkpoint -- header, logits, and the
+         * recurrent and PLE state of qwen4_payload_tensor_bytes(0, ...). */
+        (void)ctx_size;
+        return (uint64_t)DS4_SESSION_PAYLOAD_U32_FIELDS * sizeof(uint32_t) +
+               (uint64_t)DS4_N_VOCAB * sizeof(float) +
+               qwen4_payload_tensor_bytes(0u, 0u, false);
+    }
+#endif
+    /* DeepSeek V4.1 stores its own layout (ds41_payload_body_bytes()) and
+     * GLM's dense KV cache scales with checkpoint length; neither is
+     * estimated here, so their eviction scoring is unchanged. */
+    if (DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK4) return 0;
+    uint32_t raw_window = DS4_N_SWA;
+    if (raw_window > (uint32_t)ctx_size) raw_window = (uint32_t)ctx_size;
+    if (raw_window == 0) raw_window = 1;
+    uint64_t bytes = 0;
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        bytes += (uint64_t)raw_window * DS4_N_HEAD_DIM * sizeof(float);
+        const uint32_t ratio = ds4_layer_compress_ratio(il);
+        if (ratio == 0) continue;
+        bytes += layer_attn_state_bytes(ratio);
+        bytes += layer_attn_state_bytes(ratio);
+        if (ratio == 4) {
+            bytes += layer_index_state_bytes(ratio);
+            bytes += layer_index_state_bytes(ratio);
+        }
+    }
+    return bytes;
+#else
+    (void)e;
+    (void)ctx_size;
+    return 0;
+#endif
+}
+
 void ds4_engine_close(ds4_engine *e) {
     if (!e) return;
     ds4_engine_tp_unbind(e);
