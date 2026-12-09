@@ -103,9 +103,10 @@ The server loads the built-in encoder at startup. For models with a
 separate encoder, pass the matching `--vision FILE` as described in the
 [model guide](MODELS.md#vision).
 
-OpenAI chat and Responses accept inline PNG/JPEG data URIs. Anthropic accepts
-base64 image sources. Remote URLs and server-side file paths are rejected.
-Image blocks preserve their order in the request. The limit is 16 images and
+OpenAI chat and Responses accept inline PNG, JPEG, and WebP data URIs.
+Anthropic accepts base64 image sources of the same types. Animated WebP is
+rejected. Remote URLs and server-side file paths are rejected.
+Image blocks preserve their order in the request. The limit is 256 images and
 a 64 MiB HTTP body.
 
 ## Disk KV cache
