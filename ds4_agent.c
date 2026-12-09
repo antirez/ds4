@@ -1764,6 +1764,13 @@ static void agent_trace(agent_worker *w, const char *fmt, ...) {
     pthread_mutex_unlock(&w->mu);
 }
 
+/* Generation-loop wall time, excluding prompt sync, final flush, and tool execution. */
+static void agent_trace_generation_finished(agent_worker *w, int tool_round, int generated,
+                                            int carried, bool context_limited, double decode_sec) {
+    agent_trace(w, "generation finished tool_round=%d generated=%d carried=%d context_limited=%d decode_ms=%.3f",
+                tool_round, generated, carried, context_limited, decode_sec * 1000.0);
+}
+
 static void agent_trace_escaped(FILE *fp, const char *s, size_t n) {
     for (size_t i = 0; i < n; i++) {
         unsigned char c = (unsigned char)s[i];
@@ -10970,8 +10977,9 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             }
         }
 
-        agent_trace(w, "generation finished tool_round=%d generated=%d carried=%d context_limited=%d",
-                    tool_round, generated, carried_generation, context_limited);
+        if (w->trace)
+            agent_trace_generation_finished(w, tool_round, generated, carried_generation,
+                                            context_limited, now_sec() - t0);
         bool interrupted = worker_should_interrupt(w);
         const bool partial_tool = stream.dsml_active || stream.dsml_start_len > 0 ||
                                   dsml.state != AGENT_DSML_SEARCH;
