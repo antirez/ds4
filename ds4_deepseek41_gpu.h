@@ -21,6 +21,12 @@ typedef enum {
     DS4_V41_FP4_E8M0 = 2,
     DS4_V41_FP4_E4M3 = 3,
 } ds4_v41_activation_format;
+#ifdef __APPLE__
+enum { DS4_V41_LOOKAHEAD_EXPERTS = 4 };
+struct ds4_gpu_stream_expert_table;
+void ds4_gpu_dsv41_hint_experts(const struct ds4_gpu_stream_expert_table *table,
+                                ds4_gpu_tensor *selected, uint64_t ready);
+#endif
 /* One-token router: probabilities, biased top-k and normalised weights in one dispatch. */
 int ds4_gpu_dsv41_router_one(ds4_gpu_tensor *selected, ds4_gpu_tensor *weights,
                              ds4_gpu_tensor *probs, const ds4_gpu_tensor *logits,

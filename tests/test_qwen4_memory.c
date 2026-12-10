@@ -76,6 +76,22 @@ static void streaming_budget(void) {
     assert(UINT64_MAX - large >= UINT64_MAX / 8u);
 }
 
+static void streaming_bf16(void) {
+    const ds4_shape saved = g_ds4_shape;
+    g_ds4_shape = DS4_SHAPE_QWEN4_35B;
+    ds4_tensor gate = { .type = DS4_TENSOR_BF16, .ndim = 3, .dim = {2048, 512, 256} };
+    ds4_tensor down = { .type = DS4_TENSOR_BF16, .ndim = 3, .dim = {512, 2048, 256} };
+    ds4_weights w = {0};
+    for (uint32_t i = 0; i < DS4_N_LAYER; i++) {
+        w.layer[i].ffn_gate_exps = w.layer[i].ffn_up_exps = &gate;
+        w.layer[i].ffn_down_exps = &down;
+    }
+    uint64_t bytes;
+    assert(ds4_streaming_routed_expert_bytes(&w, &bytes) && bytes == (6u << 20));
+    assert(qwen4_streaming_staging_bytes(&w, true, &bytes) && bytes == (UINT64_C(3) << 30));
+    g_ds4_shape = saved;
+}
+
 static void streaming_staging(void) {
     const ds4_shape saved = g_ds4_shape;
     g_ds4_shape = DS4_SHAPE_QWEN4_EXP;
@@ -202,6 +218,7 @@ int main(void) {
     monotonic();
     streaming_budget();
     streaming_staging();
+    streaming_bf16();
     attention_query_planning();
 
     /* Independent allocation lower bounds for the shipped 49-layer shape:

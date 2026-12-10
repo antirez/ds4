@@ -98,8 +98,10 @@ For the eight-L40S example, see [CUDA GPUs](CUDA_MULTI_GPU.md#serve-multiple-use
 
 ## Images
 
-Start with the matching language GGUF and `--vision FILE`; see
-[model-specific instructions](MODELS.md#vision).
+For Qwen4-35B-A3B, start `ds4-server` with either the Q4 or the BF16 GGUF.
+The server loads the built-in encoder at startup. For models with a
+separate encoder, pass the matching `--vision FILE` as described in the
+[model guide](MODELS.md#vision).
 
 OpenAI chat and Responses accept inline PNG/JPEG data URIs. Anthropic accepts
 base64 image sources. Remote URLs and server-side file paths are rejected.

@@ -14,6 +14,7 @@ typedef struct {
     const char *model;
     const char *backend;
     const char *thinking;
+    const char *ngram_location;
     const char *directory;
     int ctx_size;
     int ctx_used;

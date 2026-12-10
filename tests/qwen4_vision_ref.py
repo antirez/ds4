@@ -12,6 +12,7 @@ import hashlib
 import importlib.metadata
 import json
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -31,11 +32,14 @@ def sha256_file(path):
 def load_hf_model(snapshot, mmproj=None):
     from safetensors import safe_open
     from transformers import AutoConfig
-    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpVisionModel
 
     cfg = AutoConfig.from_pretrained(snapshot).vision_config
+    if cfg.model_type == "qwen4_moe_vision":
+        from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeVisionModel as VisionModel
+    else:
+        from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpVisionModel as VisionModel
     cfg._attn_implementation = "eager"
-    model = Qwen4ExpVisionModel(cfg).float().eval()
+    model = VisionModel(cfg).float().eval()
     if mmproj is not None:
         state = gguf_state(model, mmproj)
     else:
@@ -84,11 +88,20 @@ def ds4_embeddings(binary, mmproj, image_path, out_path, min_tokens, max_tokens)
 
 
 def gguf_state(model, path):
-    """Load every GGUF tensor into the HF tower, including split temporal Conv3D."""
+    """Load every vision tensor into the HF tower, including split temporal Conv3D."""
     import torch
     from gguf import GGUFReader, dequantize
 
     reader = GGUFReader(path)
+    table = next((t for t in reader.tensors if t.name == "per_layer_token_embd.weight"), None)
+    if table is not None:
+        # GGUFReader opens at byte zero. Give it just the appended encoder.
+        with tempfile.TemporaryDirectory() as tmp:
+            encoder = os.path.join(tmp, "vision.gguf")
+            with open(path, "rb") as src, open(encoder, "wb") as dst:
+                src.seek(table.data_offset + table.n_bytes)
+                shutil.copyfileobj(src, dst, 16 << 20)
+            reader = GGUFReader(encoder)
     tensors = {t.name: t for t in reader.tensors}
     used = set()
 
@@ -146,7 +159,7 @@ def compare(actual, reference, actual_grid, reference_grid, threshold):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--snapshot", required=True)
-    ap.add_argument("--mmproj", required=True)
+    ap.add_argument("--mmproj", required=True, help="combined Qwen4 GGUF or separate encoder")
     ap.add_argument("--image", required=True, action="append")
     ap.add_argument("--binary", default=os.path.join(os.path.dirname(__file__), "test_qwen4_vision"))
     ap.add_argument("--min-tokens", type=int, default=64)

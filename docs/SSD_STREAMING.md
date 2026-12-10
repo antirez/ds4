@@ -7,7 +7,10 @@ SSD streaming keeps a bounded cache of routed experts and reads missing
 experts from the GGUF. It trades speed for capacity; it does not remove the
 memory needed for other weights, activations, scratch, and the context.
 
-Metal supports streaming for DeepSeek, GLM and [Qwen3.8](QWEN38_FLASH_NEXT.md).
+Metal supports streaming for DeepSeek, GLM, [Qwen3.8](QWEN38_FLASH_NEXT.md)
+and both the Q4 and BF16 versions of [Qwen4-35B](QWEN4_35B.md). On Qwen4
+the vision encoder stays in memory. The n-gram table stays on disk unless
+you pass `--ngrams-in-ram`.
 CUDA has streaming paths too, and ROCm supports GLM 5.2/5.3 streaming.
 Do not infer support for every model
 and tensor layout from the existence of the flag.
@@ -73,6 +76,20 @@ a remedy for insufficient RAM.
 Leave expert preloading enabled for normal use. `--ssd-streaming-cold` and
 `--ssd-streaming-preload-experts N` are mainly useful for controlled measurements.
 See [benchmarking](PERFORMANCE.md) and the [release QA guide](../QA_BEFORE_RELEASES.md).
+
+## V4.1 Flash decode on Metal
+
+During single-GPU text generation, the runtime measures how much data the
+process reads from storage per token. When those reads are substantial, it
+runs the next layer's router early and asks macOS to read ahead for up to four
+likely experts. The real router still selects and weights every expert using
+the completed layer output. For the mixed-Q2 checkpoint, reads for confirmed
+cache misses start as soon as that choice is ready, while Metal runs the
+shared expert. As the file warms in the OS cache, the runtime stops making
+predictions to save the extra GPU work.
+
+For comparisons, set `DS4_METAL_V41_SSD_LOOKAHEAD=0` to disable prediction
+or `DS4_METAL_V41_SSD_LOOKAHEAD=1` to force it during streamed decode.
 
 ## CUDA expert reads
 

@@ -67,12 +67,7 @@ typedef struct {
     bool raw_prompt;
     int n_predict;
     int ctx_size;
-    float temperature;
-    float top_p;
-    float min_p;
-    bool temperature_set;
-    bool top_p_set;
-    bool min_p_set;
+    ds4_sampling_options sampling;
     uint64_t seed;
     bool dump_tokens;
     const char *dump_logits_path;
@@ -557,11 +552,13 @@ static void build_prompt(ds4_engine *engine, const cli_generation_options *gen, 
 static void cli_apply_model_sampling_defaults(
         ds4_engine             *engine,
         cli_generation_options *gen) {
-    if (!engine || !gen || !ds4_engine_is_glm_dsa(engine)) return;
+    if (!engine || !gen) return;
+    ds4_apply_qwen4_sampling_defaults(engine, gen->think_mode, &gen->sampling);
+    if (!ds4_engine_is_glm_dsa(engine)) return;
 
-    if (!gen->temperature_set) gen->temperature = 1.0f;
-    if (!gen->top_p_set) gen->top_p = 0.95f;
-    if (!gen->min_p_set) gen->min_p = 0.0f;
+    if (!gen->sampling.temperature_set) gen->sampling.temperature = 1.0f;
+    if (!gen->sampling.top_p_set) gen->sampling.top_p = 0.95f;
+    if (!gen->sampling.min_p_set) gen->sampling.min_p = 0.0f;
 }
 
 static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, const ds4_tokens *prompt) {
@@ -613,6 +610,7 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
     ds4_session_set_display_progress(session, NULL, NULL);
     const double t_prefill1 = cli_now_sec();
 
+    ds4_session_begin_sampling(session, cfg->gen.sampling.presence_penalty);
     int max_tokens = cfg->gen.n_predict;
     int room = ds4_session_ctx(session) - ds4_session_pos(session);
     if (room <= 1) max_tokens = 0;
@@ -621,11 +619,11 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
     uint64_t rng = cfg->gen.seed ? cfg->gen.seed :
         ((uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32) ^ (uint64_t)clock());
     int generated = 0;
-    const bool speculative_argmax = cfg->gen.temperature <= 0.0f &&
+    const bool speculative_argmax = cfg->gen.sampling.temperature <= 0.0f &&
         ((ds4_engine_mtp_draft_tokens(engine) > 1 &&
           getenv("DS4_MTP_SPEC_DISABLE") == NULL) ||
          cli_splitkv_spec_requested());
-    const bool greedy_argmax = cfg->gen.temperature <= 0.0f &&
+    const bool greedy_argmax = cfg->gen.sampling.temperature <= 0.0f &&
         cli_greedy_argmax_requested(speculative_argmax);
     bool have_greedy_next = false;
     int greedy_next = -1;
@@ -636,8 +634,8 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
             token = greedy_next;
             have_greedy_next = false;
         } else {
-            token = ds4_session_sample(session, cfg->gen.temperature, 0,
-                                       cfg->gen.top_p, cfg->gen.min_p, &rng);
+            token = ds4_session_sample(session, cfg->gen.sampling.temperature, cfg->gen.sampling.top_k,
+                                       cfg->gen.sampling.top_p, cfg->gen.sampling.min_p, &rng);
         }
         if (ds4_token_is_stop_for_think_mode(engine, token, think_mode)) break;
 
@@ -648,8 +646,8 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
             cli_dist_busy_set(cfg, true);
             ntok = ds4_session_eval_speculative(
                 session, token, max_tokens - generated,
-                ds4_token_eos(engine), cfg->gen.temperature, 0,
-                cfg->gen.top_p, cfg->gen.min_p, &rng,
+                ds4_token_eos(engine), cfg->gen.sampling.temperature, cfg->gen.sampling.top_k,
+                cfg->gen.sampling.top_p, cfg->gen.sampling.min_p, &rng,
                 toks, (int)(sizeof(toks) / sizeof(toks[0])),
                 err, sizeof(err));
             cli_dist_busy_set(cfg, false);
@@ -660,6 +658,7 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
             }
         } else {
             size_t piece_len = 0;
+            ds4_session_note_output(session, token);
             char *piece = ds4_token_text(engine, token, &piece_len);
             token_printer_write_text(&printer, piece, piece_len);
             fflush(stdout);
@@ -687,6 +686,7 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
                 break;
             }
             size_t piece_len = 0;
+            ds4_session_note_output(session, toks[j]);
             char *piece = ds4_token_text(engine, toks[j], &piece_len);
             token_printer_write_text(&printer, piece, piece_len);
             fflush(stdout);
@@ -1151,6 +1151,12 @@ static int run_perplexity_file(ds4_engine *engine, const cli_config *cfg) {
         return 1;
     }
 
+    if (scored < tokens.len - prefix_len) {
+        fprintf(stderr, "ds4: scoring %d of %d tokens after the %d-token prefix "
+                        "(limited by -n or --ctx)\n",
+                scored, tokens.len - prefix_len, prefix_len);
+    }
+
     ds4_session *session = NULL;
     if (ds4_session_create(&session, engine, cfg->gen.ctx_size) != 0) {
         fprintf(stderr, "ds4: --perplexity-file requires a graph session backend\n");
@@ -1268,7 +1274,7 @@ static int run_generation(ds4_engine *engine, const cli_config *cfg) {
         if (cfg->engine.distributed.role == DS4_DISTRIBUTED_COORDINATOR ||
             cfg->engine.tp.role == DS4_TP_LEADER ||
             getenv("DS4_CLI_FORCE_SESSION") != NULL ||
-            cfg->gen.temperature > 0.0f ||
+            cfg->gen.sampling.temperature > 0.0f || cfg->gen.sampling.presence_penalty != 0.0f ||
             ds4_engine_mtp_draft_tokens(engine) > 1) {
             /* TP leaders always drive the session path: the sync/eval
              * mirroring that keeps the worker in lockstep lives there.
@@ -1329,6 +1335,8 @@ static ds4_cli_ui_state cli_ui_make_state(ds4_engine *engine,
         .vision = ds4_engine_has_vision(engine),
         .cache_bytes = cfg->engine.ssd_streaming_cache_bytes,
     };
+    if (ds4_engine_is_qwen4(engine))
+        state.ngram_location = cfg->engine.ngrams_in_ram ? "in host RAM" : "on disk";
     return state;
 }
 
@@ -1622,6 +1630,7 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
         .last_output_newline = true,
     };
 
+    ds4_session_begin_sampling(chat->session, cfg->gen.sampling.presence_penalty);
     int max_tokens = cfg->gen.n_predict;
     ds4_cli_ui_output_start(&printer.output, stdout);
     int room = ds4_session_ctx(chat->session) - ds4_session_pos(chat->session);
@@ -1631,11 +1640,11 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
     uint64_t rng = cfg->gen.seed ? cfg->gen.seed :
         ((uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32) ^ (uint64_t)clock());
     int generated = 0;
-    const bool speculative_argmax = cfg->gen.temperature <= 0.0f &&
+    const bool speculative_argmax = cfg->gen.sampling.temperature <= 0.0f &&
         ((ds4_engine_mtp_draft_tokens(engine) > 1 &&
           getenv("DS4_MTP_SPEC_DISABLE") == NULL) ||
          cli_splitkv_spec_requested());
-    const bool greedy_argmax = cfg->gen.temperature <= 0.0f &&
+    const bool greedy_argmax = cfg->gen.sampling.temperature <= 0.0f &&
         cli_greedy_argmax_requested(speculative_argmax);
     bool have_greedy_next = false;
     int greedy_next = -1;
@@ -1647,10 +1656,10 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
             have_greedy_next = false;
         } else {
             token = ds4_session_sample(chat->session,
-                                       cfg->gen.temperature,
-                                       0,
-                                       cfg->gen.top_p,
-                                       cfg->gen.min_p,
+                                       cfg->gen.sampling.temperature,
+                                       cfg->gen.sampling.top_k,
+                                       cfg->gen.sampling.top_p,
+                                       cfg->gen.sampling.min_p,
                                        &rng);
         }
         if (ds4_token_is_stop_for_think_mode(engine, token, think_mode)) break;
@@ -1662,8 +1671,8 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
             cli_dist_busy_set(cfg, true);
             ntok = ds4_session_eval_speculative(
                 chat->session, token, max_tokens - generated,
-                ds4_token_eos(engine), cfg->gen.temperature, 0,
-                cfg->gen.top_p, cfg->gen.min_p, &rng,
+                ds4_token_eos(engine), cfg->gen.sampling.temperature, cfg->gen.sampling.top_k,
+                cfg->gen.sampling.top_p, cfg->gen.sampling.min_p, &rng,
                 toks, (int)(sizeof(toks) / sizeof(toks[0])),
                 err, sizeof(err));
             cli_dist_busy_set(cfg, false);
@@ -1673,6 +1682,7 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
             }
         } else {
             size_t piece_len = 0;
+            ds4_session_note_output(chat->session, token);
             char *piece = ds4_token_text(engine, token, &piece_len);
             ds4_tokens_push(&chat->transcript, token);
             token_printer_write_text(&printer, piece, piece_len);
@@ -1699,6 +1709,7 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
                 break;
             }
             size_t piece_len = 0;
+            ds4_session_note_output(chat->session, toks[j]);
             char *piece = ds4_token_text(engine, toks[j], &piece_len);
             ds4_tokens_push(&chat->transcript, toks[j]);
             token_printer_write_text(&printer, piece, piece_len);
@@ -1800,6 +1811,7 @@ static int run_repl(ds4_engine *engine, cli_config *cfg) {
                 fprintf(stderr, "ds4: /think N requires V4.1 and a level from 0 to 100\n");
             } else if (repl_chat_apply_think_prefix(engine, &chat, mode)) {
                 cfg->gen.think_mode = mode;
+                cli_apply_model_sampling_defaults(engine, &cfg->gen);
                 ds4_cli_ui_print_notice(stdout, "thinking", "%s", cli_ui_thinking_name(mode));
             }
         } else if (!strcmp(cmd, "/think-max")) {
@@ -1808,6 +1820,7 @@ static int run_repl(ds4_engine *engine, cli_config *cfg) {
             if (repl_chat_apply_think_prefix(engine, &chat,
                                               active ? DS4_THINK_MAX : DS4_THINK_HIGH)) {
                 cfg->gen.think_mode = DS4_THINK_MAX;
+                cli_apply_model_sampling_defaults(engine, &cfg->gen);
                 cli_warn_think_max_downgraded(&cfg->gen, "/think-max");
                 ds4_cli_ui_print_notice(stdout, "thinking",
                                         active ? "max" : "high (context below 393,216)");
@@ -1815,6 +1828,7 @@ static int run_repl(ds4_engine *engine, cli_config *cfg) {
         } else if (!strcmp(cmd, "/nothink")) {
             if (repl_chat_apply_think_prefix(engine, &chat, DS4_THINK_NONE)) {
                 cfg->gen.think_mode = DS4_THINK_NONE;
+                cli_apply_model_sampling_defaults(engine, &cfg->gen);
                 ds4_cli_ui_print_notice(stdout, "thinking", "off");
             }
         } else if (!strncmp(cmd, "/power", 6) && (cmd[6] == '\0' || isspace((unsigned char)cmd[6]))) {
@@ -1976,12 +1990,12 @@ static cli_config parse_options(int argc, char **argv) {
         },
         .gen = {
             .prompt = NULL,
-            .system = "You are a helpful assistant",
+            .system = NULL,
             .n_predict = 50000,
             .ctx_size = 32768,
-            .temperature = DS4_DEFAULT_TEMPERATURE,
-            .top_p = DS4_DEFAULT_TOP_P,
-            .min_p = DS4_DEFAULT_MIN_P,
+            .sampling.temperature = DS4_DEFAULT_TEMPERATURE,
+            .sampling.top_p = DS4_DEFAULT_TOP_P,
+            .sampling.min_p = DS4_DEFAULT_MIN_P,
             .dump_logprobs_top_k = 20,
             .think_mode = DS4_THINK_HIGH,
         },
@@ -2092,18 +2106,26 @@ static cli_config parse_options(int argc, char **argv) {
         } else if (!strcmp(arg, "-c") || !strcmp(arg, "--ctx")) {
             c.gen.ctx_size = parse_int(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--temp")) {
-            c.gen.temperature = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 100.0f);
-            c.gen.temperature_set = true;
+            c.gen.sampling.temperature = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 100.0f);
+            c.gen.sampling.temperature_set = true;
+        } else if (!strcmp(arg, "--top-k")) {
+            c.gen.sampling.top_k = parse_nonnegative_int(need_arg(&i, argc, argv, arg), arg);
+            c.gen.sampling.top_k_set = true;
+        } else if (!strcmp(arg, "--presence-penalty")) {
+            c.gen.sampling.presence_penalty = parse_float_range(need_arg(&i, argc, argv, arg), arg, -2.0f, 2.0f);
+            c.gen.sampling.presence_penalty_set = true;
         } else if (!strcmp(arg, "--top-p")) {
-            c.gen.top_p = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
-            c.gen.top_p_set = true;
+            c.gen.sampling.top_p = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
+            c.gen.sampling.top_p_set = true;
         } else if (!strcmp(arg, "--min-p")) {
-            c.gen.min_p = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
-            c.gen.min_p_set = true;
+            c.gen.sampling.min_p = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
+            c.gen.sampling.min_p_set = true;
         } else if (!strcmp(arg, "--seed")) {
             c.gen.seed = parse_u64(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--quality")) {
             c.engine.quality = true;
+        } else if (!strcmp(arg, "--ngrams-in-ram")) {
+            c.engine.ngrams_in_ram = true;
         } else if (!strcmp(arg, "--ssd-streaming")) {
             c.engine.ssd_streaming = true;
         } else if (!strcmp(arg, "--ssd-streaming-cold")) {
@@ -2397,6 +2419,7 @@ int main(int argc, char **argv) {
         free(cfg.prompt_owned);
         return 2;
     }
+    if (!cfg.gen.system && !ds4_engine_is_qwen4_35b(engine)) cfg.gen.system = "You are a helpful assistant";
     cli_apply_model_sampling_defaults(engine, &cfg.gen);
     if (cfg.engine.tp.role == DS4_TP_WORKER) {
         int rc = ds4_tp_worker_run(engine, &cfg.engine.tp);
@@ -2441,9 +2464,9 @@ int main(int argc, char **argv) {
             .dump_logprobs_top_k = cfg.gen.dump_logprobs_top_k,
             .n_predict = cfg.gen.n_predict,
             .ctx_size = cfg.gen.ctx_size,
-            .temperature = cfg.gen.temperature,
-            .top_p = cfg.gen.top_p,
-            .min_p = cfg.gen.min_p,
+            .temperature = cfg.gen.sampling.temperature,
+            .top_p = cfg.gen.sampling.top_p,
+            .min_p = cfg.gen.sampling.min_p,
             .seed = cfg.gen.seed,
             .think_mode = cfg.gen.think_mode,
         };

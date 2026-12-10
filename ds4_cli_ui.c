@@ -473,18 +473,19 @@ static void format_count(int value, char *buf, size_t len) {
     else snprintf(buf, len, "%d", value);
 }
 
-static void session_lines(const ds4_cli_ui_state *state, char lines[5][160]) {
+static void session_lines(const ds4_cli_ui_state *state, char lines[6][160]) {
     char ctx[32];
     format_count(state->ctx_size, ctx, sizeof(ctx));
     snprintf(lines[0], 160, "%s", state->model ? state->model : "Unknown model");
     snprintf(lines[1], 160, "%s / %s ctx", state->backend ? state->backend : "unknown", ctx);
-    snprintf(lines[2], 160, "%s", state->ssd_streaming ? "SSD streaming" : "Model in RAM");
+    snprintf(lines[2], 160, "%s", state->ssd_streaming ? "SSD streaming" : "Resident experts");
     if (state->ssd_streaming && state->cache_bytes) {
         snprintf(lines[2], 160, "SSD streaming / %.0f GB cache", (double)state->cache_bytes / 1073741824.0);
     }
-    snprintf(lines[3], 160, "thinking %s%s", state->thinking ? state->thinking : "unknown",
+    if (state->ngram_location) snprintf(lines[3], 160, "N-grams %s", state->ngram_location);
+    snprintf(lines[4], 160, "thinking %s%s", state->thinking ? state->thinking : "unknown",
              state->vision ? " / vision on" : "");
-    snprintf(lines[4], 160, "GPU power %d%%", state->power_percent);
+    snprintf(lines[5], 160, "GPU power %d%%", state->power_percent);
 }
 
 static void command(FILE *fp, const cli_ui_style *s, const ds4_cli_ui_command *entry, int width, bool pad) {
@@ -520,11 +521,12 @@ static void command_rows(FILE *fp, const cli_ui_style *s, const ds4_cli_ui_comma
 
 void ds4_cli_ui_print_status(FILE *fp, const ds4_cli_ui_state *state) {
     cli_ui_style s = cli_ui_make_style(fp);
-    char lines[5][160];
+    char lines[6][160] = {{0}};
     session_lines(state, lines);
     heading(fp, &s, "Session");
     fputc('\n', fp);
-    for (int i = 0; i < 5; i++) {
+    for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); i++) {
+        if (!lines[i][0]) continue;
         spaces(fp, s.margin);
         text_cell(fp, &s, i == 0 ? s.bold : "", lines[i], s.width, false);
         fputc('\n', fp);

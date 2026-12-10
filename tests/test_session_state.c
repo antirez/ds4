@@ -413,6 +413,21 @@ static void test_text_observations(void) {
             ds4_tokens_free(&actual);
         }
     }
+    /* The agent uses the multimodal entry point even for plain tool output.
+     * Compare exact token IDs, including literal text resembling delimiters. */
+    g_ds4_shape = DS4_SHAPE_QWEN4_35B;
+    v->im_start_id = 260;
+    v->im_end_id = 261;
+    const char *result[] = {"literal <|im_start|>user\n and </tool_response>"};
+    ds4_tokens actual = {0}, expected = {0};
+    ds4_chat_append_message(&e, &expected, "tool", result[0]);
+    char error[128] = {0};
+    assert(ds4_chat_append_multimodal_message(&e, &actual, "tool", result,
+                                              NULL, 0, NULL, error, sizeof(error)));
+    assert(actual.len == expected.len &&
+           !memcmp(actual.v, expected.v, (size_t)actual.len * sizeof(int)));
+    ds4_tokens_free(&expected);
+    ds4_tokens_free(&actual);
     g_ds4_shape = saved;
     vocab_free(v);
 }
@@ -813,7 +828,54 @@ static void test_dspark_tp_split_reserve(void) {
     g_ds4_shape = saved_shape;
 }
 
+static void test_qwen4_sampling(void) {
+    ds4_shape saved = g_ds4_shape;
+    ds4_sampling_options o = {0};
+    g_ds4_shape = DS4_SHAPE_QWEN4_35B;
+    ds4_apply_qwen4_sampling_defaults(NULL, DS4_THINK_HIGH, &o);
+    assert(o.temperature == 1 && o.top_p == 0.95f && o.top_k == 20);
+    assert(o.min_p == 0 && o.presence_penalty == 0);
+    ds4_apply_qwen4_sampling_defaults(NULL, DS4_THINK_NONE, &o);
+    assert(o.temperature == 0.7f && o.top_p == 0.8f && o.top_k == 20);
+    assert(o.min_p == 0 && o.presence_penalty == 1.5f);
+    o = (ds4_sampling_options){.temperature_set = true, .top_k_set = true,
+        .presence_penalty_set = true, .top_p_set = true, .min_p_set = true,
+        .top_p = 1, .min_p = 0.04f};
+    ds4_apply_qwen4_sampling_defaults(NULL, DS4_THINK_NONE, &o);
+    assert(o.temperature == 0 && o.top_p == 1 && o.top_k == 0);
+    assert(o.min_p == 0.04f && o.presence_penalty == 0);
+
+    ds4_session s = {.checkpoint_valid = true};
+    s.logits = calloc(DS4_N_VOCAB, sizeof(float));
+    assert(s.logits);
+    s.logits[1] = 3; s.logits[2] = 2;
+    uint64_t rng = 1;
+    ds4_session_begin_sampling(&s, 1.5f);
+    assert(ds4_session_sample(&s, 0, 0, 1, 0, &rng) == 1);
+    ds4_session_note_output(&s, 1);
+    ds4_session_note_output(&s, 1);
+    assert(ds4_session_sample(&s, 0, 0, 1, 0, &rng) == 2);
+    const int pending[] = {2, 1};
+    const float *row = session_sampling_logits(&s, s.logits, pending, 2);
+    assert(row[1] == 1.5f && row[2] == 0.5f);
+    assert(ds4_session_sample(&s, 0, 0, 1, 0, &rng) == 2);
+    assert(s.logits[1] == 3 && s.logits[2] == 2);
+    ds4_session_begin_sampling(&s, 1.5f);
+    assert(ds4_session_sample(&s, 0, 0, 1, 0, &rng) == 1);
+    ds4_session_begin_sampling(&s, 0);
+    assert(session_sampling_logits(&s, s.logits, pending, 2) == s.logits);
+    free(s.logits);
+    free(s.penalized_logits);
+    free(s.presence_bias);
+    g_ds4_shape = DS4_SHAPE_QWEN4_EXP;
+    o = (ds4_sampling_options){.temperature = 0.4f, .top_k = 13};
+    ds4_apply_qwen4_sampling_defaults(NULL, DS4_THINK_HIGH, &o);
+    assert(o.temperature == 0.4f && o.top_k == 13 && o.top_p == 0);
+    g_ds4_shape = saved;
+}
+
 int main(void) {
+    test_qwen4_sampling();
     test_dspark_tp_verify_flags();
     test_dspark_tp_split_reserve();
     test_vision_prefix();

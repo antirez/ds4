@@ -154,11 +154,18 @@ static uint32_t block_bytes(uint32_t type) {
                     case 16: return 66; case 39: return 17; default: abort(); }
 }
 static uint64_t row_bytes(uint32_t type, uint32_t n) {
+    if (type == 30) return n * sizeof(uint16_t);
     const uint32_t block = type == 8 || type == 39 ? 32 : 256;
     return ((uint64_t)n + block - 1) / block * block_bytes(type);
 }
 static void half_at(uint8_t *p, uint16_t h) { memcpy(p, &h, sizeof(h)); }
 static void fill_weights(uint8_t *p, uint64_t bytes, uint32_t type) {
+    if (type == 30) {
+        /* Signed, finite BF16 values with different mantissas. */
+        for (uint64_t off = 0; off < bytes; off += 2)
+            half_at(p + off, 0x3c00u | (random_u32() & 0x80ffu));
+        return;
+    }
     const uint32_t block = block_bytes(type);
     for (uint64_t off = 0; off < bytes; off += block) {
         uint8_t *b = p + off;
@@ -702,10 +709,11 @@ static void check_half_split(const weights *w, uint32_t T, uint32_t nt,
 int main(void) {
     weights formats[] = {{.gate_type=16, .down_type=10, .shared_down_type=8},
                          {.gate_type=12, .down_type=39, .shared_down_type=39},
-                         {.gate_type=8, .down_type=8, .shared_down_type=8}};
+                         {.gate_type=8, .down_type=8, .shared_down_type=8},
+                         {.gate_type=30, .down_type=30, .shared_down_type=30}};
     const uint64_t page = (uint64_t)sysconf(_SC_PAGESIZE);
     uint64_t bytes = page;
-    for (unsigned i = 0; i < 3; i++) {
+    for (unsigned i = 0; i < sizeof(formats) / sizeof(*formats); i++) {
         weights *w = formats + i; ds4_gpu_stream_expert_table *t = &w->table;
         t->layer = 3 + i; t->n_total_expert = E;
         t->gate_expert_bytes = row_bytes(w->gate_type, D) * F;
@@ -721,7 +729,7 @@ int main(void) {
     need(file && empty && ftruncate(fileno(file), (off_t)bytes) == 0, "temporary sparse expert file");
     uint8_t *map = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fileno(file), 0);
     need(map != MAP_FAILED, "expert file mapping");
-    for (unsigned i = 0; i < 3; i++) {
+    for (unsigned i = 0; i < sizeof(formats) / sizeof(*formats); i++) {
         weights *w = formats + i; ds4_gpu_stream_expert_table *t = &w->table;
         t->model_map = map; t->model_size = bytes;
         for (unsigned j = 0; j < sizeof(active) / sizeof(*active); j++) {
@@ -739,7 +747,7 @@ int main(void) {
     ds4_gpu_set_quality(false); ds4_gpu_set_ssd_streaming(true);
     need(ds4_gpu_set_model_map(map, bytes) && ds4_gpu_set_model_fd(fileno(file)), "model registration");
     const uint32_t shapes[][2] = {{0,1}, {0,2}, {0,3}, {0,9}, {0,128},
-                                  {1,1}, {1,17}, {1,128}, {2,2}, {2,9}};
+                                  {1,1}, {1,17}, {1,128}, {2,2}, {2,9}, {3,1}, {3,128}};
     for (unsigned c = 0; c < sizeof(shapes) / sizeof(*shapes); c++) {
         const weights *w = formats + shapes[c][0]; const uint32_t T = shapes[c][1];
         ds4_gpu_set_streaming_expert_cache_budget(BUDGET);

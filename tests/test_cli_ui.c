@@ -16,7 +16,7 @@ int main(int argc, char **argv) {
     bool no_alt_screen = argc == 2 && !strcmp(argv[1], "--no-alt-screen");
     ds4_cli_ui ui;
     ds4_cli_ui_state state = {
-        .model = "Preview model", .backend = "metal", .thinking = "high",
+        .model = "Preview model", .backend = "metal", .thinking = "high", .ngram_location = "on disk",
         .ctx_size = 32768, .power_percent = 100,
     };
     ds4_cli_ui_start(&ui, no_alt_screen, "DwarfStar Chat");

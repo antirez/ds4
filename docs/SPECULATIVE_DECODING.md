@@ -89,9 +89,24 @@ GLM's draft block is already in its main GGUF:
 The current GLM cycle commits up to two tokens. No external support file is
 needed, and ordinary decode remains the default.
 
+## Qwen4-35B-A3B
+
+The main GGUF includes the predictor. Add `--mtp` to use it on Metal,
+CUDA or ROCm.
+
+```sh
+./ds4 -m gguf/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf --mtp
+```
+
+Qwen4-35B automatically uses exact sampling at non-zero temperature. The
+predictor usually looks at the first 98,304 vocabulary entries, saving
+about 600 MB of memory traffic per draft. The main model still considers
+every token. The [Qwen4 guide](QWEN4_35B.md#generation-with-mtp) explains
+how this adapts to the text and how to measure the difference.
+
 ## Qwen3.8: built-in MTP
 
-Both Qwen downloads include MTP and native BF16 n-grams in the main GGUF:
+Both Qwen3.8 downloads include MTP and native BF16 n-grams in the main GGUF.
 
 ```sh
 ./download_model.sh qwen38-q4k

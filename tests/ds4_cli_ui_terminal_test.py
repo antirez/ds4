@@ -537,7 +537,7 @@ def check_footer_placeholder(binary):
             terminal.send("/context\r")
             assert "ctx 8,192 / 32,768 (25%)" in terminal.footer()
             terminal.send("/status\r")
-            for text in ("metal", "Model in RAM", "GPU power 100%"):
+            for text in ("metal", "Resident experts", "N-grams on disk", "GPU power 100%"):
                 assert any(text in line for line in terminal.screen.display), text
         finally:
             terminal.close()
