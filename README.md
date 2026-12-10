@@ -322,6 +322,7 @@ DGX Spark results, comparison conditions, and benchmark commands.
 - [Qwen3.8 Flash Next](docs/QWEN38_FLASH_NEXT.md): model setup, MTP, vision, and validation.
 - [Qwen4-35B-A3B](docs/QWEN4_35B.md) covers the original BF16 model, calibrated Q4 expert weights and n-gram memory options.
 - [SSD streaming](docs/SSD_STREAMING.md): run larger than RAM and size the cache.
+- [Expert hotlist and locality profile](docs/EXPERT_HOTLIST.md): record routed experts and seed the streaming cache.
 - [Inference across machines](docs/DISTRIBUTED.md): two-Mac TP/RDMA and layer pipelines.
 - [Speculative decoding](docs/SPECULATIVE_DECODING.md): DSpark, GLM and Qwen MTP, and sampling.
 - [Serving](docs/SERVER.md): APIs, images, batching, and disk KV caches.
