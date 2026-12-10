@@ -11,7 +11,8 @@ Silicon Macs running Linux with the Aurora stack: the
 [`aurora-silicon/linux`](https://github.com/aurora-silicon/linux)
 (`linux-aurora`) kernel and the Borealis Mesa Vulkan driver from
 [`aurora-silicon/mesa`](https://github.com/aurora-silicon/mesa) (`aurora-dev-mesa`).
-Vision (Qwen3.8) and SSD streaming of routed experts (single-file GGUFs) are
+Vision (Qwen3.8 with its separate encoder, Qwen4-35B-A3B with the
+encoder built into its GGUF) and SSD streaming of routed experts (single-file GGUFs) are
 included. Other model families and multi-device execution are not implemented
 by this backend. Qwen's disk-only and `--ngrams-in-ram` BF16 n-gram reads use
 the existing engine implementation.
@@ -31,7 +32,8 @@ make -j4 vulkan
   --backend vulkan --ctx 8192 --prefill-chunk 1024 \
   --nothink -p 'What is 2 + 2?' -n 64
 
-# Qwen4-35B-A3B (22.71 GiB resident weights ahead of the 38.15 GiB n-gram table):
+# Qwen4-35B-A3B (22.71 GiB resident weights ahead of the 38.15 GiB n-gram table,
+# plus its 0.84 GiB built-in vision encoder):
 ./ds4 \
   --model gguf/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf \
   --backend vulkan --ctx 8192 -p 'Explain why the sky is blue.'
@@ -72,7 +74,9 @@ live; `--power 100` retains unrestricted batching.
 
 ## Vision and SSD expert streaming
 
-Download the matching vision encoder and pass it to the standard executable:
+Qwen4-35B-A3B loads the vision encoder built into its GGUF at startup; type
+`/read image.png` at the prompt. Qwen3.8 needs the matching separate encoder,
+passed to the standard executable:
 
 ```sh
 ./download_model.sh qwen38-vision

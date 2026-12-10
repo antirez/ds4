@@ -1136,6 +1136,7 @@ __global__ void matvec_rows(float *out, const char *w, const float *x,
 template<unsigned K, unsigned T>
 __global__ __launch_bounds__(32) void matvec_bf16(float *out, const char *w,
         const float *x, unsigned M) {
+#pragma clang fp reassociate(off)
     const unsigned row = blockIdx.x;
     const char *weights = w + (uint64_t)row * K * 2;
     /* Reuse each weight across the verification rows. */

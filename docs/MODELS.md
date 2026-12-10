@@ -167,6 +167,17 @@ llama.cpp's Q8_0 mmproj from
 [ggml-org/Qwen3.8-Flash-Next-GGUF](https://huggingface.co/ggml-org/Qwen3.8-Flash-Next-GGUF);
 pass it at runtime with `--vision`.
 
+## Qwen4-35B-A3B
+
+| Download | File size | Routed experts |
+| --- | ---: | --- |
+| `./download_model.sh qwen4-35b-q4k` | 61.70 GiB | Q4_K |
+| `./download_model.sh qwen4-35b-bf16` | 105.91 GiB | BF16 (unquantized) |
+
+Pick one, then run `./ds4`. Both files include the vision encoder, the MTP layer and the
+38.15 GiB n-gram table. DwarfStar reads the table from disk by default.
+See the [Qwen4 guide](QWEN4_35B.md) for memory use and quality checks.
+
 ## GLM 5.3 Flash
 
 | Target | Approximate file size | Use |
@@ -225,6 +236,13 @@ Directional steering is supported for GLM 5.3, not GLM 5.2.
 PNG and JPEG input works in the CLI, native agent, and HTTP server on Metal,
 single-GPU CUDA, and ROCm. The encoder must match the model.
 V4.1 Flash vision is currently Metal-only; its setup is [above](#deepseek-v41-flash).
+
+### Qwen4-35B-A3B images
+
+The [Q4 and BF16 downloads](#qwen4-35b-a3b) include the same BF16 encoder.
+DwarfStar loads it at startup. Use `/read image.png` in the CLI or
+`view_image` in the agent. The [server](SERVER.md#images) accepts images
+with the same GGUF. You can omit `--vision` in all three cases.
 
 ### DeepSeek Flash Vision Experimental
 

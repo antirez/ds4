@@ -4,6 +4,7 @@
 import argparse
 import json
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 
@@ -30,7 +31,8 @@ def convert(checkpoint, upstream, output):
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp, torch.inference_mode():
         directory = Path(tmp) / "Qwen4-35B-A3B"
         directory.mkdir()
-        for name in shards + ["config.json", "model.safetensors.index.json", "generation_config.json"]:
+        for name in shards + ["config.json", "model.safetensors.index.json", "generation_config.json",
+                              "preprocessor_config.json", "processor_config.json"]:
             (directory / name).symlink_to(checkpoint / name)
         for name in ["tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "merges.txt", "vocab.json"]:
             (directory / name).symlink_to(compat / name)
@@ -55,6 +57,18 @@ def convert(checkpoint, upstream, output):
         writer.write_kv_data_to_file()
         writer.write_tensors_to_file(progress=True)
         writer.close()
+
+        # llama-imatrix checks the exact set of language tensors. Keep its
+        # GGUF intact and append the ordinary Qwen vision GGUF after the
+        # page-aligned n-gram table. DwarfStar maps the two independently.
+        arch = get_model_architecture(ModelBase.load_hparams(directory, False), ModelType.MMPROJ)
+        encoder = Path(tmp) / "vision.gguf"
+        vision = get_model_class(arch, mmproj=True)
+        vision(directory, gguf.LlamaFileType.MOSTLY_BF16, encoder, model_name="Qwen4-35B-A3B").write()
+        if pending.stat().st_size % 16384:
+            raise ValueError("the vision encoder must start on a 16 KiB boundary")
+        with encoder.open("rb") as src, pending.open("ab") as dst:
+            shutil.copyfileobj(src, dst, 16 << 20)
         output.hardlink_to(pending)
 
 

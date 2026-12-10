@@ -11,7 +11,7 @@ a small native inference engine optimized first for
 and additionally **GLM 5.2 and 5.3**, **GLM 5.3 Flash** and
 **DeepSeek V4 PRO**, and **Qwen3.8 Flash Next** (Metal, CUDA, ROCm on Strix Halo, and Vulkan on Linux/Apple Silicon).
 If you want a smaller model that answers quickly, we also support
-**Qwen4-35B-A3B** for text on Metal, CUDA, ROCm and Vulkan.
+**Qwen4-35B-A3B** for text and images on Metal, CUDA, ROCm and Vulkan.
 The code is self-contained and
 deliberately narrow, not a general GGUF runner: you need to use the
 GGUF files the project produces, that are part of the project
@@ -26,7 +26,7 @@ The repository also includes tools and data for GGUF, imatrix, quality, and spee
 * **Metal**, the primary target, on Macs with 64 GB (for Qwen Flash next) and 96 GB or more (for DeepSeek and GLM). Smaller machines can use SSD streaming. SSD streaming is also needed in order to run very large models such as full GLM 5.x (not Flash) on 128GB systems.
 * **NVIDIA CUDA**, the DGX Spark is our main gaol. DwarfStar also supports multi-GPU systems that are not supported by other backends, for instance it can run DeepSeek v4 Flash on Ada Lovelace cards.
 * **ROCm** on Strix Halo systems such as the Framework Desktop.
-* **Vulkan** on the Aurora stack (the linux-aurora kernel with the Borealis Mesa Vulkan driver) on Apple Silicon Macs running Linux, for Qwen3.8 Flash Next Q2 (text and vision) and Qwen4-35B-A3B (BF16 and Q4_K-Routed-BF16 text), with optional SSD expert streaming. See the [Vulkan guide](docs/VULKAN_PORT.md).
+* **Vulkan** on the Aurora stack (the linux-aurora kernel with the Borealis Mesa Vulkan driver) on Apple Silicon Macs running Linux, for Qwen3.8 Flash Next Q2 (text and vision) and Qwen4-35B-A3B (BF16 and Q4_K-Routed-BF16, text and vision), with optional SSD expert streaming. See the [Vulkan guide](docs/VULKAN_PORT.md).
 
 This project would not exist without **llama.cpp and GGML**, make sure to read
 the acknowledgements section, a big thank you to Georgi Gerganov and all the
@@ -209,11 +209,12 @@ Add `--mtp` for speculative decoding. The larger
 with `./download_model.sh qwen38-vision` and pass it with `--vision`.
 See [Qwen setup](docs/QWEN38_FLASH_NEXT.md) for details.
 
-With **Qwen4-35B-A3B** we keep just the routed experts at 4 bits. The n-gram
-table takes up 38 GiB of the 61 GiB GGUF, but you can leave it on the SSD.
-That's how we ran it on the three machines we used for development. We fed
-it the first 8,192 tokens of *I promessi sposi* and let it write another 96.
-We used greedy decoding and a warm disk cache. Speeds are in tokens/s.
+In the Q4 version of **Qwen4-35B-A3B** only the routed experts are quantized.
+The n-gram table takes up 38 GiB of the 62 GiB GGUF, but you can leave it
+on the SSD. That's how we ran Q4 on the three machines we used for
+development. We fed it the first 8,192 tokens of *I promessi sposi* and let
+it write another 96. We used greedy decoding and a warm disk cache.
+Speeds are in tokens/s.
 
 | Machine | Read the prompt | Generate | Generate with `--mtp` |
 | --- | ---: | ---: | ---: |
@@ -229,8 +230,22 @@ We used greedy decoding and a warm disk cache. Speeds are in tokens/s.
 How much `--mtp` helps depends on the text. When we tried 1,024 tokens
 of C from Redis, the Mac went from 71 to 105 tokens/s, the Spark from
 36 to 50 and Gorgon from 26 to 38.
-See the [Qwen4 guide](docs/QWEN4_35B.md) for other prompt lengths, the
-draft settings and the original BF16 model.
+
+If you want to keep the routed experts in BF16 too, download the
+unquantized model (105.91 GiB). You can still leave the n-grams on the SSD.
+
+```sh
+./download_model.sh qwen4-35b-bf16
+./ds4 -m gguf/Qwen4-35B-A3B-BF16.gguf
+```
+
+Both files include Qwen's BF16 vision encoder. Once you get the prompt,
+try `/read image.png`. If you already downloaded the text-only version,
+run the same download command again. It checks the file and downloads
+just the extra 861 MiB.
+
+See the [Qwen4 guide](docs/QWEN4_35B.md) for memory requirements, more
+benchmarks and a comparison of the two models.
 
 Speculative decoding is opt-in. GLM and Qwen use `--mtp`. V4 Flash DSpark
 needs a matching support GGUF. Qwen4-35B uses exact sampling automatically.

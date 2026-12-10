@@ -43,7 +43,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("./ds4-agent"))
     parser.add_argument("--model", type=Path, required=True)
-    parser.add_argument("--vision", type=Path, required=True)
+    parser.add_argument("--vision", type=Path, help="override or supply the vision encoder")
     parser.add_argument("--ssd-streaming", action="store_true")
     parser.add_argument("--ctx", type=int, default=16384)
     parser.add_argument("--archive-words", type=int, default=0)
@@ -79,10 +79,12 @@ def main():
     prompt_path.write_text(prompt)
     trace = out / "agent.trace"
     command = [str(args.binary.resolve()), "--non-interactive",
-               "-m", str(args.model.resolve()), "--vision", str(args.vision.resolve()),
+               "-m", str(args.model.resolve()),
                "--ctx", str(args.ctx), "--nothink", "--temp", "0", "--seed", "12345",
                "--tokens", "4096", "--chdir", str(project), "--trace", str(trace),
                "--prompt-file", str(prompt_path)]
+    if args.vision:
+        command.extend(["--vision", str(args.vision.resolve())])
     if args.ssd_streaming:
         command.append("--ssd-streaming")
     (out / "command.json").write_text(json.dumps(command))

@@ -20,6 +20,13 @@ VISION = "DeepSeek-V4.1-Flash-Vision.gguf"
 QWEN_Q2 = "Qwen3.8-Flash-Next-Q2.gguf"
 QWEN_Q4 = "Qwen3.8-Flash-Next-Q4.gguf"
 QWEN4_35B_Q4 = "Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf"
+QWEN4_35B_BF16 = "Qwen4-35B-A3B-BF16.gguf"
+QWEN_TARGETS = {
+    "qwen38-q2": QWEN_Q2,
+    "qwen38-q4k": QWEN_Q4,
+    "qwen4-35b-q4k": QWEN4_35B_Q4,
+    "qwen4-35b-bf16": QWEN4_35B_BF16,
+}
 ARTIFACTS = {
     MX: (501609136128, "79608a69cd5bb919d8140c37105edc3a33419692d4e6caf4e68c901e4b359141"),
     MX_SHARDS[0]: (49353784544, "636918b09de6253bf41af29f06aac3ceeda220e46379d8a2058ef92c4e433ed8"),
@@ -33,7 +40,8 @@ ARTIFACTS = {
     MX_SHARDS[8]: (101380404256, "b9832b355288c005da6ef444d02424464dd27f6ebdefeadbec2244264eb65285"),
     QWEN_Q2: (147207127040, "b1b93fa69aca5f187b0fb813aca8f3ec1beb5cf8cf0bd38cf041b93e0b6ccac9"),
     QWEN_Q4: (177280286720, "680944460a8cbe93ba8b6d7b6107213ffb7e22320bd913000e563ca0a0f25a8a"),
-    QWEN4_35B_Q4: (65350746112, "53075caab1fd45822600dddcfe3ffcf9ba4de7b10ebcafacf9b69a1e47bb64b3"),
+    QWEN4_35B_Q4: (66253568128, "9f4ec1d7a5d00d838ff14ba914076367dd5fa9e58bcb502d0b958de1673ba956"),
+    QWEN4_35B_BF16: (113716312192, "deff0ff86733e9eb9e30b289eb2a499733318d1aed88dd5a696f495584d7ded6"),
     Q2: (365713686528, "5296e85ff64b42ecb62c8d0c0c54e1caa07e3df8e93112f2365ebbaed62ce93a"),
     Q4: (518596067328, "a5e2e2c3ada4b2e98d9f9e4b50f6d9c2a12c2c96f5da165c07e13aff9264984e"),
     PART1: (480000000000, "6442b1f9224079662c02003c0ef9ef6be6e2aff509510f681dab9e6cc41df246"),
@@ -84,9 +92,16 @@ def mx_fixtures():
 
 
 MX_PAYLOADS = mx_fixtures()
+QWEN_TEXT = {
+    QWEN4_35B_Q4: (65350746112, "53075caab1fd45822600dddcfe3ffcf9ba4de7b10ebcafacf9b69a1e47bb64b3"),
+    QWEN4_35B_BF16: (112813490176, "7a56f6d18788f3a02e300ad8ab256e0f3823c139ce8b9acffb407cfdef0fcac7"),
+}
+ENCODER = b"GGUF vision encoder"
 
 
 def payload(name):
+    if name in QWEN_TEXT:
+        return name.encode() + ENCODER
     if name in MX_PAYLOADS:
         return MX_PAYLOADS[name]
     if name == Q4:
@@ -111,6 +126,11 @@ class DownloadTests(unittest.TestCase):
             self.assertIn("expected_sha=" + sha, text)
             text = text.replace("expected_bytes=" + str(size), "expected_bytes=" + str(len(data)))
             text = text.replace("expected_sha=" + sha, "expected_sha=" + hashlib.sha256(data).hexdigest())
+        for name, (size, sha) in QWEN_TEXT.items():
+            self.assertIn("text_bytes=" + str(size), text)
+            self.assertIn("text_sha=" + sha, text)
+            text = text.replace("text_bytes=" + str(size), "text_bytes=" + str(len(name)))
+            text = text.replace("text_sha=" + sha, "text_sha=" + hashlib.sha256(name.encode()).hexdigest())
         self.script.write_text(text)
         (self.root / "gguf-tools").mkdir()
         shutil.copy2(ROOT / "gguf-tools/merge_deepseek41_shards.py",
@@ -136,6 +156,25 @@ payloads = PAYLOADS
 (out / args[2]).write_bytes(payloads[args[2]])
 """.replace("PAYLOADS", repr({name: payload(name) for name in ARTIFACTS})))
         hf.chmod(0o755)
+        curl = self.bin / "curl"
+        curl.write_text("""#!/usr/bin/env python3
+import os
+import sys
+args = sys.argv[1:]
+base = 'https://huggingface.co/antirez/qwen4-35b-a3b-gguf/resolve/main/'
+assert args[-1].startswith(base)
+length = len(args[-1][len(base):])
+encoder = ENCODER
+assert args[args.index('--range') + 1] == f'{length}-{length + len(encoder) - 1}'
+assert args[args.index('--max-filesize') + 1] == str(len(encoder))
+if os.environ.get('TEST_AUTH'):
+    assert 'test-token' not in repr(args) and '-H' in args and '@-' in args
+    assert sys.stdin.read().strip() == 'Authorization: Bearer test-token'
+if os.environ.get('FAIL_DOWNLOAD'):
+    sys.exit(22)
+sys.stdout.buffer.write(b'x' * len(encoder) if os.environ.get('BAD_RANGE') else encoder)
+""".replace("ENCODER", repr(ENCODER)))
+        curl.chmod(0o755)
         self.env = dict(os.environ, HOME=str(self.root / "home"), HF_TOKEN="",
                         PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
                         DS4_GGUF_DIR=str(self.out))
@@ -163,8 +202,7 @@ payloads = PAYLOADS
     def test_truncated_and_corrupt_artifacts(self):
         self.out.mkdir()
         for target, name in (("ds41f-q2", Q2), ("ds41f-q4", Q4), ("ds41f-mxfp4", MX), ("ds41f-vision", VISION),
-                             ("qwen38-q2", QWEN_Q2), ("qwen38-q4k", QWEN_Q4),
-                             ("qwen4-35b-q4k", QWEN4_35B_Q4)):
+                             *QWEN_TARGETS.items()):
             with self.subTest(target=target):
                 path = self.out / name
                 path.write_bytes(b"short")
@@ -175,15 +213,61 @@ payloads = PAYLOADS
                 self.assertFalse((self.root / "ds4flash.gguf").exists())
 
     def test_qwen_is_one_verified_file(self):
-        for target, name in (("qwen38-q2", QWEN_Q2), ("qwen38-q4k", QWEN_Q4),
-                             ("qwen4-35b-q4k", QWEN4_35B_Q4)):
+        help_text = self.run_download("--help")
+        for target, name in QWEN_TARGETS.items():
+            self.assertIn("./download_model.sh " + target, help_text)
             self.assertIn("Verifying SHA-256", self.run_download(target))
             self.assertEqual((self.root / "ds4flash.gguf").resolve(), self.out / name)
             self.assertEqual((self.out / name).read_bytes(), payload(name))
-        self.assertEqual({p.name for p in self.out.iterdir()}, {QWEN_Q2, QWEN_Q4, QWEN4_35B_Q4})
+        self.assertEqual({p.name for p in self.out.iterdir()}, set(QWEN_TARGETS.values()))
         self.assertIn("Already downloaded", self.run_download("qwen38-iq2"))
         self.assertEqual((self.root / "ds4flash.gguf").resolve(), self.out / QWEN_Q2)
-        self.assertNotIn("--ple", self.run_download("--help"))
+        self.assertNotIn("--ple", help_text)
+
+    def test_qwen4_upgrade_only_fetches_encoder(self):
+        self.out.mkdir()
+        for target, name in QWEN_TARGETS.items():
+            if name not in QWEN_TEXT:
+                continue
+            model = self.out / name
+            for existing in (b"", ENCODER[:7]):
+                model.write_bytes(name.encode() + existing)
+                self.assertIn("Updated Qwen4", self.run_download(target))
+                self.assertEqual(model.read_bytes(), payload(name))
+                self.assertEqual((self.root / "ds4flash.gguf").resolve(), model)
+                self.assertIn("Already downloaded", self.run_download(target))
+
+    def test_qwen4_upgrade_keeps_shared_files_intact(self):
+        self.out.mkdir()
+        name = QWEN4_35B_Q4
+        path, other = self.out / name, self.out / "shared"
+        other.write_bytes(name.encode())
+        for link in (os.link, os.symlink):
+            link(other, path)
+            self.assertIn("linked model", self.run_download("qwen4-35b-q4k", ok=False))
+            self.assertTrue(path.samefile(other))
+            self.assertEqual(other.read_bytes(), name.encode())
+            path.unlink()
+        shutil.copyfile(other, path)
+        self.env.update(TEST_AUTH="1", HF_TOKEN="test-token")
+        self.assertIn("Updated Qwen4", self.run_download("qwen4-35b-q4k"))
+        self.assertEqual(path.read_bytes(), payload(name))
+        self.assertEqual(other.read_bytes(), name.encode())
+
+    def test_qwen4_upgrade_preserves_model_on_failure(self):
+        self.run_download("ds41f-q2")
+        name = QWEN4_35B_Q4
+        path = self.out / name
+        for data, error in [(name.encode(), "FAIL_DOWNLOAD"), (name.encode(), "BAD_RANGE"),
+                            (b"x" * len(name), None), (name.encode() + b"bad", None)]:
+            with self.subTest(data=data, error=error):
+                path.write_bytes(data)
+                if error:
+                    self.env[error] = "1"
+                self.run_download("qwen4-35b-q4k", ok=False)
+                self.env.pop(error, None)
+                self.assertEqual(path.read_bytes(), data)
+                self.assertEqual((self.root / "ds4flash.gguf").resolve(), self.out / Q2)
 
     def test_failure_does_not_replace_link(self):
         self.run_download("ds41f-q2")

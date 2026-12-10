@@ -42,6 +42,7 @@ QWEN38_Q4_FILE="Qwen3.8-Flash-Next-Q4.gguf"
 QWEN38_Q2_FILE="Qwen3.8-Flash-Next-Q2.gguf"
 QWEN38_VISION_FILE="mmproj-Qwen3.8-Flash-Next-Q8_0.gguf"
 QWEN4_35B_Q4_FILE="Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf"
+QWEN4_35B_BF16_FILE="Qwen4-35B-A3B-BF16.gguf"
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 OUT_DIR=${DS4_GGUF_DIR:-"$ROOT/gguf"}
@@ -87,6 +88,7 @@ Usage:
   ./download_model.sh qwen38-q4k [--token TOKEN]
   ./download_model.sh qwen38-vision [--token TOKEN]
   ./download_model.sh qwen4-35b-q4k [--token TOKEN]
+  ./download_model.sh qwen4-35b-bf16 [--token TOKEN]
 
 Targets:
 
@@ -228,8 +230,12 @@ Targets:
        with --vision; this target does not update ./ds4flash.gguf.
 
   qwen4-35b-q4k
-       Qwen4-35B-A3B with Q4_K routed experts. The 60.86 GiB GGUF includes
-       the MTP layer and the BF16 n-gram table, which can stay on SSD.
+       Qwen4-35B-A3B with Q4_K routed experts, 61.70 GiB. Includes the BF16
+       vision encoder, MTP and the n-gram table, which can stay on SSD.
+
+  qwen4-35b-bf16
+       Unquantized Qwen4-35B-A3B, 105.91 GiB. Includes the same BF16 vision
+       encoder, MTP and the 38.15 GiB n-gram table, which can stay on SSD.
 
 Options:
   --token TOKEN  Hugging Face token. Otherwise HF_TOKEN or the local HF token
@@ -246,7 +252,7 @@ Then the default commands work:
   ./ds4 -p "Hello"
   ./ds4-server --ctx 100000
 
-Qwen3.8 includes its n-grams and MTP; add --mtp to enable speculation:
+Qwen3.8 and Qwen4 include n-grams and MTP. Add --mtp to enable speculation.
   ./ds4 --mtp
 
 After downloading DSpark support, enable it explicitly:
@@ -405,6 +411,11 @@ case "$MODEL" in
         MODEL_FILE=$QWEN4_35B_Q4_FILE
         FORCE_HF_DOWNLOAD=1
         ;;
+    qwen4-35b-bf16)
+        REPO=$QWEN4_35B_REPO
+        MODEL_FILE=$QWEN4_35B_BF16_FILE
+        FORCE_HF_DOWNLOAD=1
+        ;;
     -h|--help|help)
         usage
         exit 0
@@ -486,8 +497,16 @@ artifact_identity() {
             expected_sha=680944460a8cbe93ba8b6d7b6107213ffb7e22320bd913000e563ca0a0f25a8a
             ;;
         "$QWEN4_35B_Q4_FILE")
-            expected_bytes=65350746112
-            expected_sha=53075caab1fd45822600dddcfe3ffcf9ba4de7b10ebcafacf9b69a1e47bb64b3
+            expected_bytes=66253568128
+            expected_sha=9f4ec1d7a5d00d838ff14ba914076367dd5fa9e58bcb502d0b958de1673ba956
+            text_bytes=65350746112
+            text_sha=53075caab1fd45822600dddcfe3ffcf9ba4de7b10ebcafacf9b69a1e47bb64b3
+            ;;
+        "$QWEN4_35B_BF16_FILE")
+            expected_bytes=113716312192
+            expected_sha=deff0ff86733e9eb9e30b289eb2a499733318d1aed88dd5a696f495584d7ded6
+            text_bytes=112813490176
+            text_sha=7a56f6d18788f3a02e300ad8ab256e0f3823c139ce8b9acffb407cfdef0fcac7
             ;;
         "$DS41_Q2_FILE")
             expected_bytes=365713686528
@@ -572,6 +591,83 @@ verify_download() {
     fi
 }
 
+# The old Qwen4 GGUF is an exact prefix of the current one. Verify the
+# prefix and the proposed result before appending anything to a working model.
+upgrade_qwen4() {
+    HF_TOKEN="$TOKEN" python3 - "$out" "$url" "$text_bytes" "$text_sha" "$expected_bytes" "$expected_sha" <<'PY'
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+path, url, boundary, old_sha, total, new_sha = sys.argv[1:]
+path, boundary, total = Path(path), int(boundary), int(total)
+chunk = 8 << 20
+with path.open("r+b") as model:
+    fcntl.flock(model, fcntl.LOCK_EX)
+    st = os.fstat(model.fileno())
+    if not boundary <= st.st_size <= total:
+        sys.exit(f"Incorrect file size: {path}")
+    print(f"Verifying SHA-256: {path}", flush=True)
+    digest = hashlib.sha256()
+    while model.tell() < boundary:
+        data = model.read(min(chunk, boundary - model.tell()))
+        if not data:
+            sys.exit(f"Unexpected end of file: {path}")
+        digest.update(data)
+    if digest.hexdigest() != old_sha:
+        sys.exit(f"Checksum mismatch: {path}. The file was not changed.")
+    if st.st_size == total:  # Another downloader finished while we waited.
+        for data in iter(lambda: model.read(chunk), b""):
+            digest.update(data)
+        if digest.hexdigest() != new_sha:
+            sys.exit(f"Checksum mismatch: {path}")
+        sys.exit(0)
+    if path.is_symlink() or st.st_nlink != 1:
+        sys.exit(f"Cannot append to a linked model. Make a private copy of {path} first.")
+
+    print("Downloading just the Qwen4 vision encoder", flush=True)
+    with tempfile.TemporaryFile(dir=path.parent) as tail:
+        cmd = ["curl", "-fL", "--retry", "3", "--range", f"{boundary}-{total-1}",
+               "--max-filesize", str(total - boundary)]
+        header = None
+        token = os.environ.pop("HF_TOKEN", "")
+        if token:
+            cmd += ["-H", "@-"]
+            header = f"Authorization: Bearer {token}\n".encode()
+        if subprocess.run(cmd + [url], input=header, stdout=tail).returncode:
+            sys.exit("Could not fetch the vision encoder. The model was not changed.")
+        if tail.tell() != total - boundary:
+            sys.exit("Incorrect vision encoder size. The model was not changed.")
+        tail.seek(0)
+        for data in iter(lambda: tail.read(chunk), b""):
+            digest.update(data)
+            # A previous append may have been interrupted. Keep only a
+            # matching partial encoder, never overwrite unrelated bytes.
+            if not data.startswith(model.read(len(data))):
+                sys.exit("Unrecognized data after the Qwen4 weights. The model was not changed.")
+        if digest.hexdigest() != new_sha:
+            sys.exit("Checksum mismatch for the vision encoder. The model was not changed.")
+        if shutil.disk_usage(path.parent).free < total - st.st_size:
+            sys.exit("Insufficient space to add vision. The model was not changed.")
+        tail.seek(st.st_size - boundary)
+        try:
+            shutil.copyfileobj(tail, model, chunk)
+            model.flush()
+            if model.tell() != total:
+                sys.exit("Incomplete write of the vision encoder.")
+            os.fsync(model.fileno())
+        except BaseException:
+            model.truncate(st.st_size)
+            raise
+    print(f"Updated Qwen4 with built-in vision: {path}")
+PY
+}
+
 download_one_hf() {
     file=$1
     local_file=$(local_download_name "$file")
@@ -582,6 +678,14 @@ download_one_hf() {
     mkdir -p "$(dirname "$out")"
 
     if [ -s "$out" ]; then
+        if [ "$REPO" = "$QWEN4_35B_REPO" ]; then
+            artifact_identity "$file"
+            bytes=$(wc -c < "$out")
+            if [ "$bytes" -ge "$text_bytes" ] && [ "$bytes" -lt "$expected_bytes" ]; then
+                upgrade_qwen4
+                return
+            fi
+        fi
         verify_download "$file" "$out"
         echo "Already downloaded: $out"
         return
