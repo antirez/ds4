@@ -10,6 +10,13 @@ It is opt-in. Gains depend on the prompt, model, backend, and context length;
 poor acceptance can make it slower. Measure your workload rather than assuming
 that a draft model always helps.
 
+When measuring separate native-agent runs, use `--no-datetime-context` in
+both arms with fresh sessions. The default agent prompt contains the local
+session-start time; comparing different times changes the input to the model.
+The option omits only that added prompt text. It does not alter saved session
+timestamps or remove text from a restored transcript. Check the prefill token
+IDs, model, sampling settings and context before comparing decode times.
+
 ## DeepSeek Flash: DSpark
 
 DSpark is a separate support GGUF, not a standalone language model. It proposes
