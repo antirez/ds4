@@ -1,0 +1,28 @@
+phase,component,metal_ms,borealis_before_ms,borealis_round1_ms,borealis_round2_ms,delta_vs_metal_ms,delta_vs_metal_pct,notes
+prefill,MoE mid (IQ2XXS),2660.66,2230.0,2123.81,2123.74,-536.92,-20.2,96 dispatches; 64x32x32 + interleaved loads + Borealis LICM/widen
+prefill,Dense Q8_0 GEMM,1476.98,1850.8,1556.03,1564.03,+87.05,+5.9,Metal: 628 mm + 2 mv; Borealis: 556 dense_mm_f16 (1527.02) + 96 dense_mm_f16_32 (37.01)
+prefill,MoE down (Q2_K),1482.59,1152.3,1152.82,1153.62,-328.97,-22.2,96 dispatches; 64x32x32
+prefill,FlashAttention (qwen_attn_mm),361.54,425.9,429.99,370.84,+9.30,+2.6,24 dispatches; KT=8 aliased KVs (13.8 KiB -> 2 WGs/core) + exp2 (-59.15 ms)
+prefill,Dense F16 GEMM (HC down/up),318.64,455.3,400.00,398.58,+79.94,+25.1,384 dispatches: 192 dense_mm_f16_32 (213.51) + 192 dense_mm_f16 (185.07); -11.2% at T=2048
+prefill,GDN scan (r4),241.21,294.2,280.72,223.47,-17.74,-7.4,72 dispatches; HAS_SNAP=0 + running ptrs + row interleaving (-57.25 ms; now beats Metal!)
+prefill,Dense F32 GEMM (router/etc),296.86,104.0,105.77,106.31,-190.55,-64.2,240 dispatches (Metal: 295.64 + 1.22 reduce)
+prefill,HC norm (F16),114.11,,109.99,109.31,-4.80,-4.2,192 dispatches (qwen_hc_6_0_1)
+prefill+decode,GDN conv/prep/out,91.44,,73.68,73.91,-17.53,-19.2,Metal: 51.88 conv + 12.50 prep + 24.98+2.08 out; Borealis: qwen_gdn (504 dispatches)
+prefill,HC mix rows + lo_act,54.40,,59.87,59.18,+4.78,+8.8,Metal: 51.71 + 2.69; Borealis: qwen_hc_4 (56.03) + qwen_hc_5 (3.15)
+prefill+decode,Attn prep + block_key,52.56,,10.25,10.29,-42.27,-80.4,Metal: 46.44+3.93 prep + 1.28+0.92 bk; Borealis: qwen_attn_prep (168 dispatches)
+prefill,HC combine,24.75,,27.22,27.16,+2.41,+9.7,96 dispatches (qwen_hc_3_0_0)
+prefill+decode,Router top-k,14.70,,11.79,11.78,-2.92,-19.9,480 dispatches (96 prefill + 384 decode)
+prefill,MoE lists + work + util/swiglu,4.44,,7.08,7.01,+2.57,+57.9,Metal: 1.72 lists + 2.72 swiglu; Borealis: 1.34 lists + 2.77 work + 2.90 util
+prefill+decode,PLE (conv + gate),6.21,,10.50,10.42,+4.21,+67.8,20 dispatches on Vulkan
+prefill+decode,MoE down decode + all reduce,113.34,,98.89,98.84,-14.50,-12.8,Metal: 56.79 prefill reduce + 56.55 decode down_reduce; Borealis: 66.02 reduce (480) + 32.81 decode_10 (384)
+decode,Dense Q8_0 GEMV + multi-GEMV,102.52,,102.22,102.31,-0.21,-0.2,Metal: 76.99 nr4 + 22.78 mv + 2.75 multi; Borealis: 56.25 dense_mv_fast_8 + 46.06 dense_mv_multi
+decode,MoE mid decode (IQ2XXS),42.90,,44.82,44.74,+1.84,+4.3,384 dispatches (qwen_moe_decode_iq2)
+decode,Dense F16 GEMV,22.17,,21.74,21.70,-0.47,-2.1,778 dispatches (dense_mv_fast_1_2_3)
+decode,HC gate mix (F16),21.02,,22.43,22.39,+1.37,+6.5,778 dispatches (qwen_hc_mix_1_1_0)
+decode,HC combine + norm (F16),15.99,,9.34,9.24,-6.75,-42.2,Metal: 11.60+0.09 norm + 4.29 combine; Borealis: 4.61 combine_norm + 4.49 hc_0 + 0.14 hc_0_99
+decode,Attention decode + merge,10.35,,13.94,13.94,+3.59,+34.7,Metal: 4.41 decode + 5.94 merge; Borealis: qwen_attention (192 dispatches)
+decode,Dense F32 GEMV (router),9.94,,9.91,9.89,-0.05,-0.5,384 dispatches (dense_mv_fast_0_1_2)
+decode,GDN front (fused),6.72,,6.07,6.05,-0.67,-10.0,288 dispatches
+decode,GDN scan (decode r4),6.29,,9.96,9.97,+3.68,+58.5,288 dispatches (dispatch/launch-bound on M1 Max Vulkan)
+decode,Indexer (score + select + expand),6.37,,4.03,3.90,-2.47,-38.8,Metal: 4.40+1.38+0.58; Borealis: qwen_indexer (240 dispatches)
+total,SUM OF ALL MEASURED KERNELS (2K+8),7558.70,,6702.87,6592.63,-966.07,-12.8,Borealis total GPU fence wait = 6884.50 ms (was 6991.65 ms; -107.15 ms)

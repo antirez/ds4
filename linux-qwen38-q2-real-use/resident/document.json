@@ -1,0 +1,730 @@
+{
+  "start_mono": 475.964173063,
+  "end_mono": 495.206850115,
+  "e2e_s": 19.242677052000033,
+  "ttft_s": 18.076071047000028,
+  "visible_events": 32,
+  "payload_gaps_s": [
+    0.03576933699997653,
+    0.03628187700002172,
+    0.03514588000001595,
+    0.036356834999992316,
+    0.03899870499998315,
+    0.0371340830000122,
+    0.04246894699997483,
+    0.03874299700004258,
+    0.036284502000000884,
+    0.037877874000002976,
+    0.03883724699994673,
+    0.03622750200003111,
+    0.03788470699998925,
+    0.03731654199998502,
+    0.03874049600000262,
+    0.03753245800004379,
+    0.038589663999971435,
+    0.03522075500001165,
+    0.037632916000006844,
+    0.0375271659999612,
+    0.039397954000037316,
+    0.03645554299998821,
+    0.03612991699998247,
+    0.03811362200002577,
+    0.03851982899999484,
+    0.03935141099998418,
+    0.03615191699998377,
+    0.04029890900000055,
+    0.03539404400004287,
+    0.03826216299995622,
+    0.037407124000026215
+  ],
+  "finish": "stop",
+  "usage": {
+    "prompt_tokens": 5663,
+    "completion_tokens": 32,
+    "total_tokens": 5695,
+    "prompt_tokens_details": {
+      "cached_tokens": 0,
+      "cache_write_tokens": 5663
+    }
+  },
+  "output": "{\n  \"lead\": \"Ash\",\n  \"reference\": \"QL-332\",\n  \"crates\": 27\n}",
+  "tool_deltas": [],
+  "events": [
+    [
+      18.03708267600001,
+      {
+        "id": "chatcmpl-f26aa9d95187fb2a2bb54987",
+        "object": "chat.completion.chunk",
+        "created": 1795705020,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "role": "assistant"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      18.076071047000028,
+      {
+        "id": "chatcmpl-f26aa9d95187fb2a2bb54987",
+        "object": "chat.completion.chunk",
+        "created": 1795705020,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "{"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      18.111840384000004,
+      {
+        "id": "chatcmpl-f26aa9d95187fb2a2bb54987",
+        "object": "chat.completion.chunk",
+        "created": 1795705020,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "\n"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      18.148122261000026,
+      {
+        "id": "chatcmpl-f26aa9d95187fb2a2bb54987",
+        "object": "chat.completion.chunk",
+        "created": 1795705020,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " "
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      18.183268141000042,
+      {
+        "id": "chatcmpl-f26aa9d95187fb2a2bb54987",
+        "object": "chat.completion.chunk",
+        "created": 1795705020,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " \""
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      18.219624976000034,
+      {
+        "id": "chatcmpl-f26aa9d95187fb2a2bb54987",
+        "object": "chat.completion.chunk",
+        "created": 1795705020,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "lead"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      18.258623681000017,
+      {
+        "id": "chatcmpl-f26aa9d95187fb2a2bb54987",
+        "object": "chat.completion.chunk",
+        "created": 1795705020,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "\":"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      18.29575776400003,
+      {
+        "id": "chatcmpl-f26aa9d95187fb2a2bb54987",
+        "object": "chat.completion.chunk",
+        "created": 1795705020,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " \""
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      18.338226711000004,
+      {
+        "id": "chatcmpl-f26aa9d95187fb2a2bb54987",
+        "object": "chat.completion.chunk",
+        "created": 1795705020,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "Ash"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      18.376969708000047,
+      {
+        "id": "chatcmpl-f26aa9d95187fb2a2bb54987",
+        "object": "chat.completion.chunk",
+        "created": 1795705020,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "\","
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      18.413254210000048,
+      {
+        "id": "chatcmpl-f26aa9d95187fb2a2bb54987",
+        "object": "chat.completion.chunk",
+        "created": 1795705020,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "\n"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      18.45113208400005,
+      {
+        "id": "chatcmpl-f26aa9d95187fb2a2bb54987",
+        "object": "chat.completion.chunk",
+        "created": 1795705020,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " "
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      18.489969330999998,
+      {
+        "id": "chatcmpl-f26aa9d95187fb2a2bb54987",
+        "object": "chat.completion.chunk",
+        "created": 1795705020,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " \""
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      18.52619683300003,
+      {
+        "id": "chatcmpl-f26aa9d95187fb2a2bb54987",
+        "object": "chat.completion.chunk",
+        "created": 1795705020,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "reference"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      18.564081540000018,
+      {
+        "id": "chatcmpl-f26aa9d95187fb2a2bb54987",
+        "object": "chat.completion.chunk",
+        "created": 1795705020,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "\":"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      18.601398082000003,
+      {
+        "id": "chatcmpl-f26aa9d95187fb2a2bb54987",
+        "object": "chat.completion.chunk",
+        "created": 1795705020,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " \""
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      18.640138578000006,
+      {
+        "id": "chatcmpl-f26aa9d95187fb2a2bb54987",
+        "object": "chat.completion.chunk",
+        "created": 1795705020,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "QL"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      18.67767103600005,
+      {
+        "id": "chatcmpl-f26aa9d95187fb2a2bb54987",
+        "object": "chat.completion.chunk",
+        "created": 1795705020,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "-"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      18.71626070000002,
+      {
+        "id": "chatcmpl-f26aa9d95187fb2a2bb54987",
+        "object": "chat.completion.chunk",
+        "created": 1795705020,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "3"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      18.751481455000032,
+      {
+        "id": "chatcmpl-f26aa9d95187fb2a2bb54987",
+        "object": "chat.completion.chunk",
+        "created": 1795705020,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "3"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      18.78911437100004,
+      {
+        "id": "chatcmpl-f26aa9d95187fb2a2bb54987",
+        "object": "chat.completion.chunk",
+        "created": 1795705020,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "2"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      18.826641537,
+      {
+        "id": "chatcmpl-f26aa9d95187fb2a2bb54987",
+        "object": "chat.completion.chunk",
+        "created": 1795705020,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "\","
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      18.866039491000038,
+      {
+        "id": "chatcmpl-f26aa9d95187fb2a2bb54987",
+        "object": "chat.completion.chunk",
+        "created": 1795705020,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "\n"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      18.902495034000026,
+      {
+        "id": "chatcmpl-f26aa9d95187fb2a2bb54987",
+        "object": "chat.completion.chunk",
+        "created": 1795705021,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " "
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      18.93862495100001,
+      {
+        "id": "chatcmpl-f26aa9d95187fb2a2bb54987",
+        "object": "chat.completion.chunk",
+        "created": 1795705021,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " \""
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      18.976738573000034,
+      {
+        "id": "chatcmpl-f26aa9d95187fb2a2bb54987",
+        "object": "chat.completion.chunk",
+        "created": 1795705021,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "cr"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      19.01525840200003,
+      {
+        "id": "chatcmpl-f26aa9d95187fb2a2bb54987",
+        "object": "chat.completion.chunk",
+        "created": 1795705021,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "ates"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      19.054609813000013,
+      {
+        "id": "chatcmpl-f26aa9d95187fb2a2bb54987",
+        "object": "chat.completion.chunk",
+        "created": 1795705021,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "\":"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      19.090761729999997,
+      {
+        "id": "chatcmpl-f26aa9d95187fb2a2bb54987",
+        "object": "chat.completion.chunk",
+        "created": 1795705021,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " "
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      19.131060638999998,
+      {
+        "id": "chatcmpl-f26aa9d95187fb2a2bb54987",
+        "object": "chat.completion.chunk",
+        "created": 1795705021,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "2"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      19.16645468300004,
+      {
+        "id": "chatcmpl-f26aa9d95187fb2a2bb54987",
+        "object": "chat.completion.chunk",
+        "created": 1795705021,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "7"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      19.204716845999997,
+      {
+        "id": "chatcmpl-f26aa9d95187fb2a2bb54987",
+        "object": "chat.completion.chunk",
+        "created": 1795705021,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "\n"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      19.242123970000023,
+      {
+        "id": "chatcmpl-f26aa9d95187fb2a2bb54987",
+        "object": "chat.completion.chunk",
+        "created": 1795705021,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "}"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      19.242510552,
+      {
+        "id": "chatcmpl-f26aa9d95187fb2a2bb54987",
+        "object": "chat.completion.chunk",
+        "created": 1795705021,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {},
+            "finish_reason": "stop"
+          }
+        ]
+      }
+    ],
+    [
+      19.24261613500005,
+      {
+        "id": "chatcmpl-f26aa9d95187fb2a2bb54987",
+        "object": "chat.completion.chunk",
+        "created": 1795705021,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [],
+        "usage": {
+          "prompt_tokens": 5663,
+          "completion_tokens": 32,
+          "total_tokens": 5695,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "cache_write_tokens": 5663
+          }
+        }
+      }
+    ]
+  ],
+  "name": "document",
+  "mode": "resident",
+  "request": {
+    "model": "qwen3.8-flash-next-chat",
+    "temperature": 0,
+    "seed": 4931,
+    "stream": true,
+    "stream_options": {
+      "include_usage": true
+    },
+    "messages": [
+      {
+        "role": "user",
+        "content": "Use the dispatch log below. For dispatch 6759 return one JSON object with the fields lead, reference and crates. Copy the values exactly and use an integer for crates.\n\nDispatch 6700 | Shift lead: Atlas. At the receiving hall the team changed label stock. Reference: QL-249. Release count: 4 crates. The supervisor recorded the result in the shift log.\nDispatch 6701 | Shift lead: Elm. At the packing station the team counted returned cartons. Reference: QL-386. Release count: 11 crates. The supervisor recorded the result in the shift log.\nDispatch 6702 | Shift lead: Ash. At the west loading bay the team checked the delivery manifest. Reference: QL-523. Release count: 18 crates. The supervisor recorded the result in the shift log.\nDispatch 6703 | Shift lead: Spruce. At the returns desk the team replaced the handheld cradle. Reference: QL-660. Release count: 25 crates. The supervisor recorded the result in the shift log.\nDispatch 6704 | Shift lead: Cedar. At the east warehouse the team replaced the handheld cradle. Reference: QL-797. Release count: 32 crates. The supervisor recorded the result in the shift log.\nDispatch 6705 | Shift lead: Maple. At the service counter the team verified incoming pallets. Reference: QL-934. Release count: 39 crates. The supervisor recorded the result in the shift log.\nDispatch 6706 | Shift lead: Reed. At the receiving hall the team updated the shelf map. Reference: QL-071. Release count: 7 crates. The supervisor recorded the result in the shift log.\nDispatch 6707 | Shift lead: Birch. At the packing station the team changed label stock. Reference: QL-208. Release count: 14 crates. The supervisor recorded the result in the shift log.\nDispatch 6708 | Shift lead: Atlas. At the west loading bay the team changed label stock. Reference: QL-345. Release count: 21 crates. The supervisor recorded the result in the shift log.\nDispatch 6709 | Shift lead: Elm. At the returns desk the team counted returned cartons. Reference: QL-482. Release count: 28 crates. The supervisor recorded the result in the shift log.\nDispatch 6710 | Shift lead: Ash. At the east warehouse the team checked the delivery manifest. Reference: QL-619. Release count: 35 crates. The supervisor recorded the result in the shift log.\nDispatch 6711 | Shift lead: Reed. At the service counter the team replaced the handheld cradle. Reference: QL-756. Release count: 42 crates. The supervisor recorded the result in the shift log.\nDispatch 6712 | Shift lead: Birch. At the receiving hall the team replaced the handheld cradle. Reference: QL-893. Release count: 10 crates. The supervisor recorded the result in the shift log.\nDispatch 6713 | Shift lead: Atlas. At the packing station the team verified incoming pallets. Reference: QL-030. Release count: 17 crates. The supervisor recorded the result in the shift log.\nDispatch 6714 | Shift lead: Elm. At the west loading bay the team updated the shelf map. Reference: QL-167. Release count: 24 crates. The supervisor recorded the result in the shift log.\nDispatch 6715 | Shift lead: Ash. At the returns desk the team changed label stock. Reference: QL-304. Release count: 31 crates. The supervisor recorded the result in the shift log.\nDispatch 6716 | Shift lead: Spruce. At the east warehouse the team changed label stock. Reference: QL-441. Release count: 38 crates. The supervisor recorded the result in the shift log.\nDispatch 6717 | Shift lead: Cedar. At the service counter the team counted returned cartons. Reference: QL-578. Release count: 6 crates. The supervisor recorded the result in the shift log.\nDispatch 6718 | Shift lead: Maple. At the receiving hall the team checked the delivery manifest. Reference: QL-715. Release count: 13 crates. The supervisor recorded the result in the shift log.\nDispatch 6719 | Shift lead: Reed. At the packing station the team replaced the handheld cradle. Reference: QL-852. Release count: 20 crates. The supervisor recorded the result in the shift log.\nDispatch 6720 | Shift lead: Birch. At the west loading bay the team replaced the handheld cradle. Reference: QL-989. Release count: 27 crates. The supervisor recorded the result in the shift log.\nDispatch 6721 | Shift lead: Atlas. At the returns desk the team verified incoming pallets. Reference: QL-126. Release count: 34 crates. The supervisor recorded the result in the shift log.\nDispatch 6722 | Shift lead: Cedar. At the east warehouse the team updated the shelf map. Reference: QL-263. Release count: 41 crates. The supervisor recorded the result in the shift log.\nDispatch 6723 | Shift lead: Maple. At the service counter the team changed label stock. Reference: QL-400. Release count: 9 crates. The supervisor recorded the result in the shift log.\nDispatch 6724 | Shift lead: Reed. At the receiving hall the team changed label stock. Reference: QL-537. Release count: 16 crates. The supervisor recorded the result in the shift log.\nDispatch 6725 | Shift lead: Birch. At the packing station the team counted returned cartons. Reference: QL-674. Release count: 23 crates. The supervisor recorded the result in the shift log.\nDispatch 6726 | Shift lead: Atlas. At the west loading bay the team checked the delivery manifest. Reference: QL-811. Release count: 30 crates. The supervisor recorded the result in the shift log.\nDispatch 6727 | Shift lead: Elm. At the returns desk the team replaced the handheld cradle. Reference: QL-948. Release count: 37 crates. The supervisor recorded the result in the shift log.\nDispatch 6728 | Shift lead: Ash. At the east warehouse the team replaced the handheld cradle. Reference: QL-085. Release count: 5 crates. The supervisor recorded the result in the shift log.\nDispatch 6729 | Shift lead: Spruce. At the service counter the team verified incoming pallets. Reference: QL-222. Release count: 12 crates. The supervisor recorded the result in the shift log.\nDispatch 6730 | Shift lead: Cedar. At the receiving hall the team updated the shelf map. Reference: QL-359. Release count: 19 crates. The supervisor recorded the result in the shift log.\nDispatch 6731 | Shift lead: Maple. At the packing station the team changed label stock. Reference: QL-496. Release count: 26 crates. The supervisor recorded the result in the shift log.\nDispatch 6732 | Shift lead: Reed. At the west loading bay the team changed label stock. Reference: QL-633. Release count: 33 crates. The supervisor recorded the result in the shift log.\nDispatch 6733 | Shift lead: Ash. At the returns desk the team counted returned cartons. Reference: QL-770. Release count: 40 crates. The supervisor recorded the result in the shift log.\nDispatch 6734 | Shift lead: Spruce. At the east warehouse the team checked the delivery manifest. Reference: QL-907. Release count: 8 crates. The supervisor recorded the result in the shift log.\nDispatch 6735 | Shift lead: Cedar. At the service counter the team replaced the handheld cradle. Reference: QL-044. Release count: 15 crates. The supervisor recorded the result in the shift log.\nDispatch 6736 | Shift lead: Maple. At the receiving hall the team replaced the handheld cradle. Reference: QL-181. Release count: 22 crates. The supervisor recorded the result in the shift log.\nDispatch 6737 | Shift lead: Reed. At the packing station the team verified incoming pallets. Reference: QL-318. Release count: 29 crates. The supervisor recorded the result in the shift log.\nDispatch 6738 | Shift lead: Birch. At the west loading bay the team updated the shelf map. Reference: QL-455. Release count: 36 crates. The supervisor recorded the result in the shift log.\nDispatch 6739 | Shift lead: Atlas. At the returns desk the team changed label stock. Reference: QL-592. Release count: 4 crates. The supervisor recorded the result in the shift log.\nDispatch 6740 | Shift lead: Elm. At the east warehouse the team changed label stock. Reference: QL-729. Release count: 11 crates. The supervisor recorded the result in the shift log.\nDispatch 6741 | Shift lead: Ash. At the service counter the team counted returned cartons. Reference: QL-866. Release count: 18 crates. The supervisor recorded the result in the shift log.\nDispatch 6742 | Shift lead: Spruce. At the receiving hall the team checked the delivery manifest. Reference: QL-003. Release count: 25 crates. The supervisor recorded the result in the shift log.\nDispatch 6743 | Shift lead: Cedar. At the packing station the team replaced the handheld cradle. Reference: QL-140. Release count: 32 crates. The supervisor recorded the result in the shift log.\nDispatch 6744 | Shift lead: Atlas. At the west loading bay the team replaced the handheld cradle. Reference: QL-277. Release count: 39 crates. The supervisor recorded the result in the shift log.\nDispatch 6745 | Shift lead: Elm. At the returns desk the team verified incoming pallets. Reference: QL-414. Release count: 7 crates. The supervisor recorded the result in the shift log.\nDispatch 6746 | Shift lead: Ash. At the east warehouse the team updated the shelf map. Reference: QL-551. Release count: 14 crates. The supervisor recorded the result in the shift log.\nDispatch 6747 | Shift lead: Spruce. At the service counter the team changed label stock. Reference: QL-688. Release count: 21 crates. The supervisor recorded the result in the shift log.\nDispatch 6748 | Shift lead: Cedar. At the receiving hall the team changed label stock. Reference: QL-825. Release count: 28 crates. The supervisor recorded the result in the shift log.\nDispatch 6749 | Shift lead: Maple. At the packing station the team counted returned cartons. Reference: QL-962. Release count: 35 crates. The supervisor recorded the result in the shift log.\nDispatch 6750 | Shift lead: Reed. At the west loading bay the team checked the delivery manifest. Reference: QL-099. Release count: 42 crates. The supervisor recorded the result in the shift log.\nDispatch 6751 | Shift lead: Birch. At the returns desk the team replaced the handheld cradle. Reference: QL-236. Release count: 10 crates. The supervisor recorded the result in the shift log.\nDispatch 6752 | Shift lead: Atlas. At the east warehouse the team replaced the handheld cradle. Reference: QL-373. Release count: 17 crates. The supervisor recorded the result in the shift log.\nDispatch 6753 | Shift lead: Elm. At the service counter the team verified incoming pallets. Reference: QL-510. Release count: 24 crates. The supervisor recorded the result in the shift log.\nDispatch 6754 | Shift lead: Ash. At the receiving hall the team updated the shelf map. Reference: QL-647. Release count: 31 crates. The supervisor recorded the result in the shift log.\nDispatch 6755 | Shift lead: Reed. At the packing station the team changed label stock. Reference: QL-784. Release count: 38 crates. The supervisor recorded the result in the shift log.\nDispatch 6756 | Shift lead: Birch. At the west loading bay the team changed label stock. Reference: QL-921. Release count: 6 crates. The supervisor recorded the result in the shift log.\nDispatch 6757 | Shift lead: Atlas. At the returns desk the team counted returned cartons. Reference: QL-058. Release count: 13 crates. The supervisor recorded the result in the shift log.\nDispatch 6758 | Shift lead: Elm. At the east warehouse the team checked the delivery manifest. Reference: QL-195. Release count: 20 crates. The supervisor recorded the result in the shift log.\nDispatch 6759 | Shift lead: Ash. At the service counter the team replaced the handheld cradle. Reference: QL-332. Release count: 27 crates. The supervisor recorded the result in the shift log.\nDispatch 6760 | Shift lead: Spruce. At the receiving hall the team replaced the handheld cradle. Reference: QL-469. Release count: 34 crates. The supervisor recorded the result in the shift log.\nDispatch 6761 | Shift lead: Cedar. At the packing station the team verified incoming pallets. Reference: QL-606. Release count: 41 crates. The supervisor recorded the result in the shift log.\nDispatch 6762 | Shift lead: Maple. At the west loading bay the team updated the shelf map. Reference: QL-743. Release count: 9 crates. The supervisor recorded the result in the shift log.\nDispatch 6763 | Shift lead: Reed. At the returns desk the team changed label stock. Reference: QL-880. Release count: 16 crates. The supervisor recorded the result in the shift log.\nDispatch 6764 | Shift lead: Birch. At the east warehouse the team changed label stock. Reference: QL-017. Release count: 23 crates. The supervisor recorded the result in the shift log.\nDispatch 6765 | Shift lead: Atlas. At the service counter the team counted returned cartons. Reference: QL-154. Release count: 30 crates. The supervisor recorded the result in the shift log.\nDispatch 6766 | Shift lead: Cedar. At the receiving hall the team checked the delivery manifest. Reference: QL-291. Release count: 37 crates. The supervisor recorded the result in the shift log.\nDispatch 6767 | Shift lead: Maple. At the packing station the team replaced the handheld cradle. Reference: QL-428. Release count: 5 crates. The supervisor recorded the result in the shift log.\nDispatch 6768 | Shift lead: Reed. At the west loading bay the team replaced the handheld cradle. Reference: QL-565. Release count: 12 crates. The supervisor recorded the result in the shift log.\nDispatch 6769 | Shift lead: Birch. At the returns desk the team verified incoming pallets. Reference: QL-702. Release count: 19 crates. The supervisor recorded the result in the shift log.\nDispatch 6770 | Shift lead: Atlas. At the east warehouse the team updated the shelf map. Reference: QL-839. Release count: 26 crates. The supervisor recorded the result in the shift log.\nDispatch 6771 | Shift lead: Elm. At the service counter the team changed label stock. Reference: QL-976. Release count: 33 crates. The supervisor recorded the result in the shift log.\nDispatch 6772 | Shift lead: Ash. At the receiving hall the team changed label stock. Reference: QL-113. Release count: 40 crates. The supervisor recorded the result in the shift log.\nDispatch 6773 | Shift lead: Spruce. At the packing station the team counted returned cartons. Reference: QL-250. Release count: 8 crates. The supervisor recorded the result in the shift log.\nDispatch 6774 | Shift lead: Cedar. At the west loading bay the team checked the delivery manifest. Reference: QL-387. Release count: 15 crates. The supervisor recorded the result in the shift log.\nDispatch 6775 | Shift lead: Maple. At the returns desk the team replaced the handheld cradle. Reference: QL-524. Release count: 22 crates. The supervisor recorded the result in the shift log.\nDispatch 6776 | Shift lead: Reed. At the east warehouse the team replaced the handheld cradle. Reference: QL-661. Release count: 29 crates. The supervisor recorded the result in the shift log.\nDispatch 6777 | Shift lead: Ash. At the service counter the team verified incoming pallets. Reference: QL-798. Release count: 36 crates. The supervisor recorded the result in the shift log.\nDispatch 6778 | Shift lead: Spruce. At the receiving hall the team updated the shelf map. Reference: QL-935. Release count: 4 crates. The supervisor recorded the result in the shift log.\nDispatch 6779 | Shift lead: Cedar. At the packing station the team changed label stock. Reference: QL-072. Release count: 11 crates. The supervisor recorded the result in the shift log.\nDispatch 6780 | Shift lead: Maple. At the west loading bay the team changed label stock. Reference: QL-209. Release count: 18 crates. The supervisor recorded the result in the shift log.\nDispatch 6781 | Shift lead: Reed. At the returns desk the team counted returned cartons. Reference: QL-346. Release count: 25 crates. The supervisor recorded the result in the shift log.\nDispatch 6782 | Shift lead: Birch. At the east warehouse the team checked the delivery manifest. Reference: QL-483. Release count: 32 crates. The supervisor recorded the result in the shift log.\nDispatch 6783 | Shift lead: Atlas. At the service counter the team replaced the handheld cradle. Reference: QL-620. Release count: 39 crates. The supervisor recorded the result in the shift log.\nDispatch 6784 | Shift lead: Elm. At the receiving hall the team replaced the handheld cradle. Reference: QL-757. Release count: 7 crates. The supervisor recorded the result in the shift log.\nDispatch 6785 | Shift lead: Ash. At the packing station the team verified incoming pallets. Reference: QL-894. Release count: 14 crates. The supervisor recorded the result in the shift log.\nDispatch 6786 | Shift lead: Spruce. At the west loading bay the team updated the shelf map. Reference: QL-031. Release count: 21 crates. The supervisor recorded the result in the shift log.\nDispatch 6787 | Shift lead: Cedar. At the returns desk the team changed label stock. Reference: QL-168. Release count: 28 crates. The supervisor recorded the result in the shift log.\nDispatch 6788 | Shift lead: Atlas. At the east warehouse the team changed label stock. Reference: QL-305. Release count: 35 crates. The supervisor recorded the result in the shift log.\nDispatch 6789 | Shift lead: Elm. At the service counter the team counted returned cartons. Reference: QL-442. Release count: 42 crates. The supervisor recorded the result in the shift log.\nDispatch 6790 | Shift lead: Ash. At the receiving hall the team checked the delivery manifest. Reference: QL-579. Release count: 10 crates. The supervisor recorded the result in the shift log.\nDispatch 6791 | Shift lead: Spruce. At the packing station the team replaced the handheld cradle. Reference: QL-716. Release count: 17 crates. The supervisor recorded the result in the shift log.\nDispatch 6792 | Shift lead: Cedar. At the west loading bay the team replaced the handheld cradle. Reference: QL-853. Release count: 24 crates. The supervisor recorded the result in the shift log.\nDispatch 6793 | Shift lead: Maple. At the returns desk the team verified incoming pallets. Reference: QL-990. Release count: 31 crates. The supervisor recorded the result in the shift log.\nDispatch 6794 | Shift lead: Reed. At the east warehouse the team updated the shelf map. Reference: QL-127. Release count: 38 crates. The supervisor recorded the result in the shift log.\nDispatch 6795 | Shift lead: Birch. At the service counter the team changed label stock. Reference: QL-264. Release count: 6 crates. The supervisor recorded the result in the shift log.\nDispatch 6796 | Shift lead: Atlas. At the receiving hall the team changed label stock. Reference: QL-401. Release count: 13 crates. The supervisor recorded the result in the shift log.\nDispatch 6797 | Shift lead: Elm. At the packing station the team counted returned cartons. Reference: QL-538. Release count: 20 crates. The supervisor recorded the result in the shift log.\nDispatch 6798 | Shift lead: Ash. At the west loading bay the team checked the delivery manifest. Reference: QL-675. Release count: 27 crates. The supervisor recorded the result in the shift log.\nDispatch 6799 | Shift lead: Reed. At the returns desk the team replaced the handheld cradle. Reference: QL-812. Release count: 34 crates. The supervisor recorded the result in the shift log.\nDispatch 6800 | Shift lead: Birch. At the east warehouse the team replaced the handheld cradle. Reference: QL-949. Release count: 41 crates. The supervisor recorded the result in the shift log.\nDispatch 6801 | Shift lead: Atlas. At the service counter the team verified incoming pallets. Reference: QL-086. Release count: 9 crates. The supervisor recorded the result in the shift log.\nDispatch 6802 | Shift lead: Elm. At the receiving hall the team updated the shelf map. Reference: QL-223. Release count: 16 crates. The supervisor recorded the result in the shift log.\nDispatch 6803 | Shift lead: Ash. At the packing station the team changed label stock. Reference: QL-360. Release count: 23 crates. The supervisor recorded the result in the shift log.\nDispatch 6804 | Shift lead: Spruce. At the west loading bay the team changed label stock. Reference: QL-497. Release count: 30 crates. The supervisor recorded the result in the shift log.\nDispatch 6805 | Shift lead: Cedar. At the returns desk the team counted returned cartons. Reference: QL-634. Release count: 37 crates. The supervisor recorded the result in the shift log.\nDispatch 6806 | Shift lead: Maple. At the east warehouse the team checked the delivery manifest. Reference: QL-771. Release count: 5 crates. The supervisor recorded the result in the shift log.\nDispatch 6807 | Shift lead: Reed. At the service counter the team replaced the handheld cradle. Reference: QL-908. Release count: 12 crates. The supervisor recorded the result in the shift log.\nDispatch 6808 | Shift lead: Birch. At the receiving hall the team replaced the handheld cradle. Reference: QL-045. Release count: 19 crates. The supervisor recorded the result in the shift log.\nDispatch 6809 | Shift lead: Atlas. At the packing station the team verified incoming pallets. Reference: QL-182. Release count: 26 crates. The supervisor recorded the result in the shift log.\nDispatch 6810 | Shift lead: Cedar. At the west loading bay the team updated the shelf map. Reference: QL-319. Release count: 33 crates. The supervisor recorded the result in the shift log.\nDispatch 6811 | Shift lead: Maple. At the returns desk the team changed label stock. Reference: QL-456. Release count: 40 crates. The supervisor recorded the result in the shift log."
+      }
+    ],
+    "max_tokens": 96
+  },
+  "log_offset": 3625,
+  "before": {
+    "internal_read_B": 48704434176,
+    "internal_write_B": 305868800,
+    "rchar": 44810927572,
+    "wchar": 197036,
+    "syscr": 49645,
+    "syscw": 191,
+    "read_bytes": 46030639104,
+    "write_bytes": 4128768,
+    "cancelled_write_bytes": 0,
+    "VmHWM_kB": 169152,
+    "VmRSS_kB": 169152,
+    "VmSwap_kB": 0
+  },
+  "after": {
+    "internal_read_B": 48858050560,
+    "internal_write_B": 318353408,
+    "rchar": 44818801824,
+    "wchar": 198169,
+    "syscr": 74253,
+    "syscw": 224,
+    "read_bytes": 46184108032,
+    "write_bytes": 4128768,
+    "cancelled_write_bytes": 0,
+    "VmHWM_kB": 172256,
+    "VmRSS_kB": 172256,
+    "VmSwap_kB": 0
+  }
+}

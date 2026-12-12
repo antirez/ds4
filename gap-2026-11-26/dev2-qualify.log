@@ -1,0 +1,281 @@
+kernel 7.2.11-14-1-ARCH-dev-2
+cmdline 
+chip_id=0x6001 generation=13 variant=C clusters=4 features=0x100000004001 max_commands=64 query_buffer_bytes=616
+dev_cached_binds 3895
+dev_inline_submit default
+dev_memattr_tgid 0
+dev_perf_base_pstate default
+dev_perf_boost_min_util default
+dev_perf_filter_tc default
+dev_perf_tgt_util default
+dev_rx_fastpath 0
+dev_rx_util_min 512
+dev_user_memattr 2
+Oct 18 18:25:30 archlinux kernel: asahi 406400000.gpu: dev-2 perf controller: base pstate 1 of 6, target util 85%, boost min util 90%, filter tc 5
+results in /home/dante/Projects/aurora/profiles/20261126-m1-max-gaps/dev2/37c28a31
+hardware-vertex-batch-1 0x100000004001 [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] 432372
+hardware-vertex-batch-0 0x100000004001 [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] 432372
+hardware-vertex-split-1 0x100000004001 [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] 432372
+hardware-vertex-split-0 0x100000004001 [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] 432372
+hardware-fragment-batch-1 0x100000004001 [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] 432372
+hardware-fragment-batch-0 0x100000004001 [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] 432372
+hardware-fragment-split-1 0x100000004001 [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] 432372
+hardware-fragment-split-0 0x100000004001 [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] 432372
+compute.light 0 76.10481005859376
+render.heavy 0 140.516654296875
+render.bindless_ubo 0 125.33867236328125
+compute.uber 0 98.56283374023437
+render.heavy 1 141.18198706054687
+render.bindless_ubo 1 127.78460888671876
+compute.uber 1 97.21153344726562
+compute.light 1 78.7607314453125
+render.bindless_ubo 2 135.3133117675781
+compute.uber 2 92.52023388671876
+compute.light 2 80.39617114257813
+render.heavy 2 140.22425634765625
+/home/dante/Projects/aurora/profiles/20261124-m1-max-linux/kernel-analysis/dev-boots/a543d5af54d33179b9da81fe77f3b54ef3c5dc97-37c28a31-caa9-4276-a04d-399c8b012594
+results in /home/dante/Projects/aurora/profiles/20261126-m1-max-gaps/dev2/37c28a31
+pair 1 idle-wake-2ms off - status fail
+pair 1 idle-wake-2ms inline - status fail
+pair 1 compute-light-d1 off 196.85 us 
+pair 1 compute-light-d1 inline 181.69 us 
+pair 1 compute-light-d2 off 83.50 us 
+pair 1 compute-light-d2 inline 76.83 us 
+pair 1 heavy-geom-1080p-d1 off 988.14 us 
+pair 1 heavy-geom-1080p-d1 inline 909.09 us 
+pair 1 bindless-ubo-512-d1 off 909.09 us 
+pair 1 bindless-ubo-512-d1 inline 827.81 us 
+pair 2 compute-light-d1 inline 178.70 us 
+pair 2 compute-light-d1 off 194.40 us 
+pair 2 compute-light-d2 inline 79.16 us 
+pair 2 compute-light-d2 off 80.62 us 
+pair 2 heavy-geom-1080p-d1 inline 961.54 us 
+pair 2 heavy-geom-1080p-d1 off 936.33 us 
+pair 2 bindless-ubo-512-d1 inline 753.01 us 
+pair 2 bindless-ubo-512-d1 off 880.28 us 
+pair 2 idle-wake-2ms inline - status fail
+pair 2 idle-wake-2ms off - status fail
+pair 3 compute-light-d2 off 80.10 us 
+pair 3 compute-light-d2 inline 74.52 us 
+pair 3 heavy-geom-1080p-d1 off 919.12 us 
+pair 3 heavy-geom-1080p-d1 inline 902.53 us 
+pair 3 bindless-ubo-512-d1 off 954.20 us 
+pair 3 bindless-ubo-512-d1 inline 859.11 us 
+pair 3 idle-wake-2ms off - status fail
+pair 3 idle-wake-2ms inline - status fail
+pair 3 compute-light-d1 off 189.11 us 
+pair 3 compute-light-d1 inline 174.09 us 
+pair 4 heavy-geom-1080p-d1 inline 899.28 us 
+pair 4 heavy-geom-1080p-d1 off 1004.02 us 
+pair 4 bindless-ubo-512-d1 inline 880.28 us 
+pair 4 bindless-ubo-512-d1 off 912.41 us 
+pair 4 idle-wake-2ms inline - status fail
+pair 4 idle-wake-2ms off - status fail
+pair 4 compute-light-d1 inline 174.22 us 
+pair 4 compute-light-d1 off 191.42 us 
+pair 4 compute-light-d2 inline 79.09 us 
+pair 4 compute-light-d2 off 83.47 us 
+pair 5 bindless-ubo-512-d1 off 936.33 us 
+pair 5 bindless-ubo-512-d1 inline 856.16 us 
+pair 5 idle-wake-2ms off - status fail
+pair 5 idle-wake-2ms inline - status fail
+pair 5 compute-light-d1 off 196.39 us 
+pair 5 compute-light-d1 inline 191.57 us 
+pair 5 compute-light-d2 off 80.54 us 
+pair 5 compute-light-d2 inline 80.41 us 
+pair 5 heavy-geom-1080p-d1 off 961.54 us 
+pair 5 heavy-geom-1080p-d1 inline 912.41 us 
+pair 6 idle-wake-2ms inline - status fail
+pair 6 idle-wake-2ms off - status fail
+pair 6 compute-light-d1 inline 187.69 us 
+pair 6 compute-light-d1 off 207.47 us 
+pair 6 compute-light-d2 inline 80.18 us 
+pair 6 compute-light-d2 off 82.59 us 
+pair 6 heavy-geom-1080p-d1 inline 868.06 us 
+pair 6 heavy-geom-1080p-d1 off 1068.38 us 
+pair 6 bindless-ubo-512-d1 inline 827.81 us 
+pair 6 bindless-ubo-512-d1 off 896.06 us 
+compute-light-d1             us_per_submit    off=    195.39 inline=    180.19   -7.78%  inline faster 6/6
+compute-light-d1             gpu_us           off=      5.44 inline=      5.46   +0.39%  inline faster 2/6
+compute-light-d2             us_per_submit    off=     81.60 inline=     79.13   -3.04%  inline faster 6/6
+compute-light-d2             gpu_us           off=      5.48 inline=      5.50   +0.37%  inline faster 3/6
+heavy-geom-1080p-d1          us_per_submit    off=    974.84 inline=    905.81   -7.08%  inline faster 5/6
+heavy-geom-1080p-d1          gpu_us           off=    524.96 inline=    524.47   -0.09%  inline faster 5/6
+bindless-ubo-512-d1          us_per_submit    off=    910.75 inline=    841.99   -7.55%  inline faster 6/6
+bindless-ubo-512-d1          gpu_us           off=    201.40 inline=    200.94   -0.23%  inline faster 4/6
+60 processes, 12 invalid
+  invalid: idle-wake-2ms off pair 1: status fail
+  invalid: idle-wake-2ms inline pair 1: status fail
+  invalid: idle-wake-2ms inline pair 2: status fail
+  invalid: idle-wake-2ms off pair 2: status fail
+  invalid: idle-wake-2ms off pair 3: status fail
+  invalid: idle-wake-2ms inline pair 3: status fail
+  invalid: idle-wake-2ms inline pair 4: status fail
+  invalid: idle-wake-2ms off pair 4: status fail
+  invalid: idle-wake-2ms off pair 5: status fail
+  invalid: idle-wake-2ms inline pair 5: status fail
+  invalid: idle-wake-2ms inline pair 6: status fail
+  invalid: idle-wake-2ms off pair 6: status fail
+pair 1 idle-wake-2ms off - status fail
+pair 1 idle-wake-2ms rxfast - status fail
+pair 1 compute-light-d1 off 195.62 us 
+pair 1 compute-light-d1 rxfast 185.05 us 
+pair 1 compute-light-d2 off 83.03 us 
+pair 1 compute-light-d2 rxfast 91.81 us 
+pair 1 heavy-geom-1080p-d1 off 892.86 us 
+pair 1 heavy-geom-1080p-d1 rxfast 877.19 us 
+pair 1 bindless-ubo-512-d1 off 841.75 us 
+pair 1 bindless-ubo-512-d1 rxfast 753.01 us 
+pair 2 compute-light-d1 rxfast 170.53 us 
+pair 2 compute-light-d1 off 194.40 us 
+pair 2 compute-light-d2 rxfast 89.93 us 
+pair 2 compute-light-d2 off 80.83 us 
+pair 2 heavy-geom-1080p-d1 rxfast 880.28 us 
+pair 2 heavy-geom-1080p-d1 off 939.85 us 
+pair 2 bindless-ubo-512-d1 rxfast 750.75 us 
+pair 2 bindless-ubo-512-d1 off 886.52 us 
+pair 2 idle-wake-2ms rxfast - status fail
+pair 2 idle-wake-2ms off - status fail
+pair 3 compute-light-d2 off 83.81 us 
+pair 3 compute-light-d2 rxfast 90.22 us 
+pair 3 heavy-geom-1080p-d1 off 803.86 us 
+pair 3 heavy-geom-1080p-d1 rxfast 919.12 us 
+pair 3 bindless-ubo-512-d1 off 781.25 us 
+pair 3 bindless-ubo-512-d1 rxfast 700.28 us 
+pair 3 idle-wake-2ms off - status fail
+pair 3 idle-wake-2ms rxfast - status fail
+pair 3 compute-light-d1 off 210.97 us 
+pair 3 compute-light-d1 rxfast 181.42 us 
+pair 4 heavy-geom-1080p-d1 rxfast 865.05 us 
+pair 4 heavy-geom-1080p-d1 off 874.13 us 
+pair 4 bindless-ubo-512-d1 rxfast 675.68 us 
+pair 4 bindless-ubo-512-d1 off 950.57 us 
+pair 4 idle-wake-2ms rxfast - status fail
+pair 4 idle-wake-2ms off - status fail
+pair 4 compute-light-d1 rxfast 150.97 us 
+pair 4 compute-light-d1 off 215.33 us 
+pair 4 compute-light-d2 rxfast 82.43 us 
+pair 4 compute-light-d2 off 101.01 us 
+pair 5 bindless-ubo-512-d1 off 773.99 us 
+pair 5 bindless-ubo-512-d1 rxfast 639.39 us 
+pair 5 idle-wake-2ms off - status fail
+pair 5 idle-wake-2ms rxfast - status fail
+pair 5 compute-light-d1 off 216.83 us 
+pair 5 compute-light-d1 rxfast 158.03 us 
+pair 5 compute-light-d2 off 72.95 us 
+pair 5 compute-light-d2 rxfast 76.52 us 
+pair 5 heavy-geom-1080p-d1 off 862.07 us 
+pair 5 heavy-geom-1080p-d1 rxfast 871.08 us 
+pair 6 idle-wake-2ms rxfast - status fail
+pair 6 idle-wake-2ms off - status fail
+pair 6 compute-light-d1 rxfast 147.32 us 
+pair 6 compute-light-d1 off 215.33 us 
+pair 6 compute-light-d2 rxfast 82.73 us 
+pair 6 compute-light-d2 off 72.30 us 
+pair 6 heavy-geom-1080p-d1 rxfast 868.06 us 
+pair 6 heavy-geom-1080p-d1 off 896.06 us 
+pair 6 bindless-ubo-512-d1 rxfast 690.61 us 
+pair 6 bindless-ubo-512-d1 off 776.40 us 
+compute-light-d1             us_per_submit    off=    213.15 rxfast=    164.28  -22.93%  rxfast faster 6/6
+compute-light-d1             gpu_us           off=      5.48 rxfast=      5.50   +0.38%  rxfast faster 3/6
+compute-light-d2             us_per_submit    off=     81.93 rxfast=     86.33   +5.37%  rxfast faster 1/6
+compute-light-d2             gpu_us           off=      5.50 rxfast=      5.48   -0.38%  rxfast faster 2/6
+heavy-geom-1080p-d1          us_per_submit    off=    883.49 rxfast=    874.14   -1.06%  rxfast faster 4/6
+heavy-geom-1080p-d1          gpu_us           off=    524.77 rxfast=    524.75   -0.00%  rxfast faster 2/6
+bindless-ubo-512-d1          us_per_submit    off=    811.50 rxfast=    695.44  -14.30%  rxfast faster 6/6
+bindless-ubo-512-d1          gpu_us           off=    201.00 rxfast=    200.96   -0.02%  rxfast faster 3/6
+60 processes, 12 invalid
+  invalid: idle-wake-2ms off pair 1: status fail
+  invalid: idle-wake-2ms rxfast pair 1: status fail
+  invalid: idle-wake-2ms rxfast pair 2: status fail
+  invalid: idle-wake-2ms off pair 2: status fail
+  invalid: idle-wake-2ms off pair 3: status fail
+  invalid: idle-wake-2ms rxfast pair 3: status fail
+  invalid: idle-wake-2ms rxfast pair 4: status fail
+  invalid: idle-wake-2ms off pair 4: status fail
+  invalid: idle-wake-2ms off pair 5: status fail
+  invalid: idle-wake-2ms rxfast pair 5: status fail
+  invalid: idle-wake-2ms rxfast pair 6: status fail
+  invalid: idle-wake-2ms off pair 6: status fail
+pair 1 idle-wake-2ms off - status fail
+pair 1 idle-wake-2ms both - status fail
+pair 1 compute-light-d1 off 141.40 us 
+pair 1 compute-light-d1 both 140.61 us 
+pair 1 compute-light-d2 off 85.27 us 
+pair 1 compute-light-d2 both 67.29 us 
+pair 1 heavy-geom-1080p-d1 off 865.05 us 
+pair 1 heavy-geom-1080p-d1 both 844.59 us 
+pair 1 bindless-ubo-512-d1 off 762.20 us 
+pair 1 bindless-ubo-512-d1 both 608.27 us 
+pair 2 compute-light-d1 both 167.67 us 
+pair 2 compute-light-d1 off 215.70 us 
+pair 2 compute-light-d2 both 67.60 us 
+pair 2 compute-light-d2 off 74.85 us 
+pair 2 heavy-geom-1080p-d1 both 850.34 us 
+pair 2 heavy-geom-1080p-d1 off 915.75 us 
+pair 2 bindless-ubo-512-d1 both 626.57 us 
+pair 2 bindless-ubo-512-d1 off 769.23 us 
+pair 2 idle-wake-2ms both - status fail
+pair 2 idle-wake-2ms off - status fail
+pair 3 compute-light-d2 off 75.05 us 
+pair 3 compute-light-d2 both 67.39 us 
+pair 3 heavy-geom-1080p-d1 off 877.19 us 
+pair 3 heavy-geom-1080p-d1 both 830.56 us 
+pair 3 bindless-ubo-512-d1 off 771.60 us 
+pair 3 bindless-ubo-512-d1 both 631.31 us 
+pair 3 idle-wake-2ms off - status fail
+pair 3 idle-wake-2ms both - status fail
+pair 3 compute-light-d1 off 212.04 us 
+pair 3 compute-light-d1 both 139.43 us 
+pair 4 heavy-geom-1080p-d1 both 833.33 us 
+pair 4 heavy-geom-1080p-d1 off 877.19 us 
+pair 4 bindless-ubo-512-d1 both 612.75 us 
+pair 4 bindless-ubo-512-d1 off 766.87 us 
+pair 4 idle-wake-2ms both - status fail
+pair 4 idle-wake-2ms off - status fail
+pair 4 compute-light-d1 both 133.98 us 
+pair 4 compute-light-d1 off 221.83 us 
+pair 4 compute-light-d2 both 68.49 us 
+pair 4 compute-light-d2 off 76.66 us 
+pair 5 bindless-ubo-512-d1 off 771.60 us 
+pair 5 bindless-ubo-512-d1 both 618.81 us 
+pair 5 idle-wake-2ms off - status fail
+pair 5 idle-wake-2ms both - status fail
+pair 5 compute-light-d1 off 208.86 us 
+pair 5 compute-light-d1 both 153.47 us 
+pair 5 compute-light-d2 off 74.78 us 
+pair 5 compute-light-d2 both 72.76 us 
+pair 5 heavy-geom-1080p-d1 off 880.28 us 
+pair 5 heavy-geom-1080p-d1 both 847.46 us 
+pair 6 idle-wake-2ms both - status fail
+pair 6 idle-wake-2ms off - status fail
+pair 6 compute-light-d1 both 143.35 us 
+pair 6 compute-light-d1 off 214.04 us 
+pair 6 compute-light-d2 both 67.77 us 
+pair 6 compute-light-d2 off 73.62 us 
+pair 6 heavy-geom-1080p-d1 both 836.12 us 
+pair 6 heavy-geom-1080p-d1 off 883.39 us 
+pair 6 bindless-ubo-512-d1 both 612.75 us 
+pair 6 bindless-ubo-512-d1 off 764.53 us 
+compute-light-d1             us_per_submit    off=    213.04 both=    141.98  -33.36%  both faster 6/6
+compute-light-d1             gpu_us           off=      5.52 both=      5.48   -0.75%  both faster 3/6
+compute-light-d2             us_per_submit    off=     74.95 both=     67.69   -9.69%  both faster 6/6
+compute-light-d2             gpu_us           off=      5.48 both=      5.48   +0.00%  both faster 2/6
+heavy-geom-1080p-d1          us_per_submit    off=    878.74 both=    840.36   -4.37%  both faster 6/6
+heavy-geom-1080p-d1          gpu_us           off=    524.77 both=    524.77   +0.00%  both faster 3/6
+bindless-ubo-512-d1          us_per_submit    off=    768.05 both=    615.78  -19.83%  both faster 6/6
+bindless-ubo-512-d1          gpu_us           off=    201.25 both=    200.42   -0.41%  both faster 6/6
+60 processes, 12 invalid
+  invalid: idle-wake-2ms off pair 1: status fail
+  invalid: idle-wake-2ms both pair 1: status fail
+  invalid: idle-wake-2ms both pair 2: status fail
+  invalid: idle-wake-2ms off pair 2: status fail
+  invalid: idle-wake-2ms off pair 3: status fail
+  invalid: idle-wake-2ms both pair 3: status fail
+  invalid: idle-wake-2ms both pair 4: status fail
+  invalid: idle-wake-2ms off pair 4: status fail
+  invalid: idle-wake-2ms off pair 5: status fail
+  invalid: idle-wake-2ms both pair 5: status fail
+  invalid: idle-wake-2ms both pair 6: status fail
+  invalid: idle-wake-2ms off pair 6: status fail
+results in /home/dante/Projects/aurora/profiles/20261126-m1-max-gaps/dev2/37c28a31

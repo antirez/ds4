@@ -1,0 +1,27 @@
+{
+  "argv": [
+    "/home/dante/Projects/ds4/ds4",
+    "-m",
+    "/home/dante/Projects/ds4/gguf/Qwen3.8-Flash-Next-Q2.gguf",
+    "--backend",
+    "vulkan",
+    "--ctx",
+    "8192",
+    "--prefill-chunk",
+    "1024",
+    "--nothink",
+    "--temp",
+    "0",
+    "--seed",
+    "4931",
+    "-n",
+    "24",
+    "--prompt-file",
+    "/run/media/dante/X10/ds4-profiles/2026-11-26-qwen38-q2-real-use/metal-detail/prompt.txt"
+  ],
+  "exit_code": 0,
+  "wall_s": 19.441074697999966,
+  "extra_env": {
+    "DS4_VULKAN_PROFILE": "1"
+  }
+}

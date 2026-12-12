@@ -1,0 +1,64 @@
+== identity 2026-11-26T12:16:08+01:00
+kernel: 7.2.11-14-1-ARCH-dev-2
+  dev_user_memattr = 2
+  dev_memattr_tgid = 0
+  dev_cached_binds = 250
+  dev_inline_submit = default
+  dev_rx_fastpath = 0
+  dev_rx_util_min = 512
+  Oct 18 18:25:30 archlinux kernel: asahi 406400000.gpu: dev-2 perf controller: base pstate 1 of 6, target util 85%, boost min util 90%, filter tc 5
+corpus: /run/media/dante/X10/ds4-profiles/2026-11-24-m1-max/m1max-q2/corpus.txt
+mesa: 3c106ffde81 asahi: require ordered fragment waits in GL and Vulkan (+ uncommitted pass18)
+ds4: 3e3ed09 vulkan: parallelize cold model weight reads (+ uncommitted Vulkan work)
+== validate
+cached binds during the cached run: 81
+stock frontier logits DIFFER from the reference: max_abs 0 rms 0 argmax 1590/1590 nonzero 0
+(the ds4 or Mesa build changed since the reference; compare cached against this run instead)
+stock greedy logprobs: identical to reference
+cached frontier logits: identical to stock
+cached greedy logprobs: identical to stock
+cached attribute output valid: yes
+== memattr A/B (alternating; decode tok/s is the 7th CSV field)
+  stock    ctx 2048: prefill median 285.09 [285.09, 283.94, 286.42]  decode median 27.75 [27.34, 27.75, 27.79]
+  cached   ctx 2048: prefill median 284.98 [284.98, 284.2, 286.4]  decode median 27.84 [27.82, 27.84, 28.15]
+  stock    ctx 8192: prefill median 293.44 [293.69, 293.19]  decode median 27.45 [27.08, 27.83]
+  cached   ctx 8192: prefill median 293.51 [293.78, 293.24]  decode median 27.80 [27.77, 27.84]
+== per-kernel decode profile, ms/token (gen 40 minus gen 8)
+-- stock
+dense_mv_fast_8_4_2                         6.632 ms/tok   63.0 disp/tok
+dense_mv_multi_1_2_1                        5.968 ms/tok   48.0 disp/tok
+qwen_moe_decode_iq2_16_3_8                  5.623 ms/tok   48.0 disp/tok
+qwen_moe_decode_10_3_8                      4.116 ms/tok   48.0 disp/tok
+qwen_hc_mix_1_1_0                           2.899 ms/tok   97.0 disp/tok
+dense_mv_fast_1_2_3                         2.821 ms/tok   97.0 disp/tok
+dense_mv_fast_0_1_2                         1.276 ms/tok   48.0 disp/tok
+qwen_gdn_scan_1_4_0                         1.262 ms/tok   36.0 disp/tok
+qwen_attention_2_192_2                      0.925 ms/tok   12.0 disp/tok
+qwen_router_topk_0_0_0                      0.867 ms/tok   48.0 disp/tok
+qwen_indexer                                0.793 ms/tok   48.0 disp/tok
+qwen_gdn_front_0_0_0                        0.756 ms/tok   36.0 disp/tok
+qwen_moe_reduce_4_10_0                      0.589 ms/tok   48.0 disp/tok
+qwen_hc_combine_norm_1_4_0                  0.585 ms/tok   48.0 disp/tok
+qwen_hc_0_0_1                               0.562 ms/tok   48.0 disp/tok
+qwen_gdn                                    0.449 ms/tok   36.0 disp/tok
+-- cached
+dense_mv_fast_8_4_2                         6.629 ms/tok   63.0 disp/tok
+dense_mv_multi_1_2_1                        5.954 ms/tok   48.0 disp/tok
+qwen_moe_decode_iq2_16_3_8                  5.623 ms/tok   48.0 disp/tok
+qwen_moe_decode_10_3_8                      4.101 ms/tok   48.0 disp/tok
+qwen_hc_mix_1_1_0                           2.888 ms/tok   97.0 disp/tok
+dense_mv_fast_1_2_3                         2.813 ms/tok   97.0 disp/tok
+dense_mv_fast_0_1_2                         1.279 ms/tok   48.0 disp/tok
+qwen_gdn_scan_1_4_0                         1.259 ms/tok   36.0 disp/tok
+qwen_attention_2_192_2                      0.925 ms/tok   12.0 disp/tok
+qwen_router_topk_0_0_0                      0.858 ms/tok   48.0 disp/tok
+qwen_indexer                                0.790 ms/tok   48.0 disp/tok
+qwen_gdn_front_0_0_0                        0.758 ms/tok   36.0 disp/tok
+qwen_moe_reduce_4_10_0                      0.583 ms/tok   48.0 disp/tok
+qwen_hc_combine_norm_1_4_0                  0.582 ms/tok   48.0 disp/tok
+qwen_hc_0_0_1                               0.562 ms/tok   48.0 disp/tok
+qwen_gdn                                    0.442 ms/tok   36.0 disp/tok
+== latency switches A/B (inline submit + event-drain fast path)
+  off      ctx 2048: prefill median 284.45 [284.86, 284.04]  decode median 28.01 [28.0, 28.02]
+  on       ctx 2048: prefill median 291.81 [284.92, 298.69]  decode median 28.30 [28.27, 28.34]
+results: /home/dante/Projects/ds4/gap-2026-11-26/dev2-20261126-121608

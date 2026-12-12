@@ -1,0 +1,8 @@
+ds4: Linux vulkan backend set oom_score_adj=1000
+ds4: Qwen BF16 n-grams: 95.37 GiB, disk reads only
+ds4 vulkan: loading 41.72 GiB resident weights
+ds4: vulkan backend initialized for graph diagnostics
+ds4: memory: KV 0.07 GiB (raw 0.05 + compressed 0.02) + buffers 1.20 GiB + resident model 41.72 GiB = 42.99 GiB planned
+ds4: memory detail: ctx=2177 prefill_cap=1024 raw_kv_rows=2177 compressed_kv_rows=545 backend=vulkan
+ds4-bench: context buffers 1296.77 MiB (ctx=2177, backend=vulkan, prefill_chunk=1024, raw_kv_rows=2177, compressed_kv_rows=545)
+ds4-bench: failed to open /run/media/dante/X10/ds4-profiles/2026-11-24-m1-max/m1max-q2/corpus.txt: No such file or directory

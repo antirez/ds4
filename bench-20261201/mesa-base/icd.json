@@ -1,0 +1,8 @@
+{
+    "ICD": {
+        "api_version": "1.4.363",
+        "library_arch": "64",
+        "library_path": "/home/dante/Projects/ds4/bench-20261201/mesa-base/libvulkan_asahi.so"
+    },
+    "file_format_version": "1.0.1"
+}

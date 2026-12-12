@@ -1,0 +1,13 @@
+== identity 2026-11-26T12:15:47+01:00
+kernel: 7.2.11-14-1-ARCH-dev-2
+  dev_user_memattr = 2
+  dev_memattr_tgid = 0
+  dev_cached_binds = 250
+  dev_inline_submit = default
+  dev_rx_fastpath = 0
+  dev_rx_util_min = 512
+  Oct 18 18:25:30 archlinux kernel: asahi 406400000.gpu: dev-2 perf controller: base pstate 1 of 6, target util 85%, boost min util 90%, filter tc 5
+corpus: /run/media/dante/X10/ds4-profiles/2026-11-24-m1-max/m1max-q2/corpus.txt
+mesa: 3c106ffde81 asahi: require ordered fragment waits in GL and Vulkan (+ uncommitted pass18)
+ds4: 3e3ed09 vulkan: parallelize cold model weight reads (+ uncommitted Vulkan work)
+== validate
