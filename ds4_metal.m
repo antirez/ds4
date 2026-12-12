@@ -51432,12 +51432,22 @@ static bool qwen4_m5_q4_down(uint32_t type, uint32_t width) {
     return type == 12u && width == 512u && ds4_gpu_device_is_m5_apple_silicon();
 }
 
-static bool qwen4_moe_mv_specialize(uint32_t type, uint32_t width) {
+static bool qwen4_moe_mv_specialize(const qwen4_moe_args *a) {
     /* Constant quantization and logical width remove the generic decode
      * branches. Keep the original per-lane reduction order and padded stride.
      * M3 Ultra and M5 use low-bit and MXFP4 down rows; M6 also uses MXFP4. */
     const int override = ds4_gpu_env_bool("DS4_QWEN4_MOE_MV_SPECIALIZE");
-    return override >= 0 ? override != 0 : qwen4_m5_q4_down(type, width) ||
+    if (override >= 0) return override != 0;
+    const uint32_t type = a->weight_type, width = a->in_dim;
+    /* Resident Qwen4-35B Q8 gate/up and down on M4 Max use one row per
+     * SIMD group and eight groups for decode and the two/three-row verifier. */
+    if (type == DS4_METAL_TENSOR_Q8_0) {
+        return a->n_tokens <= 3u && a->n_slots == 8u && a->has_shared &&
+            a->shared_type == DS4_METAL_TENSOR_Q8_0 &&
+            ((width == 2048u && a->out_rows == 512u) || (width == 512u && a->out_rows == 2048u)) &&
+            !g_ssd_streaming_mode && !g_qwen4_stream_weights && strcmp(g_metal_device_name, "Apple M4 Max") == 0;
+    }
+    return qwen4_m5_q4_down(type, width) ||
         ((type == 16u || type == 10u || type == 39u) &&
         (ds4_gpu_device_name_contains("M3 Ultra") || ds4_gpu_device_is_m5_apple_silicon())) ||
         (type == 39u && ds4_gpu_device_is_m5_or_m6_apple_silicon());
@@ -51477,7 +51487,7 @@ static int qwen4_dispatch_resident(int kernel, const void *args, size_t args_len
         if (kernel == QWEN4_K_MOE_MID || kernel == QWEN4_K_MOE_DOWN || kernel == QWEN4_K_MOE_DOWN_MXFP4_PF ||
             kernel == QWEN4_K_MOE_MID_IQ2XXS || kernel == QWEN4_K_MOE_DOWN_REDUCE || q4_mid || iq2_mid || q2_down) {
             const qwen4_moe_args *a = args;
-            const bool specialize = !q4_mid && !iq2_mid && !q2_down && qwen4_moe_mv_specialize(a->weight_type, a->in_dim);
+            const bool specialize = !q4_mid && !iq2_mid && !q2_down && qwen4_moe_mv_specialize(a);
             const uint32_t values[] = {a->weight_type, a->shared_type, specialize ? a->in_dim : 0u, specialize ? qwen4_moe_mv_rows(a->weight_type, a->in_dim) : 0u};
             /* Legacy batched MXFP4 shares loads across two rows.
              * Compile it out of single-token decode to retain its occupancy. */
@@ -52786,7 +52796,7 @@ int ds4_gpu_qwen4_moe_mid_tensor(
     const bool m5_m6_single = q4k && (n_tokens <= 2u || (n_tokens == 3u && g_qwen4_verify_rows_exact)) &&
         ds4_gpu_device_is_m5_or_m6_apple_silicon();
     const uint32_t default_nr = (m3_ultra && n_tokens <= 2u) || m5_m6_single ? 1u : 2u;
-    const bool specialize = !q4k && qwen4_moe_mv_specialize(weight_type, in_dim);
+    const bool specialize = !q4k && qwen4_moe_mv_specialize(&args);
     const uint64_t nr_env = q4k ?
         ds4_gpu_env_u64("DS4_QWEN4_Q4K_MID_NR", default_nr, 1u, UINT64_MAX) :
         (specialize ? qwen4_moe_mv_rows(weight_type, in_dim) : 2u);
@@ -52850,8 +52860,9 @@ int ds4_gpu_qwen4_moe_down_tensor(
     } else {
         b[4] = b[0];
     }
-    const uint32_t nsg = qwen4_moe_mv_specialize(weight_type, ff_dim) ? qwen4_moe_mv_groups(weight_type, ff_dim) : 4u;
-    const uint32_t rows_per_tg = nsg * (qwen4_moe_mv_specialize(weight_type, ff_dim) ? qwen4_moe_mv_rows(weight_type, ff_dim) : 2u);
+    const bool specialize = qwen4_moe_mv_specialize(&args);
+    const uint32_t nsg = specialize ? qwen4_moe_mv_groups(weight_type, ff_dim) : 4u;
+    const uint32_t rows_per_tg = nsg * (specialize ? qwen4_moe_mv_rows(weight_type, ff_dim) : 2u);
     /* Reuse activations across two Q2_K down rows without changing their
      * accumulation order. Keep other widths, row tiles and devices unchanged. */
     const bool q2 = weight_type == 10u && ff_dim == 640u && rows_per_tg == nsg * 2u &&
