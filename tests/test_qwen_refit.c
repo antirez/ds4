@@ -64,8 +64,22 @@ static void check_packing(void) {
     assert(ds4q_q4_k_error(block, x, w) == 4);
 }
 
+static void check_grid(void) {
+    float x[256], w[256];
+    uint8_t block[144];
+    for (int i = 0; i < 256; i++) {
+        x[i] = ((i * 37 + i * i * 23) % 521 - 260) / 4096.f;
+        w[i] = 1 + (i % 11) * (i % 11);
+    }
+    ds4q_refit_q4_k_block(x, block, w);
+    // Rounding the multipliers independently gives 0.029918 on this block.
+    float error = ds4q_q4_k_error(block, x, w);
+    assert(error > 0 && error < 0.0298f);
+}
+
 int main(void) {
     check_packing();
+    check_grid();
     assert(ds4_gpu_init());
     int q = memfd_create("q4", MFD_CLOEXEC), b = memfd_create("bf16", MFD_CLOEXEC);
     const size_t size = 3 * REFIT_Q_BYTES;
@@ -150,6 +164,11 @@ int main(void) {
     ds4_refit_boundary(r, 1);
     assert(r->published == 2 && !memcmp(saved, r->resident, size));
     free(saved);
+    // A full prefill chunk can select the same expert on every row.
+    uint32_t hits = r->hits[0];
+    observe(r, 1024, 0);
+    assert(r->hits[0] == hits + 1024);
+    assert(fabsf(r->live[0] - 4) < 1e-5f && fabsf(r->live[REFIT_EMBD] - 9) < 1e-5f);
     close(b);
     ds4_refit_destroy(r);
     ds4_gpu_model_map_free(&identity);

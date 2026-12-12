@@ -104,9 +104,12 @@ Avoid reusing saved checkpoints across experiments.
   It uses a uniform reference for the first fit because the GGUF omits
   the original calibration vectors. The minimum cosine distance is 0.08.
 - Up to three low-priority CPU threads each read 6 MiB of BF16 weights per
-  job and fit Q4_K scales using five candidates from the offline quantizer's
-  range. Each block keeps the encoding with lower activation-weighted
-  squared error. The extra working memory is about 212 MiB plus file cache.
+  job. The extra working memory is about 212 MiB plus file cache.
+- The fit starts with five candidates from the offline quantizer's range.
+  Once the two shared scales have been rounded to FP16, each 32-weight
+  group tries the rounded 6-bit scale and minimum and their immediate
+  neighbors. Each 256-weight block keeps the encoding with lower
+  activation-weighted squared error.
 - After the normal Vulkan fence at the end of a forward pass, the engine
   copies completed triplets into the coherent resident weight buffer.
   This preserves device addresses across both prefill and decode. A
@@ -130,6 +133,7 @@ and errors before and after the fit.
 Lower reconstruction error does not guarantee better model accuracy.
 Use the [Qwen4 topic benchmark](../gguf-tools/quality-testing/README.md#local-qwen4-topic-benchmark)
 to compare continuation scores and refit counts against local BF16.
+Pass `--long` to that benchmark for prompts from 2K to 16K tokens.
 For an end-to-end comparison, run the same `--perplexity-file FILE -n 1024`
 in fresh processes with and without `--qwen-refit`, omitting `-p`. Lower
 perplexity is better. Short prompts may finish before any update is ready.
