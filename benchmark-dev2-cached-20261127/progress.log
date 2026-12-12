@@ -1,0 +1,19 @@
+2048 1 stock {'ctx_tokens': '2048', 'prefill_tokens': '2048', 'prefill_tps': '276.41', 'gen_tokens': '128', 'gen_tps': '28.19', 'gen_first_ms': '34.676', 'gen_steady_tokens': '127', 'gen_steady_tps': '28.18', 'kvcache_bytes': '0'}
+2048 1 cached {'ctx_tokens': '2048', 'prefill_tokens': '2048', 'prefill_tps': '279.64', 'gen_tokens': '128', 'gen_tps': '28.19', 'gen_first_ms': '34.678', 'gen_steady_tokens': '127', 'gen_steady_tps': '28.19', 'kvcache_bytes': '0'}
+FRONTIER EXACT MATCH 2048 1 True
+2048 2 cached {'ctx_tokens': '2048', 'prefill_tokens': '2048', 'prefill_tps': '280.81', 'gen_tokens': '128', 'gen_tps': '28.25', 'gen_first_ms': '35.003', 'gen_steady_tokens': '127', 'gen_steady_tps': '28.25', 'kvcache_bytes': '0'}
+2048 2 stock {'ctx_tokens': '2048', 'prefill_tokens': '2048', 'prefill_tps': '286.39', 'gen_tokens': '128', 'gen_tps': '28.03', 'gen_first_ms': '35.706', 'gen_steady_tokens': '127', 'gen_steady_tps': '28.03', 'kvcache_bytes': '0'}
+FRONTIER EXACT MATCH 2048 2 True
+2048 3 stock {'ctx_tokens': '2048', 'prefill_tokens': '2048', 'prefill_tps': '278.91', 'gen_tokens': '128', 'gen_tps': '28.09', 'gen_first_ms': '34.979', 'gen_steady_tokens': '127', 'gen_steady_tps': '28.09', 'kvcache_bytes': '0'}
+2048 3 cached {'ctx_tokens': '2048', 'prefill_tokens': '2048', 'prefill_tps': '278.73', 'gen_tokens': '128', 'gen_tps': '28.14', 'gen_first_ms': '36.686', 'gen_steady_tokens': '127', 'gen_steady_tps': '28.14', 'kvcache_bytes': '0'}
+FRONTIER EXACT MATCH 2048 3 True
+8192 1 stock {'ctx_tokens': '8192', 'prefill_tokens': '8192', 'prefill_tps': '289.05', 'gen_tokens': '128', 'gen_tps': '28.11', 'gen_first_ms': '35.704', 'gen_steady_tokens': '127', 'gen_steady_tps': '28.11', 'kvcache_bytes': '0'}
+8192 1 cached {'ctx_tokens': '8192', 'prefill_tokens': '8192', 'prefill_tps': '288.76', 'gen_tokens': '128', 'gen_tps': '28.30', 'gen_first_ms': '36.863', 'gen_steady_tokens': '127', 'gen_steady_tps': '28.31', 'kvcache_bytes': '0'}
+FRONTIER EXACT MATCH 8192 1 True
+8192 2 cached {'ctx_tokens': '8192', 'prefill_tokens': '8192', 'prefill_tps': '289.66', 'gen_tokens': '128', 'gen_tps': '27.99', 'gen_first_ms': '36.546', 'gen_steady_tokens': '127', 'gen_steady_tps': '27.99', 'kvcache_bytes': '0'}
+8192 2 stock {'ctx_tokens': '8192', 'prefill_tokens': '8192', 'prefill_tps': '288.83', 'gen_tokens': '128', 'gen_tps': '27.69', 'gen_first_ms': '36.288', 'gen_steady_tokens': '127', 'gen_steady_tps': '27.69', 'kvcache_bytes': '0'}
+FRONTIER EXACT MATCH 8192 2 True
+8192 3 stock {'ctx_tokens': '8192', 'prefill_tokens': '8192', 'prefill_tps': '289.35', 'gen_tokens': '128', 'gen_tps': '27.83', 'gen_first_ms': '36.707', 'gen_steady_tokens': '127', 'gen_steady_tps': '27.83', 'kvcache_bytes': '0'}
+8192 3 cached {'ctx_tokens': '8192', 'prefill_tokens': '8192', 'prefill_tps': '289.48', 'gen_tokens': '128', 'gen_tps': '27.69', 'gen_first_ms': '36.915', 'gen_steady_tokens': '127', 'gen_steady_tps': '27.69', 'kvcache_bytes': '0'}
+FRONTIER EXACT MATCH 8192 3 True
+Original memory settings restored

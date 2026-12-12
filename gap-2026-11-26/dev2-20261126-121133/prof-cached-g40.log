@@ -1,0 +1,3 @@
+ds4: Linux vulkan backend set oom_score_adj=1000
+ds4: Qwen BF16 n-grams: 95.37 GiB, disk reads only
+Terminated                 sh -c "echo \$\$ | sudo tee $P/dev_memattr_tgid >/dev/null; echo 0 | sudo tee $P/dev_user_memattr >/dev/null; exec \"\$@\"" sh "$@"

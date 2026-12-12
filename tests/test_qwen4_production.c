@@ -16,7 +16,8 @@ static uint64_t production_weights(arena_t *a, unsigned PNE, unsigned type, unsi
                                    unsigned cols, double **shadow) {
     uint64_t proto=arena_tier(a,type,PNE*PR,cols,shadow);
     uint64_t rb=type==16 ? (uint64_t)(cols/256)*66 : type==10 ? (uint64_t)(cols/256)*84 :
-                type==12 ? (uint64_t)(cols/256)*144 : (uint64_t)(cols/32)*17;
+                type==12 ? (uint64_t)(cols/256)*144 : type==30 ? (uint64_t)cols*2 :
+                (uint64_t)(cols/32)*17;
     uint64_t off=arena_alloc(a,(uint64_t)PNE*rows*rb);
     for (unsigned e=0;e<PNE;e++) for (unsigned r=0;r<rows;r++)
         memcpy(a->base+off+((uint64_t)e*rows+r)*rb,
@@ -43,15 +44,21 @@ static void check_production(const char *name,const float *out,const double *ref
     require_ok(worst<=3e-5*scale,"unchanged expert tolerance");
 }
 int main(int argc,char **argv) {
-    require_ok(argc==3,"expected Q2|Q4|Q4-35B and a token count");
-    const bool small=!strcmp(argv[1],"Q4-35B");
+    require_ok(argc==3,"expected Q2|Q4|Q4-35B|BF16-35B and a token count");
+    const bool bf16=!strcmp(argv[1],"BF16-35B");
+    const bool small=!strcmp(argv[1],"Q4-35B")||bf16;
     const unsigned PE=small?2048:2560, PF=small?512:640, PNE=small?256:512;
     const unsigned PNS=small?8:10, PNO=small?8:11;
-    unsigned type=!strcmp(argv[1],"Q2")?16:12,dtype=small?12:type==16?10:39;
+    unsigned type=bf16?30:!strcmp(argv[1],"Q2")?16:12,dtype=bf16?30:small?12:type==16?10:39;
     unsigned T=(unsigned)strtoul(argv[2],NULL,10),DF=dtype==10?768:PF;
     require_ok((small||!strcmp(argv[1],"Q2")||!strcmp(argv[1],"Q4")) && T>0 && T<=8193,"arguments");
-    arena_t a={.size=UINT64_C(4)<<30};a.base=mmap(NULL,a.size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
-    require_ok(a.base!=MAP_FAILED,"production arena");
+    arena_t a={.size=UINT64_C(4)<<30};
+#ifdef DS4_VULKAN_BUILD
+    a.base=ds4_gpu_model_map_alloc(a.size);
+#else
+    a.base=mmap(NULL,a.size,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
+#endif
+    require_ok(a.base && a.base!=MAP_FAILED,"production arena");
     double *gw,*uw,*dw;
     uint64_t go=production_weights(&a,PNE,type,PF,PE,&gw),uo=production_weights(&a,PNE,type,PF,PE,&uw),d=production_weights(&a,PNE,dtype,PE,DF,&dw);
     double *midref=calloc((uint64_t)PNE*PV*PR,sizeof(double)),*downref=calloc((uint64_t)PNE*PV*PR,sizeof(double));
@@ -88,7 +95,12 @@ int main(int argc,char **argv) {
     float *part=download(gp,np+PG);check_production("down",part,downref,sel,T,PE,PNS,PNO,true);
     free(part);free(mid);free(x);free(sel);free(midref);free(downref);
     ds4_gpu_tensor_free(gx);ds4_gpu_tensor_free(gs);ds4_gpu_tensor_free(gl);ds4_gpu_tensor_free(gc);ds4_gpu_tensor_free(gm);ds4_gpu_tensor_free(gp);
+#ifdef DS4_VULKAN_BUILD
+    free_arena(&a);
+    ds4_gpu_cleanup();
+#else
     ds4_gpu_cleanup();munmap(a.base,a.size);
+#endif
     printf("PASS %s E=%u F=%u experts=%u slots=%u T=%u down_stride=%u\n",argv[1],PE,PF,PNE,PNS,T,DF);
     return 0;
 }

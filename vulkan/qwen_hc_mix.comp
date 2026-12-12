@@ -1,0 +1,219 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+/* Dedicated high-occupancy F16/BF16 hc_gate_mix (hc == 4, rank <= 512, rank % 32 == 0):
+ * - 256 threads = 8 subgroups/WG, 8 rows/WG (3-4 WGs/core = 768-1024 threads/core
+ *   even at 105-111 GPRs, vs 1 WG/core = 512T at 512 threads/WG).
+ * - RANK_SPEC: 0 = general, 1 = rank 320 (Qwen3.8), 2 = rank 256 (Qwen4-35B).
+ * - TB == 1 keeps the lean streaming path; TB == 2..4 loads each weight row
+ *   ONCE and dots against all TB tokens in registers. */
+layout(local_size_x = 256) in;
+
+layout(constant_id = 0) const uint RANK_SPEC = 0u;
+layout(constant_id = 1) const uint TOK_BATCH = 1u;
+layout(constant_id = 2) const uint IS_BF16 = 0u;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U32V4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U32V2 { uvec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer H4 { f16vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer U16V4 { u16vec4 v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t r, x, inj, gamma, w, lo, out_data;
+    uint mode, tokens, embd, hc, ninj, rank, type, row_bytes;
+    float eps;
+} pc;
+
+shared vec4 s_lo4[320]; /* 5 KiB (supports up to TB=4 x rank=320) */
+
+float sigmoid(float v) { return 1.0 / (1.0 + exp(-v)); }
+
+vec4 bf16x4_u2(uvec2 q) {
+    return vec4(uintBitsToFloat(q.x << 16u), uintBitsToFloat(q.x & 0xffff0000u),
+                uintBitsToFloat(q.y << 16u), uintBitsToFloat(q.y & 0xffff0000u));
+}
+
+void load_w8(uint64_t p, out vec4 a, out vec4 b) {
+    if (IS_BF16 != 0u) {
+        if (RANK_SPEC != 0u) {
+            uvec4 q = U32V4(p).v[0];
+            a = vec4(uintBitsToFloat(q.x << 16u), uintBitsToFloat(q.x & 0xffff0000u),
+                     uintBitsToFloat(q.y << 16u), uintBitsToFloat(q.y & 0xffff0000u));
+            b = vec4(uintBitsToFloat(q.z << 16u), uintBitsToFloat(q.z & 0xffff0000u),
+                     uintBitsToFloat(q.w << 16u), uintBitsToFloat(q.w & 0xffff0000u));
+        } else {
+            U32V2 ur = U32V2(p);
+            a = bf16x4_u2(ur.v[0]);
+            b = bf16x4_u2(ur.v[1]);
+        }
+    } else {
+        H4 hr = H4(p);
+        a = vec4(hr.v[0]);
+        b = vec4(hr.v[1]);
+    }
+}
+
+void main() {
+    const uint TB = TOK_BATCH != 0u ? TOK_BATCH : 1u;
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint E = pc.embd;
+    uint n4 = RANK_SPEC == 1u ? 80u : (RANK_SPEC == 2u ? 64u : (pc.rank >> 2u));
+
+    if (TB == 1u) {
+        uint t = gl_WorkGroupID.y;
+        uint64_t lo_addr = pc.lo + uint64_t(t) * uint64_t(pc.rank) * 4ul;
+        if (tid < n4) {
+            vec4 v = ((lo_addr & 15ul) == 0ul)
+                ? V4(lo_addr).v[tid]
+                : vec4(F(lo_addr).v[tid * 4u], F(lo_addr).v[tid * 4u + 1u],
+                       F(lo_addr).v[tid * 4u + 2u], F(lo_addr).v[tid * 4u + 3u]);
+            v *= 0.25;
+            s_lo4[tid] = v / (vec4(1.0) + exp(-v));
+        }
+        barrier();
+
+        uint d = gl_WorkGroupID.x * 8u + sg;
+        if (d >= E) return;
+
+        uint s = lane >> 3u;
+        uint l = lane & 7u;
+        uint64_t wp = pc.w + uint64_t(s * E + d) * uint64_t(pc.row_bytes) + uint64_t(l) * 16ul;
+
+        uint64_t xoff = (uint64_t(t) * uint64_t(E * 4u) + uint64_t(s * E + d)) * 4ul;
+        float xv = F(pc.x + xoff).v[0];
+        float acc = 0.0;
+        if (RANK_SPEC == 1u) {
+            uint k0 = l * 2u;
+            vec4 w0a, w0b, w1a, w1b, w2a, w2b, w3a, w3b, w4a, w4b;
+            load_w8(wp,         w0a, w0b);
+            load_w8(wp + 128ul, w1a, w1b);
+            load_w8(wp + 256ul, w2a, w2b);
+            load_w8(wp + 384ul, w3a, w3b);
+            load_w8(wp + 512ul, w4a, w4b);
+            acc += dot(w0a, s_lo4[k0 + 0u])  + dot(w0b, s_lo4[k0 + 1u]);
+            acc += dot(w1a, s_lo4[k0 + 16u]) + dot(w1b, s_lo4[k0 + 17u]);
+            acc += dot(w2a, s_lo4[k0 + 32u]) + dot(w2b, s_lo4[k0 + 33u]);
+            acc += dot(w3a, s_lo4[k0 + 48u]) + dot(w3b, s_lo4[k0 + 49u]);
+            acc += dot(w4a, s_lo4[k0 + 64u]) + dot(w4b, s_lo4[k0 + 65u]);
+        } else if (RANK_SPEC == 2u) {
+            uint k0 = l * 2u;
+            vec4 w0a, w0b, w1a, w1b;
+            load_w8(wp,         w0a, w0b);
+            load_w8(wp + 128ul, w1a, w1b);
+            acc += dot(w0a, s_lo4[k0 + 0u])  + dot(w0b, s_lo4[k0 + 1u]);
+            acc += dot(w1a, s_lo4[k0 + 16u]) + dot(w1b, s_lo4[k0 + 17u]);
+            load_w8(wp + 256ul, w0a, w0b);
+            load_w8(wp + 384ul, w1a, w1b);
+            acc += dot(w0a, s_lo4[k0 + 32u]) + dot(w0b, s_lo4[k0 + 33u]);
+            acc += dot(w1a, s_lo4[k0 + 48u]) + dot(w1b, s_lo4[k0 + 49u]);
+        } else {
+            for (uint k4 = l * 2u; k4 + 1u < n4; k4 += 16u) {
+                vec4 wa, wb;
+                load_w8(wp, wa, wb);
+                acc += dot(wa, s_lo4[k4]) + dot(wb, s_lo4[k4 + 1u]);
+                wp += 128ul;
+            }
+        }
+
+        acc += subgroupShuffleXor(acc, 1u);
+        acc += subgroupShuffleXor(acc, 2u);
+        acc += subgroupShuffleXor(acc, 4u);
+        float g = sigmoid(acc) * xv;
+        g += subgroupShuffleXor(g, 8u);
+        g += subgroupShuffleXor(g, 16u);
+        if (lane == 0u) {
+            F(pc.out_data + (uint64_t(t) * uint64_t(E) + uint64_t(d)) * 4ul).v[0] = g * 0.25;
+        }
+        return;
+    }
+
+    uint total_lo4 = TB * n4;
+    for (uint idx = tid; idx < total_lo4; idx += 256u) {
+        uint tk = idx / n4;
+        uint k4 = idx % n4;
+        uint64_t lo_addr = pc.lo + uint64_t(tk) * uint64_t(pc.rank) * 4ul;
+        vec4 v = ((lo_addr & 15ul) == 0ul)
+            ? V4(lo_addr).v[k4]
+            : vec4(F(lo_addr).v[k4 * 4u], F(lo_addr).v[k4 * 4u + 1u],
+                   F(lo_addr).v[k4 * 4u + 2u], F(lo_addr).v[k4 * 4u + 3u]);
+        v *= 0.25;
+        s_lo4[idx] = v / (vec4(1.0) + exp(-v));
+    }
+    barrier();
+
+    uint d = gl_WorkGroupID.x * 8u + sg;
+    if (d >= E) return;
+
+    uint s = lane >> 3u;
+    uint l = lane & 7u;
+    uint64_t wp = pc.w + uint64_t(s * E + d) * uint64_t(pc.row_bytes) + uint64_t(l) * 16ul;
+
+    float acc[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    if (RANK_SPEC == 1u) {
+        uint k0 = l * 2u;
+        vec4 w0a, w0b, w1a, w1b, w2a, w2b, w3a, w3b, w4a, w4b;
+        load_w8(wp,         w0a, w0b);
+        load_w8(wp + 128ul, w1a, w1b);
+        load_w8(wp + 256ul, w2a, w2b);
+        load_w8(wp + 384ul, w3a, w3b);
+        load_w8(wp + 512ul, w4a, w4b);
+        for (uint tk = 0u; tk < TB; tk++) {
+            uint b = tk * 80u + k0;
+            float a = dot(w0a, s_lo4[b + 0u])  + dot(w0b, s_lo4[b + 1u]);
+            a += dot(w1a, s_lo4[b + 16u]) + dot(w1b, s_lo4[b + 17u]);
+            a += dot(w2a, s_lo4[b + 32u]) + dot(w2b, s_lo4[b + 33u]);
+            a += dot(w3a, s_lo4[b + 48u]) + dot(w3b, s_lo4[b + 49u]);
+            a += dot(w4a, s_lo4[b + 64u]) + dot(w4b, s_lo4[b + 65u]);
+            acc[tk] = a;
+        }
+    } else if (RANK_SPEC == 2u) {
+        uint k0 = l * 2u;
+        vec4 w0a, w0b, w1a, w1b, w2a, w2b, w3a, w3b;
+        load_w8(wp,         w0a, w0b);
+        load_w8(wp + 128ul, w1a, w1b);
+        load_w8(wp + 256ul, w2a, w2b);
+        load_w8(wp + 384ul, w3a, w3b);
+        for (uint tk = 0u; tk < TB; tk++) {
+            uint b = tk * 64u + k0;
+            float a = dot(w0a, s_lo4[b + 0u])  + dot(w0b, s_lo4[b + 1u]);
+            a += dot(w1a, s_lo4[b + 16u]) + dot(w1b, s_lo4[b + 17u]);
+            a += dot(w2a, s_lo4[b + 32u]) + dot(w2b, s_lo4[b + 33u]);
+            a += dot(w3a, s_lo4[b + 48u]) + dot(w3b, s_lo4[b + 49u]);
+            acc[tk] = a;
+        }
+    } else {
+        for (uint k4 = l * 2u; k4 + 1u < n4; k4 += 16u) {
+            vec4 wa, wb;
+            load_w8(wp, wa, wb);
+            for (uint tk = 0u; tk < TB; tk++) {
+                uint base = tk * n4 + k4;
+                acc[tk] += dot(wa, s_lo4[base]) + dot(wb, s_lo4[base + 1u]);
+            }
+            wp += 128ul;
+        }
+    }
+
+    for (uint tk = 0u; tk < TB; tk++) {
+        float a = acc[tk];
+        a += subgroupShuffleXor(a, 1u);
+        a += subgroupShuffleXor(a, 2u);
+        a += subgroupShuffleXor(a, 4u);
+        uint64_t xoff = (uint64_t(tk) * uint64_t(E * 4u) + uint64_t(s * E + d)) * 4ul;
+        float g = sigmoid(a) * F(pc.x + xoff).v[0];
+        g += subgroupShuffleXor(g, 8u);
+        g += subgroupShuffleXor(g, 16u);
+        if (lane == 0u) {
+            F(pc.out_data + (uint64_t(tk) * uint64_t(E) + uint64_t(d)) * 4ul).v[0] = g * 0.25;
+        }
+    }
+}

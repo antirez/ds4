@@ -42,7 +42,11 @@ for i in "${!BINS[@]}"; do
         continue
     fi
     "$bin" --help > "$LOG" 2>&1 || true
-    if grep -q -- "--rocm" "$LOG"; then
+    if grep -q -- "--backend vulkan" "$LOG"; then
+        assert_grep "$name --help lists Vulkan and CPU backends" "vulkan or cpu" "$LOG"
+        assert_not_grep "$name Vulkan help omits --cuda-tensor-parallel" \
+            "cuda-tensor-parallel" "$LOG"
+    elif grep -q -- "--rocm" "$LOG"; then
         assert_grep "$name --help mentions --rocm" "--rocm" "$LOG"
         assert_not_grep "$name ROCm help omits --cuda-tensor-parallel" \
             "--cuda-tensor-parallel" "$LOG"
@@ -342,20 +346,26 @@ fi
 # 6b: ds4-agent accepts the same TP coordinator flags as ds4. The worker role
 # remains a serving mode and is intentionally handled by ./ds4.
 if [ -x ./ds4-agent ]; then
-    if ./ds4-agent --help 2>&1 | grep -q -- "--rocm"; then
+    ./ds4-agent --help > "$LOG" 2>&1
+    if grep -q -- "--backend vulkan" "$LOG"; then
+        AGENT_GPU_FLAG=
+        AGENT_GPU_BACKEND=vulkan
+    elif grep -q -- "--rocm" "$LOG"; then
         AGENT_GPU_FLAG=--rocm
         AGENT_GPU_BACKEND=rocm
     else
         AGENT_GPU_FLAG=--cuda
         AGENT_GPU_BACKEND=cuda
     fi
-    ./ds4-agent "$AGENT_GPU_FLAG" --non-interactive -p test \
-        -m /dev/null > "$LOG" 2>&1
-    rc=$?
-    if [ $rc -ne 0 ] && ! grep -q "unknown option" "$LOG"; then
-        ok "ds4-agent parses advertised $AGENT_GPU_FLAG"
-    else
-        fail "ds4-agent rejected advertised $AGENT_GPU_FLAG"
+    if [ -n "$AGENT_GPU_FLAG" ]; then
+        ./ds4-agent "$AGENT_GPU_FLAG" --non-interactive -p test \
+            -m /dev/null > "$LOG" 2>&1
+        rc=$?
+        if [ $rc -ne 0 ] && ! grep -q "unknown option" "$LOG"; then
+            ok "ds4-agent parses advertised $AGENT_GPU_FLAG"
+        else
+            fail "ds4-agent rejected advertised $AGENT_GPU_FLAG"
+        fi
     fi
     ./ds4-agent --backend "$AGENT_GPU_BACKEND" --non-interactive -p test \
         -m /dev/null > "$LOG" 2>&1

@@ -1,0 +1,817 @@
+{
+  "start_mono": 496.180418679,
+  "end_mono": 501.050955485,
+  "e2e_s": 4.870536805999961,
+  "ttft_s": 1.523750941000003,
+  "visible_events": 34,
+  "payload_gaps_s": [
+    0.03347150399997645,
+    0.0365706229999887,
+    0.036220831000036924,
+    0.03610453999999663,
+    0.037273493999975926,
+    0.03497004199999765,
+    0.035261665999996694,
+    0.03563933100002714,
+    0.03646616300000005,
+    0.07353940699999839,
+    0.03561883200001148,
+    0.06909304299995256,
+    0.03516474900004596,
+    0.035922330999994756,
+    0.03532220699997879,
+    0.037460909999992964,
+    0.036920412000029046,
+    0.035987497000007806,
+    0.03637383000000227,
+    0.035851205999961167,
+    0.037398869000014656,
+    0.03484766600001876,
+    0.03697070399999802,
+    0.03492429099998162,
+    0.034387793000007605,
+    0.03584253899998657,
+    0.03655787100001362,
+    0.03604028899997047,
+    0.03590274700002283,
+    0.03616724699998031,
+    0.03563616400003866,
+    0.03638411899999028,
+    2.125744908999991
+  ],
+  "finish": "tool_calls",
+  "usage": {
+    "prompt_tokens": 311,
+    "completion_tokens": 95,
+    "total_tokens": 406,
+    "prompt_tokens_details": {
+      "cached_tokens": 0,
+      "cache_write_tokens": 311
+    }
+  },
+  "output": "To find train schedules from Madrid to Valencia on December 4, 2026, I will use the lookup tool with the specified origin, destination, and date.",
+  "tool_deltas": [
+    {
+      "index": 0,
+      "id": "call_af9d282733d2b8227912efccd070365b",
+      "type": "function",
+      "function": {
+        "name": "lookup_train",
+        "arguments": "{\"origin\":\"Madrid\",\"destination\":\"Valencia\",\"date\":\"2026-12-04\"}"
+      }
+    }
+  ],
+  "events": [
+    [
+      1.4877173169999764,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705023,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "role": "assistant"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      1.523750941000003,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705023,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "To"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      1.5572224449999794,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705023,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " find"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      1.5937930679999681,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705023,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " train"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      1.630013899000005,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705023,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " schedules"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      1.6661184390000017,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705023,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " from"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      1.7033919329999776,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705024,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " Madrid"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      1.7383619749999752,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705024,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " to"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      1.773623640999972,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705024,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " Valencia"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      1.809262971999999,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705024,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " on"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      1.8457291349999991,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705024,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " December"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      1.9192685419999975,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705024,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " 4"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      1.954887374000009,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705024,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": ","
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      2.0239804169999616,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705024,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " 2"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      2.0591451660000075,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705024,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "0"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      2.0950674970000023,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705024,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "2"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      2.130389703999981,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705024,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "6"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      2.167850613999974,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705024,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": ","
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      2.204771026000003,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705024,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " I"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      2.240758523000011,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705024,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " will"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      2.277132353000013,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705024,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " use"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      2.3129835589999743,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705024,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " the"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      2.350382427999989,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705024,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " lookup"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      2.3852300940000077,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705024,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " tool"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      2.4222007980000058,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705024,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " with"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      2.4571250889999874,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705024,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " the"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      2.491512881999995,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705024,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " specified"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      2.5273554209999816,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705024,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " origin"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      2.563913291999995,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705024,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": ","
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      2.5999535809999657,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705024,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " destination"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      2.6358563279999885,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705024,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": ","
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      2.672023574999969,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705025,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " and"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      2.7076597390000074,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705025,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " date"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      2.7440438579999977,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705025,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "."
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      4.869788766999989,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705027,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "tool_calls": [
+                {
+                  "index": 0,
+                  "id": "call_af9d282733d2b8227912efccd070365b",
+                  "type": "function",
+                  "function": {
+                    "name": "lookup_train",
+                    "arguments": "{\"origin\":\"Madrid\",\"destination\":\"Valencia\",\"date\":\"2026-12-04\"}"
+                  }
+                }
+              ]
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      4.8703888069999834,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705027,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {},
+            "finish_reason": "tool_calls"
+          }
+        ]
+      }
+    ],
+    [
+      4.870485139999971,
+      {
+        "id": "chatcmpl-d70d437d05b6b0a9142ce60b",
+        "object": "chat.completion.chunk",
+        "created": 1795705027,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [],
+        "usage": {
+          "prompt_tokens": 311,
+          "completion_tokens": 95,
+          "total_tokens": 406,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "cache_write_tokens": 311
+          }
+        }
+      }
+    ]
+  ],
+  "name": "tool_call",
+  "mode": "resident",
+  "request": {
+    "model": "qwen3.8-flash-next-chat",
+    "temperature": 0,
+    "seed": 4931,
+    "stream": true,
+    "stream_options": {
+      "include_usage": true
+    },
+    "messages": [
+      {
+        "role": "user",
+        "content": "Use the train lookup tool to find trains from Madrid to Valencia on 2026-12-04."
+      }
+    ],
+    "max_tokens": 96,
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "lookup_train",
+          "description": "Search departures between two rail stations.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "origin": {
+                "type": "string"
+              },
+              "destination": {
+                "type": "string"
+              },
+              "date": {
+                "type": "string",
+                "description": "YYYY-MM-DD"
+              }
+            },
+            "required": [
+              "origin",
+              "destination",
+              "date"
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "log_offset": 5179,
+  "before": {
+    "internal_read_B": 48864309248,
+    "internal_write_B": 318513152,
+    "rchar": 44819040876,
+    "wchar": 198590,
+    "syscr": 75001,
+    "syscw": 239,
+    "read_bytes": 46190366720,
+    "write_bytes": 4128768,
+    "cancelled_write_bytes": 0,
+    "VmHWM_kB": 172256,
+    "VmRSS_kB": 172256,
+    "VmSwap_kB": 0
+  },
+  "after": {
+    "internal_read_B": 48951193600,
+    "internal_write_B": 318947328,
+    "rchar": 44820958024,
+    "wchar": 199548,
+    "syscr": 80994,
+    "syscw": 266,
+    "read_bytes": 46277251072,
+    "write_bytes": 4128768,
+    "cancelled_write_bytes": 0,
+    "VmHWM_kB": 176608,
+    "VmRSS_kB": 176608,
+    "VmSwap_kB": 0
+  }
+}

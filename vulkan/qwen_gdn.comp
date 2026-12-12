@@ -1,0 +1,213 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+/* Qwen3.8-Flash-Next GDN utility kernels (conv_stream, gdn_prep, gdn_scan fallback, gdn_out):
+ * - mode 0: conv_stream with K=4 register-resident history (eliminates per-token global state writes).
+ * - mode 1: gdn_prep with subgroupAdd (1 barrier instead of 7).
+ * - mode 2: gdn_scan fallback with subgroupAdd.
+ * - mode 3: gdn_out with subgroupAdd (1 barrier instead of 7). */
+layout(local_size_x = 128) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t x, state, a, b, out_data, snap, snap2;
+    uint mode, tokens, hk, hv, dim, kernel, snap_tok, snap2_tok;
+    float eps;
+} pc;
+
+shared vec2 ssum[4];
+
+vec2 reduce_sum(vec2 v) {
+    vec2 r = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) ssum[gl_SubgroupID] = r;
+    barrier();
+    vec2 tot = ssum[0] + ssum[1] + ssum[2] + ssum[3];
+    barrier();
+    return tot;
+}
+
+float sigmoid(float v) { return 1.0 / (1.0 + exp(-v)); }
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    if (pc.mode == 0u) {
+        uint c = gl_GlobalInvocationID.x, C = pc.dim, K = pc.kernel;
+        if (c >= C) return;
+        F x = F(pc.x), h = F(pc.state), w = F(pc.a);
+        if (K == 4u) {
+            float w0 = w.v[c * 4u + 0u];
+            float w1 = w.v[c * 4u + 1u];
+            float w2 = w.v[c * 4u + 2u];
+            float w3 = w.v[c * 4u + 3u];
+            float h0 = h.v[0u * C + c];
+            float h1 = h.v[1u * C + c];
+            float h2 = h.v[2u * C + c];
+            bool do_silu = pc.hk != 0u;
+            if (pc.snap == 0ul && pc.snap2 == 0ul) {
+                uint64_t xp = pc.x + uint64_t(c) * 4ul;
+                uint64_t xstep = uint64_t(C) * 4ul;
+                if (do_silu) {
+                    for (uint t = 0u; t < pc.tokens; t++) {
+                        F xr = F(xp);
+                        float raw = xr.v[0];
+                        float acc = fma(w3, raw, fma(w2, h2, fma(w1, h1, w0 * h0)));
+                        h0 = h1; h1 = h2; h2 = raw;
+                        xr.v[0] = acc * sigmoid(acc);
+                        xp += xstep;
+                    }
+                } else {
+                    for (uint t = 0u; t < pc.tokens; t++) {
+                        F xr = F(xp);
+                        float raw = xr.v[0];
+                        float acc = fma(w3, raw, fma(w2, h2, fma(w1, h1, w0 * h0)));
+                        h0 = h1; h1 = h2; h2 = raw;
+                        xr.v[0] = acc;
+                        xp += xstep;
+                    }
+                }
+            } else {
+                for (uint t = 0u; t < pc.tokens; t++) {
+                    uint idx = t * C + c;
+                    float raw = x.v[idx];
+                    float acc = w0 * h0 + w1 * h1 + w2 * h2 + w3 * raw;
+                    h0 = h1; h1 = h2; h2 = raw;
+                    x.v[idx] = do_silu ? (acc * sigmoid(acc)) : acc;
+                    if (pc.snap != 0ul && t == pc.snap_tok) {
+                        F sn = F(pc.snap);
+                        sn.v[0u * C + c] = h0; sn.v[1u * C + c] = h1; sn.v[2u * C + c] = h2;
+                    }
+                    if (pc.snap2 != 0ul && t == pc.snap2_tok) {
+                        F sn = F(pc.snap2);
+                        sn.v[0u * C + c] = h0; sn.v[1u * C + c] = h1; sn.v[2u * C + c] = h2;
+                    }
+                }
+            }
+            h.v[0u * C + c] = h0; h.v[1u * C + c] = h1; h.v[2u * C + c] = h2;
+        } else {
+            for (uint t = 0u; t < pc.tokens; t++) {
+                float raw = x.v[t * C + c], acc = w.v[c * K + K - 1u] * raw;
+                for (uint k = 0u; k + 1u < K; k++) acc += w.v[c * K + k] * h.v[k * C + c];
+                for (uint k = 0u; k + 2u < K; k++) h.v[k * C + c] = h.v[(k + 1u) * C + c];
+                h.v[(K - 2u) * C + c] = raw;
+                x.v[t * C + c] = pc.hk != 0u ? acc * sigmoid(acc) : acc;
+                if (pc.snap != 0ul && t == pc.snap_tok)
+                    for (uint k = 0u; k + 1u < K; k++) F(pc.snap).v[k * C + c] = h.v[k * C + c];
+                if (pc.snap2 != 0ul && t == pc.snap2_tok)
+                    for (uint k = 0u; k + 1u < K; k++) F(pc.snap2).v[k * C + c] = h.v[k * C + c];
+            }
+        }
+    } else if (pc.mode == 1u) {
+        uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y, D = pc.dim, kd = pc.hk * D, C = (2u * pc.hk + pc.hv) * D;
+        F x = F(pc.x);
+        if (h < pc.hk) {
+            if (D == 128u) {
+                uint qidx = t * C + h * 128u + lane;
+                uint kidx = t * C + kd + h * 128u + lane;
+                float qv = x.v[qidx], kv = x.v[kidx];
+                vec2 ss = reduce_sum(vec2(qv * qv, kv * kv));
+                vec2 scale = inversesqrt(ss + vec2(1e-6));
+                scale.x *= inversesqrt(128.0);
+                x.v[qidx] = qv * scale.x;
+                x.v[kidx] = kv * scale.y;
+            } else {
+                vec2 ss = vec2(0.0);
+                for (uint i = lane; i < D; i += 128u) {
+                    vec2 qk = vec2(x.v[t * C + h * D + i], x.v[t * C + kd + h * D + i]);
+                    ss += qk * qk;
+                }
+                ss = reduce_sum(ss);
+                vec2 scale = inversesqrt(ss + vec2(1e-6));
+                scale.x *= inversesqrt(float(D));
+                for (uint i = lane; i < D; i += 128u) {
+                    x.v[t * C + h * D + i] *= scale.x;
+                    x.v[t * C + kd + h * D + i] *= scale.y;
+                }
+            }
+        }
+        if (h < pc.hv && lane == 0u) {
+            float v = F(pc.a).v[t * pc.hv + h] + F(pc.out_data).v[h];
+            float sp = v > 20.0 ? v : log(1.0 + exp(v));
+            F(pc.a).v[t * pc.hv + h] = exp(F(pc.state).v[h] * sp);
+            F(pc.b).v[t * pc.hv + h] = sigmoid(F(pc.b).v[t * pc.hv + h]);
+        }
+    } else if (pc.mode == 2u) {
+        uint dv = gl_WorkGroupID.x, h = gl_WorkGroupID.y, D = pc.dim, kd = pc.hk * D, C = (2u * pc.hk + pc.hv) * D;
+        uint kh = h % pc.hk;
+        F S = F(pc.state + uint64_t(h * D + dv) * D * 4ul), x = F(pc.x);
+        for (uint t = 0u; t < pc.tokens; t++) {
+            float decay = F(pc.a).v[t * pc.hv + h], u = 0.0;
+            for (uint k = lane; k < D; k += 128u) {
+                float sv = S.v[k] * decay;
+                S.v[k] = sv;
+                u += sv * x.v[t * C + kd + kh * D + k];
+            }
+            u = reduce_sum(vec2(u, 0.0)).x;
+            float delta = (x.v[t * C + 2u * kd + h * D + dv] - u) * F(pc.b).v[t * pc.hv + h], acc = 0.0;
+            for (uint k = lane; k < D; k += 128u) {
+                float sv = S.v[k] + delta * x.v[t * C + kd + kh * D + k];
+                S.v[k] = sv;
+                acc += sv * x.v[t * C + kh * D + k];
+                if (pc.snap != 0ul && t == pc.snap_tok) F(pc.snap).v[(h * D + dv) * D + k] = sv;
+                if (pc.snap2 != 0ul && t == pc.snap2_tok) F(pc.snap2).v[(h * D + dv) * D + k] = sv;
+            }
+            acc = reduce_sum(vec2(acc, 0.0)).x;
+            if (lane == 0u) F(pc.out_data).v[(t * pc.hv + h) * D + dv] = acc;
+        }
+    } else if (pc.mode == 5u) {
+        /* Fast zero-barrier subgroup-per-head D=128 gdn_prep: 4 heads/WG,
+         * 128-bit coalesced vec4 Q/K L2 norm, zero workgroup barriers. */
+        uint h = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+        uint t = gl_WorkGroupID.y;
+        uint sl = gl_SubgroupInvocationID;
+        uint kd = pc.hk * 128u;
+        uint C = (2u * pc.hk + pc.hv) * 128u;
+        if (h < pc.hk) {
+            uint64_t tbase = pc.x + uint64_t(t) * uint64_t(C) * 4ul;
+            V4 q4 = V4(tbase + uint64_t(h) * 512ul);
+            V4 k4 = V4(tbase + uint64_t(kd + h * 128u) * 4ul);
+            vec4 qv = q4.v[sl];
+            vec4 kv = k4.v[sl];
+            float sq = subgroupAdd(dot(qv, qv));
+            float sk = subgroupAdd(dot(kv, kv));
+            float qscale = inversesqrt(sq + 1e-6) * inversesqrt(128.0);
+            float kscale = inversesqrt(sk + 1e-6);
+            q4.v[sl] = qv * qscale;
+            k4.v[sl] = kv * kscale;
+        }
+        if (h < pc.hv && sl == 0u) {
+            uint idx = t * pc.hv + h;
+            float v = F(pc.a).v[idx] + F(pc.out_data).v[h];
+            float sp = v > 20.0 ? v : log(1.0 + exp(v));
+            F(pc.a).v[idx] = exp(F(pc.state).v[h] * sp);
+            F(pc.b).v[idx] = sigmoid(F(pc.b).v[idx]);
+        }
+    } else if (pc.mode == 4u) {
+        /* Fast zero-barrier subgroup-per-head D=128 gdn_out: 4 heads/WG,
+         * single vec4 read of x, z, w, zero workgroup barriers. */
+        uint h = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+        uint t = gl_WorkGroupID.y;
+        if (h >= pc.hv) return;
+        uint sl = gl_SubgroupInvocationID;
+        uint64_t off = (uint64_t(t) * uint64_t(pc.hv) + uint64_t(h)) * 512ul;
+        V4 x4 = V4(pc.x + off), z4 = V4(pc.state + off), w4 = V4(pc.a);
+        vec4 xv = x4.v[sl];
+        float ss = subgroupAdd(dot(xv, xv));
+        float inv = inversesqrt(ss * (1.0 / 128.0) + pc.eps);
+        vec4 zv = z4.v[sl];
+        vec4 sz = vec4(sigmoid(zv.x), sigmoid(zv.y), sigmoid(zv.z), sigmoid(zv.w));
+        x4.v[sl] = xv * inv * w4.v[sl] * sz;
+    } else {
+        uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y, D = pc.dim;
+        uint64_t off = (uint64_t(t) * uint64_t(pc.hv) + uint64_t(h)) * uint64_t(D);
+        F x = F(pc.x + off * 4ul), z = F(pc.state + off * 4ul), w = F(pc.a);
+        float ss = 0.0;
+        for (uint i = lane; i < D; i += 128u) { float xv = x.v[i]; ss += xv * xv; }
+        float inv = inversesqrt(reduce_sum(vec2(ss, 0.0)).x / float(D) + pc.eps);
+        for (uint i = lane; i < D; i += 128u) x.v[i] *= inv * w.v[i] * sigmoid(z.v[i]);
+    }
+}

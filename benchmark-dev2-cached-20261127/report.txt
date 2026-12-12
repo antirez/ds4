@@ -1,0 +1,5 @@
+2048: {'stock': [278.91, 28.09], 'cached': [279.64, 28.19]}; changes %: [0.26, 0.36]
+8192: {'stock': [289.05, 27.83], 'cached': [289.48, 27.99]}; changes %: [0.15, 0.57]
+All six paired frontier-logit comparisons byte-identical. This checks prefill output, not exhaustive decode correctness.
+Original memory settings restored; inline submission and receive fast path remain enabled.
+Installed Borealis; 3 alternating runs per arm/context, chunk 1024, 128 teacher-forced decode tokens, X10 corpus.

@@ -1,0 +1,28 @@
+[
+  {
+    "context": 2048,
+    "prefill_median": 279.08,
+    "decode_median": 28.01,
+    "vs_macos_pct": [
+      1.11,
+      10.28
+    ],
+    "vs_prior_installed_driver_pct": [
+      0.96,
+      1.12
+    ]
+  },
+  {
+    "context": 8192,
+    "prefill_median": 288.81,
+    "decode_median": 27.78,
+    "vs_macos_pct": [
+      7.34,
+      4.63
+    ],
+    "vs_prior_installed_driver_pct": [
+      4.57,
+      7.18
+    ]
+  }
+]

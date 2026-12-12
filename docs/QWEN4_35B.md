@@ -20,6 +20,8 @@ For the smaller model with Q4_K routed experts, run
 ./ds4 -m gguf/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf -p 'Explain why the sky is blue.'
 ```
 
+On Linux/Apple Silicon the same files run with the Vulkan backend; see the [Vulkan guide](VULKAN_PORT.md) for `make vulkan`.
+
 For the unquantized model with BF16 routed experts, run
 
 ```sh
@@ -39,7 +41,7 @@ If you already have a three-part BF16 GGUF with the n-gram table in the last sha
 
 Start `./ds4` with either file and type `/read image.png` at the prompt.
 You can also use `view_image` in `ds4-agent` or send an image to
-[`ds4-server`](SERVER.md#images). On Metal, CUDA and ROCm the encoder
+[`ds4-server`](SERVER.md#images). On Metal, CUDA, ROCm and Vulkan the encoder
 loads at startup, even when streaming experts from the SSD on Metal.
 If you supply `--vision FILE`, DwarfStar uses that encoder instead.
 

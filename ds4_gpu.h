@@ -69,6 +69,14 @@ void ds4_gpu_set_model_untracked_default(int on);
 int ds4_gpu_weight_residency(ds4_gpu_tensor *const *tensors, uint32_t n);
 #endif
 
+#if defined(DS4_VULKAN_BUILD)
+/* Host-visible Vulkan memory for the synthetic Qwen kernel-test arena. The
+ * returned pointer is coherent with GPU reads/writes; pass it to
+ * ds4_gpu_set_model_map(). */
+void *ds4_gpu_model_map_alloc(uint64_t bytes);
+void ds4_gpu_model_map_free(void *map);
+#endif
+
 ds4_gpu_tensor *ds4_gpu_tensor_alloc(uint64_t bytes);
 ds4_gpu_tensor *ds4_gpu_tensor_alloc_managed(uint64_t bytes);
 ds4_gpu_tensor *ds4_gpu_tensor_view(const ds4_gpu_tensor *base, uint64_t offset, uint64_t bytes);
