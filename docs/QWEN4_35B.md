@@ -33,6 +33,22 @@ both files, use `-m` as shown above to select one. Add `--mtp` to the
 
 Add context buffers and runtime allocations to the mapped weights when sizing memory. The default disk mode lets the OS cache frequently used n-gram rows. `--ngrams-in-ram` allocates an extra 38.15 GiB and reads it before serving the first prompt.
 
+### Discrete CUDA GPUs
+
+On a discrete CUDA card with limited VRAM, try caching the decode weights and
+staging selected Q4 experts into VRAM for single-token decode.
+
+```sh
+DS4_CUDA_QWEN4_RESIDENT_WEIGHTS=1 DS4_CUDA_QWEN4_STAGE_EXPERTS=1 \
+  ./ds4 --cuda -m gguf/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf \
+  --ctx 8192 --prefill-chunk 512
+```
+
+The cache prioritizes the output head and non-routed weights. Size the context
+and prefill chunk at startup so the runtime can reserve room for those buffers.
+The remaining weights are read from system RAM over PCIe. The n-grams keep
+their default disk placement.
+
 If you already have a three-part BF16 GGUF with the n-gram table in the last shard, keep the shards together and pass `-m` the `00001-of-00003.gguf` file. The server advertises `qwen4-35b-a3b`, `qwen4-35b-a3b-chat` and `qwen4-35b-a3b-reasoner`.
 
 ## Images

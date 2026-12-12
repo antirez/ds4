@@ -447,6 +447,9 @@ struct cuda_model_arena {
     uint64_t used;
 };
 
+static constexpr uint64_t CUDA_QWEN4_EXPERT_STAGE_BYTES = 16ull << 20;
+static uint4 *g_qwen4_expert_stage;
+
 struct cuda_q8_f16_range {
     const void *host_base;
     uint64_t offset;
@@ -2699,6 +2702,10 @@ static int cuda_model_copy_chunked(const void *model_map, uint64_t model_size, u
 }
 
 static void cuda_model_range_release_all(void) {
+    if (g_qwen4_expert_stage) {
+        (void)cudaFree(g_qwen4_expert_stage);
+        g_qwen4_expert_stage = NULL;
+    }
     for (const cuda_model_range &r : g_model_ranges) {
         if (r.host_registered && r.registered_base) {
             (void)cudaHostUnregister(r.registered_base);
@@ -5325,6 +5332,69 @@ extern "C" int ds4_gpu_cache_model_range(const void *model_map, uint64_t model_s
     if (cuda_span_fully_replaced(model_map, offset, bytes)) return 1;
     if (!cuda_model_range_ptr(model_map, offset, bytes, label ? label : "model_tensor")) return 0;
     return cuda_model_range_is_cached(model_map, offset, bytes);
+}
+
+extern "C" void ds4_gpu_cache_resident_ranges(const void *model_map,
+                                               const uint64_t *offsets,
+                                               const uint64_t *sizes,
+                                               uint32_t count,
+                                               uint32_t priority_count,
+                                               uint64_t reserve) {
+    /* Keep the registered host mapping as the fallback for every weight. */
+    if (model_map != g_model_host_base || !g_model_registered || g_n_gpus != 1) return;
+    int device = 0, integrated = 0;
+    size_t free_bytes = 0, total_bytes = 0;
+    if (cudaGetDevice(&device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device) != cudaSuccess ||
+        integrated || cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess ||
+        reserve >= free_bytes) return;
+
+    const uint64_t budget = std::min<uint64_t>(free_bytes - reserve, cuda_model_cache_limit_bytes());
+    std::vector<uint32_t> selected;
+    uint64_t arena_bytes = 0, payload_bytes = 0, priority_bytes = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        const uint64_t off = offsets[i], bytes = sizes[i];
+        if (off > g_model_registered_size || bytes > g_model_registered_size - off) return;
+        const uint64_t start = (arena_bytes + 255u) & ~UINT64_C(255);
+        if (bytes == 0 || start > budget || bytes > budget - start) continue;
+        selected.push_back(i);
+        arena_bytes = start + bytes;
+        payload_bytes += bytes;
+        if (i < priority_count) priority_bytes += bytes;
+    }
+    if (selected.empty()) return;
+
+    char *arena = NULL;
+    if (!cuda_ok(cudaMalloc((void **)&arena, arena_bytes), "resident weight cache allocation")) return;
+    uint64_t used = 0;
+    for (uint32_t i : selected) {
+        used = (used + 255u) & ~UINT64_C(255);
+        if (!cuda_ok(cudaMemcpy(arena + used, (const char *)model_map + offsets[i],
+                                 sizes[i], cudaMemcpyHostToDevice), "resident weight cache copy")) {
+            (void)cudaFree(arena);
+            return;
+        }
+        used += sizes[i];
+    }
+
+    /* Publish pointers only after all copies completed successfully. */
+    g_model_arenas.push_back({arena, arena_bytes, arena_bytes});
+    used = 0;
+    for (uint32_t i : selected) {
+        used = (used + 255u) & ~UINT64_C(255);
+        g_model_range_by_offset[offsets[i]] = g_model_ranges.size();
+        g_model_ranges.push_back({model_map, offsets[i], sizes[i], arena + used,
+                                  NULL, NULL, 0, 0, 1, 0});
+        used += sizes[i];
+    }
+    g_model_range_bytes += payload_bytes;
+    fprintf(stderr, "ds4: CUDA cached %.2f GiB of Qwen4 weights in VRAM (%.2f GiB non-routed)\n",
+            payload_bytes / 1073741824.0, priority_bytes / 1073741824.0);
+    if (getenv("DS4_CUDA_QWEN4_STAGE_EXPERTS") &&
+        cuda_ok(cudaMalloc((void **)&g_qwen4_expert_stage, CUDA_QWEN4_EXPERT_STAGE_BYTES),
+                "Qwen4 expert staging allocation")) {
+        fprintf(stderr, "ds4: CUDA stages Q4 experts selected for single-token decode\n");
+    }
 }
 
 extern "C" int ds4_gpu_cache_q8_f16_range(const void *model_map, uint64_t model_size, uint64_t offset, uint64_t bytes, uint64_t in_dim, uint64_t out_dim, const char *label) {

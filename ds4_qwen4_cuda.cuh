@@ -571,7 +571,7 @@ template<unsigned TYPE, bool DOWN, bool BF16_SHARED = false>
 __global__ void moe_mv(float *out, const float *x, const int *selected,
         const char *w0, const char *w1, const char *sh0, const char *sh1,
         unsigned shared_type, unsigned NE, unsigned NS, unsigned K, unsigned M,
-        uint64_t rb, uint64_t srb) {
+        uint64_t rb, uint64_t srb, bool staged) {
     if (BF16_SHARED) shared_type = 30;
     const unsigned row = blockIdx.x * 4 + threadIdx.x / 32, slot = blockIdx.y, t = blockIdx.z;
     __shared__ uint64_t grid_table[TYPE == 16 ? 256 : 1];
@@ -600,7 +600,8 @@ __global__ void moe_mv(float *out, const float *x, const int *selected,
     } else {
         const int e = selected[(uint64_t)t * NS + slot];
         if (e >= 0 && (unsigned)e < NE) {
-            const uint64_t off = ((uint64_t)e * M + row) * rb;
+            const unsigned expert = TYPE == 12 && staged ? slot : (unsigned)e;
+            const uint64_t off = ((uint64_t)expert * M + row) * rb;
             if ((TYPE == 16 || TYPE == 10 || TYPE == 12 || TYPE == 39) && !((uintptr_t)xt&15)) {
                 for (unsigned i = (threadIdx.x&31)*4; i < K; i += 128) {
                     const float4 xv = *(const float4 *)(xt+i);
@@ -621,14 +622,52 @@ __global__ void moe_mv(float *out, const float *x, const int *selected,
     if (!(threadIdx.x & 31)) out[pair * M + row] = DOWN ? a : silu(a) * b;
 }
 
+__global__ void q4_stage_experts(uint4 *dst0, uint4 *dst1, const uint4 *src0,
+        const uint4 *src1, const int *selected, unsigned experts, uint64_t words) {
+    const unsigned slot = blockIdx.y;
+    const int expert = selected[slot];
+    if (expert < 0 || (unsigned)expert >= experts) return;
+    const uint64_t first = (uint64_t)blockIdx.x * blockDim.x * 4 + threadIdx.x;
+    const uint64_t src = (uint64_t)expert * words;
+    const uint64_t dst = (uint64_t)slot * words;
+#pragma unroll
+    for (unsigned i = 0; i < 4; i++) {
+        const uint64_t word = first + i * blockDim.x;
+        if (word < words) {
+            dst0[dst + word] = src0[src + word];
+            if (dst1) dst1[dst + word] = src1[src + word];
+        }
+    }
+}
+
+static bool qwen_weight_in_host_mapping(const char *weight) {
+    const uintptr_t base = (uintptr_t)g_model_device_base;
+    const uintptr_t ptr = (uintptr_t)weight;
+    return base != 0 && ptr >= base && ptr - base < g_model_registered_size;
+}
+
 static int moe_mv_dispatch(float *out, const float *x, const int *sel,
         const char *w0, const char *w1, const char *s0, const char *s1,
         unsigned type, unsigned st, unsigned NE, unsigned T, unsigned NS, unsigned K, unsigned M, bool down) {
     const uint64_t rb = expert_row_bytes(type, K), srb = row_bytes(st, K);
+    const uint64_t slot_bytes = rb * M;
+    const bool staged = g_qwen4_expert_stage && type == 12 && T == 1 &&
+        slot_bytes % sizeof(uint4) == 0 &&
+        slot_bytes * NS * (down ? 1u : 2u) <= CUDA_QWEN4_EXPERT_STAGE_BYTES &&
+        (qwen_weight_in_host_mapping(w0) || (!down && qwen_weight_in_host_mapping(w1)));
+    if (staged) {
+        const uint64_t words = slot_bytes / sizeof(uint4);
+        uint4 *stage1 = down ? NULL : g_qwen4_expert_stage + words * NS;
+        q4_stage_experts<<<dim3((words + 1023u) / 1024u, NS), 256, 0, cuda_decode_stream()>>>(
+            g_qwen4_expert_stage, stage1, (const uint4 *)w0, (const uint4 *)w1, sel, NE, words);
+        if (!launched()) return 0;
+        w0 = (const char *)g_qwen4_expert_stage;
+        w1 = (const char *)stage1;
+    }
     const dim3 grid((M + 3) / 4, NS + (st != UINT_MAX), T);
 #define QWEN_MOE_CALL(TYPE, BF16) \
-    if (down) moe_mv<TYPE, true, BF16><<<grid,128,0,cuda_decode_stream()>>>(out,x,sel,w0,w1,s0,s1,st,NE,NS,K,M,rb,srb); \
-    else moe_mv<TYPE, false, BF16><<<grid,128,0,cuda_decode_stream()>>>(out,x,sel,w0,w1,s0,s1,st,NE,NS,K,M,rb,srb)
+    if (down) moe_mv<TYPE, true, BF16><<<grid,128,0,cuda_decode_stream()>>>(out,x,sel,w0,w1,s0,s1,st,NE,NS,K,M,rb,srb,staged); \
+    else moe_mv<TYPE, false, BF16><<<grid,128,0,cuda_decode_stream()>>>(out,x,sel,w0,w1,s0,s1,st,NE,NS,K,M,rb,srb,staged)
 #define QWEN_MOE(TYPE) case TYPE: QWEN_MOE_CALL(TYPE, false); break
     switch (type) {
     QWEN_MOE(0); QWEN_MOE(1); QWEN_MOE(2); QWEN_MOE(8); QWEN_MOE(10);
