@@ -21,6 +21,7 @@ layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer H { float16_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16 { uint16_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer H4 { f16vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U32V2 { uvec2 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer U16V4 { u16vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer B { uint8_t v[]; };
 
@@ -41,9 +42,9 @@ float read_ssum(uint slot) {
 
 float sigmoid(float v) { return 1.0 / (1.0 + exp(-v)); }
 
-vec4 bf16x4(u16vec4 b) {
-    return vec4(uintBitsToFloat(uint(b.x) << 16u), uintBitsToFloat(uint(b.y) << 16u),
-                uintBitsToFloat(uint(b.z) << 16u), uintBitsToFloat(uint(b.w) << 16u));
+vec4 bf16x4_u2(uvec2 q) {
+    return vec4(uintBitsToFloat(q.x << 16u), uintBitsToFloat(q.x & 0xffff0000u),
+                uintBitsToFloat(q.y << 16u), uintBitsToFloat(q.y & 0xffff0000u));
 }
 
 float weight_elem(uint row, uint i) {
@@ -160,7 +161,7 @@ void main() {
             uint bc4 = base_col >> 2u;
             for (uint j = 0u; j < ninj; j++) {
                 uint64_t wp = pc.w_inject + uint64_t(j) * uint64_t(pc.row_bytes);
-                vec4 wv = (wtype == 1u) ? vec4(H4(wp).v[bc4 + idx]) : bf16x4(U16V4(wp).v[bc4 + idx]);
+                vec4 wv = (wtype == 1u) ? vec4(H4(wp).v[bc4 + idx]) : bf16x4_u2(U32V2(wp).v[bc4 + idx]);
                 acc[j] = dot(wv, v);
             }
         }
@@ -174,7 +175,7 @@ void main() {
             x4.v[i] = v;
             for (uint j = 0u; j < ninj; j++) {
                 uint64_t wp = pc.w_inject + uint64_t(j) * uint64_t(pc.row_bytes);
-                vec4 wv = (wtype == 1u) ? vec4(H4(wp).v[bc4 + i]) : bf16x4(U16V4(wp).v[bc4 + i]);
+                vec4 wv = (wtype == 1u) ? vec4(H4(wp).v[bc4 + i]) : bf16x4_u2(U32V2(wp).v[bc4 + i]);
                 acc[j] += dot(wv, v);
             }
         }

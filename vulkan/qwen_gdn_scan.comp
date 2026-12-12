@@ -247,6 +247,53 @@ void main() {
 
     uint xbase = 0u;
     uint ab_idx = h;
+    if (HAS_SNAP == 0u && pc.tokens > 0u) {
+        /* Software-pipelined 4-step prefill scan (100% bit-exact):
+         * preloads token t+1 inputs before running GDN_STEP_R4 on token t so
+         * DRAM/L2 loads overlap with the 8 subgroupAdd reductions. */
+        float g_cur = ar.v[ab_idx];
+        float b_cur = br.v[ab_idx];
+        vec4 k_cur = xr.v[xbase + k_idx];
+        vec4 v_cur = xr.v[xbase + v_idx];
+        vec4 q_cur = xr.v[xbase + q_idx];
+        ab_idx += pc.hv;
+        xbase += x_step;
+        uint t = 0u;
+        for (; t + 4u < pc.tokens; t += 4u) {
+            float g_n = ar.v[ab_idx]; float b_n = br.v[ab_idx];
+            vec4 k_n = xr.v[xbase + k_idx]; vec4 v_n = xr.v[xbase + v_idx]; vec4 q_n = xr.v[xbase + q_idx];
+            ab_idx += pc.hv; xbase += x_step;
+            GDN_STEP_R4(g_cur, b_cur, k_cur, v_cur, q_cur, outr, o_idx); o_idx += o_step;
+
+            g_cur = ar.v[ab_idx]; b_cur = br.v[ab_idx];
+            k_cur = xr.v[xbase + k_idx]; v_cur = xr.v[xbase + v_idx]; q_cur = xr.v[xbase + q_idx];
+            ab_idx += pc.hv; xbase += x_step;
+            GDN_STEP_R4(g_n, b_n, k_n, v_n, q_n, outr, o_idx); o_idx += o_step;
+
+            g_n = ar.v[ab_idx]; b_n = br.v[ab_idx];
+            k_n = xr.v[xbase + k_idx]; v_n = xr.v[xbase + v_idx]; q_n = xr.v[xbase + q_idx];
+            ab_idx += pc.hv; xbase += x_step;
+            GDN_STEP_R4(g_cur, b_cur, k_cur, v_cur, q_cur, outr, o_idx); o_idx += o_step;
+
+            g_cur = ar.v[ab_idx]; b_cur = br.v[ab_idx];
+            k_cur = xr.v[xbase + k_idx]; v_cur = xr.v[xbase + v_idx]; q_cur = xr.v[xbase + q_idx];
+            ab_idx += pc.hv; xbase += x_step;
+            GDN_STEP_R4(g_n, b_n, k_n, v_n, q_n, outr, o_idx); o_idx += o_step;
+        }
+        for (; t + 1u < pc.tokens; t++) {
+            float g_n = ar.v[ab_idx]; float b_n = br.v[ab_idx];
+            vec4 k_n = xr.v[xbase + k_idx]; vec4 v_n = xr.v[xbase + v_idx]; vec4 q_n = xr.v[xbase + q_idx];
+            ab_idx += pc.hv; xbase += x_step;
+            GDN_STEP_R4(g_cur, b_cur, k_cur, v_cur, q_cur, outr, o_idx); o_idx += o_step;
+            g_cur = g_n; b_cur = b_n; k_cur = k_n; v_cur = v_n; q_cur = q_n;
+        }
+        GDN_STEP_R4(g_cur, b_cur, k_cur, v_cur, q_cur, outr, o_idx);
+        sr.v[s_idx + 0u]  = s0;
+        sr.v[s_idx + 32u] = s1;
+        sr.v[s_idx + 64u] = s2;
+        sr.v[s_idx + 96u] = s3;
+        return;
+    }
     for (uint t = 0u; t < pc.tokens; t++) {
         float g = ar.v[ab_idx];
         float beta = br.v[ab_idx];

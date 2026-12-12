@@ -403,6 +403,173 @@ void main() {
     uint64_t x3 = pc.x + 3ul * xstride;
     uint64_t x4 = pc.x + 4ul * xstride;
 
+    if (WEIGHT_TYPE == 30u && COOP == 0u && NR_SG == 4u) {
+        /* High-reuse 4-row/SG (16 rows/WG, 32 lanes/row) BF16 multi-token path. */
+        uint r0 = (gl_WorkGroupID.x + gl_WorkGroupID.y * 65535u) * 16u + sg * 4u;
+        if (r0 >= pc.rows) return;
+        uint n4 = pc.cols >> 2u;
+        uint n8 = pc.cols >> 3u;
+        uint64_t wr0 = pc.w + uint64_t(r0) * uint64_t(pc.row_bytes);
+        uint64_t wr1 = pc.w + uint64_t(min(r0 + 1u, pc.rows - 1u)) * uint64_t(pc.row_bytes);
+        uint64_t wr2 = pc.w + uint64_t(min(r0 + 2u, pc.rows - 1u)) * uint64_t(pc.row_bytes);
+        uint64_t wr3 = pc.w + uint64_t(min(r0 + 3u, pc.rows - 1u)) * uint64_t(pc.row_bytes);
+        V4Ref r0x = V4Ref(x0), r1x = V4Ref(x1), r2x = V4Ref(x2), r3x = V4Ref(x3), r4x = V4Ref(x4);
+        vec4 a0 = vec4(0.0), a1 = vec4(0.0), a2 = vec4(0.0), a3 = vec4(0.0), a4 = vec4(0.0);
+        if ((((pc.w | uint64_t(pc.row_bytes)) & 15ul) == 0ul)) {
+            uint64_t wp0 = wr0 + uint64_t(lane) * 16ul;
+            uint64_t wp1 = wr1 + uint64_t(lane) * 16ul;
+            uint64_t wp2 = wr2 + uint64_t(lane) * 16ul;
+            uint64_t wp3 = wr3 + uint64_t(lane) * 16ul;
+            for (uint i = lane; i < n8; i += 32u) {
+                uint i2 = i * 2u;
+                uvec4 q0 = U32V4Ref(wp0).v[0]; wp0 += 512ul;
+                uvec4 q1 = U32V4Ref(wp1).v[0]; wp1 += 512ul;
+                uvec4 q2 = U32V4Ref(wp2).v[0]; wp2 += 512ul;
+                uvec4 q3 = U32V4Ref(wp3).v[0]; wp3 += 512ul;
+                {
+                    vec4 x0a = r0x.v[i2], x1a = r1x.v[i2];
+                    vec4 x2a = (TB >= 3u) ? r2x.v[i2] : vec4(0.0);
+                    vec4 x3a = (TB >= 4u) ? r3x.v[i2] : vec4(0.0);
+                    vec4 x4a = (TB >= 5u) ? r4x.v[i2] : vec4(0.0);
+                    vec4 w;
+                    w = vec4(uintBitsToFloat(q0.x << 16u), uintBitsToFloat(q0.x & 0xffff0000u),
+                             uintBitsToFloat(q0.y << 16u), uintBitsToFloat(q0.y & 0xffff0000u));
+                    a0.x += dot(w, x0a); a1.x += dot(w, x1a);
+                    if (TB >= 3u) a2.x += dot(w, x2a);
+                    if (TB >= 4u) a3.x += dot(w, x3a);
+                    if (TB >= 5u) a4.x += dot(w, x4a);
+                    w = vec4(uintBitsToFloat(q1.x << 16u), uintBitsToFloat(q1.x & 0xffff0000u),
+                             uintBitsToFloat(q1.y << 16u), uintBitsToFloat(q1.y & 0xffff0000u));
+                    a0.y += dot(w, x0a); a1.y += dot(w, x1a);
+                    if (TB >= 3u) a2.y += dot(w, x2a);
+                    if (TB >= 4u) a3.y += dot(w, x3a);
+                    if (TB >= 5u) a4.y += dot(w, x4a);
+                    w = vec4(uintBitsToFloat(q2.x << 16u), uintBitsToFloat(q2.x & 0xffff0000u),
+                             uintBitsToFloat(q2.y << 16u), uintBitsToFloat(q2.y & 0xffff0000u));
+                    a0.z += dot(w, x0a); a1.z += dot(w, x1a);
+                    if (TB >= 3u) a2.z += dot(w, x2a);
+                    if (TB >= 4u) a3.z += dot(w, x3a);
+                    if (TB >= 5u) a4.z += dot(w, x4a);
+                    w = vec4(uintBitsToFloat(q3.x << 16u), uintBitsToFloat(q3.x & 0xffff0000u),
+                             uintBitsToFloat(q3.y << 16u), uintBitsToFloat(q3.y & 0xffff0000u));
+                    a0.w += dot(w, x0a); a1.w += dot(w, x1a);
+                    if (TB >= 3u) a2.w += dot(w, x2a);
+                    if (TB >= 4u) a3.w += dot(w, x3a);
+                    if (TB >= 5u) a4.w += dot(w, x4a);
+                }
+                {
+                    vec4 x0b = r0x.v[i2 + 1u], x1b = r1x.v[i2 + 1u];
+                    vec4 x2b = (TB >= 3u) ? r2x.v[i2 + 1u] : vec4(0.0);
+                    vec4 x3b = (TB >= 4u) ? r3x.v[i2 + 1u] : vec4(0.0);
+                    vec4 x4b = (TB >= 5u) ? r4x.v[i2 + 1u] : vec4(0.0);
+                    vec4 w;
+                    w = vec4(uintBitsToFloat(q0.z << 16u), uintBitsToFloat(q0.z & 0xffff0000u),
+                             uintBitsToFloat(q0.w << 16u), uintBitsToFloat(q0.w & 0xffff0000u));
+                    a0.x += dot(w, x0b); a1.x += dot(w, x1b);
+                    if (TB >= 3u) a2.x += dot(w, x2b);
+                    if (TB >= 4u) a3.x += dot(w, x3b);
+                    if (TB >= 5u) a4.x += dot(w, x4b);
+                    w = vec4(uintBitsToFloat(q1.z << 16u), uintBitsToFloat(q1.z & 0xffff0000u),
+                             uintBitsToFloat(q1.w << 16u), uintBitsToFloat(q1.w & 0xffff0000u));
+                    a0.y += dot(w, x0b); a1.y += dot(w, x1b);
+                    if (TB >= 3u) a2.y += dot(w, x2b);
+                    if (TB >= 4u) a3.y += dot(w, x3b);
+                    if (TB >= 5u) a4.y += dot(w, x4b);
+                    w = vec4(uintBitsToFloat(q2.z << 16u), uintBitsToFloat(q2.z & 0xffff0000u),
+                             uintBitsToFloat(q2.w << 16u), uintBitsToFloat(q2.w & 0xffff0000u));
+                    a0.z += dot(w, x0b); a1.z += dot(w, x1b);
+                    if (TB >= 3u) a2.z += dot(w, x2b);
+                    if (TB >= 4u) a3.z += dot(w, x3b);
+                    if (TB >= 5u) a4.z += dot(w, x4b);
+                    w = vec4(uintBitsToFloat(q3.z << 16u), uintBitsToFloat(q3.z & 0xffff0000u),
+                             uintBitsToFloat(q3.w << 16u), uintBitsToFloat(q3.w & 0xffff0000u));
+                    a0.w += dot(w, x0b); a1.w += dot(w, x1b);
+                    if (TB >= 3u) a2.w += dot(w, x2b);
+                    if (TB >= 4u) a3.w += dot(w, x3b);
+                    if (TB >= 5u) a4.w += dot(w, x4b);
+                }
+            }
+            uint i_tail = n8 * 2u + lane;
+            if (i_tail < n4) {
+                uint64_t wo = uint64_t(i_tail) * 8ul;
+                vec4 x0v = r0x.v[i_tail], x1v = r1x.v[i_tail];
+                vec4 x2v = (TB >= 3u) ? r2x.v[i_tail] : vec4(0.0);
+                vec4 x3v = (TB >= 4u) ? r3x.v[i_tail] : vec4(0.0);
+                vec4 x4v = (TB >= 5u) ? r4x.v[i_tail] : vec4(0.0);
+                uint64_t wr[4] = uint64_t[4](wr0, wr1, wr2, wr3);
+                for (uint r = 0u; r < 4u; r++) {
+                    u16vec4 b4 = U16V4Ref(wr[r] + wo).v[0];
+                    vec4 w = vec4(uintBitsToFloat(uint(b4.x) << 16u), uintBitsToFloat(uint(b4.y) << 16u),
+                                  uintBitsToFloat(uint(b4.z) << 16u), uintBitsToFloat(uint(b4.w) << 16u));
+                    a0[r] += dot(w, x0v); a1[r] += dot(w, x1v);
+                    if (TB >= 3u) a2[r] += dot(w, x2v);
+                    if (TB >= 4u) a3[r] += dot(w, x3v);
+                    if (TB >= 5u) a4[r] += dot(w, x4v);
+                }
+            }
+        } else {
+            uint64_t wr[4] = uint64_t[4](wr0, wr1, wr2, wr3);
+            for (uint i = lane; i < n4; i += 32u) {
+                uint64_t wo = uint64_t(i) * 8ul;
+                vec4 x0v = r0x.v[i], x1v = r1x.v[i];
+                vec4 x2v = (TB >= 3u) ? r2x.v[i] : vec4(0.0);
+                vec4 x3v = (TB >= 4u) ? r3x.v[i] : vec4(0.0);
+                vec4 x4v = (TB >= 5u) ? r4x.v[i] : vec4(0.0);
+                for (uint r = 0u; r < 4u; r++) {
+                    u16vec4 b4 = U16V4Ref(wr[r] + wo).v[0];
+                    vec4 w = vec4(uintBitsToFloat(uint(b4.x) << 16u), uintBitsToFloat(uint(b4.y) << 16u),
+                                  uintBitsToFloat(uint(b4.z) << 16u), uintBitsToFloat(uint(b4.w) << 16u));
+                    a0[r] += dot(w, x0v); a1[r] += dot(w, x1v);
+                    if (TB >= 3u) a2[r] += dot(w, x2v);
+                    if (TB >= 4u) a3[r] += dot(w, x3v);
+                    if (TB >= 5u) a4[r] += dot(w, x4v);
+                }
+            }
+        }
+        uint rem = n4 * 4u + lane;
+        if (rem < pc.cols) {
+            float x0v = F32Ref(x0).v[rem], x1v = F32Ref(x1).v[rem];
+            float x2v = (TB >= 3u) ? F32Ref(x2).v[rem] : 0.0;
+            float x3v = (TB >= 4u) ? F32Ref(x3).v[rem] : 0.0;
+            float x4v = (TB >= 5u) ? F32Ref(x4).v[rem] : 0.0;
+            uint64_t wr[4] = uint64_t[4](wr0, wr1, wr2, wr3);
+            for (uint r = 0u; r < 4u; r++) {
+                float wv = uintBitsToFloat(uint(U16Ref(wr[r]).v[rem]) << 16u);
+                a0[r] += wv * x0v; a1[r] += wv * x1v;
+                if (TB >= 3u) a2[r] += wv * x2v;
+                if (TB >= 4u) a3[r] += wv * x3v;
+                if (TB >= 5u) a4[r] += wv * x4v;
+            }
+        }
+        a0 = subgroupAdd(a0); a1 = subgroupAdd(a1);
+        if (TB >= 3u) a2 = subgroupAdd(a2);
+        if (TB >= 4u) a3 = subgroupAdd(a3);
+        if (TB >= 5u) a4 = subgroupAdd(a4);
+        if (lane == 0u) {
+            uint64_t rstride = uint64_t(pc.rows) * 4ul;
+            uint64_t off0 = uint64_t(r0) * 4ul;
+            if ((r0 + 4u) <= pc.rows && (((pc.y + off0) & 15ul) == 0ul) && ((rstride & 15ul) == 0ul)) {
+                V4Out(pc.y + off0).v[0] = a0;
+                V4Out(pc.y + rstride + off0).v[0] = a1;
+                if (TB >= 3u) V4Out(pc.y + 2ul * rstride + off0).v[0] = a2;
+                if (TB >= 4u) V4Out(pc.y + 3ul * rstride + off0).v[0] = a3;
+                if (TB >= 5u) V4Out(pc.y + 4ul * rstride + off0).v[0] = a4;
+            } else {
+                for (uint r = 0u; r < 4u; r++) {
+                    if ((r0 + r) < pc.rows) {
+                        uint64_t roff = off0 + uint64_t(r) * 4ul;
+                        F32Out(pc.y + roff).v[0] = a0[r];
+                        F32Out(pc.y + rstride + roff).v[0] = a1[r];
+                        if (TB >= 3u) F32Out(pc.y + 2ul * rstride + roff).v[0] = a2[r];
+                        if (TB >= 4u) F32Out(pc.y + 3ul * rstride + roff).v[0] = a3[r];
+                        if (TB >= 5u) F32Out(pc.y + 4ul * rstride + roff).v[0] = a4[r];
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     if (WEIGHT_TYPE == 8u && COOP == 0u && NR_SG == 4u) {
         /* High-reuse 4-row/SG (16 rows/WG, 32 lanes/row) Q8_0 multi-token path.
          * Splits each 32-weight block into two 4-weight halves (qr.v[0] then

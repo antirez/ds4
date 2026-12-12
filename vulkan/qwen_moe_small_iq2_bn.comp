@@ -1,0 +1,210 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#include "qwen_moe_common.glsl"
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4Ref { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U16V4Ref { u16vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U32V4Ref { uvec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer F16V2Ref { f16vec2 v[]; };
+
+/* Small-batch grouped Byte-Neutral IQ2_XXS MoE Gate+Up (256T, 32 rows/WG,
+ * up to 4 tokens per expert tile via pc.work with tile_toks=4):
+ * - Streams each touched expert's weights ONCE for 1..4 tokens in registers.
+ * - Uses identical FP16 weight & activation operands + FP32 accumulation as
+ *   qwen_moe_mm_mid_bn.comp (< 1e-6 parity).
+ * - Shared memory: s_x[4][64] (2,048 B) + s_gh[512] (4,096 B) + s_sm4[16] (128 B)
+ *   + indices (32 B) = 6,304 B (< 8 KiB -> 4 WGs/core). */
+layout(local_size_x = 256) in;
+
+shared f16vec4 s_x[4][64];
+shared u16vec4 s_gh[512];
+shared u16vec4 s_sm4[16];
+shared int s_pairs[4];
+shared int s_out_idx[4];
+
+void main() {
+    uint tid  = gl_LocalInvocationID.x;
+    uint sg   = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint row0 = gl_WorkGroupID.x * 32u;
+    if (row0 >= pc.out_dim) return;
+
+    uint expert = pc.expert;
+    uint start  = gl_WorkGroupID.y * 4u;
+    if (pc.work != 0ul) {
+        uint tile = gl_WorkGroupID.y + gl_WorkGroupID.z * 65535u;
+        if (tile >= uint(I32Ref(pc.work).v[3])) return;
+        expert = uint(I32Ref(pc.work).v[4u + tile * 2u]);
+        start  = uint(I32Ref(pc.work).v[5u + tile * 2u]);
+    }
+    uint count = min(uint(max(I32Ref(pc.counts).v[expert], 0)), pc.list_cap);
+    if (start >= count) return;
+    uint n_tile = min(count - start, 4u);
+
+    U16V4Ref ghr = U16V4Ref(pc.grid + 2176ul);
+    s_gh[tid]        = ghr.v[tid];
+    s_gh[tid + 256u] = ghr.v[tid + 256u];
+    if (tid < 16u) {
+        s_sm4[tid] = u16vec4(uint16_t((tid & 1u) << 15u), uint16_t(((tid >> 1u) & 1u) << 15u),
+                             uint16_t(((tid >> 2u) & 1u) << 15u), uint16_t(((tid >> 3u) & 1u) << 15u));
+    }
+    if (tid < 4u) {
+        int pr = tid < n_tile ? I32Ref(pc.lists).v[expert * pc.list_cap + start + tid] : -1;
+        s_pairs[tid] = pr;
+        if (pr >= 0) {
+            uint pt = uint(pr) / pc.n_slots;
+            uint ps = uint(pr) % pc.n_slots;
+            s_out_idx[tid] = pt < pc.tokens ? int(pt * pc.n_out + ps) : -1;
+        } else {
+            s_out_idx[tid] = -1;
+        }
+    }
+    barrier();
+
+    uint r_in_sg = lane >> 3u;
+    uint k_lane  = lane & 7u;
+    uint row     = row0 + sg * 4u + r_in_sg;
+    uint row_idx = min(row, pc.out_dim - 1u);
+
+    uint nk = pc.in_dim >> 5u;
+    uint nb = pc.in_dim >> 8u;
+
+    uint half_ne = pc.n_expert >> 1u;
+    bool hi = expert >= half_ne;
+    uint e_loc = hi ? (expert - half_ne) : expert;
+    uint64_t base = hi ? pc.up : pc.gate;
+    uint64_t half_rows = uint64_t(half_ne) * uint64_t(pc.out_dim);
+    uint64_t ridx = uint64_t(e_loc) * uint64_t(pc.out_dim) + uint64_t(row_idx);
+    uint64_t qp = base + (ridx * uint64_t(nk) + uint64_t(k_lane)) * 16ul;
+    uint64_t dp = base + half_rows * uint64_t(nk) * 16ul + ridx * uint64_t(nb) * 4ul;
+
+    uint xt = tid >> 6u;
+    uint xi4 = tid & 63u;
+    int my_pr = s_pairs[xt];
+    uint my_t = my_pr >= 0 ? uint(my_pr) / pc.n_slots : 0u;
+    bool tok_ok = (xt < n_tile) && (my_pr >= 0) && (my_t < pc.tokens);
+    uint64_t xp = pc.x + (uint64_t(tok_ok ? my_t : 0u) * uint64_t(pc.in_dim) + uint64_t(xi4) * 4ul) * 4ul;
+
+    float g0 = 0.0, g1 = 0.0, g2 = 0.0, g3 = 0.0;
+    float u0 = 0.0, u1 = 0.0, u2 = 0.0, u3 = 0.0;
+    uint xoff = k_lane * 8u;
+
+    for (uint b = 0u; b < nb; b++) {
+        f16vec4 xload = tok_ok ? f16vec4(V4Ref(xp).v[0]) : f16vec4(0.0);
+        xp += 1024ul;
+        uvec4 q = U32V4Ref(qp).v[0]; qp += 128ul;
+        f16vec2 d_gu = F16V2Ref(dp).v[0]; dp += 4ul;
+
+        if (b > 0u) barrier();
+        s_x[xt][xi4] = xload;
+        barrier();
+
+        float dlg = float(d_gu.x) * fma(float(q.y >> 28u), 0.25, 0.125);
+        float dlu = float(d_gu.y) * fma(float(q.w >> 28u), 0.25, 0.125);
+
+        if (n_tile == 1u) {
+            for (uint j = 0u; j < 4u; j++) {
+                uint xi = xoff + j * 2u;
+                vec4 ha = vec4(s_x[0][xi]), hb = vec4(s_x[0][xi + 1u]);
+                uint gi = ((q.x >> (j * 8u)) & 0xffu) * 2u;
+                uint sg7 = (q.y >> (j * 7u)) & 127u;
+                uint gm = sg7 | ((bitCount(sg7) & 1u) << 7u);
+                vec4 gw0 = vec4(f16vec4(vec4(uint16BitsToFloat16(s_gh[gi]      ^ s_sm4[gm & 15u])) * dlg));
+                vec4 gw1 = vec4(f16vec4(vec4(uint16BitsToFloat16(s_gh[gi + 1u] ^ s_sm4[gm >> 4u])) * dlg));
+                uint ui = ((q.z >> (j * 8u)) & 0xffu) * 2u;
+                uint su7 = (q.w >> (j * 7u)) & 127u;
+                uint um = su7 | ((bitCount(su7) & 1u) << 7u);
+                vec4 uw0 = vec4(f16vec4(vec4(uint16BitsToFloat16(s_gh[ui]      ^ s_sm4[um & 15u])) * dlu));
+                vec4 uw1 = vec4(f16vec4(vec4(uint16BitsToFloat16(s_gh[ui + 1u] ^ s_sm4[um >> 4u])) * dlu));
+                g0 += dot(gw0, ha) + dot(gw1, hb);
+                u0 += dot(uw0, ha) + dot(uw1, hb);
+            }
+        } else if (n_tile == 2u) {
+            for (uint j = 0u; j < 4u; j++) {
+                uint gi = ((q.x >> (j * 8u)) & 0xffu) * 2u;
+                uint sg7 = (q.y >> (j * 7u)) & 127u;
+                uint gm = sg7 | ((bitCount(sg7) & 1u) << 7u);
+                vec4 gw0 = vec4(f16vec4(vec4(uint16BitsToFloat16(s_gh[gi]      ^ s_sm4[gm & 15u])) * dlg));
+                vec4 gw1 = vec4(f16vec4(vec4(uint16BitsToFloat16(s_gh[gi + 1u] ^ s_sm4[gm >> 4u])) * dlg));
+                uint ui = ((q.z >> (j * 8u)) & 0xffu) * 2u;
+                uint su7 = (q.w >> (j * 7u)) & 127u;
+                uint um = su7 | ((bitCount(su7) & 1u) << 7u);
+                vec4 uw0 = vec4(f16vec4(vec4(uint16BitsToFloat16(s_gh[ui]      ^ s_sm4[um & 15u])) * dlu));
+                vec4 uw1 = vec4(f16vec4(vec4(uint16BitsToFloat16(s_gh[ui + 1u] ^ s_sm4[um >> 4u])) * dlu));
+                uint xi = xoff + j * 2u;
+                vec4 a0 = vec4(s_x[0][xi]), b0 = vec4(s_x[0][xi + 1u]);
+                vec4 a1 = vec4(s_x[1][xi]), b1 = vec4(s_x[1][xi + 1u]);
+                g0 += dot(gw0, a0) + dot(gw1, b0); u0 += dot(uw0, a0) + dot(uw1, b0);
+                g1 += dot(gw0, a1) + dot(gw1, b1); u1 += dot(uw0, a1) + dot(uw1, b1);
+            }
+        } else if (n_tile == 3u) {
+            for (uint j = 0u; j < 4u; j++) {
+                uint gi = ((q.x >> (j * 8u)) & 0xffu) * 2u;
+                uint sg7 = (q.y >> (j * 7u)) & 127u;
+                uint gm = sg7 | ((bitCount(sg7) & 1u) << 7u);
+                vec4 gw0 = vec4(f16vec4(vec4(uint16BitsToFloat16(s_gh[gi]      ^ s_sm4[gm & 15u])) * dlg));
+                vec4 gw1 = vec4(f16vec4(vec4(uint16BitsToFloat16(s_gh[gi + 1u] ^ s_sm4[gm >> 4u])) * dlg));
+                uint ui = ((q.z >> (j * 8u)) & 0xffu) * 2u;
+                uint su7 = (q.w >> (j * 7u)) & 127u;
+                uint um = su7 | ((bitCount(su7) & 1u) << 7u);
+                vec4 uw0 = vec4(f16vec4(vec4(uint16BitsToFloat16(s_gh[ui]      ^ s_sm4[um & 15u])) * dlu));
+                vec4 uw1 = vec4(f16vec4(vec4(uint16BitsToFloat16(s_gh[ui + 1u] ^ s_sm4[um >> 4u])) * dlu));
+                uint xi = xoff + j * 2u;
+                vec4 a0 = vec4(s_x[0][xi]), b0 = vec4(s_x[0][xi + 1u]);
+                vec4 a1 = vec4(s_x[1][xi]), b1 = vec4(s_x[1][xi + 1u]);
+                vec4 a2 = vec4(s_x[2][xi]), b2 = vec4(s_x[2][xi + 1u]);
+                g0 += dot(gw0, a0) + dot(gw1, b0); u0 += dot(uw0, a0) + dot(uw1, b0);
+                g1 += dot(gw0, a1) + dot(gw1, b1); u1 += dot(uw0, a1) + dot(uw1, b1);
+                g2 += dot(gw0, a2) + dot(gw1, b2); u2 += dot(uw0, a2) + dot(uw1, b2);
+            }
+        } else {
+            for (uint j = 0u; j < 4u; j++) {
+                uint gi = ((q.x >> (j * 8u)) & 0xffu) * 2u;
+                uint sg7 = (q.y >> (j * 7u)) & 127u;
+                uint gm = sg7 | ((bitCount(sg7) & 1u) << 7u);
+                vec4 gw0 = vec4(f16vec4(vec4(uint16BitsToFloat16(s_gh[gi]      ^ s_sm4[gm & 15u])) * dlg));
+                vec4 gw1 = vec4(f16vec4(vec4(uint16BitsToFloat16(s_gh[gi + 1u] ^ s_sm4[gm >> 4u])) * dlg));
+                uint ui = ((q.z >> (j * 8u)) & 0xffu) * 2u;
+                uint su7 = (q.w >> (j * 7u)) & 127u;
+                uint um = su7 | ((bitCount(su7) & 1u) << 7u);
+                vec4 uw0 = vec4(f16vec4(vec4(uint16BitsToFloat16(s_gh[ui]      ^ s_sm4[um & 15u])) * dlu));
+                vec4 uw1 = vec4(f16vec4(vec4(uint16BitsToFloat16(s_gh[ui + 1u] ^ s_sm4[um >> 4u])) * dlu));
+                uint xi = xoff + j * 2u;
+                vec4 a0 = vec4(s_x[0][xi]), b0 = vec4(s_x[0][xi + 1u]);
+                vec4 a1 = vec4(s_x[1][xi]), b1 = vec4(s_x[1][xi + 1u]);
+                vec4 a2 = vec4(s_x[2][xi]), b2 = vec4(s_x[2][xi + 1u]);
+                vec4 a3 = vec4(s_x[3][xi]), b3 = vec4(s_x[3][xi + 1u]);
+                g0 += dot(gw0, a0) + dot(gw1, b0); u0 += dot(uw0, a0) + dot(uw1, b0);
+                g1 += dot(gw0, a1) + dot(gw1, b1); u1 += dot(uw0, a1) + dot(uw1, b1);
+                g2 += dot(gw0, a2) + dot(gw1, b2); u2 += dot(uw0, a2) + dot(uw1, b2);
+                g3 += dot(gw0, a3) + dot(gw1, b3); u3 += dot(uw0, a3) + dot(uw1, b3);
+            }
+        }
+    }
+
+    #define RED_STORE(G, U, K) do { \
+        (G) += subgroupShuffleXor((G), 1u); (U) += subgroupShuffleXor((U), 1u); \
+        (G) += subgroupShuffleXor((G), 2u); (U) += subgroupShuffleXor((U), 2u); \
+        (G) += subgroupShuffleXor((G), 4u); (U) += subgroupShuffleXor((U), 4u); \
+        if (k_lane == 0u && row < pc.out_dim) { \
+            int oi_ = s_out_idx[(K)]; \
+            if (oi_ >= 0) F32Ref(pc.y + (uint64_t(oi_) * uint64_t(pc.out_dim) + uint64_t(row)) * 4ul).v[0] = ((G) / (1.0 + exp(-(G)))) * (U); \
+        } \
+    } while (false)
+
+    RED_STORE(g0, u0, 0u);
+    if (n_tile > 1u) RED_STORE(g1, u1, 1u);
+    if (n_tile > 2u) RED_STORE(g2, u2, 2u);
+    if (n_tile > 3u) RED_STORE(g3, u3, 3u);
+    #undef RED_STORE
+}

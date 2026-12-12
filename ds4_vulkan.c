@@ -118,6 +118,7 @@ typedef struct {
     VkDeviceAddress read_hi[32];
     uint32_t n_read;
     int dirty_all;
+    int dirty_transfer;
     VkQueryPool profile_pool;
     uint32_t profile_count, timestamp_bits;
     uint32_t profile_pipelines[DS4_VK_PROFILE_DISPATCHES];
@@ -1120,24 +1121,51 @@ static int vk_begin_pending(void) {
     return 1;
 }
 
-static void vk_compute_barrier(bool host_access) {
-    VkMemoryBarrier barrier={.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-        .srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_WRITE_BIT,
-        .dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|
-                       VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT|
-                       VK_ACCESS_INDIRECT_COMMAND_READ_BIT};
-    VkPipelineStageFlags dst = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
-                               VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
-    if (host_access) {
-        dst |= VK_PIPELINE_STAGE_HOST_BIT;
-        barrier.dstAccessMask |= VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT;
+static void vk_compute_barrier(bool host_access, bool need_transfer, bool need_indirect) {
+    const bool xfer_src = g_vk.dirty_transfer != 0;
+    const bool pure_cs = !host_access && !need_transfer && !need_indirect && !xfer_src;
+    if (pure_cs) {
+        VkMemoryBarrier barrier = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        };
+        vkCmdPipelineBarrier(g_vk.commands,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            0, 1, &barrier, 0, NULL, 0, NULL);
+    } else {
+        VkPipelineStageFlags src = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        VkAccessFlags src_acc = VK_ACCESS_SHADER_WRITE_BIT;
+        if (xfer_src) {
+            src |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+            src_acc |= VK_ACCESS_TRANSFER_WRITE_BIT;
+        }
+        VkPipelineStageFlags dst = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        VkAccessFlags dst_acc = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        if (need_transfer) {
+            dst |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+            dst_acc |= VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        }
+        if (need_indirect) {
+            dst |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+            dst_acc |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+        }
+        if (host_access) {
+            dst |= VK_PIPELINE_STAGE_HOST_BIT;
+            dst_acc |= VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT;
+        }
+        VkMemoryBarrier barrier = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = src_acc,
+            .dstAccessMask = dst_acc,
+        };
+        vkCmdPipelineBarrier(g_vk.commands, src, dst, 0, 1, &barrier, 0, NULL, 0, NULL);
     }
-    vkCmdPipelineBarrier(g_vk.commands,
-        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT|VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
-        dst,0,1,&barrier,0,NULL,0,NULL);
     g_vk.n_dirty = 0;
     g_vk.n_read = 0;
     g_vk.dirty_all = 0;
+    g_vk.dirty_transfer = 0;
 }
 
 static int vk_range_overlaps_dirty(VkDeviceAddress lo, VkDeviceAddress hi) {
@@ -1155,7 +1183,8 @@ static int vk_range_overlaps_read(VkDeviceAddress lo, VkDeviceAddress hi) {
 }
 
 static void vk_barrier_for_rw(const ds4_gpu_tensor *const *reads, uint32_t nr,
-                              const ds4_gpu_tensor *const *writes, uint32_t nw) {
+                              const ds4_gpu_tensor *const *writes, uint32_t nw,
+                              bool need_transfer, bool need_indirect) {
     int need = (g_vk.dirty_all || g_vk.n_dirty + nw > 32u || g_vk.n_read + nr > 32u) ? 1 : 0;
     for (uint32_t i = 0; !need && i < nr; i++) {
         if (reads[i] && vk_range_overlaps_dirty(reads[i]->address, reads[i]->address + reads[i]->size))
@@ -1166,7 +1195,7 @@ static void vk_barrier_for_rw(const ds4_gpu_tensor *const *reads, uint32_t nr,
                           vk_range_overlaps_read(writes[i]->address, writes[i]->address + writes[i]->size)))
             need = 1;
     }
-    if (need) vk_compute_barrier(false);
+    if (need) vk_compute_barrier(false, need_transfer, need_indirect);
     for (uint32_t i = 0; i < nr; i++) {
         if (reads[i] && g_vk.n_read < 32u) {
             g_vk.read_lo[g_vk.n_read] = reads[i]->address;
@@ -1245,7 +1274,7 @@ static int vk_submit_async(void) {
     uint32_t idx = g_vk.ring_idx;
     /* Later batches consume these writes on the same queue; any host read
      * drains through vk_submit_pending() with an explicit host barrier. */
-    vk_compute_barrier(false);
+    vk_compute_barrier(false, g_vk.dirty_transfer != 0, false);
     VK_CHECK(vkEndCommandBuffer(g_vk.commands));
     VK_CHECK(vkResetFences(g_vk.device, 1, &g_vk.fences[idx]));
     VkSubmitInfo si={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&g_vk.commands};
@@ -1312,6 +1341,7 @@ static int vk_submit_pending(void) {
     g_vk.n_dirty=0;
     g_vk.n_read=0;
     g_vk.dirty_all=0;
+    g_vk.dirty_transfer=0;
     if (g_power_percent < 100) vk_power_account_completed(batch_cmds, start_sec);
     return 1;
 }
@@ -1338,8 +1368,9 @@ static int vk_dispatch_core(const char *name,const void *push,uint32_t push_size
     VkPipelineLayout layout=pipe->layout;
     uint32_t pipeline_index=(uint32_t)(pipe-g_pipes);
     if (!no_barrier) {
-        if (reads || writes) vk_barrier_for_rw(reads,nr,writes,nw);
-        else { if (g_vk.dirty_all || g_vk.n_dirty || g_vk.n_read) vk_compute_barrier(false); g_vk.dirty_all = 1; }
+        const bool need_ind = indirect != NULL;
+        if (reads || writes) vk_barrier_for_rw(reads,nr,writes,nw,false,need_ind);
+        else { if (g_vk.dirty_all || g_vk.n_dirty || g_vk.n_read) vk_compute_barrier(false,false,need_ind); g_vk.dirty_all = 1; }
     }
     if (pipe->pipeline != g_vk.bound_pipeline) {
         vkCmdBindPipeline(g_vk.commands,VK_PIPELINE_BIND_POINT_COMPUTE,pipe->pipeline);
@@ -1378,8 +1409,9 @@ static int vk_fill(ds4_gpu_tensor *t,uint32_t pattern,uint64_t bytes) {
     if (!bytes) return 1;
     if (!vk_begin_pending()) return 0;
     const ds4_gpu_tensor *wr[] = { t };
-    vk_barrier_for_rw(NULL, 0, wr, 1);
+    vk_barrier_for_rw(NULL, 0, wr, 1, true, false);
     vkCmdFillBuffer(g_vk.commands,t->slab->buffer,t->offset,bytes,pattern);
+    g_vk.dirty_transfer = 1;
     return vk_finish_command();
 }
 
@@ -1518,9 +1550,10 @@ int ds4_gpu_tensor_copy(ds4_gpu_tensor *dst,uint64_t doff,const ds4_gpu_tensor *
     if (!vk_begin_pending()) return 0;
     const ds4_gpu_tensor *rd[] = { src };
     const ds4_gpu_tensor *wr[] = { dst };
-    vk_barrier_for_rw(rd, 1, wr, 1);
+    vk_barrier_for_rw(rd, 1, wr, 1, true, false);
     VkBufferCopy copy={.srcOffset=s,.dstOffset=d,.size=bytes};
     vkCmdCopyBuffer(g_vk.commands,src->slab->buffer,dst->slab->buffer,1,&copy);
+    g_vk.dirty_transfer = 1;
     return vk_finish_command();
 }
 uint64_t ds4_gpu_recommended_working_set_size(void) {
@@ -1817,7 +1850,7 @@ static int vk_matmul_impl(ds4_gpu_tensor *out, const void *model_map, uint64_t m
             uint32_t coop = (out_dim <= 640u && type != 2u) ? 1u : 0u;
             uint32_t nr_sg = coop ? 2u :
                 (((type == 8u && out_dim >= 2048u) ||
-                  (type == 30u && out_dim >= 2048u && t_batch == 1u)) ? 4u : 2u);
+                  (type == 30u && out_dim >= 4096u)) ? 4u : 2u);
             if (type == 0u && out_dim >= 256u) {
                 coop = 0u;
                 nr_sg = 1u;
@@ -1926,16 +1959,17 @@ static int vk_multi_mv_dispatch(
         x->size < (uint64_t)n_tokens * in_dim * 4) return 0;
     VkMultiMvPush pc = { .x = x->address, .cols = in_dim, .n_out = n_out, .tokens = n_tokens };
     uint64_t total_rg = 0;
-    uint32_t all_q8 = 1u;
+    uint32_t all_q8 = 1u, all_bf16 = 1u, all_f32 = 1u;
     for (uint32_t i = 0; i < n_out; i++) {
         if (types[i] != 8u) all_q8 = 0u;
-    }
-    uint32_t t_batch = (n_tokens >= 2u && n_tokens <= 4u) ? n_tokens : 1u;
-    uint32_t all_f32 = 1u;
-    for (uint32_t i = 0; i < n_out; i++) {
+        if (types[i] != 30u) all_bf16 = 0u;
         if (types[i] != 0u) all_f32 = 0u;
     }
-    uint32_t nr_sg = (t_batch > 1u) ? (all_q8 ? 4u : 1u) : (all_f32 ? 1u : 2u); /* Q8 TB>=2: 4r/SG; F32 TB=1: 4r/WG */
+    uint32_t t_batch = (n_tokens >= 2u && n_tokens <= 4u) ? n_tokens : 1u;
+    uint32_t type_mode = all_q8 ? 1u : (all_bf16 ? 2u : 0u);
+    uint32_t nr_sg = (t_batch > 1u)
+        ? (all_q8 ? 4u : (all_bf16 ? 2u : 1u))
+        : (all_f32 ? 1u : 2u);
     uint32_t nr_wg = 4u * nr_sg;
     for (uint32_t i = 0; i < n_out; i++) {
         uint32_t t = types[i], r = out_rows[i];
@@ -1956,7 +1990,7 @@ static int vk_multi_mv_dispatch(
     }
     if (!total_rg || total_rg > g_vk.props.limits.maxComputeWorkGroupCount[0] ||
         n_tokens > g_vk.props.limits.maxComputeWorkGroupCount[2]) return 0;
-    const uint32_t spec[3] = { all_q8, nr_sg, t_batch };
+    const uint32_t spec[3] = { type_mode, nr_sg, t_batch };
     const ds4_gpu_tensor *rd[] = { x };
     const ds4_gpu_tensor *wr[6];
     for (uint32_t i = 0; i < n_out; i++) wr[i] = outs[i];
@@ -2178,14 +2212,14 @@ int ds4_gpu_qwen4_hc_gate_mix_tensor(
     const ds4_gpu_tensor *rd[] = { xn, lo }, *wr[] = { mixed };
     if (n_hc == 4u && (weight_type == 1u || weight_type == 30u) && n_rank <= 512u && (n_rank & 31u) == 0u &&
         ((w | rowb) & 7u) == 0u && g_vk.subgroup.subgroupSize == 32u &&
-        g_vk.props.limits.maxComputeWorkGroupInvocations >= 512u &&
-        g_vk.props.limits.maxComputeWorkGroupSize[0] >= 512u) {
+        g_vk.props.limits.maxComputeWorkGroupInvocations >= 256u &&
+        g_vk.props.limits.maxComputeWorkGroupSize[0] >= 256u) {
         uint32_t t_batch = (n_tokens >= 2u && n_tokens <= 4u &&
                             (uint64_t)n_tokens * (n_rank >> 2u) <= 320u) ? n_tokens : 1u;
         uint32_t rank_spec = (n_rank == 320u && ((w | rowb) & 15u) == 0u) ? 1u
                            : (n_rank == 256u && ((w | rowb) & 15u) == 0u) ? 2u : 0u;
         const uint32_t mspec[3] = { rank_spec, t_batch, weight_type == 30u ? 1u : 0u };
-        return vk_dispatch_rw("qwen_hc_mix", &pc, sizeof(pc), (n_embd + 15u) / 16u, t_batch > 1u ? 1u : n_tokens, 1,
+        return vk_dispatch_rw("qwen_hc_mix", &pc, sizeof(pc), (n_embd + 7u) / 8u, t_batch > 1u ? 1u : n_tokens, 1,
                               NULL, mspec, rd, 2, wr, 1);
     }
     uint32_t nr_d = (n_hc == 4u && n_embd >= 256u) ? 2u : 1u;
@@ -2388,7 +2422,10 @@ int ds4_vulkan_qwen4_gdn_scan_out_tensor(
         snap_state ? snap_state->address : 0, snap2_state ? snap2_state->address : 0,
         n_tokens, n_k_head, n_v_head, head_dim, snap_tok, snap2_tok, eps
     };
-    const uint32_t spec[3] = { t_spec, 512u, 0u };
+    uint32_t wg_x = (n_v_head <= 32u &&
+                     g_vk.props.limits.maxComputeWorkGroupInvocations >= 1024u &&
+                     g_vk.props.limits.maxComputeWorkGroupSize[0] >= 1024u) ? 1024u : 512u;
+    const uint32_t spec[3] = { t_spec, wg_x, 0u };
     const ds4_gpu_tensor *rd[] = { qkv, a, b, state, z };
     const ds4_gpu_tensor *wr[] = { out, state, snap_state, snap2_state };
     return vk_dispatch_rw("qwen_gdn_scan_out", &pc, sizeof(pc), 1, n_v_head, 1, NULL, spec, rd, 5, wr, 4);
@@ -2672,10 +2709,12 @@ int ds4_gpu_qwen4_attn_decode_tensor(
         if (!sel_tokens || !n_sel || sel_tokens->size < (uint64_t)n_tokens * sel_stride * 4 ||
             n_sel->size < (uint64_t)n_tokens * 4) return 0;
     }
-    const bool use_mm = n_tokens > 8u && head_dim == 256u && (n_head / n_head_kv) <= 16u &&
+    const uint32_t group = n_head / n_head_kv;
+    const bool use_mm_g8 = group <= 8u;
+    const bool use_mm = n_tokens > 8u && head_dim == 256u && group <= 16u &&
         g_vk.coop_mat_f16 && g_vk.subgroup.subgroupSize == 32u &&
         (g_vk.subgroup.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) &&
-        vk_smem_ok(22432u) &&
+        vk_smem_ok(use_mm_g8 ? 13824u : 22432u) &&
         !getenv("DS4_QWEN4_NO_ATTN_MM");
     /* Split-key partials take n_head * 64 * (head_dim + 2) floats per row
      * (1.5 MiB for Qwen3.8), so a full prefill chunk would need GiBs of
@@ -2731,7 +2770,8 @@ int ds4_gpu_qwen4_attn_decode_tensor(
     if (use_mm) {
         const ds4_gpu_tensor *rd[] = { q, gate, k_cache, v_cache, use_sel ? sel_tokens : NULL, use_sel ? n_sel : NULL };
         const ds4_gpu_tensor *wr[] = { out };
-        return vk_dispatch_rw("qwen_attn_mm",&pc,sizeof(pc),n_head_kv,n_tokens,1,NULL,NULL,rd,use_sel ? 6u : 4u,wr,1);
+        return vk_dispatch_rw(use_mm_g8 ? "qwen_attn_mm_g8" : "qwen_attn_mm",
+                              &pc,sizeof(pc),n_head_kv,n_tokens,1,NULL,NULL,rd,use_sel ? 6u : 4u,wr,1);
     }
     if (head_dim == 256u && (n_head / n_head_kv) <= 16u &&
         g_vk.subgroup.subgroupSize == 32u &&
@@ -2752,7 +2792,8 @@ int ds4_gpu_qwen4_attn_decode_tensor(
          * threads. The per-head arithmetic does not depend on the grouping. */
         const uint32_t group = n_head / n_head_kv;
         const char *nsg_env = getenv("DS4_QWEN4_ATTN_NSG");
-        uint32_t nsg = nsg_env && atoi(nsg_env) > 0 ? (uint32_t)atoi(nsg_env) : 6u;
+        uint32_t default_nsg = (group == 8u) ? 4u : 6u;
+        uint32_t nsg = nsg_env && atoi(nsg_env) > 0 ? (uint32_t)atoi(nsg_env) : default_nsg;
         if (nsg > 32u) nsg = 32u;
         uint32_t hps = (group + nsg - 1u) / nsg;
         if (hps > 4u) { hps = 4u; nsg = (group + 3u) / 4u; }
@@ -3310,9 +3351,9 @@ static bool vk_moe_uses_matrix(uint32_t in_dim, uint32_t down, uint32_t weight_t
                                uint32_t repack_kind) {
     if (!g_vk.coop_mat_f16 || g_vk.subgroup.subgroupSize != 32u || (in_dim % 32u) != 0u)
         return false;
-    uint32_t need = down ? 7040u
+    uint32_t need = down ? 7168u
                          : (repack_kind == VK_REPACK_IQ2_BN ? 16128u
-                            : (weight_type == 16u ? 15872u : 11648u));
+                            : (weight_type == 16u ? 15872u : 11776u));
     return vk_smem_ok(need);
 }
 
@@ -3383,6 +3424,18 @@ static int vk_moe_dispatch(VkMoePush *pc, uint32_t n_tokens,
                                       g_moe_work, qspec, rd, 4, wr, 1);
             }
         }
+        if (use_mm && pc->down && pc->weight_type == 12u &&
+            (pc->in_dim % 256u) == 0u && ((pc->gate | pc->row_bytes) & 15u) == 0u &&
+            (pc->x & 15u) == 0u) {
+            return vk_dispatch_rw("qwen_moe_mm_down_q4k", pc, sizeof(*pc), 1, 1, 1,
+                                  g_moe_work, NULL, rd, 4, wr, 1);
+        }
+        if (use_mm && !pc->down && pc->weight_type == 12u &&
+            (pc->in_dim % 256u) == 0u && ((pc->gate | pc->up | pc->row_bytes) & 15u) == 0u &&
+            (pc->x & 15u) == 0u) {
+            return vk_dispatch_rw("qwen_moe_mm_mid_q4k", pc, sizeof(*pc), 1, 1, 1,
+                                  g_moe_work, NULL, rd, 4, wr, 1);
+        }
         if (use_mm && !pc->down && pc->weight_type == 16u &&
             repack_kind == VK_REPACK_IQ2_BN &&
             (pc->in_dim % 256u) == 0u && (pc->x & 15u) == 0u) {
@@ -3400,6 +3453,30 @@ static int vk_moe_dispatch(VkMoePush *pc, uint32_t n_tokens,
         ((pc->weight_type != 16u && pc->weight_type != 12u) || (pc->in_dim % 256u) == 0u) &&
         ((pc->shared_type != 16u && pc->shared_type != 12u) || (pc->in_dim % 256u) == 0u)) {
         uint32_t tb = (n_tokens >= 2u && n_tokens <= 4u) ? n_tokens : 1u;
+        if (!pc->down && pc->weight_type == 12u && vk_smem_ok(8448u) &&
+            pc->in_dim <= 2048u && ((pc->gate | pc->up | pc->row_bytes) & 15u) == 0u &&
+            (pc->n_out == pc->n_slots || pc->shared_type == 8u ||
+             (pc->shared_type == 30u && ((pc->shared_gate | pc->shared_up | pc->shared_row_bytes) & 15u) == 0u))) {
+            const uint32_t qspec[3] = { pc->shared_type, 0u, tb };
+            uint32_t gy = (pc->n_out > pc->n_slots && pc->shared_type == 30u)
+                ? (pc->n_slots + 4u) : pc->n_out;
+            pc->tokens = n_tokens;
+            return vk_dispatch_rw("qwen_moe_decode_q4k_mid", pc, sizeof(*pc),
+                                  (pc->out_dim + 63u) / 64u, gy, n_tokens,
+                                  NULL, qspec, rd, 2, wr, 1);
+        }
+        if (pc->down && pc->weight_type == 12u && vk_smem_ok(4224u) &&
+            pc->in_dim <= 1024u && ((pc->gate | pc->row_bytes) & 15u) == 0u &&
+            (pc->n_out == pc->n_slots || pc->shared_type == 8u ||
+             (pc->shared_type == 30u && ((pc->shared_gate | pc->shared_row_bytes) & 15u) == 0u))) {
+            const uint32_t qspec[3] = { pc->shared_type, 0u, tb };
+            uint32_t gy = (pc->n_out > pc->n_slots && pc->shared_type == 30u)
+                ? (pc->n_slots + 4u) : pc->n_out;
+            pc->tokens = n_tokens;
+            return vk_dispatch_rw("qwen_moe_decode_q4k_down", pc, sizeof(*pc),
+                                  (pc->out_dim + 63u) / 64u, gy, n_tokens,
+                                  NULL, qspec, rd, 2, wr, 1);
+        }
         if (!pc->down && pc->weight_type == 16u && vk_smem_ok(9344u) &&
             repack_kind == VK_REPACK_IQ2_BN && pc->in_dim <= 2560u &&
             (pc->n_out == pc->n_slots || pc->shared_type == 8u)) {
@@ -3690,7 +3767,7 @@ int ds4_gpu_qwen4_moe_reduce_tensor(
         (g_vk.subgroup.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) &&
         (((out->address | part->address | (shared ? shared->address : 0ul) |
            (R ? R->address : 0ul) | (inj ? inj->address : 0ul)) & 15u) == 0u)) {
-        const uint32_t rspec[3] = { n_hc, n_slots == 10u ? 10u : 0u, 0u };
+        const uint32_t rspec[3] = { n_hc, n_slots == 10u ? 10u : (n_slots == 8u ? 8u : 0u), 0u };
         return vk_dispatch_rw("qwen_moe_reduce", &pc, sizeof(pc), (dim / 4u + 31u) / 32u, n_tokens, 1,
                               NULL, rspec, rd, 6, wr, n_hc ? 2u : 1u);
     }
@@ -4186,6 +4263,12 @@ int ds4_vulkan_streaming_enabled(void) { return g_stream.enabled; }
 static int vk_moe_stream_projection(VkMoePush *pc, uint32_t count, int no_barrier) {
     const uint32_t spec[] = { pc->weight_type, pc->down, pc->shared_type };
     if (pc->grouped == 4 && vk_moe_uses_matrix(pc->in_dim, pc->down, pc->weight_type, VK_REPACK_NONE)) {
+        if (pc->weight_type == 12u && (pc->in_dim % 256u) == 0u && (pc->x & 15u) == 0u &&
+            ((pc->gate | (pc->down ? 0ul : pc->up) | pc->row_bytes) & 15u) == 0u) {
+            const char *shader = pc->down ? "qwen_moe_mm_down_q4k" : "qwen_moe_mm_mid_q4k";
+            return vk_dispatch_core(shader, pc, sizeof(*pc), (pc->out_dim + 63u) / 64u, (count + 31u) / 32u, 1,
+                                    NULL, NULL, NULL, 0, NULL, 0, no_barrier);
+        }
         const char *shader = pc->down ? "qwen_moe_mm_down" : "qwen_moe_mm_mid";
         return vk_dispatch_core(shader, pc, sizeof(*pc), (pc->out_dim + 63u) / 64u, (count + 31u) / 32u, 1,
                                 NULL, spec, NULL, 0, NULL, 0, no_barrier);
@@ -4268,7 +4351,7 @@ static int stream_dispatch_wave(VkExpert *const *wave, const uint32_t *wave_coun
     /* All experts in the wave write disjoint (token, slot) rows of mid, then
      * disjoint rows of part: only two barriers are needed for the entire wave. */
     if (!vk_begin_pending()) return 0;
-    if (g_vk.dirty_all || g_vk.n_dirty || g_vk.n_read) vk_compute_barrier(false);
+    if (g_vk.dirty_all || g_vk.n_dirty || g_vk.n_read) vk_compute_barrier(false, false, false);
     for (uint32_t i = 0; i < wn; i++) {
         VkExpert *e = wave[i];
         VkMoePush pc = base;
@@ -4278,7 +4361,7 @@ static int stream_dispatch_wave(VkExpert *const *wave, const uint32_t *wave_coun
         if (!vk_moe_stream_projection(&pc, wave_counts[i], 1)) return 0;
         e->gpu_epoch = g_vk.submit_epoch + 1u;
     }
-    if (g_vk.recording) vk_compute_barrier(false);
+    if (g_vk.recording) vk_compute_barrier(false, false, false);
     for (uint32_t i = 0; i < wn; i++) {
         VkExpert *e = wave[i];
         VkMoePush pc = base;
