@@ -35,22 +35,22 @@ Add context buffers and runtime allocations to the mapped weights when sizing me
 
 ### Discrete CUDA GPUs
 
-On a discrete CUDA card with limited VRAM, cache the decode weights and retain
-recently selected Q4 experts in VRAM for single-token decode.
+For a single session on a discrete CUDA GPU, `--cuda-qwen4-cache` uses free
+VRAM to retain decode weights and recently selected Q4 experts.
 
 ```sh
-DS4_CUDA_QWEN4_RESIDENT_WEIGHTS=1 DS4_CUDA_QWEN4_STAGE_EXPERTS=1 \
-  DS4_CUDA_QWEN4_REUSE_EXPERTS=1 \
-  ./ds4 --cuda -m gguf/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf \
-  --ctx 8192 --prefill-chunk 512
+./ds4 --cuda --cuda-qwen4-cache -m gguf/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf \
+  --ctx 8192 --prefill-chunk 256
 ```
 
 The cache prioritizes the output head and non-routed weights. The GPU copies an
 expert over PCIe when it is selected and its weights are absent from the cache.
 Size the context and prefill chunk at startup so the runtime can reserve room
-for those buffers. A smaller chunk leaves more VRAM for experts but can slow
-prefill. The n-grams keep their default disk placement. The same settings apply
-to `ds4-agent`.
+for those buffers. A smaller chunk leaves more VRAM for experts and can slow
+prefill. The cache uses the available VRAM after accounting for the context and
+scratch buffers, with a host-mapped path for weights that cannot be cached.
+The n-grams keep their default disk placement. `ds4-agent` and `ds4-bench`
+also accept this option.
 
 If you already have a three-part BF16 GGUF with the n-gram table in the last shard, keep the shards together and pass `-m` the `00001-of-00003.gguf` file. The server advertises `qwen4-35b-a3b`, `qwen4-35b-a3b-chat` and `qwen4-35b-a3b-reasoner`.
 
@@ -163,10 +163,10 @@ The main model checks every proposal against all 248,320 tokens. When
 you use temperature sampling it accepts a guess only if it would have
 sampled that token. A wrong guess leaves the draw for the next step.
 
-With the discrete CUDA expert cache enabled, `DS4_CUDA_QWEN4_MTP_CACHE=1`
-also reuses routed weights during verification. The device stages experts
-that cannot fit in retained slots for that batch. Use `--mtp-timing` to
-compare generation speed and draft acceptance on your workload.
+Combining `--cuda-qwen4-cache` with `--mtp` also reuses routed weights in
+small verification batches. The device stages experts that exceed the space
+in retained slots. Use `--mtp-timing` to compare generation speed and draft
+acceptance on your workload.
 
 Try this prompt with greedy decoding to see how often the predictor
 guesses right.

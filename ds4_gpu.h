@@ -307,7 +307,8 @@ int ds4_gpu_cache_model_range(const void *model_map, uint64_t model_size, uint64
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
 void ds4_gpu_cache_resident_ranges(const void *model_map, const uint64_t *offsets,
                                     const uint64_t *sizes, uint32_t count,
-                                    uint32_t priority_count, uint64_t reserve);
+                                    uint32_t priority_count, uint64_t reserve,
+                                    bool stage_experts, bool mtp_verifier);
 #endif
 int ds4_gpu_cache_q8_f16_range(const void *model_map, uint64_t model_size, uint64_t offset, uint64_t bytes, uint64_t in_dim, uint64_t out_dim, const char *label);
 int ds4_gpu_q8_cache_suppressed(void);

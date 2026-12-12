@@ -5384,7 +5384,9 @@ extern "C" void ds4_gpu_cache_resident_ranges(const void *model_map,
                                                const uint64_t *sizes,
                                                uint32_t count,
                                                uint32_t priority_count,
-                                               uint64_t reserve) {
+                                               uint64_t reserve,
+                                               bool stage_experts,
+                                               bool mtp_verifier) {
     /* Keep the registered host mapping as the fallback for every weight. */
     if (model_map != g_model_host_base || !g_model_registered || g_n_gpus != 1) return;
     int device = 0, integrated = 0;
@@ -5440,8 +5442,8 @@ extern "C" void ds4_gpu_cache_resident_ranges(const void *model_map,
     g_model_range_bytes += payload_bytes;
     fprintf(stderr, "ds4: CUDA cached %.2f GiB of Qwen4 weights in VRAM (%.2f GiB non-routed)\n",
             payload_bytes / 1073741824.0, priority_bytes / 1073741824.0);
-    if (!g_qwen4_expert_stage && getenv("DS4_CUDA_QWEN4_STAGE_EXPERTS")) {
-        const uint64_t bytes = getenv("DS4_CUDA_QWEN4_MTP_CACHE") ?
+    if (!g_qwen4_expert_stage && stage_experts) {
+        const uint64_t bytes = mtp_verifier ?
             2 * CUDA_QWEN4_EXPERT_STAGE_BYTES : CUDA_QWEN4_EXPERT_STAGE_BYTES;
         if (cuda_ok(cudaMalloc((void **)&g_qwen4_expert_stage, bytes),
                     "Qwen4 expert staging allocation")) {

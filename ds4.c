@@ -74185,9 +74185,10 @@ static bool ds41_memory_admit(ds4_engine *e, uint64_t graph_bytes, bool fit_cach
 #endif
 
 #if !defined(__APPLE__) && !defined(DS4_NO_GPU) && !defined(DS4_ROCM_BUILD)
-static void qwen4_cuda_cache_decode_weights(ds4_engine *e, int ctx, uint32_t prefill_chunk) {
-    if (DS4_MODEL_VARIANT != DS4_VARIANT_QWEN4_35B ||
-        e->backend != DS4_BACKEND_CUDA || !getenv("DS4_CUDA_QWEN4_RESIDENT_WEIGHTS")) return;
+static void qwen4_cuda_cache_decode_weights(ds4_engine *e, int ctx, uint32_t prefill_chunk,
+                                            bool enabled) {
+    if (DS4_MODEL_VARIANT != DS4_VARIANT_QWEN4_35B || e->backend != DS4_BACKEND_CUDA ||
+        (!enabled && !getenv("DS4_CUDA_QWEN4_RESIDENT_WEIGHTS"))) return;
 
     const uint32_t trunk_layers = DS4_N_LAYER - DS4_N_NEXTN_PREDICT;
     const uint32_t active_layers = e->glm_mtp ? DS4_N_LAYER : trunk_layers;
@@ -74199,8 +74200,9 @@ static void qwen4_cuda_cache_decode_weights(ds4_engine *e, int ctx, uint32_t pre
         model_map_span_vec_include_layer_decode_static(&spans, &e->weights.layer[il]);
     }
     const uint32_t priority_count = spans.len;
-    const bool reuse_experts = getenv("DS4_CUDA_QWEN4_STAGE_EXPERTS") &&
-                               getenv("DS4_CUDA_QWEN4_REUSE_EXPERTS");
+    const bool stage_experts = enabled || getenv("DS4_CUDA_QWEN4_STAGE_EXPERTS");
+    const bool reuse_experts = stage_experts && (enabled || getenv("DS4_CUDA_QWEN4_REUSE_EXPERTS"));
+    const bool mtp_verifier = e->glm_mtp && (enabled || getenv("DS4_CUDA_QWEN4_MTP_CACHE"));
     ds4_gpu_stream_expert_table routed[DS4_MAX_LAYER];
     uint32_t routed_count = 0;
     for (uint32_t il = 0; il < active_layers; il++) {
@@ -74235,10 +74237,11 @@ static void qwen4_cuda_cache_decode_weights(ds4_engine *e, int ctx, uint32_t pre
             UINT64_C(768) << 20);
         const bool try_reuse = routed_count != 0 && routed_count == active_layers;
         ds4_gpu_cache_resident_ranges(e->model.map, offsets, sizes,
-            try_reuse ? priority_count : spans.len, priority_count, reserve);
+            try_reuse ? priority_count : spans.len, priority_count, reserve,
+            stage_experts, mtp_verifier);
         if (try_reuse && !ds4_gpu_qwen4_cache_routed_experts(routed, routed_count, DS4_N_EXPERT_USED, reserve)) {
             ds4_gpu_cache_resident_ranges(e->model.map, offsets + priority_count,
-                sizes + priority_count, spans.len - priority_count, 0, reserve);
+                sizes + priority_count, spans.len - priority_count, 0, reserve, false, false);
         }
         free(sizes);
         free(offsets);
@@ -74412,6 +74415,21 @@ static int ds4_engine_open_internal(ds4_engine **out,
     if (e->backend == DS4_BACKEND_METAL)
         ds4_gpu_set_model_untracked_default(DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41);
 #endif
+    if (opt->qwen4_cuda_decode_cache && !opt->inspect_only) {
+#if !defined(__APPLE__) && !defined(DS4_NO_GPU) && !defined(DS4_ROCM_BUILD)
+        const bool cache_supported = DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B &&
+            e->backend == DS4_BACKEND_CUDA && (!gpu_cfg || gpu_cfg->n_gpus <= 1) &&
+            engine_placement_session_count(e) == 1;
+#else
+        const bool cache_supported = false;
+#endif
+        if (!cache_supported) {
+            fprintf(stderr, "ds4: --cuda-qwen4-cache requires Qwen4-35B and a single CUDA GPU and session\n");
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+    }
     /* A sampled Qwen4 reply must use the same target distribution with MTP. */
     if (DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B && e->glm_mtp)
         e->dspark_exact_sampling = true;
@@ -74719,7 +74737,8 @@ static int ds4_engine_open_internal(ds4_engine **out,
                     if (ready) {
                         const bool ft_list = getenv("DS4_QWEN4_FT_LIST") != NULL;
                         qwen4_cuda_cache_decode_weights(e, ft_list ? 8192 : opt->context_size,
-                                                        ft_list ? 128 : e->prefill_chunk);
+                                                        ft_list ? 128 : e->prefill_chunk,
+                                                        opt->qwen4_cuda_decode_cache);
                     }
 #endif
                 }
@@ -75692,7 +75711,8 @@ static int ds4_engine_open_internal(ds4_engine **out,
             }
         }
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
-        qwen4_cuda_cache_decode_weights(e, opt->context_size, e->prefill_chunk);
+        qwen4_cuda_cache_decode_weights(e, opt->context_size, e->prefill_chunk,
+                                        opt->qwen4_cuda_decode_cache);
 #endif
         fprintf(stderr, "ds4: %s backend initialized for graph diagnostics\n",
                 ds4_backend_name(e->backend));
