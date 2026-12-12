@@ -25,6 +25,7 @@ layout(constant_id = 0) const uint WEIGHT_TYPE = 99u;
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U32V4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U32V2 { uvec2 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer H4 { f16vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer H { float16_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16 { uint16_t v[]; };
@@ -155,7 +156,37 @@ vec2 dot_pair(uint64_t wa, uint64_t wb, uint64_t xbase, uint in_dim, uint tid, b
             ab += float(db) * (dot(vec4(qb0), xa) + dot(vec4(qb1), xb));
         }
     } else if (type == 30u) {
-        if (((in_dim & 3u) == 0u) && ((xbase & 15ul) == 0ul)) {
+        if (((in_dim & 7u) == 0u) && (((xbase | wa | wb) & 15ul) == 0ul)) {
+            V4 x4 = V4(xbase); U32V4 a8 = U32V4(wa), b8 = U32V4(wb);
+            uint n8 = in_dim >> 3u;
+            for (uint i = tid; i < n8; i += 128u) {
+                vec4 xv0 = x4.v[i * 2u], xv1 = x4.v[i * 2u + 1u];
+                uvec4 qa = a8.v[i], qb = b8.v[i];
+                vec4 wa0 = vec4(uintBitsToFloat(qa.x << 16u), uintBitsToFloat(qa.x & 0xffff0000u),
+                                uintBitsToFloat(qa.y << 16u), uintBitsToFloat(qa.y & 0xffff0000u));
+                vec4 wa1 = vec4(uintBitsToFloat(qa.z << 16u), uintBitsToFloat(qa.z & 0xffff0000u),
+                                uintBitsToFloat(qa.w << 16u), uintBitsToFloat(qa.w & 0xffff0000u));
+                vec4 wb0 = vec4(uintBitsToFloat(qb.x << 16u), uintBitsToFloat(qb.x & 0xffff0000u),
+                                uintBitsToFloat(qb.y << 16u), uintBitsToFloat(qb.y & 0xffff0000u));
+                vec4 wb1 = vec4(uintBitsToFloat(qb.z << 16u), uintBitsToFloat(qb.z & 0xffff0000u),
+                                uintBitsToFloat(qb.w << 16u), uintBitsToFloat(qb.w & 0xffff0000u));
+                aa += dot(wa0, xv0) + dot(wa1, xv1);
+                ab += dot(wb0, xv0) + dot(wb1, xv1);
+            }
+        } else if (((in_dim & 3u) == 0u) && ((xbase & 15ul) == 0ul) && (((wa | wb) & 7ul) == 0ul)) {
+            V4 x4 = V4(xbase); U32V2 a4 = U32V2(wa), b4 = U32V2(wb);
+            uint n4 = in_dim >> 2u;
+            for (uint i = tid; i < n4; i += 128u) {
+                vec4 xv = x4.v[i];
+                uvec2 av = a4.v[i], bv = b4.v[i];
+                vec4 wa4 = vec4(uintBitsToFloat(av.x << 16u), uintBitsToFloat(av.x & 0xffff0000u),
+                                uintBitsToFloat(av.y << 16u), uintBitsToFloat(av.y & 0xffff0000u));
+                vec4 wb4 = vec4(uintBitsToFloat(bv.x << 16u), uintBitsToFloat(bv.x & 0xffff0000u),
+                                uintBitsToFloat(bv.y << 16u), uintBitsToFloat(bv.y & 0xffff0000u));
+                aa += dot(wa4, xv);
+                ab += dot(wb4, xv);
+            }
+        } else if (((in_dim & 3u) == 0u) && ((xbase & 15ul) == 0ul)) {
             V4 x4 = V4(xbase); U16V4 a4 = U16V4(wa), b4 = U16V4(wb);
             uint n4 = in_dim >> 2u;
             for (uint i = tid; i < n4; i += 128u) {

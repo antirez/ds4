@@ -24,6 +24,7 @@ layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer I 
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer H { float16_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16 { uint16_t v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer H4 { f16vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U32V2 { uvec2 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer U16V4 { u16vec4 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer I8V4 { i8vec4 v[]; };
 
@@ -61,7 +62,16 @@ void main() {
                 for (uint k = lane; k < pc.dim; k += 32u) acc += float(gw.v[k]) * x.v[k];
             }
         } else if (GATE_TYPE == 30u) {
-            if (((pc.dim & 3u) == 0u) && ((xaddr & 15ul) == 0ul)) {
+            if (((pc.dim & 3u) == 0u) && ((xaddr & 15ul) == 0ul) && ((pc.e & 7ul) == 0ul)) {
+                V4 x4 = V4(xaddr); U32V2 gw4 = U32V2(pc.e);
+                uint d4 = pc.dim >> 2u;
+                for (uint k = lane; k < d4; k += 32u) {
+                    uvec2 q = gw4.v[k];
+                    vec4 wv = vec4(uintBitsToFloat(q.x << 16u), uintBitsToFloat(q.x & 0xffff0000u),
+                                   uintBitsToFloat(q.y << 16u), uintBitsToFloat(q.y & 0xffff0000u));
+                    acc += dot(wv, x4.v[k]);
+                }
+            } else if (((pc.dim & 3u) == 0u) && ((xaddr & 15ul) == 0ul)) {
                 V4 x4 = V4(xaddr); U16V4 gw4 = U16V4(pc.e);
                 uint d4 = pc.dim >> 2u;
                 for (uint k = lane; k < d4; k += 32u) {

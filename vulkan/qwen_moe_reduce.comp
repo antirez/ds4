@@ -60,6 +60,15 @@ void main() {
             acc = fma(vec4(w1), v1, acc);
             p += 2ul * dim_b;
         }
+    } else if (SLOTS_C == 8u) {
+        for (uint s = 0u; s < 8u; s += 2u) {
+            float w0 = wb.v[s], w1 = wb.v[s + 1u];
+            vec4 v0 = V4(p).v[0];
+            vec4 v1 = V4(p + dim_b).v[0];
+            acc = fma(vec4(w0), v0, acc);
+            acc = fma(vec4(w1), v1, acc);
+            p += 2ul * dim_b;
+        }
     } else {
         for (uint s = 0u; s < slots; s++) {
             acc += wb.v[s] * V4(p).v[0];

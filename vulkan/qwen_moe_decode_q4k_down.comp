@@ -1,0 +1,223 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#include "qwen_moe_common.glsl"
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4Ref { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U32V4Ref { uvec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer I8V4Ref { i8vec4 v[]; };
+
+layout(constant_id = 0) const uint SHARED_TYPE = 30u;
+layout(constant_id = 1) const uint UNUSED1 = 0u;
+layout(constant_id = 2) const uint TOK_BATCH = 1u;
+
+/* High-occupancy Q4_K MoE Down Decode (+ BF16 / Q8_0 shared expert):
+ * - 256 threads (8 subgroups), 4 lanes/row -> 64 rows/WG (half the WGs, half
+ *   the s_x/s_ys/barrier overhead and half the Q4_K header loads vs 8 lanes/row!).
+ * - Pre-caches activation vector x into FP32 s_x[256] (4,096 B, in_dim <= 1024)
+ *   and 32-element activation sums into s_ys[32] (128 B) -> 4,224 B total
+ *   (< 8 KiB -> 4 WGs/core x 256T = 1,024 threads/core max occupancy).
+ * - Each lane owns ONE 32-byte chunk c = k_lane (0..3) of a Q4_K superblock,
+ *   reading BOTH 16B halves (uvec4 q0, q1) with a SINGLE 16B header load and
+ *   ONE (s_lo, m_lo, s_hi, m_hi) decode! */
+layout(local_size_x = 256) in;
+
+shared vec4  s_x[256]; /* 4,096 B (supports in_dim <= 1024, FP32 exact) */
+shared float s_ys[32]; /*   128 B (32-element group sums!) -> total 4,224 B */
+
+void main() {
+    uint tid  = gl_LocalInvocationID.x;
+    uint sg   = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint slot = gl_WorkGroupID.y;
+    uint t    = gl_WorkGroupID.z;
+    bool is_shared = (pc.grouped == 0u) && (slot >= pc.n_slots);
+    uint out_slot = is_shared ? pc.n_slots : slot;
+
+    if (is_shared && SHARED_TYPE == 30u && TOK_BATCH > 1u) {
+        if (t != 0u) return;
+        uint sub = slot - pc.n_slots;
+        uint r_in_sg = lane >> 4u; /* 0..1 */
+        uint kl      = lane & 15u; /* 0..15 */
+        uint row = (gl_WorkGroupID.x * 4u + sub) * 16u + sg * 2u + r_in_sg;
+        if (row >= pc.out_dim) return;
+        uint n8 = pc.in_dim >> 3u;
+        uint64_t xrow_b = uint64_t(pc.in_dim) * 4ul;
+        uint64_t xtok_b = uint64_t(pc.n_out) * xrow_b;
+        uint64_t x0_base = pc.x + uint64_t(pc.n_slots) * xrow_b;
+        V4Ref rx0 = V4Ref(x0_base);
+        V4Ref rx1 = V4Ref(x0_base + xtok_b);
+        V4Ref rx2 = V4Ref(x0_base + 2ul * xtok_b);
+        V4Ref rx3 = V4Ref(x0_base + 3ul * xtok_b);
+        uint64_t wp = pc.shared_gate + uint64_t(row) * uint64_t(pc.shared_row_bytes) + uint64_t(kl) * 16ul;
+        vec4 av = vec4(0.0);
+        for (uint i = kl; i < n8; i += 16u) {
+            uint i2 = i * 2u;
+            uvec4 q = U32V4Ref(wp).v[0]; wp += 256ul;
+            vec4 w0 = vec4(uintBitsToFloat(q.x << 16u), uintBitsToFloat(q.x & 0xffff0000u),
+                           uintBitsToFloat(q.y << 16u), uintBitsToFloat(q.y & 0xffff0000u));
+            vec4 w1 = vec4(uintBitsToFloat(q.z << 16u), uintBitsToFloat(q.z & 0xffff0000u),
+                           uintBitsToFloat(q.w << 16u), uintBitsToFloat(q.w & 0xffff0000u));
+            av.x += dot(w0, rx0.v[i2]) + dot(w1, rx0.v[i2 + 1u]);
+            av.y += dot(w0, rx1.v[i2]) + dot(w1, rx1.v[i2 + 1u]);
+            if (TOK_BATCH >= 3u) av.z += dot(w0, rx2.v[i2]) + dot(w1, rx2.v[i2 + 1u]);
+            if (TOK_BATCH >= 4u) av.w += dot(w0, rx3.v[i2]) + dot(w1, rx3.v[i2 + 1u]);
+        }
+        av += subgroupShuffleXor(av, 1u);
+        av += subgroupShuffleXor(av, 2u);
+        av += subgroupShuffleXor(av, 4u);
+        av += subgroupShuffleXor(av, 8u);
+        if (kl == 0u) {
+            uint64_t p0 = (uint64_t(0u) * uint64_t(pc.n_out) + uint64_t(pc.n_slots)) * uint64_t(pc.out_dim) + uint64_t(row);
+            uint64_t p1 = (uint64_t(1u) * uint64_t(pc.n_out) + uint64_t(pc.n_slots)) * uint64_t(pc.out_dim) + uint64_t(row);
+            F32Ref(pc.y + p0 * 4ul).v[0] = av.x;
+            F32Ref(pc.y + p1 * 4ul).v[0] = av.y;
+            if (TOK_BATCH >= 3u) {
+                uint64_t p2 = (uint64_t(2u) * uint64_t(pc.n_out) + uint64_t(pc.n_slots)) * uint64_t(pc.out_dim) + uint64_t(row);
+                F32Ref(pc.y + p2 * 4ul).v[0] = av.z;
+            }
+            if (TOK_BATCH >= 4u) {
+                uint64_t p3 = (uint64_t(3u) * uint64_t(pc.n_out) + uint64_t(pc.n_slots)) * uint64_t(pc.out_dim) + uint64_t(row);
+                F32Ref(pc.y + p3 * 4ul).v[0] = av.w;
+            }
+        }
+        return;
+    }
+
+    uint64_t pair = uint64_t(t) * uint64_t(pc.n_out) + uint64_t(out_slot);
+    uint64_t xbase = pc.x + pair * uint64_t(pc.in_dim) * 4ul;
+    V4Ref x4 = V4Ref(xbase);
+    uint n4 = pc.in_dim >> 2u;
+    for (uint i = tid; i < n4; i += 256u) s_x[i] = x4.v[i];
+    barrier();
+
+    if (is_shared && SHARED_TYPE == 30u) {
+        /* 4x split BF16 shared expert: 4 slices along gl_WorkGroupID.y (n_slots..n_slots+3),
+         * 16 rows/WG (8 subgroups x 2 rows/SG = 16 lanes/row) -> 128 WGs, 16.4 KB/WG
+         * matching routed 64 rows x 288 B = 18.4 KB/WG, zero extra barrier! */
+        uint sub = slot - pc.n_slots;
+        uint r_in_sg = lane >> 4u; /* 0..1 */
+        uint kl      = lane & 15u; /* 0..15 */
+        uint row = (gl_WorkGroupID.x * 4u + sub) * 16u + sg * 2u + r_in_sg;
+        if (row >= pc.out_dim) return;
+        uint n8 = pc.in_dim >> 3u;
+        uint64_t wp = pc.shared_gate + uint64_t(row) * uint64_t(pc.shared_row_bytes) + uint64_t(kl) * 16ul;
+        float acc = 0.0;
+        for (uint i = kl; i < n8; i += 16u) {
+            vec4 x0 = s_x[i * 2u], x1 = s_x[i * 2u + 1u];
+            uvec4 q = U32V4Ref(wp).v[0]; wp += 256ul;
+            vec4 w0 = vec4(uintBitsToFloat(q.x << 16u), uintBitsToFloat(q.x & 0xffff0000u),
+                           uintBitsToFloat(q.y << 16u), uintBitsToFloat(q.y & 0xffff0000u));
+            vec4 w1 = vec4(uintBitsToFloat(q.z << 16u), uintBitsToFloat(q.z & 0xffff0000u),
+                           uintBitsToFloat(q.w << 16u), uintBitsToFloat(q.w & 0xffff0000u));
+            acc += dot(w0, x0) + dot(w1, x1);
+        }
+        acc += subgroupShuffleXor(acc, 1u);
+        acc += subgroupShuffleXor(acc, 2u);
+        acc += subgroupShuffleXor(acc, 4u);
+        acc += subgroupShuffleXor(acc, 8u);
+        if (kl == 0u) F32Ref(pc.y + (pair * uint64_t(pc.out_dim) + uint64_t(row)) * 4ul).v[0] = acc;
+        return;
+    }
+
+    uint ng32 = pc.in_dim >> 5u;
+    if (!is_shared && tid < ng32) {
+        uint g8 = tid * 8u;
+        vec4 sv = ((s_x[g8 + 0u] + s_x[g8 + 1u]) + (s_x[g8 + 2u] + s_x[g8 + 3u]))
+                + ((s_x[g8 + 4u] + s_x[g8 + 5u]) + (s_x[g8 + 6u] + s_x[g8 + 7u]));
+        s_ys[tid] = (sv.x + sv.y) + (sv.z + sv.w);
+    }
+    if (!is_shared) barrier();
+
+    uint r_in_sg = lane >> 2u; /* 0..7 -> 64 rows/WG */
+    uint k_lane  = lane & 3u;  /* 0..3 -> 32B chunk c = 0..3 */
+    uint row = (gl_WorkGroupID.x * 8u + sg) * 8u + r_in_sg;
+    if (row >= pc.out_dim) return;
+
+    float acc = 0.0;
+
+    if (is_shared) {
+        if (SHARED_TYPE == 8u) {
+            uint nk = pc.in_dim >> 5u;
+            uint64_t blk = pc.shared_gate + uint64_t(row) * uint64_t(pc.shared_row_bytes) + uint64_t(k_lane) * 34ul;
+            for (uint kb = k_lane; kb < nk; kb += 4u) {
+                float d = float(F16Ref(blk).v[0]);
+                I8V4Ref qr = I8V4Ref(blk + 2ul);
+                uint xi = kb * 8u;
+                float s0 = dot(vec4(qr.v[0]), s_x[xi + 0u]) + dot(vec4(qr.v[1]), s_x[xi + 1u])
+                         + dot(vec4(qr.v[2]), s_x[xi + 2u]) + dot(vec4(qr.v[3]), s_x[xi + 3u]);
+                float s1 = dot(vec4(qr.v[4]), s_x[xi + 4u]) + dot(vec4(qr.v[5]), s_x[xi + 5u])
+                         + dot(vec4(qr.v[6]), s_x[xi + 6u]) + dot(vec4(qr.v[7]), s_x[xi + 7u]);
+                acc = fma(d, s0 + s1, acc);
+                blk += 136ul;
+            }
+        }
+    } else {
+        uint expert = uint(I32Ref(pc.selected).v[t * pc.n_slots + slot]);
+        uint64_t blk = pc.gate + (uint64_t(expert) * uint64_t(pc.out_dim) + uint64_t(row)) * uint64_t(pc.row_bytes);
+        uint nb = pc.in_dim >> 8u;
+        uint c  = k_lane; /* 0..3 */
+        uint sh = (c & 1u) * 16u;
+        uint64_t q_off = 16ul + uint64_t(c) * 32ul;
+
+        for (uint ib = 0u; ib < nb; ib++) {
+            uvec4 hdr = U32V4Ref(blk).v[0];
+            U32V4Ref qr = U32V4Ref(blk + q_off);
+            uvec4 q0 = qr.v[0];
+            uvec4 q1 = qr.v[1];
+            blk += 144ul;
+
+            uint yp = hdr.y >> sh;
+            uint zp = hdr.z >> sh;
+            uint wp = hdr.w >> sh;
+            uint s_lo, m_lo, s_hi, m_hi;
+            if (c < 2u) {
+                s_lo = yp & 63u;
+                m_lo = zp & 63u;
+                s_hi = (yp >> 8u) & 63u;
+                m_hi = (zp >> 8u) & 63u;
+            } else {
+                s_lo = (wp & 15u) | ((yp >> 2u) & 48u);
+                m_lo = ((wp >> 4u) & 15u) | ((zp >> 2u) & 48u);
+                s_hi = ((wp >> 8u) & 15u) | ((yp >> 10u) & 48u);
+                m_hi = ((wp >> 12u) & 15u) | ((zp >> 10u) & 48u);
+            }
+
+            uint x_lo = ib * 64u + c * 16u;
+            uint x_hi = x_lo + 8u;
+            float dl = 0.0, dh = 0.0;
+
+            #define Q4K_U32(W, OFF) do { \
+                vec4 xl_ = s_x[x_lo + (OFF)]; \
+                vec4 xh_ = s_x[x_hi + (OFF)]; \
+                uint w_  = (W); \
+                dl += dot(vec4(float(w_ & 15u), float((w_ >> 8u) & 15u), \
+                               float((w_ >> 16u) & 15u), float((w_ >> 24u) & 15u)), xl_); \
+                dh += dot(vec4(float((w_ >> 4u) & 15u), float((w_ >> 12u) & 15u), \
+                               float((w_ >> 20u) & 15u), float(w_ >> 28u)), xh_); \
+            } while (false)
+
+            Q4K_U32(q0.x, 0u); Q4K_U32(q0.y, 1u); Q4K_U32(q0.z, 2u); Q4K_U32(q0.w, 3u);
+            Q4K_U32(q1.x, 4u); Q4K_U32(q1.y, 5u); Q4K_U32(q1.z, 6u); Q4K_U32(q1.w, 7u);
+            #undef Q4K_U32
+
+            vec2 dm = unpackHalf2x16(hdr.x);
+            uint ys_base = ib * 8u + c * 2u;
+            acc = fma(dm.x * float(s_lo), dl, fma(-dm.y * float(m_lo), s_ys[ys_base],      acc));
+            acc = fma(dm.x * float(s_hi), dh, fma(-dm.y * float(m_hi), s_ys[ys_base + 1u], acc));
+        }
+    }
+
+    acc += subgroupShuffleXor(acc, 1u);
+    acc += subgroupShuffleXor(acc, 2u);
+    if (k_lane == 0u) F32Ref(pc.y + (pair * uint64_t(pc.out_dim) + uint64_t(row)) * 4ul).v[0] = acc;
+}

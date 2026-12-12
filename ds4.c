@@ -61843,15 +61843,24 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
     double elapsed[7] = {0}, last = 0;
     if (!qwen4_moe_profile_boundary(profile, &last, &elapsed[0])) return false;
     bool deferred_sh_gate = false;
+    bool paired_router = false;
 #ifdef DS4_VULKAN_BUILD
     if (T <= 4u && !ds4_vulkan_streaming_enabled() && ds4_gpu_qwen4_decode_fusions_enabled()) {
-        deferred_sh_gate = true;
+        if (l->ffn_gate_inp->type == DS4_TENSOR_F32 && l->ffn_gate_inp_shexp->type == DS4_TENSOR_F32) {
+            ds4_gpu_tensor *outs[2] = { g->router, g->sh_gate_logit };
+            const uint64_t offs[2] = { l->ffn_gate_inp->abs_offset, l->ffn_gate_inp_shexp->abs_offset };
+            const uint32_t types[2] = { DS4_TENSOR_F32, DS4_TENSOR_F32 };
+            const uint32_t rows[2] = { (uint32_t)l->ffn_gate_inp->dim[1], (uint32_t)l->ffn_gate_inp_shexp->dim[1] };
+            paired_router = ds4_gpu_qwen4_multi_gemv_tensor(g->mixed, T, DS4_N_EMBD, 2u, outs,
+                                                            m->map, m->size, offs, types, rows) != 0;
+        }
+        if (!paired_router) deferred_sh_gate = true;
     }
 #endif
-    bool ok = qwen4_gemv(g->router, m, l->ffn_gate_inp, g->mixed, T) &&
+    bool ok = (paired_router || qwen4_gemv(g->router, m, l->ffn_gate_inp, g->mixed, T)) &&
               ds4_gpu_qwen4_router_topk_tensor(g->selected, g->weights, g->router, g->mixed, m->map, m->size,
                                                l->ffn_gate_inp_shexp->abs_offset, l->ffn_gate_inp_shexp->type,
-                                               DS4_N_EMBD, deferred_sh_gate ? NULL : g->sh_gate_logit,
+                                               DS4_N_EMBD, (paired_router || deferred_sh_gate) ? NULL : g->sh_gate_logit,
                                                T, DS4_N_EXPERT, DS4_N_EXPERT_USED) &&
               qwen4_moe_profile_boundary(profile, &last, &elapsed[0]);
     ds4_gpu_tensor **fields[] = {
@@ -62438,11 +62447,14 @@ qwen_encode_layer:
         QWEN4_PROF(ds4_qwen4_layer_is_linear(il) ? 2 : 3);
 #ifdef DS4_VULKAN_BUILD
         const bool allow_combine_norm = (T >= 1u && T <= 4u) && g->owns_scratch && g->R != g->mtp_R;
+        const bool combine_norm_type_ok = l->hc_ffn_inject->type == DS4_TENSOR_F16 ||
+                                          l->hc_ffn_inject->type == DS4_TENSOR_BF16;
 #else
         const bool allow_combine_norm = (T == 1u && !g->mtp_R);
+        const bool combine_norm_type_ok = l->hc_ffn_inject->type == DS4_TENSOR_F16;
 #endif
         if (allow_combine_norm && DS4_N_HC == 4u && ds4_gpu_qwen4_decode_fusions_enabled() &&
-            l->hc_ffn_inject->type == DS4_TENSOR_F16) {
+            combine_norm_type_ok) {
             if (ok) ok = ds4_gpu_qwen4_hc_combine_norm_tensor(g->hc_u, g->blk, g->inj,
                 g->xn, g->inj_alt, g->R, m->map, m->size, l->hc_ffn_norm->abs_offset,
                 l->hc_ffn_inject->abs_offset, l->hc_ffn_inject->type, T, DS4_N_EMBD, DS4_N_HC, DS4_N_HC, DS4_RMS_EPS);
@@ -62489,6 +62501,11 @@ qwen_layer_done:
         if (ok && ple_pending_upload && il + 1u == DS4_N_PLE_LAYER) {
             ok = ds4_gpu_flush_commands() != 0;
             ple_flushed = true;
+        } else if (ok && T > 8u && ((il + 1u) & 3u) == 0u && il + 1u < n_trunk) {
+            /* Slice long prefill chunks into ~4-layer async submissions so the
+             * low-priority compute queue yields frequently to the desktop UI
+             * without stalling the GPU ring. */
+            ok = ds4_gpu_flush_commands() != 0;
         } else if (ok && !ple_flushed && flush_layer && il + 1u == flush_layer) {
             ok = ds4_gpu_flush_commands() != 0;
         } else if (ok && ple_flushed && il + 1u == ple_next_flush &&
