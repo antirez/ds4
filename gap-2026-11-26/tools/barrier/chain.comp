@@ -1,0 +1,13 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U { uint v[]; };
+layout(push_constant) uniform PC { uint64_t src, dst; uint n, step; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    /* read a neighbour written by another workgroup in the previous launch */
+    uint j = (i * 2654435761u + pc.step) % pc.n;
+    U(pc.dst).v[i] = U(pc.src).v[j] + 1u;
+}

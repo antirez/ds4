@@ -1,0 +1,16 @@
+{
+  "kernel": "7.2.11-14-1-ARCH-dev-2",
+  "git": "3e3ed0913f1663e04b4e80b2bdc3148e4d8eef76",
+  "parameters": {
+    "dev_memattr_tgid": "0",
+    "dev_cached_binds": "0",
+    "dev_perf_base_pstate": "default",
+    "dev_perf_filter_tc": "default",
+    "dev_perf_tgt_util": "default",
+    "dev_user_memattr": "2",
+    "dev_perf_boost_min_util": "default",
+    "dev_rx_fastpath": "1",
+    "dev_rx_util_min": "512",
+    "dev_inline_submit": "1"
+  }
+}

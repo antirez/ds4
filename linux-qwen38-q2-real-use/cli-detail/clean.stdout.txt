@@ -1,0 +1,1 @@
+*   **Weight Storage:** The model uses a single GGUF file. Main weights, MTP, and BF1

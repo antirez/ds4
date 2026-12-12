@@ -1,0 +1,33 @@
+Qwen3.8 Flash Next Q2 resident benchmark, 2026-11-27
+Kernel: 7.2.11-14-1-ARCH-dev-2
+Driver: default /opt/aurora-dev/mesa/lib/libvulkan_asahi.so
+Three runs per context; medians. X10 m1max-q2/corpus.txt; chunk 1024; 128 teacher-forced decode tokens; power 100; ctx allocation context+129. Existing ds4-bench binary and working tree retained. No kernel parameters changed.
+Mac reference: X10 ds4-profiles/2026-11-24-m1-max/m1max-q2/metal/trials.csv (qwen rows). Prior Linux: bench-results-m1max.csv, installed Borealis after ds4 opts. Different engine/driver revisions may confound kernel attribution.
+[
+  {
+    "context": 2048,
+    "prefill_median": 279.08,
+    "decode_median": 28.01,
+    "vs_macos_pct": [
+      1.11,
+      10.28
+    ],
+    "vs_prior_installed_driver_pct": [
+      0.96,
+      1.12
+    ]
+  },
+  {
+    "context": 8192,
+    "prefill_median": 288.81,
+    "decode_median": 27.78,
+    "vs_macos_pct": [
+      7.34,
+      4.63
+    ],
+    "vs_prior_installed_driver_pct": [
+      4.57,
+      7.18
+    ]
+  }
+]

@@ -1,0 +1,165 @@
+--- a/src/asahi/libagx/libagx_dgc.h
++++ b/src/asahi/libagx/libagx_dgc.h
+@@ -717,8 +717,13 @@
+    return out;
+ }
+ 
++/* compute_only: leave unk_11 clear. Measured on G13X (M1 Max) with dependent
++ * compute launches over storage buffers, indirect arguments and storage /
++ * sampled images: results stay exact without it, and a small dependent launch
++ * gets 1-2.5 us cheaper. Every other bit is still set; unk_2 in particular is
++ * required (dropping it corrupted an LLM workload). */
+ static inline GLOBAL uint32_t *
+-agx_cdm_barrier(GLOBAL uint32_t *out, enum agx_chip chip)
++agx_cdm_barrier_ex(GLOBAL uint32_t *out, enum agx_chip chip, bool compute_only)
+ {
+    agx_push(out, CDM_BARRIER, cfg) {
+       cfg.unk_5 = true;
+@@ -750,7 +755,7 @@
+       cfg.unk_8 = true;
+       cfg.unk_9 = true;
+       cfg.unk_10 = true;
+-      cfg.unk_11 = true;
++      cfg.unk_11 = !compute_only;
+       cfg.unk_12 = true;
+       cfg.unk_13 = true;
+       cfg.unk_14 = true;
+@@ -765,6 +770,12 @@
+ }
+ 
+ static inline GLOBAL uint32_t *
++agx_cdm_barrier(GLOBAL uint32_t *out, enum agx_chip chip)
++{
++   return agx_cdm_barrier_ex(out, chip, false);
++}
++
++static inline GLOBAL uint32_t *
+ agx_vdm_return(GLOBAL uint32_t *out)
+ {
+    agx_push(out, VDM_BARRIER, cfg) {
+--- a/src/asahi/vulkan/hk_cmd_buffer.c
++++ b/src/asahi/vulkan/hk_cmd_buffer.c
+@@ -1364,6 +1364,52 @@
+    cmd->pass_merge.valid = false;
+ }
+ 
++/* G13X: whether a dependency kept inside the open compute stream only orders
++ * compute, indirect-argument and transfer work on buffers and storage or
++ * sampled data, so the lighter CDM barrier is enough. Image layout
++ * transitions, host access and graphics stages are excluded by the caller or
++ * here; uniform and generic memory reads were not measured and keep the full
++ * barrier. */
++static bool
++hk_compute_only_dependency(struct hk_cmd_buffer *cmd,
++                           const VkDependencyInfo *info)
++{
++   struct hk_device *dev = hk_cmd_buffer_device(cmd);
++   if (dev->dev.chip != AGX_CHIP_G13X || HK_PERF(dev, FULLBARRIER) ||
++       info->imageMemoryBarrierCount || hk_sync_xfer_pending(&cmd->sync))
++      return false;
++
++   const VkPipelineStageFlags2 stages =
++      VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
++      VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT |
++      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
++      VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
++      VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
++   const VkAccessFlags2 reads =
++      VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
++      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
++      VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT;
++   const VkAccessFlags2 writes =
++      VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
++      VK_ACCESS_2_TRANSFER_WRITE_BIT;
++
++#define HK_COMPUTE_ONLY(bar)                                                   \
++   ((((bar)->srcStageMask | (bar)->dstStageMask) & ~stages) == 0 &&           \
++    ((bar)->srcAccessMask & ~(reads | writes)) == 0 &&                         \
++    ((bar)->dstAccessMask & ~(reads | writes)) == 0)
++
++   for (uint32_t i = 0; i < info->memoryBarrierCount; i++) {
++      if (!HK_COMPUTE_ONLY(&info->pMemoryBarriers[i]))
++         return false;
++   }
++   for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; i++) {
++      if (!HK_COMPUTE_ONLY(&info->pBufferMemoryBarriers[i]))
++         return false;
++   }
++#undef HK_COMPUTE_ONLY
++   return true;
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+                        const VkDependencyInfo *pDependencyInfo)
+@@ -1436,7 +1482,10 @@
+          hk_cmd_buffer_end_graphics(cmd);
+       } else if (hk_cdm_visibility_flush_needed(dev, open_cs, false)) {
+          hk_ensure_cs_has_space(cmd, open_cs, AGX_CDM_BARRIER_LENGTH);
+-         hk_cdm_visibility_flush(dev, open_cs, false);
++         if (hk_compute_only_dependency(cmd, pDependencyInfo))
++            hk_cdm_compute_dependency_flush(dev, open_cs);
++         else
++            hk_cdm_visibility_flush(dev, open_cs, false);
+       }
+       /* Preserve the same conservative ordering in the shared submit graph,
+        * including kernels that advertise exact prior barriers on AGX2. */
+--- a/src/asahi/vulkan/hk_cmd_buffer.h
++++ b/src/asahi/vulkan/hk_cmd_buffer.h
+@@ -3344,6 +3344,8 @@
+                           struct agx_grid grid,
+                           struct agx_workgroup local_size);
+ 
++void hk_cdm_compute_dependency_flush(struct hk_device *dev, struct hk_cs *cs);
++
+ void hk_dispatch_with_usc_flush(struct hk_device *dev, struct hk_cs *cs,
+                                 struct agx_shader_info *info, uint32_t usc,
+                                 struct agx_grid grid,
+--- a/src/asahi/vulkan/hk_cmd_dispatch.c
++++ b/src/asahi/vulkan/hk_cmd_dispatch.c
+@@ -702,6 +702,23 @@
+    hk_cdm_flush(dev, cs, memory);
+ }
+ 
++/* AGX2: the CDM barrier for a compute-to-compute memory dependency inside one
++ * open stream (agx_cdm_barrier_ex()). It leaves strong_flush_end alone, so
++ * anything that needs the full flush later (end of stream, host access,
++ * graphics) still emits one. */
++void
++hk_cdm_compute_dependency_flush(struct hk_device *dev, struct hk_cs *cs)
++{
++   assert(cs->type == HK_CS_CDM);
++   assert(agx_chip_command_stream_generation(dev->dev.chip) ==
++          AGX_CS_GENERATION_AGX2);
++   assert(cs->current + AGX_CDM_BARRIER_LENGTH < cs->end &&
++          "caller must ensure space");
++
++   cs->current = agx_cdm_barrier_ex(cs->current, dev->dev.chip, true);
++   cs->stats.flushes++;
++}
++
+ bool
+ hk_cmd_alias_scope(struct hk_cmd_buffer *cmd)
+ {
+--- a/src/asahi/vulkan/hk_device.c
++++ b/src/asahi/vulkan/hk_device.c
+@@ -97,6 +97,7 @@
+    {"nobatch",   HK_PERF_NOBATCH,  "Disable submission batching"},
+    {"norobust",  HK_PERF_NOROBUST, "Disable robustness"},
+    {"weakbarrier", HK_PERF_WEAKBARRIER, "Keep ordering-only barriers between compute dispatches"},
++   {"fullbarrier", HK_PERF_FULLBARRIER, "G13X: full CDM barrier at compute-only pipeline barriers"},
+    DEBUG_NAMED_VALUE_END
+ };
+ /* clang-format on */
+--- a/src/asahi/vulkan/hk_device.h
++++ b/src/asahi/vulkan/hk_device.h
+@@ -446,6 +446,9 @@
+     * upgrading it to a strong cache flush, when memory is unaliased and no
+     * host or pending graphics transfer dependency is involved. */
+    HK_PERF_WEAKBARRIER = BITFIELD_BIT(5),
++   /* G13X: keep the full CDM barrier at compute-only pipeline barriers
++    * (hk_cdm_compute_dependency_flush() otherwise). */
++   HK_PERF_FULLBARRIER = BITFIELD_BIT(6),
+ };
+ 
+ #define HK_PERF(dev, flag) unlikely((dev)->perftest &HK_PERF_##flag)

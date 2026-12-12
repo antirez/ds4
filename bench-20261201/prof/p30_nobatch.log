@@ -1,0 +1,43 @@
+ds4: Linux vulkan backend set oom_score_adj=1000
+ds4: Qwen BF16 n-grams: 95.37 GiB, disk reads only
+ds4 vulkan: loading 41.72 GiB resident weights
+ds4 vulkan: repacked 48 Q2_K Compact224 (-1.64 GiB active) + 48 IQ2_XXS Byte-Neutral (0.00 GiB) in-place in 2.47 s
+ds4: vulkan backend initialized for graph diagnostics
+ds4: memory: KV 0.00 GiB (raw 0.00 + compressed 0.00) + buffers 0.51 GiB + resident model 41.72 GiB = 42.23 GiB planned
+ds4: memory detail: ctx=64 prefill_cap=64 raw_kv_rows=64 compressed_kv_rows=17 backend=vulkan
+ds4-bench: context buffers 526.84 MiB (ctx=64, backend=vulkan, prefill_chunk=64, raw_kv_rows=64, compressed_kv_rows=17)
+ds4 vulkan profile: submissions 289, fence wait 493.263 ms
+ds4 vulkan profile: qwen_hc_6_0_1                2.276 ms / 96 dispatches
+ds4 vulkan profile: dense_mm_f16_32_1_1_0       87.684 ms / 192 dispatches
+ds4 vulkan profile: qwen_hc_5_0_0                0.597 ms / 96 dispatches
+ds4 vulkan profile: qwen_hc_4_0_0                1.498 ms / 96 dispatches
+ds4 vulkan profile: dense_mm_f16_32_8_1_0       80.969 ms / 314 dispatches
+ds4 vulkan profile: dense_mm_f32_0_0_0          31.115 ms / 120 dispatches
+ds4 vulkan profile: qwen_gdn                     2.715 ms / 108 dispatches
+ds4 vulkan profile: qwen_gdn_scan_0_32_0         4.323 ms / 36 dispatches
+ds4 vulkan profile: qwen_hc_3_0_0                0.978 ms / 48 dispatches
+ds4 vulkan profile: qwen_router_topk_0_64_0      0.750 ms / 48 dispatches
+ds4 vulkan profile: qwen_moe_lists               0.562 ms / 48 dispatches
+ds4 vulkan profile: qwen_moe_work                0.988 ms / 96 dispatches
+ds4 vulkan profile: qwen_moe_mm_mid_bn          93.345 ms / 48 dispatches
+ds4 vulkan profile: qwen_util_0_0_0              0.376 ms / 48 dispatches
+ds4 vulkan profile: qwen_moe_mm_down_q2k_1_0_0    48.155 ms / 48 dispatches
+ds4 vulkan profile: qwen_moe_reduce_4_10_0       1.854 ms / 96 dispatches
+ds4 vulkan profile: qwen_ple                     0.205 ms / 4 dispatches
+ds4 vulkan profile: qwen_attn_prep               0.661 ms / 36 dispatches
+ds4 vulkan profile: qwen_attn_mm                 0.608 ms / 12 dispatches
+ds4 vulkan profile: qwen_hc_0_0_99               0.027 ms / 2 dispatches
+ds4 vulkan profile: dense_mv_fast_1_2_3          2.733 ms / 98 dispatches
+ds4 vulkan profile: qwen_hc_mix_1_1_0            2.744 ms / 98 dispatches
+ds4 vulkan profile: dense_mv_fast_8_4_2          8.864 ms / 64 dispatches
+ds4 vulkan profile: qwen_hc_0_0_1                0.566 ms / 48 dispatches
+ds4 vulkan profile: dense_mv_multi_1_2_1         5.566 ms / 48 dispatches
+ds4 vulkan profile: qwen_gdn_front_0_0_0         0.613 ms / 36 dispatches
+ds4 vulkan profile: qwen_gdn_scan_out_1_512_0     1.235 ms / 36 dispatches
+ds4 vulkan profile: qwen_hc_combine_norm_1_4_0     0.598 ms / 48 dispatches
+ds4 vulkan profile: dense_mv_fast_0_1_2          1.255 ms / 48 dispatches
+ds4 vulkan profile: qwen_router_topk_99_32_0     0.681 ms / 48 dispatches
+ds4 vulkan profile: qwen_moe_decode_iq2_bn_8_0_0     3.751 ms / 48 dispatches
+ds4 vulkan profile: dense_mv_fast_0_2_3          0.362 ms / 48 dispatches
+ds4 vulkan profile: qwen_moe_decode_c224_8_0_0     2.745 ms / 48 dispatches
+ds4 vulkan profile: qwen_attention_2_192_2       0.420 ms / 12 dispatches

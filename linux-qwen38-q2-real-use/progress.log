@@ -1,0 +1,45 @@
+2026-11-26T14:56:02.896310+00:00 starting resident
+2026-11-26T14:56:12.433178+00:00 resident ready in 9.54s (disk 41.83 GiB)
+2026-11-26T14:56:14.159199+00:00 resident first_request: 30 in (0 cached), 20 out, TTFT 0.96s, wall 1.72s
+2026-11-26T14:56:17.263440+00:00 resident chat: 54 in (0 cached), 64 out, TTFT 0.70s, wall 3.10s
+2026-11-26T14:56:26.677620+00:00 resident coding: 72 in (0 cached), 235 out, TTFT 0.85s, wall 9.40s
+2026-11-26T14:56:42.109404+00:00 resident technical_brief: 2368 in (0 cached), 192 out, TTFT 8.32s, wall 15.42s
+2026-11-26T14:57:01.360588+00:00 resident document: 5663 in (0 cached), 32 out, TTFT 18.08s, wall 19.24s
+2026-11-26T14:57:02.323266+00:00 resident follow_up: 5730 in (5695 cached), 13 out, TTFT 0.52s, wall 0.96s
+2026-11-26T14:57:07.208505+00:00 resident tool_call: 311 in (0 cached), 95 out, TTFT 1.52s, wall 4.87s
+2026-11-26T14:57:13.672817+00:00 resident sampled_writing: 63 in (0 cached), 127 out, TTFT 0.64s, wall 6.45s
+2026-11-26T14:57:14.848794+00:00 starting resident-mtp
+2026-11-26T14:57:24.097822+00:00 resident-mtp ready in 9.25s (disk 41.32 GiB)
+2026-11-26T14:57:25.777722+00:00 resident-mtp first_request: 30 in (0 cached), 20 out, TTFT 0.86s, wall 1.68s
+2026-11-26T14:57:28.695012+00:00 resident-mtp chat: 54 in (0 cached), 64 out, TTFT 0.66s, wall 2.91s
+2026-11-26T14:57:36.651141+00:00 resident-mtp coding: 72 in (0 cached), 235 out, TTFT 0.77s, wall 7.94s
+2026-11-26T14:57:51.214341+00:00 resident-mtp technical_brief: 2368 in (0 cached), 192 out, TTFT 8.06s, wall 14.55s
+2026-11-26T14:58:10.212127+00:00 resident-mtp document: 5663 in (0 cached), 32 out, TTFT 18.03s, wall 18.98s
+2026-11-26T14:58:11.207325+00:00 resident-mtp follow_up: 5730 in (5695 cached), 13 out, TTFT 0.52s, wall 0.99s
+2026-11-26T14:58:15.486808+00:00 resident-mtp tool_call: 311 in (0 cached), 95 out, TTFT 1.44s, wall 4.28s
+2026-11-26T14:58:20.984879+00:00 resident-mtp sampled_writing: 63 in (0 cached), 124 out, TTFT 0.62s, wall 5.49s
+2026-11-26T14:58:22.156276+00:00 starting ssd
+2026-11-26T14:58:23.822440+00:00 ssd ready in 1.67s (disk 6.52 GiB)
+2026-11-26T14:58:39.409743+00:00 ssd first_request: 30 in (0 cached), 20 out, TTFT 9.02s, wall 15.59s
+2026-11-26T14:59:06.861964+00:00 ssd chat: 54 in (0 cached), 64 out, TTFT 6.97s, wall 27.45s
+2026-11-26T15:00:45.911656+00:00 ssd coding: 72 in (0 cached), 235 out, TTFT 6.79s, wall 99.05s
+2026-11-26T15:02:31.932734+00:00 ssd technical_brief: 2368 in (0 cached), 192 out, TTFT 28.92s, wall 106.02s
+2026-11-26T15:03:45.387335+00:00 ssd document: 5663 in (0 cached), 32 out, TTFT 60.58s, wall 73.45s
+2026-11-26T15:03:54.562513+00:00 ssd follow_up: 5730 in (5695 cached), 13 out, TTFT 3.12s, wall 9.17s
+2026-11-26T15:04:43.111842+00:00 ssd tool_call: 311 in (0 cached), 95 out, TTFT 7.86s, wall 48.55s
+2026-11-26T15:05:37.205899+00:00 ssd sampled_writing: 63 in (0 cached), 127 out, TTFT 5.28s, wall 54.09s
+2026-11-26T15:05:37.679271+00:00 starting ssd-mtp
+2026-11-26T15:05:39.255839+00:00 ssd-mtp ready in 1.58s (disk 5.94 GiB)
+2026-11-26T15:05:50.931165+00:00 ssd-mtp first_request: 30 in (0 cached), 20 out, TTFT 6.18s, wall 11.67s
+2026-11-26T15:06:14.833715+00:00 ssd-mtp chat: 54 in (0 cached), 64 out, TTFT 4.98s, wall 23.90s
+2026-11-26T15:07:30.497777+00:00 ssd-mtp coding: 72 in (0 cached), 235 out, TTFT 4.90s, wall 75.66s
+2026-11-26T15:09:10.252834+00:00 ssd-mtp technical_brief: 2368 in (0 cached), 192 out, TTFT 27.81s, wall 99.75s
+2026-11-26T15:10:22.239134+00:00 ssd-mtp document: 5663 in (0 cached), 32 out, TTFT 60.66s, wall 71.98s
+2026-11-26T15:10:32.654551+00:00 ssd-mtp follow_up: 5730 in (5695 cached), 13 out, TTFT 4.41s, wall 10.41s
+2026-11-26T15:11:15.264063+00:00 ssd-mtp tool_call: 311 in (0 cached), 95 out, TTFT 7.63s, wall 42.61s
+2026-11-26T15:12:02.787730+00:00 ssd-mtp sampled_writing: 63 in (0 cached), 124 out, TTFT 5.42s, wall 47.52s
+2026-11-26T15:12:03.400537+00:00 starting cli-detail clean
+2026-11-26T15:12:22.430583+00:00 finished cli-detail clean: rc=0, wall=19.03s
+2026-11-26T15:12:22.432116+00:00 starting cli-detail profile
+2026-11-26T15:12:41.875047+00:00 finished cli-detail profile: rc=0, wall=19.44s
+2026-11-26T15:12:41.875429+00:00 ALL DONE

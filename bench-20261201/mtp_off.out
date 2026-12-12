@@ -1,0 +1,6 @@
+We need answer user's request: "Write a C function that implements merge sort on an array of integers, with comments explaining each step." Need provide C code with comments. Need final answer likely code block. Need ensure function implements merge sort on array of integers. Could include helper merge and recursive merge_sort. Maybe include main? User asks a C function, so provide function(s). Need comments explaining each step. Could include complete compilable example? Maybe just function plus helpers. Need be careful with memory allocation, bounds, integer array. Could implement merge_sort(int arr[], int size). Use malloc for temp array. Or static? Better robust: allocate temp once? Recursive merge sort with temp array allocated in wrapper. Need comments. Could include merge function. Need maybe handle size <=1. Use int left/right sizes. Use malloc. Need free temp. Need maybe avoid overflow mid = left + (right-left)/2. Need comments. Could include #include <stdlib.h>, <string.h>. Need maybe use memcpy. Need ensure if malloc fails. Could return void. Could implement:
+
+void merge_sort(int arr[], int size) {
+ if (size <= 1) return;
+ int *temp = malloc(size * sizeof(int));
+ if (!temp)
