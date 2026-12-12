@@ -1,7 +1,9 @@
 /* Exact parity test for Vulkan load-time in-place MoE repacking:
  *   - Q2_K down -> Compact224 (prefill 128T + decode with Q8_0 shared expert + reduce)
  *   - IQ2_XXS gate+up -> Byte-Neutral split-half (prefill + decode with Q8_0 shared expert)
- * Compares repacked GPU outputs directly against raw GPU baseline outputs for T=1, T=3, and T=64. */
+ * Compares repacked GPU outputs directly against raw GPU baseline outputs for T=1, T=3, and T=64.
+ * The qwen35b argument uses Qwen4-35B-A3B shapes: unpadded Q2_K down rows, which
+ * stay raw, and a BF16 shared expert beside the repacked IQ2_XXS gate/up. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -65,6 +67,16 @@ static void fill_q8_0(uint8_t *dst, uint32_t rows, uint32_t K) {
     }
 }
 
+static void fill_bf16(uint8_t *dst, uint32_t rows, uint32_t K) {
+    for (size_t i = 0; i < (size_t)rows * K; i++) {
+        float f = 0.02f * frand();
+        uint32_t u;
+        memcpy(&u, &f, 4);
+        uint16_t h = (uint16_t)(u >> 16);
+        memcpy(dst + i * 2u, &h, 2);
+    }
+}
+
 static double max_rel_err(const float *got, const float *ref, size_t n) {
     double md = 0.0, mr = 1e-6;
     for (size_t i = 0; i < n; i++) {
@@ -79,14 +91,19 @@ static double max_rel_err(const float *got, const float *ref, size_t n) {
 
 #define CHECK(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL: %s (line %d)\n", msg, __LINE__); return 1; } } while (0)
 
-int main(void) {
+int main(int argc, char **argv) {
+    const int q35 = argc > 1 && !strcmp(argv[1], "qwen35b");
+    CHECK(argc == 1 || q35, "usage: test_vulkan_moe_repack [qwen35b]");
     CHECK(ds4_gpu_init(), "ds4_gpu_init");
 
-    const uint32_t NE = 16, E = 2560, F = 640, SLOTS = 10, N_OUT = SLOTS + 1;
+    const uint32_t NE = 16, E = q35 ? 2048 : 2560, F = q35 ? 512 : 640;
+    const uint32_t SLOTS = q35 ? 8 : 10, N_OUT = SLOTS + 1;
+    const uint32_t ST = q35 ? 30u : 8u; /* shared expert type */
+    const char *shared = q35 ? "BF16" : "Q8";
     const uint64_t iq2_rb = (E / 256u) * 66ull;
     const uint64_t q2k_rb = ((F + 255u) / 256u) * 84ull;
-    const uint64_t q8_e_rb = (E / 32u) * 34ull;
-    const uint64_t q8_f_rb = (F / 32u) * 34ull;
+    const uint64_t q8_e_rb = q35 ? E * 2ull : (E / 32u) * 34ull;
+    const uint64_t q8_f_rb = q35 ? F * 2ull : (F / 32u) * 34ull;
 
     const uint64_t sz_iq2  = (uint64_t)NE * F * iq2_rb;
     const uint64_t sz_q2k  = (uint64_t)NE * E * q2k_rb;
@@ -106,9 +123,15 @@ int main(void) {
     fill_iq2(host_model + off_g, NE * F, E);
     fill_iq2(host_model + off_u, NE * F, E);
     fill_q2k(host_model + off_d, NE * E, F);
-    fill_q8_0(host_model + off_sg, F, E);
-    fill_q8_0(host_model + off_su, F, E);
-    fill_q8_0(host_model + off_sd, E, F);
+    if (q35) {
+        fill_bf16(host_model + off_sg, F, E);
+        fill_bf16(host_model + off_su, F, E);
+        fill_bf16(host_model + off_sd, E, F);
+    } else {
+        fill_q8_0(host_model + off_sg, F, E);
+        fill_q8_0(host_model + off_su, F, E);
+        fill_q8_0(host_model + off_sd, E, F);
+    }
 
     CHECK(ds4_gpu_set_model_map_range(host_model, total_sz, 0, total_sz, 0), "set_model_map");
 
@@ -151,15 +174,25 @@ int main(void) {
     float *ref_prt_pre = malloc((size_t)T_PRE * SLOTS * E * 4);
 
     /* T=1 decode raw */
-    CHECK(ds4_gpu_qwen4_moe_mid_tensor(tmid, tx, tsel, host_model, total_sz, off_g, off_u, 16u, NE, 1, SLOTS, E, F, off_sg, off_su, 8u), "raw mid T=1");
+    CHECK(ds4_gpu_qwen4_moe_mid_tensor(tmid, tx, tsel, host_model, total_sz, off_g, off_u, 16u, NE, 1, SLOTS, E, F, off_sg, off_su, ST), "raw mid T=1");
     CHECK(ds4_gpu_tensor_read(tmid, 0, ref_mid_t1, (uint64_t)1 * N_OUT * F * 4), "read raw mid T=1");
-    CHECK(ds4_vulkan_qwen4_moe_down_reduce_tensor(tblk, NULL, tmid, tsel, twgt, tshg, NULL, host_model, total_sz, off_d, 10u, off_sd, 8u, NE, 1, SLOTS, F, E, 0), "raw down_reduce T=1");
+    if (q35) { /* the fused down+reduce has no BF16 shared expert; the runtime uses two steps */
+        CHECK(ds4_gpu_qwen4_moe_down_tensor(tpart, tmid, tsel, host_model, total_sz, off_d, 10u, NE, 1, SLOTS, F, E, off_sd, ST), "raw down T=1");
+        CHECK(ds4_gpu_qwen4_moe_reduce_tensor(tblk, tpart, twgt, tshg, NULL, NULL, NULL, 1, SLOTS, N_OUT, E, 0), "raw reduce T=1");
+    } else {
+        CHECK(ds4_vulkan_qwen4_moe_down_reduce_tensor(tblk, NULL, tmid, tsel, twgt, tshg, NULL, host_model, total_sz, off_d, 10u, off_sd, ST, NE, 1, SLOTS, F, E, 0), "raw down_reduce T=1");
+    }
     CHECK(ds4_gpu_tensor_read(tblk, 0, ref_blk_t1, (uint64_t)1 * E * 4), "read raw blk T=1");
 
     /* T=3 decode raw */
-    CHECK(ds4_gpu_qwen4_moe_mid_tensor(tmid, tx, tsel, host_model, total_sz, off_g, off_u, 16u, NE, 3, SLOTS, E, F, off_sg, off_su, 8u), "raw mid T=3");
+    CHECK(ds4_gpu_qwen4_moe_mid_tensor(tmid, tx, tsel, host_model, total_sz, off_g, off_u, 16u, NE, 3, SLOTS, E, F, off_sg, off_su, ST), "raw mid T=3");
     CHECK(ds4_gpu_tensor_read(tmid, 0, ref_mid_t3, (uint64_t)3 * N_OUT * F * 4), "read raw mid T=3");
-    CHECK(ds4_vulkan_qwen4_moe_down_reduce_tensor(tblk, NULL, tmid, tsel, twgt, tshg, NULL, host_model, total_sz, off_d, 10u, off_sd, 8u, NE, 3, SLOTS, F, E, 0), "raw down_reduce T=3");
+    if (q35) { /* the fused down+reduce has no BF16 shared expert; the runtime uses two steps */
+        CHECK(ds4_gpu_qwen4_moe_down_tensor(tpart, tmid, tsel, host_model, total_sz, off_d, 10u, NE, 3, SLOTS, F, E, off_sd, ST), "raw down T=3");
+        CHECK(ds4_gpu_qwen4_moe_reduce_tensor(tblk, tpart, twgt, tshg, NULL, NULL, NULL, 3, SLOTS, N_OUT, E, 0), "raw reduce T=3");
+    } else {
+        CHECK(ds4_vulkan_qwen4_moe_down_reduce_tensor(tblk, NULL, tmid, tsel, twgt, tshg, NULL, host_model, total_sz, off_d, 10u, off_sd, ST, NE, 3, SLOTS, F, E, 0), "raw down_reduce T=3");
+    }
     CHECK(ds4_gpu_tensor_read(tblk, 0, ref_blk_t3, (uint64_t)3 * E * 4), "read raw blk T=3");
 
     /* T=64 prefill raw (test 128T raw Q2_K vs 256T raw Q2_K too!) */
@@ -186,8 +219,9 @@ int main(void) {
     };
     CHECK(ds4_vulkan_repack_qwen4_moe(host_model, total_sz, &rl, 1), "repack_qwen4_moe");
 
-    /* Verify fused down_reduce yields 0 when repacked so ds4.c takes 2-step Compact224+reduce! */
-    CHECK(ds4_vulkan_qwen4_moe_down_reduce_tensor(tblk, NULL, tmid, tsel, twgt, tshg, NULL, host_model, total_sz, off_d, 10u, off_sd, 8u, NE, 1, SLOTS, F, E, 0) == 0,
+    /* Verify fused down_reduce yields 0 when repacked so ds4.c takes 2-step Compact224+reduce!
+     * Unpadded Qwen4-35B rows gain nothing from Compact224 and stay raw. */
+    CHECK(q35 || ds4_vulkan_qwen4_moe_down_reduce_tensor(tblk, NULL, tmid, tsel, twgt, tshg, NULL, host_model, total_sz, off_d, 10u, off_sd, ST, NE, 1, SLOTS, F, E, 0) == 0,
           "repacked down_reduce should yield to 2-step c224");
 
     /* ---- 3. Run REPACKED decode & prefill and compare ---- */
@@ -199,29 +233,29 @@ int main(void) {
     float *got_prt_pre = malloc((size_t)T_PRE * SLOTS * E * 4);
 
     /* T=1 repacked decode */
-    CHECK(ds4_gpu_qwen4_moe_mid_tensor(tmid, tx, tsel, host_model, total_sz, off_g, off_u, 16u, NE, 1, SLOTS, E, F, off_sg, off_su, 8u), "rep mid T=1");
+    CHECK(ds4_gpu_qwen4_moe_mid_tensor(tmid, tx, tsel, host_model, total_sz, off_g, off_u, 16u, NE, 1, SLOTS, E, F, off_sg, off_su, ST), "rep mid T=1");
     CHECK(ds4_gpu_tensor_read(tmid, 0, got_mid_t1, (uint64_t)1 * N_OUT * F * 4), "read rep mid T=1");
-    CHECK(ds4_gpu_qwen4_moe_down_tensor(tpart, tmid, tsel, host_model, total_sz, off_d, 10u, NE, 1, SLOTS, F, E, off_sd, 8u), "rep down T=1");
+    CHECK(ds4_gpu_qwen4_moe_down_tensor(tpart, tmid, tsel, host_model, total_sz, off_d, 10u, NE, 1, SLOTS, F, E, off_sd, ST), "rep down T=1");
     CHECK(ds4_gpu_qwen4_moe_reduce_tensor(tblk, tpart, twgt, tshg, NULL, NULL, NULL, 1, SLOTS, N_OUT, E, 0), "rep reduce T=1");
     CHECK(ds4_gpu_tensor_read(tblk, 0, got_blk_t1, (uint64_t)1 * E * 4), "read rep blk T=1");
 
     double e_m1 = max_rel_err(got_mid_t1, ref_mid_t1, (size_t)1 * N_OUT * F);
     double e_b1 = max_rel_err(got_blk_t1, ref_blk_t1, (size_t)1 * E);
-    printf("  IQ2_XXS decode T=1 (BN + Q8 shared):    rel=%.2e\n", e_m1);
-    printf("  Q2_K    decode T=1 (C224 + Q8 + red):   rel=%.2e\n", e_b1);
+    printf("  IQ2_XXS decode T=1 (BN + %s shared):  rel=%.2e\n", shared, e_m1);
+    printf("  Q2_K    decode T=1 (%s + %s + red):   rel=%.2e\n", q35 ? "raw" : "C224", shared, e_b1);
     CHECK(e_m1 < 5e-4 && e_b1 < 5e-4, "T=1 decode parity");
 
     /* T=3 repacked decode (MTP verify path!) */
-    CHECK(ds4_gpu_qwen4_moe_mid_tensor(tmid, tx, tsel, host_model, total_sz, off_g, off_u, 16u, NE, 3, SLOTS, E, F, off_sg, off_su, 8u), "rep mid T=3");
+    CHECK(ds4_gpu_qwen4_moe_mid_tensor(tmid, tx, tsel, host_model, total_sz, off_g, off_u, 16u, NE, 3, SLOTS, E, F, off_sg, off_su, ST), "rep mid T=3");
     CHECK(ds4_gpu_tensor_read(tmid, 0, got_mid_t3, (uint64_t)3 * N_OUT * F * 4), "read rep mid T=3");
-    CHECK(ds4_gpu_qwen4_moe_down_tensor(tpart, tmid, tsel, host_model, total_sz, off_d, 10u, NE, 3, SLOTS, F, E, off_sd, 8u), "rep down T=3");
+    CHECK(ds4_gpu_qwen4_moe_down_tensor(tpart, tmid, tsel, host_model, total_sz, off_d, 10u, NE, 3, SLOTS, F, E, off_sd, ST), "rep down T=3");
     CHECK(ds4_gpu_qwen4_moe_reduce_tensor(tblk, tpart, twgt, tshg, NULL, NULL, NULL, 3, SLOTS, N_OUT, E, 0), "rep reduce T=3");
     CHECK(ds4_gpu_tensor_read(tblk, 0, got_blk_t3, (uint64_t)3 * E * 4), "read rep blk T=3");
 
     double e_m3 = max_rel_err(got_mid_t3, ref_mid_t3, (size_t)3 * N_OUT * F);
     double e_b3 = max_rel_err(got_blk_t3, ref_blk_t3, (size_t)3 * E);
-    printf("  IQ2_XXS decode T=3 (BN + Q8 shared):    rel=%.2e\n", e_m3);
-    printf("  Q2_K    decode T=3 (C224 + Q8 + red):   rel=%.2e\n", e_b3);
+    printf("  IQ2_XXS decode T=3 (BN + %s shared):  rel=%.2e\n", shared, e_m3);
+    printf("  Q2_K    decode T=3 (%s + %s + red):   rel=%.2e\n", q35 ? "raw" : "C224", shared, e_b3);
     CHECK(e_m3 < 5e-4 && e_b3 < 5e-4, "T=3 decode parity");
 
     /* T=64 repacked prefill */
@@ -233,10 +267,10 @@ int main(void) {
     double e_mp = max_rel_err(got_mid_pre, ref_mid_pre, (size_t)T_PRE * SLOTS * F);
     double e_pp = max_rel_err(got_prt_pre, ref_prt_pre, (size_t)T_PRE * SLOTS * E);
     printf("  IQ2_XXS prefill T=64 (BN):              rel=%.2e\n", e_mp);
-    printf("  Q2_K    prefill T=64 (C224 128T):       rel=%.2e\n", e_pp);
+    printf("  Q2_K    prefill T=64 (%s 128T):       rel=%.2e\n", q35 ? "raw" : "C224", e_pp);
     CHECK(e_mp < 1e-6 && e_pp < 1e-6, "T=64 prefill parity");
 
     ds4_gpu_cleanup();
-    printf("PASS: all Vulkan MoE repack parity tests passed!\n");
+    printf("PASS: all Vulkan MoE repack parity tests passed%s\n", q35 ? " (Qwen4-35B shapes)" : "");
     return 0;
 }

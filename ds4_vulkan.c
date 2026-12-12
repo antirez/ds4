@@ -3443,6 +3443,8 @@ static int vk_moe_dispatch(VkMoePush *pc, uint32_t n_tokens,
             return vk_dispatch_rw("qwen_moe_mm_mid_bn", pc, sizeof(*pc), 1, 1, 1,
                                   g_moe_work, NULL, rd, 4, wr, 1);
         }
+        /* The remaining kernels read the original IQ2_XXS layout. */
+        if (repack_kind == VK_REPACK_IQ2_BN) return 0;
         return vk_moe_launch_rw(use_mm ? (pc->down ? "qwen_moe_mm_down" : "qwen_moe_mm_mid") : "qwen_moe_tiles",
                                 pc,1,1,1,g_moe_work,rd,4,wr,1);
     }
@@ -3480,7 +3482,8 @@ static int vk_moe_dispatch(VkMoePush *pc, uint32_t n_tokens,
         }
         if (!pc->down && pc->weight_type == 16u && vk_smem_ok(9344u) &&
             repack_kind == VK_REPACK_IQ2_BN && pc->in_dim <= 2560u &&
-            (pc->n_out == pc->n_slots || pc->shared_type == 8u)) {
+            (pc->n_out == pc->n_slots || pc->shared_type == 8u ||
+             (pc->shared_type == 30u && ((pc->shared_gate | pc->shared_up | pc->shared_row_bytes) & 15u) == 0u))) {
             const uint32_t bspec[3] = { pc->shared_type, 0u, 0u };
             pc->tokens = n_tokens;
             return vk_dispatch_rw("qwen_moe_decode_iq2_bn", pc, sizeof(*pc),
@@ -3496,6 +3499,7 @@ static int vk_moe_dispatch(VkMoePush *pc, uint32_t n_tokens,
                                   (pc->out_dim + 31u) / 32u, pc->n_out, n_tokens,
                                   NULL, cspec, rd, 2, wr, 1);
         }
+        if (repack_kind == VK_REPACK_IQ2_BN) return 0;
         if (!pc->down && pc->weight_type == 16u &&
             (pc->n_out == pc->n_slots || pc->shared_type == 8u)) {
             uint32_t rows_per_wg = 8u; /* 8 subgroups x 1 row = 256 threads/WG */
@@ -3511,6 +3515,7 @@ static int vk_moe_dispatch(VkMoePush *pc, uint32_t n_tokens,
     }
     /* A supported GPU operation must fail visibly if its shader is missing;
      * silently running the reference would make GPU parity tests misleading. */
+    if (repack_kind == VK_REPACK_IQ2_BN) return 0;
     return vk_moe_launch_rw("qwen_moe",pc,pc->out_dim,
                             pc->grouped ? pc->n_slots : pc->n_out,n_tokens,NULL,rd,2,wr,1);
 }

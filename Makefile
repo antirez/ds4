@@ -870,6 +870,7 @@ tests/test_qwen4_production_vulkan: tests/test_qwen4_production_vulkan.o ds4_vul
 .PHONY: test-qwen4-vulkan-production
 test-qwen4-vulkan-production: tests/test_qwen4_production_vulkan
 	@for rows in 33 769 2049; do ./tests/test_qwen4_production_vulkan Q4-35B $$rows || exit 1; done
+	@for rows in 33 769 2049; do ./tests/test_qwen4_production_vulkan Q2-35B $$rows || exit 1; done
 	@for rows in 33 769; do ./tests/test_qwen4_production_vulkan BF16-35B $$rows || exit 1; done
 
 tests/test_qwen_refit: tests/test_qwen_refit.c ds4_qwen_refit.c ds4_qwen_refit.h ds4_refit_quants.o ds4_vulkan.o | $(VULKAN_SPV)
@@ -1581,6 +1582,7 @@ test: test-frontends ds4-eval tests/test_qwen4_kernels_vulkan tests/test_qwen_re
 	./tests/test_vulkan_runtime
 	./tests/test_vulkan_streaming
 	./tests/test_vulkan_moe_repack
+	./tests/test_vulkan_moe_repack qwen35b
 else
 test: ds4_test ds4_agent_test ds4-eval q4k-dot-test mxfp4-dot-test test-session-state test-linux-memory test-engram test-web-recovery \
 	tests/test_layer_pack tests/test_engine_mgpu_placement tests/test_gpu_args \

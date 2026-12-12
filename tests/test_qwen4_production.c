@@ -44,13 +44,15 @@ static void check_production(const char *name,const float *out,const double *ref
     require_ok(worst<=3e-5*scale,"unchanged expert tolerance");
 }
 int main(int argc,char **argv) {
-    require_ok(argc==3,"expected Q2|Q4|Q4-35B|BF16-35B and a token count");
+    require_ok(argc==3,"expected Q2|Q4|Q2-35B|Q4-35B|BF16-35B and a token count");
     const bool bf16=!strcmp(argv[1],"BF16-35B");
-    const bool small=!strcmp(argv[1],"Q4-35B")||bf16;
+    const bool q2=!strcmp(argv[1],"Q2")||!strcmp(argv[1],"Q2-35B");
+    const bool small=!strcmp(argv[1],"Q4-35B")||!strcmp(argv[1],"Q2-35B")||bf16;
     const unsigned PE=small?2048:2560, PF=small?512:640, PNE=small?256:512;
     const unsigned PNS=small?8:10, PNO=small?8:11;
-    unsigned type=bf16?30:!strcmp(argv[1],"Q2")?16:12,dtype=bf16?30:small?12:type==16?10:39;
-    unsigned T=(unsigned)strtoul(argv[2],NULL,10),DF=dtype==10?768:PF;
+    /* Q2 pairs IQ2_XXS gate/up with Q2_K down rows padded to whole blocks. */
+    unsigned type=bf16?30:q2?16:12,dtype=bf16?30:q2?10:small?12:39;
+    unsigned T=(unsigned)strtoul(argv[2],NULL,10),DF=dtype==10?(PF+255)/256*256:PF;
     require_ok((small||!strcmp(argv[1],"Q2")||!strcmp(argv[1],"Q4")) && T>0 && T<=8193,"arguments");
     arena_t a={.size=UINT64_C(4)<<30};
 #ifdef DS4_VULKAN_BUILD

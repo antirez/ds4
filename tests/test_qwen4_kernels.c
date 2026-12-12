@@ -4903,6 +4903,10 @@ int main(void) {
         test_moe_types_shared(&arena, 16, 8, 2048, 512, 1, 30u, 30u, 30u);
         test_moe_types_shared(&arena, 16, 8, 2048, 512, 2, 30u, 30u, 30u);
         test_moe_types_shared(&arena, 16, 8, 2048, 512, 37, 30u, 30u, 30u);
+        /* The Q2 recipe: IQ2_XXS gate/up, unpadded Q2_K down, BF16 shared expert. */
+        test_moe_types_shared(&arena, 16, 8, 2048, 512, 1, 16u, 10u, 30u);
+        test_moe_types_shared(&arena, 16, 8, 2048, 512, 2, 16u, 10u, 30u);
+        test_moe_types_shared(&arena, 16, 8, 2048, 512, 37, 16u, 10u, 30u);
         for (uint32_t t = 1; t <= 8; t *= 2) test_dense_mm(&arena, 2048, 41, t, 30u);
         test_dense_mm(&arena, 2048, 2048, 1, 30u);
         test_dense_mm(&arena, 2048, 2048, 3, 30u);

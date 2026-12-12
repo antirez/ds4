@@ -22,7 +22,7 @@ layout(constant_id = 0) const uint SHARED_TYPE = 8u;
 layout(constant_id = 1) const uint UNUSED1 = 0u;
 layout(constant_id = 2) const uint UNUSED2 = 0u;
 
-/* Byte-Neutral Aligned-Interleaved IQ2_XXS MoE Gate+Up Decode (+ Q8_0 shared):
+/* Byte-Neutral Aligned-Interleaved IQ2_XXS MoE Gate+Up Decode (+ Q8_0 or BF16 shared):
  * - Exact 2.0625 bpw (0.0% RAM growth), repacked in-place into pc.gate (experts 0..NE/2-1)
  *   and pc.up (experts NE/2..NE-1) as [qa: 16B uvec4(g_ag,g_as,u_ag,u_as)][db: f16vec2(dg,du)].
  * - 256 threads (8 subgroups), 8 lanes/row -> 32 rows/WG.
@@ -91,6 +91,28 @@ void main() {
                 u0 = fma(du, us, u0);
                 gptr += 272ul;
                 uptr += 272ul;
+            }
+        } else if (SHARED_TYPE == 30u) {
+            /* BF16 shared expert (Qwen4-35B): each lane reads 32 weights per block. */
+            uint64_t gptr = pc.shared_gate + uint64_t(row) * uint64_t(pc.shared_row_bytes) + uint64_t(k_lane) * 64ul;
+            uint64_t uptr = pc.shared_up   + uint64_t(row) * uint64_t(pc.shared_row_bytes) + uint64_t(k_lane) * 64ul;
+            for (uint kb = k_lane; kb < nk; kb += 8u) {
+                uint xi = kb * 8u;
+                U32V4Ref gr = U32V4Ref(gptr), ur = U32V4Ref(uptr);
+                for (uint j = 0u; j < 4u; j++) {
+                    vec4 xa = vec4(s_x[xi + j * 2u]), xb = vec4(s_x[xi + j * 2u + 1u]);
+                    uvec4 qg = gr.v[j], qu = ur.v[j];
+                    g0 += dot(vec4(uintBitsToFloat(qg.x << 16u), uintBitsToFloat(qg.x & 0xffff0000u),
+                                   uintBitsToFloat(qg.y << 16u), uintBitsToFloat(qg.y & 0xffff0000u)), xa)
+                        + dot(vec4(uintBitsToFloat(qg.z << 16u), uintBitsToFloat(qg.z & 0xffff0000u),
+                                   uintBitsToFloat(qg.w << 16u), uintBitsToFloat(qg.w & 0xffff0000u)), xb);
+                    u0 += dot(vec4(uintBitsToFloat(qu.x << 16u), uintBitsToFloat(qu.x & 0xffff0000u),
+                                   uintBitsToFloat(qu.y << 16u), uintBitsToFloat(qu.y & 0xffff0000u)), xa)
+                        + dot(vec4(uintBitsToFloat(qu.z << 16u), uintBitsToFloat(qu.z & 0xffff0000u),
+                                   uintBitsToFloat(qu.w << 16u), uintBitsToFloat(qu.w & 0xffff0000u)), xb);
+                }
+                gptr += 512ul;
+                uptr += 512ul;
             }
         }
     } else {
