@@ -449,12 +449,14 @@ struct cuda_model_arena {
 
 static constexpr uint64_t CUDA_QWEN4_EXPERT_STAGE_BYTES = 16ull << 20;
 static uint4 *g_qwen4_expert_stage;
+static uint64_t g_qwen4_expert_stage_bytes;
 static constexpr unsigned CUDA_QWEN4_EXPERT_CACHE_SLOTS = 32;
 static constexpr unsigned CUDA_QWEN4_EXPERT_CACHE_SELECTED = 8;
+static constexpr unsigned CUDA_QWEN4_EXPERT_CACHE_ROWS = 3;
 struct cuda_qwen4_expert_cache_state {
     int tags[CUDA_QWEN4_EXPERT_CACHE_SLOTS];
-    int slots[CUDA_QWEN4_EXPERT_CACHE_SELECTED];
-    int misses[CUDA_QWEN4_EXPERT_CACHE_SELECTED];
+    int slots[CUDA_QWEN4_EXPERT_CACHE_ROWS * CUDA_QWEN4_EXPERT_CACHE_SELECTED];
+    int misses[CUDA_QWEN4_EXPERT_CACHE_ROWS * CUDA_QWEN4_EXPERT_CACHE_SELECTED];
     uint32_t next_victim, hits, fills;
 };
 struct cuda_qwen4_expert_cache {
@@ -2747,6 +2749,7 @@ static void cuda_model_range_release_all(void) {
     if (g_qwen4_expert_stage) {
         (void)cudaFree(g_qwen4_expert_stage);
         g_qwen4_expert_stage = NULL;
+        g_qwen4_expert_stage_bytes = 0;
     }
     for (const cuda_model_range &r : g_model_ranges) {
         if (r.host_registered && r.registered_base) {
@@ -5438,8 +5441,11 @@ extern "C" void ds4_gpu_cache_resident_ranges(const void *model_map,
     fprintf(stderr, "ds4: CUDA cached %.2f GiB of Qwen4 weights in VRAM (%.2f GiB non-routed)\n",
             payload_bytes / 1073741824.0, priority_bytes / 1073741824.0);
     if (!g_qwen4_expert_stage && getenv("DS4_CUDA_QWEN4_STAGE_EXPERTS")) {
-        if (cuda_ok(cudaMalloc((void **)&g_qwen4_expert_stage, CUDA_QWEN4_EXPERT_STAGE_BYTES),
+        const uint64_t bytes = getenv("DS4_CUDA_QWEN4_MTP_CACHE") ?
+            2 * CUDA_QWEN4_EXPERT_STAGE_BYTES : CUDA_QWEN4_EXPERT_STAGE_BYTES;
+        if (cuda_ok(cudaMalloc((void **)&g_qwen4_expert_stage, bytes),
                     "Qwen4 expert staging allocation")) {
+            g_qwen4_expert_stage_bytes = bytes;
             fprintf(stderr, "ds4: CUDA stages Q4 experts selected for single-token decode\n");
         } else {
             (void)cudaGetLastError();
@@ -5452,6 +5458,10 @@ extern "C" int ds4_gpu_qwen4_cache_routed_experts(const ds4_gpu_stream_expert_ta
                                                   uint64_t reserve) {
     if (!g_qwen4_expert_stage || !count || !selected ||
         selected > CUDA_QWEN4_EXPERT_CACHE_SELECTED || g_qwen4_expert_cache_storage) return 0;
+    /* The larger verifier staging allocation already consumed headroom.
+     * Charge the increase there so it does not displace a layer-wide slot. */
+    const uint64_t verifier_scratch = g_qwen4_expert_stage_bytes - CUDA_QWEN4_EXPERT_STAGE_BYTES;
+    reserve -= std::min(reserve, verifier_scratch);
     size_t free_bytes = 0, total_bytes = 0;
     if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess || reserve >= free_bytes) return 0;
     const uint64_t limit = cuda_model_cache_limit_bytes();
@@ -5511,6 +5521,8 @@ extern "C" int ds4_gpu_qwen4_cache_routed_experts(const ds4_gpu_stream_expert_ta
     g_model_range_bytes += weight_bytes + state_bytes;
     fprintf(stderr, "ds4: CUDA keeps %u routed Qwen4 experts per layer for %u layers (%.2f GiB)\n",
             slots, count, weight_bytes / 1073741824.0);
+    if (g_qwen4_expert_stage_bytes > CUDA_QWEN4_EXPERT_STAGE_BYTES)
+        fprintf(stderr, "ds4: CUDA reuses routed Qwen4 experts in MTP verification batches\n");
     return 1;
 }
 

@@ -571,7 +571,8 @@ template<unsigned TYPE, bool DOWN, bool BF16_SHARED = false>
 __global__ void moe_mv(float *out, const float *x, const int *selected,
         const char *w0, const char *w1, const char *sh0, const char *sh1,
         unsigned shared_type, unsigned NE, unsigned NS, unsigned K, unsigned M,
-        uint64_t rb, uint64_t srb, bool staged, const int *cache_slots) {
+        uint64_t rb, uint64_t srb, bool staged, const int *cache_slots, unsigned capacity,
+        const char *overflow0, const char *overflow1) {
     if (BF16_SHARED) shared_type = 30;
     const unsigned row = blockIdx.x * 4 + threadIdx.x / 32, slot = blockIdx.y, t = blockIdx.z;
     __shared__ uint64_t grid_table[TYPE == 16 ? 256 : 1];
@@ -598,11 +599,19 @@ __global__ void moe_mv(float *out, const float *x, const int *selected,
         }
         a = sum(a); b = sum(b);
     } else {
-        const int e = selected[(uint64_t)t * NS + slot];
+        const uint64_t route = (uint64_t)t * NS + slot;
+        const int e = selected[route];
         if (e >= 0 && (unsigned)e < NE) {
-            const unsigned expert = TYPE == 12 && staged ? slot : (unsigned)e;
-            const unsigned weight_slot = TYPE == 12 && cache_slots ? (unsigned)cache_slots[slot] : expert;
-            const uint64_t off = ((uint64_t)weight_slot * M + row) * rb;
+            unsigned expert = TYPE == 12 && staged ? (unsigned)route : (unsigned)e;
+            if (TYPE == 12 && cache_slots) {
+                expert = (unsigned)cache_slots[route];
+                if (expert >= capacity) {
+                    expert -= capacity;
+                    w0 = overflow0;
+                    w1 = overflow1;
+                }
+            }
+            const uint64_t off = ((uint64_t)expert * M + row) * rb;
             if ((TYPE == 16 || TYPE == 10 || TYPE == 12 || TYPE == 39) && !((uintptr_t)xt&15)) {
                 for (unsigned i = (threadIdx.x&31)*4; i < K; i += 128) {
                     const float4 xv = *(const float4 *)(xt+i);
@@ -652,13 +661,19 @@ __global__ void q4_plan_expert_cache(cuda_qwen4_expert_cache_state *cache,
             break;
         }
         if (cache->slots[i] >= 0) continue;
-        while (keep & (UINT32_C(1) << next)) next = next + 1 == capacity ? 0 : next + 1;
-        cache->slots[i] = next;
         cache->misses[i] = 1;
-        cache->tags[next] = expert;
-        keep |= UINT32_C(1) << next;
-        next = next + 1 == capacity ? 0 : next + 1;
         fills++;
+        if (__popc(keep) == capacity) {
+            /* A verifier may select more distinct experts than the cache has
+             * slots. Keep every live slot and stage the excess for this pass. */
+            cache->slots[i] = capacity + i;
+        } else {
+            while (keep & (UINT32_C(1) << next)) next = next + 1 == capacity ? 0 : next + 1;
+            cache->slots[i] = next;
+            cache->tags[next] = expert;
+            keep |= UINT32_C(1) << next;
+            next = next + 1 == capacity ? 0 : next + 1;
+        }
     }
     if (stats) {
         const bool initialized = cache->next_victim < capacity;
@@ -670,13 +685,19 @@ __global__ void q4_plan_expert_cache(cuda_qwen4_expert_cache_state *cache,
 
 __global__ void q4_stage_experts(uint4 *dst0, uint4 *dst1, const uint4 *src0,
         const uint4 *src1, const int *selected, unsigned experts, uint64_t words,
-        const cuda_qwen4_expert_cache_state *cache) {
+        const cuda_qwen4_expert_cache_state *cache, unsigned capacity, uint4 *overflow0, uint4 *overflow1) {
     const unsigned slot = blockIdx.y;
     const int expert = selected[slot];
     if (expert < 0 || (unsigned)expert >= experts || (cache && !cache->misses[slot])) return;
     const uint64_t first = (uint64_t)blockIdx.x * blockDim.x * 4 + threadIdx.x;
     const uint64_t src = (uint64_t)expert * words;
-    const uint64_t dst = (uint64_t)(cache ? cache->slots[slot] : slot) * words;
+    unsigned destination = cache ? (unsigned)cache->slots[slot] : slot;
+    if (cache && destination >= capacity) {
+        destination -= capacity;
+        dst0 = overflow0;
+        dst1 = overflow1;
+    }
+    const uint64_t dst = (uint64_t)destination * words;
 #pragma unroll
     for (unsigned i = 0; i < 4; i++) {
         const uint64_t word = first + i * blockDim.x;
@@ -689,7 +710,8 @@ __global__ void q4_stage_experts(uint4 *dst0, uint4 *dst1, const uint4 *src0,
 
 static const cuda_qwen4_expert_cache *qwen_expert_cache(const void *map, uint64_t offset,
         unsigned tokens, unsigned type, unsigned selected) {
-    if (!g_qwen4_expert_cache_storage || map != g_model_host_base || tokens != 1 || type != 12 ||
+    if (!g_qwen4_expert_cache_storage || map != g_model_host_base || type != 12 ||
+        tokens > CUDA_QWEN4_EXPERT_CACHE_ROWS || (tokens > 1 && g_qwen4_expert_stage_bytes <= CUDA_QWEN4_EXPERT_STAGE_BYTES) ||
         selected > CUDA_QWEN4_EXPERT_CACHE_SELECTED || selected > g_qwen4_expert_cache_slots) return NULL;
     const auto found = g_qwen4_expert_caches.find(offset);
     return found == g_qwen4_expert_caches.end() ? NULL : &found->second;
@@ -707,27 +729,32 @@ static int moe_mv_dispatch(float *out, const float *x, const int *sel,
         const cuda_qwen4_expert_cache *cache) {
     const uint64_t rb = expert_row_bytes(type, K), srb = row_bytes(st, K);
     const uint64_t slot_bytes = rb * M;
-    const bool staged = g_qwen4_expert_stage && type == 12 && T == 1 &&
+    const bool compatible_cache = cache && cache->bytes_per_expert == slot_bytes && down == (cache->second == NULL);
+    const bool staged = g_qwen4_expert_stage && type == 12 && (T == 1 || compatible_cache) &&
         slot_bytes % sizeof(uint4) == 0 &&
-        slot_bytes * NS * (down ? 1u : 2u) <= CUDA_QWEN4_EXPERT_STAGE_BYTES &&
+        slot_bytes * T * NS * (down ? 1u : 2u) <= g_qwen4_expert_stage_bytes &&
         (qwen_weight_in_host_mapping(w0) || (!down && qwen_weight_in_host_mapping(w1)));
     const int *cache_slots = NULL;
+    uint4 *overflow0 = NULL, *overflow1 = NULL;
     if (staged) {
         const uint64_t words = slot_bytes / sizeof(uint4);
         uint4 *stage0 = g_qwen4_expert_stage;
-        uint4 *stage1 = down ? NULL : stage0 + words * NS;
+        uint4 *stage1 = down ? NULL : stage0 + words * T * NS;
         cuda_qwen4_expert_cache_state *plan = NULL;
-        if (cache && cache->bytes_per_expert == slot_bytes && down == (cache->second == NULL)) {
+        if (compatible_cache) {
+            overflow0 = stage0;
+            overflow1 = stage1;
             stage0 = cache->first;
             stage1 = cache->second;
             plan = cache->state;
             cache_slots = plan->slots;
             q4_plan_expert_cache<<<1, 1, 0, cuda_decode_stream()>>>(
-                plan, sel, NE, NS, g_qwen4_expert_cache_slots, g_qwen4_expert_stats != NULL);
+                plan, sel, NE, T * NS, g_qwen4_expert_cache_slots, g_qwen4_expert_stats != NULL);
             if (!launched()) return 0;
         }
-        q4_stage_experts<<<dim3((words + 1023u) / 1024u, NS), 256, 0, cuda_decode_stream()>>>(
-            stage0, stage1, (const uint4 *)w0, (const uint4 *)w1, sel, NE, words, plan);
+        q4_stage_experts<<<dim3((words + 1023u) / 1024u, T * NS), 256, 0, cuda_decode_stream()>>>(
+            stage0, stage1, (const uint4 *)w0, (const uint4 *)w1, sel, NE, words,
+            plan, g_qwen4_expert_cache_slots, overflow0, overflow1);
         if (!launched()) {
             if (plan && !g_decode_graph_capturing) {
                 (void)cudaMemsetAsync(plan, 0xff, sizeof(*plan), cuda_decode_stream());
@@ -739,8 +766,8 @@ static int moe_mv_dispatch(float *out, const float *x, const int *sel,
     }
     const dim3 grid((M + 3) / 4, NS + (st != UINT_MAX), T);
 #define QWEN_MOE_CALL(TYPE, BF16) \
-    if (down) moe_mv<TYPE, true, BF16><<<grid,128,0,cuda_decode_stream()>>>(out,x,sel,w0,w1,s0,s1,st,NE,NS,K,M,rb,srb,staged,cache_slots); \
-    else moe_mv<TYPE, false, BF16><<<grid,128,0,cuda_decode_stream()>>>(out,x,sel,w0,w1,s0,s1,st,NE,NS,K,M,rb,srb,staged,cache_slots)
+    if (down) moe_mv<TYPE, true, BF16><<<grid,128,0,cuda_decode_stream()>>>(out,x,sel,w0,w1,s0,s1,st,NE,NS,K,M,rb,srb,staged,cache_slots,g_qwen4_expert_cache_slots,(const char *)overflow0,(const char *)overflow1); \
+    else moe_mv<TYPE, false, BF16><<<grid,128,0,cuda_decode_stream()>>>(out,x,sel,w0,w1,s0,s1,st,NE,NS,K,M,rb,srb,staged,cache_slots,g_qwen4_expert_cache_slots,(const char *)overflow0,(const char *)overflow1)
 #define QWEN_MOE(TYPE) case TYPE: QWEN_MOE_CALL(TYPE, false); break
     switch (type) {
     QWEN_MOE(0); QWEN_MOE(1); QWEN_MOE(2); QWEN_MOE(8); QWEN_MOE(10);

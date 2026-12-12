@@ -163,6 +163,11 @@ The main model checks every proposal against all 248,320 tokens. When
 you use temperature sampling it accepts a guess only if it would have
 sampled that token. A wrong guess leaves the draw for the next step.
 
+With the discrete CUDA expert cache enabled, `DS4_CUDA_QWEN4_MTP_CACHE=1`
+also reuses routed weights during verification. The device stages experts
+that cannot fit in retained slots for that batch. Use `--mtp-timing` to
+compare generation speed and draft acceptance on your workload.
+
 Try this prompt with greedy decoding to see how often the predictor
 guesses right.
 
