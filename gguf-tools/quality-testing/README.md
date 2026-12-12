@@ -202,6 +202,14 @@ Use `data/flash/manifest.tsv` for Flash GGUFs and
 care which model produced the manifest; the manifest path selects the
 continuation set.
 
+For resident Qwen4-35B Q4_K on Vulkan, build the scorer from the repository
+root with `make VULKAN=1 gguf-tools/quality-testing/score_official` after
+`make vulkan`. Score the same manifest twice, adding
+`--qwen-refit gguf/Qwen4-35B-A3B-BF16.gguf` to the second run. Keep the
+case order fixed. Adaptive weights carry over between cases in the same
+process, and background update timing can vary between runs. Check the
+published update count on stderr before interpreting differences.
+
 Add `--continued-prefill N` to process each prompt in two calls, leaving its
 last `N` tokens for the second call. This checks continued-prefill quality
 against the same official answers. Every prompt must contain more than `N`

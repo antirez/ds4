@@ -23,6 +23,9 @@ static void usage(const char *prog) {
     fprintf(stderr,
             "usage: %s MODEL manifest.tsv OUT.tsv [ctx] "
             "[--quality] [--rendered-prompt] "
+#ifdef DS4_VULKAN_BUILD
+            "[--qwen-refit BF16.gguf] "
+#endif
             "[--gpu-vram N[,N,...]|auto] [--gpu-devices N[,N,...]] "
             "[--cuda-tensor-parallel] "
             "[--ssd-streaming] [--ssd-streaming-cold] "
@@ -682,6 +685,7 @@ int main(int argc, char **argv) {
     bool ctx_set = false;
     bool quality = false;
     bool rendered_prompt = false;
+    const char *qwen_refit_path = NULL;
     const char *gpu_vram_arg = NULL;
     const char *gpu_devices_arg = NULL;
     bool cuda_tensor_parallel = false;
@@ -737,6 +741,8 @@ int main(int argc, char **argv) {
             quality = true;
         } else if (!strcmp(arg, "--rendered-prompt")) {
             rendered_prompt = true;
+        } else if (!strcmp(arg, "--qwen-refit")) {
+            qwen_refit_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--gpu-vram")) {
             gpu_vram_arg = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--gpu-devices")) {
@@ -799,6 +805,7 @@ int main(int argc, char **argv) {
 
     ds4_engine_options opt = {
         .model_path = model_path,
+        .qwen_refit_path = qwen_refit_path,
 #ifdef DS4_TEST_HOOKS
         .mtp_path = mtp_path,
         .dspark = mtp_path != NULL,
