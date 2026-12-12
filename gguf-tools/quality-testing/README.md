@@ -319,6 +319,42 @@ gguf-tools/quality-testing/score_official \
   --ssd-streaming
 ```
 
+### Local Qwen4 topic benchmark
+
+Run from the repository root with both Qwen4-35B-A3B GGUFs in `gguf/`
+and a fresh output directory. Use `--model` and `--bf16` to override the
+Q4_K and BF16 paths.
+
+```sh
+make VULKAN=1 gguf-tools/quality-testing/score_official
+python3 gguf-tools/quality-testing/qwen4_topics.py misc/qwen4-results
+```
+
+The [16 prompts](qwen4-local-bf16/prompts.jsonl) cover eight topics,
+including Logudorese storytelling and Campidanese translation. The
+[reference](qwen4-local-bf16/reference.jsonl) was generated locally with
+`Qwen4-35B-A3B-BF16.gguf` on Vulkan, cold SSD streaming, a 24 GiB expert
+cache, context 2048, no system message and thinking disabled. Each step
+stores the five highest log probabilities and token bytes in descending
+order. The first entry is the greedy choice. Generation stopped at 80
+tokens per case. These short continuations test fidelity to BF16 and
+provide no ground truth for factual accuracy or language quality.
+
+The scorer's optional `--reference-tokens` mode preserves the generated
+token boundaries. Use it with exact token bytes and a matching vocabulary.
+It rejects missing or ambiguous target tokens and checks that their bytes
+reproduce the continuation. Tokenizing the combined text otherwise merges
+two tokens in each Sardinian case.
+
+The script scores a static baseline and two fresh adaptive processes in
+opposite prompt orders. It validates both pairs, checks the update traces
+against the engine totals and writes `report.md` alongside the TSVs and
+logs. Each adaptive process retains its updates across prompts. Topic
+counts reflect when the workers' results were applied. Timing and prompt
+order affect the counts. See [runtime metrics](../../docs/VULKAN_PORT.md)
+for how errors are weighted. An [example run](qwen4-local-bf16/results.md)
+shows the effect of prompt order on the M1 Max.
+
 ## 5. Compare
 
 ```sh

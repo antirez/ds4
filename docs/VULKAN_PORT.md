@@ -113,9 +113,23 @@ Avoid reusing saved checkpoints across experiments.
   snapshot that has drifted by more than 0.20 is discarded. A failed
   read disables further refits and leaves the last published weights usable.
 
-At exit, `published` counts applied triplets and `stale` counts discarded
-snapshots. The reported error compares the old and new blocks on the same
-activation samples. Lower error does not guarantee better model accuracy.
+At exit, `published` counts applied gate/up/down updates that changed at
+least one block. `distinct` counts unique (layer, expert) pairs, so
+`published - distinct` gives repeat adaptations. `stale` counts discarded
+snapshots and `unchanged` counts fits that retained every block. Neither
+counter includes unfinished jobs at shutdown.
+
+Each update compares activation-weighted squared reconstruction error
+against BF16 across all 12,288 blocks of the triplet on the same snapshot.
+`mean_reduction` averages the percentage decrease per applied update.
+`pooled_reduction` computes the percentage decrease in the sum of errors.
+Both display zero if nothing was applied. Set `DS4_QWEN_REFIT_TRACE=1` for
+one stderr line per update with layer, expert, hit count, changed blocks
+and errors before and after the fit.
+
+Lower reconstruction error does not guarantee better model accuracy.
+Use the [Qwen4 topic benchmark](../gguf-tools/quality-testing/README.md#local-qwen4-topic-benchmark)
+to compare continuation scores and refit counts against local BF16.
 For an end-to-end comparison, run the same `--perplexity-file FILE -n 1024`
 in fresh processes with and without `--qwen-refit`, omitting `-p`. Lower
 perplexity is better. Short prompts may finish before any update is ready.

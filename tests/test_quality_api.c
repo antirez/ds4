@@ -16,8 +16,8 @@ static const int *sync_tokens;
 
 char *quality_test_token_text(ds4_engine *engine, int token, size_t *len) {
     (void)engine;
-    const char *text[] = {"A", "B", "AB", "", "\xf0\x9f"};
-    assert(token >= 0 && token < 5);
+    const char *text[] = {"A", "B", "AB", "", "\xf0\x9f", "A"};
+    assert(token >= 0 && token < 6);
     *len = strlen(text[token]);
     char *copy = malloc(*len + 1);
     assert(copy);
@@ -41,6 +41,35 @@ void quality_test_tokenize_text(ds4_engine *engine, const char *text, ds4_tokens
 void quality_test_tokens_free(ds4_tokens *tokens) {
     free(tokens->v);
     memset(tokens, 0, sizeof(*tokens));
+}
+
+void ds4_tokens_push(ds4_tokens *tokens, int id) {
+    assert(tokens->len < 2);
+    tokens->v[tokens->len++] = id;
+}
+
+static void check_reference_tokens(void) {
+    rax *map = reference_vocab(NULL, 5);
+    api_pos pos[] = {
+        {.bytes = (unsigned char *)"AB", .len = 2},
+        {.bytes = (unsigned char *)"A", .len = 1},
+    };
+    api_ref ref = {.pos = pos, .n_pos = 2};
+    int ids[2];
+    ds4_tokens target = {.v = ids};
+    assert(reference_target(map, &ref, "ABA", &target));
+    assert(target.len == 2 && ids[0] == 2 && ids[1] == 0);
+    assert(api_ref_matches_target(NULL, &ref, &target));
+    const char *bad[] = {"AB", "ABB", "ABAA"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
+        target.len = 0;
+        assert(!reference_target(map, &ref, bad[i], &target));
+    }
+    raxFree(map);
+    map = reference_vocab(NULL, 6);
+    target.len = 0;
+    assert(!reference_target(map, &ref, "ABA", &target)); // ambiguous "A"
+    raxFree(map);
 }
 
 static void check_top1(void) {
@@ -84,7 +113,7 @@ static void check_top1(void) {
         for (int rotation = 0; rotation < rotations; rotation++) {
             for (int greedy = 0; greedy < 3; greedy++) {
                 api_metrics metrics = {.top1_count = 7, .top1_match = 3};
-                const int token = api_top1_update(NULL, pos, greedy, &metrics);
+                const int token = api_top1_update(NULL, NULL, pos, greedy, &metrics);
                 const int match = !!(fixtures[f].matches & (1u << greedy));
                 assert(metrics.top1_count == 7 + fixtures[f].count);
                 assert(metrics.top1_match == 3 + match);
@@ -164,6 +193,7 @@ static void check_continued_prefill(void) {
 }
 
 int main(void) {
+    check_reference_tokens();
     check_continued_prefill();
     check_token_alignment();
     check_top1();

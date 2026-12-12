@@ -2,6 +2,7 @@
 #include "ds4_distributed.h"
 #include "ds4_gpu_args.h"
 #include "ds4_ssd.h"
+#include "rax.h"
 #include "ds4_tp.h"
 
 #include <ctype.h>
@@ -22,7 +23,7 @@ static void die(const char *msg) {
 static void usage(const char *prog) {
     fprintf(stderr,
             "usage: %s MODEL manifest.tsv OUT.tsv [ctx] "
-            "[--quality] [--rendered-prompt] "
+            "[--quality] [--rendered-prompt] [--reference-tokens] "
 #ifdef DS4_VULKAN_BUILD
             "[--qwen-refit BF16.gguf] "
 #endif
@@ -514,7 +515,44 @@ static bool api_ref_matches_target(ds4_engine *engine, const api_ref *ref,
     return true;
 }
 
-static int api_alt_token_id(ds4_engine *engine, const api_alt *alt) {
+/* Greedy generation can emit a different segmentation from tokenizing
+ * the completed text. Only use this map with exact-byte references from
+ * the same vocabulary. Duplicate byte strings cannot identify a token. */
+static rax *reference_vocab(ds4_engine *engine, int n_vocab) {
+    rax *map = raxNew();
+    if (!map) die("out of memory");
+    for (int id = 0; id < n_vocab; id++) {
+        size_t len;
+        unsigned char *key = (unsigned char *)ds4_token_text(engine, id, &len);
+        if (len) {
+            void *value = raxFind(map, key, len) == raxNotFound ? (void *)(intptr_t)(id + 1) : NULL;
+            if (!raxInsert(map, key, len, value, NULL) && errno == ENOMEM) die("out of memory");
+        }
+        free(key);
+    }
+    return map;
+}
+
+static int reference_id(rax *map, unsigned char *bytes, int len) {
+    if (!bytes || len <= 0) return -1;
+    void *value = raxFind(map, bytes, len);
+    return !value || value == raxNotFound ? -1 : (int)(intptr_t)value - 1;
+}
+
+static bool reference_target(rax *map, const api_ref *ref, const char *text, ds4_tokens *target) {
+    size_t left = strlen(text);
+    for (int i = 0; i < ref->n_pos; i++) {
+        const api_pos *pos = &ref->pos[i];
+        int id = reference_id(map, pos->bytes, pos->len);
+        if (id < 0 || (size_t)pos->len > left || memcmp(text, pos->bytes, pos->len)) return false;
+        ds4_tokens_push(target, id);
+        text += pos->len;
+        left -= pos->len;
+    }
+    return ref->n_pos > 0 && !left;
+}
+
+static int api_alt_token_id(ds4_engine *engine, rax *map, const api_alt *alt) {
     if (!alt || !alt->bytes || alt->len <= 0) return -1;
     for (int i = 0; i < alt->len; i++) {
         if (alt->bytes[i] == 0) return -1;
@@ -523,6 +561,7 @@ static int api_alt_token_id(ds4_engine *engine, const api_alt *alt) {
         if (i + 2 < alt->len && alt->bytes[i] == 0xef &&
             alt->bytes[i + 1] == 0xbf && alt->bytes[i + 2] == 0xbd) return -1;
     }
+    if (map) return reference_id(map, alt->bytes, alt->len);
     char *text = malloc((size_t)alt->len + 1);
     if (!text) die("out of memory");
     memcpy(text, alt->bytes, (size_t)alt->len);
@@ -544,7 +583,7 @@ static int api_alt_token_id(ds4_engine *engine, const api_alt *alt) {
     return id;
 }
 
-static int api_top1_update(ds4_engine *engine, const api_pos *pos,
+static int api_top1_update(ds4_engine *engine, rax *map, const api_pos *pos,
                            int greedy, api_metrics *metrics) {
     double best = -INFINITY;
     for (int j = 0; j < pos->n_alts; j++) {
@@ -556,7 +595,7 @@ static int api_top1_update(ds4_engine *engine, const api_pos *pos,
     int ref = -1;
     for (int j = 0; j < pos->n_alts; j++) {
         if (pos->alts[j].logprob != best) continue;
-        const int tok = api_alt_token_id(engine, &pos->alts[j]);
+        const int tok = api_alt_token_id(engine, map, &pos->alts[j]);
         if (tok >= 0 && (ref < 0 || tok == greedy)) ref = tok;
     }
     if (ref >= 0) {
@@ -685,6 +724,7 @@ int main(int argc, char **argv) {
     bool ctx_set = false;
     bool quality = false;
     bool rendered_prompt = false;
+    bool reference_tokens = false;
     const char *qwen_refit_path = NULL;
     const char *gpu_vram_arg = NULL;
     const char *gpu_devices_arg = NULL;
@@ -741,6 +781,8 @@ int main(int argc, char **argv) {
             quality = true;
         } else if (!strcmp(arg, "--rendered-prompt")) {
             rendered_prompt = true;
+        } else if (!strcmp(arg, "--reference-tokens")) {
+            reference_tokens = true;
         } else if (!strcmp(arg, "--qwen-refit")) {
             qwen_refit_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--gpu-vram")) {
@@ -919,6 +961,7 @@ int main(int argc, char **argv) {
     }
 
     const int n_vocab = ds4_engine_vocab_size(engine);
+    rax *token_map = reference_tokens ? reference_vocab(engine, n_vocab) : NULL;
     float *logits = malloc((size_t)n_vocab * sizeof(logits[0]));
     if (!logits) die("out of memory");
 #ifdef DS4_TEST_HOOKS
@@ -980,7 +1023,15 @@ int main(int argc, char **argv) {
         } else {
             ds4_encode_chat_prompt(engine, NULL, prompt_text, DS4_THINK_NONE, &prompt);
         }
-        ds4_tokenize_text(engine, cont_text, &target);
+        if (resp_path && resp_path[0]) have_api = api_ref_load(resp_path, &ref);
+        if (reference_tokens) {
+            if (!have_api || !reference_target(token_map, &ref, cont_text, &target)) {
+                fprintf(stderr, "%s cannot map exact reference tokens to the continuation and vocabulary\n", id);
+                return 1;
+            }
+        } else {
+            ds4_tokenize_text(engine, cont_text, &target);
+        }
         if (getenv("DS4_SCORE_DEBUG")) {
             fprintf(stderr, "%s prompt ids (%d):", id, prompt.len);
             for (int i = 0; i < prompt.len; i++) fprintf(stderr, " %d", prompt.v[i]);
@@ -994,7 +1045,6 @@ int main(int argc, char **argv) {
             return 1;
         }
         if (resp_path && resp_path[0]) {
-            have_api = api_ref_load(resp_path, &ref);
             if (!have_api) {
                 fprintf(stderr, "%s warning: no API logprobs parsed from %s\n", id, resp_path);
             } else if (ref.n_pos != target.len) {
@@ -1076,7 +1126,7 @@ int main(int argc, char **argv) {
 
             if (api_aligned) {
                 const api_pos *ap = &ref.pos[i];
-                const int ref_tok = api_top1_update(engine, ap, greedy, &cm);
+                const int ref_tok = api_top1_update(engine, token_map, ap, greedy, &cm);
                 if (getenv("DS4_SCORE_DEBUG")) {
                     fprintf(stderr, "  pos %d: target=%d ref_top=%d target_lp=%.3f ref_lp=%.3f greedy=%d\n",
                             i, target.v[i], ref_tok, target_lp, ap->logprob, greedy);
@@ -1101,7 +1151,7 @@ int main(int argc, char **argv) {
 
                     cm.top_items += ap->n_alts;
                     for (int j = 0; j < ap->n_alts; j++) {
-                        const int tok = api_alt_token_id(engine, &ap->alts[j]);
+                        const int tok = api_alt_token_id(engine, token_map, &ap->alts[j]);
                         if (tok < 0) continue;
                         const double lp = local_logprob(logits, n_vocab, tok, logsum);
                         if (!isfinite(lp)) continue;
@@ -1235,6 +1285,7 @@ int main(int argc, char **argv) {
 
     fclose(out);
     fclose(mf);
+    if (token_map) raxFree(token_map);
     free(logits);
 #ifdef DS4_TEST_HOOKS
     free(verify_logits);

@@ -19,12 +19,12 @@ enum { N = REFIT_LAYERS * REFIT_EXPERTS, MIN_HITS = 32, STAGES = 3 };
 typedef struct {
     uint32_t last, checked, fitted;
     float heat, drift;
-    bool pending;
+    bool pending, updated;
 } expert_state;
 
 typedef struct {
     enum { EMPTY, QUEUED, WORKING, READY, FAILED } state;
-    uint32_t id, hits;
+    uint32_t id, hits, changed_blocks;
     float energy[REFIT_CHANNELS];
     uint16_t scratch[REFIT_WEIGHTS];
     uint8_t packed[3][REFIT_Q_BYTES];
@@ -43,10 +43,10 @@ struct ds4_refit {
     int workers;
     pthread_mutex_t lock;
     pthread_cond_t cv;
-    bool stop;
+    bool stop, trace;
     refit_job stage[STAGES];
-    uint32_t published, stale;
-    double before, after;
+    uint32_t published, stale, unchanged, distinct;
+    double before, after, sum_reduction;
 };
 
 static uint8_t *resident_matrix(ds4_refit *r, uint32_t id, int part) {
@@ -69,6 +69,7 @@ static bool read_matrix(ds4_refit *r, refit_job *job, int part) {
 
 static bool refit(ds4_refit *r, refit_job *job) {
     job->before = job->after = 0;
+    job->changed_blocks = 0;
     for (int part = 0; part < 3; part++) {
         if (!read_matrix(r, job, part)) return false;
         const uint32_t width = part == 2 ? REFIT_FF : REFIT_EMBD;
@@ -89,6 +90,7 @@ static bool refit(ds4_refit *r, refit_job *job) {
             float a = ds4q_q4_k_error(src, x, w), b = ds4q_q4_k_error(dst, x, w);
             if (!isfinite(a) || !isfinite(b)) return false;
             if (b >= a) memcpy(dst, src, 144);
+            else job->changed_blocks++;
             job->before += a;
             job->after += fminf(a, b);
         }
@@ -129,6 +131,8 @@ ds4_refit *ds4_refit_create(int fd, const ds4_refit_layer *layers) {
     r->fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
     if (r->fd < 0) { free(r); return NULL; }
     memcpy(r->layer, layers, sizeof(r->layer));
+    const char *trace = getenv("DS4_QWEN_REFIT_TRACE");
+    r->trace = trace && !strcmp(trace, "1");
     (void)posix_fadvise(r->fd, 0, 0, POSIX_FADV_RANDOM);
     return r;
 }
@@ -192,14 +196,27 @@ static void publish(ds4_refit *r, refit_job *job) {
         r->stale++;
         e->checked = e->fitted;
     } else {
-        for (int p = 0; p < 3; p++)
-            memcpy(resident_matrix(r, id, p), job->packed[p], REFIT_Q_BYTES);
+        // Even a fit with no better blocks establishes a drift reference.
+        // Count only triplets that actually change the resident weights.
+        if (job->changed_blocks) {
+            for (int p = 0; p < 3; p++)
+                memcpy(resident_matrix(r, id, p), job->packed[p], REFIT_Q_BYTES);
+            if (!e->updated) r->distinct++;
+            e->updated = true;
+            r->published++;
+            r->before += job->before;
+            r->after += job->after;
+            r->sum_reduction += (job->before - job->after) / job->before;
+            if (r->trace)
+                fprintf(stderr, "ds4: Qwen refit layer=%u expert=%u hits=%u blocks=%u before=%.17g after=%.17g\n",
+                        id / REFIT_EXPERTS, id % REFIT_EXPERTS, job->hits,
+                        job->changed_blocks, job->before, job->after);
+        } else {
+            r->unchanged++;
+        }
         memcpy(r->reference + id * REFIT_CHANNELS, job->energy, sizeof(job->energy));
         e->fitted = e->checked = job->hits;
         e->drift = 0;
-        r->before += job->before;
-        r->after += job->after;
-        r->published++;
     }
     e->pending = false;
     job->state = EMPTY;
@@ -264,8 +281,11 @@ void ds4_refit_destroy(ds4_refit *r) {
         for (int i = 0; i < r->workers; i++) pthread_join(r->thread[i], NULL);
         pthread_cond_destroy(&r->cv);
         pthread_mutex_destroy(&r->lock);
-        fprintf(stderr, "ds4: Qwen refit published=%u stale=%u weighted block error %.6g -> %.6g\n",
-                r->published, r->stale, r->before, r->after);
+        fprintf(stderr, "ds4: Qwen refit published=%u stale=%u distinct=%u unchanged=%u "
+                        "weighted block error %.9g -> %.9g mean_reduction=%.4f%% pooled_reduction=%.4f%%\n",
+                r->published, r->stale, r->distinct, r->unchanged, r->before, r->after,
+                r->published ? 100.0 * r->sum_reduction / r->published : 0.0,
+                r->before ? 100.0 * (r->before - r->after) / r->before : 0.0);
     }
     ds4_gpu_tensor_free(r->stats);
     free(r->reference);

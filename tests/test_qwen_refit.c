@@ -100,10 +100,13 @@ int main(void) {
     assert(fabsf(r->live[REFIT_EMBD] - 4.5f) < 1e-5f);
     ds4_refit_boundary(r, 29);
     wait_for_job(r, false);
+    assert(r->stage[0].changed_blocks > 0 && !r->published && !r->distinct);
     assert(r->stage[0].after < r->stage[0].before);
     for (int p = 0; p < 3; p++) assert(!memcmp(resident_matrix(r, 0, p), (uint8_t[144]){0}, 144));
     ds4_refit_boundary(r, 1);
     assert(r->published == 1 && r->reference[0] == r->live[0]);
+    double first_reduction = 1.0 - r->after / r->before;
+    assert(r->distinct == 1 && fabs(first_reduction - r->sum_reduction) < 1e-12);
     for (int p = 0; p < 3; p++) {
         assert(!memcmp(resident_matrix(r, 0, p), r->stage[0].packed[p], REFIT_Q_BYTES));
         assert(memcmp(resident_matrix(r, 0, p), (uint8_t[144]){0}, 144));
@@ -119,9 +122,23 @@ int main(void) {
     observe(r, 64, 2);
     ds4_refit_boundary(r, 64);
     assert(r->stale == 1 && r->published == 1);
+    assert(fabs(first_reduction - r->sum_reduction) < 1e-12);
     wait_for_job(r, false);
+    double second_reduction = 1.0 - r->stage[0].after / r->stage[0].before;
     ds4_refit_boundary(r, 1);
     assert(r->published == 2 && r->reference[2] == r->live[2]);
+    assert(r->distinct == 1 && fabs(first_reduction + second_reduction - r->sum_reduction) < 1e-12);
+    // A completely retained triplet has no percentage to average, even if
+    // the old error is zero. It must not increment the publication count.
+    refit_job *noop = calloc(1, sizeof(*noop));
+    assert(noop);
+    noop->id = REFIT_EXPERTS;
+    noop->hits = 32;
+    r->hits[noop->id] = noop->hits;
+    publish(r, noop);
+    free(noop);
+    assert(r->unchanged == 1 && r->distinct == 1 && r->published == 2);
+    assert(fabs(first_reduction + second_reduction - r->sum_reduction) < 1e-12);
     // A short final matrix must leave the entire previous triplet in place.
     uint8_t *saved = malloc(size);
     assert(saved);
