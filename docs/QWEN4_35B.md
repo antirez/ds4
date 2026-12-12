@@ -37,6 +37,9 @@ Add context buffers and runtime allocations to the mapped weights when sizing me
 
 If you already have a three-part BF16 GGUF with the n-gram table in the last shard, keep the shards together and pass `-m` the `00001-of-00003.gguf` file. The server advertises `qwen4-35b-a3b`, `qwen4-35b-a3b-chat` and `qwen4-35b-a3b-reasoner`.
 
+With both single-file GGUFs you can try [adaptive Q4_K requantization on Vulkan](VULKAN_PORT.md#experimental-qwen4-adaptive-requantization).
+Pass the BF16 path to `--qwen-refit` while running the resident Q4_K model.
+
 ## Images
 
 Start `./ds4` with either file and type `/read image.png` at the prompt.

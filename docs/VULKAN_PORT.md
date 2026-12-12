@@ -72,6 +72,58 @@ limit on total GPU utilization or electrical power. A lower value such as
 individual kernel bursts. The CLI/agent `/power 90` command changes the target
 live; `--power 100` retains unrestricted batching.
 
+## Experimental Qwen4 adaptive requantization
+
+Use `--qwen-refit` with both official Qwen4-35B-A3B files. The main model
+must have resident Q4_K gate, up and down projections. The companion must be
+the matching single-file BF16 GGUF. Startup checks the tensor shapes, types
+and router weights. SSD expert streaming and MXFP4 down projections are
+incompatible with this option. N-grams still use the normal disk or RAM policy.
+
+```sh
+./ds4 --backend vulkan \
+  -m gguf/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf \
+  --qwen-refit gguf/Qwen4-35B-A3B-BF16.gguf \
+  --ctx 8192 --nothink -p 'Explain the convergence of Newton’s method.' -n 512
+```
+
+All five frontends accept the option. Use a dedicated process for one
+workload. Updates affect every session in that engine and survive chat
+resets. Restart the process to restore the original weights. Both files
+remain read-only. Async timing can change greedy output between runs.
+Existing recurrent state and KV entries keep their earlier activations.
+Avoid reusing saved checkpoints across experiments.
+
+- During prefill and decode, Vulkan tracks the mean squared inputs of each
+  selected expert in the 40 trunk layers. Gate and up share 2,048 channels.
+  Down uses 512 post-SwiGLU channels. The moving average has a half-life
+  of 32 expert hits. Each batch contributes its mean with the corresponding
+  combined weight. The shared experts and MTP layer remain unchanged.
+- After 32 hits, the scheduler ranks experts by recent routing frequency
+  and cosine distance from the last fit, giving layers 0–11 a 1.5× priority.
+  It uses a uniform reference for the first fit because the GGUF omits
+  the original calibration vectors. The minimum cosine distance is 0.08.
+- Up to three low-priority CPU threads each read 6 MiB of BF16 weights per
+  job and fit Q4_K scales using five candidates from the offline quantizer's
+  range. Each block keeps the encoding with lower activation-weighted
+  squared error. The extra working memory is about 212 MiB plus file cache.
+- After the normal Vulkan fence at the end of a forward pass, the engine
+  copies completed triplets into the coherent resident weight buffer.
+  This preserves device addresses across both prefill and decode. A
+  snapshot that has drifted by more than 0.20 is discarded. A failed
+  read disables further refits and leaves the last published weights usable.
+
+At exit, `published` counts applied triplets and `stale` counts discarded
+snapshots. The reported error compares the old and new blocks on the same
+activation samples. Lower error does not guarantee better model accuracy.
+For an end-to-end comparison, run the same `--perplexity-file FILE -n 1024`
+in fresh processes with and without `--qwen-refit`, omitting `-p`. Lower
+perplexity is better. Short prompts may finish before any update is ready.
+
+Run `make VULKAN=1 tests/test_qwen_refit && ./tests/test_qwen_refit` to
+exercise both routing layouts, topic changes, publication and read failure
+with synthetic weights.
+
 ## Vision and SSD expert streaming
 
 Qwen4-35B-A3B loads the vision encoder built into its GGUF at startup; type

@@ -67,6 +67,12 @@ size_t ds4q_quantize_chunk(ds4q_type type, const float *src, void *dst,
                            int64_t start, int64_t nrows, int64_t ncols,
                            const float *imatrix);
 
+/* Short scale search for an online update. The offline quantizer keeps its full grid. */
+void ds4q_refit_q4_k_block(const float src[256], uint8_t block[144], const float importance[256]);
+
+/* Sum of per-channel squared reconstruction errors for one packed block. */
+float ds4q_q4_k_error(const uint8_t block[144], const float src[256], const float importance[256]);
+
 float ds4q_f16_to_f32(uint16_t bits);
 float ds4q_bf16_to_f32(uint16_t bits);
 void ds4q_f32_to_f16_row(const float *src, uint16_t *dst, int64_t n);

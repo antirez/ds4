@@ -1,0 +1,52 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 128) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
+layout(push_constant) uniform PC {
+    uint64_t x, mid, selected, lists, counts, hits, energy;
+    uint tokens, capacity, slots, experts, embd, ff;
+} pc;
+
+void main() {
+    // Each group owns a disjoint channel range of one expert. Large batches
+    // reuse the GEMM routing lists. For short batches only the first pair for
+    // an expert runs, gathering duplicates across rows and skipping shared slots.
+    uint j = gl_GlobalInvocationID.x;
+    uint k = gl_WorkGroupID.y;
+    uint width = pc.embd + pc.ff;
+    if (j >= width) return;
+    bool tiled = pc.capacity != 0;
+    uint e = k;
+    uint n = 0;
+    uint end = pc.tokens * pc.slots;
+    if (tiled) {
+        end = min(U(pc.counts).v[e], pc.capacity);
+        if (end == 0) return;
+    } else {
+        e = U(pc.selected).v[k];
+        if (e >= pc.experts) return;
+        for (uint p = 0; p < k / pc.slots * pc.slots; ++p)
+            if (U(pc.selected).v[p] == e) return;
+    }
+    float sum = 0;
+    for (uint i = tiled ? 0 : k; i < end; ++i) {
+        uint p = i;
+        if (tiled) p = U(pc.lists).v[e * pc.capacity + i];
+        else if (i != k && U(pc.selected).v[i] != e) continue;
+        uint t = p / pc.slots;
+        uint row = tiled ? p : p + t;
+        float a = j < pc.embd ? F(pc.x).v[t * pc.embd + j]
+                              : F(pc.mid).v[row * pc.ff + j - pc.embd];
+        sum += a * a;
+        ++n;
+    }
+    // Lists have no guaranteed order. Blend the batch mean with the same
+    // retention as n successive single-hit updates (32 hits per half-life).
+    uint idx = e * width + j;
+    float prev = F(pc.energy).v[idx];
+    F(pc.energy).v[idx] = mix(sum / float(n), prev, exp2(-float(n) / 32.0));
+    if (j == 0) U(pc.hits).v[e] += n;
+}

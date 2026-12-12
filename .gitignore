@@ -140,6 +140,7 @@ __pycache__/
 
 # Vulkan tests and compiled shaders
 /tests/test_qwen4_kernels_vulkan
+/tests/test_qwen_refit
 /tests/test_vulkan_runtime
 /tests/test_vulkan_streaming
 /tests/test_vulkan_moe_repack

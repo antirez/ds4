@@ -72,7 +72,7 @@ endif
 ifeq ($(VULKAN),1)
 CFLAGS += -DDS4_VULKAN_BUILD
 QUALITY_CFLAGS += -DDS4_VULKAN_BUILD
-CORE_OBJS = ds4.o ds4_vulkan.o ds4_vulkan_unavailable.o ds4_image.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_layer_pack.o ds4_engram.o
+CORE_OBJS = ds4.o ds4_vulkan.o ds4_qwen_refit.o ds4_refit_quants.o ds4_vulkan_unavailable.o ds4_image.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_layer_pack.o ds4_engram.o
 DS4_LINK = $(CC)
 DS4_LINK_LIBS = $(VULKAN_LDLIBS)
 endif
@@ -837,13 +837,19 @@ VULKAN_SHADERS := $(wildcard vulkan/*.comp)
 VULKAN_SPV := $(VULKAN_SHADERS:.comp=.spv)
 ifeq ($(VULKAN),1)
 ds4 ds4-server ds4-bench ds4-eval ds4-agent ds4_test gguf-tools/quality-testing/score_official tests/test_qwen4_prefill tests/test_qwen4_ngram_state tests/test_qwen4_vision: | $(VULKAN_SPV)
-ds4.o ds4_verify_test_hooks.o tests/test_session_state_gpu.o tests/test_qwen4_ngram_state.o: ds4_vulkan.h
+ds4.o ds4_verify_test_hooks.o tests/test_session_state_gpu.o tests/test_qwen4_ngram_state.o: ds4_vulkan.h ds4_qwen_refit.h
 endif
 
 vulkan/%.spv: vulkan/%.comp vulkan/float16.glsl vulkan/qwen_moe_common.glsl
 	$(GLSLC) --target-env=vulkan1.3 -O $< -o $@
 
-ds4_vulkan.o: ds4_vulkan.c ds4_vulkan.h ds4.h ds4_gpu.h vulkan/iq2_tables.h
+ds4_qwen_refit.o: ds4_qwen_refit.c ds4_qwen_refit.h ds4_vulkan.h ds4_gpu.h gguf-tools/quants.h
+	$(CC) $(VULKAN_CFLAGS) -c -o $@ $<
+
+ds4_refit_quants.o: gguf-tools/quants.c gguf-tools/quants.h
+	$(CC) $(VULKAN_CFLAGS) -DNDEBUG -c -o $@ $<
+
+ds4_vulkan.o: ds4_vulkan.c ds4_vulkan.h ds4_qwen_refit.h ds4.h ds4_gpu.h vulkan/iq2_tables.h
 	$(CC) $(VULKAN_CFLAGS) -c -o $@ ds4_vulkan.c
 
 tests/test_qwen4_kernels_vulkan.o: tests/test_qwen4_kernels.c ds4.h ds4_gpu.h ds4_vulkan.h
@@ -865,6 +871,9 @@ tests/test_qwen4_production_vulkan: tests/test_qwen4_production_vulkan.o ds4_vul
 test-qwen4-vulkan-production: tests/test_qwen4_production_vulkan
 	@for rows in 33 769 2049; do ./tests/test_qwen4_production_vulkan Q4-35B $$rows || exit 1; done
 	@for rows in 33 769; do ./tests/test_qwen4_production_vulkan BF16-35B $$rows || exit 1; done
+
+tests/test_qwen_refit: tests/test_qwen_refit.c ds4_qwen_refit.c ds4_qwen_refit.h ds4_refit_quants.o ds4_vulkan.o | $(VULKAN_SPV)
+	$(CC) $(VULKAN_CFLAGS) -I. -o $@ $< ds4_refit_quants.o ds4_vulkan.o $(VULKAN_LDLIBS)
 
 tests/test_vulkan_runtime: tests/test_vulkan_runtime.c ds4_vulkan.h ds4_vulkan.o | $(VULKAN_SPV)
 	$(CC) $(VULKAN_CFLAGS) -I. -o $@ $< ds4_vulkan.o $(VULKAN_LDLIBS)
@@ -1564,10 +1573,11 @@ tests/test_web_recovery: tests/test_web_recovery.c ds4_web.c ds4_web.h
 	$(CC) $(CFLAGS) -Wno-unused-function -o $@ tests/test_web_recovery.c
 
 ifeq ($(VULKAN),1)
-test: test-frontends ds4-eval tests/test_qwen4_kernels_vulkan tests/test_vulkan_runtime tests/test_vulkan_streaming tests/test_vulkan_moe_repack
+test: test-frontends ds4-eval tests/test_qwen4_kernels_vulkan tests/test_qwen_refit tests/test_vulkan_runtime tests/test_vulkan_streaming tests/test_vulkan_moe_repack
 	./ds4-eval --validate-cases
 	./ds4-eval --self-test-extractors
 	./tests/test_qwen4_kernels_vulkan
+	./tests/test_qwen_refit
 	./tests/test_vulkan_runtime
 	./tests/test_vulkan_streaming
 	./tests/test_vulkan_moe_repack
@@ -1639,7 +1649,7 @@ ds4_cpu_test_hooks.o ds4_cuda_test_hooks.o tests/test_session_state.o \
 tests/test_session_state_gpu.o: ds4_tool_text.h
 
 clean:
-	rm -f tests/test_qwen4_kernels_vulkan tests/test_qwen4_production_vulkan tests/test_vulkan_runtime tests/test_vulkan_streaming tests/test_vulkan_moe_repack tests/test_qwen4_vulkan_ssd vulkan/*.spv
+	rm -f tests/test_qwen4_kernels_vulkan tests/test_qwen4_production_vulkan tests/test_qwen_refit tests/test_vulkan_runtime tests/test_vulkan_streaming tests/test_vulkan_moe_repack tests/test_qwen4_vulkan_ssd vulkan/*.spv
 	rm -f tests/test_mmvq_cuda tests/test_mmvq_rocm
 	rm -f tests/test_qwen4_ngrams
 	rm -f tests/test_qwen4_memory tests/test_qwen4_mtp_policy tests/test_qwen4_ssd_experts

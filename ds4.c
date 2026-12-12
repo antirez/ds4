@@ -49,6 +49,7 @@
 #include "ds4.h"
 #if defined(DS4_VULKAN_BUILD) && !defined(DS4_NO_GPU)
 #include "ds4_vulkan.h"
+#include "ds4_qwen_refit.h"
 #endif
 #include "ds4_tool_text.h"
 #include "ds4_distributed.h"
@@ -2560,6 +2561,9 @@ typedef struct ds4_model {
     const ds4_tensor *ngram_tensor;
     uint8_t *ngram_memory;
     uint64_t ngram_file_offset;
+#if defined(DS4_VULKAN_BUILD) && !defined(DS4_NO_GPU)
+    ds4_refit *refit;
+#endif
 } ds4_model;
 
 static uint64_t scalar_value_size(uint32_t type) {
@@ -2783,6 +2787,9 @@ static bool model_get_array(const ds4_model *m, const char *key, ds4_array_ref *
 
 static void model_close(ds4_model *m) {
     if (!m) return;
+#if defined(DS4_VULKAN_BUILD) && !defined(DS4_NO_GPU)
+    ds4_refit_destroy(m->refit);
+#endif
     if (m->ngram_tensor && m->ngram_fd >= 0) close(m->ngram_fd);
     free(m->ngram_memory);
     free(m->kv);
@@ -62425,6 +62432,11 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
                                              DS4_N_EXPERT_USED + (shared_dense ? 0u : 1u), DS4_N_EMBD, DS4_N_HC) != 0;
     }
 done:
+#ifdef DS4_VULKAN_BUILD
+    if (ok && m->refit && il < REFIT_LAYERS && !last_only)
+        ok = ds4_refit_observe(m->refit, il, T, g->mixed, g->mid, g->selected,
+                               g->moe_lists, g->moe_counts, mm ? g->cap_tokens : 0);
+#endif
     if (last_only) {
         if (bound) {
             for (uint32_t i = 0; i < 6u; i++) *fields[i] = saved[i];
@@ -62880,6 +62892,9 @@ qwen_layer_done:
     }
     const double t2 = timing ? now_sec() : 0.0;
     if (!ds4_gpu_end_commands()) ok = false;
+#ifdef DS4_VULKAN_BUILD
+    if (ok && m->refit) ds4_refit_boundary(m->refit, T);
+#endif
     const double t3 = timing ? now_sec() : 0.0;
     if (ok && logits_out) {
         const uint64_t rows = all_rows ? T : 1u;
@@ -75219,9 +75234,61 @@ int ds4_engine_create_with_gpu_config(ds4_engine **out,
     return ds4_engine_open_internal(out, opt, gpu_cfg);
 }
 
+#if defined(DS4_VULKAN_BUILD) && !defined(DS4_NO_GPU)
+static bool qwen_refit_prepare(ds4_model *m, const char *path) {
+    ds4_model source;
+    model_open(&source, path, false, false);
+    ds4_refit_layer layers[REFIT_LAYERS];
+    ds4_str arch = {0};
+    bool ok = source.fd >= 0 && model_get_string(&source, "general.architecture", &arch) &&
+              ds4_streq(arch, "qwen4exp");
+    const char *names[] = { "blk.%u.ffn_gate_exps.weight", "blk.%u.ffn_up_exps.weight",
+                            "blk.%u.ffn_down_exps.weight" };
+    for (uint32_t il = 0; ok && il < REFIT_LAYERS; il++) {
+        // The released pair copies routers verbatim. Check their bytes as
+        // well as the tensor shapes to reject unrelated expert orderings.
+        const ds4_tensor *a = tensor_by_namef(m, "blk.%u.ffn_gate_inp.weight", il);
+        const ds4_tensor *b = tensor_by_namef(&source, "blk.%u.ffn_gate_inp.weight", il);
+        ok = a && b && a->type == b->type && a->bytes == b->bytes &&
+             a->bytes == REFIT_EMBD * REFIT_EXPERTS * sizeof(float) &&
+             !memcmp(tensor_data(m, a), tensor_data(&source, b), a->bytes);
+        for (int p = 0; ok && p < 3; p++) {
+            a = tensor_by_namef(m, names[p], il);
+            b = tensor_by_namef(&source, names[p], il);
+            ok = a && b && a->type == DS4_TENSOR_Q4_K && b->type == DS4_TENSOR_BF16 &&
+                 a->ndim == 3 && b->ndim == 3 && !memcmp(a->dim, b->dim, 3 * sizeof(uint64_t)) &&
+                 a->dim[0] == (p == 2 ? REFIT_FF : REFIT_EMBD) &&
+                 a->dim[1] == (p == 2 ? REFIT_EMBD : REFIT_FF) && a->dim[2] == REFIT_EXPERTS &&
+                 a->bytes == REFIT_Q_BYTES * REFIT_EXPERTS && b->bytes == REFIT_B_BYTES * REFIT_EXPERTS &&
+                 a->abs_offset <= m->size && a->bytes <= m->size - a->abs_offset &&
+                 b->abs_offset <= source.size && b->bytes <= source.size - b->abs_offset;
+            if (ok) {
+                layers[il].q4[p] = a->abs_offset;
+                layers[il].bf16[p] = b->abs_offset;
+            }
+        }
+    }
+    if (ok) m->refit = ds4_refit_create(source.fd, layers);
+    model_close(&source);
+    return m->refit != NULL;
+}
+#endif
+
 static int ds4_engine_open_internal(ds4_engine **out,
                                      const ds4_engine_options *opt,
                                      const ds4_gpu_config *gpu_cfg) {
+    if (opt->qwen_refit_path) {
+#if defined(DS4_VULKAN_BUILD) && !defined(DS4_NO_GPU)
+        if (opt->backend != DS4_BACKEND_VULKAN || opt->ssd_streaming || opt->load_slice ||
+            opt->distributed.role != DS4_DISTRIBUTED_NONE || opt->tp.role != DS4_TP_NONE ||
+            opt->inspect_only)
+#endif
+        {
+            fprintf(stderr, "ds4: --qwen-refit requires resident single-device Vulkan inference without SSD streaming\n");
+            *out = NULL;
+            return 1;
+        }
+    }
     ds4_engine *e = xcalloc(1, sizeof(*e));
 #if defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
     g_glm_rocm_guard_available_baseline = 0;
@@ -75373,6 +75440,15 @@ static int ds4_engine_open_internal(ds4_engine **out,
         return 1;
     }
     config_validate_model(&e->model);
+#if defined(DS4_VULKAN_BUILD) && !defined(DS4_NO_GPU)
+    if (opt->qwen_refit_path && (DS4_MODEL_VARIANT != DS4_VARIANT_QWEN4_35B ||
+        !qwen_refit_prepare(&e->model, opt->qwen_refit_path))) {
+        fprintf(stderr, "ds4: --qwen-refit requires Qwen4-35B Q4_K routed weights and a matching single-file BF16 GGUF\n");
+        ds4_engine_close(e);
+        *out = NULL;
+        return 1;
+    }
+#endif
 #ifdef DS4_VULKAN_BUILD
     if (!opt->inspect_only && e->backend != DS4_BACKEND_CPU &&
         (e->backend != DS4_BACKEND_VULKAN || !ds4_model_is_qwen4())) {
@@ -76586,6 +76662,14 @@ static int ds4_engine_open_internal(ds4_engine **out,
             return 1;
         }
 #ifdef DS4_VULKAN_BUILD
+        if (e->model.refit && !ds4_refit_start(e->model.refit, e->model.map, e->model.size)) {
+            fprintf(stderr, "ds4: failed to initialize Qwen refit worker or resident buffers\n");
+            free(load_offsets);
+            free(load_sizes);
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
         if (ds4_model_is_qwen4() && !e->ssd_streaming && !load_slice && !tp_shard) {
             ds4_vulkan_moe_repack_layer rlayers[DS4_N_LAYER];
             uint32_t n_rl = 0;

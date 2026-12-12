@@ -191,6 +191,7 @@ typedef struct {
     bool load_output;
     ds4_distributed_options distributed;
     ds4_tp_options tp;
+    const char *qwen_refit_path; /* Optional BF16 archive for resident Vulkan Qwen4-35B. */
 } ds4_engine_options;
 
 typedef struct {

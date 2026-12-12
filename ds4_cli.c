@@ -2124,6 +2124,8 @@ static cli_config parse_options(int argc, char **argv) {
             c.gen.seed = parse_u64(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--quality")) {
             c.engine.quality = true;
+        } else if (!strcmp(arg, "--qwen-refit")) {
+            c.engine.qwen_refit_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--ngrams-in-ram")) {
             c.engine.ngrams_in_ram = true;
         } else if (!strcmp(arg, "--ssd-streaming")) {

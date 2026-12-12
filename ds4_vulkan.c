@@ -30,6 +30,7 @@
 #include "ds4.h"
 #include "ds4_gpu.h"
 #include "ds4_vulkan.h"
+#include "ds4_qwen_refit.h"
 #include "vulkan/iq2_tables.h"
 
 #define DS4_VK_ALIGN 256u
@@ -3512,6 +3513,42 @@ static int vk_moe_dispatch(VkMoePush *pc, uint32_t n_tokens,
      * silently running the reference would make GPU parity tests misleading. */
     return vk_moe_launch_rw("qwen_moe",pc,pc->out_dim,
                             pc->grouped ? pc->n_slots : pc->n_out,n_tokens,NULL,rd,2,wr,1);
+}
+
+uint8_t *ds4_vulkan_resident_weights(const void *map, uint64_t size) {
+    VkModelMap *m;
+    uint64_t offset;
+    if (!model_location(map, size, 0, size, &m, &offset) || m->span_count ||
+        m->slab->map == map || ds4_vulkan_streaming_enabled()) return NULL;
+    return m->slab->map;
+}
+
+int ds4_vulkan_refit_energy(ds4_gpu_tensor *stats, uint32_t layer, uint32_t tokens,
+        const ds4_gpu_tensor *x, const ds4_gpu_tensor *mid, const ds4_gpu_tensor *selected,
+        const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts, uint32_t capacity) {
+    const uint32_t n = REFIT_LAYERS * REFIT_EXPERTS;
+    const uint64_t pairs = (uint64_t)tokens * REFIT_SLOTS;
+    if (!stats || !x || !mid || !selected || !tokens || layer >= REFIT_LAYERS ||
+        stats->size < (uint64_t)n * (REFIT_CHANNELS + 1) * 4 ||
+        x->size < (uint64_t)tokens * REFIT_EMBD * 4 || selected->size < pairs * 4 ||
+        mid->size < (pairs + (capacity ? 0 : tokens)) * REFIT_FF * 4 ||
+        (capacity && (!lists || !counts || capacity < tokens ||
+          lists->size < (uint64_t)REFIT_EXPERTS * capacity * 4 || counts->size < REFIT_EXPERTS * 4)) ||
+        (!capacity && tokens > 8)) return 0;
+    const uint32_t first = layer * REFIT_EXPERTS;
+    struct {
+        VkDeviceAddress x, mid, selected, lists, counts, hits, energy;
+        uint32_t tokens, capacity, slots, experts, embd, ff;
+    } pc = {
+        x->address, mid->address, selected->address, capacity ? lists->address : 0,
+        capacity ? counts->address : 0, stats->address + first * 4,
+        stats->address + (n + first * REFIT_CHANNELS) * 4,
+        tokens, capacity, REFIT_SLOTS, REFIT_EXPERTS, REFIT_EMBD, REFIT_FF
+    };
+    const ds4_gpu_tensor *rd[] = { x, mid, selected, lists, counts }, *wr[] = { stats };
+    return vk_dispatch_rw("qwen_refit", &pc, sizeof(pc), (REFIT_CHANNELS + 127) / 128,
+                          capacity ? REFIT_EXPERTS : (uint32_t)pairs, 1, NULL, NULL,
+                          rd, capacity ? 5 : 3, wr, 1);
 }
 
 int ds4_gpu_qwen4_moe_build_lists_tensor(

@@ -1206,6 +1206,7 @@ typedef struct {
     bool warm_weights;
     bool quality;
     bool ngrams_in_ram;
+    const char *qwen_refit_path;
     bool ssd_streaming;
     bool ssd_streaming_cold;
     bool ssd_streaming_full_layers_set;
@@ -1729,6 +1730,8 @@ static eval_config parse_options(int argc, char **argv) {
             c.backend = DS4_BACKEND_CPU;
         } else if (!strcmp(arg, "--quality")) {
             c.quality = true;
+        } else if (!strcmp(arg, "--qwen-refit")) {
+            c.qwen_refit_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--ngrams-in-ram")) {
             c.ngrams_in_ram = true;
         } else if (!strcmp(arg, "--ssd-streaming")) {
@@ -4808,6 +4811,7 @@ int main(int argc, char **argv) {
         .warm_weights = cfg.warm_weights,
         .quality = cfg.quality,
         .ngrams_in_ram = cfg.ngrams_in_ram,
+        .qwen_refit_path = cfg.qwen_refit_path,
         .ssd_streaming = cfg.ssd_streaming,
         .ssd_streaming_cold = cfg.ssd_streaming_cold,
         .ssd_streaming_full_layers_set = cfg.ssd_streaming_full_layers_set,

@@ -29,6 +29,11 @@ int ds4_vulkan_tensor_write_unsync(ds4_gpu_tensor *t, uint64_t offset,
  * page faults against an evicted file mmap (e.g. token_embd staging). */
 const void *ds4_vulkan_model_host_ptr(const void *map, uint64_t size,
                                       uint64_t offset, uint64_t bytes);
+/* Writable only for a private, fully resident model slab. */
+uint8_t *ds4_vulkan_resident_weights(const void *map, uint64_t size);
+int ds4_vulkan_refit_energy(ds4_gpu_tensor *stats, uint32_t layer, uint32_t tokens,
+        const ds4_gpu_tensor *x, const ds4_gpu_tensor *mid, const ds4_gpu_tensor *selected,
+        const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts, uint32_t capacity);
 /* Fused decode MoE down (Q2_K) + shared down (Q8_0) + weighted reduce + HC combine. */
 int ds4_vulkan_qwen4_moe_down_reduce_tensor(
         ds4_gpu_tensor *blk_out, ds4_gpu_tensor *R,

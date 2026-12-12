@@ -533,7 +533,8 @@ static void ds4q_write_q4_k_block_ref(const float *x, uint8_t *y) {
     }
 }
 
-static void ds4q_write_q4_k_block_weighted(const float *x, uint8_t *y, const float *quant_weights) {
+static void ds4q_write_q4_k_block_weighted(const float *x, uint8_t *y, const float *quant_weights,
+                                           float step, int steps) {
     enum { scales_off = 4, qs_off = 16 };
     uint8_t L[QK_K];
     uint8_t Laux[32];
@@ -562,7 +563,7 @@ static void ds4q_write_q4_k_block_weighted(const float *x, uint8_t *y, const flo
         for (int l = 0; l < 32; l++) sumw += weights[l];
         sw[j] = sumw;
         scales[j] = ds4q_make_qkx3_quants(32, 15, x + 32 * j, weights, L + 32 * j,
-                                           &mins[j], Laux, -0.9f, 0.05f, 36, false);
+                                           &mins[j], Laux, -0.9f, step, steps, false);
     }
 
     float d_block = ds4q_make_qp_quants(QK_K / 32, 63, scales, Ls, sw);
@@ -605,6 +606,30 @@ static void ds4q_write_q4_k_block_weighted(const float *x, uint8_t *y, const flo
     }
 }
 
+void ds4q_refit_q4_k_block(const float src[256], uint8_t block[144], const float importance[256]) {
+    // Five candidates spanning the same [-0.9, 0.9] interval as the offline fit.
+    ds4q_write_q4_k_block_weighted(src, block, importance, 0.45f, 4);
+}
+
+float ds4q_q4_k_error(const uint8_t block[144], const float src[256], const float importance[256]) {
+    uint16_t h[2];
+    memcpy(h, block, sizeof(h));
+    const float d = ds4q_f16_to_f32(h[0]), m = ds4q_f16_to_f32(h[1]);
+    float error = 0;
+    for (int j = 0; j < 8; j++) {
+        uint8_t scale, min;
+        ds4q_get_scale_min_k4(j, block + 4, &scale, &min);
+        const uint8_t *q = block + 16 + (j / 2) * 32;
+        for (int i = 0; i < 32; i++) {
+            int k = j * 32 + i;
+            int code = (q[i] >> (4 * (j & 1))) & 15;
+            float diff = d * scale * code - m * min - src[k];
+            error += importance[k] * diff * diff;
+        }
+    }
+    return error;
+}
+
 static size_t ds4q_quantize_q4_k(const float *src, void *dst, int64_t start,
                                  int64_t nrows, int64_t ncols, const float *quant_weights) {
     const size_t row_size = ds4q_row_size(DS4Q_TYPE_Q4_K, ncols);
@@ -618,7 +643,7 @@ static size_t ds4q_quantize_q4_k(const float *src, void *dst, int64_t start,
             uint8_t *block = out + (size_t)row * row_size + (size_t)b * ds4q_type_traits[DS4Q_TYPE_Q4_K].type_size;
             const float *x = xrow + (size_t)b * QK_K;
             if (quant_weights) {
-                ds4q_write_q4_k_block_weighted(x, block, quant_weights + (size_t)b * QK_K);
+                ds4q_write_q4_k_block_weighted(x, block, quant_weights + (size_t)b * QK_K, 0.05f, 36);
             } else {
                 ds4q_write_q4_k_block_ref(x, block);
             }
