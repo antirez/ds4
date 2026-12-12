@@ -74199,11 +74199,27 @@ static void qwen4_cuda_cache_decode_weights(ds4_engine *e, int ctx, uint32_t pre
         model_map_span_vec_include_layer_decode_static(&spans, &e->weights.layer[il]);
     }
     const uint32_t priority_count = spans.len;
+    const bool reuse_experts = getenv("DS4_CUDA_QWEN4_STAGE_EXPERTS") &&
+                               getenv("DS4_CUDA_QWEN4_REUSE_EXPERTS");
+    ds4_gpu_stream_expert_table routed[DS4_MAX_LAYER];
+    uint32_t routed_count = 0;
     for (uint32_t il = 0; il < active_layers; il++) {
         const ds4_layer_weights *l = &e->weights.layer[il];
+        uint64_t gate_bytes = 0, down_bytes = 0;
         model_map_span_vec_include_one(&spans, l->ffn_gate_exps);
         model_map_span_vec_include_one(&spans, l->ffn_up_exps);
         model_map_span_vec_include_one(&spans, l->ffn_down_exps);
+        if (reuse_experts && l->ffn_up_exps && streaming_layer_gate_down_expert_bytes(l, &gate_bytes, &down_bytes) &&
+            l->ffn_gate_exps->type == DS4_TENSOR_Q4_K && l->ffn_up_exps->type == DS4_TENSOR_Q4_K &&
+            l->ffn_down_exps->type == DS4_TENSOR_Q4_K && l->ffn_gate_exps->bytes == l->ffn_up_exps->bytes) {
+            routed[routed_count++] = (ds4_gpu_stream_expert_table){
+                .model_map = e->model.map, .model_size = e->model.size,
+                .layer = il, .n_total_expert = DS4_N_EXPERT,
+                .gate_offset = l->ffn_gate_exps->abs_offset, .up_offset = l->ffn_up_exps->abs_offset,
+                .down_offset = l->ffn_down_exps->abs_offset, .gate_expert_bytes = gate_bytes,
+                .down_expert_bytes = down_bytes,
+            };
+        }
     }
     if (spans.len != 0) {
         uint64_t *offsets = xmalloc((size_t)spans.len * sizeof(*offsets));
@@ -74217,7 +74233,13 @@ static void qwen4_cuda_cache_decode_weights(ds4_engine *e, int ctx, uint32_t pre
         const uint64_t reserve = ds4_add_sat_u64(
             ds4_mul_sat_u64(memory.total_bytes, engine_placement_session_count(e)),
             UINT64_C(768) << 20);
-        ds4_gpu_cache_resident_ranges(e->model.map, offsets, sizes, spans.len, priority_count, reserve);
+        const bool try_reuse = routed_count != 0 && routed_count == active_layers;
+        ds4_gpu_cache_resident_ranges(e->model.map, offsets, sizes,
+            try_reuse ? priority_count : spans.len, priority_count, reserve);
+        if (try_reuse && !ds4_gpu_qwen4_cache_routed_experts(routed, routed_count, DS4_N_EXPERT_USED, reserve)) {
+            ds4_gpu_cache_resident_ranges(e->model.map, offsets + priority_count,
+                sizes + priority_count, spans.len - priority_count, 0, reserve);
+        }
         free(sizes);
         free(offsets);
     }

@@ -35,19 +35,22 @@ Add context buffers and runtime allocations to the mapped weights when sizing me
 
 ### Discrete CUDA GPUs
 
-On a discrete CUDA card with limited VRAM, try caching the decode weights and
-staging selected Q4 experts into VRAM for single-token decode.
+On a discrete CUDA card with limited VRAM, cache the decode weights and retain
+recently selected Q4 experts in VRAM for single-token decode.
 
 ```sh
 DS4_CUDA_QWEN4_RESIDENT_WEIGHTS=1 DS4_CUDA_QWEN4_STAGE_EXPERTS=1 \
+  DS4_CUDA_QWEN4_REUSE_EXPERTS=1 \
   ./ds4 --cuda -m gguf/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf \
   --ctx 8192 --prefill-chunk 512
 ```
 
-The cache prioritizes the output head and non-routed weights. Size the context
-and prefill chunk at startup so the runtime can reserve room for those buffers.
-The remaining weights are read from system RAM over PCIe. The n-grams keep
-their default disk placement.
+The cache prioritizes the output head and non-routed weights. The GPU copies an
+expert over PCIe when it is selected and its weights are absent from the cache.
+Size the context and prefill chunk at startup so the runtime can reserve room
+for those buffers. A smaller chunk leaves more VRAM for experts but can slow
+prefill. The n-grams keep their default disk placement. The same settings apply
+to `ds4-agent`.
 
 If you already have a three-part BF16 GGUF with the n-gram table in the last shard, keep the shards together and pass `-m` the `00001-of-00003.gguf` file. The server advertises `qwen4-35b-a3b`, `qwen4-35b-a3b-chat` and `qwen4-35b-a3b-reasoner`.
 

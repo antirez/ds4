@@ -480,6 +480,8 @@ typedef struct ds4_gpu_stream_expert_table {
     uint64_t    down_expert_bytes;
 } ds4_gpu_stream_expert_table;
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
+int ds4_gpu_qwen4_cache_routed_experts(const ds4_gpu_stream_expert_table *layers,
+                                      uint32_t count, uint32_t selected, uint64_t reserve);
 /* Optional CUDA look-ahead between completed layers, inside the existing
  * expert cache. The foreground owns slots; the reader cannot publish them
  * or evict the current layer's inputs. */
