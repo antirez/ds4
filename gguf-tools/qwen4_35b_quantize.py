@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Build a routed-expert Q4 GGUF from an original-precision Qwen4-35B GGUF.
+"""Build a routed-expert Q4 or Q2 GGUF from an original-precision Qwen4-35B GGUF.
 
 The input comes from qwen4_35b_bf16.py on Qwen's official safetensors.
 Copy the n-grams, vision encoder and all other non-routed weights verbatim.
+The Q2 recipe matches the DeepSeek V4 Flash one: calibrated IQ2_XXS gate/up
+and Q2_K down projections for every routed expert.
 """
 
 import argparse
@@ -23,7 +25,20 @@ from qwen4_pack_to_qwen4exp import Reader, kv_bytes, tnbytes, w_str
 SOURCE = "Qwen/Qwen4-35B-A3B"
 NGRAM = "per_layer_token_embd.weight"
 ROUTED = re.compile(r"blk\.(\d+)\.ffn_(gate|up|down)_exps\.weight$")
-BF16, Q4_K, MXFP4 = 30, 12, 39
+BF16, Q2_K, Q4_K, IQ2_XXS, MXFP4 = 30, 10, 12, 16, 39
+KINDS = {"q2_k": Q2_K, "q4_k": Q4_K, "iq2_xxs": IQ2_XXS, "mxfp4": MXFP4}
+NAMES = {kind: name.upper() for name, kind in KINDS.items()}
+# Packers that take per-column importance from the imatrix.
+CALIBRATED = (Q2_K, Q4_K, IQ2_XXS)
+FTYPE_Q4_K_M, FTYPE_IQ2_XXS = 15, 19
+
+
+def nbytes(kind, n):
+    if kind in (Q2_K, IQ2_XXS):
+        if n % 256:
+            raise ValueError("K-quant and IQ2 weights must fill 256-value blocks")
+        return n // 256 * (84 if kind == Q2_K else 66)
+    return tnbytes(kind, n)
 
 
 def align(n, step):
@@ -53,7 +68,9 @@ def quantize(args):
                      ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p]
     pack.restype = ctypes.c_size_t
     lib.ggml_quantize_init.argtypes = [ctypes.c_int]
-    for kind in (Q4_K, MXFP4):
+    gate_up, down = KINDS[args.gate_up], KINDS[args.down]
+    # IQ2 lookup tables are built here, before any worker thread starts.
+    for kind in {gate_up, down}:
         lib.ggml_quantize_init(kind)
 
     model, imatrix = Reader(str(args.input)), Reader(str(args.imatrix))
@@ -65,7 +82,8 @@ def quantize(args):
     if imatrix.kv.get("general.type") != "imatrix":
         raise ValueError("expected a GGUF importance matrix")
     meta = {k: (model.kv_types[k], v) for k, v in model.kv.items()}
-    meta.update({"general.alignment": (4, 16384), "general.file_type": (4, 15),
+    ftype = FTYPE_IQ2_XXS if gate_up == IQ2_XXS else FTYPE_Q4_K_M
+    meta.update({"general.alignment": (4, 16384), "general.file_type": (4, ftype),
                  "general.quantization_version": (4, 2)})
     if args.source_revision:
         for key, value in (("ds4.qwen4.source_repository", SOURCE),
@@ -73,6 +91,7 @@ def quantize(args):
             if key in model.kv and model.kv[key] != value:
                 raise ValueError(f"{key} conflicts with the input GGUF")
             meta[key] = (8, value)
+    meta["ds4.qwen4.routed_gate_up_type"] = (8, args.gate_up)
     meta["ds4.qwen4.routed_down_type"] = (8, args.down)
     names = [name for name in model.tensors if name != NGRAM] + [NGRAM]
     table_type, table_dims, table_offset = model.tensors[NGRAM]
@@ -101,9 +120,9 @@ def quantize(args):
         match = ROUTED.fullmatch(name)
         kind = original
         if match:
-            kind = MXFP4 if match[2] == "down" and args.down == "mxfp4" else Q4_K
+            kind = down if match[2] == "down" else gate_up
         pos = align(pos, 16384)
-        count = tnbytes(kind, math.prod(dims))
+        count = nbytes(kind, math.prod(dims))
         plan.append((name, original, kind, dims, model.data_start + offset, pos, count))
         header.extend(w_str(name) + struct.pack("<I", len(dims)) +
                       struct.pack("<" + "Q" * len(dims), *dims) + struct.pack("<IQ", kind, pos))
@@ -131,7 +150,7 @@ def quantize(args):
             width, rows, experts = dims
             stride = width * rows * 2
             sums = counts = None
-            if kind == Q4_K:
+            if kind in CALIBRATED:
                 candidates = [name]
                 if match := ROUTED.fullmatch(name):
                     if match[2] in ("gate", "up"):
@@ -156,7 +175,7 @@ def quantize(args):
                 if not np.isfinite(values).all():
                     raise ValueError(f"nonfinite values in {name}, expert {e}")
                 importance = None
-                if kind == Q4_K:
+                if kind in CALIBRATED:
                     importance = (sums[e] / counts[e] if counts[e] > 0
                                   else weight_energy_weights(bf16))
                     importance = np.ascontiguousarray(importance, dtype="<f4")
@@ -171,7 +190,7 @@ def quantize(args):
             for first in range(0, experts, args.threads):
                 for data in workers.map(encode, range(first, min(experts, first + args.threads))):
                     out.write(data)
-            print(name, "MXFP4" if kind == MXFP4 else "Q4_K", flush=True)
+            print(name, NAMES[kind], flush=True)
         if out.tell() != start + pos + count:
             raise ValueError("wrong GGUF size")
         # The table is the final language tensor. Its new end is still page aligned.
@@ -184,7 +203,7 @@ def quantize(args):
     # Publish without replacing a target another process might have installed.
     os.link(pending, dest)
     pending.unlink()
-    print(f"{dest}: {dest.stat().st_size} bytes, calibrated {total_hits}/{total_rows} Q4_K expert projections")
+    print(f"{dest}: {dest.stat().st_size} bytes, calibrated {total_hits}/{total_rows} expert projections")
 
 
 if __name__ == "__main__":
@@ -193,7 +212,8 @@ if __name__ == "__main__":
     parser.add_argument("--imatrix", type=Path, required=True)
     parser.add_argument("--library", type=Path, required=True, help="llama.cpp libggml-base")
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--down", choices=["mxfp4", "q4_k"], default="q4_k")
+    parser.add_argument("--gate-up", choices=["q4_k", "iq2_xxs"], default="q4_k")
+    parser.add_argument("--down", choices=["mxfp4", "q4_k", "q2_k"], default="q4_k")
     parser.add_argument("--source-revision", help="record the official Qwen checkpoint commit used to build the input GGUF")
     parser.add_argument("--threads", type=int, default=8)
     args = parser.parse_args()

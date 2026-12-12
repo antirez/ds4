@@ -107,6 +107,32 @@ On each of Metal, CUDA and ROCm, BF16 and Q4_K both retrieved the entire six-tok
 
 We also tested the coding agent on four successive requests in the same repository, with independent checks after every reply. [Coding-agent QA results](QWEN4_AGENT_QA.md)
 
+### Experimental 2-bit experts
+
+The packer can also apply the DeepSeek V4 Flash Q2 recipe: calibrated IQ2_XXS gate and up projections and Q2_K down projections for every routed expert. Qwen4-35B's expert widths of 2048 and 512 fill whole 256-value blocks, so no row is padded. Every other tensor is copied unchanged, as in the Q4 build.
+
+On a 64 GB machine the BF16 weights do not fit for calibration, so collect the importance matrix from the Q4 GGUF. With Borealis, llama.cpp's automatic load mode skips memory mapping and reads the whole n-gram table into RAM. Pass `-lm mmap`.
+
+```sh
+"$LLAMA_BUILD/bin/llama-imatrix" -m gguf/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf -f calibration.txt -ngl 99 -ot 'per_layer_token_embd.weight=CPU' -lm mmap -c 512 -b 512 -ub 256 --nextn --parse-special --chunks -1 --no-ppl -o importance-q4k.gguf
+python gguf-tools/qwen4_35b_quantize.py --input Qwen4-35B-A3B-BF16.gguf --imatrix importance-q4k.gguf --library "$LLAMA_BUILD/bin/libggml-base.so" --source-revision 849378c8db0d4537b7c6731738147378729d8920 --gate-up iq2_xxs --down q2_k --threads 10 --output gguf/Qwen4-35B-A3B-IQ2_XXS-Q2_K-Routed-BF16.gguf
+```
+
+The result is 53.06 GiB on disk with 14.06 GiB of resident weights, against 22.71 GiB for Q4. Calibration covered 31,452 of the 31,488 expert projections. The 789 copied language tensors and the vision encoder matched the BF16 GGUF byte for byte.
+
+We scored both quantized files on Vulkan against the fixed local BF16 continuations in `gguf-tools/quality-testing/qwen4-local-bf16`, with no refits. The 16 short prompts cover eight topics. The six long prompts run from 2K to 16K tokens.
+
+| Prompts | File | NLL per token | Top-1 agreement | Top-5 recall | Mean exact prefix |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Short | Q4_K | 0.2607 | 92.97% | 87.78% | 20.3 |
+| Short | 2-bit | 0.7232 | 79.69% | 69.75% | 4.3 |
+| Long | Q4_K | 0.1880 | 94.07% | 87.24% | 34.8 |
+| Long | 2-bit | 0.4260 | 87.50% | 72.94% | 8.0 |
+
+Sardinian lost the most: top-1 agreement fell from 80.6% to 51.2%. With llama.cpp, perplexity over eight 512-token windows rose from 14.49 to 19.90 on *I promessi sposi* and from 1.515 to 1.586 on `ds4_server.c`. These windows differ from the BF16 table above.
+
+On an M1 Max with Borealis, 2-bit prefill was about 2% faster than Q4 at 2,048 tokens and generation about 9% slower (20.1 against 22.1 tokens/s, battery power-saver profile, alternating runs). A Vulkan profile attributes the gap to the decode kernels. The IQ2_XXS gate/up kernel computes the BF16 shared expert in one slice, and the unpadded Q2_K down projection uses the generic decode kernel.
+
 ## Measure throughput
 
 We used the start of *I promessi sposi* as the prompt, from 128 to
