@@ -29061,11 +29061,17 @@ static int cuda_stream_selected_cache_begin_load(
             if (!cuda_ok(cudaMemGetInfo(&free_bytes, &total_bytes), "stream expert memory budget"))
                 return 0;
             int integrated = 0;
+            const bool device_known = cudaDeviceGetAttribute(&integrated,
+                    cudaDevAttrIntegrated, g_gpu[0].device_id) == cudaSuccess;
             uint64_t host_available = 0;
-            if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, g_gpu[0].device_id) == cudaSuccess &&
-                integrated && ds4_linux_nonmovable_memory(&host_available))
+            if (device_known && integrated && ds4_linux_nonmovable_memory(&host_available))
                 free_bytes = (size_t)std::min(host_available, (uint64_t)total_bytes);
-            const uint64_t reserve = UINT64_C(8) << 30;
+            const uint64_t default_reserve = UINT64_C(8) << 30;
+            /* On a discrete card at or below the default reserve, subtracting
+             * it would leave no room for even one expert. Reserve a quarter
+             * of VRAM for fixed weights and other device allocations. */
+            const uint64_t reserve = device_known && !integrated && total_bytes <= default_reserve ?
+                (uint64_t)total_bytes / 4 : default_reserve;
             const uint64_t available = free_bytes > reserve ? free_bytes - reserve : 0;
             capacity = std::min(capacity, available / expert_bytes);
             if (capacity < unique.size()) {
