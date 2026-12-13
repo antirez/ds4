@@ -460,6 +460,20 @@ int ds4_session_sync_multimodal(ds4_session *s,
                                 size_t image_count,
                                 char *err,
                                 size_t errlen);
+/* Independent BF16 Qwen4-35B Metal prefill. Consumes up to the full context,
+ * discarding the generation checkpoint. output_count is capacity in floats.
+ * NULL spans and nspans == 0: normalized final states [ids->len, 2048].
+ * Decisions may borrow up to four vision spans for this call only.
+ * Otherwise pass [begin,end) pairs: source, then 1..32 four-token fields
+ * after it (source length * fields <= 32768). Returns unmasked QK^T / 16
+ * in [10 layers * 16 heads, fields, 4, source length] order. Both outputs
+ * are row-major. Returns zero on success. */
+int ds4_session_clef_prefill(ds4_session *s, const ds4_tokens *ids, const int *spans, int nspans,
+                             const ds4_vision_span *images, size_t image_count,
+                             float *output, size_t output_count, char *err, size_t errlen);
+/* Gather n lexical output rows into n * 2048 floats. n=0 checks model compatibility. */
+bool ds4_engine_clef_rows(ds4_engine *e, const int *ids, int n, float *dst, size_t count);
+
 /* A reusable image prefix has unchanged spans/fingerprints for all historical
  * images, with any new images starting at or after the live token frontier.
  * The caller must also check the token prefix. Invalid checkpoints never match. */
