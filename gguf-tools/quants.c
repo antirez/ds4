@@ -742,7 +742,7 @@ static void ds4q_write_q2_k_block_ref(const float *x, uint8_t *y) {
     }
 }
 
-static void ds4q_write_q2_k_block_weighted(const float *x, uint8_t *y, const float *quant_weights) {
+static void ds4q_write_q2_k_block_weighted(const float *x, uint8_t *y, const float *quant_weights, bool refit) {
     enum { scales_off = 0, qs_off = 16, d_off = 80, dmin_off = 82 };
     uint8_t L[QK_K];
     uint8_t Laux[16];
@@ -763,7 +763,7 @@ static void ds4q_write_q2_k_block_weighted(const float *x, uint8_t *y, const flo
         for (int l = 0; l < 16; l++) weight[l] = qw[l] * sqrtf(sigma2 + x[16 * j + l] * x[16 * j + l]);
         for (int l = 0; l < QK_K / 16; l++) sw[j] += weight[l];
         scales[j] = ds4q_make_qkx3_quants(16, 3, x + 16 * j, weight, L + 16 * j,
-                                           &mins[j], Laux, -0.9f, 0.05f, 36, false);
+                                           &mins[j], Laux, -0.9f, refit ? 0.45f : 0.05f, refit ? 4 : 36, false);
     }
 
     float dm = ds4q_make_qp_quants(QK_K / 16, 15, scales, Ls, sw);
@@ -809,7 +809,7 @@ static size_t ds4q_quantize_q2_k(const float *src, void *dst, int64_t start,
             uint8_t *block = out + (size_t)row * row_size + (size_t)b * ds4q_type_traits[DS4Q_TYPE_Q2_K].type_size;
             const float *x = xrow + (size_t)b * QK_K;
             if (quant_weights) {
-                ds4q_write_q2_k_block_weighted(x, block, quant_weights + (size_t)b * QK_K);
+                ds4q_write_q2_k_block_weighted(x, block, quant_weights + (size_t)b * QK_K, false);
             } else {
                 ds4q_write_q2_k_block_ref(x, block);
             }
@@ -977,7 +977,7 @@ static int ds4q_iq2_find_best_neighbour(const uint16_t *neighbours, const uint64
     return grid_index;
 }
 
-static void ds4q_write_iq2_xxs_block(const float *x, uint8_t *y, const float *quant_weights) {
+static void ds4q_write_iq2_xxs_block(const float *x, uint8_t *y, const float *quant_weights, bool refit) {
     enum { d_off = 0, qs_off = 2, block_size = 32, k_max_q = 3 };
     assert(quant_weights);
 
@@ -1057,7 +1057,7 @@ static void ds4q_write_iq2_xxs_block(const float *x, uint8_t *y, const float *qu
         }
 
         float best = 0;
-        for (int is = -6; is <= 6; is++) {
+        for (int is = -6; is <= 6; is += refit ? 3 : 1) {
             float id = (2 * k_max_q - 1 + is * 0.1f) / eff_max;
             float this_scale = 1 / id;
             for (int k = 0; k < 4; k++) {
@@ -1152,6 +1152,14 @@ static void ds4q_write_iq2_xxs_block(const float *x, uint8_t *y, const float *qu
     memcpy(y + qs_off, q2, QK_K / 4);
 }
 
+void ds4q_refit_q2_k_block(const float src[256], uint8_t block[84], const float importance[256]) {
+    ds4q_write_q2_k_block_weighted(src, block, importance, true);
+}
+
+void ds4q_refit_iq2_xxs_block(const float src[256], uint8_t block[66], const float importance[256]) {
+    ds4q_write_iq2_xxs_block(src, block, importance, true);
+}
+
 static size_t ds4q_quantize_iq2_xxs(const float *src, void *dst, int64_t start,
                                     int64_t nrows, int64_t ncols, const float *quant_weights) {
     assert(quant_weights);
@@ -1166,7 +1174,7 @@ static size_t ds4q_quantize_iq2_xxs(const float *src, void *dst, int64_t start,
         for (int64_t b = 0; b < blocks_per_row; b++) {
             uint8_t *block = out + (size_t)row * row_size + (size_t)b * ds4q_type_traits[DS4Q_TYPE_IQ2_XXS].type_size;
             ds4q_write_iq2_xxs_block(xrow + (size_t)b * QK_K, block,
-                                     quant_weights + (size_t)b * QK_K);
+                                     quant_weights + (size_t)b * QK_K, false);
         }
     }
     return (size_t)nrows * row_size;

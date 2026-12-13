@@ -843,7 +843,7 @@ endif
 vulkan/%.spv: vulkan/%.comp vulkan/float16.glsl vulkan/qwen_moe_common.glsl
 	$(GLSLC) --target-env=vulkan1.3 -O $< -o $@
 
-ds4_qwen_refit.o: ds4_qwen_refit.c ds4_qwen_refit.h ds4_vulkan.h ds4_gpu.h gguf-tools/quants.h
+ds4_qwen_refit.o: ds4_qwen_refit.c ds4_qwen_refit.h ds4_vulkan.h ds4_gpu.h gguf-tools/quants.h vulkan/iq2_tables.h
 	$(CC) $(VULKAN_CFLAGS) -c -o $@ $<
 
 ds4_refit_quants.o: gguf-tools/quants.c gguf-tools/quants.h
@@ -873,7 +873,7 @@ test-qwen4-vulkan-production: tests/test_qwen4_production_vulkan
 	@for rows in 33 769 2049; do ./tests/test_qwen4_production_vulkan Q2-35B $$rows || exit 1; done
 	@for rows in 33 769; do ./tests/test_qwen4_production_vulkan BF16-35B $$rows || exit 1; done
 
-tests/test_qwen_refit: tests/test_qwen_refit.c ds4_qwen_refit.c ds4_qwen_refit.h ds4_refit_quants.o ds4_vulkan.o | $(VULKAN_SPV)
+tests/test_qwen_refit: tests/test_qwen_refit.c ds4_qwen_refit.c ds4_qwen_refit.h vulkan/iq2_tables.h ds4_refit_quants.o ds4_vulkan.o | $(VULKAN_SPV)
 	$(CC) $(VULKAN_CFLAGS) -I. -o $@ $< ds4_refit_quants.o ds4_vulkan.o $(VULKAN_LDLIBS)
 
 tests/test_vulkan_runtime: tests/test_vulkan_runtime.c ds4_vulkan.h ds4_vulkan.o | $(VULKAN_SPV)

@@ -175,7 +175,7 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
     opt(fp, c, "--power N", "GPU duty-cycle target, 1..100. Default: 100");
     opt(fp, c, "--ngrams-in-ram", "Preload Qwen BF16 n-grams into host RAM. The default reads selected rows from disk.");
 #ifdef DS4_VULKAN_BUILD
-    opt(fp, c, "--qwen-refit BF16.gguf", "Experimental: adapt resident Qwen4-35B Q4_K experts from a matching BF16 file. Use for a single workload.");
+    opt(fp, c, "--qwen-refit BF16.gguf", "Experimental: adapt resident Qwen4-35B Q4_K or IQ2_XXS/Q2_K experts from a matching BF16 file. For IQ2 set DS4_QWEN_REFIT_MODE=joint or mixed to try output fitting.");
     opt(fp, c, "--ssd-streaming", "Metal/CUDA/ROCm/Vulkan: stream routed experts from SSD.");
     opt(fp, c, "--ssd-streaming-cold", "SSD streaming: skip default popularity-based expert-cache preload.");
     opt(fp, c, "--ssd-streaming-cache-experts N|NGB", "SSD streaming cache target. N requests dynamic expert slots; NGB also reserves two full prefill layers outside Qwen Vulkan. Either may be reduced to fit the model, graph, context, and backend working set.");

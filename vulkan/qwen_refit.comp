@@ -6,9 +6,11 @@ layout(local_size_x = 128) in;
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer U { uint v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
 layout(push_constant) uniform PC {
-    uint64_t x, mid, selected, lists, counts, hits, energy;
+    uint64_t x, mid, selected, lists, counts, hits, energy, samples;
     uint tokens, capacity, slots, experts, embd, ff;
 } pc;
+
+shared uint start;
 
 void main() {
     // Each group owns a disjoint channel range of one expert. Large batches
@@ -31,6 +33,14 @@ void main() {
         for (uint p = 0; p < k / pc.slots * pc.slots; ++p)
             if (U(pc.selected).v[p] == e) return;
     }
+    // Only the first workgroup samples inputs and updates the hit counter.
+    // Read the old cursor before lane zero advances it. The list order is
+    // arbitrary for batched prefill, so these are a sample of the last batch.
+    bool capture = pc.samples != 0ul && gl_WorkGroupID.x == 0u;
+    if (capture) {
+        if (j == 0u) start = U(pc.hits).v[e];
+        barrier();
+    }
     float sum = 0;
     for (uint i = tiled ? 0 : k; i < end; ++i) {
         uint p = i;
@@ -40,6 +50,13 @@ void main() {
         uint row = tiled ? p : p + t;
         float a = j < pc.embd ? F(pc.x).v[t * pc.embd + j]
                               : F(pc.mid).v[row * pc.ff + j - pc.embd];
+        if (capture && (!tiled || i + 8u >= end)) {
+            uint dst = (e * 8u + ((start + n) & 7u)) * (pc.embd / 2u);
+            for (uint col = j; col < pc.embd / 2u; col += 128u) {
+                uint src = t * pc.embd + col * 2u;
+                U(pc.samples).v[dst + col] = packHalf2x16(vec2(F(pc.x).v[src], F(pc.x).v[src + 1u]));
+            }
+        }
         sum += a * a;
         ++n;
     }

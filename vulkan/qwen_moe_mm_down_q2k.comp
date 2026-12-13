@@ -15,6 +15,7 @@
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4Ref { vec4 v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer F16V2Ref { f16vec2 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Ref { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U32V2Ref { uvec2 v[]; };
 
 layout(constant_id = 0) const uint REPACKED = 0u; /* 0 = raw 84B Q2_K, 1 = Compact224 */
 layout(constant_id = 1) const uint UNUSED1 = 0u;
@@ -24,8 +25,8 @@ layout(constant_id = 2) const uint UNUSED2 = 0u;
  * - Tile: 64 rows x 32 tokens x 32 K, 7,040 B shared memory (< 8 KiB -> 4 WGs/core).
  * - Each subgroup computes 16 rows x 32 tokens (2x4 8x8 coopmat tiles), halving
  *   Bs shared-memory reads vs 256T 1x4 MMA.
- * - REPACKED=0 consumes standard 84B GGUF Q2_K blocks via a 4-K-step half-superblock loop.
- * - REPACKED=1 consumes Compact224 (-11% RAM on F=640) with 4 linear 2-bit weights/byte. */
+ * - REPACKED=1 uses a 4-K-step Compact224 loop (loads dm once/256K, 8B sc8 once/128K).
+ * - REPACKED=0 consumes standard 84B GGUF Q2_K blocks via a 4-K-step half-superblock loop. */
 layout(local_size_x = 128) in;
 
 const uint A_STR4 = 9u;
@@ -149,44 +150,84 @@ void main() {
         uint ng = pc.in_dim >> 4u;
         uint sc_off = ng * 4u;
         uint dm_off = (ng * 5u + 3u) & ~3u;
-        uint nb = (pc.in_dim + 255u) >> 8u;
         uint64_t qp = rbase + uint64_t(wh) * 4ul;
-        uint64_t sp = rbase + uint64_t(sc_off) + uint64_t(wh);
-        bool fast_dm = nb <= 3u;
-        f16vec2 dm0 = fast_dm ? F16V2Ref(rbase + uint64_t(dm_off)).v[0] : f16vec2(0.0);
-        f16vec2 dm1 = (fast_dm && nb > 1u) ? F16V2Ref(rbase + uint64_t(dm_off) + 4ul).v[0] : f16vec2(0.0);
-        f16vec2 dm2 = (fast_dm && nb > 2u) ? F16V2Ref(rbase + uint64_t(dm_off) + 8ul).v[0] : f16vec2(0.0);
+        if ((nk & 3u) == 0u) {
+            /* Batched 4-K-step Compact224 loop: loads dm once/256K, 8B sc8 + 4 uint qs once/128K. */
+            uint n_hsb = nk >> 2u;
+            uint64_t sp = rbase + uint64_t(sc_off);
+            uint sc_sh0 = wh * 8u;
+            for (uint hsb = 0u; hsb < n_hsb; hsb++) {
+                f16vec2 dm_h = F16V2Ref(rbase + uint64_t(dm_off) + uint64_t(hsb >> 1u) * 4ul).v[0];
+                float d_f = float(dm_h.x), m_f = -float(dm_h.y);
+                uvec2 sc8 = U32V2Ref(sp).v[0]; sp += 8ul;
+                uint qs_arr[4];
+                qs_arr[0] = U32Ref(qp + 0ul).v[0];
+                qs_arr[1] = U32Ref(qp + 8ul).v[0];
+                qs_arr[2] = U32Ref(qp + 16ul).v[0];
+                qs_arr[3] = U32Ref(qp + 24ul).v[0];
+                qp += 32ul;
 
-        for (uint kb = 0u; kb < nk; kb++) {
-            uint w = U32Ref(qp).v[0]; qp += 8ul;
-            uint sc = uint(U8Ref(sp).v[0]); sp += 2ul;
-            f16vec2 dm_h = fast_dm ? ((kb < 8u) ? dm0 : (kb < 16u) ? dm1 : dm2)
-                                   : F16V2Ref(rbase + uint64_t(dm_off) + uint64_t(kb >> 3u) * 4ul).v[0];
-            float ds = float(dm_h.x) * float(sc & 15u);
-            float dm = float(dm_h.y) * float(sc >> 4u);
+                for (uint j = 0u; j < 4u; j++) {
+                    uint w = qs_arr[j];
+                    uint sc_word = (j < 2u) ? sc8.x : sc8.y;
+                    uint sc = bitfieldExtract(sc_word, int(sc_sh0 + (j & 1u) * 16u), 8);
+                    vec4 ds = vec4(d_f * float(sc & 15u));
+                    vec4 dm = vec4(m_f * float(sc >> 4u));
 
-            f16vec4 a0 = f16vec4(vec4(float(w & 3u), float((w >> 2u) & 3u), float((w >> 4u) & 3u), float((w >> 6u) & 3u)) * ds - dm);
-            f16vec4 a1 = f16vec4(vec4(float((w >> 8u) & 3u), float((w >> 10u) & 3u), float((w >> 12u) & 3u), float((w >> 14u) & 3u)) * ds - dm);
-            f16vec4 a2 = f16vec4(vec4(float((w >> 16u) & 3u), float((w >> 18u) & 3u), float((w >> 20u) & 3u), float((w >> 22u) & 3u)) * ds - dm);
-            f16vec4 a3 = f16vec4(vec4(float((w >> 24u) & 3u), float((w >> 26u) & 3u), float((w >> 28u) & 3u), float((w >> 30u) & 3u)) * ds - dm);
+                    f16vec4 a0 = f16vec4(fma(vec4(float(w & 3u), float((w >> 2u) & 3u), float((w >> 4u) & 3u), float((w >> 6u) & 3u)), ds, dm));
+                    f16vec4 a1 = f16vec4(fma(vec4(float((w >> 8u) & 3u), float((w >> 10u) & 3u), float((w >> 12u) & 3u), float((w >> 14u) & 3u)), ds, dm));
+                    f16vec4 a2 = f16vec4(fma(vec4(float((w >> 16u) & 3u), float((w >> 18u) & 3u), float((w >> 20u) & 3u), float((w >> 22u) & 3u)), ds, dm));
+                    f16vec4 a3 = f16vec4(fma(vec4(float((w >> 24u) & 3u), float((w >> 26u) & 3u), float((w >> 28u) & 3u), float(w >> 30u)), ds, dm));
 
-            V4Ref xr = V4Ref(xp);
-            f16vec4 x0 = f16vec4(xr.v[0]);
-            f16vec4 x1 = f16vec4(xr.v[1]);
-            xp += 128ul;
+                    f16vec4 x0 = f16vec4(0.0), x1 = f16vec4(0.0);
+                    if (tok_ok) { V4Ref xr = V4Ref(xp); x0 = f16vec4(xr.v[0]); x1 = f16vec4(xr.v[1]); }
+                    xp += 128ul;
 
-            barrier();
-            As[adst4 + 0u] = a0; As[adst4 + 1u] = a1;
-            As[adst4 + 2u] = a2; As[adst4 + 3u] = a3;
-            if (bt < n_tile) {
-                Bs[(bq + 0u) * B_STR + bt] = x0.x; Bs[(bq + 1u) * B_STR + bt] = x0.y;
-                Bs[(bq + 2u) * B_STR + bt] = x0.z; Bs[(bq + 3u) * B_STR + bt] = x0.w;
-                Bs[(bq + 4u) * B_STR + bt] = x1.x; Bs[(bq + 5u) * B_STR + bt] = x1.y;
-                Bs[(bq + 6u) * B_STR + bt] = x1.z; Bs[(bq + 7u) * B_STR + bt] = x1.w;
+                    barrier();
+                    As[adst4 + 0u] = a0; As[adst4 + 1u] = a1;
+                    As[adst4 + 2u] = a2; As[adst4 + 3u] = a3;
+                    if (bt < n_tile) {
+                        Bs[(bq + 0u) * B_STR + bt] = x0.x; Bs[(bq + 1u) * B_STR + bt] = x0.y;
+                        Bs[(bq + 2u) * B_STR + bt] = x0.z; Bs[(bq + 3u) * B_STR + bt] = x0.w;
+                        Bs[(bq + 4u) * B_STR + bt] = x1.x; Bs[(bq + 5u) * B_STR + bt] = x1.y;
+                        Bs[(bq + 6u) * B_STR + bt] = x1.z; Bs[(bq + 7u) * B_STR + bt] = x1.w;
+                    }
+                    barrier();
+
+                    DO_MMA_STEP();
+                }
             }
-            barrier();
+        } else {
+            uint64_t sp = rbase + uint64_t(sc_off) + uint64_t(wh);
+            for (uint kb = 0u; kb < nk; kb++) {
+                uint w = U32Ref(qp).v[0]; qp += 8ul;
+                uint sc = uint(U8Ref(sp).v[0]); sp += 2ul;
+                f16vec2 dm_h = F16V2Ref(rbase + uint64_t(dm_off) + uint64_t(kb >> 3u) * 4ul).v[0];
+                vec4 ds = vec4(float(dm_h.x) * float(sc & 15u));
+                vec4 dm = vec4(-float(dm_h.y) * float(sc >> 4u));
 
-            DO_MMA_STEP();
+                f16vec4 a0 = f16vec4(fma(vec4(float(w & 3u), float((w >> 2u) & 3u), float((w >> 4u) & 3u), float((w >> 6u) & 3u)), ds, dm));
+                f16vec4 a1 = f16vec4(fma(vec4(float((w >> 8u) & 3u), float((w >> 10u) & 3u), float((w >> 12u) & 3u), float((w >> 14u) & 3u)), ds, dm));
+                f16vec4 a2 = f16vec4(fma(vec4(float((w >> 16u) & 3u), float((w >> 18u) & 3u), float((w >> 20u) & 3u), float((w >> 22u) & 3u)), ds, dm));
+                f16vec4 a3 = f16vec4(fma(vec4(float((w >> 24u) & 3u), float((w >> 26u) & 3u), float((w >> 28u) & 3u), float(w >> 30u)), ds, dm));
+
+                f16vec4 x0 = f16vec4(0.0), x1 = f16vec4(0.0);
+                if (tok_ok) { V4Ref xr = V4Ref(xp); x0 = f16vec4(xr.v[0]); x1 = f16vec4(xr.v[1]); }
+                xp += 128ul;
+
+                barrier();
+                As[adst4 + 0u] = a0; As[adst4 + 1u] = a1;
+                As[adst4 + 2u] = a2; As[adst4 + 3u] = a3;
+                if (bt < n_tile) {
+                    Bs[(bq + 0u) * B_STR + bt] = x0.x; Bs[(bq + 1u) * B_STR + bt] = x0.y;
+                    Bs[(bq + 2u) * B_STR + bt] = x0.z; Bs[(bq + 3u) * B_STR + bt] = x0.w;
+                    Bs[(bq + 4u) * B_STR + bt] = x1.x; Bs[(bq + 5u) * B_STR + bt] = x1.y;
+                    Bs[(bq + 6u) * B_STR + bt] = x1.z; Bs[(bq + 7u) * B_STR + bt] = x1.w;
+                }
+                barrier();
+
+                DO_MMA_STEP();
+            }
         }
     } else if ((nk & 3u) == 0u) {
         /* Raw 84B Q2_K half-superblock 4-K-step loop: loads qs/scales/dm once per 128 K. */
@@ -203,23 +244,22 @@ void main() {
             U32Ref qs = U32Ref(blk + uint64_t(q_wh_off + half_sb * 32u));
             uint w0 = qs.v[0], w1 = qs.v[1], w2 = qs.v[2], w3 = qs.v[3];
             float d_f = float(dm_h.x);
-            float m_f = float(dm_h.y);
+            float m_f = -float(dm_h.y);
 
             for (uint j = 0u; j < 4u; j++) {
                 uint sc_word = (j < 2u) ? sc_lo : sc_hi;
                 uint sc = bitfieldExtract(sc_word, int(sc_sh0 + (j & 1u) * 16u), 8);
-                float ds = d_f * float(sc & 15u);
-                float dm = m_f * float(sc >> 4u);
+                vec4 ds = vec4(d_f * float(sc & 15u));
+                vec4 dm = vec4(m_f * float(sc >> 4u));
 
-                f16vec4 a0 = f16vec4(vec4(float(w0 & 3u), float(bitfieldExtract(w0, 8, 2)), float(bitfieldExtract(w0, 16, 2)), float(bitfieldExtract(w0, 24, 2))) * ds - dm);
-                f16vec4 a1 = f16vec4(vec4(float(w1 & 3u), float(bitfieldExtract(w1, 8, 2)), float(bitfieldExtract(w1, 16, 2)), float(bitfieldExtract(w1, 24, 2))) * ds - dm);
-                f16vec4 a2 = f16vec4(vec4(float(w2 & 3u), float(bitfieldExtract(w2, 8, 2)), float(bitfieldExtract(w2, 16, 2)), float(bitfieldExtract(w2, 24, 2))) * ds - dm);
-                f16vec4 a3 = f16vec4(vec4(float(w3 & 3u), float(bitfieldExtract(w3, 8, 2)), float(bitfieldExtract(w3, 16, 2)), float(bitfieldExtract(w3, 24, 2))) * ds - dm);
+                f16vec4 a0 = f16vec4(fma(vec4(float(w0 & 3u), float(bitfieldExtract(w0, 8, 2)), float(bitfieldExtract(w0, 16, 2)), float(bitfieldExtract(w0, 24, 2))), ds, dm));
+                f16vec4 a1 = f16vec4(fma(vec4(float(w1 & 3u), float(bitfieldExtract(w1, 8, 2)), float(bitfieldExtract(w1, 16, 2)), float(bitfieldExtract(w1, 24, 2))), ds, dm));
+                f16vec4 a2 = f16vec4(fma(vec4(float(w2 & 3u), float(bitfieldExtract(w2, 8, 2)), float(bitfieldExtract(w2, 16, 2)), float(bitfieldExtract(w2, 24, 2))), ds, dm));
+                f16vec4 a3 = f16vec4(fma(vec4(float(w3 & 3u), float(bitfieldExtract(w3, 8, 2)), float(bitfieldExtract(w3, 16, 2)), float(bitfieldExtract(w3, 24, 2))), ds, dm));
                 w0 >>= 2u; w1 >>= 2u; w2 >>= 2u; w3 >>= 2u;
 
-                V4Ref xr = V4Ref(xp);
-                f16vec4 x0 = f16vec4(xr.v[0]);
-                f16vec4 x1 = f16vec4(xr.v[1]);
+                f16vec4 x0 = f16vec4(0.0), x1 = f16vec4(0.0);
+                if (tok_ok) { V4Ref xr = V4Ref(xp); x0 = f16vec4(xr.v[0]); x1 = f16vec4(xr.v[1]); }
                 xp += 128ul;
 
                 barrier();
@@ -244,20 +284,19 @@ void main() {
             uint64_t blk = rbase + uint64_t(sb) * 84ul;
             f16vec2 dm_h = F16V2Ref(blk + 80ul).v[0];
             uint sc = uint(U8Ref(blk).v[g]);
-            float ds = float(dm_h.x) * float(sc & 15u);
-            float dm = float(dm_h.y) * float(sc >> 4u);
+            vec4 ds = vec4(float(dm_h.x) * float(sc & 15u));
+            vec4 dm = vec4(-float(dm_h.y) * float(sc >> 4u));
             uint q_base = 16u + 32u * (g >> 3u) + 16u * wh;
             uint shift = ((g >> 1u) & 3u) * 2u;
             U32Ref qs = U32Ref(blk + uint64_t(q_base));
             uint w0 = qs.v[0] >> shift, w1 = qs.v[1] >> shift, w2 = qs.v[2] >> shift, w3 = qs.v[3] >> shift;
-            f16vec4 a0 = f16vec4(vec4(float(w0 & 3u), float((w0 >> 8u) & 3u), float((w0 >> 16u) & 3u), float((w0 >> 24u) & 3u)) * ds - dm);
-            f16vec4 a1 = f16vec4(vec4(float(w1 & 3u), float((w1 >> 8u) & 3u), float((w1 >> 16u) & 3u), float((w1 >> 24u) & 3u)) * ds - dm);
-            f16vec4 a2 = f16vec4(vec4(float(w2 & 3u), float((w2 >> 8u) & 3u), float((w2 >> 16u) & 3u), float((w2 >> 24u) & 3u)) * ds - dm);
-            f16vec4 a3 = f16vec4(vec4(float(w3 & 3u), float((w3 >> 8u) & 3u), float((w3 >> 16u) & 3u), float((w3 >> 24u) & 3u)) * ds - dm);
+            f16vec4 a0 = f16vec4(fma(vec4(float(w0 & 3u), float((w0 >> 8u) & 3u), float((w0 >> 16u) & 3u), float((w0 >> 24u) & 3u)), ds, dm));
+            f16vec4 a1 = f16vec4(fma(vec4(float(w1 & 3u), float((w1 >> 8u) & 3u), float((w1 >> 16u) & 3u), float((w1 >> 24u) & 3u)), ds, dm));
+            f16vec4 a2 = f16vec4(fma(vec4(float(w2 & 3u), float((w2 >> 8u) & 3u), float((w2 >> 16u) & 3u), float((w2 >> 24u) & 3u)), ds, dm));
+            f16vec4 a3 = f16vec4(fma(vec4(float(w3 & 3u), float((w3 >> 8u) & 3u), float((w3 >> 16u) & 3u), float((w3 >> 24u) & 3u)), ds, dm));
 
-            V4Ref xr = V4Ref(xp);
-            f16vec4 x0 = f16vec4(xr.v[0]);
-            f16vec4 x1 = f16vec4(xr.v[1]);
+            f16vec4 x0 = f16vec4(0.0), x1 = f16vec4(0.0);
+            if (tok_ok) { V4Ref xr = V4Ref(xp); x0 = f16vec4(xr.v[0]); x1 = f16vec4(xr.v[1]); }
             xp += 128ul;
 
             barrier();

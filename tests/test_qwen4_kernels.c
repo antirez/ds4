@@ -4427,7 +4427,44 @@ static void bench_dispatch(arena_t *a) {
     bench_run("moe_down mxfp4 10+1 slots T=2", bench_moe_down_mxfp4, &c, 100);
 }
 
-/* four projections of one input, mixed weight types (q8_0, bf16, q4_0, f16) */
+#ifdef DS4_VULKAN_BUILD
+/* The ordinary 65-token dispatch uses the larger tile with the same K order.
+ * Check partial tiles and a guard row after the shorter output. */
+static void test_short_bf16_prefill(arena_t *a) {
+    const uint32_t K = 2048, type = 30;
+    const uint32_t sizes[] = {9, 16, 17, 32, 33, 44, 63, 64};
+    const uint32_t widths[] = {256, 517, 640};
+    float *x = rand_vec(65 * K, 1.0f);
+    ds4_gpu_tensor *gx = upload(x, 65 * K);
+    free(x);
+    for (size_t i = 0; i < sizeof(widths) / sizeof(*widths); i++) {
+        const uint32_t M = widths[i];
+        double *shadow;
+        const uint64_t off = arena_bf16(a, (uint64_t)K * M, &shadow, 0.05f);
+        free(shadow);
+        ds4_gpu_tensor *go = upload(NULL, 65 * M);
+        require_ok(ds4_gpu_qwen4_multi_gemv_tensor(gx, 65, K, 1, &go, a->base, a->size,
+                                                  &off, &type, &M), "BF16 prefill reference");
+        float *ref = download(go, 65 * M);
+        for (size_t j = 0; j < sizeof(sizes) / sizeof(*sizes); j++) {
+            const uint32_t T = sizes[j];
+            require_ok(ds4_gpu_tensor_fill_f32(go, -123.0f, 65 * M), "prefill sentinel");
+            require_ok(ds4_gpu_qwen4_multi_gemv_tensor(gx, T, K, 1, &go, a->base, a->size,
+                                                      &off, &type, &M), "short BF16 prefill");
+            float *got = download(go, (T + 1) * M);
+            require_ok(!memcmp(got, ref, T * M * sizeof(float)), "BF16 tile mismatch");
+            for (uint32_t r = 0; r < M; r++)
+                require_ok(got[T * M + r] == -123.0f, "BF16 tile overwrote guard row");
+            free(got);
+        }
+        free(ref);
+        ds4_gpu_tensor_free(go);
+    }
+    ds4_gpu_tensor_free(gx);
+    printf("  short BF16 prefill matches large tiles byte-for-byte\n");
+}
+#endif
+
 /* Compare the two- and three-token verification projections with single
  * steps on the same backend. Odd row counts also exercise the last wave. */
 static void test_verify_gemv(arena_t *a, uint32_t K, uint32_t M, uint32_t type) {
@@ -4463,6 +4500,7 @@ static void test_verify_gemv(arena_t *a, uint32_t K, uint32_t M, uint32_t type) 
     free(x);
 }
 
+/* four projections of one input, mixed weight types (q8_0, bf16, q4_0, f16) */
 static void test_multi_gemv(arena_t *a, uint32_t E, uint32_t T) {
     const uint32_t rows[4] = { 64, 48, 32, 16 };
     const uint32_t types[4] = { E % 256 == 0 ? 12u : 8u, 30u, 2u, 1u };
@@ -4883,6 +4921,9 @@ int main(void) {
         return 0;
     }
     if (only && !strcmp(only, "qwen35b")) {
+#ifdef DS4_VULKAN_BUILD
+        test_short_bf16_prefill(&arena);
+#endif
         test_hc(&arena, 2048, 256, 1, 30u);
         test_hc(&arena, 2048, 256, 2, 30u);
         test_hc(&arena, 2048, 256, 3, 30u);
@@ -5312,6 +5353,9 @@ int main(void) {
     test_verify_gemv(&arena, 4096, 41, 30);
     test_verify_gemv(&arena, 8192, 41, 30);
     test_verify_gemv(&arena, 2048, 256, 0);
+#ifdef DS4_VULKAN_BUILD
+    test_short_bf16_prefill(&arena);
+#endif
     printf("all qwen4 kernel tests passed\n");
     return 0;
 }

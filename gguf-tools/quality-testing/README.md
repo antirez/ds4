@@ -202,7 +202,7 @@ Use `data/flash/manifest.tsv` for Flash GGUFs and
 care which model produced the manifest; the manifest path selects the
 continuation set.
 
-For resident Qwen4-35B Q4_K on Vulkan, build the scorer from the repository
+For resident Qwen4-35B Q4_K or IQ2_XXS/Q2_K on Vulkan, build the scorer from the repository
 root with `make VULKAN=1 gguf-tools/quality-testing/score_official` after
 `make vulkan`. Score the same manifest twice, adding
 `--qwen-refit gguf/Qwen4-35B-A3B-BF16.gguf` to the second run. Keep the

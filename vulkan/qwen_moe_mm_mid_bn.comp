@@ -29,7 +29,7 @@ shared f16vec4   Ag[64u * A_STR4];
 shared f16vec4   Au[64u * A_STR4];
 shared float16_t Bs[32u * B_STR];
 shared u16vec4   s_gh[512];
-shared u16vec4   s_sm4[16];
+shared u16vec4   s_signs[256];
 shared int s_pairs[32];
 shared int s_out_idx[32];
 
@@ -54,10 +54,8 @@ void main() {
     U16V4Ref ghr = U16V4Ref(pc.grid + 2176ul);
     s_gh[tid]        = ghr.v[tid];
     s_gh[tid + 256u] = ghr.v[tid + 256u];
-    if (tid < 16u) {
-        s_sm4[tid] = u16vec4(uint16_t((tid & 1u) << 15u), uint16_t(((tid >> 1u) & 1u) << 15u),
-                             uint16_t(((tid >> 2u) & 1u) << 15u), uint16_t(((tid >> 3u) & 1u) << 15u));
-    }
+    /* The precomputed FP16 signs include the parity bit. */
+    s_signs[tid] = U16V4Ref(pc.grid + 6272ul).v[tid] & u16vec4(0x8000u);
     if (tid < 32u) {
         int pr = tid < n_tile ? I32Ref(pc.lists).v[expert * pc.list_cap + start + tid] : -1;
         s_pairs[tid] = pr;
@@ -97,6 +95,7 @@ void main() {
     int my_pair = s_pairs[bt];
     uint my_t = my_pair >= 0 ? uint(my_pair) / pc.n_slots : 0u;
     bool tok_ok = my_pair >= 0 && my_t < pc.tokens;
+    /* Inactive columns duplicate token zero. Only valid columns are written back. */
     uint64_t xp = pc.x + uint64_t(tok_ok ? my_t : 0u) * uint64_t(pc.in_dim) * 4ul + uint64_t(bq) * 4ul;
 
     uint sh8 = 8u * wq;
@@ -113,25 +112,21 @@ void main() {
             float dl_u = du_sb * fma(float(q.w >> 28u), 0.25, 0.125);
             uint sg7 = bitfieldExtract(q.y, int(sh7), 7);
             uint su7 = bitfieldExtract(q.w, int(sh7), 7);
-            uint smg = sg7 | ((bitCount(sg7) & 1u) << 7u);
-            uint smu = su7 | ((bitCount(su7) & 1u) << 7u);
             uint gig = bitfieldExtract(q.x, int(sh8), 8) * 2u;
             uint giu = bitfieldExtract(q.z, int(sh8), 8) * 2u;
 
-            f16vec4 g0 = f16vec4(vec4(uint16BitsToFloat16(s_gh[gig]      ^ s_sm4[smg & 15u])) * dl_g);
-            f16vec4 g1 = f16vec4(vec4(uint16BitsToFloat16(s_gh[gig + 1u] ^ s_sm4[smg >> 4u])) * dl_g);
-            f16vec4 u0 = f16vec4(vec4(uint16BitsToFloat16(s_gh[giu]      ^ s_sm4[smu & 15u])) * dl_u);
-            f16vec4 u1 = f16vec4(vec4(uint16BitsToFloat16(s_gh[giu + 1u] ^ s_sm4[smu >> 4u])) * dl_u);
+            f16vec4 g0 = f16vec4(vec4(uint16BitsToFloat16(s_gh[gig]      ^ s_signs[sg7 * 2u])) * dl_g);
+            f16vec4 g1 = f16vec4(vec4(uint16BitsToFloat16(s_gh[gig + 1u] ^ s_signs[sg7 * 2u + 1u])) * dl_g);
+            f16vec4 u0 = f16vec4(vec4(uint16BitsToFloat16(s_gh[giu]      ^ s_signs[su7 * 2u])) * dl_u);
+            f16vec4 u1 = f16vec4(vec4(uint16BitsToFloat16(s_gh[giu + 1u] ^ s_signs[su7 * 2u + 1u])) * dl_u);
             f16vec4 x0 = f16vec4(V4Ref(xp).v[0]);
             xp += 128ul;
 
             barrier();
             Ag[adst4 + 0u] = g0; Ag[adst4 + 1u] = g1;
             Au[adst4 + 0u] = u0; Au[adst4 + 1u] = u1;
-            if (bt < n_tile) {
-                Bs[(bq + 0u) * B_STR + bt] = x0.x; Bs[(bq + 1u) * B_STR + bt] = x0.y;
-                Bs[(bq + 2u) * B_STR + bt] = x0.z; Bs[(bq + 3u) * B_STR + bt] = x0.w;
-            }
+            Bs[(bq + 0u) * B_STR + bt] = x0.x; Bs[(bq + 1u) * B_STR + bt] = x0.y;
+            Bs[(bq + 2u) * B_STR + bt] = x0.z; Bs[(bq + 3u) * B_STR + bt] = x0.w;
             barrier();
 
             if (n_tile <= 8u) {

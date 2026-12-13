@@ -17,7 +17,7 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U3
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer I8V4Ref { i8vec4 v[]; };
 
 layout(constant_id = 0) const uint SHARED_TYPE = 30u;
-layout(constant_id = 1) const uint UNUSED1 = 0u;
+layout(constant_id = 1) const uint REFIT = 0u;
 layout(constant_id = 2) const uint TOK_BATCH = 1u;
 
 /* High-occupancy Q4_K MoE Down Decode (+ BF16 / Q8_0 shared expert):
@@ -43,6 +43,14 @@ void main() {
     bool is_shared = (pc.grouped == 0u) && (slot >= pc.n_slots);
     uint out_slot = is_shared ? pc.n_slots : slot;
 
+    // The refit pass overwrites promoted slots only. Zero denotes a miss.
+    uint cached = 0u;
+    if (REFIT != 0u) {
+        int id = I32Ref(pc.selected).v[t * pc.n_slots + slot];
+        if (uint(id) >= pc.n_expert) return;
+        cached = uint(I32Ref(pc.grid).v[id]);
+        if (cached == 0u) return;
+    }
     if (is_shared && SHARED_TYPE == 30u && TOK_BATCH > 1u) {
         if (t != 0u) return;
         uint sub = slot - pc.n_slots;
@@ -162,7 +170,7 @@ void main() {
             }
         }
     } else {
-        uint expert = uint(I32Ref(pc.selected).v[t * pc.n_slots + slot]);
+        uint expert = REFIT != 0u ? cached - 1u : uint(I32Ref(pc.selected).v[t * pc.n_slots + slot]);
         uint64_t blk = pc.gate + (uint64_t(expert) * uint64_t(pc.out_dim) + uint64_t(row)) * uint64_t(pc.row_bytes);
         uint nb = pc.in_dim >> 8u;
         uint c  = k_lane; /* 0..3 */

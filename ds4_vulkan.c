@@ -1823,6 +1823,13 @@ static int vk_matmul_impl(ds4_gpu_tensor *out, const void *model_map, uint64_t m
                     (type == 8u || ((type == 1u || type == 30u) && ((addr | rowb) & 15u) == 0u))) ? 1u : 0u;
                 const uint32_t mm_spec[] = { type, fast_aligned, 0u };
                 uint32_t rb = (out_dim + 63u) / 64u;
+                /* A short prompt and narrow BF16 output leave too few 64-row tiles
+                 * to occupy the M1 Max. Keep the same K order in smaller tiles. */
+                if (type == 30u && fast_aligned && out_dim <= 640u && n_tok <= 64u) {
+                    return vk_dispatch_rw("dense_mm_f16_16", &pc, sizeof(pc),
+                                          (n_tok + 15u) / 16u, (out_dim + 15u) / 16u, 1,
+                                          NULL, mm_spec, rd, 1, wr, 1);
+                }
                 int use_t32 = (n_tok <= 32u || out_dim <= 256u || !vk_smem_ok(9216u));
                 if (use_t32) {
                     uint32_t tb = (n_tok + 31u) / 32u;
@@ -2984,6 +2991,10 @@ enum {
     VK_REPACK_IQ2_BN   = 2u,
 };
 
+/* Repacking is in-place. Require enough shared memory for the largest
+ * consumer (qwen_moe_mm_mid_bn), including its expanded sign masks. */
+enum { VK_IQ2_BN_MM_SMEM = 17920u };
+
 typedef struct {
     const void *model_map;
     uint64_t key_offset;
@@ -3000,7 +3011,10 @@ static uint32_t vk_c224_row_bytes(uint32_t in_dim) {
     uint32_t ng = in_dim >> 4u;
     uint32_t nb = (in_dim + 255u) >> 8u;
     uint32_t dm_off = (ng * 5u + 3u) & ~3u;
-    return (dm_off + nb * 4u + 15u) & ~15u;
+    uint32_t tight = (dm_off + nb * 4u + 7u) & ~7u;
+    uint32_t pad16 = (dm_off + nb * 4u + 15u) & ~15u;
+    uint32_t raw_rb = nb * 84u;
+    return pad16 <= raw_rb ? pad16 : tight;
 }
 
 static const VkMoeRepack *vk_find_repack(const void *map, uint64_t key_offset,
@@ -3038,18 +3052,31 @@ static void vk_repack_q2k_c224_row(const uint8_t *src, uint8_t *dst, uint32_t in
     uint8_t *sc_out = dst + sc_off;
     uint8_t *dm_out = dst + dm_off;
     for (uint32_t b = 0; b < nb; b++) {
-        memcpy(dm_out + b * 4u, src + (size_t)b * 84u + 80u, 4u);
-    }
-    for (uint32_t g_abs = 0; g_abs < ng; g_abs++) {
-        uint32_t b = g_abs >> 4u, g = g_abs & 15u;
         const uint8_t *blk = src + (size_t)b * 84u;
-        sc_out[g_abs] = blk[g];
-        uint32_t qb = 16u + 32u * (g >> 3u) + 16u * (g & 1u);
-        uint32_t sh = ((g >> 1u) & 3u) * 2u;
-        uint32_t p = 0;
-        for (uint32_t i = 0; i < 16u; i++)
-            p |= (((uint32_t)blk[qb + i] >> sh) & 3u) << (i * 2u);
-        qs_out[g_abs] = p;
+        memcpy(dm_out + b * 4u, blk + 80u, 4u);
+        uint32_t g_base = b * 16u;
+        uint32_t g_cnt = ng - g_base;
+        if (g_cnt > 16u) g_cnt = 16u;
+        memcpy(sc_out + g_base, blk, g_cnt);
+        for (uint32_t h = 0; h < 2u && h * 8u < g_cnt; h++) {
+            for (uint32_t odd = 0; odd < 2u; odd++) {
+                const uint8_t *q = blk + 16u + h * 32u + odd * 16u;
+                uint32_t p0 = 0, p1 = 0, p2 = 0, p3 = 0;
+                for (uint32_t i = 0; i < 16u; i++) {
+                    uint32_t v = q[i];
+                    uint32_t s = i * 2u;
+                    p0 |= (v & 3u) << s;
+                    p1 |= ((v >> 2u) & 3u) << s;
+                    p2 |= ((v >> 4u) & 3u) << s;
+                    p3 |= (v >> 6u) << s;
+                }
+                uint32_t g0 = g_base + h * 8u + odd;
+                if (g0 + 0u < ng) qs_out[g0 + 0u] = p0;
+                if (g0 + 2u < ng) qs_out[g0 + 2u] = p1;
+                if (g0 + 4u < ng) qs_out[g0 + 4u] = p2;
+                if (g0 + 6u < ng) qs_out[g0 + 6u] = p3;
+            }
+        }
     }
     if (dm_off + nb * 4u < c224_rb)
         memset(dst + dm_off + nb * 4u, 0, c224_rb - (dm_off + nb * 4u));
@@ -3220,7 +3247,7 @@ int ds4_vulkan_repack_qwen4_moe(const void *model_map, uint64_t model_size,
     };
     pthread_mutex_init(&job.lock, NULL);
     /* Phase 1: Q2_K in-place (0 B heap) across 8 threads. */
-    {
+    if (vk_smem_ok(6400u) && g_vk.coop_mat_f16 && g_vk.subgroup.subgroupSize == 32u) {
         uint32_t n_thr = n_layers < 8u ? n_layers : 8u;
         pthread_t thrs[8];
         uint32_t started = 0;
@@ -3231,7 +3258,7 @@ int ds4_vulkan_repack_qwen4_moe(const void *model_map, uint64_t model_size,
         for (uint32_t i = 0; i < started; i++) pthread_join(thrs[i], NULL);
     }
     /* Phase 2: IQ2_XXS split-half across 6 threads (transient staging freed on return). */
-    if (vk_smem_ok(9344u)) {
+    if (vk_smem_ok(VK_IQ2_BN_MM_SMEM) && g_vk.coop_mat_f16 && g_vk.subgroup.subgroupSize == 32u) {
         uint32_t n_thr = n_layers < 6u ? n_layers : 6u;
         pthread_t thrs[6];
         uint32_t started = 0;
@@ -3353,7 +3380,7 @@ static bool vk_moe_uses_matrix(uint32_t in_dim, uint32_t down, uint32_t weight_t
     if (!g_vk.coop_mat_f16 || g_vk.subgroup.subgroupSize != 32u || (in_dim % 32u) != 0u)
         return false;
     uint32_t need = down ? 7168u
-                         : (repack_kind == VK_REPACK_IQ2_BN ? 16128u
+                         : (repack_kind == VK_REPACK_IQ2_BN ? VK_IQ2_BN_MM_SMEM
                             : (weight_type == 16u ? 15872u : 11776u));
     return vk_smem_ok(need);
 }
@@ -3392,8 +3419,24 @@ static int vk_moe_dispatch(VkMoePush *pc, uint32_t n_tokens,
         /* Compact the expert tiles on the GPU. A single indirect dispatch
          * replaces the CPU count readback and hundreds of serial dispatches. */
         bool use_mm = vk_moe_uses_matrix(pc->in_dim, pc->down, pc->weight_type, repack_kind);
-        uint32_t tsz = use_mm ? 32u : 8u;
-        uint32_t row_groups = use_mm ? (pc->out_dim + 63u) / 64u : pc->out_dim;
+        bool use_small = false;
+        if (use_mm && g_vk.subgroup.subgroupSize == 32u &&
+            (g_vk.subgroup.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) &&
+            (pc->x & 15u) == 0u) {
+            const uint64_t pairs = (uint64_t)n_tokens * pc->n_slots;
+            if (!pc->down && pc->weight_type == 16u && repack_kind == VK_REPACK_IQ2_BN &&
+                (pc->in_dim % 256u) == 0u && vk_smem_ok(6304u) &&
+                pairs <= (uint64_t)pc->n_expert * 2u) {
+                use_small = true;
+            } else if (pc->down && pc->weight_type == 10u && repack_kind == VK_REPACK_Q2K_C224 &&
+                       (pc->in_dim & 31u) == 0u && pc->in_dim <= 640u && vk_smem_ok(7184u) &&
+                       pairs * 2u <= (uint64_t)pc->n_expert * 3u) {
+                use_small = true;
+            }
+        }
+        uint32_t tsz = use_small ? 4u : (use_mm ? 32u : 8u);
+        uint32_t row_groups = use_small ? (pc->out_dim + 31u) / 32u
+                                        : (use_mm ? (pc->out_dim + 63u) / 64u : pc->out_dim);
         uint64_t tiles=(uint64_t)pc->n_expert*((pc->list_cap+tsz-1ull)/tsz);
         if (tiles>(UINT32_MAX-4u)/2u ||
             (tiles+65534)/65535>g_vk.props.limits.maxComputeWorkGroupCount[2]) return 0;
@@ -3411,6 +3454,10 @@ static int vk_moe_dispatch(VkMoePush *pc, uint32_t n_tokens,
         pc->tokens=n_tokens;
         const ds4_gpu_tensor *rd[] = { t_x, t_lists, t_counts, g_moe_work };
         const ds4_gpu_tensor *wr[] = { t_y };
+        if (use_small) {
+            return vk_dispatch_rw(pc->down ? "qwen_moe_small_c224" : "qwen_moe_small_iq2_bn",
+                                  pc, sizeof(*pc), 1, 1, 1, g_moe_work, NULL, rd, 4, wr, 1);
+        }
         if (use_mm && pc->down && pc->weight_type == 10u &&
             (pc->in_dim & 31u) == 0u && (pc->x & 15u) == 0u) {
             if (repack_kind == VK_REPACK_Q2K_C224) {
@@ -3443,8 +3490,8 @@ static int vk_moe_dispatch(VkMoePush *pc, uint32_t n_tokens,
             return vk_dispatch_rw("qwen_moe_mm_mid_bn", pc, sizeof(*pc), 1, 1, 1,
                                   g_moe_work, NULL, rd, 4, wr, 1);
         }
-        /* The remaining kernels read the original IQ2_XXS layout. */
-        if (repack_kind == VK_REPACK_IQ2_BN) return 0;
+        /* The remaining kernels read the original IQ2_XXS / Q2_K layouts. */
+        if (repack_kind == VK_REPACK_IQ2_BN || repack_kind == VK_REPACK_Q2K_C224) return 0;
         return vk_moe_launch_rw(use_mm ? (pc->down ? "qwen_moe_mm_down" : "qwen_moe_mm_mid") : "qwen_moe_tiles",
                                 pc,1,1,1,g_moe_work,rd,4,wr,1);
     }
@@ -3480,26 +3527,33 @@ static int vk_moe_dispatch(VkMoePush *pc, uint32_t n_tokens,
                                   (pc->out_dim + 63u) / 64u, gy, n_tokens,
                                   NULL, qspec, rd, 2, wr, 1);
         }
-        if (!pc->down && pc->weight_type == 16u && vk_smem_ok(9344u) &&
+        if (!pc->down && pc->weight_type == 16u &&
+            vk_smem_ok(pc->in_dim <= 2048u ? 8320u : 9344u) &&
             repack_kind == VK_REPACK_IQ2_BN && pc->in_dim <= 2560u &&
             (pc->n_out == pc->n_slots || pc->shared_type == 8u ||
              (pc->shared_type == 30u && ((pc->shared_gate | pc->shared_up | pc->shared_row_bytes) & 15u) == 0u))) {
-            const uint32_t bspec[3] = { pc->shared_type, 0u, 0u };
+            const uint32_t x_vec4 = pc->in_dim <= 2048u ? 512u : 640u;
+            const uint32_t bspec[3] = { pc->shared_type, x_vec4, tb };
+            uint32_t gy = (pc->n_out > pc->n_slots && pc->shared_type == 30u)
+                ? (pc->n_slots + 4u) : pc->n_out;
             pc->tokens = n_tokens;
             return vk_dispatch_rw("qwen_moe_decode_iq2_bn", pc, sizeof(*pc),
-                                  (pc->out_dim + 31u) / 32u, pc->n_out, n_tokens,
+                                  (pc->out_dim + 31u) / 32u, gy, n_tokens,
                                   NULL, bspec, rd, 2, wr, 1);
         }
-        if (pc->down && pc->weight_type == 10u &&
+        if (pc->down && pc->weight_type == 10u && vk_smem_ok(6400u) &&
             repack_kind == VK_REPACK_Q2K_C224 && pc->in_dim <= 1024u &&
-            (pc->n_out == pc->n_slots || pc->shared_type == 8u)) {
-            const uint32_t cspec[3] = { pc->shared_type, 0u, 0u };
+            (pc->n_out == pc->n_slots || pc->shared_type == 8u ||
+             (pc->shared_type == 30u && ((pc->shared_gate | pc->shared_row_bytes) & 15u) == 0u))) {
+            const uint32_t cspec[3] = { pc->shared_type, 0u, tb };
+            uint32_t gy = (pc->n_out > pc->n_slots && pc->shared_type == 30u)
+                ? (pc->n_slots + 4u) : pc->n_out;
             pc->tokens = n_tokens;
             return vk_dispatch_rw("qwen_moe_decode_c224", pc, sizeof(*pc),
-                                  (pc->out_dim + 31u) / 32u, pc->n_out, n_tokens,
+                                  (pc->out_dim + 63u) / 64u, gy, n_tokens,
                                   NULL, cspec, rd, 2, wr, 1);
         }
-        if (repack_kind == VK_REPACK_IQ2_BN) return 0;
+        if (repack_kind == VK_REPACK_IQ2_BN || repack_kind == VK_REPACK_Q2K_C224) return 0;
         if (!pc->down && pc->weight_type == 16u &&
             (pc->n_out == pc->n_slots || pc->shared_type == 8u)) {
             uint32_t rows_per_wg = 8u; /* 8 subgroups x 1 row = 256 threads/WG */
@@ -3515,7 +3569,7 @@ static int vk_moe_dispatch(VkMoePush *pc, uint32_t n_tokens,
     }
     /* A supported GPU operation must fail visibly if its shader is missing;
      * silently running the reference would make GPU parity tests misleading. */
-    if (repack_kind == VK_REPACK_IQ2_BN) return 0;
+    if (repack_kind == VK_REPACK_IQ2_BN || repack_kind == VK_REPACK_Q2K_C224) return 0;
     return vk_moe_launch_rw("qwen_moe",pc,pc->out_dim,
                             pc->grouped ? pc->n_slots : pc->n_out,n_tokens,NULL,rd,2,wr,1);
 }
@@ -3528,12 +3582,135 @@ uint8_t *ds4_vulkan_resident_weights(const void *map, uint64_t size) {
     return m->slab->map;
 }
 
-int ds4_vulkan_refit_energy(ds4_gpu_tensor *stats, uint32_t layer, uint32_t tokens,
+/* A worker snapshots only its own expert. The inference thread uses the same
+ * addresses in reverse after the forward fence. Either projection can have
+ * fallen back to its original GGUF layout independently at load time. */
+void ds4_vulkan_refit_q2_transfer(const void *map, uint8_t *resident, const uint64_t offsets[3],
+        uint32_t expert, uint8_t *gate, uint8_t *up, uint8_t *down, bool publish) {
+    if (vk_find_repack(map, offsets[0], offsets[1], VK_REPACK_IQ2_BN,
+                       REFIT_EXPERTS, REFIT_FF, REFIT_EMBD)) {
+        const uint32_t half = REFIT_EXPERTS / 2;
+        uint8_t *base = resident + offsets[expert / half];
+        const size_t first = (expert % half) * REFIT_BLOCKS;
+        uint8_t *codes = base + first * 128;
+        uint8_t *scales = base + half * REFIT_BLOCKS * 128 + first * 4;
+        if (publish) {
+            vk_repack_iq2_bn_row(gate, up, (uint32_t *)codes, scales, REFIT_BLOCKS);
+        } else {
+            for (size_t b = 0; b < REFIT_BLOCKS; b++) {
+                memcpy(gate + 66*b, scales + 4*b, 2);
+                memcpy(up + 66*b, scales + 4*b + 2, 2);
+                for (int j = 0; j < 8; j++, codes += 16) {
+                    memcpy(gate + 66*b + 2 + 8*j, codes, 8);
+                    memcpy(up + 66*b + 2 + 8*j, codes + 8, 8);
+                }
+            }
+        }
+    } else {
+        uint8_t *g = resident + offsets[0] + expert * REFIT_IQ2_BYTES;
+        uint8_t *u = resident + offsets[1] + expert * REFIT_IQ2_BYTES;
+        memcpy(publish ? g : gate, publish ? gate : g, REFIT_IQ2_BYTES);
+        memcpy(publish ? u : up, publish ? up : u, REFIT_IQ2_BYTES);
+    }
+
+    uint8_t *d = resident + offsets[2] + expert * REFIT_Q2K_BYTES;
+    if (!vk_find_repack(map, offsets[2], 0, VK_REPACK_Q2K_C224,
+                        REFIT_EXPERTS, REFIT_EMBD, REFIT_FF)) {
+        memcpy(publish ? d : down, publish ? down : d, REFIT_Q2K_BYTES);
+        return;
+    }
+    /* Two complete blocks per row. Undo the transpose of the four bit planes. */
+    for (int row = 0; row < REFIT_EMBD; row++, d += 168, down += 168) {
+        if (publish) {
+            vk_repack_q2k_c224_row(down, d, REFIT_FF, 168);
+            continue;
+        }
+        for (int b = 0; b < 2; b++) {
+            uint8_t *raw = down + b * 84;
+            memcpy(raw, d + 128 + b * 16, 16);
+            memcpy(raw + 80, d + 160 + b * 4, 4);
+            for (int i = 0; i < 64; i++) {
+                const uint8_t *q = d + b * 64 + (i / 32) * 32 + (i % 32) / 4;
+                int shift = 2 * (i % 4);
+                raw[16 + i] = ((q[0] >> shift) & 3) | (((q[8] >> shift) & 3) << 2) |
+                              (((q[16] >> shift) & 3) << 4) | (((q[24] >> shift) & 3) << 6);
+            }
+        }
+    }
+}
+
+/* Q4 side cache is projection-major within each layer. The base dispatch
+ * already wrote every slot, including the shared expert. Recompute just
+ * promoted pairs, then apply their low-rank output corrections. */
+int ds4_vulkan_refit_apply(const ds4_gpu_tensor *index, const ds4_gpu_tensor *q4,
+        const ds4_gpu_tensor *factors, uint32_t slots, uint32_t layer, uint32_t tokens,
+        const ds4_gpu_tensor *x, ds4_gpu_tensor *mid, ds4_gpu_tensor *part,
+        const ds4_gpu_tensor *selected, const ds4_gpu_tensor *lists,
+        const ds4_gpu_tensor *counts, uint32_t capacity) {
+    const uint32_t stride = REFIT_SLOTS + !capacity;
+    const uint64_t pairs = (uint64_t)tokens * stride;
+    if (!slots || slots > REFIT_MAX_HOT) return 0;
+    const uint64_t bank = slots * REFIT_Q_BYTES;
+    const uint64_t rows = (uint64_t)(layer + 1) * slots;
+    if (!index || !x || !mid || !part || !selected || !tokens || layer >= REFIT_LAYERS ||
+        !vk_smem_ok(11776u) || g_vk.subgroup.subgroupSize != 32u ||
+        !(g_vk.subgroup.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) ||
+        index->size < (layer + 1) * REFIT_INDEX * 4 ||
+        (q4 && q4->size < rows * 3 * REFIT_Q_BYTES) ||
+        (factors && factors->size < rows * REFIT_FACTORS * 4) ||
+        selected->size < (uint64_t)tokens * REFIT_SLOTS * 4 ||
+        x->size < (uint64_t)tokens * REFIT_EMBD * 4 || part->size < pairs * REFIT_EMBD * 4 ||
+        mid->size < pairs * REFIT_FF * 4 || ((x->address | mid->address | part->address) & 15u) ||
+        (capacity && (capacity < tokens || !counts || !lists ||
+         counts->size < REFIT_EXPERTS * 4 || lists->size < (uint64_t)REFIT_EXPERTS * capacity * 4)))
+        return 0;
+    const VkDeviceAddress table = index->address + layer * REFIT_INDEX * 4;
+    if (q4) {
+        VkDeviceAddress base = q4->address + layer * 3 * bank;
+        if (base & 15u) return 0;
+        for (int down = 0; down < 2; down++) {
+            uint32_t cols = down ? REFIT_FF : REFIT_EMBD, out = down ? REFIT_EMBD : REFIT_FF;
+            VkMoePush pc = {
+                .gate = down ? base + 2 * bank : base, .up = base + bank,
+                .x = down ? mid->address : x->address, .y = down ? part->address : mid->address,
+                .selected = selected->address, .grid = table, .tokens = tokens,
+                .in_dim = cols, .out_dim = out, .row_bytes = cols / 256 * 144,
+                .weight_type = 12, .shared_type = UINT32_MAX, .down = down,
+                .n_slots = REFIT_SLOTS, .n_out = stride, .n_expert = REFIT_EXPERTS,
+                .list_cap = capacity, .grouped = 5,
+                .lists = capacity ? lists->address : 0, .counts = capacity ? counts->address : 0
+            };
+            const ds4_gpu_tensor *rd[] = { down ? mid : x, selected, index, q4, lists, counts };
+            const ds4_gpu_tensor *wr[] = { down ? part : mid };
+            if (capacity && g_vk.coop_mat_f16) {
+                if (!vk_dispatch_rw(down ? "qwen_moe_mm_down_q4k" : "qwen_moe_mm_mid_q4k",
+                        &pc, sizeof(pc), out / 64, (tokens + 31) / 32, slots,
+                        NULL, NULL, rd, 6, wr, 1)) return 0;
+            } else {
+                const uint32_t spec[] = { UINT32_MAX, 1, 1 };
+                if (!vk_dispatch_rw(down ? "qwen_moe_decode_q4k_down" : "qwen_moe_decode_q4k_mid",
+                        &pc, sizeof(pc), out / 64, REFIT_SLOTS, tokens,
+                        NULL, spec, rd, 4, wr, 1)) return 0;
+            }
+        }
+    }
+    if (!factors) return 1;
+    struct { VkDeviceAddress x, y, selected, slots, factors; uint32_t stride; } pc = {
+        x->address, part->address, selected->address, table,
+        factors->address + layer * slots * REFIT_FACTORS * 4, stride
+    };
+    const ds4_gpu_tensor *rd[] = { x, part, selected, index, factors }, *wr[] = { part };
+    return vk_dispatch_rw("qwen_refit_residual", &pc, sizeof(pc), REFIT_SLOTS, tokens, 1,
+                          NULL, NULL, rd, 5, wr, 1);
+}
+
+int ds4_vulkan_refit_energy(ds4_gpu_tensor *stats, ds4_gpu_tensor *samples, uint32_t layer, uint32_t tokens,
         const ds4_gpu_tensor *x, const ds4_gpu_tensor *mid, const ds4_gpu_tensor *selected,
         const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts, uint32_t capacity) {
     const uint32_t n = REFIT_LAYERS * REFIT_EXPERTS;
     const uint64_t pairs = (uint64_t)tokens * REFIT_SLOTS;
     if (!stats || !x || !mid || !selected || !tokens || layer >= REFIT_LAYERS ||
+        (samples && samples->size < (uint64_t)n * REFIT_SAMPLES * REFIT_EMBD * 2) ||
         stats->size < (uint64_t)n * (REFIT_CHANNELS + 1) * 4 ||
         x->size < (uint64_t)tokens * REFIT_EMBD * 4 || selected->size < pairs * 4 ||
         mid->size < (pairs + (capacity ? 0 : tokens)) * REFIT_FF * 4 ||
@@ -3542,18 +3719,19 @@ int ds4_vulkan_refit_energy(ds4_gpu_tensor *stats, uint32_t layer, uint32_t toke
         (!capacity && tokens > 8)) return 0;
     const uint32_t first = layer * REFIT_EXPERTS;
     struct {
-        VkDeviceAddress x, mid, selected, lists, counts, hits, energy;
+        VkDeviceAddress x, mid, selected, lists, counts, hits, energy, samples;
         uint32_t tokens, capacity, slots, experts, embd, ff;
     } pc = {
         x->address, mid->address, selected->address, capacity ? lists->address : 0,
         capacity ? counts->address : 0, stats->address + first * 4,
         stats->address + (n + first * REFIT_CHANNELS) * 4,
+        samples ? samples->address + (uint64_t)first * REFIT_SAMPLES * REFIT_EMBD * 2 : 0,
         tokens, capacity, REFIT_SLOTS, REFIT_EXPERTS, REFIT_EMBD, REFIT_FF
     };
-    const ds4_gpu_tensor *rd[] = { x, mid, selected, lists, counts }, *wr[] = { stats };
+    const ds4_gpu_tensor *rd[] = { x, mid, selected, lists, counts }, *wr[] = { stats, samples };
     return vk_dispatch_rw("qwen_refit", &pc, sizeof(pc), (REFIT_CHANNELS + 127) / 128,
                           capacity ? REFIT_EXPERTS : (uint32_t)pairs, 1, NULL, NULL,
-                          rd, capacity ? 5 : 3, wr, 1);
+                          rd, capacity ? 5 : 3, wr, samples ? 2 : 1);
 }
 
 int ds4_gpu_qwen4_moe_build_lists_tensor(

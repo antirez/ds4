@@ -20,8 +20,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer F16
 /* Small-batch grouped Byte-Neutral IQ2_XXS MoE Gate+Up (256T, 32 rows/WG,
  * up to 4 tokens per expert tile via pc.work with tile_toks=4):
  * - Streams each touched expert's weights ONCE for 1..4 tokens in registers.
- * - Uses identical FP16 weight & activation operands + FP32 accumulation as
- *   qwen_moe_mm_mid_bn.comp (< 1e-6 parity).
+ * - Factors per-subblock scales out of the j=0..3 inner loop (matching decode_iq2_bn).
  * - Shared memory: s_x[4][64] (2,048 B) + s_gh[512] (4,096 B) + s_sm4[16] (128 B)
  *   + indices (32 B) = 6,304 B (< 8 KiB -> 4 WGs/core). */
 layout(local_size_x = 256) in;
@@ -113,82 +112,96 @@ void main() {
         float dlu = float(d_gu.y) * fma(float(q.w >> 28u), 0.25, 0.125);
 
         if (n_tile == 1u) {
+            float gd0 = 0.0, ud0 = 0.0;
             for (uint j = 0u; j < 4u; j++) {
                 uint xi = xoff + j * 2u;
                 vec4 ha = vec4(s_x[0][xi]), hb = vec4(s_x[0][xi + 1u]);
                 uint gi = ((q.x >> (j * 8u)) & 0xffu) * 2u;
                 uint sg7 = (q.y >> (j * 7u)) & 127u;
                 uint gm = sg7 | ((bitCount(sg7) & 1u) << 7u);
-                vec4 gw0 = vec4(f16vec4(vec4(uint16BitsToFloat16(s_gh[gi]      ^ s_sm4[gm & 15u])) * dlg));
-                vec4 gw1 = vec4(f16vec4(vec4(uint16BitsToFloat16(s_gh[gi + 1u] ^ s_sm4[gm >> 4u])) * dlg));
+                gd0 += dot(vec4(uint16BitsToFloat16(s_gh[gi]      ^ s_sm4[gm & 15u])), ha)
+                     + dot(vec4(uint16BitsToFloat16(s_gh[gi + 1u] ^ s_sm4[gm >> 4u])), hb);
                 uint ui = ((q.z >> (j * 8u)) & 0xffu) * 2u;
                 uint su7 = (q.w >> (j * 7u)) & 127u;
                 uint um = su7 | ((bitCount(su7) & 1u) << 7u);
-                vec4 uw0 = vec4(f16vec4(vec4(uint16BitsToFloat16(s_gh[ui]      ^ s_sm4[um & 15u])) * dlu));
-                vec4 uw1 = vec4(f16vec4(vec4(uint16BitsToFloat16(s_gh[ui + 1u] ^ s_sm4[um >> 4u])) * dlu));
-                g0 += dot(gw0, ha) + dot(gw1, hb);
-                u0 += dot(uw0, ha) + dot(uw1, hb);
+                ud0 += dot(vec4(uint16BitsToFloat16(s_gh[ui]      ^ s_sm4[um & 15u])), ha)
+                     + dot(vec4(uint16BitsToFloat16(s_gh[ui + 1u] ^ s_sm4[um >> 4u])), hb);
             }
+            g0 = fma(dlg, gd0, g0);
+            u0 = fma(dlu, ud0, u0);
         } else if (n_tile == 2u) {
+            float gd0 = 0.0, gd1 = 0.0, ud0 = 0.0, ud1 = 0.0;
             for (uint j = 0u; j < 4u; j++) {
                 uint gi = ((q.x >> (j * 8u)) & 0xffu) * 2u;
                 uint sg7 = (q.y >> (j * 7u)) & 127u;
                 uint gm = sg7 | ((bitCount(sg7) & 1u) << 7u);
-                vec4 gw0 = vec4(f16vec4(vec4(uint16BitsToFloat16(s_gh[gi]      ^ s_sm4[gm & 15u])) * dlg));
-                vec4 gw1 = vec4(f16vec4(vec4(uint16BitsToFloat16(s_gh[gi + 1u] ^ s_sm4[gm >> 4u])) * dlg));
+                vec4 gw0 = vec4(uint16BitsToFloat16(s_gh[gi]      ^ s_sm4[gm & 15u]));
+                vec4 gw1 = vec4(uint16BitsToFloat16(s_gh[gi + 1u] ^ s_sm4[gm >> 4u]));
                 uint ui = ((q.z >> (j * 8u)) & 0xffu) * 2u;
                 uint su7 = (q.w >> (j * 7u)) & 127u;
                 uint um = su7 | ((bitCount(su7) & 1u) << 7u);
-                vec4 uw0 = vec4(f16vec4(vec4(uint16BitsToFloat16(s_gh[ui]      ^ s_sm4[um & 15u])) * dlu));
-                vec4 uw1 = vec4(f16vec4(vec4(uint16BitsToFloat16(s_gh[ui + 1u] ^ s_sm4[um >> 4u])) * dlu));
+                vec4 uw0 = vec4(uint16BitsToFloat16(s_gh[ui]      ^ s_sm4[um & 15u]));
+                vec4 uw1 = vec4(uint16BitsToFloat16(s_gh[ui + 1u] ^ s_sm4[um >> 4u]));
                 uint xi = xoff + j * 2u;
                 vec4 a0 = vec4(s_x[0][xi]), b0 = vec4(s_x[0][xi + 1u]);
                 vec4 a1 = vec4(s_x[1][xi]), b1 = vec4(s_x[1][xi + 1u]);
-                g0 += dot(gw0, a0) + dot(gw1, b0); u0 += dot(uw0, a0) + dot(uw1, b0);
-                g1 += dot(gw0, a1) + dot(gw1, b1); u1 += dot(uw0, a1) + dot(uw1, b1);
+                gd0 += dot(gw0, a0) + dot(gw1, b0); ud0 += dot(uw0, a0) + dot(uw1, b0);
+                gd1 += dot(gw0, a1) + dot(gw1, b1); ud1 += dot(uw0, a1) + dot(uw1, b1);
             }
+            g0 = fma(dlg, gd0, g0); u0 = fma(dlu, ud0, u0);
+            g1 = fma(dlg, gd1, g1); u1 = fma(dlu, ud1, u1);
         } else if (n_tile == 3u) {
+            float gd0 = 0.0, gd1 = 0.0, gd2 = 0.0, ud0 = 0.0, ud1 = 0.0, ud2 = 0.0;
             for (uint j = 0u; j < 4u; j++) {
                 uint gi = ((q.x >> (j * 8u)) & 0xffu) * 2u;
                 uint sg7 = (q.y >> (j * 7u)) & 127u;
                 uint gm = sg7 | ((bitCount(sg7) & 1u) << 7u);
-                vec4 gw0 = vec4(f16vec4(vec4(uint16BitsToFloat16(s_gh[gi]      ^ s_sm4[gm & 15u])) * dlg));
-                vec4 gw1 = vec4(f16vec4(vec4(uint16BitsToFloat16(s_gh[gi + 1u] ^ s_sm4[gm >> 4u])) * dlg));
+                vec4 gw0 = vec4(uint16BitsToFloat16(s_gh[gi]      ^ s_sm4[gm & 15u]));
+                vec4 gw1 = vec4(uint16BitsToFloat16(s_gh[gi + 1u] ^ s_sm4[gm >> 4u]));
                 uint ui = ((q.z >> (j * 8u)) & 0xffu) * 2u;
                 uint su7 = (q.w >> (j * 7u)) & 127u;
                 uint um = su7 | ((bitCount(su7) & 1u) << 7u);
-                vec4 uw0 = vec4(f16vec4(vec4(uint16BitsToFloat16(s_gh[ui]      ^ s_sm4[um & 15u])) * dlu));
-                vec4 uw1 = vec4(f16vec4(vec4(uint16BitsToFloat16(s_gh[ui + 1u] ^ s_sm4[um >> 4u])) * dlu));
+                vec4 uw0 = vec4(uint16BitsToFloat16(s_gh[ui]      ^ s_sm4[um & 15u]));
+                vec4 uw1 = vec4(uint16BitsToFloat16(s_gh[ui + 1u] ^ s_sm4[um >> 4u]));
                 uint xi = xoff + j * 2u;
                 vec4 a0 = vec4(s_x[0][xi]), b0 = vec4(s_x[0][xi + 1u]);
                 vec4 a1 = vec4(s_x[1][xi]), b1 = vec4(s_x[1][xi + 1u]);
                 vec4 a2 = vec4(s_x[2][xi]), b2 = vec4(s_x[2][xi + 1u]);
-                g0 += dot(gw0, a0) + dot(gw1, b0); u0 += dot(uw0, a0) + dot(uw1, b0);
-                g1 += dot(gw0, a1) + dot(gw1, b1); u1 += dot(uw0, a1) + dot(uw1, b1);
-                g2 += dot(gw0, a2) + dot(gw1, b2); u2 += dot(uw0, a2) + dot(uw1, b2);
+                gd0 += dot(gw0, a0) + dot(gw1, b0); ud0 += dot(uw0, a0) + dot(uw1, b0);
+                gd1 += dot(gw0, a1) + dot(gw1, b1); ud1 += dot(uw0, a1) + dot(uw1, b1);
+                gd2 += dot(gw0, a2) + dot(gw1, b2); ud2 += dot(uw0, a2) + dot(uw1, b2);
             }
+            g0 = fma(dlg, gd0, g0); u0 = fma(dlu, ud0, u0);
+            g1 = fma(dlg, gd1, g1); u1 = fma(dlu, ud1, u1);
+            g2 = fma(dlg, gd2, g2); u2 = fma(dlu, ud2, u2);
         } else {
+            float gd0 = 0.0, gd1 = 0.0, gd2 = 0.0, gd3 = 0.0;
+            float ud0 = 0.0, ud1 = 0.0, ud2 = 0.0, ud3 = 0.0;
             for (uint j = 0u; j < 4u; j++) {
                 uint gi = ((q.x >> (j * 8u)) & 0xffu) * 2u;
                 uint sg7 = (q.y >> (j * 7u)) & 127u;
                 uint gm = sg7 | ((bitCount(sg7) & 1u) << 7u);
-                vec4 gw0 = vec4(f16vec4(vec4(uint16BitsToFloat16(s_gh[gi]      ^ s_sm4[gm & 15u])) * dlg));
-                vec4 gw1 = vec4(f16vec4(vec4(uint16BitsToFloat16(s_gh[gi + 1u] ^ s_sm4[gm >> 4u])) * dlg));
+                vec4 gw0 = vec4(uint16BitsToFloat16(s_gh[gi]      ^ s_sm4[gm & 15u]));
+                vec4 gw1 = vec4(uint16BitsToFloat16(s_gh[gi + 1u] ^ s_sm4[gm >> 4u]));
                 uint ui = ((q.z >> (j * 8u)) & 0xffu) * 2u;
                 uint su7 = (q.w >> (j * 7u)) & 127u;
                 uint um = su7 | ((bitCount(su7) & 1u) << 7u);
-                vec4 uw0 = vec4(f16vec4(vec4(uint16BitsToFloat16(s_gh[ui]      ^ s_sm4[um & 15u])) * dlu));
-                vec4 uw1 = vec4(f16vec4(vec4(uint16BitsToFloat16(s_gh[ui + 1u] ^ s_sm4[um >> 4u])) * dlu));
+                vec4 uw0 = vec4(uint16BitsToFloat16(s_gh[ui]      ^ s_sm4[um & 15u]));
+                vec4 uw1 = vec4(uint16BitsToFloat16(s_gh[ui + 1u] ^ s_sm4[um >> 4u]));
                 uint xi = xoff + j * 2u;
                 vec4 a0 = vec4(s_x[0][xi]), b0 = vec4(s_x[0][xi + 1u]);
                 vec4 a1 = vec4(s_x[1][xi]), b1 = vec4(s_x[1][xi + 1u]);
                 vec4 a2 = vec4(s_x[2][xi]), b2 = vec4(s_x[2][xi + 1u]);
                 vec4 a3 = vec4(s_x[3][xi]), b3 = vec4(s_x[3][xi + 1u]);
-                g0 += dot(gw0, a0) + dot(gw1, b0); u0 += dot(uw0, a0) + dot(uw1, b0);
-                g1 += dot(gw0, a1) + dot(gw1, b1); u1 += dot(uw0, a1) + dot(uw1, b1);
-                g2 += dot(gw0, a2) + dot(gw1, b2); u2 += dot(uw0, a2) + dot(uw1, b2);
-                g3 += dot(gw0, a3) + dot(gw1, b3); u3 += dot(uw0, a3) + dot(uw1, b3);
+                gd0 += dot(gw0, a0) + dot(gw1, b0); ud0 += dot(uw0, a0) + dot(uw1, b0);
+                gd1 += dot(gw0, a1) + dot(gw1, b1); ud1 += dot(uw0, a1) + dot(uw1, b1);
+                gd2 += dot(gw0, a2) + dot(gw1, b2); ud2 += dot(uw0, a2) + dot(uw1, b2);
+                gd3 += dot(gw0, a3) + dot(gw1, b3); ud3 += dot(uw0, a3) + dot(uw1, b3);
             }
+            g0 = fma(dlg, gd0, g0); u0 = fma(dlu, ud0, u0);
+            g1 = fma(dlg, gd1, g1); u1 = fma(dlu, ud1, u1);
+            g2 = fma(dlg, gd2, g2); u2 = fma(dlu, ud2, u2);
+            g3 = fma(dlg, gd3, g3); u3 = fma(dlu, ud3, u3);
         }
     }
 

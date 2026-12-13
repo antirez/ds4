@@ -19,20 +19,22 @@ layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer F16
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer I8V4Ref { i8vec4 v[]; };
 
 layout(constant_id = 0) const uint SHARED_TYPE = 8u;
-layout(constant_id = 1) const uint UNUSED1 = 0u;
-layout(constant_id = 2) const uint UNUSED2 = 0u;
+layout(constant_id = 1) const uint X_VEC4 = 640u;
+layout(constant_id = 2) const uint TOK_BATCH = 1u;
 
 /* Byte-Neutral Aligned-Interleaved IQ2_XXS MoE Gate+Up Decode (+ Q8_0 or BF16 shared):
  * - Exact 2.0625 bpw (0.0% RAM growth), repacked in-place into pc.gate (experts 0..NE/2-1)
  *   and pc.up (experts NE/2..NE-1) as [qa: 16B uvec4(g_ag,g_as,u_ag,u_as)][db: f16vec2(dg,du)].
  * - 256 threads (8 subgroups), 8 lanes/row -> 32 rows/WG.
- * - Shared memory: s_x[640] (5,120 B FP16) + s_gh[512] (4,096 B) + s_sm4[16] (128 B)
- *   = 9,344 B < 10.67 KiB -> 3 WGs/core x 256T = 768 threads/core, FP32 dot accumulation. */
+ * - Shared memory: s_x[X_VEC4] + s_gh[512] (4,096 B) + s_sm4[16] (128 B)
+ *   = 8,320 B (X_VEC4=512) or 9,344 B (X_VEC4=640) -> 3 WGs/core x 256T = 768 threads/core.
+ * - BF16 shared expert uses barrier-free 4x split along gl_WorkGroupID.y (8 rows/WG,
+ *   1 row/SG, 32 lanes/row) with multi-token weight reuse when TOK_BATCH = 2..4. */
 layout(local_size_x = 256) in;
 
-shared f16vec4 s_x[640];  /* 5,120 B (supports in_dim <= 2560) */
-shared u16vec4 s_gh[512]; /* 4,096 B */
-shared u16vec4 s_sm4[16]; /*   128 B -> total 9,344 B */
+shared f16vec4 s_x[X_VEC4]; /* 4,096 B (X_VEC4=512) or 5,120 B (X_VEC4=640) */
+shared u16vec4 s_gh[512];   /* 4,096 B */
+shared u16vec4 s_sm4[16];   /*   128 B */
 
 void main() {
     uint tid  = gl_LocalInvocationID.x;
@@ -40,7 +42,88 @@ void main() {
     uint lane = gl_SubgroupInvocationID;
     uint slot = gl_WorkGroupID.y;
     uint t    = gl_WorkGroupID.z;
-    bool is_shared = (pc.grouped == 0u) && (slot == pc.n_slots);
+    bool is_shared = (pc.grouped == 0u) && (slot >= pc.n_slots);
+
+    if (is_shared && SHARED_TYPE == 30u) {
+        /* 4x split BF16 shared expert: 8 rows/WG (1 row/SG, 32 lanes/row),
+         * exact FP32 activation reads, zero shared memory and zero barriers! */
+        uint sub = slot - pc.n_slots;
+        uint row = (gl_WorkGroupID.x * 4u + sub) * 8u + sg;
+        if (row >= pc.out_dim) return;
+        uint n8 = pc.in_dim >> 3u;
+        uint64_t gp = pc.shared_gate + uint64_t(row) * uint64_t(pc.shared_row_bytes) + uint64_t(lane) * 16ul;
+        uint64_t up = pc.shared_up   + uint64_t(row) * uint64_t(pc.shared_row_bytes) + uint64_t(lane) * 16ul;
+
+        if (TOK_BATCH > 1u) {
+            if (t != 0u) return;
+            uint64_t xstr = uint64_t(pc.in_dim) * 4ul;
+            V4Ref rx0 = V4Ref(pc.x);
+            V4Ref rx1 = V4Ref(pc.x + xstr);
+            V4Ref rx2 = V4Ref(pc.x + 2ul * xstr);
+            V4Ref rx3 = V4Ref(pc.x + 3ul * xstr);
+            vec4 gv = vec4(0.0), uv = vec4(0.0);
+            for (uint i = lane; i < n8; i += 32u) {
+                uint i2 = i * 2u;
+                uvec4 qg = U32V4Ref(gp).v[0]; gp += 512ul;
+                vec4 wg0 = vec4(uintBitsToFloat(qg.x << 16u), uintBitsToFloat(qg.x & 0xffff0000u),
+                                uintBitsToFloat(qg.y << 16u), uintBitsToFloat(qg.y & 0xffff0000u));
+                vec4 wg1 = vec4(uintBitsToFloat(qg.z << 16u), uintBitsToFloat(qg.z & 0xffff0000u),
+                                uintBitsToFloat(qg.w << 16u), uintBitsToFloat(qg.w & 0xffff0000u));
+                uvec4 qu = U32V4Ref(up).v[0]; up += 512ul;
+                vec4 wu0 = vec4(uintBitsToFloat(qu.x << 16u), uintBitsToFloat(qu.x & 0xffff0000u),
+                                uintBitsToFloat(qu.y << 16u), uintBitsToFloat(qu.y & 0xffff0000u));
+                vec4 wu1 = vec4(uintBitsToFloat(qu.z << 16u), uintBitsToFloat(qu.z & 0xffff0000u),
+                                uintBitsToFloat(qu.w << 16u), uintBitsToFloat(qu.w & 0xffff0000u));
+                { vec4 a = rx0.v[i2], b = rx0.v[i2 + 1u]; gv.x += dot(wg0, a) + dot(wg1, b); uv.x += dot(wu0, a) + dot(wu1, b); }
+                { vec4 a = rx1.v[i2], b = rx1.v[i2 + 1u]; gv.y += dot(wg0, a) + dot(wg1, b); uv.y += dot(wu0, a) + dot(wu1, b); }
+                if (TOK_BATCH >= 3u) { vec4 a = rx2.v[i2], b = rx2.v[i2 + 1u]; gv.z += dot(wg0, a) + dot(wg1, b); uv.z += dot(wu0, a) + dot(wu1, b); }
+                if (TOK_BATCH >= 4u) { vec4 a = rx3.v[i2], b = rx3.v[i2 + 1u]; gv.w += dot(wg0, a) + dot(wg1, b); uv.w += dot(wu0, a) + dot(wu1, b); }
+            }
+            gv = subgroupAdd(gv);
+            uv = subgroupAdd(uv);
+            if (lane == 0u) {
+                uint64_t p0 = (uint64_t(0u) * uint64_t(pc.n_out) + uint64_t(pc.n_slots)) * uint64_t(pc.out_dim) + uint64_t(row);
+                uint64_t p1 = (uint64_t(1u) * uint64_t(pc.n_out) + uint64_t(pc.n_slots)) * uint64_t(pc.out_dim) + uint64_t(row);
+                F32Ref(pc.y + p0 * 4ul).v[0] = (gv.x / (1.0 + exp(-gv.x))) * uv.x;
+                F32Ref(pc.y + p1 * 4ul).v[0] = (gv.y / (1.0 + exp(-gv.y))) * uv.y;
+                if (TOK_BATCH >= 3u) {
+                    uint64_t p2 = (uint64_t(2u) * uint64_t(pc.n_out) + uint64_t(pc.n_slots)) * uint64_t(pc.out_dim) + uint64_t(row);
+                    F32Ref(pc.y + p2 * 4ul).v[0] = (gv.z / (1.0 + exp(-gv.z))) * uv.z;
+                }
+                if (TOK_BATCH >= 4u) {
+                    uint64_t p3 = (uint64_t(3u) * uint64_t(pc.n_out) + uint64_t(pc.n_slots)) * uint64_t(pc.out_dim) + uint64_t(row);
+                    F32Ref(pc.y + p3 * 4ul).v[0] = (gv.w / (1.0 + exp(-gv.w))) * uv.w;
+                }
+            }
+            return;
+        }
+
+        V4Ref rx = V4Ref(pc.x + uint64_t(t) * uint64_t(pc.in_dim) * 4ul);
+        float g0 = 0.0, u0 = 0.0;
+        for (uint i = lane; i < n8; i += 32u) {
+            vec4 x0 = rx.v[i * 2u], x1 = rx.v[i * 2u + 1u];
+            uvec4 qg = U32V4Ref(gp).v[0]; gp += 512ul;
+            vec4 wg0 = vec4(uintBitsToFloat(qg.x << 16u), uintBitsToFloat(qg.x & 0xffff0000u),
+                            uintBitsToFloat(qg.y << 16u), uintBitsToFloat(qg.y & 0xffff0000u));
+            vec4 wg1 = vec4(uintBitsToFloat(qg.z << 16u), uintBitsToFloat(qg.z & 0xffff0000u),
+                            uintBitsToFloat(qg.w << 16u), uintBitsToFloat(qg.w & 0xffff0000u));
+            g0 += dot(wg0, x0) + dot(wg1, x1);
+
+            uvec4 qu = U32V4Ref(up).v[0]; up += 512ul;
+            vec4 wu0 = vec4(uintBitsToFloat(qu.x << 16u), uintBitsToFloat(qu.x & 0xffff0000u),
+                            uintBitsToFloat(qu.y << 16u), uintBitsToFloat(qu.y & 0xffff0000u));
+            vec4 wu1 = vec4(uintBitsToFloat(qu.z << 16u), uintBitsToFloat(qu.z & 0xffff0000u),
+                            uintBitsToFloat(qu.w << 16u), uintBitsToFloat(qu.w & 0xffff0000u));
+            u0 += dot(wu0, x0) + dot(wu1, x1);
+        }
+        g0 = subgroupAdd(g0);
+        u0 = subgroupAdd(u0);
+        if (lane == 0u) {
+            uint64_t pair = uint64_t(t) * uint64_t(pc.n_out) + uint64_t(pc.n_slots);
+            F32Ref(pc.y + (pair * uint64_t(pc.out_dim) + uint64_t(row)) * 4ul).v[0] = (g0 / (1.0 + exp(-g0))) * u0;
+        }
+        return;
+    }
 
     uint64_t xbase = pc.x + uint64_t(t) * uint64_t(pc.in_dim) * 4ul;
     V4Ref x4 = V4Ref(xbase);
@@ -91,28 +174,6 @@ void main() {
                 u0 = fma(du, us, u0);
                 gptr += 272ul;
                 uptr += 272ul;
-            }
-        } else if (SHARED_TYPE == 30u) {
-            /* BF16 shared expert (Qwen4-35B): each lane reads 32 weights per block. */
-            uint64_t gptr = pc.shared_gate + uint64_t(row) * uint64_t(pc.shared_row_bytes) + uint64_t(k_lane) * 64ul;
-            uint64_t uptr = pc.shared_up   + uint64_t(row) * uint64_t(pc.shared_row_bytes) + uint64_t(k_lane) * 64ul;
-            for (uint kb = k_lane; kb < nk; kb += 8u) {
-                uint xi = kb * 8u;
-                U32V4Ref gr = U32V4Ref(gptr), ur = U32V4Ref(uptr);
-                for (uint j = 0u; j < 4u; j++) {
-                    vec4 xa = vec4(s_x[xi + j * 2u]), xb = vec4(s_x[xi + j * 2u + 1u]);
-                    uvec4 qg = gr.v[j], qu = ur.v[j];
-                    g0 += dot(vec4(uintBitsToFloat(qg.x << 16u), uintBitsToFloat(qg.x & 0xffff0000u),
-                                   uintBitsToFloat(qg.y << 16u), uintBitsToFloat(qg.y & 0xffff0000u)), xa)
-                        + dot(vec4(uintBitsToFloat(qg.z << 16u), uintBitsToFloat(qg.z & 0xffff0000u),
-                                   uintBitsToFloat(qg.w << 16u), uintBitsToFloat(qg.w & 0xffff0000u)), xb);
-                    u0 += dot(vec4(uintBitsToFloat(qu.x << 16u), uintBitsToFloat(qu.x & 0xffff0000u),
-                                   uintBitsToFloat(qu.y << 16u), uintBitsToFloat(qu.y & 0xffff0000u)), xa)
-                        + dot(vec4(uintBitsToFloat(qu.z << 16u), uintBitsToFloat(qu.z & 0xffff0000u),
-                                   uintBitsToFloat(qu.w << 16u), uintBitsToFloat(qu.w & 0xffff0000u)), xb);
-                }
-                gptr += 512ul;
-                uptr += 512ul;
             }
         }
     } else {

@@ -5,8 +5,8 @@ builds `ds4`, `ds4-server`, `ds4-bench`, `ds4-eval` and `ds4-agent`, with Vulkan
 as their default backend. Model selection uses the usual `ds4flash.gguf` link
 or an explicit `-m FILE`.
 
-The current targets are **Qwen3.8 Flash Next Q2** and **Qwen4-35B-A3B** (both
-`Q4_K-Routed-BF16` with Q4_K or MXFP4 down projections and `BF16`) on Apple
+The current targets are **Qwen3.8 Flash Next Q2** and **Qwen4-35B-A3B**
+(IQ2_XXS/Q2_K, Q4_K with Q4_K or MXFP4 down projections, and BF16) on Apple
 Silicon Macs running Linux with the Aurora stack: the
 [`aurora-silicon/linux`](https://github.com/aurora-silicon/linux)
 (`linux-aurora`) kernel and the Borealis Mesa Vulkan driver from
@@ -74,15 +74,17 @@ live; `--power 100` retains unrestricted batching.
 
 ## Experimental Qwen4 adaptive requantization
 
-Use `--qwen-refit` with both official Qwen4-35B-A3B files. The main model
-must have resident Q4_K gate, up and down projections. The companion must be
-the matching single-file BF16 GGUF. Startup checks the tensor shapes, types
-and router weights. SSD expert streaming and MXFP4 down projections are
-incompatible with this option. N-grams still use the normal disk or RAM policy.
+Use `--qwen-refit` with a resident Qwen4-35B-A3B model and the matching
+single-file BF16 GGUF. The 40 trunk layers must all use the same routed
+expert recipe, either Q4_K throughout or IQ2_XXS gate/up with Q2_K down.
+The [optional Q8_0 projections](QWEN4_35B.md#faster-decode-with-optional-q8_0-projections)
+remain fixed. Startup checks tensor shapes, types and router weights.
+SSD expert streaming and MXFP4 down projections are incompatible with this
+option. N-grams still use the normal disk or RAM policy.
 
 ```sh
 ./ds4 --backend vulkan \
-  -m gguf/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf \
+  -m gguf/Qwen4-35B-A3B-IQ2_XXS-Q2_K-Routed-BF16.gguf \
   --qwen-refit gguf/Qwen4-35B-A3B-BF16.gguf \
   --ctx 8192 --nothink -p 'Explain the convergence of Newton’s method.' -n 512
 ```
@@ -105,11 +107,16 @@ Avoid reusing saved checkpoints across experiments.
   the original calibration vectors. The minimum cosine distance is 0.08.
 - Up to three low-priority CPU threads each read 6 MiB of BF16 weights per
   job. The extra working memory is about 212 MiB plus file cache.
-- The fit starts with five candidates from the offline quantizer's range.
-  Once the two shared scales have been rounded to FP16, each 32-weight
-  group tries the rounded 6-bit scale and minimum and their immediate
-  neighbors. Each 256-weight block keeps the encoding with lower
-  activation-weighted squared error.
+- The fit samples five candidates from each offline quantizer's search
+  range. Q4_K also tests neighboring 6-bit scales and minima after rounding
+  the two shared scales to FP16. IQ2_XXS uses the live channel importance for
+  sign selection and codebook search. Its error calculation uses the same
+  grid and sign parity as the Vulkan shader. Each 256-weight block keeps
+  the encoding with lower activation-weighted squared error.
+- For IQ2_XXS/Q2_K the worker unpacks just the selected expert into scratch
+  space. Repeated updates compare against the latest resident weights.
+  Publication restores the interleaved gate/up and Compact224 down layouts
+  wherever they are active. The original GGUF layout also works.
 - After the normal Vulkan fence at the end of a forward pass, the engine
   copies completed triplets into the coherent resident weight buffer.
   This preserves device addresses across both prefill and decode. A
@@ -122,7 +129,7 @@ least one block. `distinct` counts unique (layer, expert) pairs, so
 snapshots and `unchanged` counts fits that retained every block. Neither
 counter includes unfinished jobs at shutdown.
 
-Each update compares activation-weighted squared reconstruction error
+In the default block mode, each update compares activation-weighted squared reconstruction error
 against BF16 across all 12,288 blocks of the triplet on the same snapshot.
 `mean_reduction` averages the percentage decrease per applied update.
 `pooled_reduction` computes the percentage decrease in the sum of errors.
@@ -140,7 +147,50 @@ perplexity is better. Short prompts may finish before any update is ready.
 
 Run `make VULKAN=1 tests/test_qwen_refit && ./tests/test_qwen_refit` to
 exercise both routing layouts, topic changes, publication and read failure
-with synthetic weights.
+with synthetic weights. Set `DS4_VK_NO_REPACK=1` for the raw IQ2/Q2_K path.
+
+### Joint expert fitting and dynamic precision
+
+For resident IQ2_XXS/Q2_K models, the following experimental modes require
+`--qwen-refit` and the matching BF16 file. Leaving `DS4_QWEN_REFIT_MODE`
+unset or setting it to `block` keeps the blockwise algorithm above.
+
+```sh
+DS4_QWEN_REFIT_MODE=mixed DS4_QWEN_REFIT_SLOTS=8 ./ds4 --backend vulkan \
+  -m gguf/Qwen4-35B-A3B-IQ2_XXS-Q2_K-Routed-BF16.gguf \
+  --qwen-refit gguf/Qwen4-35B-A3B-BF16.gguf \
+  --ctx 8192 --nothink -p 'Explain the convergence of Newton’s method.' -n 512
+```
+
+Both modes keep eight FP16 input vectors per routed expert. During prefill
+these come from the expert routing list, whose order can vary. The worker
+replays the BF16 and quantized gate, up, SwiGLU and down computations. For
+six inputs it uses a damped least-squares step to compensate accumulated
+error in each successive block. This uses channel correlations through the
+empirical Hessian XᵀX, without storing or inverting a full Hessian. The
+down projection accounts for changes in the preceding SwiGLU activations.
+The usual moving channel energies still cover all hits.
+
+The other two inputs check the total squared expert output error. A
+candidate must improve on the resident IQ2 expert. The worker then fits
+a rank-two linear correction from the original input to the remaining
+output error, retaining it only if the two-input check improves again.
+This is a local acceptance test. It cannot predict token accuracy.
+
+- `joint` updates IQ2_XXS/Q2_K weights in place. Evicting a correction
+  leaves the accepted low-bit weights in memory.
+- `mixed` builds Q4_K gate/up/down weights for hot experts from BF16.
+  The ordinary IQ2 pass still runs. Separate Q4_K dispatches replace the
+  selected outputs before the weighted reduction. Eviction restores the
+  original IQ2 path immediately. This consumes extra bandwidth and memory.
+
+`DS4_QWEN_REFIT_SLOTS` sets the cache size per layer (1–32, default 8).
+A new expert must be more than 25% hotter than the coldest cached expert
+to displace it. The three CPU workers can queue more fits during prefill
+in mixed mode with more than eight slots. No refit writes to disk. The
+startup log reports additional buffer sizes separately from the model
+memory estimate. Exit counters count promotion and residual events over
+the whole process, including entries that were later evicted.
 
 ## Vision and SSD expert streaming
 
@@ -234,10 +284,17 @@ and recurrent state remain session-owned.
   enables Vulkan 1.3 `maintenance4` alongside `bufferDeviceAddress`, float16,
   and 8/16-bit storage features.
 - For resident Q2 weights, load-time in-place MoE repacking converts routed
-  `Q2_K` down projections to `Compact224` (dropping unused 640-to-768 padding)
-  and `IQ2_XXS` gate/up projections to an aligned split-half layout with zero
-  extra RAM. `tests/test_vulkan_moe_repack` checks repacked decode and prefill
-  outputs against the raw kernels.
+  `Q2_K` down projections to `Compact224` (dropping unused 640-to-768 padding on
+  Qwen3.8 and packing 512-wide Qwen4-35B rows in-place at 168 bytes) and
+  `IQ2_XXS` gate/up projections to an aligned split-half layout with zero extra
+  RAM. The IQ2 matrix prefill kernel caches 128 complete sign masks including
+  parity. Devices with less than 17,920 bytes of workgroup shared memory keep
+  the original IQ2 layout. Both decode kernels support 4x-split BF16 shared experts with multi-token
+  weight reuse for MTP verify, and short prompts use small-batch grouped MoE
+  kernels when average tokens per expert are low. `tests/test_vulkan_moe_repack`
+  checks repacked decode, small-batch prefill, and coopmat prefill outputs
+  against the raw kernels. Aligned BF16 projections with 9–64 tokens and at
+  most 640 output rows use 16×16 tiles with 16-byte weight loads.
 - Host-visible coherent slabs hold weights, activations, KV and recurrent state.
   Tensor views share allocation ownership. Freeing an owner waits for pending
   work; unused slabs are reclaimed when growing workspaces.

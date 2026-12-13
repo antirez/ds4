@@ -62337,6 +62337,11 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
                  qwen4_gemv(g->sh_out, m, l->ffn_down_shexp, g->sh_mid, T) &&
                  qwen4_moe_profile_boundary(profile, &last, &elapsed[5]);
         }
+#ifdef DS4_VULKAN_BUILD
+        if (ok && m->refit && il < REFIT_LAYERS)
+            ok = ds4_refit_apply(m->refit, il, T, g->mixed, g->mid, g->part, g->selected,
+                                 g->moe_lists, g->moe_counts, g->cap_tokens);
+#endif
         if (ok) {
             ok = ds4_gpu_qwen4_moe_reduce_tensor(g->blk, g->part, g->weights, g->sh_gate_logit, g->sh_out, g->R, g->inj,
                                                  T, DS4_N_EXPERT_USED, DS4_N_EXPERT_USED, DS4_N_EMBD, DS4_N_HC) != 0 &&
@@ -62426,6 +62431,11 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
                                            DS4_N_EMBD, shared_dense ? 0u : l->ffn_down_shexp->abs_offset,
                                            shared_dense ? UINT32_MAX : l->ffn_down_shexp->type) != 0;
     }
+#ifdef DS4_VULKAN_BUILD
+    if (ok && m->refit && il < REFIT_LAYERS)
+        ok = ds4_refit_apply(m->refit, il, T, g->mixed, g->mid, g->part, g->selected,
+                             g->moe_lists, g->moe_counts, 0);
+#endif
     if (ok) {
         ok = ds4_gpu_qwen4_moe_reduce_tensor(g->blk, g->part, g->weights, g->sh_gate_logit,
                                              shared_dense ? g->sh_out : NULL, g->R, g->inj, T, DS4_N_EXPERT_USED,
@@ -75239,6 +75249,8 @@ static bool qwen_refit_prepare(ds4_model *m, const char *path) {
     ds4_model source;
     model_open(&source, path, false, false);
     ds4_refit_layer layers[REFIT_LAYERS];
+    const ds4_tensor *gate = tensor_by_namef(m, "blk.%u.ffn_gate_exps.weight", 0u);
+    const bool iq2 = gate && gate->type == DS4_TENSOR_IQ2_XXS;
     ds4_str arch = {0};
     bool ok = source.fd >= 0 && model_get_string(&source, "general.architecture", &arch) &&
               ds4_streq(arch, "qwen4exp");
@@ -75255,20 +75267,22 @@ static bool qwen_refit_prepare(ds4_model *m, const char *path) {
         for (int p = 0; ok && p < 3; p++) {
             a = tensor_by_namef(m, names[p], il);
             b = tensor_by_namef(&source, names[p], il);
-            ok = a && b && a->type == DS4_TENSOR_Q4_K && b->type == DS4_TENSOR_BF16 &&
+            const uint32_t type = iq2 ? (p == 2 ? DS4_TENSOR_Q2_K : DS4_TENSOR_IQ2_XXS) : DS4_TENSOR_Q4_K;
+            const uint64_t bytes = iq2 ? (p == 2 ? REFIT_Q2K_BYTES : REFIT_IQ2_BYTES) : REFIT_Q_BYTES;
+            ok = a && b && a->type == type && b->type == DS4_TENSOR_BF16 &&
                  a->ndim == 3 && b->ndim == 3 && !memcmp(a->dim, b->dim, 3 * sizeof(uint64_t)) &&
                  a->dim[0] == (p == 2 ? REFIT_FF : REFIT_EMBD) &&
                  a->dim[1] == (p == 2 ? REFIT_EMBD : REFIT_FF) && a->dim[2] == REFIT_EXPERTS &&
-                 a->bytes == REFIT_Q_BYTES * REFIT_EXPERTS && b->bytes == REFIT_B_BYTES * REFIT_EXPERTS &&
+                 a->bytes == bytes * REFIT_EXPERTS && b->bytes == REFIT_B_BYTES * REFIT_EXPERTS &&
                  a->abs_offset <= m->size && a->bytes <= m->size - a->abs_offset &&
                  b->abs_offset <= source.size && b->bytes <= source.size - b->abs_offset;
             if (ok) {
-                layers[il].q4[p] = a->abs_offset;
+                layers[il].quant[p] = a->abs_offset;
                 layers[il].bf16[p] = b->abs_offset;
             }
         }
     }
-    if (ok) m->refit = ds4_refit_create(source.fd, layers);
+    if (ok) m->refit = ds4_refit_create(source.fd, layers, iq2);
     model_close(&source);
     return m->refit != NULL;
 }
@@ -75443,7 +75457,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
 #if defined(DS4_VULKAN_BUILD) && !defined(DS4_NO_GPU)
     if (opt->qwen_refit_path && (DS4_MODEL_VARIANT != DS4_VARIANT_QWEN4_35B ||
         !qwen_refit_prepare(&e->model, opt->qwen_refit_path))) {
-        fprintf(stderr, "ds4: --qwen-refit requires Qwen4-35B Q4_K routed weights and a matching single-file BF16 GGUF\n");
+        fprintf(stderr, "ds4: --qwen-refit requires Qwen4-35B Q4_K or IQ2_XXS/Q2_K routed weights and a matching single-file BF16 GGUF\n");
         ds4_engine_close(e);
         *out = NULL;
         return 1;

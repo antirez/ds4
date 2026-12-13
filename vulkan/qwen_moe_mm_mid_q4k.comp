@@ -41,7 +41,12 @@ void main() {
 
     uint expert = pc.expert;
     uint start  = gl_WorkGroupID.y * 32u;
-    if (pc.work != 0ul) {
+    // Refit dispatch uses one Z slice per cached expert. Routing lists
+    // still use the original expert ID, weights use the local cache slot.
+    if (pc.grouped == 5u) {
+        expert = uint(I32Ref(pc.grid).v[pc.n_expert + gl_WorkGroupID.z]) - 1u;
+        if (expert >= pc.n_expert) return;
+    } else if (pc.work != 0ul) {
         uint tile = gl_WorkGroupID.y + gl_WorkGroupID.z * 65535u;
         if (tile >= uint(I32Ref(pc.work).v[3])) return;
         expert = uint(I32Ref(pc.work).v[4u + tile * 2u]);
@@ -75,7 +80,7 @@ void main() {
     uint adst4 = wr * A_STR4 + wq * 2u;
     uint n_sb = pc.in_dim >> 8u;
 
-    uint64_t eoff = (uint64_t(pc.grouped >= 3u ? 0u : expert) * uint64_t(pc.out_dim) + uint64_t(row_idx))
+    uint64_t eoff = (uint64_t(pc.grouped == 5u ? gl_WorkGroupID.z : (pc.grouped >= 3u ? 0u : expert)) * uint64_t(pc.out_dim) + uint64_t(row_idx))
                   * uint64_t(pc.row_bytes);
     uint64_t gblk = pc.gate + eoff;
     uint64_t ublk = pc.up   + eoff;
