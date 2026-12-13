@@ -817,6 +817,12 @@ typedef struct {
     bool ignore_eos;
     int cache_read_tokens;
     int cache_write_tokens;
+    /* Generated tokens spent inside a thinking block, reported as OpenAI
+     * usage.completion_tokens_details.reasoning_tokens (chat/completions and
+     * completions) or output_tokens_details.reasoning_tokens (Responses).
+     * Proxies such as llama-swap split output into reasoning and answer from
+     * it.  A request with thinking disabled reports 0. */
+    int reasoning_tokens;
     /* llama-server style timings, filled by the generation worker before a
      * response is written.  OpenAI-compatible endpoints expose them so proxies
      * such as llama-swap can show prefill and decode rates.  No draft counters
@@ -7168,15 +7174,19 @@ static void append_openai_usage_json(buf *b, const request *r,
     int cache_write_tokens = r ? r->cache_write_tokens : 0;
     cached_tokens = clamp_usage_tokens(cached_tokens, prompt_tokens);
     cache_write_tokens = clamp_usage_tokens(cache_write_tokens, prompt_tokens - cached_tokens);
+    /* reasoning_tokens is a share of completion_tokens, so it never exceeds it. */
+    int reasoning_tokens = r ? r->reasoning_tokens : 0;
+    reasoning_tokens = clamp_usage_tokens(reasoning_tokens, completion_tokens);
     /* OpenAI defines cached_tokens as prompt tokens retrieved from cache.
      * Newly-prefilled tokens are useful to expose, but they are a DS4 extension
      * and must stay separate so OpenAI-compatible clients do not over-count
      * cache hits. */
     buf_printf(b,
                "{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d,"
-               "\"prompt_tokens_details\":{\"cached_tokens\":%d,\"cache_write_tokens\":%d}}",
+               "\"prompt_tokens_details\":{\"cached_tokens\":%d,\"cache_write_tokens\":%d},"
+               "\"completion_tokens_details\":{\"reasoning_tokens\":%d}}",
                prompt_tokens, completion_tokens, prompt_tokens + completion_tokens,
-               cached_tokens, cache_write_tokens);
+               cached_tokens, cache_write_tokens, reasoning_tokens);
 }
 
 /* llama-server reports its own timings block next to usage, and proxies such
@@ -8782,12 +8792,14 @@ static void append_responses_usage_json(buf *b, const request *r,
     int cache_write_tokens = r ? r->cache_write_tokens : 0;
     cached_tokens = clamp_usage_tokens(cached_tokens, input_tokens);
     cache_write_tokens = clamp_usage_tokens(cache_write_tokens, input_tokens - cached_tokens);
+    int reasoning_tokens = r ? r->reasoning_tokens : 0;
+    reasoning_tokens = clamp_usage_tokens(reasoning_tokens, output_tokens);
     buf_printf(b,
         "{\"input_tokens\":%d,\"input_tokens_details\":{\"cached_tokens\":%d,\"cache_write_tokens\":%d},"
-        "\"output_tokens\":%d,\"output_tokens_details\":{\"reasoning_tokens\":0},"
+        "\"output_tokens\":%d,\"output_tokens_details\":{\"reasoning_tokens\":%d},"
         "\"total_tokens\":%d}",
         input_tokens, cached_tokens, cache_write_tokens,
-        output_tokens, input_tokens + output_tokens);
+        output_tokens, reasoning_tokens, input_tokens + output_tokens);
 }
 
 static bool responses_sse_completed(int fd, const request *r,
@@ -14044,6 +14056,9 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
 
     bool dsml_recovery_attempted = false;
     int recovery_completion = 0;
+    /* Reasoning tokens from earlier decode passes, summed like
+     * recovery_completion so the reported count covers the whole response. */
+    int reasoning_completion = 0;
     uint64_t rng = j->req.seed;
     if (!rng && !random_bytes(&rng, sizeof(rng))) {
         rng = ((uint64_t)time(NULL) << 32) ^ (uint64_t)(uintptr_t)j;
@@ -14059,6 +14074,9 @@ decode_again:
     size_t stop_scan_from = 0;
     const char *finish = "length";
     int completion = 0;
+    /* Generated tokens that started inside the thinking block; published as
+     * usage.completion_tokens_details.reasoning_tokens. */
+    int pass_reasoning = 0;
     int room = ds4_session_ctx(slot->session) - ds4_session_pos(slot->session);
     int max_tokens = server_decode_budget(j->req.max_tokens,
                                           recovery_completion, room);
@@ -14200,6 +14218,7 @@ decode_again:
             trace_piece(s, trace_id, piece, piece_len);
             buf_append(&text, piece, piece_len);
             const bool was_thinking = thinking.inside;
+            if (was_thinking) pass_reasoning++;
             if (!dsml_decode_state_is_tool(dsml_tracker.decode))
                 thinking_state_feed(&thinking, piece, piece_len);
             if (j->req.kind == REQ_CHAT && j->req.has_tools) {
@@ -14492,6 +14511,7 @@ decode_again:
                 {
                     dsml_recovery_attempted = true;
                     recovery_completion += completion;
+                    reasoning_completion += pass_reasoning;
                     server_log(DS4_LOG_GENERATION,
                                "ds4-server: chat ctx=%s%s%s tool-error continuation appended %d tokens",
                                ctx_span,
@@ -14518,6 +14538,7 @@ decode_again:
         buf_free(&repaired);
     }
     predicted_elapsed += now_sec() - decode_t0;
+    reasoning_completion += pass_reasoning;
 
     if (completion > last_decode_log_completion) {
         log_decode_progress(j->req.kind, prompt_tokens, completion,
@@ -14596,6 +14617,7 @@ decode_again:
                 {
                     dsml_recovery_attempted = true;
                     recovery_completion += completion;
+                    reasoning_completion += pass_reasoning;
                     server_log(DS4_LOG_GENERATION,
                                "ds4-server: chat ctx=%s%s%s tool-error continuation appended %d tokens",
                                ctx_span,
@@ -14702,6 +14724,7 @@ decode_again:
         j->req.timings_predicted_n = completion;
         j->req.timings_prompt_ms = (prefill_end - t0) * 1000.0;
         j->req.timings_predicted_ms = predicted_elapsed * 1000.0;
+        j->req.reasoning_tokens = reasoning_completion;
     }
     trace_finish(s, trace_id, &j->req, final_finish, completion,
                  saw_tool_start, saw_tool_end,
@@ -17765,6 +17788,7 @@ static void test_openai_final_response_reports_timings(void) {
     r.timings_predicted_n = 2;
     r.timings_prompt_ms = 200.0;
     r.timings_predicted_ms = 400.0;
+    r.reasoning_tokens = 1;
 
     TEST_ASSERT(final_response(sv[0], false, &r, "chatcmpl_timings", "OK", NULL, NULL,
                                "stop", 10, 2));
@@ -17772,6 +17796,7 @@ static void test_openai_final_response_reports_timings(void) {
     char *out = read_socket_text(sv[1]);
 
     TEST_ASSERT(strstr(out, "\"usage\":{\"prompt_tokens\":10") != NULL);
+    TEST_ASSERT(strstr(out, "\"completion_tokens_details\":{\"reasoning_tokens\":1}") != NULL);
     TEST_ASSERT(strstr(out, "\"timings\":{\"cache_n\":7,\"prompt_n\":3,") != NULL);
     TEST_ASSERT(strstr(out, "\"prompt_ms\":200.000") != NULL);
     TEST_ASSERT(strstr(out, "\"prompt_per_second\":15.000") != NULL);
@@ -17804,6 +17829,7 @@ static void test_openai_stream_reports_timings(void) {
     r.timings_predicted_n = 2;
     r.timings_prompt_ms = 200.0;
     r.timings_predicted_ms = 400.0;
+    r.reasoning_tokens = 1;
 
     TEST_ASSERT(sse_chunk(sv[0], &r, "chatcmpl_timings", NULL, "stop"));
     TEST_ASSERT(sse_done(sv[0], &r, "chatcmpl_timings", 10, 2));
@@ -17813,9 +17839,34 @@ static void test_openai_stream_reports_timings(void) {
     /* The finish chunk and the usage chunk both carry timings, so a proxy
      * that scans backwards for the last JSON line finds them either way. */
     TEST_ASSERT(strstr(out, "\"finish_reason\":\"stop\"}],\"timings\":{\"cache_n\":7,") != NULL);
-    TEST_ASSERT(strstr(out, "\"cache_write_tokens\":3}},\"timings\":{\"cache_n\":7,") != NULL);
+    TEST_ASSERT(strstr(out, "\"cache_write_tokens\":3},\"completion_tokens_details\":{\"reasoning_tokens\":1}},\"timings\":{\"cache_n\":7,") != NULL);
+    TEST_ASSERT(strstr(out, "\"completion_tokens_details\":{\"reasoning_tokens\":1}") != NULL);
     TEST_ASSERT(strstr(out, "\"predicted_per_second\":5.000") != NULL);
     TEST_ASSERT(strstr(out, "data: [DONE]") != NULL);
+
+    free(out);
+    request_free(&r);
+    close(sv[0]);
+    close(sv[1]);
+}
+
+static void test_openai_usage_clamps_reasoning_tokens(void) {
+    int sv[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    if (sv[0] < 0 || sv[1] < 0) return;
+
+    request r;
+    request_init(&r, REQ_CHAT, 128);
+    r.api = API_OPENAI;
+    r.reasoning_tokens = 5;
+
+    TEST_ASSERT(final_response(sv[0], false, &r, "chatcmpl_clamp", "OK", NULL, NULL,
+                               "stop", 10, 2));
+    shutdown(sv[0], SHUT_WR);
+    char *out = read_socket_text(sv[1]);
+
+    /* reasoning_tokens is a share of completion_tokens, so it never exceeds it. */
+    TEST_ASSERT(strstr(out, "\"completion_tokens_details\":{\"reasoning_tokens\":2}") != NULL);
 
     free(out);
     request_free(&r);
@@ -17837,6 +17888,7 @@ static void test_responses_final_response_reports_timings(void) {
     r.timings_predicted_n = 2;
     r.timings_prompt_ms = 200.0;
     r.timings_predicted_ms = 400.0;
+    r.reasoning_tokens = 1;
 
     TEST_ASSERT(responses_final_response(sv[0], false, &r, "resp_timings", "OK", NULL,
                                          NULL, "stop", 10, 2));
@@ -17844,6 +17896,7 @@ static void test_responses_final_response_reports_timings(void) {
     char *out = read_socket_text(sv[1]);
 
     TEST_ASSERT(strstr(out, "\"usage\":{\"input_tokens\":10") != NULL);
+    TEST_ASSERT(strstr(out, "\"output_tokens_details\":{\"reasoning_tokens\":1}") != NULL);
     TEST_ASSERT(strstr(out, "\"timings\":{\"cache_n\":7,\"prompt_n\":3,") != NULL);
     TEST_ASSERT(strstr(out, "\"predicted_per_second\":5.000") != NULL);
 
@@ -17868,6 +17921,7 @@ static void test_responses_stream_completed_reports_timings(void) {
     r.timings_predicted_n = 2;
     r.timings_prompt_ms = 200.0;
     r.timings_predicted_ms = 400.0;
+    r.reasoning_tokens = 1;
 
     responses_stream st;
     responses_stream_init(&r, &st);
@@ -17878,6 +17932,7 @@ static void test_responses_stream_completed_reports_timings(void) {
 
     /* timings sit beside the response object, where proxies read them. */
     TEST_ASSERT(strstr(out, "\"usage\":{\"input_tokens\":10") != NULL);
+    TEST_ASSERT(strstr(out, "\"output_tokens_details\":{\"reasoning_tokens\":1}") != NULL);
     TEST_ASSERT(strstr(out, "\"total_tokens\":12}},\"timings\":{\"cache_n\":7,") != NULL);
     TEST_ASSERT(strstr(out, "\"predicted_per_second\":5.000") != NULL);
 
@@ -23368,6 +23423,7 @@ static void ds4_server_unit_tests_run(void) {
     test_openai_stream_usage_reports_cache_details();
     test_openai_final_response_reports_timings();
     test_openai_stream_reports_timings();
+    test_openai_usage_clamps_reasoning_tokens();
     test_responses_final_response_reports_timings();
     test_responses_stream_completed_reports_timings();
     test_responses_usage_reports_cache_details();

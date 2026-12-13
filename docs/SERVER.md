@@ -56,6 +56,16 @@ block rides on the finish chunk and, when
 llama-swap read `predicted_per_second` from it. There are no
 `draft_n`/`draft_n_accepted` fields: draft counts are not tracked here.
 
+OpenAI-compatible `usage` also reports the thinking split as
+`completion_tokens_details.reasoning_tokens` on `/v1/chat/completions` and
+`/v1/completions`, and as `output_tokens_details.reasoning_tokens` on
+`/v1/responses`. The count is the generated tokens spent inside the thinking
+block and is a share of `completion_tokens`/`output_tokens`; a request with
+thinking disabled reports 0. In a stream the field rides on the usage chunk,
+so it needs `stream_options.include_usage` like the other usage fields. Proxies
+such as llama-swap use it to separate reasoning tokens from answer tokens in
+their activity metrics.
+
 The default sampling settings are temperature 1, top-p 1, and min-p 0.05.
 For DeepSeek, thinking is on by default. `reasoning_effort=max` selects Think
 Max only with sufficient context; otherwise it falls back to normal thinking.
