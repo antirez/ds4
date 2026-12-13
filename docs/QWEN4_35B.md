@@ -164,8 +164,8 @@ you use temperature sampling it accepts a guess only if it would have
 sampled that token. A wrong guess leaves the draw for the next step.
 
 Combining `--cuda-qwen4-cache` with `--mtp` also reuses routed weights in
-small verification batches. The device stages experts that exceed the space
-in retained slots. Use `--mtp-timing` to compare generation speed and draft
+verification batches of up to three rows. The device stages experts that
+exceed the space in retained slots. Use `--mtp-timing` to compare generation speed and draft
 acceptance on your workload.
 
 Try this prompt with greedy decoding to see how often the predictor

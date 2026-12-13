@@ -732,6 +732,8 @@ static int moe_mv_dispatch(float *out, const float *x, const int *sel,
     const bool compatible_cache = cache && cache->bytes_per_expert == slot_bytes && down == (cache->second == NULL);
     const bool staged = g_qwen4_expert_stage && type == 12 && (T == 1 || compatible_cache) &&
         slot_bytes % sizeof(uint4) == 0 &&
+        (uintptr_t)w0 % alignof(uint4) == 0 &&
+        (down || (uintptr_t)w1 % alignof(uint4) == 0) &&
         slot_bytes * T * NS * (down ? 1u : 2u) <= g_qwen4_expert_stage_bytes &&
         (qwen_weight_in_host_mapping(w0) || (!down && qwen_weight_in_host_mapping(w1)));
     const int *cache_slots = NULL;
