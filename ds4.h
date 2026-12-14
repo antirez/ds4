@@ -402,6 +402,9 @@ char *ds4_token_text(ds4_engine *e, int token, size_t *len);
 /* Write one token's bytes into out without allocating; returns the full length
  * (>= cap means the output was truncated). */
 size_t ds4_token_text_fill(ds4_engine *e, int token, char *out, size_t cap);
+/* Vision span token ids, for renderers that fold an image span back into the
+ * request-side DS4_IMAGE marker.  Any id is -1 when vision is disabled. */
+void ds4_engine_vision_token_ids(ds4_engine *e, int *start, int *image, int *end);
 int ds4_token_eos(ds4_engine *e);
 bool ds4_token_is_stop(ds4_engine *e, int token);
 bool ds4_token_is_thinking_control(ds4_engine *e, int token);

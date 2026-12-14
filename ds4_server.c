@@ -11267,6 +11267,41 @@ static bool byte_prefix_match(const char *text, size_t text_len,
 }
 
 
+/* slot->live_text folds each vision span to "\036DS4_IMAGE_" + 24 zeros + \x1f
+ * while the request renders the real nonce.  Compare in that normalized space;
+ * both sides spend exactly 36 bytes per image, so a match keeps the byte offset
+ * usable against the raw prompt_text. */
+#define VISION_MARKER_LEN 36
+#define VISION_MARKER_PREFIX "\036" "DS4_IMAGE_"
+
+static bool vision_marker_prefix_match(const char *text, size_t text_len,
+                                       const char *prefix, size_t prefix_len) {
+    if (prefix_len > text_len) return false;
+    size_t i = 0;
+    while (i < prefix_len) {
+        /* Both sides spend exactly 36 bytes per image, so offsets stay equal:
+         * compare the plain-text runs with memcmp and only inspect the spans. */
+        const char *marker = memchr(prefix + i, '\036', prefix_len - i);
+        size_t run = marker ? (size_t)(marker - (prefix + i)) : prefix_len - i;
+        if (run > 0) {
+            if (memcmp(text + i, prefix + i, run) != 0) return false;
+            i += run;
+        }
+        if (i >= prefix_len) break;
+        if (i + VISION_MARKER_LEN > prefix_len) return false;
+        if (memcmp(prefix + i, VISION_MARKER_PREFIX, 11) != 0 ||
+            memcmp(prefix + i + 11, "000000000000000000000000", 24) != 0 ||
+            prefix[i + 35] != '\x1f')
+            return false;
+        if (i + VISION_MARKER_LEN > text_len) return false;
+        if (memcmp(text + i, VISION_MARKER_PREFIX, 11) != 0 ||
+            text[i + 35] != '\x1f')
+            return false;
+        i += VISION_MARKER_LEN;
+    }
+    return true;
+}
+
 static void tokens_copy_prefix(ds4_tokens *dst, const ds4_tokens *src, int n) {
     ds4_kvstore_tokens_copy_prefix(dst, src, n);
 }
@@ -11804,9 +11839,58 @@ static slot_reuse slot_probe_reuse_locked(server *s, server_slot *slot,
         }
     }
 
+    if (ptext && s->trace) {
+        size_t ltlen = slot->live_text ? slot->live_text_len : 0;
+        int mt = -2;
+        size_t diff_at = 0;
+        if (slot->live_text && slot->live_text_pos == live_pos &&
+            slot->live_text_len <= plen) {
+            mt = (int)vision_marker_prefix_match(ptext, plen, slot->live_text, ltlen);
+            if (!mt && ltlen > 0) {
+                size_t lo = 0, hi = ltlen;
+                while (lo < hi) {
+                    size_t mid = lo + (hi - lo) / 2;
+                    if (memcmp(ptext, slot->live_text, mid + 1) == 0) lo = mid + 1;
+                    else hi = mid;
+                }
+                diff_at = lo;
+            }
+        }
+        server_log(DS4_LOG_KVCACHE,
+                   "ds4-server: memory-text probe live_text=%s pos=%d live=%d len=%zu plen=%zu match=%d diff_at=%zu",
+                   slot->live_text ? "set" : "null", slot->live_text_pos,
+                   live_pos, ltlen, plen, mt, diff_at);
+        if (!mt && slot->live_text && diff_at < ltlen) {
+            size_t a = diff_at > 40 ? diff_at - 40 : 0;
+            size_t blen = ltlen - a > 80 ? 80 : ltlen - a;
+            char lbuf[512], pbuf[512];
+            size_t li = 0, pi = 0;
+            for (size_t i = a; i < a + blen && li < sizeof(lbuf) - 8; i++) {
+                unsigned char c = (unsigned char)slot->live_text[i];
+                if (c >= 32 && c < 127) lbuf[li++] = (char)c;
+                else li += (size_t)snprintf(lbuf + li, sizeof(lbuf) - li, "\\x%02x", c);
+            }
+            lbuf[li] = 0;
+            size_t plim = a + blen > plen ? plen : a + blen;
+            for (size_t i = a; i < plim && pi < sizeof(pbuf) - 8; i++) {
+                unsigned char c = (unsigned char)ptext[i];
+                if (c >= 32 && c < 127) pbuf[pi++] = (char)c;
+                else pi += (size_t)snprintf(pbuf + pi, sizeof(pbuf) - pi, "\\x%02x", c);
+            }
+            pbuf[pi] = 0;
+            server_log(DS4_LOG_KVCACHE,
+                       "ds4-server: memory-text diff live[%zu]=%s | prompt[%zu]=%s",
+                       a, lbuf, a, pbuf);
+        }
+    }
+    /* The text suffix is tokenized as plain rendered chat, so an image marker
+     * inside it would become literal text instead of a vision span.  Images
+     * that already sit in the reusable prefix are fine (they are compared in
+     * folded form); only a marker in the new suffix blocks this tier. */
     if (ptext && slot->live_text && slot->live_text_pos == live_pos &&
         slot->live_text_len <= plen &&
-        byte_prefix_match(ptext, plen, slot->live_text, slot->live_text_len))
+        !strstr(ptext + slot->live_text_len, VISION_MARKER_PREFIX) &&
+        vision_marker_prefix_match(ptext, plen, slot->live_text, slot->live_text_len))
     {
         pr.kind = REUSE_MEMORY_TEXT;
         pr.reuse_tokens = live_pos;
@@ -11855,7 +11939,8 @@ static void slot_refresh_live_text(server *s, server_slot *slot) {
     }
     const ds4_tokens *live = ds4_session_tokens(slot->session);
     if (!live || live->len <= 0) return;
-    slot->live_text = render_tokens_text(s->engine, live, &slot->live_text_len);
+    slot->live_text = ds4_kvstore_render_tokens_text_vision_folded(
+        s->engine, live, &slot->live_text_len);
     if (slot->live_text) slot->live_text_pos = live->len;
 }
 
@@ -22023,6 +22108,33 @@ static void test_kv_tool_map_filters_by_dsml_text(void) {
     pthread_mutex_destroy(&dst.tool_mu);
 }
 
+static void test_vision_marker_prefix_match(void) {
+    const char *live =
+        "abc\036" "DS4_IMAGE_000000000000000000000000\037" "def";
+    const char *prompt =
+        "abc\036" "DS4_IMAGE_0123456789abcdef01234567\037" "def";
+    /* Same 36-byte span, different nonce: the request nonce must not matter. */
+    TEST_ASSERT(vision_marker_prefix_match(prompt, strlen(prompt), live,
+                                           strlen("abc")));
+    TEST_ASSERT(vision_marker_prefix_match(prompt, strlen(prompt), live,
+                                           strlen(live)));
+    /* Live text that still carries a different real nonce is not folded. */
+    const char *live_nonce =
+        "abc\036" "DS4_IMAGE_fedcba9876543210fedcba98\037" "def";
+    TEST_ASSERT(!vision_marker_prefix_match(prompt, strlen(prompt), live_nonce,
+                                            strlen(live_nonce)));
+    /* A checkpoint that still holds the decoded pads cannot match a marker. */
+    const char *live_pads = "abc<|image_pad|><|image_pad|>def";
+    TEST_ASSERT(!vision_marker_prefix_match(prompt, strlen(prompt), live_pads,
+                                            strlen(live_pads)));
+    /* A malformed request marker is not a vision span. */
+    const char *bad = "abc\036" "DS4_IMAGE_0123456789abcdef01234567def";
+    TEST_ASSERT(!vision_marker_prefix_match(bad, strlen(bad), live, strlen(live)));
+    /* Plain text and length checks keep the old semantics. */
+    TEST_ASSERT(!vision_marker_prefix_match("abc", 3, "abcd", 4));
+    TEST_ASSERT(vision_marker_prefix_match("abcdef", 6, "abc", 3));
+}
+
 /* The vectorized fast path returns n on a full match; the binary search must
  * still report the exact split point for every divergence position. */
 static void test_session_common_prefix_boundaries(void) {
@@ -23228,6 +23340,7 @@ static void ds4_server_unit_tests_run(void) {
     test_tool_body_escape_round_trip();
     test_tool_memory_max_ids_prunes_oldest();
     test_kv_tool_map_filters_by_dsml_text();
+    test_vision_marker_prefix_match();
     test_session_common_prefix_boundaries();
     test_kv_tool_map_restores_before_prompt_render();
     test_thinking_checkpoint_canonical_matches_future_prompt();

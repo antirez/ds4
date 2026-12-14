@@ -681,6 +681,49 @@ char *ds4_kvstore_render_tokens_text(ds4_engine *engine,
     return kv_buf_take(&b);
 }
 
+/* Request rendering spells an image as "\036DS4_IMAGE_<24 hex>\x1f" but the
+ * tokenized prompt spells it as vision_start + N image pads + vision_end, and
+ * each pad decodes to its own literal.  Comparing raw decoded text therefore
+ * fails at the first image even when the token prefix is identical.  Fold the
+ * whole span back to the same 36-byte marker (zero nonce) so the memory-text
+ * tier can compare byte prefixes, and so byte offsets stay 1:1 with the
+ * request text. */
+#define DS4_KVSTORE_VISION_MARKER "\036" "DS4_IMAGE_000000000000000000000000" "\x1f"
+#define DS4_KVSTORE_VISION_MARKER_LEN 36
+
+char *ds4_kvstore_render_tokens_text_vision_folded(ds4_engine *engine,
+                                                   const ds4_tokens *tokens,
+                                                   size_t *out_len) {
+    int start = -1, image = -1, end = -1;
+    ds4_engine_vision_token_ids(engine, &start, &image, &end);
+    /* An engine without a vision model leaves the ids at their calloc'd 0,
+     * not -1, so 0 means "no image token" as well. */
+    if (!tokens || image <= 0)
+        return ds4_kvstore_render_tokens_text(engine, tokens, out_len);
+    kv_buf b = {0};
+    for (int i = 0; i < tokens->len; i++) {
+        int t = tokens->v[i];
+        if (t == image || (start >= 0 && t == start)) {
+            kv_buf_append(&b, DS4_KVSTORE_VISION_MARKER,
+                          DS4_KVSTORE_VISION_MARKER_LEN);
+            if (start >= 0 && end >= 0 && start != end) {
+                /* vision_start ... vision_end: consume the whole span. */
+                while (i + 1 < tokens->len) {
+                    int next = tokens->v[++i];
+                    if (next == end) break;
+                }
+            } else {
+                /* DeepSeek4 pushes bare pads with no span delimiters. */
+                while (i + 1 < tokens->len && tokens->v[i + 1] == t) i++;
+            }
+            continue;
+        }
+        kv_render_token(engine, t, &b);
+    }
+    if (out_len) *out_len = b.len;
+    return kv_buf_take(&b);
+}
+
 bool ds4_kvstore_byte_prefix_match(const char *text, size_t text_len,
                                    const char *prefix, size_t prefix_len) {
     return prefix_len <= text_len &&

@@ -46598,6 +46598,12 @@ size_t ds4_token_text_fill(ds4_engine *e, int token, char *out, size_t cap) {
     return n;
 }
 
+void ds4_engine_vision_token_ids(ds4_engine *e, int *start, int *image, int *end) {
+    if (start) *start = e ? e->vision_start_token : -1;
+    if (image) *image = e ? e->vision_image_token : -1;
+    if (end) *end = e ? e->vision_end_token : -1;
+}
+
 static bool vocab_token_is_generation_stop(const ds4_vocab *vocab, int token) {
     if (!vocab || token < 0) return false;
     if (token == vocab->eos_id) return true;
