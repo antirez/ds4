@@ -67,7 +67,7 @@ On one 128 GB Mac, use SSD streaming. Leave the expert cache budget automatic:
 
 ```sh
 ./download_model.sh ds41f-q2
-./ds4 -m gguf/DeepSeek-V4.1-Flash-1017-IQ2_XXS-Q2_K-imatrix.gguf \
+./ds4 -m gguf/DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf \
   --ssd-streaming --ctx 32768
 ```
 
@@ -90,22 +90,21 @@ The download comes in two parts; the script joins and verifies them automaticall
 Allow another 37 GiB of free disk space while joining. Rerun the command to resume an
 interrupted download or join.
 
-For the 1017 MXFP4 build, run:
+Use the same script for MXFP4.
 
 ```sh
 ./download_model.sh ds41f-mxfp4
 ```
 
 The target downloads all nine standard GGUF shards, verifies each size and
-SHA-256, and merges them into `gguf/DeepSeek-V4.1-Flash-1017-MXFP4-experts.gguf`.
+SHA-256, and merges them into `gguf/DeepSeek-V4.1-Flash-1214-MXFP4-experts.gguf`.
 DwarfStar's V4.1 loader needs this single file with page-aligned Engram tables;
 the script restores the original 16 KiB alignment and verifies the original
 whole-file checksum before updating `ds4flash.gguf`. The shard files are kept,
 so allow about **935 GiB** for shards plus the merged output. Free space is
 checked before downloading. Rerun the same command to resume downloads or an
 interrupted merge; existing files and the previous default model are preserved
-if verification fails. Q2 and MXFP4 use the 1017 checkpoint; Q4 remains the
-previous release.
+if verification fails. Q2 and MXFP4 use the 1214 checkpoint. Q4 is unchanged.
 
 Large SSD prefills process layers in wide batches. Metal overlaps computation
 with the next layer's reads; CUDA stages experts into its bounded device cache.
@@ -130,7 +129,7 @@ For images, download the matching encoder and add it to the same command:
 
 ```sh
 ./download_model.sh ds41f-vision
-./ds4-agent -m gguf/DeepSeek-V4.1-Flash-1017-IQ2_XXS-Q2_K-imatrix.gguf \
+./ds4-agent -m gguf/DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf \
   --ssd-streaming --vision gguf/DeepSeek-V4.1-Flash-Vision.gguf
 ```
 

@@ -10,9 +10,9 @@ QWEN38_MMPROJ_REPO="ggml-org/Qwen3.8-Flash-Next-GGUF"
 QWEN4_35B_REPO="antirez/qwen4-35b-a3b-gguf"
 REPO="antirez/deepseek-v4-gguf"
 DS41_REPO="antirez/deepseek-v4.1-flash-gguf"
-DS41_Q2_FILE="DeepSeek-V4.1-Flash-1017-IQ2_XXS-Q2_K-imatrix.gguf"
+DS41_Q2_FILE="DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf"
 DS41_Q4_FILE="DeepSeek-V4.1-Flash-Q4.gguf"
-DS41_MXFP4_BASE="DeepSeek-V4.1-Flash-1017-MXFP4-experts"
+DS41_MXFP4_BASE="DeepSeek-V4.1-Flash-1214-MXFP4-experts"
 DS41_VISION_FILE="DeepSeek-V4.1-Flash-Vision.gguf"
 DS4F_Q2_FILE="DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix-0731.gguf"
 DS4F_Q4_FILE="DeepSeek-V4-Flash-Q4KExperts-F16HC-F16Compressor-F16Indexer-Q8Attn-Q8Shared-Q8Out-chat-v2-imatrix-0731.gguf"
@@ -136,9 +136,9 @@ Targets:
        about 5.6 GiB. It is not compatible with the 0731 language checkpoint.
 
   ds41f-q2
-       DeepSeek V4.1 Flash calibrated Q2, about 341 GiB on disk. Main weights
-       occupy 152 GiB; Engram tables stay on disk. Metal only: use SSD streaming
-       on one 128 GB Mac, tensor parallelism on two, or a larger resident Mac.
+       DeepSeek V4.1 Flash 1214 calibrated Q2, about 341 GiB on disk.
+       Main weights occupy 152 GiB. Engram tables stay on disk. Use SSD
+       streaming on one 128 GB Mac or DGX Spark, or tensor parallelism on two.
 
   ds41f-vision
        Matching V4.1 Flash vision encoder, about 0.9 GiB. Add --vision FILE
@@ -151,7 +151,7 @@ Targets:
        and joins them automatically; allow another 37 GiB of free disk space.
 
   ds41f-mxfp4
-       DeepSeek V4.1 Flash 1017 MXFP4 routed experts, about 467 GiB on disk.
+       DeepSeek V4.1 Flash 1214 MXFP4 routed experts, about 467 GiB on disk.
        Downloads and verifies all nine GGUF shards, then restores the original
        page-aligned GGUF for DwarfStar. Retains the shards: allow about 935 GiB
        of disk space for shards plus output. Downloads and merging can resume.
@@ -510,7 +510,7 @@ artifact_identity() {
             ;;
         "$DS41_Q2_FILE")
             expected_bytes=365713686528
-            expected_sha=5296e85ff64b42ecb62c8d0c0c54e1caa07e3df8e93112f2365ebbaed62ce93a
+            expected_sha=72090daaef7e4337a7a2800cb9cc5a4293feadac97215a7bae8746ee4bc474c9
             ;;
         "$DS41_Q4_FILE")
             expected_bytes=518596067328
@@ -526,43 +526,43 @@ artifact_identity() {
             ;;
         "$DS41_MXFP4_BASE.gguf")
             expected_bytes=501609136128
-            expected_sha=79608a69cd5bb919d8140c37105edc3a33419692d4e6caf4e68c901e4b359141
+            expected_sha=07a977bdf3306897096716567312682c7fa89a4592b65e292c78a4dce2b08a0e
             ;;
         "$DS41_MXFP4_BASE-00001-of-00009.gguf")
-            expected_bytes=49353784544
-            expected_sha=636918b09de6253bf41af29f06aac3ceeda220e46379d8a2058ef92c4e433ed8
+            expected_bytes=49353784352
+            expected_sha=1eefdc99f71994d1b45ac300e8e882aa026fb01bf74d0964ff4e5c0248d258e1
             ;;
         "$DS41_MXFP4_BASE-00002-of-00009.gguf")
             expected_bytes=49412635712
-            expected_sha=b26d3fc1e6ae1be6c52665542f3c1fee6a33791478f26e6cd90b5a75940a9f96
+            expected_sha=e10d4e1e250d4f23f07b4b6d36b487221fcc7409aa7d3a41b270574b305484f3
             ;;
         "$DS41_MXFP4_BASE-00003-of-00009.gguf")
             expected_bytes=49582960352
-            expected_sha=20c7fe7adb0578336d8a5e5f9eed521aeb88e8c119ba46e0916cdaab28931c80
+            expected_sha=e29843ae187d056d4e179b0d9eb8c6dfb6a5727c3e4d7d99adb15d61a5954dd1
             ;;
         "$DS41_MXFP4_BASE-00004-of-00009.gguf")
             expected_bytes=49418206432
-            expected_sha=67592ba15870c4292a615666adcc2736b53cc345b2cccb1c36710a0a6caf15b4
+            expected_sha=33e779414347972c43cd6cc898e3394ff983d9453ade279cd0281a4c6783a64b
             ;;
         "$DS41_MXFP4_BASE-00005-of-00009.gguf")
             expected_bytes=49412829632
-            expected_sha=ecd04e0aa71bfab8cfe79ea7fef7f35b6be0b6772455139e2081d6ce1dcc18ed
+            expected_sha=322d2b98d3a46cf022bcff4da4e54bfec751d7ccd51e6366504020aeedacbeba
             ;;
         "$DS41_MXFP4_BASE-00006-of-00009.gguf")
             expected_bytes=49257603776
-            expected_sha=88214e0cc80fbae578b80c114527e6ce725199684e0b6849475c7d00b3d0f54c
+            expected_sha=e9085d165311df587d975c5494cf1fd8c03259a80ffefd8b4d068babc0563f29
             ;;
         "$DS41_MXFP4_BASE-00007-of-00009.gguf")
             expected_bytes=2406482112
-            expected_sha=38939faf3e4258f3ae333f0fa1954ce89515b75ceee90d37bf4ebe5fafe285e6
+            expected_sha=3b31c3b5537efcb02e5f54d3bd509a8adef25f2fad9e17ae6d4c57a7aca4cc06
             ;;
         "$DS41_MXFP4_BASE-00008-of-00009.gguf")
             expected_bytes=101377628544
-            expected_sha=a9d1634da2ac57459a64b10b69ddedfadda7dcde0e71ca6e55bea7c293c4a9f0
+            expected_sha=e239ba18b632586f592f41509d9e0ae2714481d08b54a9192fb64857dc72f622
             ;;
         "$DS41_MXFP4_BASE-00009-of-00009.gguf")
             expected_bytes=101380404256
-            expected_sha=b9832b355288c005da6ef444d02424464dd27f6ebdefeadbec2244264eb65285
+            expected_sha=80f47e952b96c8e62f8c7baeac35f292fc1c506a4775d259c82ec2e6b43c03c5
             ;;
         "$DS41_VISION_FILE")
             expected_bytes=970555552
