@@ -10240,6 +10240,7 @@ struct server {
     int default_tokens;
     kv_disk_cache kv;
     tool_memory tool_mem;
+    uint64_t tool_map_offset; /* bytes of the side file already loaded */
     server_image_cache image_cache; /* Protected by inference_mu. */
     bool disable_exact_dsml_tool_replay;
     bool enable_cors;
@@ -10722,6 +10723,27 @@ static bool anthropic_live_matches_request_locked(server_slot *slot,
     return ok;
 }
 
+/* Exact-DSML replay has to survive KV eviction.  The sampled DSML block is
+ * what keeps the next request's rendered text byte-identical to the live
+ * frontier, but it is stored as a trailer on checkpoints that are hundreds of
+ * MiB each and get evicted for disk space.  Append every remembered block to a
+ * small model-scoped side file instead, and load that before falling back to
+ * scanning checkpoints. */
+/* The compacted file holds exactly the live map, so this threshold must stay
+ * above DS4_TOOL_MEMORY_MAX_BYTES.  A smaller one makes every restore rewrite
+ * the whole map, turning compaction into the cost it exists to avoid. */
+#define TOOL_MAP_COMPACT_BYTES \
+    ((uint64_t)DS4_TOOL_MEMORY_MAX_BYTES + 64ull * 1024ull * 1024ull)
+
+static void tool_map_append(server *s, const char *id, const char *dsml);
+
+static bool tool_map_path(const server *s, char *buf, size_t cap) {
+    if (!s || !s->kv.enabled || !s->kv.dir || !s->kv.dir[0]) return false;
+    uint8_t model_id = s->engine ? (uint8_t)ds4_engine_model_id(s->engine) : 0;
+    int n = snprintf(buf, cap, "%s/toolmap-%u.bin", s->kv.dir, (unsigned)model_id);
+    return n > 0 && (size_t)n < cap;
+}
+
 static bool tool_memory_has_id(server *s, const char *id) {
     if (!s || s->disable_exact_dsml_tool_replay || !id || !id[0]) return false;
     pthread_mutex_lock(&s->tool_mu);
@@ -10750,6 +10772,8 @@ static void tool_memory_remember(server *s, const tool_calls *calls) {
                                TOOL_MEMORY_RAM);
     }
     pthread_mutex_unlock(&s->tool_mu);
+    for (int i = 0; i < calls->len; i++)
+        tool_map_append(s, calls->v[i].id, calls->raw_tool_text);
 }
 
 static void tool_memory_put_source(server *s, const char *id, const char *dsml,
@@ -11164,6 +11188,164 @@ static int kv_tool_map_load_from_pos(server *s, FILE *fp, const stop_list *wante
     return loaded;
 }
 
+/* Side-file record: u32 id_len, u32 dsml_len, id bytes, dsml bytes.  There is
+ * no header or count, so an append interrupted by a full disk only truncates
+ * the tail; every earlier record still loads. */
+static void tool_map_append(server *s, const char *id, const char *dsml) {
+    char path[4096];
+    if (!s || s->disable_exact_dsml_tool_replay || !id || !id[0] ||
+        !dsml || !dsml[0] || !tool_map_path(s, path, sizeof(path)))
+        return;
+    size_t id_len = strlen(id);
+    size_t dsml_len = strlen(dsml);
+    if (id_len > 256 || dsml_len > DS4_TOOL_MEMORY_MAX_BYTES) return;
+    /* Held across the write so a concurrent compact() cannot rename the file
+     * out from under this record and drop it. */
+    pthread_mutex_lock(&s->tool_mu);
+    FILE *fp = fopen(path, "ab");
+    if (!fp) {
+        pthread_mutex_unlock(&s->tool_mu);
+        return;
+    }
+    uint8_t lens[8];
+    le_put32(lens, (uint32_t)id_len);
+    le_put32(lens + 4, (uint32_t)dsml_len);
+    bool ok = fwrite(lens, 1, sizeof(lens), fp) == sizeof(lens) &&
+              fwrite(id, 1, id_len, fp) == id_len &&
+              fwrite(dsml, 1, dsml_len, fp) == dsml_len;
+    if (fclose(fp) != 0) ok = false;
+    /* The record is already in memory; advance the read cursor so the next
+     * restore does not re-parse bytes this process just wrote. */
+    if (ok)
+        __atomic_add_fetch(&s->tool_map_offset,
+                           sizeof(lens) + (uint64_t)id_len + (uint64_t)dsml_len,
+                           __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&s->tool_mu);
+}
+
+/* The side file is append-only, so only bytes past tool_map_offset need a
+ * re-read; a request that appends nothing pays one stat().  Lookups go through
+ * a rax built from the request's call ids instead of scanning the wanted list
+ * once per record. */
+static int tool_map_load_file(server *s, const stop_list *wanted) {
+    char path[4096];
+    if (!s || s->disable_exact_dsml_tool_replay ||
+        !tool_map_path(s, path, sizeof(path)))
+        return 0;
+    struct stat st;
+    if (stat(path, &st) != 0) return 0;
+    const uint64_t size = (uint64_t)st.st_size;
+    const uint64_t offset = __atomic_load_n(&s->tool_map_offset, __ATOMIC_RELAXED);
+    if (size <= offset) {
+        /* Compacted or replaced: memory already holds what it holds. */
+        if (size < offset)
+            __atomic_store_n(&s->tool_map_offset, size, __ATOMIC_RELAXED);
+        return 0;
+    }
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return 0;
+    if (fseeko(fp, (off_t)offset, SEEK_SET) != 0) {
+        fclose(fp);
+        return 0;
+    }
+    rax *wanted_rax = NULL;
+    if (wanted && wanted->len > 0) {
+        wanted_rax = raxNew();
+        if (!wanted_rax) die("out of memory");
+        for (int i = 0; i < wanted->len; i++)
+            raxInsert(wanted_rax, (unsigned char *)wanted->v[i],
+                      strlen(wanted->v[i]), (void *)1, NULL);
+    }
+    int loaded = 0;
+    uint64_t pos = offset;
+    for (;;) {
+        uint8_t lens[8];
+        if (fread(lens, 1, sizeof(lens), fp) != sizeof(lens)) break;
+        uint32_t id_len = le_get32(lens);
+        uint32_t dsml_len = le_get32(lens + 4);
+        if (id_len == 0 || id_len > 256 || dsml_len == 0 ||
+            dsml_len > DS4_TOOL_MEMORY_MAX_BYTES) {
+            /* Torn tail: stop here and never re-read it. */
+            pos = size;
+            break;
+        }
+        char *id = xmalloc((size_t)id_len + 1);
+        char *dsml = xmalloc((size_t)dsml_len + 1);
+        bool ok = fread(id, 1, id_len, fp) == id_len &&
+                  fread(dsml, 1, dsml_len, fp) == dsml_len;
+        id[id_len] = '\0';
+        dsml[dsml_len] = '\0';
+        if (ok && (!wanted_rax ||
+                   raxFind(wanted_rax, (unsigned char *)id, id_len) != raxNotFound)) {
+            tool_memory_put_source(s, id, dsml, TOOL_MEMORY_DISK);
+            loaded++;
+        }
+        free(id);
+        free(dsml);
+        if (!ok) break;
+        pos += sizeof(lens) + (uint64_t)id_len + (uint64_t)dsml_len;
+    }
+    fclose(fp);
+    if (wanted_rax) raxFree(wanted_rax);
+    __atomic_store_n(&s->tool_map_offset, pos, __ATOMIC_RELAXED);
+    if (loaded > 0)
+        server_log(DS4_LOG_KVCACHE,
+                   "ds4-server: tool map side file loaded records=%d bytes=%llu offset=%llu",
+                   loaded, (unsigned long long)(pos - offset),
+                   (unsigned long long)pos);
+    return loaded;
+}
+
+/* Rewrite the side file from the live map once appends have grown it past the
+ * compaction threshold, dropping records pruned from memory. */
+static void tool_map_compact(server *s) {
+    char path[4096], tmp[4096 + 8];
+    if (!s || !tool_map_path(s, path, sizeof(path))) return;
+    /* Same lock as tool_map_append(): the rename must not race a record that
+     * is already in flight to the file it replaces. */
+    pthread_mutex_lock(&s->tool_mu);
+    struct stat st;
+    if (stat(path, &st) != 0 ||
+        (uint64_t)st.st_size <= (uint64_t)TOOL_MAP_COMPACT_BYTES) {
+        pthread_mutex_unlock(&s->tool_mu);
+        return;
+    }
+    int n = snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    if (n <= 0 || (size_t)n >= sizeof(tmp)) {
+        pthread_mutex_unlock(&s->tool_mu);
+        return;
+    }
+    FILE *fp = fopen(tmp, "wb");
+    if (!fp) {
+        pthread_mutex_unlock(&s->tool_mu);
+        return;
+    }
+    bool ok = true;
+    uint64_t written = 0;
+    for (tool_memory_entry *e = s->tool_mem.tail; e && ok; e = e->prev) {
+        if (!e->id || !e->block || e->block->len == 0) continue;
+        size_t id_len = strlen(e->id);
+        size_t dsml_len = e->block->len;
+        if (id_len == 0 || id_len > 256 || dsml_len > DS4_TOOL_MEMORY_MAX_BYTES)
+            continue;
+        uint8_t lens[8];
+        le_put32(lens, (uint32_t)id_len);
+        le_put32(lens + 4, (uint32_t)dsml_len);
+        ok = fwrite(lens, 1, sizeof(lens), fp) == sizeof(lens) &&
+             fwrite(e->id, 1, id_len, fp) == id_len &&
+             fwrite(e->block->dsml, 1, dsml_len, fp) == dsml_len;
+        if (ok) written += sizeof(lens) + (uint64_t)id_len + (uint64_t)dsml_len;
+    }
+    if (fclose(fp) != 0) ok = false;
+    if (!ok || rename(tmp, path) != 0) {
+        unlink(tmp);
+        pthread_mutex_unlock(&s->tool_mu);
+        return;
+    }
+    __atomic_store_n(&s->tool_map_offset, written, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&s->tool_mu);
+}
+
 #ifdef DS4_SERVER_TEST
 static void kv_fill_header(uint8_t h[KV_CACHE_FIXED_HEADER], uint8_t quant_bits,
                            uint8_t reason, uint8_t ext_flags,
@@ -11187,9 +11369,22 @@ static void kv_cache_restore_tool_memory_for_messages(server *s, const chat_msgs
     stop_list wanted = {0};
     collect_tool_call_ids(msgs, &wanted);
     if (wanted.len == 0) return;
-    /* Tool replay payloads are stored next to KV checkpoints; keep them model
-     * scoped too, since token positions and graph state are not portable across
-     * Flash/Pro shapes even when the rendered chat text is identical. */
+    /* Tool replay payloads are model scoped: token positions and graph state are
+     * not portable across Flash/Pro shapes even when the rendered chat text is
+     * identical.  The side file is authoritative and survives checkpoint
+     * eviction; only ids it does not know need the checkpoint scan. */
+    tool_map_load_file(s, &wanted);
+    bool complete = true;
+    for (int i = 0; i < wanted.len; i++) {
+        if (!tool_memory_has_id(s, wanted.v[i])) {
+            complete = false;
+            break;
+        }
+    }
+    if (complete) {
+        id_list_free(&wanted);
+        return;
+    }
     uint8_t model_id = s->engine ? (uint8_t)ds4_engine_model_id(s->engine) : 0;
 
     DIR *d = opendir(s->kv.dir);
@@ -11220,6 +11415,7 @@ static void kv_cache_restore_tool_memory_for_messages(server *s, const chat_msgs
         fclose(fp);
     }
     closedir(d);
+    tool_map_compact(s);
     id_list_free(&wanted);
 }
 
@@ -22165,6 +22361,145 @@ static void test_session_common_prefix_boundaries(void) {
     ds4_session_free_test_checkpoint(s);
 }
 
+/* The side file must carry exact DSML replay across checkpoint eviction: a
+ * 700 MiB checkpoint can be evicted for disk space, the tool map cannot. */
+static void test_tool_map_side_file_survives_checkpoint_eviction(void) {
+    char tmpl[] = "/tmp/ds4-tool-map-side.XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    TEST_ASSERT(dir != NULL);
+    if (!dir) return;
+
+    const char *dsml =
+        "\n\n<｜​DSML｜tool_calls>\n"
+        "<｜​DSML｜invoke name=\"bash\">\n"
+        "<｜​DSML｜parameter name=\"command\" string=\"true\">echo side</｜​DSML｜parameter>\n"
+        "</｜​DSML｜invoke>\n"
+        "</｜​DSML｜tool_calls>";
+
+    server src = {0};
+    pthread_mutex_init(&src.tool_mu, NULL);
+    src.kv.enabled = true;
+    src.kv.dir = xstrdup(dir);
+    tool_map_append(&src, "call_side", dsml);
+    tool_memory_free(&src.tool_mem);
+    pthread_mutex_destroy(&src.tool_mu);
+    free(src.kv.dir);
+
+    /* No .kv checkpoint exists in dir: the side file is the only source. */
+    server dst = {0};
+    pthread_mutex_init(&dst.tool_mu, NULL);
+    dst.kv.enabled = true;
+    dst.kv.dir = xstrdup(dir);
+
+    chat_msgs msgs = {0};
+    chat_msg a = {0};
+    a.role = xstrdup("assistant");
+    tool_call tc = {0};
+    tc.id = xstrdup("call_side");
+    tc.name = xstrdup("bash");
+    tc.arguments = xstrdup("{\"command\":\"echo canonical\"}");
+    tool_calls_push(&a.calls, tc);
+    chat_msgs_push(&msgs, a);
+
+    kv_cache_restore_tool_memory_for_messages(&dst, &msgs);
+    tool_replay_stats stats = {0};
+    tool_memory_attach_to_messages(&dst, &msgs, &stats);
+    TEST_ASSERT(msgs.v[0].calls.raw_tool_text != NULL);
+    TEST_ASSERT(strstr(msgs.v[0].calls.raw_tool_text, "echo side") != NULL);
+    TEST_ASSERT(strstr(msgs.v[0].calls.raw_tool_text, "echo canonical") == NULL);
+    TEST_ASSERT(stats.disk == 1);
+    TEST_ASSERT(stats.canonical == 0);
+    TEST_ASSERT(stats.missing_ids == 0);
+
+    chat_msgs_free(&msgs);
+    tool_memory_free(&dst.tool_mem);
+    pthread_mutex_destroy(&dst.tool_mu);
+    free(dst.kv.dir);
+    char *path = path_join(dir, "toolmap-0.bin");
+    unlink(path);
+    free(path);
+    rmdir(dir);
+}
+
+/* Compaction must rewrite the file to exactly the live map and leave the
+ * incremental read cursor at the new end; a stale cursor would either re-parse
+ * or skip records on the next restore. */
+static void test_tool_map_compact_rewrites_live_entries(void) {
+    char tmpl[] = "/tmp/ds4-tool-map-compact.XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    TEST_ASSERT(dir != NULL);
+    if (!dir) return;
+
+    const char *dsml =
+        "\n\n<｜​DSML｜tool_calls>\n"
+        "<｜​DSML｜invoke name=\"bash\">\n"
+        "<｜​DSML｜parameter name=\"command\" string=\"true\">echo compact</｜​DSML｜parameter>\n"
+        "</｜​DSML｜invoke>\n"
+        "</｜​DSML｜tool_calls>";
+
+    server src = {0};
+    pthread_mutex_init(&src.tool_mu, NULL);
+    src.kv.enabled = true;
+    src.kv.dir = xstrdup(dir);
+    /* Compaction writes the in-memory map, so seed both the map and the file
+     * the way tool_memory_remember() does. */
+    tool_memory_put(&src, "call_a", dsml);
+    tool_map_append(&src, "call_a", dsml);
+    tool_memory_put(&src, "call_b", dsml);
+    tool_map_append(&src, "call_b", dsml);
+
+    char path[4096];
+    TEST_ASSERT(tool_map_path(&src, path, sizeof(path)));
+    /* Grow past the threshold without writing 576 MiB: ftruncate makes the
+     * tail sparse, and compaction only looks at st_size. */
+    FILE *fp = fopen(path, "r+b");
+    TEST_ASSERT(fp != NULL);
+    TEST_ASSERT(ftruncate(fileno(fp), (off_t)TOOL_MAP_COMPACT_BYTES + 1) == 0);
+    fclose(fp);
+
+    tool_map_compact(&src);
+
+    struct stat st;
+    TEST_ASSERT(stat(path, &st) == 0);
+    TEST_ASSERT((uint64_t)st.st_size < (uint64_t)TOOL_MAP_COMPACT_BYTES);
+    TEST_ASSERT((uint64_t)st.st_size == src.tool_map_offset);
+
+    /* The compacted file must reload both records from offset 0. */
+    server dst = {0};
+    pthread_mutex_init(&dst.tool_mu, NULL);
+    dst.kv.enabled = true;
+    dst.kv.dir = xstrdup(dir);
+    chat_msgs msgs = {0};
+    chat_msg a = {0};
+    a.role = xstrdup("assistant");
+    for (int i = 0; i < 2; i++) {
+        tool_call tc = {0};
+        tc.id = xstrdup(i == 0 ? "call_a" : "call_b");
+        tc.name = xstrdup("bash");
+        tc.arguments = xstrdup("{}");
+        tool_calls_push(&a.calls, tc);
+    }
+    chat_msgs_push(&msgs, a);
+    kv_cache_restore_tool_memory_for_messages(&dst, &msgs);
+    tool_replay_stats stats = {0};
+    tool_memory_attach_to_messages(&dst, &msgs, &stats);
+    /* One assistant message carrying both calls resolves to a single block. */
+    TEST_ASSERT(stats.disk == 1);
+    TEST_ASSERT(stats.missing_ids == 0);
+    TEST_ASSERT(msgs.v[0].calls.raw_tool_text != NULL);
+    TEST_ASSERT(strstr(msgs.v[0].calls.raw_tool_text, "echo compact") != NULL);
+
+    chat_msgs_free(&msgs);
+    tool_memory_free(&src.tool_mem);
+    tool_memory_free(&dst.tool_mem);
+    pthread_mutex_destroy(&src.tool_mu);
+    pthread_mutex_destroy(&dst.tool_mu);
+    free(src.kv.dir);
+    free(dst.kv.dir);
+    unlink(path);
+    rmdir(dir);
+}
+
 static void test_kv_tool_map_restores_before_prompt_render(void) {
     char tmpl[] = "/tmp/ds4-kv-tool-map-test.XXXXXX";
     char *dir = mkdtemp(tmpl);
@@ -23342,6 +23677,8 @@ static void ds4_server_unit_tests_run(void) {
     test_kv_tool_map_filters_by_dsml_text();
     test_vision_marker_prefix_match();
     test_session_common_prefix_boundaries();
+    test_tool_map_side_file_survives_checkpoint_eviction();
+    test_tool_map_compact_rewrites_live_entries();
     test_kv_tool_map_restores_before_prompt_render();
     test_thinking_checkpoint_canonical_matches_future_prompt();
     test_thinking_canonical_empty_content();
