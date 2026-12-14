@@ -80694,9 +80694,24 @@ ds4_session_rewrite_result ds4_session_rewrite_from_common(
 int ds4_session_common_prefix(ds4_session *s, const ds4_tokens *prompt) {
     if (!s->checkpoint_valid) return 0;
     int n = s->checkpoint.len < prompt->len ? s->checkpoint.len : prompt->len;
-    int i = 0;
-    while (i < n && s->checkpoint.v[i] == prompt->v[i]) i++;
-    return i;
+    if (n <= 0) return 0;
+    const int *a = s->checkpoint.v;
+    const int *b = prompt->v;
+    const size_t span = (size_t)n * sizeof(int);
+    /* A continuing conversation re-sends the whole prefix, so the all-match
+     * case dominates and a single vectorized compare beats a scalar loop by
+     * ~2x.  Only a real divergence pays for the binary search that locates
+     * the split point, and that case ends in a full prefill anyway. */
+    if (memcmp(a, b, span) == 0) return n;
+    int lo = 0, hi = n; /* a[0..lo) is known equal */
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (memcmp(a + lo, b + lo, (size_t)(mid - lo + 1) * sizeof(int)) == 0)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
 }
 
 int ds4_session_argmax(ds4_session *s) {

@@ -22023,6 +22023,36 @@ static void test_kv_tool_map_filters_by_dsml_text(void) {
     pthread_mutex_destroy(&dst.tool_mu);
 }
 
+/* The vectorized fast path returns n on a full match; the binary search must
+ * still report the exact split point for every divergence position. */
+static void test_session_common_prefix_boundaries(void) {
+    const int ckpt[5] = {11, 22, 33, 44, 55};
+    ds4_session *s = ds4_session_new_test_checkpoint(ckpt, 5);
+    TEST_ASSERT(s != NULL);
+    int buf[5];
+    ds4_tokens p = {0};
+    p.v = buf;
+
+    memcpy(buf, ckpt, sizeof(buf));
+    p.len = 5;
+    TEST_ASSERT(ds4_session_common_prefix(s, &p) == 5);
+
+    p.len = 3;
+    TEST_ASSERT(ds4_session_common_prefix(s, &p) == 3);
+
+    p.len = 0;
+    TEST_ASSERT(ds4_session_common_prefix(s, &p) == 0);
+
+    for (int split = 0; split < 5; split++) {
+        memcpy(buf, ckpt, sizeof(buf));
+        buf[split] = 999;
+        p.len = 5;
+        TEST_ASSERT(ds4_session_common_prefix(s, &p) == split);
+    }
+
+    ds4_session_free_test_checkpoint(s);
+}
+
 static void test_kv_tool_map_restores_before_prompt_render(void) {
     char tmpl[] = "/tmp/ds4-kv-tool-map-test.XXXXXX";
     char *dir = mkdtemp(tmpl);
@@ -23198,6 +23228,7 @@ static void ds4_server_unit_tests_run(void) {
     test_tool_body_escape_round_trip();
     test_tool_memory_max_ids_prunes_oldest();
     test_kv_tool_map_filters_by_dsml_text();
+    test_session_common_prefix_boundaries();
     test_kv_tool_map_restores_before_prompt_render();
     test_thinking_checkpoint_canonical_matches_future_prompt();
     test_thinking_canonical_empty_content();
