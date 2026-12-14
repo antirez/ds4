@@ -62046,9 +62046,16 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
         } \
     } while (0)
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
-    const bool capture_recurrent = T == 1 && DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B &&
-        !inputs_staged && !g->mtp_R && !g->ssd_streaming && !g->dump_prompt_rows && !g->steer_dirs &&
-        !g->snap_after_first && !g->snap_after_second && !timing && ds4_gpu_decode_graphs_supported();
+    /* Recurrent layers replay as CUDA graphs for single-token decode and for
+     * the 2-row MTP verify (with or without its row-0 snapshot).  Replay runs
+     * the captured kernels unchanged, so outputs stay bit-identical; the key
+     * below separates the row count and snapshot so each shape has its graph. */
+    const bool mtp_verify_shape = T == 2 && g->mtp_R && !g->snap_after_second;
+    const bool capture_recurrent = (T == 1 ? !g->snap_after_first : mtp_verify_shape) &&
+        DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B &&
+        !inputs_staged && !g->ssd_streaming && !g->dump_prompt_rows && !g->steer_dirs &&
+        !g->snap_after_second && !timing && ds4_gpu_decode_graphs_supported();
+    const uint32_t replay_variant = DS4_VARIANT_QWEN4_35B | (T << 8) | (g->snap_after_first ? 1u << 16 : 0u);
 #endif
     for (uint32_t il = 0; il < n_trunk && ok; il++) {
         const ds4_layer_weights *l = &w->layer[il];
@@ -62077,8 +62084,13 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
         int replay_state = -1;
         if (ok && capture_recurrent && ds4_qwen4_layer_is_linear(il) &&
             l->hc_ffn_inject->type == DS4_TENSOR_BF16) {
-            replay_key = (ds4_decode_graph_key){ .il = il, .island = 0, .variant = DS4_VARIANT_QWEN4_35B,
-                .cur_hc = g, .after_attn_hc = g->R, .after_ffn_hc = g->inj, .attn_norm = g->layer_lin_state[il] };
+            /* Rejection restores swap the recurrent state/history pairs between
+             * the live, snapshot and second-snapshot slots, so with a 3-row
+             * verify in use the snapshot slot is not implied by the live one:
+             * a snapshotting verify keys on both. */
+            replay_key = (ds4_decode_graph_key){ .il = il, .island = 0, .variant = replay_variant,
+                .cur_hc = g->snap_after_first ? (void *)g->snap_lin_state[il] : (void *)g,
+                .after_attn_hc = g->R, .after_ffn_hc = g->inj, .attn_norm = g->layer_lin_state[il] };
             replay_state = ds4_gpu_decode_graph_begin(&replay_key);
             if (replay_state == 1) goto qwen_layer_done;
         }
