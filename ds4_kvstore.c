@@ -656,16 +656,27 @@ void ds4_kvstore_close(ds4_kvstore *kc) {
     memset(kc, 0, sizeof(*kc));
 }
 
+/* A token is at most a few dozen bytes; the heap branch only exists for a
+ * pathological vocab entry and keeps the hot loop allocation-free. */
+static void kv_render_token(ds4_engine *engine, int token, kv_buf *b) {
+    char stack[256];
+    size_t need = ds4_token_text_fill(engine, token, stack, sizeof(stack));
+    if (need <= sizeof(stack)) {
+        kv_buf_append(b, stack, need);
+        return;
+    }
+    char *heap = kv_xmalloc(need);
+    ds4_token_text_fill(engine, token, heap, need);
+    kv_buf_append(b, heap, need);
+    free(heap);
+}
+
 char *ds4_kvstore_render_tokens_text(ds4_engine *engine,
                                      const ds4_tokens *tokens,
                                      size_t *out_len) {
     kv_buf b = {0};
-    for (int i = 0; i < tokens->len; i++) {
-        size_t len = 0;
-        char *piece = ds4_token_text(engine, tokens->v[i], &len);
-        kv_buf_append(&b, piece, len);
-        free(piece);
-    }
+    for (int i = 0; i < tokens->len; i++)
+        kv_render_token(engine, tokens->v[i], &b);
     if (out_len) *out_len = b.len;
     return kv_buf_take(&b);
 }

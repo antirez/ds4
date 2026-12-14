@@ -46571,6 +46571,33 @@ char *ds4_token_text(ds4_engine *e, int token, size_t *len) {
     return out;
 }
 
+/* Allocation-free variant of ds4_token_text() for callers that render whole
+ * token vectors: writing into a caller buffer keeps a 170k-token checkpoint
+ * refresh from doing 170k malloc/free pairs.  Returns the full byte length even
+ * when it exceeds cap, so callers can detect truncation. */
+size_t ds4_token_text_fill(ds4_engine *e, int token, char *out, size_t cap) {
+    if (!e || !out) return 0;
+    ds4_vocab *vocab = &e->vocab;
+    if (token < 0 || token >= vocab->n_vocab) return 0;
+    ds4_str s = vocab->token[token];
+    if (vocab_token_is_literal_special(s)) {
+        size_t n = s.len < cap ? (size_t)s.len : cap;
+        memcpy(out, s.ptr, n);
+        return (size_t)s.len;
+    }
+    size_t n = 0;
+    uint64_t pos = 0;
+    while (pos < s.len) {
+        uint32_t cp = utf8_decode_one(s.ptr, s.len, &pos);
+        int b = gpt2_codepoint_to_byte(cp);
+        if (b >= 0) {
+            if (n < cap) out[n] = (char)b;
+            n++;
+        }
+    }
+    return n;
+}
+
 static bool vocab_token_is_generation_stop(const ds4_vocab *vocab, int token) {
     if (!vocab || token < 0) return false;
     if (token == vocab->eos_id) return true;
