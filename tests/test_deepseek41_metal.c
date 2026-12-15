@@ -1351,10 +1351,16 @@ static int check_embedding(void) {
 
 static int check_index_projection(void) {
     enum { MAX_ROWS = 4096 };
-    const uint32_t widths[] = {1280, 5120, 5120, 512}, outputs[] = {4096, 32, 512, 128};
-    const uint32_t counts[] = {1, 31, 32, 33, 64, 65, 513, 2048, MAX_ROWS};
-    for (uint32_t shape = 0; shape < 4; shape++) {
-        const uint32_t width = widths[shape], output = outputs[shape];
+    const struct { uint32_t width, output, max_rows; } shapes[] = {
+        {1280, 4096, MAX_ROWS}, {5120, 32, MAX_ROWS}, {5120, 512, MAX_ROWS}, {512, 128, MAX_ROWS},
+#ifdef DS4_ROCM_BUILD
+        {6144, 25600, 6},
+#endif
+    };
+    const uint32_t counts[] = {1, 2, 3, 4, 5, 6, 31, 32, 33, 64, 65, 513, 2048, MAX_ROWS};
+    for (uint32_t shape = 0; shape < sizeof(shapes) / sizeof(*shapes); shape++) {
+        const uint32_t width = shapes[shape].width, output = shapes[shape].output;
+        const uint32_t max_rows = shapes[shape].max_rows;
         const size_t weight_bytes = (size_t)width * output * sizeof(uint16_t);
         void *model = NULL;
         CHECK(posix_memalign(&model, getpagesize(), weight_bytes) == 0);
@@ -1365,15 +1371,17 @@ static int check_index_projection(void) {
                                     (value < 0 ? 0x8000u : 0));
         }
         CHECK(ds4_gpu_set_model_map(model, weight_bytes));
-        ds4_gpu_tensor *in = upload(NULL, (size_t)MAX_ROWS * width * sizeof(float));
-        ds4_gpu_tensor *out = upload(NULL, ((size_t)MAX_ROWS * output + 1) * sizeof(float));
-        ds4_gpu_tensor *ref = upload(NULL, (size_t)MAX_ROWS * output * sizeof(float));
+        ds4_gpu_tensor *in = upload(NULL, (size_t)max_rows * width * sizeof(float));
+        ds4_gpu_tensor *out = upload(NULL, ((size_t)max_rows * output + 1) * sizeof(float));
+        ds4_gpu_tensor *ref = upload(NULL, (size_t)max_rows * output * sizeof(float));
         CHECK(in && out && ref);
         float *x = ds4_gpu_tensor_contents(in), *y = ds4_gpu_tensor_contents(out);
         const float *expected = ds4_gpu_tensor_contents(ref);
-        for (size_t i = 0; i < (size_t)MAX_ROWS * width; i++) x[i] = bf16(random_value());
+        for (size_t i = 0; i < (size_t)max_rows * width; i++) x[i] = bf16(random_value());
+        if (width == 6144) { x[13] = 70000.0f; x[88] = 1.0001f; }
         for (size_t ci = 0; ci < sizeof(counts) / sizeof(*counts); ci++) {
             const uint32_t rows = counts[ci];
+            if (rows > max_rows) break;
             y[(size_t)rows * output] = 12345;
             CHECK(ds4_gpu_begin_commands());
             for (uint32_t t = 0; t < rows; t++) {
@@ -1413,9 +1421,9 @@ static int check_index_projection(void) {
         }
         CHECK(!ds4_gpu_dsv41_projection_rows(out, model, weight_bytes - 1, 0, width, output, 1, in));
 #ifdef DS4_ROCM_BUILD
-        CHECK(!ds4_gpu_dsv41_projection_rows(out, model, weight_bytes - 1, 0, width, output, 33, in));
+        CHECK(!ds4_gpu_dsv41_projection_rows(out, model, weight_bytes - 1, 0, width, output, max_rows, in));
 #endif
-        CHECK(!ds4_gpu_dsv41_projection_rows(out, model, weight_bytes, 0, width, output, MAX_ROWS + 1, in));
+        CHECK(!ds4_gpu_dsv41_projection_rows(out, model, weight_bytes, 0, width, output, max_rows + 1, in));
         ds4_gpu_tensor_free(ref); ds4_gpu_tensor_free(out); ds4_gpu_tensor_free(in);
         ds4_gpu_cleanup(); free(model);
         CHECK(ds4_gpu_init());

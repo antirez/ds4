@@ -57,3 +57,48 @@ static void v41_launch_f16_sharedx_token_reuse(
         <<<grid, waves * 32u, TT * SEG * sizeof(float)>>>(
             out, weight, input, in_dim, out_dim, rows);
 }
+
+/* The large Engram projection is bandwidth bound during verification.
+ * Let the whole draft share one read of the weights. Keep the unrounded
+ * F32 inputs, since Engram scales can exceed the range of F16. */
+template<unsigned ROWS, unsigned WAVES, unsigned SEG>
+__global__ static void v41_engram_reuse(float *out, const __half *w, const float *x) {
+    constexpr unsigned K = 6144, N = 25600;
+    static_assert(K % SEG == 0 && SEG % 256 == 0 && N % WAVES == 0, "partial Engram tile");
+    const unsigned tid = threadIdx.x, lane = tid & 31u;
+    const unsigned row = blockIdx.x * WAVES + (tid >> 5u);
+    __shared__ float tile[ROWS][SEG];
+    float acc[ROWS] = {};
+    for (unsigned base = 0; base < K; base += SEG) {
+        for (unsigned j = tid; j < ROWS * SEG; j += WAVES * 32u)
+            tile[j / SEG][j % SEG] = x[(j / SEG) * K + base + j % SEG];
+        __syncthreads();
+        /* Match the scalar path's eight consecutive FMAs per lane. */
+        for (unsigned group = 0; group < SEG; group += 256u) {
+#pragma unroll
+            for (unsigned t = 0; t < ROWS; t++) {
+#pragma unroll
+                for (unsigned i = 0; i < 8; i++) {
+                    const unsigned k = group + lane + i * 32u;
+                    acc[t] += __half2float(w[row * K + base + k]) * tile[t][k];
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (unsigned t = 0; t < ROWS; t++) {
+        const float total = warp_sum_f32(acc[t]);
+        if (!lane) out[t * N + row] = total;
+    }
+}
+
+static void v41_engram_projection(float *out, const __half *w, const float *x, uint32_t rows) {
+    switch (rows) {
+    case 2: v41_engram_reuse<2, 2,  768><<<12800,  64>>>(out, w, x); break;
+    case 3: v41_engram_reuse<3, 4, 1024><<< 6400, 128>>>(out, w, x); break;
+    case 4: v41_engram_reuse<4, 8, 1024><<< 3200, 256>>>(out, w, x); break;
+    case 5: v41_engram_reuse<5, 4, 1024><<< 6400, 128>>>(out, w, x); break;
+    case 6: v41_engram_reuse<6, 4,  512><<< 6400, 128>>>(out, w, x); break;
+    }
+}

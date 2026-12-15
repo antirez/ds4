@@ -853,14 +853,17 @@ extern "C" int ds4_gpu_dsv41_projection_rows(ds4_gpu_tensor *out, const void *mo
         !dsv41_has_floats(in, (uint64_t)width * rows) ||
         !dsv41_has_floats(out, (uint64_t)outputs * rows)) return 0;
 #ifdef __HIP_PLATFORM_AMD__
-    if (width == 5120u && (outputs == 32u || outputs == 512u) &&
-        rows >= 32u && ds4_rocm_is_gfx1151()) {
+    const bool index = width == 5120u && (outputs == 32u || outputs == 512u) && rows >= 32u;
+    const bool engram = width == 6144u && outputs == 25600u && rows >= 2u && rows <= 6u;
+    if ((index || engram) && ds4_rocm_is_gfx1151()) {
         const uint64_t bytes = (uint64_t)width * outputs * sizeof(__half);
         if (!cuda_model_range_fits(model_size, weight_offset, bytes)) return 0;
         const __half *w = (const __half *)cuda_model_range_ptr(
-            model_map, weight_offset, bytes, "V4.1 indexer/compressor");
+            model_map, weight_offset, bytes, "V4.1 batched F16 projection");
         if (!w) return 0;
-        if (outputs == 32u)
+        if (engram)
+            v41_engram_projection((float *)out->ptr, w, (const float *)in->ptr, rows);
+        else if (outputs == 32u)
             v41_launch_f16_sharedx_token_reuse<4, 512>(
                 (float *)out->ptr, w, (const float *)in->ptr, width, outputs, rows);
         else
