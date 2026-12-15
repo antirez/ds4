@@ -25,6 +25,8 @@ CHECKPOINTS = {
         ("DeepSeek V4.1 Flash", "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash"),
     "1bae0e1088993b9b82de08f59de5be5a34e42170":
         ("DeepSeek V4.1 Flash 1017", "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017"),
+    "8108c1f477ea07125394e8be834696f6f9b13cfe":
+        ("DeepSeek V4.1 Flash 1214", "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214"),
 }
 
 
