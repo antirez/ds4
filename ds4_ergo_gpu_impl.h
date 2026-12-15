@@ -18,6 +18,37 @@ static int ergo_project_tiled(float *out, const unsigned char *weight, const flo
 }
 #endif
 
+#if !defined(__OBJC__) && !defined(__HIPCC__)
+static int ergo_bf16_matmul_cuda(ds4_gpu_tensor *out, const void *weights, const ds4_gpu_tensor *x,
+                                 uint32_t in_dim, uint32_t out_dim, uint32_t n_rows,
+                                 uint32_t matvec_limit) {
+    if (n_rows <= matvec_limit)
+        return ds4_bf16_matmul_buffer(out, weights, x, in_dim, out_dim, n_rows, matvec_limit);
+    const uint64_t input_elements = (uint64_t)n_rows * in_dim;
+    const int logical_tier = ds4_tensor_device_idx(out);
+    __nv_bfloat16 *xb = (__nv_bfloat16 *)cuda_tmp_alloc_on(
+        logical_tier, input_elements * sizeof(__nv_bfloat16), "Ergo BF16 matmul activations");
+    if (!xb)
+        return 0;
+    glm53_f32_to_bf16_kernel<<<(unsigned)((input_elements + 255u) / 256u), 256, 0,
+                               cuda_decode_stream()>>>(xb, (const float *)x->ptr, input_elements);
+    if (!cuda_ok(cudaGetLastError(), "Ergo BF16 activation conversion launch"))
+        return 0;
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11000
+    const cublasComputeType_t compute_type = CUBLAS_COMPUTE_32F_PEDANTIC;
+#else
+    const cudaDataType_t compute_type = CUDA_R_32F;
+#endif
+    const cublasStatus_t status = cublasGemmEx(
+        cuda_cublas_for_tier(logical_tier), CUBLAS_OP_T, CUBLAS_OP_N, (int)out_dim, (int)n_rows, (int)in_dim,
+        &alpha, weights, CUDA_R_16BF, (int)in_dim, xb, CUDA_R_16BF, (int)in_dim, &beta, out->ptr,
+        CUDA_R_32F, (int)out_dim, compute_type, CUBLAS_GEMM_DEFAULT);
+    return cublas_ok(status, "Ergo BF16 matmul");
+}
+#endif
+
 int ds4_gpu_ergo_bind_device(int device) {
 #ifdef __OBJC__
     return device == 0;
@@ -28,10 +59,15 @@ int ds4_gpu_ergo_bind_device(int device) {
 
 int ds4_gpu_ergo_project(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight, const ds4_gpu_tensor *input,
                          uint32_t type, uint32_t width, uint32_t rows, uint32_t batch) {
-    if (!width || !rows || !batch || width > UINT32_MAX / 2 || (type != 30 && type != 16 && type != 10) ||
-        (type != 30 && width % 256))
+    if (!width || !rows || !batch || width > UINT32_MAX / 2 ||
+        (type != 30 && type != 8 && type != 12 && type != 16 && type != 10) ||
+        (type == 8 && width % 32) || ((type == 10 || type == 12 || type == 16) && width % 256))
         return 0;
-    uint32_t stride = type == 30 ? width * 2 : width / 256 * (type == 16 ? 66 : 84);
+    uint32_t stride = type == 30 ? width * 2
+                    : type == 8  ? (width / 32) * 34
+                    : type == 10 ? (width / 256) * 84
+                    : type == 12 ? (width / 256) * 144
+                                 : (width / 256) * 66;
     if (ds4_gpu_tensor_bytes(weight) < (uint64_t)stride * rows ||
         ds4_gpu_tensor_bytes(input) / sizeof(float) < (uint64_t)width * batch ||
         ds4_gpu_tensor_bytes(out) / sizeof(float) < (uint64_t)rows * batch)
@@ -68,11 +104,17 @@ int ds4_gpu_ergo_project(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight, cons
         float *y = (float *)out->ptr;
         const unsigned char *w = (const unsigned char *)weight->ptr;
         const float *x = (const float *)input->ptr;
-        return type == 16 ? ergo_project_tiled<16>(y, w, x, width, rows, batch)
+        return type == 8  ? ergo_project_tiled<8>(y, w, x, width, rows, batch)
+             : type == 12 ? ergo_project_tiled<12>(y, w, x, width, rows, batch)
+             : type == 16 ? ergo_project_tiled<16>(y, w, x, width, rows, batch)
                           : ergo_project_tiled<10>(y, w, x, width, rows, batch);
     }
     if (type == 30 && g_cublas_ready)
+#ifdef __HIPCC__
         return ds4_bf16_matmul_buffer(out, weight->ptr, input, width, rows, batch, rows >= 256 ? 3 : 8);
+#else
+        return ergo_bf16_matmul_cuda(out, weight->ptr, input, width, rows, batch, rows >= 256 ? 3 : 8);
+#endif
 #ifndef __HIPCC__
     if (type != 30 && batch >= 4) {
         unsigned quads = batch / 4;

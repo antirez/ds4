@@ -25,7 +25,24 @@
 template <unsigned STRIDE>
 ERGO_INLINE void ergo_unpack_eight(ERGO_SHARED float *dst, ERGO_DEVICE const unsigned char *block,
                                    unsigned type, unsigned lane) {
-    if (type == 16) {
+    if (type == 8) {
+        float d = ERGO_HALF(*(ERGO_DEVICE const unsigned short *)block);
+        unsigned off = 2 + (lane % 4) * 8;
+        for (unsigned j = 0; j < 8; j++)
+            dst[j * STRIDE] = d * (float)(signed char)block[off + j];
+    } else if (type == 12) {
+        unsigned j = lane / 4, l0 = (lane % 4) * 8;
+        unsigned qbase = 16 + (j >> 1) * 32 + l0;
+        unsigned shift = (j & 1) * 4;
+        ERGO_DEVICE const unsigned char *sc_ptr = block + 4;
+        unsigned sc = j < 4 ? (sc_ptr[j] & 63u) : ((sc_ptr[j + 4] & 0xFu) | ((sc_ptr[j - 4] >> 6) << 4));
+        unsigned mn =
+            j < 4 ? (sc_ptr[j + 4] & 63u) : ((unsigned)(sc_ptr[j + 4] >> 4) | ((unsigned)(sc_ptr[j] >> 6) << 4));
+        float scale = ERGO_HALF(*(ERGO_DEVICE const unsigned short *)block) * (float)sc;
+        float bias = ERGO_HALF(*(ERGO_DEVICE const unsigned short *)(block + 2)) * (float)mn;
+        for (unsigned m = 0; m < 8; m++)
+            dst[m * STRIDE] = scale * (float)((block[qbase + m] >> shift) & 15) - bias;
+    } else if (type == 16) {
         unsigned sub = lane / 4, entry = lane % 4;
         ERGO_DEVICE const unsigned short *q = (ERGO_DEVICE const unsigned short *)(block + 2 + 8 * sub);
         unsigned fields = q[2] | ((unsigned)q[3] << 16);
@@ -70,6 +87,30 @@ ERGO_INLINE void ergo_dot(ERGO_DEVICE float *out, ERGO_DEVICE const unsigned cha
         ERGO_DEVICE const unsigned short *w = (ERGO_DEVICE const unsigned short *)row;
         for (unsigned i = lane; i < width; i += 32)
             sum[0] += ERGO_FLOAT((unsigned)w[i] << 16) * x[i];
+    } else if (type == 8) {
+        for (unsigned base = 0; base < width; base += 32, row += 34) {
+            float d = ERGO_HALF(*(ERGO_DEVICE const unsigned short *)row);
+            float v = d * (float)(signed char)row[2 + lane];
+            for (unsigned t = 0; t < T; t++)
+                sum[t] += v * x[(size_t)t * width + base + lane];
+        }
+    } else if (type == 12) {
+        unsigned j = lane / 4, l0 = (lane % 4) * 8;
+        unsigned qbase = 16 + (j >> 1) * 32 + l0, shift = (j & 1) * 4;
+        for (unsigned base = 0; base < width; base += 256, row += 144) {
+            ERGO_DEVICE const unsigned char *sc_ptr = row + 4;
+            unsigned sc =
+                j < 4 ? (sc_ptr[j] & 63u) : ((sc_ptr[j + 4] & 0xFu) | ((sc_ptr[j - 4] >> 6) << 4));
+            unsigned mn =
+                j < 4 ? (sc_ptr[j + 4] & 63u) : ((unsigned)(sc_ptr[j + 4] >> 4) | ((unsigned)(sc_ptr[j] >> 6) << 4));
+            float scale = ERGO_HALF(*(ERGO_DEVICE const unsigned short *)row) * (float)sc;
+            float minval = ERGO_HALF(*(ERGO_DEVICE const unsigned short *)(row + 2)) * (float)mn;
+            for (unsigned k = 0; k < 8; k++) {
+                float v = scale * (float)((row[qbase + k] >> shift) & 15) - minval;
+                for (unsigned t = 0; t < T; t++)
+                    sum[t] += v * x[(size_t)t * width + base + lane * 8 + k];
+            }
+        }
     } else if (type == 16) {
         unsigned sub = lane / 4, entry = lane % 4;
         for (unsigned base = 0; base < width; base += 256, row += 66) {
@@ -153,15 +194,18 @@ template <unsigned TYPE, unsigned T>
 static __global__ void ergo_tiled_projection(float *out, const unsigned char *weights, const float *x,
                                              unsigned width, unsigned rows, unsigned batch) {
     constexpr unsigned R = 32, K = 32;
+    constexpr unsigned BLOCK_ELEMS = (TYPE == 8) ? 32 : 256;
+    constexpr unsigned BLOCK_BYTES = (TYPE == 8) ? 34 : (TYPE == 12) ? 144 : (TYPE == 16) ? 66 : 84;
     __shared__ float wtile[K * (R + 1)], xtile[T][K];
     float sum[T / 8][2] = {};
     unsigned tid = threadIdx.x, r = tid / 4, entry = tid % 4;
     unsigned row_base = blockIdx.x * R, token_base = blockIdx.y * T;
-    const unsigned stride = width / 256 * (TYPE == 16 ? 66 : 84);
+    const unsigned stride = (width / BLOCK_ELEMS) * BLOCK_BYTES;
     const unsigned char *row = weights + (size_t)(row_base + r) * stride;
     for (unsigned k = 0; k < width; k += K) {
-        const unsigned char *block = row + (k / 256) * (TYPE == 16 ? 66 : 84);
-        ergo_unpack_eight<R + 1>(wtile + entry * 8 * (R + 1) + r, block, TYPE, (k % 256) / 8 + entry);
+        const unsigned char *block = row + (k / BLOCK_ELEMS) * BLOCK_BYTES;
+        ergo_unpack_eight<R + 1>(wtile + entry * 8 * (R + 1) + r, block, TYPE,
+                                 (k % BLOCK_ELEMS) / 8 + entry);
         for (unsigned i = tid; i < T * K; i += 128) {
             unsigned t = token_base + i / K;
             xtile[i / K][i % K] = t < batch ? x[(size_t)t * width + k + i % K] : 0;
@@ -418,11 +462,12 @@ kernel void kernel_ergo_quant_mm(device float *out [[buffer(0)]], device const u
         if (acc.is_valid_element(i))
             acc[i] = 0;
     for (int k = 0; k < width; k += K) {
+        unsigned block_elems = p[0] == 8 ? 32 : 256;
+        unsigned block_size = p[0] == 8 ? 34 : p[0] == 12 ? 144 : p[0] == 16 ? 66 : 84;
         for (unsigned at = tid; at < M * K / 8; at += 128) {
-            unsigned r = at / (K / 8), col = k + (at % (K / 8)) * 8, lane = (col / 8) % 32;
+            unsigned r = at / (K / 8), col = k + (at % (K / 8)) * 8, lane = (col / 8) % (block_elems / 8);
             device const uchar *packed = weights + (size_t)(row + r) * stride;
-            unsigned block_size = p[0] == 16 ? 66 : 84;
-            ergo_unpack_eight<1>(tile + at * 8, packed + (col / 256) * block_size, p[0], lane);
+            ergo_unpack_eight<1>(tile + at * 8, packed + (col / block_elems) * block_size, p[0], lane);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         auto current = a.slice(k, 0);
