@@ -17,8 +17,6 @@ from glm53_quantize import (
     kv_f32, kv_string, kv_u32, qtype_nbytes,
 )
 
-SOURCE_REVISION = "df42c109f1defefcbfcedbe7d905718a12266e40"
-
 
 def source_shapes():
     shapes = {
@@ -114,7 +112,9 @@ def sidecar_metadata(hf_dir, revision):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hf", required=True, help="official V4.1 Flash snapshot")
-    parser.add_argument("--source-revision", default=SOURCE_REVISION)
+    # All three releases have the same tensor shapes and different weights.
+    parser.add_argument("--source-revision", required=True,
+                        help="Hugging Face commit of the snapshot used for the language GGUF")
     output = parser.add_mutually_exclusive_group(required=True)
     output.add_argument("--out", help="write this vision GGUF")
     output.add_argument("--validate", metavar="GGUF")
