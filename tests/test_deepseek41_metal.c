@@ -2440,6 +2440,85 @@ static int check_stream_layers(void) {
     return 1;
 }
 #elif defined(DS4_ROCM_BUILD)
+/* Exercise real Flash strides without a model file. Grid zero has eight
+ * copies of 8. With zero signs and subscales the decoded weight is exactly
+ * the block's FP16 scale. One nonzero activation per block makes the
+ * reference independent of the GPU input quantizer. */
+static int check_iq2_gate_up(void) {
+    if (!ds4_gpu_dspark_gfx1151_fast_path()) return 1;
+    enum { ROWS = 131, USED = 6, D = 5120, F = 2304, PAIRS = ROWS * USED };
+    const size_t expert = F * 1320, plane = 384 * expert, down = D * 756;
+    const size_t size = 2 * plane + 384 * down;
+    FILE *f = tmpfile();
+    CHECK(f && ftruncate(fileno(f), size) == 0);
+    uint8_t *map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fileno(f), 0);
+    CHECK(map != MAP_FAILED);
+    const int ids[] = {0, 3, 257, 383, 6, 9, 311, 377};
+    for (unsigned i = 0; i < sizeof(ids) / sizeof(*ids); i++) {
+        for (int p = 0; p < 2; p++) {
+            for (int j = 0; j < F; j++) {
+                const int code = ids[i] * 17 + j + p * 151;
+                uint16_t scale = 0x3c00 + (code % 16) * 64;
+                memcpy(map + p * plane + ids[i] * expert + j * 1320 + (code % 20) * 66, &scale, 2);
+            }
+        }
+    }
+    CHECK(msync(map, 2 * plane, MS_SYNC) == 0);
+    ds4_gpu_set_ssd_streaming(true);
+    CHECK(ds4_gpu_set_model_map(map, size) && ds4_gpu_set_model_fd_for_map(fileno(f), map));
+    const ds4_gpu_stream_expert_table t = {map, size, 0, 384, 0, plane, 2 * plane, expert, down};
+    CHECK(ds4_gpu_stream_expert_cache_advance_layer(&t, NULL));
+
+    float *in = calloc(ROWS * D, sizeof(float));
+    _Float16 *mid = malloc(PAIRS * F * sizeof(*mid));
+    int32_t sel[PAIRS];
+    float weight[PAIRS];
+    CHECK(in && mid);
+    for (int r = 0; r < ROWS; r++) {
+        for (int b = 0; b < 20; b++)
+            in[r * D + b * 256 + (r + 17 * b) % 256] = ((r + b * 3) % 31 - 15) / 16.0f;
+        /* Four experts have two full tiles and a tail. The others have
+         * 65 or 66 assignments, spread across nonconsecutive rows. */
+        for (int j = 0; j < USED; j++) {
+            sel[r * USED + j] = ids[j < 4 ? j : j + 2 * (r % 2)];
+            weight[r * USED + j] = (j + 1) / 32.0f;
+        }
+    }
+    ds4_gpu_tensor *v[] = {upload(in, ROWS * D * 4), upload(sel, sizeof(sel)), upload(weight, sizeof(weight)),
+        upload(NULL, ROWS * D * 4), upload(NULL, PAIRS * F * 4), upload(NULL, PAIRS * F * 4),
+        upload(NULL, PAIRS * F * 4), upload(NULL, PAIRS * D * 4)};
+    for (unsigned i = 0; i < sizeof(v) / sizeof(*v); i++) CHECK(v[i]);
+    bool half = false;
+    CHECK(ds4_gpu_routed_moe_batch_tensor(v[3], v[4], v[5], v[6], v[7], map, size,
+          0, plane, 2 * plane, 16, 10, expert, 1320, down, 756, D, F, D, v[1], v[2],
+          384, USED, 1.5f, v[0], 0, ROWS, &half, true));
+    /* Every expert in this pattern is hot. Its half-precision mid
+     * occupies the gate scratch until the down projection is done. */
+    CHECK(!half && ds4_gpu_tensor_read(v[4], 0, mid, PAIRS * F * sizeof(*mid)));
+    for (int i = 0; i < PAIRS; i++) {
+        const int r = i / USED;
+        for (int j = 0; j < F; j++) {
+            double dot[2];
+            for (int p = 0; p < 2; p++) {
+                const int code = sel[i] * 17 + j + p * 151, b = code % 20;
+                dot[p] = (1 + (code % 16) / 16.0) * (((r + b * 3) % 31 - 15) / 16.0);
+            }
+            const double gate = fmin(1.5, dot[0]), up = fmin(1.5, fmax(-1.5, dot[1]));
+            const double ref = gate / (1.0 + exp(-gate)) * up * weight[i];
+            CHECK(fabs((double)mid[i * F + j] - ref) < 0.00013);
+        }
+    }
+    for (unsigned i = 0; i < sizeof(v) / sizeof(*v); i++) ds4_gpu_tensor_free(v[i]);
+    free(mid);
+    free(in);
+    CHECK(ds4_gpu_stream_expert_cache_release_layer_cache());
+    ds4_gpu_set_ssd_streaming(false);
+    munmap(map, size);
+    fclose(f);
+    puts("V4.1 ROCm SSD IQ2 gate/up and weighted SwiGLU: PASS");
+    return 1;
+}
+
 static int check_stream_layers(void) {
     enum { EXPERTS = 384, STRIDE = 4096, PLANE = EXPERTS * STRIDE };
     const size_t size = 9 * PLANE;
@@ -2493,6 +2572,13 @@ static int check_stream_layers(void) {
 #endif
 
 int main(int argc, char **argv) {
+#ifdef DS4_ROCM_BUILD
+    if (argc == 2 && !strcmp(argv[1], "--iq2-gate-up")) {
+        const int ok = ds4_gpu_init() && check_iq2_gate_up();
+        ds4_gpu_cleanup();
+        return ok ? 0 : 1;
+    }
+#endif
 #if defined(__APPLE__) || defined(DS4_ROCM_BUILD)
     if (argc == 2 && !strcmp(argv[1], "--stream-layers")) {
         const int ok = ds4_gpu_init() && check_stream_layers();
