@@ -2529,7 +2529,7 @@ static int check_iq2_gate_up(void) {
 
 static int check_stream_layers(void) {
     enum { EXPERTS = 384, STRIDE = 4096, PLANE = EXPERTS * STRIDE };
-    const size_t size = 9 * PLANE;
+    const size_t size = 12 * PLANE;
     FILE *f = tmpfile();
     CHECK(f && ftruncate(fileno(f), size) == 0);
     void *map = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fileno(f), 0);
@@ -2537,8 +2537,8 @@ static int check_stream_layers(void) {
     ds4_gpu_set_ssd_streaming(true);
     ds4_gpu_set_streaming_expert_cache_budget(192);
     CHECK(ds4_gpu_set_model_map(map, size) && ds4_gpu_set_model_fd_for_map(fileno(f), map));
-    ds4_gpu_stream_expert_table t[3];
-    for (unsigned i = 0; i < 3; i++) {
+    ds4_gpu_stream_expert_table t[4];
+    for (unsigned i = 0; i < 4; i++) {
         const size_t off = 3 * i * PLANE;
         t[i] = (ds4_gpu_stream_expert_table){
             .model_map = map, .model_size = size, .layer = i, .n_total_expert = EXPERTS,
@@ -2567,9 +2567,30 @@ static int check_stream_layers(void) {
     CHECK(!ds4_gpu_stream_expert_cache_advance_layer(t, NULL));
     CHECK(ds4_gpu_stream_expert_cache_release_layer_cache());
     /* An async short read must fail at the point of consumption. */
-    CHECK(ftruncate(fileno(f), size - 1) == 0);
+    CHECK(ftruncate(fileno(f), 9 * PLANE - 1) == 0);
     CHECK(ds4_gpu_stream_expert_cache_advance_layer(t + 1, t + 2));
     CHECK(!ds4_gpu_stream_expert_cache_advance_layer(t + 2, NULL));
+    CHECK(ds4_gpu_stream_expert_cache_release_layer_cache());
+    /* Just three slots. Layer 2's last expert is oldest, but its file
+     * bytes vanish before the sweep. No old entries are available in
+     * layers 0 and 1, so a layer 3 entry must make way first. */
+    ds4_gpu_stream_expert_cache_release_resident();
+    ds4_gpu_set_streaming_expert_cache_budget(3);
+    CHECK(ftruncate(fileno(f), size) == 0);
+    CHECK(ds4_gpu_stream_expert_cache_seed_experts(t + 2, ids + 3, NULL, 1));
+    CHECK(ds4_gpu_stream_expert_cache_seed_experts(t + 3, ids, NULL, 2));
+    CHECK(ds4_gpu_stream_expert_cache_current_count() == 3);
+    CHECK(ftruncate(fileno(f), 9 * PLANE - STRIDE) == 0);
+    CHECK(ds4_gpu_stream_expert_cache_advance_layer(t, t + 1));
+    CHECK(ds4_gpu_stream_expert_cache_seed_experts(t, ids + 3, NULL, 1));
+    CHECK(ds4_gpu_stream_expert_cache_advance_layer(t + 1, t + 2));
+    /* Under pressure, keep the fresh layer 0 seed ahead of the old
+     * layer 3 entry. The final sweep needs this seed to succeed. */
+    CHECK(ds4_gpu_stream_expert_cache_seed_experts(t + 1, ids, NULL, 2));
+    CHECK(ds4_gpu_stream_expert_cache_advance_layer(t + 2, NULL));
+    CHECK(ds4_gpu_stream_expert_cache_release_layer_cache());
+    CHECK(ftruncate(fileno(f), 3 * PLANE - STRIDE) == 0);
+    CHECK(ds4_gpu_stream_expert_cache_advance_layer(t, NULL));
     CHECK(ds4_gpu_stream_expert_cache_release_layer_cache());
     ds4_gpu_set_ssd_streaming(false);
     munmap(map, size);

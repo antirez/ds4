@@ -307,6 +307,8 @@ static std::unordered_map<cuda_stream_resident_key,
                           cuda_stream_resident_key_hash> g_stream_resident_index;
 static uint64_t g_stream_resident_bytes;
 static uint64_t g_stream_resident_clock;
+/* The last cache touch before the current V4.1 layer sweep. */
+static uint64_t g_stream_sweep_clock;
 static std::vector<cuda_stream_expert_slab> g_stream_expert_slabs;
 static std::vector<char *> g_stream_expert_free_slots;
 static uint64_t g_stream_expert_slot_bytes;
@@ -316,7 +318,6 @@ static cuda_stream_cache_layer_stats
     g_stream_cache_layer_stats[DS4_ROCM_STREAM_CACHE_LAYER_STATS_MAX];
 static int g_stream_cache_stats_enabled = -1;
 static int g_stream_cache_layer_stats_enabled = -1;
-static int g_stream_evict_past_layers_first_enabled = -1;
 static int32_t g_routed_moe_selected_override[DS4_ROCM_N_EXPERT_USED];
 static uint32_t g_routed_moe_selected_override_n;
 static cudaEvent_t g_stream_selected_reuse_event;
@@ -415,13 +416,9 @@ static int cuda_stream_cache_stats_on(void) {
     return g_stream_cache_stats_enabled;
 }
 
-static int cuda_stream_evict_past_layers_first(void) {
-    if (g_stream_evict_past_layers_first_enabled < 0) {
-        const char *env = getenv("DS4_ROCM_STREAM_EVICT_PAST_LAYERS_FIRST");
-        g_stream_evict_past_layers_first_enabled =
-            (env != NULL && env[0] != '\0' && strcmp(env, "0") != 0) ? 1 : 0;
-    }
-    return g_stream_evict_past_layers_first_enabled;
+static bool cuda_stream_evict_past_layers_first(void) {
+    const char *env = getenv("DS4_ROCM_STREAM_EVICT_PAST_LAYERS_FIRST");
+    return env && *env ? strcmp(env, "0") != 0 : g_stream_sweep_clock != 0;
 }
 
 static void cuda_stream_cache_stats_note_resident(void) {
@@ -673,7 +670,7 @@ static void cuda_stream_resident_cache_release(void) {
     g_stream_resident_experts.clear();
     g_stream_resident_index.clear();
     g_stream_resident_bytes = 0;
-    g_stream_resident_clock = 0;
+    g_stream_resident_clock = g_stream_sweep_clock = 0;
     for (cuda_stream_expert_slab &slab : g_stream_expert_slabs) {
         if (slab.base) (void)cudaFree(slab.base);
     }
@@ -687,6 +684,7 @@ static int cuda_stream_layer_finish(void);
 
 static int cuda_stream_layer_expert_cache_release(void) {
     /* A canceled sweep can still have workers uploading into the other slot. */
+    g_stream_sweep_clock = 0;
     int ok = cuda_stream_layer_finish();
     bool any_active = false;
     for (uint32_t i = 0; i < 2u; i++) {
@@ -1502,17 +1500,21 @@ static int cuda_stream_resident_evict_one(
     size_t victim = (size_t)-1;
     uint64_t oldest = UINT64_MAX;
     if (cuda_stream_evict_past_layers_first()) {
+        /* L+1's hits are already copied. Recycle old entries through
+         * that layer first. If the cache filled below its target, taking
+         * the oldest future entry can cause a miss at every layer. Take
+         * from the far end of the sweep instead. Fresh seeds stay on the
+         * normal LRU below, as does decode. */
+        const uint32_t through = g_stream_sweep_clock ? layer + 1u : layer;
+        uint32_t best = 0;
         for (size_t i = 0; i < g_stream_resident_experts.size(); i++) {
-            const cuda_stream_resident_expert &e =
-                g_stream_resident_experts[i];
-            if (e.layer > layer ||
-                cuda_stream_selected_is_current(e,
-                                                layer,
-                                                selected_ids,
-                                                n_selected)) {
+            const cuda_stream_resident_expert &e = g_stream_resident_experts[i];
+            if (cuda_stream_selected_is_current(e, layer, selected_ids, n_selected)) continue;
+            if (g_stream_sweep_clock ? e.last_used > g_stream_sweep_clock : e.layer > through)
                 continue;
-            }
-            if (e.last_used < oldest) {
+            const uint32_t rank = e.layer <= through ? UINT32_MAX : e.layer;
+            if (rank > best || (rank == best && e.last_used < oldest)) {
+                best = rank;
                 oldest = e.last_used;
                 victim = i;
             }
