@@ -2930,13 +2930,24 @@ static void model_unmap_engram(ds4_model *m) {
     }
     if (!tables[0] || !tables[1]) ds4_die("V4.1 GGUF is missing Engram tables");
     const uint64_t start = tables[0]->abs_offset;
-    const long page = sysconf(_SC_PAGESIZE);
-    if (page <= 0 || start % (uint64_t)page || resident_end > start ||
+    if (resident_end > start ||
         tables[1]->abs_offset < start + tables[0]->bytes)
-        ds4_die("V4.1 Engram tables must follow the page-aligned main weights");
-    if (munmap((void *)(m->map + start), (size_t)(m->size - start)) != 0)
+        ds4_die("V4.1 Engram tables must follow the main weights");
+    /* Cut the mapping at the page-aligned end of the resident tensors, not
+     * at the Engram start: a repacked file may leave a never-referenced gap
+     * before the tables, and Metal wraps all of [0, size) as model views.
+     * If the resident tail and Engram start share a host page (16 KiB
+     * tensor alignment on a 64 KiB page kernel), keep that page mapped and
+     * exclude Engram from m->size at its exact start. */
+    const long page_l = sysconf(_SC_PAGESIZE);
+    if (page_l <= 0) ds4_die("unknown host page size");
+    const uint64_t page = (uint64_t)page_l;
+    const uint64_t aligned_end = align_up(resident_end, page);
+    const uint64_t cut = aligned_end <= start ? aligned_end : align_up(start, page);
+    if (cut < m->size &&
+        munmap((void *)(m->map + cut), (size_t)(m->size - cut)) != 0)
         ds4_die_errno("cannot unmap disk-only region", "Engram");
-    m->size = start;
+    m->size = aligned_end <= start ? cut : start;
 }
 
 /* Like V4.1 Engram, the n-gram table must trail the resident weights. This
