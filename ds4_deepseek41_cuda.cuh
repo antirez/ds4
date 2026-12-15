@@ -781,6 +781,9 @@ extern "C" int ds4_gpu_dsv41_indexer_topk_batch(ds4_gpu_tensor *selected, const 
 #ifdef __HIP_PLATFORM_AMD__
     if (rows > 1u) {
         if (rows > 65535u) return 0;
+        if (rows <= 32u && width <= 65536u && (start + 1u) / ratio > 8192u &&
+            ds4_rocm_is_gfx1151())
+            return indexer_topk_tree<true>(selected, scores, width, rows, 512u, start, ratio);
         /* The generic sorter already batches rows. Pack their causal prefixes
          * without changing the caller's scores or using its sort scratch. */
         const uint32_t packed_width = (start + rows) / ratio;
