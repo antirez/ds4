@@ -2151,7 +2151,54 @@ static int check_e4m3_copies(void) {
     return 1;
 }
 #else
+#ifdef DS4_ROCM_BUILD
+/* Sparse power-of-two inputs give exact scores, including values too large
+ * for half. Exercise the head tiling, a partial group and both causal masks. */
+static int check_index_score_wide(void) {
+    enum { W = 65536, N = 32, D = 128, H = 32 };
+    ds4_gpu_tensor *q = upload(NULL, N * H * D * 4), *k = upload(NULL, W * D * 4);
+    ds4_gpu_tensor *w = upload(NULL, N * H * 4), *s = upload(NULL, (N * W + 1) * 4);
+    CHECK(q && k && w && s);
+    float *query = ds4_gpu_tensor_contents(q), *keys = ds4_gpu_tensor_contents(k);
+    float *weights = ds4_gpu_tensor_contents(w), *scores = ds4_gpu_tensor_contents(s);
+    CHECK(query && keys && weights && scores);
+    memset(query, 0, N * H * D * 4);
+    for (unsigned t = 0; t < N; t++) {
+        for (unsigned h = 0; h < H; h++) {
+            query[(t * H + h) * D + h] = (t + 1) * 131072.0f;
+            weights[t * H + h] = h + 1;
+        }
+    }
+    for (unsigned i = 0; i < W * D; i++) keys[i] = (int)(i % 7) - 3;
+    const unsigned widths[] = {16384, 33791, W};
+    for (unsigned ratio = 1; ratio <= 2; ratio++) {
+        for (unsigned j = 0; j < 3; j++) {
+            const unsigned width = widths[j], rows = 32 - (j & 1), start = width * ratio - rows;
+            scores[width * rows] = 1234;
+            CHECK(ds4_gpu_dsv41_indexer_scores_batch(s, q, w, k, width, rows, start, ratio));
+            CHECK(ds4_gpu_synchronize() && scores[width * rows] == 1234);
+            for (unsigned t = 0; t < rows; t++) {
+                for (unsigned i = 0; i < width; i++) {
+                    const float got = scores[t * width + i];
+                    if (i >= (start + t + 1) / ratio) { CHECK(got == -INFINITY); continue; }
+                    int sum = 0;
+                    for (int h = 0; h < H; h++) {
+                        const int key = (int)((i * D + h) % 7) - 3;
+                        if (key > 0) sum += key * (h + 1);
+                    }
+                    CHECK(got == sum * (t + 1) * 2048.0f);
+                }
+            }
+        }
+    }
+    ds4_gpu_tensor_free(q); ds4_gpu_tensor_free(k);
+    ds4_gpu_tensor_free(w); ds4_gpu_tensor_free(s);
+    puts("V4.1 ROCm wide scores, causal masks and output bounds: PASS");
+    return 1;
+}
+#else
 static int check_index_score_wide(void) { return 1; }
+#endif
 static int check_index_candidates(void) { return 1; }
 static int check_index_score_bf16(void) { return 1; }
 static int check_e4m3_copies(void) { return 1; }

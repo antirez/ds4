@@ -178,3 +178,56 @@ extern "C" int ds4_gpu_dsv41_project_pair_q8(ds4_gpu_tensor *q, ds4_gpu_tensor *
     return width == 5120u && nq == 1280u && nk == 512u &&
         ds4_gpu_dsv41_q8_attention_pair_bf16(q, kv, map, size, qa_offset, kv_offset, 1, in);
 }
+
+/* Group consecutive queries by head. At long contexts the same keys can
+ * then serve 31 or 32 queries in a single FP32 matrix multiplication. */
+__global__ static void v41_indexer_head_queries_kernel(float *qh, const float *q, unsigned rows) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * 4096u) return;
+    const unsigned d = i % 128u, h = (i / 128u) % 32u, t = i / 4096u;
+    qh[(h * rows + t) * 128u + d] = q[i];
+}
+
+__global__ static void v41_indexer_reduce_heads_kernel(float *out, const float *dots,
+        const float *weights, uint32_t width, uint32_t rows, uint32_t h0, uint32_t heads,
+        uint32_t start, uint32_t ratio) {
+    const uint32_t key = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
+    if (key >= width) return;
+    const size_t i = (size_t)row * width + key;
+    if (key >= (start + row + 1u) / ratio) {
+        out[i] = -INFINITY;
+        return;
+    }
+    float total = h0 ? out[i] : 0.0f;
+    for (uint32_t h = 0; h < heads; h++) {
+        const float dot = dots[(size_t)h * rows * width + i];
+        total += fmaxf(dot, 0.0f) * weights[row * 32u + h0 + h];
+    }
+    out[i] = h0 + heads == 32u ? total * (1.0f / 64.0f) : total;
+}
+
+/* Keep the query tile wide for GEMM; partition heads to bound scratch instead
+ * of shrinking N to eight columns at long context. All operands remain F32. */
+static int v41_indexer_head_gemm(float *out, const float *q, const float *weights,
+        const float *keys, uint32_t width, uint32_t rows, uint32_t start, uint32_t ratio) {
+    const uint64_t per_head = (uint64_t)rows * width * sizeof(float);
+    const uint32_t heads = (uint32_t)min(UINT64_C(32), (UINT64_C(64) << 20) / per_head);
+    const uint64_t q_bytes = (uint64_t)rows * 32u * 128u * sizeof(float);
+    char *scratch = (char *)cuda_tmp_alloc(q_bytes + heads * per_head, "V4.1 indexer head GEMM");
+    if (!scratch) return 0;
+    float *qh = (float *)scratch, *dots = (float *)(scratch + q_bytes);
+    v41_indexer_head_queries_kernel<<<(rows * 4096u + 255u) / 256u, 256u>>>(qh, q, rows);
+    if (!cuda_ok(cudaGetLastError(), "V4.1 indexer query preparation")) return 0;
+    const float one = 1.0f, zero = 0.0f;
+    for (uint32_t h0 = 0; h0 < 32u; h0 += heads) {
+        const uint32_t count = min(heads, 32u - h0);
+        if (!cublas_ok(cublasSgemmStridedBatched(g_cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                width, rows, 128, &one, keys, 128, 0,
+                qh + (uint64_t)h0 * rows * 128u, 128, (long long)rows * 128,
+                &zero, dots, width, (long long)rows * width, count), "V4.1 indexer head GEMM")) return 0;
+        v41_indexer_reduce_heads_kernel<<<dim3((width + 255u) / 256u, rows), 256u>>>(
+            out, dots, weights, width, rows, h0, count, start, ratio);
+        if (!cuda_ok(cudaGetLastError(), "V4.1 indexer head reduction")) return 0;
+    }
+    return 1;
+}

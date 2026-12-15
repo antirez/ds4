@@ -672,6 +672,13 @@ extern "C" int ds4_gpu_dsv41_indexer_scores_batch(ds4_gpu_tensor *scores,
         !dsv41_has_floats(q, (uint64_t)rows * 32u * 128u) ||
         !dsv41_has_floats(weights, (uint64_t)rows * 32u) ||
         !dsv41_has_floats(keys, (uint64_t)source_rows * 128u)) return 0;
+#ifdef __HIP_PLATFORM_AMD__
+    if (!g_quality_mode && g_cublas_ready && ds4_rocm_is_gfx1151() &&
+        rows >= 31u && rows <= 32u && source_rows >= 16384u && source_rows <= 65536u &&
+        (start + 1u) / ratio >= source_rows - source_rows / 8u)
+        return v41_indexer_head_gemm((float *)scores->ptr, (const float *)q->ptr,
+            (const float *)weights->ptr, (const float *)keys->ptr, source_rows, rows, start, ratio);
+#endif
     /* FP4 with power-of-two scales can exceed FP16's exponent range.
      * Do not pass these already-quantized values through the GLM FP16 tile. */
     if (rows == 1 && (start + 1u) / ratio == source_rows && dsv41_group_index_keys(source_rows))
