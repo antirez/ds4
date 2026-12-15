@@ -1608,8 +1608,10 @@ static int cuda_stream_expert_slab_grow(uint64_t slot_bytes) {
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
             (void)total_b;
             const uint64_t reserve = cuda_stream_resident_free_reserve_bytes();
-            if ((uint64_t)free_b < reserve ||
-                slab_bytes > (uint64_t)free_b - reserve) {
+            /* A full cache can miss on every layer. If even one expert
+             * cannot fit, no smaller slab will help on this attempt. */
+            if (free_b < reserve || slot_bytes > free_b - reserve) return 0;
+            if (slab_bytes > free_b - reserve) {
                 slab_slots >>= 1u;
                 continue;
             }
