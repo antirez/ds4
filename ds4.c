@@ -40618,7 +40618,7 @@ static ds4_context_memory ergo_context_memory(uint32_t ctx, uint32_t chunk) {
         mid = DS4_N_FF_EXP;
     m.prefill_cap = batch;
     m.raw_cap = global ? ctx : (uint32_t)local_cap;
-    m.raw_bytes = 2 * sizeof(float) * kv_dim * ((uint64_t)global * ctx + (DS4_N_LAYER - global) * local_cap);
+    m.raw_bytes = 2 * sizeof(uint16_t) * kv_dim * ((uint64_t)global * ctx + (DS4_N_LAYER - global) * local_cap);
     uint64_t workspace_row = (uint64_t)DS4_N_EMBD * (9 + DS4_N_EXPERT_USED) + 2 * kv_dim + mid +
                              DS4_N_EXPERT + 3 * DS4_N_EXPERT_USED + DS4_N_HEAD_DIM;
     m.scratch_bytes = sizeof(float) * (batch * workspace_row + DS4_N_VOCAB);

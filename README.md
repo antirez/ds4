@@ -237,7 +237,11 @@ reads and keep frequently used weights resident. Use
 `--ssd-streaming-cache-experts N` to set the number of cached expert pairs.
 Each pair occupies 18.75 MiB. `--ssd-streaming-preload-experts N` reads up to
 N of the most frequently routed pairs at startup using the ranking in the
-GGUF. `--ssd-streaming-cold` skips this preload.
+GGUF. `--ssd-streaming-cold` skips this preload. During on-demand prefill,
+the cache favors experts routed frequently in the current session. Decode
+also uses this preference when one token visits more experts than the cache
+can hold. Set `DS4_ERGO_SSD_STATS=1` to print cache hits, misses and expert
+bytes read at session close. Ergo stores its attention keys and values in BF16.
 
 Prefill uses up to 2,048 tokens per chunk by default and selects a smaller
 chunk when GPU memory is tight. For long prompts, `--prefill-chunk 8192` reads

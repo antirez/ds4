@@ -20,11 +20,18 @@ int ds4_gpu_ergo_project(ds4_gpu_tensor *out, const ds4_gpu_tensor *weight, cons
                          uint32_t type, uint32_t width, uint32_t rows, uint32_t batch);
 /* Each subgroup owns a row. The graph supplies valid buffer spans and indices.
  * For ROUTE, map[2*r:2*r+2] contains the source token and destination slot. */
-enum ds4_ergo_op { ERGO_NORM, ERGO_MIX, ERGO_RELU2, ERGO_GATHER, ERGO_ROUTE, ERGO_SUM, ERGO_PREP, ERGO_ATTN };
+enum ds4_ergo_op { ERGO_NORM, ERGO_MIX, ERGO_RELU2, ERGO_GATHER, ERGO_ROUTE, ERGO_SUM, ERGO_PREP, ERGO_ATTN, ERGO_ROUTER };
 typedef struct {
     uint32_t op, dim, rows, heads, kv_heads, head_dim, pos, cap, window, used, expert;
     float eps, theta;
 } ds4_ergo_args;
+
+/* ROUTER writes (expert ID, original F32 logit) pairs to out. A negative
+ * first ID requests a precise CPU decision for the entire row. */
+typedef struct {
+    int32_t expert;
+    float logit;
+} ds4_ergo_choice;
 
 int ds4_gpu_ergo_rows(const ds4_ergo_args *args, ds4_gpu_tensor *out, ds4_gpu_tensor *aux,
                       const ds4_gpu_tensor *x, const ds4_gpu_tensor *w, const ds4_gpu_tensor *v,
