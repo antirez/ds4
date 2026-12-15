@@ -42632,7 +42632,12 @@ static bool ds41_moe_selected(ds41_gpu_graph *g, const ds4_model *m,
     bool shared_queued = false;
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
     const bool balance_shared = shared_owner && ds41_balance_shared(g, l, 1);
-    if (shared_owner && (shared_here || balance_shared) &&
+    /* In streamed decode the main stream reads back the route, then the
+     * CPU loads the missing experts. Run the entire shared expert on its
+     * own stream so neither wait includes the shared projections. */
+    const bool overlap_ssd = g->streaming && g->scalar_decode && g->tp_world == 1 &&
+        !g->quality && !g->imatrix;
+    if ((overlap_ssd || (shared_owner && (shared_here || balance_shared))) &&
         l->ffn_gate_shexp->type == DS4_TENSOR_Q8_0 &&
         l->ffn_up_shexp->type == DS4_TENSOR_Q8_0 &&
         l->ffn_down_shexp->type == DS4_TENSOR_Q8_0) {
@@ -42730,6 +42735,8 @@ static bool ds41_moe_selected(ds41_gpu_graph *g, const ds4_model *m,
 #endif
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
     if (shared_queued && !ds4_gpu_dsv41_shared_join()) return false;
+    /* The side stream also did the down projection normally left to expand. */
+    g->shared_done = overlap_ssd && shared_queued && routed_ok;
 #elif defined(__APPLE__)
     if (concurrent) {
         if (!routed_ok) ds4_gpu_parallel_ffn_abort();

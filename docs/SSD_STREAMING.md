@@ -117,9 +117,13 @@ layer reads. Unset the variables to restore the defaults.
 
 DeepSeek V4.1 CUDA prefill reads selected experts in file order and combines
 adjacent reads by default, instead of prefetching every expert in the next
-layer. Single-token decode retains its original read order, which avoids a
-slowdown with small expert caches. The weight formats, routing, and cache
-budget are unchanged; no extra flags are needed.
+layer. Single-token decode keeps the original read order, which avoids a
+slowdown with small expert caches.
+
+On a DGX Spark, once the router has selected the six experts, the GPU runs
+the shared expert on a separate CUDA stream. Meanwhile the CPU reads any
+missing experts from the SSD. This works by default for both V4.1 Flash Q2
+and MXFP4 and needs no extra reads.
 
 For comparisons on other storage or workloads,
 `DS4_CUDA_ENABLE_SSD_PREFETCH=1` restores whole-next-layer prefetch.
