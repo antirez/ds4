@@ -41306,6 +41306,7 @@ typedef struct {
     uint32_t ctx, pos, prefill_cap, carry_cap;
 #ifdef __APPLE__
     ds4_gpu_tensor *forecast_ids;
+    uint64_t prefill_expert_reserve;
     uint64_t forecast_last_read, forecast_read_avg;
     uint32_t forecast_pos;
     bool forecast_enabled;
@@ -43752,6 +43753,28 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model 
     return true;
 }
 
+#ifdef __APPLE__
+static ds4_gpu_stream_expert_table ds41_expert_table(const ds4_model *m,
+                                                     const ds4_layer_weights *l, uint32_t il) {
+    return graph_stream_expert_table_make(m, l, il,
+        routed_expert_row_bytes(l->ffn_gate_exps) * DS4_N_FF_EXP,
+        routed_expert_row_bytes(l->ffn_down_exps) * DS4_N_EMBD);
+}
+
+/* The streaming buffers are reused without resizing. A GGUF with larger
+ * matrices on some layers must stay on the per-layer mapping path. */
+static bool ds41_stream_uniform_layers(const ds4_weights *w) {
+    const ds4_layer_weights *first = w->layer;
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        const ds4_layer_weights *l = &w->layer[il];
+        if (l->ffn_gate_exps->bytes != first->ffn_gate_exps->bytes ||
+            l->ffn_up_exps->bytes != first->ffn_gate_exps->bytes ||
+            l->ffn_down_exps->bytes != first->ffn_down_exps->bytes) return false;
+    }
+    return true;
+}
+#endif
+
 /* Seed from the current mapped layer, avoiding a second disk pass. Recent
  * routes take precedence over the rest of the prompt's popular experts. */
 static bool ds41_prefill_seed(ds41_gpu_graph *g, const ds4_model *m,
@@ -43785,9 +43808,7 @@ static bool ds41_prefill_seed(ds41_gpu_graph *g, const ds4_model *m,
         frequency[best] = 0;
     }
     if (!n) return true;
-    const ds4_gpu_stream_expert_table table = graph_stream_expert_table_make(m, l, il,
-        routed_expert_row_bytes(l->ffn_gate_exps) * DS4_N_FF_EXP,
-        routed_expert_row_bytes(l->ffn_down_exps) * DS4_N_EMBD);
+    const ds4_gpu_stream_expert_table table = ds41_expert_table(m, l, il);
     if (!ds4_gpu_begin_commands()) return false;
     const bool ok = ds4_gpu_stream_expert_cache_seed_experts_gpu_copy(&table, experts, priority, n) != 0;
     const bool ended = ds4_gpu_end_commands() != 0;
@@ -44178,14 +44199,32 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
         !getenv("DS4_METAL_DISABLE_V41_ENGRAM_PIPELINE");
     bool engram_prefetched = overlap_engram &&
         ds41_engram_prefetch_start(&engram_prefetch, g, 0, total_count);
-    bool ok = !g->streaming || metal_graph_stream_map_token(m, w);
+    bool ok = true, static_mapped = false;
+#ifdef __APPLE__
+    /* The Engram reader already owns a verified, uncached descriptor for
+     * this GGUF. Read directly into the two reserved layers so neither the
+     * file cache nor a new Metal mapping has to hold a second copy. */
+    ds4_gpu_stream_layers *layers = NULL;
+    if (g->streaming && g->tp_world == 1 && g->prefill_expert_reserve &&
+        !g->encoder_resident && ds41_stream_uniform_layers(w) &&
+        !getenv("DS4_METAL_DISABLE_V41_DIRECT_PREFILL") &&
+        !getenv("DS4_METAL_DISABLE_STREAMING_PREFILL_LAYER_PREAD") &&
+        !getenv("DS4_METAL_DISABLE_STREAMING_PREFILL_LAYER_PREPARE")) {
+        const ds4_gpu_stream_expert_table first = ds41_expert_table(m, w->layer, 0);
+        ok = metal_graph_stream_map_decode_static_all(m, w);
+        if (ok) layers = ds4_gpu_stream_layers_open(&first, g->table[0].fd,
+            g->prefill_expert_reserve, metal_graph_stream_prefill_layer_pagein_threads());
+        static_mapped = layers != NULL;
+    }
+#endif
+    if (ok && g->streaming && !static_mapped) ok = metal_graph_stream_map_token(m, w);
     metal_graph_stream_prepare_slot prepare = {0};
     for (uint32_t il = 0; ok && il < DS4_N_LAYER; il++) {
         if (cancel && cancel(cancel_ud)) { ok = false; break; }
         if (encoder_only && il == 20u) {
             /* Publish every encoder key, but leave the decoder invalid until
              * the last sweep rebuilds its exact 2541-token dependency suffix. */
-            if (g->streaming) ok = metal_graph_stream_map_layer_decode(m, w, il);
+            if (g->streaming && !static_mapped) ok = metal_graph_stream_map_layer_decode(m, w, il);
             if (ok) ok = ds41_decoder_prepare(g, m, &w->layer[il], il, initial_start,
                 0, total_count, true, batch_hc, batch_attention, cancel, cancel_ud);
             break;
@@ -44195,6 +44234,14 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
         if (il == 2u) engram_prefetched = overlap_engram &&
             ds41_engram_prefetch_start(&engram_prefetch, g, 1, total_count);
         const double t0 = profile ? now_sec() : 0;
+#ifdef __APPLE__
+        if (layers) {
+            const bool more = il + 1u < (encoder_only ? 20u : DS4_N_LAYER);
+            ds4_gpu_stream_expert_table next;
+            if (more) next = ds41_expert_table(m, &w->layer[il + 1u], il + 1u);
+            ok = ds4_gpu_stream_layers_advance(layers, il, more ? &next : NULL);
+        } else
+#endif
         if (g->streaming) {
 #ifdef __APPLE__
             const uint32_t first_count = total_count < encoder_chunk ? total_count : encoder_chunk;
@@ -44490,6 +44537,9 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
         g->plan_rows = 0;
     }
     if (!ds41_engram_prefetch_join(&engram_prefetch, !ok)) ok = false;
+#ifdef __APPLE__
+    ds4_gpu_stream_layers_close(layers);
+#endif
 #ifdef DS4_ROCM_BUILD
     if (g->streaming && !ds4_gpu_stream_expert_cache_release_layer_cache()) ok = false;
 #endif
@@ -44497,7 +44547,7 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
     if (g->streaming) ds4_gpu_stream_expert_cache_prefetch_finish(true);
 #endif
     if (!metal_graph_stream_prepare_join_all(&prepare, 1)) ok = false;
-    if (g->streaming && !metal_graph_stream_map_decode_static_all(m, w)) ok = false;
+    if (g->streaming && !static_mapped && !metal_graph_stream_map_decode_static_all(m, w)) ok = false;
     if (ok && !encoder_only) {
         ok = ds4_gpu_begin_commands() &&
              ds4_gpu_tensor_copy(g->residual, 0, row.residual, 0, (uint64_t)DS4_N_HC * DS4_N_EMBD * 4u) &&
@@ -76865,6 +76915,9 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
         }
         s->ds41_graph_ready = true;
         s->ds41_graph.quality = e->quality;
+#ifdef __APPLE__
+        s->ds41_graph.prefill_expert_reserve = e->ssd_streaming_prefill_headroom_bytes;
+#endif
         if (e->dspark && e->dspark_weights.v41) {
             s->ds41_graph.dspark = ds41_dspark_alloc(&e->dspark_weights);
             if (!s->ds41_graph.dspark) {

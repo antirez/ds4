@@ -308,8 +308,12 @@ static int check_mixed(const char *model, const char *prompt_path,
         const char *ablation = tp ? "DS4_METAL_DISABLE_V41_TP_DECODE_QUEUE" :
             "DS4_METAL_DISABLE_V41_DEFER_DECODER";
         CHECK(setenv(ablation, "1", 1) == 0);
-        /* The control session keeps the two-sweep medium append. */
-        if (!cuda && !tp) CHECK(setenv("DS4_METAL_DISABLE_V41_MEDIUM_SWEEP", "1", 1) == 0);
+        /* Compare both the layer source and the partial-tile schedule
+         * against the original mmap passes, including all saved KV rows. */
+        if (!cuda && !tp) {
+            CHECK(setenv("DS4_METAL_DISABLE_V41_MEDIUM_SWEEP", "1", 1) == 0);
+            CHECK(setenv("DS4_METAL_DISABLE_V41_DIRECT_PREFILL", "1", 1) == 0);
+        }
         if (cuda && !tp) {
             CHECK(setenv("DS4_CUDA_SESSION_BATCH_MOE", "0", 1) == 0);
             CHECK(setenv("DS4_CUDA_DISABLE_SSD_PREFETCH", "1", 1) == 0);
@@ -328,7 +332,10 @@ static int check_mixed(const char *model, const char *prompt_path,
             CHECK(unsetenv("DS4_CUDA_DISABLE_SSD_PREFETCH") == 0);
             CHECK(unsetenv("DS4_CUDA_DISABLE_SSD_MEDIUM_SWEEP") == 0);
         }
-        if (!cuda && !tp) CHECK(unsetenv("DS4_METAL_DISABLE_V41_MEDIUM_SWEEP") == 0);
+        if (!cuda && !tp) {
+            CHECK(unsetenv("DS4_METAL_DISABLE_V41_MEDIUM_SWEEP") == 0);
+            CHECK(unsetenv("DS4_METAL_DISABLE_V41_DIRECT_PREFILL") == 0);
+        }
         CHECK(unsetenv(ablation) == 0);
         prefill_progress p = {.session = mixed, .frontier = start,
             .current = start, .target = tokens.len, .begin = now_sec()};
@@ -409,6 +416,8 @@ static int check_mixed(const char *model, const char *prompt_path,
 done:
     if (cuda) unsetenv("DS4_CUDA_SESSION_BATCH_MOE");
     unsetenv("DS4_METAL_DISABLE_V41_DEFER_DECODER");
+    unsetenv("DS4_METAL_DISABLE_V41_MEDIUM_SWEEP");
+    unsetenv("DS4_METAL_DISABLE_V41_DIRECT_PREFILL");
     unsetenv("DS4_METAL_DISABLE_V41_TP_DECODE_QUEUE");
     if (rc) fprintf(stderr, "mixed prefill failure: %s\n", err);
     ds4_session_snapshot_free(&snap);

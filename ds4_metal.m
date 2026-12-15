@@ -13790,6 +13790,145 @@ static uint32_t ds4_gpu_stream_expert_pread_thread_count(uint32_t n_tasks) {
     return threads;
 }
 
+static bool ds4_gpu_pread_full(int fd, uint8_t *dst, size_t len, uint64_t offset) {
+    while (len) {
+        ssize_t n = pread(fd, dst, len, (off_t)offset);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        dst += n;
+        len -= (size_t)n;
+        offset += (size_t)n;
+    }
+    return true;
+}
+
+/* The static model views stay installed for the entire sweep. Add the three
+ * expert matrices as ordinary views only after their reads have completed.
+ * The other slot is then free for the next layer. All consumers, including
+ * the decode cache's blits, see exactly the original GGUF offsets. */
+struct ds4_gpu_stream_layers {
+    ds4_gpu_tensor *slot[2][3];
+    dispatch_group_t readers;
+    int fd, failed;
+    uint32_t threads, base, loading;
+    uint64_t offsets[3], bytes[3];
+    bool bound, profile;
+    double start_ms, read_ms[16];
+};
+
+static bool ds4_gpu_stream_layers_read(ds4_gpu_stream_layers *s,
+                                        const ds4_gpu_stream_expert_table *t) {
+    if (t->model_map != g_model_map_ptr || t->model_size != g_model_map_size ||
+        !t->n_total_expert || t->gate_expert_bytes > t->model_size / t->n_total_expert ||
+        t->down_expert_bytes > t->model_size / t->n_total_expert) return false;
+    s->loading = t->layer;
+    s->offsets[0] = t->gate_offset;
+    s->offsets[1] = t->up_offset;
+    s->offsets[2] = t->down_offset;
+    ds4_gpu_tensor **slot = s->slot[t->layer % 2];
+    for (unsigned j = 0; j < 3; j++) {
+        const uint64_t bytes = (j == 2 ? t->down_expert_bytes : t->gate_expert_bytes) * t->n_total_expert;
+        if (s->bytes[j] != bytes || s->offsets[j] > t->model_size - bytes) return false;
+    }
+
+    /* Stripe the reads across the SSD, including the first and last layer.
+     * Workers own disjoint bytes. No file offset or decoder state is shared. */
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    if (s->profile) s->start_ms = ds4_gpu_now_ms();
+    for (uint32_t i = 0; i < s->threads; i++) {
+        dispatch_group_async(s->readers, q, ^{
+            const uint64_t chunk = 1u << 20;
+            for (unsigned j = 0; j < 3; j++) {
+                uint8_t *dst = ds4_gpu_tensor_contents(slot[j]);
+                for (uint64_t off = i * chunk; off < s->bytes[j]; off += s->threads * chunk) {
+                    const uint64_t left = s->bytes[j] - off;
+                    const size_t n = left < chunk ? (size_t)left : chunk;
+                    if (!ds4_gpu_pread_full(s->fd, dst + off, n, s->offsets[j] + off)) {
+                        __atomic_store_n(&s->failed, 1, __ATOMIC_RELAXED);
+                        return;
+                    }
+                }
+            }
+            if (s->profile) s->read_ms[i] = ds4_gpu_now_ms() - s->start_ms;
+        });
+    }
+    return true;
+}
+
+void ds4_gpu_stream_layers_close(ds4_gpu_stream_layers *s) {
+    if (!s) return;
+    if (s->readers) dispatch_group_wait(s->readers, DISPATCH_TIME_FOREVER);
+    s->readers = nil;
+    if (s->bound && g_model_view_count == s->base + 3u) {
+        for (unsigned j = 0; j < 3; j++) g_model_views[s->base + j] = (ds4_gpu_model_view){0};
+        g_model_view_count = s->base;
+    }
+    for (unsigned i = 0; i < 2; i++)
+        for (unsigned j = 0; j < 3; j++) ds4_gpu_tensor_free(s->slot[i][j]);
+    free(s);
+}
+
+ds4_gpu_stream_layers *ds4_gpu_stream_layers_open(
+        const ds4_gpu_stream_expert_table *t,
+        int fd, uint64_t reserve, uint32_t readers) {
+    /* A reduced cache budget may not include two complete layers. In that
+     * case the caller retains the mmap path, as it does on allocation failure. */
+    if (!t || !g_ssd_streaming_mode || fd < 0 || !readers || readers > 16 ||
+        g_model_view_count > DS4_METAL_MAX_MODEL_VIEWS - 3u ||
+        !t->n_total_expert || !t->gate_expert_bytes || !t->down_expert_bytes) return NULL;
+    const uint64_t limit = reserve / 2u / t->n_total_expert;
+    if (t->down_expert_bytes > limit || t->gate_expert_bytes > (limit - t->down_expert_bytes) / 2u)
+        return NULL;
+    ds4_gpu_stream_layers *s = calloc(1, sizeof(*s));
+    if (!s) return NULL;
+    s->fd = fd;
+    s->threads = readers;
+    s->base = g_model_view_count;
+    s->profile = getenv("DS4_METAL_STREAMING_PREFILL_LAYER_PREAD_PROFILE") != NULL;
+    s->readers = dispatch_group_create();
+    s->bytes[0] = s->bytes[1] = t->gate_expert_bytes * t->n_total_expert;
+    s->bytes[2] = t->down_expert_bytes * t->n_total_expert;
+    for (unsigned i = 0; i < 2; i++) {
+        for (unsigned j = 0; j < 3; j++) {
+            s->slot[i][j] = ds4_gpu_tensor_alloc(s->bytes[j]);
+            if (!s->slot[i][j]) goto fail;
+        }
+    }
+    if (s->readers && ds4_gpu_stream_layers_read(s, t)) return s;
+fail:
+    ds4_gpu_stream_layers_close(s);
+    return NULL;
+}
+
+int ds4_gpu_stream_layers_advance(ds4_gpu_stream_layers *s,
+                                  uint32_t layer, const ds4_gpu_stream_expert_table *next) {
+    const double t0 = s->profile ? ds4_gpu_now_ms() : 0;
+    dispatch_group_wait(s->readers, DISPATCH_TIME_FOREVER);
+    if (s->profile) {
+        double ms = 0;
+        for (uint32_t i = 0; i < s->threads; i++) if (s->read_ms[i] > ms) ms = s->read_ms[i];
+        fprintf(stderr, "ds4: Metal streaming prefill direct layer=%u threads=%u bytes=%.2f GiB "
+                "wait=%.3f ms thread=%.3f ms\n", layer, s->threads,
+                ds4_gpu_gib(s->bytes[0] + s->bytes[1] + s->bytes[2]), ds4_gpu_now_ms() - t0, ms);
+    }
+    if (__atomic_load_n(&s->failed, __ATOMIC_RELAXED) || layer != s->loading ||
+        (next && next->layer != layer + 1u) ||
+        g_model_view_count != s->base + (s->bound ? 3u : 0u)) {
+        fprintf(stderr, "ds4: Metal failed to load SSD layer %u\n", layer);
+        return 0;
+    }
+    for (unsigned j = 0; j < 3; j++) {
+        g_model_views[s->base + j] = (ds4_gpu_model_view){
+            .buffer = ds4_gpu_tensor_buffer(s->slot[layer % 2][j]),
+            .model_map = g_model_map_ptr, .model_size = g_model_map_size,
+            .model_offset = s->offsets[j], .bytes = s->bytes[j],
+        };
+    }
+    s->bound = true;
+    g_model_view_count = s->base + 3;
+    return !next || ds4_gpu_stream_layers_read(s, next);
+}
+
 static int ds4_gpu_stream_expert_pread_into(
         uint64_t  offset,
         uint64_t  len,

@@ -474,6 +474,18 @@ typedef struct ds4_gpu_stream_expert_table {
     uint64_t    gate_expert_bytes;
     uint64_t    down_expert_bytes;
 } ds4_gpu_stream_expert_table;
+#ifdef __APPLE__
+/* Two layers of routed weights share the existing prefill reserve. Open
+ * after mapping the static tensors. Advance only after the previous layer
+ * has drained, and close even on cancellation or a failed read. */
+typedef struct ds4_gpu_stream_layers ds4_gpu_stream_layers;
+ds4_gpu_stream_layers *ds4_gpu_stream_layers_open(
+        const ds4_gpu_stream_expert_table *first,
+        int fd, uint64_t reserve, uint32_t readers);
+int ds4_gpu_stream_layers_advance(ds4_gpu_stream_layers *layers,
+                                  uint32_t layer, const ds4_gpu_stream_expert_table *next);
+void ds4_gpu_stream_layers_close(ds4_gpu_stream_layers *layers);
+#endif
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
 /* Optional CUDA look-ahead between completed layers, inside the existing
  * expert cache. The foreground owns slots; the reader cannot publish them
