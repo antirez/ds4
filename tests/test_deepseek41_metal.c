@@ -1369,7 +1369,12 @@ static int check_rocm_query_kv(void) {
     ds4_gpu_tensor *kv = upload(NULL, NK * ROWS * 4);
     CHECK(x && q && kv);
     float *in = ds4_gpu_tensor_contents(x);
-    for (int i = 0; i < K * ROWS; i++) in[i] = random_value();
+    /* Each input block is losslessly representable in Q8, so the scalar
+     * formula below also checks the scaling of the shared copy. */
+    for (int i = 0; i < K * ROWS; i++) {
+        const int v = i % 32 ? (i * 43 % 253) - 126 : 127;
+        in[i] = v * (1 + (i / 32 % 4)) / 256.0f;
+    }
     for (int n = 1; n <= ROWS; n++) {
         CHECK(ds4_gpu_dsv41_q8_attention_pair_bf16(q, kv, model, bytes, 0, NQ * STRIDE, n, x));
         CHECK(ds4_gpu_synchronize());
@@ -1380,6 +1385,9 @@ static int check_rocm_query_kv(void) {
             CHECK(got == bf16(in[t * K + col] * (i % 251 - 125) / 128));
         }
     }
+    ds4_gpu_set_quality(true);
+    CHECK(!ds4_gpu_dsv41_q8_attention_pair_bf16(q, kv, model, bytes, 0, NQ * STRIDE, 1, x));
+    ds4_gpu_set_quality(false);
     CHECK(!ds4_gpu_dsv41_q8_attention_pair_bf16(q, kv, model, bytes - 1, 0, NQ * STRIDE, 1, x));
     CHECK(!ds4_gpu_dsv41_q8_attention_pair_bf16(q, q, model, bytes, 0, NQ * STRIDE, 1, x));
     CHECK(!ds4_gpu_dsv41_q8_attention_pair_bf16(q, kv, model, bytes, 0, NQ * STRIDE, 9, x));
