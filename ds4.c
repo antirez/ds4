@@ -41310,7 +41310,7 @@ typedef struct {
     uint64_t prefill_expert_reserve;
     uint64_t forecast_last_read, forecast_read_avg;
     uint32_t forecast_pos;
-    bool forecast_enabled;
+    bool forecast_enabled, can_stage_experts;
 #endif
     /* Rows the unpruned sweep would run here; batched kernels that pick by
      * row count pick for these, so pruned rows match it. 0: the batch's own. */
@@ -43830,17 +43830,20 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model 
 }
 
 #ifdef __APPLE__
-/* The streaming buffers are reused without resizing. A GGUF with larger
- * matrices on some layers must stay on the per-layer mapping path. */
-static bool ds41_stream_uniform_layers(const ds4_weights *w) {
+/* Check before choosing a short sweep. Falling back to mapping every
+ * layer would be much slower than token-major reads on a small cache. */
+static bool ds41_stream_layers_fit(const ds4_weights *w, uint64_t reserve) {
+    if (!reserve) return false;
     const ds4_layer_weights *first = w->layer;
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
         const ds4_layer_weights *l = &w->layer[il];
-        if (l->ffn_gate_exps->bytes != first->ffn_gate_exps->bytes ||
+        if (!l->ffn_gate_exps || !l->ffn_up_exps || !l->ffn_down_exps ||
+            l->ffn_gate_exps->bytes != first->ffn_gate_exps->bytes ||
             l->ffn_up_exps->bytes != first->ffn_gate_exps->bytes ||
             l->ffn_down_exps->bytes != first->ffn_down_exps->bytes) return false;
     }
-    return true;
+    const uint64_t down = first->ffn_down_exps->bytes;
+    return down <= reserve / 2u && first->ffn_gate_exps->bytes <= (reserve / 2u - down) / 2u;
 }
 #endif
 
@@ -43899,7 +43902,7 @@ static bool ds41_tp_batch_enabled(const ds41_gpu_graph *g) {
 
 #ifdef __APPLE__
 static bool ds41_stream_direct_enabled(const ds41_gpu_graph *g) {
-    return g->streaming && g->tp_world == 1 && g->prefill_expert_reserve && !g->encoder_resident &&
+    return g->streaming && g->tp_world == 1 && g->can_stage_experts && !g->encoder_resident &&
         !getenv("DS4_METAL_DISABLE_V41_DIRECT_PREFILL") &&
         !getenv("DS4_METAL_DISABLE_STREAMING_PREFILL_LAYER_PREAD") &&
         !getenv("DS4_METAL_DISABLE_STREAMING_PREFILL_LAYER_PREPARE");
@@ -44320,7 +44323,7 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
     ds4_gpu_stream_layers *layers = NULL;
     const bool short_rows = total_count < 256u && g->prefill_cap >= 256u &&
         g->streaming && g->tp_world == 1;
-    if (ds41_stream_direct_enabled(g) && ds41_stream_uniform_layers(w)) {
+    if (ds41_stream_direct_enabled(g)) {
         const ds4_gpu_stream_expert_table first = ds41_expert_table(m, w->layer, 0);
         /* In a single short batch the router tells us the entire working
          * set at once. Predict more as the batch grows. Beyond this range
@@ -77063,6 +77066,8 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
         s->ds41_graph.quality = e->quality;
 #ifdef __APPLE__
         s->ds41_graph.prefill_expert_reserve = e->ssd_streaming_prefill_headroom_bytes;
+        s->ds41_graph.can_stage_experts = ds41_stream_layers_fit(&e->weights,
+                s->ds41_graph.prefill_expert_reserve);
 #endif
         if (e->dspark && e->dspark_weights.v41) {
             s->ds41_graph.dspark = ds41_dspark_alloc(&e->dspark_weights);

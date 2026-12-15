@@ -68,7 +68,13 @@ static int check_dispatch(void) {
     g.pos = 0;
 #if !defined(DS4_ROCM_BUILD)
 #ifdef __APPLE__
+    gate.bytes = UINT64_C(1) << 30;
+    down.bytes = UINT64_C(2) << 30;
     g.prefill_expert_reserve = UINT64_C(8) << 30;
+    CHECK(!ds41_stream_layers_fit(&weights, g.prefill_expert_reserve - 1));
+    CHECK(ds41_prefill_count(&g, 128) == 1);
+    g.can_stage_experts = ds41_stream_layers_fit(&weights, g.prefill_expert_reserve);
+    CHECK(g.can_stage_experts);
     CHECK(ds41_prefill_count(&g, 63) == 1);
     CHECK(ds41_prefill_count(&g, 64) == 64);
     CHECK(ds41_prefill_count(&g, 255) == 255);
@@ -79,6 +85,7 @@ static int check_dispatch(void) {
     CHECK(ds41_prefill_count(&g, 128) == 1);
     CHECK(unsetenv("DS4_METAL_DISABLE_V41_DIRECT_PREFILL") == 0);
     g.prefill_expert_reserve = 0;
+    g.can_stage_experts = false;
     CHECK(ds41_prefill_count(&g, 2048 + 31) == 2048);
     CHECK(ds41_prefill_count(&g, 2048 + 32) == 2080);
     CHECK(ds41_prefill_count(&g, 2303) == 2303);
