@@ -705,9 +705,11 @@ extern "C" int ds4_gpu_dsv41_indexer_scores_packed(ds4_gpu_tensor *, const ds4_g
                                                    const ds4_gpu_tensor *, const ds4_gpu_tensor *,
                                                    const ds4_gpu_tensor *, uint32_t, uint32_t,
                                                    uint32_t, uint32_t, uint32_t, uint32_t) { return 0; }
+#ifndef __HIP_PLATFORM_AMD__
 extern "C" int ds4_gpu_dsv41_project_pair_q8(ds4_gpu_tensor *, ds4_gpu_tensor *, const void *, uint64_t,
                                              uint64_t, uint64_t, uint32_t, uint32_t, uint32_t,
                                              const ds4_gpu_tensor *) { return 0; }
+#endif
 extern "C" int ds4_gpu_dsv41_shared_swiglu(ds4_gpu_tensor *, ds4_gpu_tensor *, ds4_gpu_tensor *, const void *,
                                            uint64_t, uint64_t, uint64_t, uint32_t, uint32_t,
                                            const ds4_gpu_tensor *, float, uint32_t) { return 0; }

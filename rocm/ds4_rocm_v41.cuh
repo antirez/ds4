@@ -102,3 +102,79 @@ static void v41_engram_projection(float *out, const __half *w, const float *x, u
     case 6: v41_engram_reuse<6, 4,  512><<< 6400, 128>>>(out, w, x); break;
     }
 }
+
+/* Query-A and KV share the normalized activation. One wave accumulates
+ * one output channel for the entire small batch. Keep the input in F32
+ * instead of quantizing it a second time for the int8 dot product. */
+template<unsigned ROWS>
+__global__ static void v41_query_kv_q8(float *q, float *kv, const unsigned char *qw,
+                                       const unsigned char *kw, const float *x) {
+    constexpr unsigned K = 5120, NQ = 1280, NK = 512;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned channel = (blockIdx.x * blockDim.x + threadIdx.x) >> 5u;
+    const bool is_kv = channel >= NQ;
+    const unsigned row = is_kv ? channel - NQ : channel;
+    const unsigned char *w = (is_kv ? kw : qw) + row * (K / 32u * 34u);
+    const unsigned j = (lane & 7u) * 4u;
+    float acc[ROWS] = {};
+#pragma unroll 2
+    for (unsigned b = lane / 8u; b < K / 32u; b += 4u) {
+        const unsigned char *block = w + b * 34u;
+        const float scale = q8_0_scale_scalar(block);
+        const int8_t *weights = (const int8_t *)(block + 2u + j);
+#pragma unroll
+        for (unsigned t = 0; t < ROWS; t++) {
+            const float *in = x + t * K + b * 32u + j;
+            float dot = 0.0f;
+#pragma unroll
+            for (unsigned k = 0; k < 4u; k++) dot += (float)weights[k] * in[k];
+            acc[t] += scale * dot;
+        }
+    }
+#pragma unroll
+    for (unsigned t = 0; t < ROWS; t++) {
+        const float sum = warp_sum_f32(acc[t]);
+        if (!lane) (is_kv ? kv : q)[t * (is_kv ? NK : NQ) + row] = dsv41_bf16(sum);
+    }
+}
+
+static bool v41_overlap(const void *a, uint64_t an, const void *b, uint64_t bn) {
+    const uintptr_t x = (uintptr_t)a, y = (uintptr_t)b;
+    return x <= y ? y - x < an : x - y < bn;
+}
+
+extern "C" int ds4_gpu_dsv41_q8_attention_pair_bf16(
+        ds4_gpu_tensor *q, ds4_gpu_tensor *kv, const void *map, uint64_t size,
+        uint64_t qa_offset, uint64_t kv_offset, uint32_t rows, const ds4_gpu_tensor *x) {
+    const uint32_t k = 5120, nq = 1280, nk = 512, stride = k / 32u * 34u;
+    if (!map || !rows || rows > 8u || !ds4_rocm_is_gfx1151() ||
+        !cuda_model_range_fits(size, qa_offset, nq * stride) ||
+        !cuda_model_range_fits(size, kv_offset, nk * stride) ||
+        !dsv41_has_floats(x, k * rows) || !dsv41_has_floats(q, nq * rows) ||
+        !dsv41_has_floats(kv, nk * rows) ||
+        v41_overlap(q->ptr, nq * rows * 4, kv->ptr, nk * rows * 4) ||
+        v41_overlap(q->ptr, nq * rows * 4, x->ptr, k * rows * 4) ||
+        v41_overlap(kv->ptr, nk * rows * 4, x->ptr, k * rows * 4)) return 0;
+    const unsigned char *qw = (const unsigned char *)cuda_model_range_ptr(
+        map, qa_offset, nq * stride, "V4.1 query-A");
+    const unsigned char *kw = (const unsigned char *)cuda_model_range_ptr(
+        map, kv_offset, nk * stride, "V4.1 KV");
+    if (!qw || !kw) return 0;
+    /* More waves per block amortize the launch cost for a single row. */
+#define V41_PAIR(N, WAVES) case N: \
+    v41_query_kv_q8<N><<<(nq + nk) / WAVES, WAVES * 32>>>( \
+        (float *)q->ptr, (float *)kv->ptr, qw, kw, (const float *)x->ptr); break
+    switch (rows) {
+        V41_PAIR(1, 8); V41_PAIR(2, 1); V41_PAIR(3, 1); V41_PAIR(4, 1);
+        V41_PAIR(5, 1); V41_PAIR(6, 1); V41_PAIR(7, 1); V41_PAIR(8, 1);
+    }
+#undef V41_PAIR
+    return cuda_ok(cudaGetLastError(), "V4.1 paired query-A and KV");
+}
+
+extern "C" int ds4_gpu_dsv41_project_pair_q8(ds4_gpu_tensor *q, ds4_gpu_tensor *kv,
+        const void *map, uint64_t size, uint64_t qa_offset, uint64_t kv_offset,
+        uint32_t width, uint32_t nq, uint32_t nk, const ds4_gpu_tensor *in) {
+    return width == 5120u && nq == 1280u && nk == 512u &&
+        ds4_gpu_dsv41_q8_attention_pair_bf16(q, kv, map, size, qa_offset, kv_offset, 1, in);
+}

@@ -43128,8 +43128,15 @@ static bool ds41_attention_project_batch(ds41_gpu_graph *g, const ds4_model *m,
                                          const ds4_layer_weights *l, uint32_t count) {
     ds41_prefill_row *b = &g->batch;
     const uint32_t q_dim = DS4_N_HEAD / g->tp_world * DS4_N_HEAD_DIM;
-    if (!ds41_matmul_batch(b->qr, m, l->attn_q_a, b->norm, count, true) ||
-        !ds41_matmul_batch(b->kv, m, l->attn_kv, b->norm, count, true)) return false;
+    bool paired = false;
+#ifdef DS4_ROCM_BUILD
+    paired = count <= DS4_TP_BATCH_MAX_ROWS && l->attn_q_a->type == DS4_TENSOR_Q8_0 &&
+        l->attn_kv->type == DS4_TENSOR_Q8_0 &&
+        ds4_gpu_dsv41_q8_attention_pair_bf16(b->qr, b->kv, m->map, m->size,
+            l->attn_q_a->abs_offset, l->attn_kv->abs_offset, count, b->norm);
+#endif
+    if (!paired && (!ds41_matmul_batch(b->qr, m, l->attn_q_a, b->norm, count, true) ||
+                    !ds41_matmul_batch(b->kv, m, l->attn_kv, b->norm, count, true))) return false;
     /* both norms in one dispatch where the backend has it */
     if (!(count <= DS4_TP_BATCH_MAX_ROWS &&
           ds4_gpu_dsv41_norm_pair_rows(b->qr, b->qr, l->attn_q_a_norm->abs_offset, DS4_N_LORA_Q,

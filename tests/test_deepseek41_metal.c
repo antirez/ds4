@@ -1349,7 +1349,51 @@ static int check_embedding(void) {
     return 1;
 }
 
+#ifdef DS4_ROCM_BUILD
+/* Sparse Q8 rows give an independent exact reference, including the last
+ * block, both sides of the Q/KV split and the final BF16 rounding. */
+static int check_rocm_query_kv(void) {
+    enum { K = 5120, NQ = 1280, NK = 512, ROWS = 8, STRIDE = K / 32 * 34 };
+    const size_t bytes = (NQ + NK) * STRIDE;
+    void *model = NULL;
+    CHECK(!posix_memalign(&model, getpagesize(), bytes));
+    memset(model, 0, bytes);
+    for (int i = 0; i < NQ + NK; i++) {
+        const int col = i == NQ + NK - 1 ? K - 1 : i * 139 % K;
+        int8_t *block = (int8_t *)model + i * STRIDE + (col / 32) * 34;
+        block[1] = 0x20; /* F16 scale 1/128 */
+        block[2 + col % 32] = (int8_t)(i % 251 - 125);
+    }
+    CHECK(ds4_gpu_set_model_map(model, bytes));
+    ds4_gpu_tensor *x = upload(NULL, K * ROWS * 4), *q = upload(NULL, NQ * ROWS * 4);
+    ds4_gpu_tensor *kv = upload(NULL, NK * ROWS * 4);
+    CHECK(x && q && kv);
+    float *in = ds4_gpu_tensor_contents(x);
+    for (int i = 0; i < K * ROWS; i++) in[i] = random_value();
+    for (int n = 1; n <= ROWS; n++) {
+        CHECK(ds4_gpu_dsv41_q8_attention_pair_bf16(q, kv, model, bytes, 0, NQ * STRIDE, n, x));
+        CHECK(ds4_gpu_synchronize());
+        const float *a = ds4_gpu_tensor_contents(q), *b = ds4_gpu_tensor_contents(kv);
+        for (int t = 0; t < n; t++) for (int i = 0; i < NQ + NK; i++) {
+            const float got = i < NQ ? a[t * NQ + i] : b[t * NK + i - NQ];
+            const int col = i == NQ + NK - 1 ? K - 1 : i * 139 % K;
+            CHECK(got == bf16(in[t * K + col] * (i % 251 - 125) / 128));
+        }
+    }
+    CHECK(!ds4_gpu_dsv41_q8_attention_pair_bf16(q, kv, model, bytes - 1, 0, NQ * STRIDE, 1, x));
+    CHECK(!ds4_gpu_dsv41_q8_attention_pair_bf16(q, q, model, bytes, 0, NQ * STRIDE, 1, x));
+    CHECK(!ds4_gpu_dsv41_q8_attention_pair_bf16(q, kv, model, bytes, 0, NQ * STRIDE, 9, x));
+    ds4_gpu_tensor_free(x); ds4_gpu_tensor_free(q); ds4_gpu_tensor_free(kv);
+    ds4_gpu_cleanup(); free(model);
+    fprintf(stderr, "V4.1 ROCm query-A and KV, rows 1-8, exact BF16 reference PASS\n");
+    return ds4_gpu_init();
+}
+#endif
+
 static int check_index_projection(void) {
+#ifdef DS4_ROCM_BUILD
+    if (ds4_gpu_dspark_gfx1151_fast_path()) CHECK(check_rocm_query_kv());
+#endif
     enum { MAX_ROWS = 4096 };
     const struct { uint32_t width, output, max_rows; } shapes[] = {
         {1280, 4096, MAX_ROWS}, {5120, 32, MAX_ROWS}, {5120, 512, MAX_ROWS}, {512, 128, MAX_ROWS},

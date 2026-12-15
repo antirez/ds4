@@ -241,6 +241,12 @@ int ds4_gpu_dsv41_project_pair_q8(ds4_gpu_tensor *out_a, ds4_gpu_tensor *out_b,
                                   const void *model_map, uint64_t model_size,
                                   uint64_t offset_a, uint64_t offset_b, uint32_t in_dim,
                                   uint32_t out_a_dim, uint32_t out_b_dim, const ds4_gpu_tensor *x);
+#if defined(DS4_ROCM_BUILD) || defined(__HIP_PLATFORM_AMD__)
+/* V4.1 Flash query-A and KV for a small batch, rounded once at the output. */
+int ds4_gpu_dsv41_q8_attention_pair_bf16(
+        ds4_gpu_tensor *q, ds4_gpu_tensor *kv, const void *map, uint64_t size,
+        uint64_t qa_offset, uint64_t kv_offset, uint32_t rows, const ds4_gpu_tensor *x);
+#endif
 /* The shared expert's SwiGLU input from the Q8_0 gate and up weights, as the
  * bf16 matvecs and the SwiGLU pass would produce it; gate/up are scratch. */
 int ds4_gpu_dsv41_shared_swiglu(ds4_gpu_tensor *mid, ds4_gpu_tensor *gate, ds4_gpu_tensor *up,
