@@ -517,6 +517,21 @@ static void test_shell_terminal_controls(void) {
     }
 }
 
+/* A resumed headless response can continue in the middle of a C declaration. */
+static void test_compaction_output(void) {
+    agent_tail_capture capture = {.cap = 128};
+    agent_token_renderer r = {.capture = &capture};
+    const char *before = "int value_35(void", *after = "){return 1225;}";
+    renderer_process(&r, before, strlen(before), false);
+    renderer_flush(&r);
+    r = (agent_token_renderer){.capture = &capture};
+    renderer_process(&r, after, strlen(after), false);
+    renderer_finish(&r);
+    char *out = agent_tail_capture_take(&capture, NULL);
+    AGENT_TEST_ASSERT(!strcmp(out, "int value_35(void){return 1225;}\n\n"));
+    free(out);
+}
+
 static void test_markdown_literals(void) {
     const char *input[] = {"Use *.c files.", "The literal is \\*.", "An unmatched `tick",
                           "**bold** and *italic* and `code`.", "``a ` b``", "*unclosed",
@@ -1123,6 +1138,7 @@ int main(int argc, char **argv) {
     test_background_jobs();
     test_fragmented_terminal_input();
     test_shell_terminal_controls();
+    test_compaction_output();
     test_markdown_literals();
     test_hint_rendering();
     test_unicode_output_and_footer();
