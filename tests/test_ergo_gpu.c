@@ -18,7 +18,26 @@
 static float weight_at(const uint8_t *w, uint32_t type, unsigned i) {
     if (type == 30)
         return ds4q_bf16_to_f32(((const uint16_t *)w)[i]);
+    if (type == 8) {
+        w += 34 * (i / 32);
+        uint16_t d;
+        memcpy(&d, w, sizeof(d));
+        return ds4q_f16_to_f32(d) * (float)(int8_t)w[2 + (i % 32)];
+    }
     unsigned k = i % 256;
+    if (type == 12) {
+        w += 144 * (i / 256);
+        uint16_t d, dmin;
+        memcpy(&d, w, sizeof(d));
+        memcpy(&dmin, w + 2, sizeof(dmin));
+        unsigned j = k / 32, l = k % 32;
+        const uint8_t *sc_ptr = w + 4;
+        unsigned sc = j < 4 ? (sc_ptr[j] & 63u) : ((sc_ptr[j + 4] & 0xFu) | ((sc_ptr[j - 4] >> 6) << 4));
+        unsigned mn =
+            j < 4 ? (sc_ptr[j + 4] & 63u) : ((unsigned)(sc_ptr[j + 4] >> 4) | ((unsigned)(sc_ptr[j] >> 6) << 4));
+        unsigned q = (w[16 + (j >> 1) * 32 + l] >> ((j & 1) * 4)) & 0xFu;
+        return ds4q_f16_to_f32(d) * (float)sc * (float)q - ds4q_f16_to_f32(dmin) * (float)mn;
+    }
     if (type == 16) {
         w += 66 * (i / 256);
         unsigned sub = k / 32, entry = k % 32 / 8;
@@ -35,8 +54,7 @@ static float weight_at(const uint8_t *w, uint32_t type, unsigned i) {
            ds4q_f16_to_f32(*(const uint16_t *)(w + 82)) * (w[k / 16] >> 4);
 }
 
-static int check(uint32_t type, unsigned R, unsigned B) {
-    enum { W = 768 };
+static int check_w(uint32_t type, unsigned W, unsigned R, unsigned B) {
     float src[R * W], x[B * W], out[B * R], importance[W];
     size_t stride = ds4q_row_size((ds4q_type)type, W);
     uint8_t *packed = calloc(R, stride);
@@ -88,7 +106,8 @@ static int check(uint32_t type, unsigned R, unsigned B) {
             if (error > worst)
                 worst = error;
         }
-    printf("type %u, batch %u maximum absolute error %.6g: %s\n", type, B, worst, ok ? "pass" : "FAIL");
+    printf("type %u, width %u, batch %u maximum absolute error %.6g: %s\n", type, W, B, worst,
+           ok ? "pass" : "FAIL");
     ds4_gpu_tensor_free(result);
     ds4_gpu_tensor_free(input);
     ds4_gpu_tensor_free(w);
@@ -96,13 +115,22 @@ static int check(uint32_t type, unsigned R, unsigned B) {
     return ok;
 }
 
+static int check(uint32_t type, unsigned R, unsigned B) { return check_w(type, 768, R, B); }
+
 int main(void) {
     if (!ds4_gpu_init())
         return 1;
     int ok = check(30, 7, 3) && check(16, 7, 3) && check(10, 7, 3) && check(30, 64, 17) &&
              check(16, 11, 7) && check(10, 11, 7) && check(16, 8, 16) && check(10, 8, 16) &&
              check(16, 11, 33) && check(10, 11, 33) && check(16, 64, 17) && check(10, 64, 17) &&
-             check(16, 32, 13) && check(10, 32, 13) && check(16, 128, 33) && check(10, 128, 33);
+             check(16, 32, 13) && check(10, 32, 13) && check(16, 128, 33) && check(10, 128, 33) &&
+             /* Q8_0 (type 8) */
+             check(8, 7, 1) && check(8, 7, 3) && check(8, 11, 7) && check(8, 8, 16) &&
+             check(8, 11, 33) && check(8, 32, 13) && check(8, 64, 17) && check(8, 128, 33) &&
+             check_w(8, 288, 7, 3) && check_w(8, 288, 32, 13) && check_w(8, 288, 64, 17) &&
+             /* Q4_K (type 12) */
+             check(12, 7, 1) && check(12, 7, 3) && check(12, 11, 7) && check(12, 8, 16) &&
+             check(12, 11, 33) && check(12, 32, 13) && check(12, 64, 17) && check(12, 128, 33);
     ds4_gpu_cleanup();
     return !ok;
 }

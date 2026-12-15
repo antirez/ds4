@@ -2460,13 +2460,17 @@ enum {
     DS4_TENSOR_Q4_1     = 3,
     DS4_TENSOR_Q8_0     = 8,
     DS4_TENSOR_Q2_K     = 10,
+    DS4_TENSOR_Q3_K     = 11,
     DS4_TENSOR_Q4_K     = 12,
     DS4_TENSOR_Q5_K     = 13,
     DS4_TENSOR_Q6_K     = 14,
     DS4_TENSOR_Q8_K     = 15,
     DS4_TENSOR_IQ2_XXS  = 16,
+    DS4_TENSOR_IQ2_XS   = 17,
+    DS4_TENSOR_IQ1_S    = 19,
     DS4_TENSOR_I8       = 24,
     DS4_TENSOR_I32      = 26,
+    DS4_TENSOR_IQ1_M    = 29,
     DS4_TENSOR_BF16     = 30,
     DS4_TENSOR_MXFP4    = 39,
 };
@@ -7278,7 +7282,9 @@ static void config_validate_ergo(const ds4_model *m) {
         .rope_freq_base = required_f32(m, "ergo.rope.freq_base"),
         .expert_weight_scale = required_f32(m, "ergo.expert_weights_scale"),
     };
-    if (emb->ndim != 2 || emb->type != 0 || !emb->dim[1] || emb->dim[1] > INT_MAX ||
+    if (emb->ndim != 2 ||
+        (emb->type != DS4_TENSOR_F32 && emb->type != DS4_TENSOR_Q8_0 && emb->type != DS4_TENSOR_Q4_K) ||
+        !emb->dim[1] || emb->dim[1] > INT_MAX ||
         emb->dim[0] != shape.n_embd || !shape.n_layer || shape.n_layer > 256 || !shape.n_embd ||
         shape.n_embd > 32768 || shape.n_embd % 256 || !shape.n_head_dim || shape.n_head_dim > 128 ||
         shape.n_head_dim % 2 || (uint64_t)shape.n_head * shape.n_head_dim != shape.n_embd ||
@@ -7290,6 +7296,24 @@ static void config_validate_ergo(const ds4_model *m) {
         shape.rope_orig_ctx > 1048576 || !(shape.rms_eps > 0) || !(shape.expert_weight_scale > 0) ||
         !(shape.rope_freq_base > 0))
         ds4_die("invalid Ergo model dimensions");
+    ds4_array_ref expert_counts = {0};
+    if (model_get_array(m, "ergo.layer_expert_counts", &expert_counts)) {
+        if (expert_counts.type != GGUF_VALUE_UINT32 || expert_counts.len != shape.n_layer)
+            ds4_die("invalid ergo.layer_expert_counts");
+        ds4_cursor c = cursor_at(m, expert_counts.data_pos);
+        for (uint32_t l = 0; l < shape.n_layer; l++) {
+            uint32_t nl = 0;
+            if (!cursor_u32(&c, &nl))
+                ds4_die("invalid ergo.layer_expert_counts");
+            if (l < shape.n_leading_dense) {
+                if (nl != 0)
+                    ds4_die("invalid ergo.layer_expert_counts for dense layer");
+            } else {
+                if (nl < shape.n_expert_used || nl > shape.n_expert)
+                    ds4_die("invalid ergo.layer_expert_counts for MoE layer");
+            }
+        }
+    }
     shape.n_vocab = (uint32_t)emb->dim[1];
     shape.n_value_dim = shape.n_rot = shape.n_head_dim;
     g_ds4_shape = shape;
@@ -44747,6 +44771,7 @@ struct ds4_engine {
     uint64_t ssd_streaming_decode_map_extra_bytes;
     uint32_t ssd_streaming_full_layers;
     uint32_t ssd_streaming_preload_experts;
+    float reuse_gating_alpha;
     uint64_t startup_model_span_bytes;
     ds4_ssd_memory_lock simulated_memory;
     bool quality;
@@ -68259,6 +68284,9 @@ static int ds4_session_eval_splitkv_spec_after_first(
 #ifdef DS4_HAS_QWEN4_METAL
 static bool qwen4_streaming_memory_admit(ds4_engine *e, uint64_t graph_bytes, bool fit_cache);
 #endif
+#ifndef DS4_NO_GPU
+static void ergo_session_disable_reuse_gating(ds4_session *s);
+#endif
 
 int ds4_engine_generate_argmax(
         ds4_engine        *e,
@@ -68289,6 +68317,7 @@ int ds4_engine_generate_argmax(
                 fprintf(stderr, "ds4: failed to create generation session\n");
                 return 1;
             }
+            ergo_session_disable_reuse_gating(s);
             ds4_session_set_progress(s, progress, progress_ud);
             if (ds4_session_sync(s, prompt, err, sizeof(err)) != 0) {
                 ds4_session_set_progress(s, NULL, NULL);
@@ -74112,6 +74141,15 @@ static int ds4_engine_open_internal(ds4_engine **out,
     e->ssd_streaming_cache_bytes = opt->ssd_streaming_cache_bytes;
     e->ssd_streaming_full_layers = opt->ssd_streaming_full_layers;
     e->ssd_streaming_preload_experts = opt->ssd_streaming_preload_experts;
+    if (!isfinite(opt->reuse_gating_alpha) ||
+        opt->reuse_gating_alpha < 0.0f ||
+        opt->reuse_gating_alpha > 1.0f) {
+        fprintf(stderr, "ds4: --reuse-gating must be between 0.0 and 1.0\n");
+        free(e);
+        *out = NULL;
+        return 1;
+    }
+    e->reuse_gating_alpha = opt->reuse_gating_alpha;
     if (e->power_percent > 100) e->power_percent = 100;
     e->mtp_draft_tokens = opt->mtp_draft_tokens > 0 ? opt->mtp_draft_tokens : 1;
     if (e->mtp_draft_tokens > 16) e->mtp_draft_tokens = 16;
