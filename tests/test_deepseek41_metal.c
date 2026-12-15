@@ -1352,7 +1352,7 @@ static int check_embedding(void) {
 static int check_index_projection(void) {
     enum { MAX_ROWS = 4096 };
     const uint32_t widths[] = {1280, 5120, 5120, 512}, outputs[] = {4096, 32, 512, 128};
-    const uint32_t counts[] = {1, 31, 64, 65, 513, 2048, MAX_ROWS};
+    const uint32_t counts[] = {1, 31, 32, 33, 64, 65, 513, 2048, MAX_ROWS};
     for (uint32_t shape = 0; shape < 4; shape++) {
         const uint32_t width = widths[shape], output = outputs[shape];
         const size_t weight_bytes = (size_t)width * output * sizeof(uint16_t);
@@ -1412,6 +1412,9 @@ static int check_index_projection(void) {
             }
         }
         CHECK(!ds4_gpu_dsv41_projection_rows(out, model, weight_bytes - 1, 0, width, output, 1, in));
+#ifdef DS4_ROCM_BUILD
+        CHECK(!ds4_gpu_dsv41_projection_rows(out, model, weight_bytes - 1, 0, width, output, 33, in));
+#endif
         CHECK(!ds4_gpu_dsv41_projection_rows(out, model, weight_bytes, 0, width, output, MAX_ROWS + 1, in));
         ds4_gpu_tensor_free(ref); ds4_gpu_tensor_free(out); ds4_gpu_tensor_free(in);
         ds4_gpu_cleanup(); free(model);
