@@ -85,6 +85,7 @@ typedef struct {
     const char *gpu_devices_arg;
     const char *chdir_path;
     bool non_interactive;
+    bool no_datetime_context;
     bool edit_upto;
 } agent_config;
 
@@ -822,6 +823,8 @@ static agent_config parse_options(int argc, char **argv) {
             }
         } else if (!strcmp(arg, "--non-interactive")) {
             c.non_interactive = true;
+        } else if (!strcmp(arg, "--no-datetime-context")) {
+            c.no_datetime_context = true;
         } else if (!strcmp(arg, "--raw") || !strcmp(arg, "--raw-prompt")) {
             c.gen.raw_prompt = true;
         } else if (!strcmp(arg, "--edit-upto")) {
@@ -1610,7 +1613,7 @@ static void agent_worker_note_system_prompt_seen(agent_worker *w) {
 }
 
 static void agent_worker_maybe_append_datetime_context(agent_worker *w) {
-    if (w->datetime_context_injected) return;
+    if (w->datetime_context_injected || w->cfg->no_datetime_context) return;
 
     time_t now = time(NULL);
     struct tm tm;

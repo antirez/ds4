@@ -1096,6 +1096,27 @@ static int test_full_context_save(const char *model) {
     return agent_test_failures ? 1 : 0;
 }
 
+static void test_no_datetime_context(void) {
+    char *args[] = {"ds4-agent", "--non-interactive", "--no-datetime-context",
+                    "-p", "bench"};
+    agent_config cfg = parse_options((int)(sizeof(args) / sizeof(args[0])), args);
+    AGENT_TEST_ASSERT(cfg.no_datetime_context);
+    agent_worker w = {.cfg = &cfg, .session_created_at = 123456};
+    ds4_tokens_push(&w.transcript, 42);
+    /* These are the flags used for fresh/reset and restored workers. The
+     * option must neither add tokens nor alter the existing session state. */
+    for (int state = 0; state < 2; state++) {
+        w.datetime_context_injected = state != 0;
+        for (int turn = 0; turn < 2; turn++) {
+            agent_worker_maybe_append_datetime_context(&w);
+            AGENT_TEST_ASSERT(w.transcript.len == 1 && w.transcript.v[0] == 42);
+            AGENT_TEST_ASSERT(w.session_created_at == 123456);
+            AGENT_TEST_ASSERT(w.datetime_context_injected == (state != 0));
+        }
+    }
+    ds4_tokens_free(&w.transcript);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "--full-context-save")) return test_full_context_save(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "--think-fixture")) return test_v41_thinking(argv[2]);
@@ -1106,6 +1127,8 @@ int main(int argc, char **argv) {
     agent_config cfg = parse_options((int)(sizeof(options) / sizeof(options[0])), options);
     AGENT_TEST_ASSERT(cfg.engine.vision_path && !strcmp(cfg.engine.vision_path, "mmproj.gguf"));
     AGENT_TEST_ASSERT(cfg.engine.model_path && !strcmp(cfg.engine.model_path, "qwen.gguf"));
+    AGENT_TEST_ASSERT(!cfg.no_datetime_context);
+    test_no_datetime_context();
     ds4_agent_unit_tests_run();
     test_v41_tool_syntax();
     test_qwen_tool_syntax();
