@@ -729,7 +729,8 @@ static agent_config parse_options(int argc, char **argv) {
         },
         .gen = {
             .system = "You are a helpful coding assistant running inside ds4-agent.",
-            .n_predict = 50000,
+            /* A single reply can span several context compactions. */
+            .n_predict = 1000000,
             .ctx_size = 100000,
             .sampling.temperature = DS4_DEFAULT_TEMPERATURE,
             .sampling.top_p = DS4_DEFAULT_TOP_P,

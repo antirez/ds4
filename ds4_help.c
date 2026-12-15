@@ -207,7 +207,9 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
 
 static void print_sampling(FILE *fp, const help_colors *c, bool full, ds4_help_tool tool) {
     title(fp, c, "Prompt And Sampling");
-    opt(fp, c, "-n, --tokens N", "Maximum generated tokens.");
+    opt(fp, c, "-n, --tokens N", tool == DS4_HELP_AGENT ?
+        "Limit each reply to N tokens, including thinking. Defaults to 1,000,000. Compaction preserves the count." :
+        "Maximum generated tokens.");
     opt(fp, c, "--temp F", "Sampling temperature. 0 is greedy/deterministic.");
     opt(fp, c, "--top-k N", "Keep the N most likely tokens (0 disables).");
     opt(fp, c, "--presence-penalty F", "Subtract F from the score of each token already generated in this reply (-2 to 2).");

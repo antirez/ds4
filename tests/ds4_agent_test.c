@@ -1106,6 +1106,11 @@ int main(int argc, char **argv) {
     agent_config cfg = parse_options((int)(sizeof(options) / sizeof(options[0])), options);
     AGENT_TEST_ASSERT(cfg.engine.vision_path && !strcmp(cfg.engine.vision_path, "mmproj.gguf"));
     AGENT_TEST_ASSERT(cfg.engine.model_path && !strcmp(cfg.engine.model_path, "qwen.gguf"));
+    AGENT_TEST_ASSERT(cfg.gen.n_predict == 1000000);
+    char *limited[] = {"ds4-agent", "--ctx", "4096", "-n", "17"};
+    AGENT_TEST_ASSERT(parse_options(5, limited).gen.n_predict == 17);
+    char *long_reply[] = {"ds4-agent", "--ctx", "4096", "--tokens", "123456"};
+    AGENT_TEST_ASSERT(parse_options(5, long_reply).gen.n_predict == 123456);
     ds4_agent_unit_tests_run();
     test_v41_tool_syntax();
     test_qwen_tool_syntax();
