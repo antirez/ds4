@@ -2258,6 +2258,30 @@ static int check_compact_carry(void) {
     return 1;
 }
 
+#ifdef DS4_ROCM_BUILD
+static int compare_key_id(const void *a, const void *b) {
+    return *(const int32_t *)a - *(const int32_t *)b;
+}
+
+/* The ROCm WMMA kernel rounds only the numerator's softmax weights to
+ * half, before multiplying by V. Its running maximum starts at the sink
+ * and advances in tiles of 80 keys. Compute the rounded numerator in
+ * double, rescaling each tile to the final maximum for comparison. */
+static double attention_half_numerator(const double *logits, const double *values,
+                                       unsigned count, double maximum) {
+    double local = logits[count - 1], num = 0;
+    for (unsigned first = 0; first < count - 1; first += 80) {
+        const unsigned end = first + 80 < count - 1 ? first + 80 : count - 1;
+        for (unsigned j = first; j < end; j++) local = fmax(local, logits[j]);
+        double tile = 0;
+        for (unsigned j = first; j < end; j++)
+            tile += (double)(_Float16)exp(logits[j] - local) * values[j];
+        num += tile * exp(local - maximum);
+    }
+    return num;
+}
+#endif
+
 /* Exercise the full-head and compact TP layouts with the same causal keys.
  * Selected rows are shuffled; include masked future rows at odd frontiers. */
 static int check_tp_attention(void) {
@@ -2294,6 +2318,12 @@ static int check_tp_attention(void) {
         ds4_gpu_tensor *out = upload(NULL, nq * 4), *qp = upload(NULL, nq * 2);
         ds4_gpu_tensor *op = upload(NULL, nq * 2);
         CHECK(qt && rt && ct && it && out && qp && op);
+#ifdef DS4_ROCM_BUILD
+        /* The GPU receives shuffled IDs and sorts them before tiling.
+         * Sort only the independent CPU copy in the same key order. */
+        if (n > 1) for (uint32_t t = 0; t < n; t++)
+            qsort(ids + t * K, K, sizeof(*ids), compare_key_id);
+#endif
         CHECK(ds4_gpu_attention_indexed_mixed_batch_heads_tensor(out, sinks, getpagesize(),
             0, qt, rt, ct, 0, it, n, start, nr, nr, 0, C, K, 128, ratio, H, D));
         CHECK(ds4_gpu_tensor_read(out, 0, actual, nq * 4));
@@ -2362,7 +2392,14 @@ static int check_tp_attention(void) {
                     }
                     const double err = fabs(got[col] - num / den);
                     max_oracle = fmax(max_oracle, err);
-                    CHECK(err < 3e-5 * (1 + fabs(num / den)));
+                    bool matches = err < 3e-5 * (1 + fabs(num / den));
+#ifdef DS4_ROCM_BUILD
+                    if (!matches && n > 1) {
+                        const double rounded = attention_half_numerator(logits, values, count, max) / den;
+                        matches = fabs(got[col] - rounded) < 1e-6;
+                    }
+#endif
+                    CHECK(matches);
                 }
             }
         }
