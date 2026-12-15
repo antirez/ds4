@@ -539,6 +539,11 @@ int ds4_gpu_stream_expert_cache_prepare_selected_batch(
 #ifdef DS4_ROCM_BUILD
 int ds4_gpu_stream_expert_cache_load_layer(
         const ds4_gpu_stream_expert_table *table);
+/* Wait for this layer and submit the next one to the existing disk workers.
+ * Pass NULL for the last layer. Release also drains an interrupted sweep. */
+int ds4_gpu_stream_expert_cache_advance_layer(
+        const ds4_gpu_stream_expert_table *current,
+        const ds4_gpu_stream_expert_table *next);
 int ds4_gpu_stream_expert_cache_seed_from_layer_selected(
         const ds4_gpu_stream_expert_table *table,
         const ds4_gpu_tensor             *selected,

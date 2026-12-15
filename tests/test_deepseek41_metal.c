@@ -2392,10 +2392,49 @@ static int check_stream_layers(void) {
     puts("V4.1 Metal SSD layer reads, slot reuse and cancellation: PASS");
     return 1;
 }
+#elif defined(DS4_ROCM_BUILD)
+static int check_stream_layers(void) {
+    enum { EXPERTS = 384, STRIDE = 4096, PLANE = EXPERTS * STRIDE };
+    const size_t size = 9 * PLANE;
+    FILE *f = tmpfile();
+    CHECK(f && ftruncate(fileno(f), size) == 0);
+    void *map = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fileno(f), 0);
+    CHECK(map != MAP_FAILED);
+    ds4_gpu_set_ssd_streaming(true);
+    CHECK(ds4_gpu_set_model_map(map, size) && ds4_gpu_set_model_fd_for_map(fileno(f), map));
+    ds4_gpu_stream_expert_table t[3];
+    for (unsigned i = 0; i < 3; i++) {
+        const size_t off = 3 * i * PLANE;
+        t[i] = (ds4_gpu_stream_expert_table){
+            .model_map = map, .model_size = size, .layer = i, .n_total_expert = EXPERTS,
+            .gate_offset = off, .up_offset = off + PLANE, .down_offset = off + 2 * PLANE,
+            .gate_expert_bytes = STRIDE, .down_expert_bytes = STRIDE,
+        };
+    }
+    CHECK(!ds4_gpu_stream_expert_cache_advance_layer(t, t + 2));
+    CHECK(ds4_gpu_stream_expert_cache_advance_layer(t, t + 1));
+    CHECK(!ds4_gpu_stream_expert_cache_advance_layer(t, NULL));
+    /* Cancel with the second slot in flight, then reuse both slots. */
+    CHECK(ds4_gpu_stream_expert_cache_release_layer_cache());
+    CHECK(ds4_gpu_stream_expert_cache_advance_layer(t, t + 1));
+    CHECK(ds4_gpu_stream_expert_cache_advance_layer(t + 1, t + 2));
+    CHECK(ds4_gpu_stream_expert_cache_advance_layer(t + 2, NULL));
+    CHECK(ds4_gpu_stream_expert_cache_release_layer_cache());
+    /* An async short read must fail at the point of consumption. */
+    CHECK(ftruncate(fileno(f), size - 1) == 0);
+    CHECK(ds4_gpu_stream_expert_cache_advance_layer(t + 1, t + 2));
+    CHECK(!ds4_gpu_stream_expert_cache_advance_layer(t + 2, NULL));
+    CHECK(ds4_gpu_stream_expert_cache_release_layer_cache());
+    ds4_gpu_set_ssd_streaming(false);
+    munmap(map, size);
+    fclose(f);
+    puts("V4.1 ROCm SSD layer reads, slot reuse and cancellation: PASS");
+    return 1;
+}
 #endif
 
 int main(int argc, char **argv) {
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(DS4_ROCM_BUILD)
     if (argc == 2 && !strcmp(argv[1], "--stream-layers")) {
         const int ok = ds4_gpu_init() && check_stream_layers();
         ds4_gpu_cleanup();
@@ -2534,7 +2573,7 @@ int main(int argc, char **argv) {
     ok = ok && check_split_collapse();
     ok = ok && check_index_score_bf16();
     ok = ok && check_decode_topk();
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(DS4_ROCM_BUILD)
     ok = ok && check_stream_layers();
 #endif
     ds4_gpu_cleanup();

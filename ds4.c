@@ -44385,15 +44385,15 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
                         false, true, false, false, &prepare, 1);
 #endif
 #ifdef DS4_ROCM_BUILD
-            /* Keep full expert layers out of the static tensor cache. The
-             * two bounded layer slots are already reserved by admission. */
+            /* Fetch L+1 during L. The next slot is separate from the
+             * layer whose weights are about to be consumed. */
             if (ok) ok = metal_graph_stream_map_layer_decode(m, w, il);
             if (ok) {
-                const ds4_gpu_stream_expert_table table = graph_stream_expert_table_make(m,
-                    &w->layer[il], il,
-                    routed_expert_row_bytes(w->layer[il].ffn_gate_exps) * DS4_N_FF_EXP,
-                    routed_expert_row_bytes(w->layer[il].ffn_down_exps) * DS4_N_EMBD);
-                ok = ds4_gpu_stream_expert_cache_load_layer(&table) != 0;
+                const ds4_gpu_stream_expert_table table = ds41_expert_table(m, w->layer + il, il);
+                const bool more = il + 1u < (encoder_only ? 20u : DS4_N_LAYER);
+                ds4_gpu_stream_expert_table next;
+                if (more) next = ds41_expert_table(m, w->layer + il + 1u, il + 1u);
+                ok = ds4_gpu_stream_expert_cache_advance_layer(&table, more ? &next : NULL) != 0;
             }
 #else
             if (ok) ok = metal_graph_stream_map_layer(m, w, il);

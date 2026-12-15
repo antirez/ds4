@@ -681,7 +681,11 @@ static void cuda_stream_resident_cache_release(void) {
     g_stream_expert_slot_count = 0;
 }
 
-static void cuda_stream_layer_expert_cache_release(void) {
+static int cuda_stream_layer_finish(void);
+
+static int cuda_stream_layer_expert_cache_release(void) {
+    /* A canceled sweep can still have workers uploading into the other slot. */
+    int ok = cuda_stream_layer_finish();
     bool any_active = false;
     for (uint32_t i = 0; i < 2u; i++) {
         if (g_stream_layer_expert_cache[i].base) {
@@ -696,6 +700,7 @@ static void cuda_stream_layer_expert_cache_release(void) {
                     DS4_GPU_LOG_PREFIX "streaming full-layer expert cache "
                     "release sync failed: %s\n",
                     cudaGetErrorString(sync_err));
+            ok = 0;
             (void)cudaGetLastError();
         }
     }
@@ -704,6 +709,7 @@ static void cuda_stream_layer_expert_cache_release(void) {
         if (c.base) (void)cudaFree(c.base);
         memset(&c, 0, sizeof(c));
     }
+    return ok;
 }
 
 static void cuda_stream_read_stage_release(void) {
@@ -2560,16 +2566,34 @@ static int cuda_stream_layer_expert_cache_apply(
     return 0;
 }
 
-static int cuda_stream_layer_expert_cache_load(
-        const void *model_map,
-        uint64_t model_size,
-        uint32_t layer,
-        uint32_t n_total_expert,
-        uint64_t gate_offset,
-        uint64_t up_offset,
-        uint64_t down_offset,
-        uint64_t gate_expert_bytes,
-        uint64_t down_expert_bytes) {
+/* V4.1 pipelines adjacent layers using the two slots already budgeted for
+ * prefill. The graph thread owns both slots and submits at most one read
+ * batch. Workers see only the immutable destination spans. Publish the
+ * layer to the MoE kernels only after every read and upload has finished. */
+static struct {
+    cuda_stream_layer_expert_cache *slot;
+    uint32_t count;
+    cuda_stream_read_job jobs[DS4_ROCM_STREAM_READ_MAX_JOBS];
+} g_stream_layer_pending;
+
+static int cuda_stream_layer_finish(void) {
+    auto &p = g_stream_layer_pending;
+    if (!p.slot) return 1;
+    const int ok = cuda_stream_read_jobs_wait(p.jobs, p.count);
+    cuda_stream_read_jobs_free(p.jobs, p.count);
+    p.slot->active = ok;
+    p.slot = NULL;
+    return ok;
+}
+
+static int cuda_stream_layer_start(const ds4_gpu_stream_expert_table *t) {
+    if (!t || g_stream_layer_pending.slot || g_stream_selected_pending.active ||
+        g_stream_batch_selected_pending.active) return 0;
+    const void *model_map = t->model_map;
+    const uint64_t model_size = t->model_size;
+    const uint32_t layer = t->layer, n_total_expert = t->n_total_expert;
+    const uint64_t gate_offset = t->gate_offset, up_offset = t->up_offset, down_offset = t->down_offset;
+    const uint64_t gate_expert_bytes = t->gate_expert_bytes, down_expert_bytes = t->down_expert_bytes;
     if (!g_ssd_streaming_mode ||
         !model_map ||
         model_size == 0 ||
@@ -2609,6 +2633,10 @@ static int cuda_stream_layer_expert_cache_load(
 
     cuda_stream_layer_expert_cache &slot =
         g_stream_layer_expert_cache[layer & 1u];
+    /* HIP command submission does not imply completion. The previous
+     * consumer of this parity slot ran on the compute stream, whereas
+     * disk workers use nonblocking upload streams. */
+    if (slot.active && !cuda_ok(cudaStreamSynchronize(0), "prefill layer reuse")) return 0;
     slot.active = 0;
     if (slot.capacity < total_bytes) {
         if (slot.base) {
@@ -2653,11 +2681,7 @@ static int cuda_stream_layer_expert_cache_load(
         return 0;
     }
     const uint32_t read_job_count = (uint32_t)read_job_count64;
-    cuda_stream_read_job *jobs =
-        (cuda_stream_read_job *)calloc((size_t)read_job_count, sizeof(jobs[0]));
-    if (!jobs) return 0;
-
-    int ok = 1;
+    cuda_stream_read_job *jobs = g_stream_layer_pending.jobs;
     uint32_t j = 0;
     for (uint64_t off = 0; off < gate_bytes; off += read_chunk) {
         const uint64_t n = gate_bytes - off < read_chunk ? gate_bytes - off : read_chunk;
@@ -2671,15 +2695,9 @@ static int cuda_stream_layer_expert_cache_load(
         const uint64_t n = down_bytes - off < read_chunk ? down_bytes - off : read_chunk;
         jobs[j++] = {slot.down + off, down_offset + off, n, NULL, NULL, 0, 0};
     }
-    if (j != read_job_count ||
-        !cuda_stream_read_jobs_parallel(jobs, read_job_count)) {
-        ok = 0;
-    }
-    cuda_stream_read_jobs_free(jobs, read_job_count);
-    free(jobs);
-    if (!ok) return 0;
-
-    slot.active = 1;
+    if (j != read_job_count || !cuda_stream_read_jobs_start(jobs, j)) return 0;
+    g_stream_layer_pending.slot = &slot;
+    g_stream_layer_pending.count = j;
     slot.model_map = model_map;
     slot.layer = layer;
     slot.n_total_expert = n_total_expert;
