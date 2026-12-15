@@ -475,6 +475,9 @@ typedef struct ds4_gpu_stream_expert_table {
     uint64_t    down_expert_bytes;
 } ds4_gpu_stream_expert_table;
 #ifdef __APPLE__
+/* Scalar V4.1 decode may borrow the idle prefill reserve. Return it with
+ * zero bytes before any full layer is mapped or staged. */
+int ds4_gpu_stream_expert_cache_decode_reserve(uint64_t bytes);
 /* Two layers of routed weights share the existing prefill reserve. Open
  * after mapping the static tensors. Advance only after the previous layer
  * has drained, and close even on cancellation or a failed read. */

@@ -43626,6 +43626,9 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model 
                                              const ds4_weights *w, int token, float *logits) {
     if (!g || !g->valid || g->pos >= g->ctx || token < 0 || (uint32_t)token >= DS4_N_VOCAB) return false;
 #ifdef __APPLE__
+    if (g->streaming && logits && !g->quality && !g->imatrix && g->tp_world == 1 &&
+        !g->encoder_resident && g->prefill_expert_reserve &&
+        !ds4_gpu_stream_expert_cache_decode_reserve(g->prefill_expert_reserve)) return false;
     g->forecast_enabled = g->streaming && logits && !g->quality && !g->imatrix &&
         DS4_N_EXPERT_USED >= DS4_V41_LOOKAHEAD_EXPERTS && g->tp_world == 1 && !ds41_image_at(g, g->pos) && ds41_should_forecast(g);
     if (g->forecast_enabled && !g->forecast_ids) {
@@ -44134,6 +44137,7 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
      * matrix shapes and the 127 previous keys exactly as in two passes. */
     uint32_t prefix = total_count;
 #ifdef __APPLE__
+    if (g->streaming && !ds4_gpu_stream_expert_cache_decode_reserve(0)) return false;
     if (g->streaming && !g->encoder_resident && total_count >= 8192u)
         prefix -= prefix % 2048u;
 #endif
