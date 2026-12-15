@@ -43900,7 +43900,7 @@ static bool ds41_stream_selection_enabled(void) {
 /* Below the ordinary batch threshold, amortize SSD latency only when the
  * selected-expert sweep is available. Tiny appends keep the decode path. */
 static bool ds41_stream_short_rows(const ds41_gpu_graph *g, uint32_t n) {
-    if (n < 96u || n >= 256u || g->prefill_cap < 256u || !ds41_stream_direct_enabled(g)) return false;
+    if (n < 64u || n >= 256u || g->prefill_cap < 256u || !ds41_stream_direct_enabled(g)) return false;
     /* A warm Q2 cache can serve a small follow-up and the first generated
      * token faster than releasing and restoring the extra decode slots. */
     if (g->pos && n < 192u &&
