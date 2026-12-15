@@ -44328,12 +44328,14 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
         /* In a single short batch the router tells us the entire working
          * set at once. Predict more as the batch grows. Beyond this range
          * straight sequential reads overlap better on the M5 Max. */
-        const uint32_t limit = w->layer[0].ffn_gate_exps->type == DS4_TENSOR_MXFP4 ? 1536u : 1024u;
+        const uint32_t limit = w->layer[0].ffn_gate_exps->type == DS4_TENSOR_MXFP4 ? 2048u : 1024u;
         const bool selective = !wide && allow_batch_hc && !g->image_count && !g->quality &&
             DS4_N_EXPERT_USED == 6 && total_count <= limit &&
             ds41_stream_selection_enabled();
-        const uint32_t lookahead = !selective ? 0u : total_count < 256u ?
+        uint32_t lookahead = !selective ? 0u : total_count < 256u ?
             32u + total_count / 6u : 64u + total_count / 8u;
+        /* Past this point extra guesses cost more reads than they hide. */
+        if (lookahead > 256u) lookahead = 256u;
         ok = metal_graph_stream_map_decode_static_all(m, w);
         if (ok) layers = ds4_gpu_stream_layers_open(&first, g->table[0].fd,
             g->prefill_expert_reserve, metal_graph_stream_prefill_layer_pagein_threads(), lookahead);
