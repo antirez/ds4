@@ -43858,22 +43858,36 @@ static bool ds41_stream_layers_fit(const ds4_weights *w, uint64_t reserve) {
  * routes take precedence over the rest of the prompt's popular experts. */
 static bool ds41_prefill_seed(ds41_gpu_graph *g, const ds4_model *m,
                              const ds4_layer_weights *l, uint32_t il, uint32_t count) {
-#if defined(__APPLE__) && !defined(DS4_NO_GPU)
-    if (!g->streaming || getenv("DS4_METAL_DISABLE_STREAMING_PREFILL_CACHE_SEED")) return true;
+#if (defined(__APPLE__) || defined(DS4_ROCM_BUILD)) && !defined(DS4_NO_GPU)
+    if (!g->streaming) return true;
+#ifdef DS4_ROCM_BUILD
+    if (getenv("DS4_ROCM_DISABLE_STREAMING_PREFILL_CACHE_SEED")) return true;
+#else
+    if (getenv("DS4_METAL_DISABLE_STREAMING_PREFILL_CACHE_SEED")) return true;
+#endif
     uint32_t target = ds4_gpu_stream_expert_cache_configured_count() / DS4_N_LAYER;
     if (target > DS4_N_EXPERT) target = DS4_N_EXPERT;
     if (!target) return true;
+    int32_t *copy = NULL;
+#ifdef DS4_ROCM_BUILD
+    /* Only the route IDs cross to the CPU. The weights stay on the GPU. */
+    const size_t bytes = (size_t)count * DS4_N_EXPERT_USED * sizeof(*copy);
+    copy = xmalloc(bytes);
+    const int32_t *selected = ds4_gpu_tensor_read(g->batch.selected, 0, copy, bytes) ? copy : NULL;
+#else
     const int32_t *selected = ds4_gpu_tensor_contents(g->batch.selected);
-    if (!selected) return false;
+#endif
+    if (!selected) { free(copy); return false; }
     uint32_t frequency[DS4_MAX_EXPERT] = {0};
     const uint32_t recent = count < 32u ? count : 32u;
     for (uint32_t t = 0; t < count; t++) {
         for (uint32_t j = 0; j < DS4_N_EXPERT_USED; j++) {
             const int32_t id = selected[t * DS4_N_EXPERT_USED + j];
-            if (id < 0 || (uint32_t)id >= DS4_N_EXPERT) return false;
+            if (id < 0 || (uint32_t)id >= DS4_N_EXPERT) { free(copy); return false; }
             frequency[id] += 1u + (t >= count - recent ? count * DS4_N_EXPERT_USED : 0u);
         }
     }
+    free(copy);
     int32_t experts[DS4_MAX_EXPERT];
     uint32_t priority[DS4_MAX_EXPERT], n = 0;
     while (n < target) {
@@ -43889,10 +43903,14 @@ static bool ds41_prefill_seed(ds41_gpu_graph *g, const ds4_model *m,
     }
     if (!n) return true;
     const ds4_gpu_stream_expert_table table = ds41_expert_table(m, l, il);
+#ifdef DS4_ROCM_BUILD
+    return ds4_gpu_stream_expert_cache_seed_experts(&table, experts, priority, n) != 0;
+#else
     if (!ds4_gpu_begin_commands()) return false;
     const bool ok = ds4_gpu_stream_expert_cache_seed_experts_gpu_copy(&table, experts, priority, n) != 0;
     const bool ended = ds4_gpu_end_commands() != 0;
     return ended && ok;
+#endif
 #else
     (void)g; (void)m; (void)l; (void)il; (void)count;
     return true;

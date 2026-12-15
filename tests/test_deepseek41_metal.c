@@ -2401,6 +2401,7 @@ static int check_stream_layers(void) {
     void *map = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fileno(f), 0);
     CHECK(map != MAP_FAILED);
     ds4_gpu_set_ssd_streaming(true);
+    ds4_gpu_set_streaming_expert_cache_budget(192);
     CHECK(ds4_gpu_set_model_map(map, size) && ds4_gpu_set_model_fd_for_map(fileno(f), map));
     ds4_gpu_stream_expert_table t[3];
     for (unsigned i = 0; i < 3; i++) {
@@ -2417,6 +2418,9 @@ static int check_stream_layers(void) {
     /* Cancel with the second slot in flight, then reuse both slots. */
     CHECK(ds4_gpu_stream_expert_cache_release_layer_cache());
     CHECK(ds4_gpu_stream_expert_cache_advance_layer(t, t + 1));
+    const int32_t ids[] = {7, 5, 7, EXPERTS - 1};
+    CHECK(ds4_gpu_stream_expert_cache_seed_experts(t, ids, NULL, 4));
+    CHECK(ds4_gpu_stream_expert_cache_current_count() == 3);
     CHECK(ds4_gpu_stream_expert_cache_advance_layer(t + 1, t + 2));
     CHECK(ds4_gpu_stream_expert_cache_advance_layer(t + 2, NULL));
     CHECK(ds4_gpu_stream_expert_cache_release_layer_cache());

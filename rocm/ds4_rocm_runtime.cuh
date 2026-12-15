@@ -2814,7 +2814,16 @@ static int cuda_stream_resident_seed_experts(
         g_stream_cache_stats.seed_unique += chosen_count;
     }
 
-    const int use_fd =
+    const char *gate = (const char *)model_map + gate_offset;
+    const char *up = (const char *)model_map + up_offset;
+    const char *down = (const char *)model_map + down_offset;
+    const int staged = cuda_stream_layer_expert_cache_apply(model_map, layer, n_total_expert,
+            gate_offset, up_offset, down_offset, gate_expert_bytes, down_expert_bytes,
+            &gate, &up, &down);
+    /* While the workers read L+1 we can only seed from L's completed slot. */
+    if (!staged && g_stream_layer_pending.slot) return 1;
+    const auto kind = staged ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice;
+    const int use_fd = !staged &&
         g_model_fd >= 0 &&
         (g_model_fd_host_base == NULL || model_map == g_model_fd_host_base);
     if (!use_fd && !cuda_stream_selected_ensure_stream()) return 1;
@@ -2885,22 +2894,22 @@ static int cuda_stream_resident_seed_experts(
                  NULL, NULL, 0, 0};
         } else {
             cudaError_t err = cudaMemcpyAsync(entry.gate,
-                                              (const char *)model_map + gate_offset + gate_rel,
+                                              gate + gate_rel,
                                               (size_t)gate_expert_bytes,
-                                              cudaMemcpyHostToDevice,
+                                              kind,
                                               g_stream_selected_upload_stream);
             if (err == cudaSuccess) {
                 err = cudaMemcpyAsync(entry.up,
-                                      (const char *)model_map + up_offset + gate_rel,
+                                      up + gate_rel,
                                       (size_t)gate_expert_bytes,
-                                      cudaMemcpyHostToDevice,
+                                      kind,
                                       g_stream_selected_upload_stream);
             }
             if (err == cudaSuccess) {
                 err = cudaMemcpyAsync(entry.down,
-                                      (const char *)model_map + down_offset + down_rel,
+                                      down + down_rel,
                                       (size_t)down_expert_bytes,
-                                      cudaMemcpyHostToDevice,
+                                      kind,
                                       g_stream_selected_upload_stream);
             }
             if (err != cudaSuccess) {
@@ -2919,7 +2928,7 @@ static int cuda_stream_resident_seed_experts(
         ok = cuda_stream_read_jobs_parallel(read_jobs, read_job_count) &&
              cuda_stream_selected_upload_read_jobs(read_jobs, read_job_count);
         cuda_stream_read_jobs_free(read_jobs, read_job_count);
-    } else if (ok && !use_fd) {
+    } else if (!use_fd) {
         cudaError_t err = cudaStreamSynchronize(g_stream_selected_upload_stream);
         if (err != cudaSuccess) {
             fprintf(stderr,
