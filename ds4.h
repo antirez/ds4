@@ -148,6 +148,7 @@ typedef struct {
     uint64_t ssd_streaming_cache_bytes;
     uint32_t ssd_streaming_full_layers;
     uint32_t ssd_streaming_preload_experts;
+    float reuse_gating_alpha;
     uint64_t simulate_used_memory_bytes;
     bool warm_weights;
     bool quality;
