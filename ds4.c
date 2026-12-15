@@ -43021,8 +43021,9 @@ static bool ds41_graph_after_attention(ds41_gpu_graph *g, const ds4_model *m,
 }
 
 static bool ds41_graph_before_moe(ds41_gpu_graph *g, const ds4_model *m,
-                                 const ds4_layer_weights *l, uint32_t il) {
+                                 const ds4_layer_weights *l, uint32_t il, bool submit_attention) {
     return ds41_graph_before_attention(g, m, l, il) && ds41_attention(g, m, l, il, false) &&
+        (!submit_attention || ds4_gpu_flush_commands()) &&
         (g->tp_world == 2 ? ds41_graph_after_attention(g, m, l, il) : ds41_hc_mix(g, m, l, true, g->attn_split));
 }
 
@@ -43421,8 +43422,8 @@ static bool ds41_should_forecast(ds41_gpu_graph *g) {
 #endif
 
 static bool ds41_graph_layer(ds41_gpu_graph *g, const ds4_model *m,
-                            const ds4_layer_weights *l, uint32_t il, int token) {
-    return ds41_graph_before_moe(g, m, l, il) &&
+                            const ds4_layer_weights *l, uint32_t il, int token, bool submit_attention) {
+    return ds41_graph_before_moe(g, m, l, il, submit_attention) &&
         ds41_moe(g, m, l, il, (uint32_t)token) &&
         ds41_graph_after_moe(g, m, l, il, il + 1u == DS4_N_LAYER);
 }
@@ -43461,7 +43462,7 @@ static bool ds41_graph_decode_layer(ds41_gpu_graph *g, const ds4_model *m,
         g_expert_profile.active || getenv("DS4_CUDA_MOE_PROFILE") ||
         metal_graph_debug_get_config()->prefix ||
         !ds4_gpu_decode_graphs_supported())
-        return ds41_graph_layer(g, m, l, il, token);
+        return ds41_graph_layer(g, m, l, il, token, false);
     return ds41_decode_island(g, m, l, il, 0) &&
         ds41_attention(g, m, l, il, true) && ds41_decode_island(g, m, l, il, 2) &&
         ds41_sum_partial(g, g->block, il, DS4_TP_GATE_ATTN) &&
@@ -43733,6 +43734,17 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model 
         !getenv(g->tp_world == 2 ? "DS4_METAL_DISABLE_V41_TP_DECODE_QUEUE"
                                  : "DS4_METAL_DISABLE_V41_DECODE_QUEUE");
     const bool queued_head = queue_layers && logits && g->tp_world == 1 && !ds41_queued_head_off();
+    /* Streamed decode has to read back the route on each layer. Submit
+     * attention while the CPU encodes the router, in place of the usual
+     * end-of-layer flush. Honour explicit command buffer settings. */
+#ifdef __APPLE__
+    const bool submit_attention = queue_layers && g->streaming && g->tp_world == 1 &&
+        w->layer[0].ffn_gate_exps->type == DS4_TENSOR_IQ2_XXS &&
+        !getenv("DS4_METAL_V41_DECODE_FLUSH_LAYERS");
+#else
+    const bool submit_attention = false;
+#endif
+    const uint32_t flush_layers = submit_attention ? 0u : ds41_decode_flush_layers();
     g->scalar_decode = true;
     g->rope_tab_pos = 0;
 #ifdef __APPLE__
@@ -43766,7 +43778,7 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model 
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
             ok = ds41_graph_decode_layer(g, m, l, il, token);
 #else
-            ok = ds41_graph_layer(g, m, l, il, token);
+            ok = ds41_graph_layer(g, m, l, il, token, submit_attention);
 #endif
         }
         /* TP gates already submit ordered, bounded command buffers; they keep
@@ -43783,7 +43795,6 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model 
         if (!ok) fprintf(stderr, "ds4: V4.1 layer %u failed at position %u\n", il, g->pos);
         if (ok && drain && !layer_resident && il + 1u < DS4_N_LAYER)
             ok = ds4_gpu_begin_commands() != 0;
-        const uint32_t flush_layers = ds41_decode_flush_layers();
         /* the first flush follows layer 0, so the GPU starts a token early */
 #ifdef __APPLE__
         const bool tp_inline_gates = g->tp_world == 2 && ds4_gpu_tp_decode_inline_gates();
@@ -44551,8 +44562,8 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
 #undef DS41_USE_ROW
                 row.engram_rows_b = row.engram_rows;   /* the row holds whichever table this layer reads */
                 ok = batch_attention ? ds41_graph_before_attention(&row, m, &w->layer[il], il) :
-                    (batch_moe || gather) ? ds41_graph_before_moe(&row, m, &w->layer[il], il) :
-                    ds41_graph_layer(&row, m, &w->layer[il], il, tokens[off + t]);
+                    (batch_moe || gather) ? ds41_graph_before_moe(&row, m, &w->layer[il], il, false) :
+                    ds41_graph_layer(&row, m, &w->layer[il], il, tokens[off + t], false);
             }
             if (ok && batch_attention) {
                 const ds4_layer_weights *l = &w->layer[il];
