@@ -2268,6 +2268,7 @@ static int check_tp_attention(void) {
     return 1;
 }
 
+#ifdef __APPLE__
 /* Only the static page is mapped. The nine matrices must come from the
  * file, even when layer two reuses the storage that held layer zero. */
 static int check_stream_layers(void) {
@@ -2320,6 +2321,14 @@ static int check_stream_layers(void) {
     s = ds4_gpu_stream_layers_open(table, fileno(f), 6 * bytes, 2, 0);
     CHECK(s);
     ds4_gpu_stream_layers_close(s);
+    /* A failed demand read must never expose an uninitialized expert. */
+    CHECK(ftruncate(fileno(f), page + 3 * bytes - 1) == 0);
+    s = ds4_gpu_stream_layers_open(table, fileno(f), 6 * bytes, 2, 1);
+    CHECK(s && ds4_gpu_stream_layers_advance(s, 0, NULL));
+    const int32_t invalid = 2, missing = 1;
+    CHECK(!ds4_gpu_stream_layers_select(s, 0, &invalid, NULL, 1, 1));
+    CHECK(!ds4_gpu_stream_layers_select(s, 0, &missing, NULL, 1, 1));
+    ds4_gpu_stream_layers_close(s);
     ds4_gpu_set_ssd_streaming(false);
     ds4_gpu_tensor_free(x);
     ds4_gpu_tensor_free(out);
@@ -2328,13 +2337,16 @@ static int check_stream_layers(void) {
     puts("V4.1 Metal SSD layer reads, slot reuse and cancellation: PASS");
     return 1;
 }
+#endif
 
 int main(int argc, char **argv) {
+#ifdef __APPLE__
     if (argc == 2 && !strcmp(argv[1], "--stream-layers")) {
         const int ok = ds4_gpu_init() && check_stream_layers();
         ds4_gpu_cleanup();
         return ok ? 0 : 1;
     }
+#endif
     if (argc == 2 && !strcmp(argv[1], "--embedding")) {
         const int ok = ds4_gpu_init() && check_embedding();
         ds4_gpu_cleanup();
@@ -2467,7 +2479,9 @@ int main(int argc, char **argv) {
     ok = ok && check_split_collapse();
     ok = ok && check_index_score_bf16();
     ok = ok && check_decode_topk();
+#ifdef __APPLE__
     ok = ok && check_stream_layers();
+#endif
     ds4_gpu_cleanup();
     return ok ? 0 : 1;
 }
