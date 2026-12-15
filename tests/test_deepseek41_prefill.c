@@ -68,6 +68,17 @@ static int check_dispatch(void) {
     g.pos = 0;
 #if !defined(DS4_ROCM_BUILD)
 #ifdef __APPLE__
+    g.prefill_expert_reserve = UINT64_C(8) << 30;
+    CHECK(ds41_prefill_count(&g, 95) == 1);
+    CHECK(ds41_prefill_count(&g, 96) == 96);
+    CHECK(ds41_prefill_count(&g, 255) == 255);
+    g.pos = 7;
+    CHECK(ds41_prefill_count(&g, 128) == 1);  /* half the experts fit */
+    g.pos = 0;
+    CHECK(setenv("DS4_METAL_DISABLE_V41_DIRECT_PREFILL", "1", 1) == 0);
+    CHECK(ds41_prefill_count(&g, 128) == 1);
+    CHECK(unsetenv("DS4_METAL_DISABLE_V41_DIRECT_PREFILL") == 0);
+    g.prefill_expert_reserve = 0;
     CHECK(ds41_prefill_count(&g, 2048 + 31) == 2048);
     CHECK(ds41_prefill_count(&g, 2048 + 32) == 2080);
     CHECK(ds41_prefill_count(&g, 2303) == 2303);
