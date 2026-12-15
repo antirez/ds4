@@ -77,19 +77,41 @@ Leave expert preloading enabled for normal use. `--ssd-streaming-cold` and
 `--ssd-streaming-preload-experts N` are mainly useful for controlled measurements.
 See [benchmarking](PERFORMANCE.md) and the [release QA guide](../QA_BEFORE_RELEASES.md).
 
-## V4.1 Flash decode on Metal
+## V4.1 Flash on Metal
 
-During single-GPU text generation, the runtime measures how much data the
-process reads from storage per token. When those reads are substantial, it
-runs the next layer's router early and asks macOS to read ahead for up to four
-likely experts. The real router still selects and weights every expert using
-the completed layer output. For the mixed-Q2 checkpoint, reads for confirmed
-cache misses start as soon as that choice is ready, while Metal runs the
-shared expert. As the file warms in the OS cache, the runtime stops making
-predictions to save the extra GPU work.
+On a single Mac, a long prompt can be quite a bit faster per token than a
+short one. Once we have read a layer we can use it for thousands of tokens.
+With the same layer in memory we also process the last few rows of the prompt,
+keeping the same batch sizes and order of operations they had on their own.
+
+The prefill reserve in the startup report usually fits two layers of experts.
+While Metal runs one, we read the next one straight into the other buffer,
+reusing any experts already in the cache. With a short prompt many experts
+will never be used. Here we collect the choices for all the rows in a batch
+and read just the missing experts. We can also start part of the next read
+early, by running the next layer's router on the current layer's input to
+the feed-forward network.
+
+The progress bar counts work across layers. For example, on a single pass
+over 1,916 tokens, 75% means we finished 30 of the 40 layers. The rate is
+the average since the start of the prompt. Layers can take different amounts
+of time, depending on how much they have to read and how much work they do.
+
+During generation we can keep more experts in the memory reserved for
+prefill. We give that memory back before the next layer sweep. Very short
+appends can use the same path as generation and keep the cache warm.
+
+When disk reads per token are high, we ask macOS to read ahead for up to
+four likely experts in the next layer. On both Q2 and MXFP4 we start the
+confirmed reads first, so they can run while Metal computes the shared
+expert. As the file warms up we stop predicting. A wrong prediction can
+cost an extra read. Only the real router selects the six experts and their
+weights, in prefill and in generation.
 
 For comparisons, set `DS4_METAL_V41_SSD_LOOKAHEAD=0` to disable prediction
 or `DS4_METAL_V41_SSD_LOOKAHEAD=1` to force it during streamed decode.
+`DS4_METAL_DISABLE_V41_DIRECT_PREFILL=1` uses the older memory-mapped
+layer reads. Unset the variables to restore the defaults.
 
 ## CUDA expert reads
 
