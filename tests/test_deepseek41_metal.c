@@ -2424,6 +2424,14 @@ static int check_stream_layers(void) {
     CHECK(ds4_gpu_stream_expert_cache_advance_layer(t + 1, t + 2));
     CHECK(ds4_gpu_stream_expert_cache_advance_layer(t + 2, NULL));
     CHECK(ds4_gpu_stream_expert_cache_release_layer_cache());
+    /* Truncate the part holding a cached expert. Only a cache hit
+     * can now assemble this layer. A neighboring miss must still fail. */
+    CHECK(ftruncate(fileno(f), 3 * PLANE - STRIDE) == 0);
+    CHECK(ds4_gpu_stream_expert_cache_advance_layer(t, NULL));
+    CHECK(ds4_gpu_stream_expert_cache_current_count() == 3);
+    CHECK(ftruncate(fileno(f), 3 * PLANE - 2 * STRIDE) == 0);
+    CHECK(!ds4_gpu_stream_expert_cache_advance_layer(t, NULL));
+    CHECK(ds4_gpu_stream_expert_cache_release_layer_cache());
     /* An async short read must fail at the point of consumption. */
     CHECK(ftruncate(fileno(f), size - 1) == 0);
     CHECK(ds4_gpu_stream_expert_cache_advance_layer(t + 1, t + 2));

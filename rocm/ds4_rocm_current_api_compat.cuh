@@ -247,7 +247,7 @@ extern "C" int ds4_gpu_stream_expert_cache_prepare_selected_batch(
 
 extern "C" int ds4_gpu_stream_expert_cache_load_layer(
         const ds4_gpu_stream_expert_table *table) {
-    return cuda_stream_layer_start(table) && cuda_stream_layer_finish();
+    return cuda_stream_layer_start(table, false) && cuda_stream_layer_finish();
 }
 
 extern "C" int ds4_gpu_stream_expert_cache_advance_layer(
@@ -255,13 +255,13 @@ extern "C" int ds4_gpu_stream_expert_cache_advance_layer(
     if (!t || (next && (next->layer != t->layer + 1u || next->model_map != t->model_map ||
                         next->model_size != t->model_size))) return 0;
     if (g_stream_layer_pending.slot && g_stream_layer_pending.slot->layer != t->layer) return 0;
-    if (!g_stream_layer_pending.slot && !cuda_stream_layer_start(t)) return 0;
+    if (!g_stream_layer_pending.slot && !cuda_stream_layer_start(t, true)) return 0;
     if (!cuda_stream_layer_finish()) return 0;
     const char *gate, *up, *down;
     if (!cuda_stream_layer_expert_cache_apply(t->model_map, t->layer, t->n_total_expert,
             t->gate_offset, t->up_offset, t->down_offset, t->gate_expert_bytes,
             t->down_expert_bytes, &gate, &up, &down)) return 0;
-    return !next || cuda_stream_layer_start(next);
+    return !next || cuda_stream_layer_start(next, true);
 }
 
 extern "C" int ds4_gpu_stream_expert_cache_seed_from_layer_selected(
