@@ -2282,9 +2282,9 @@ static int check_stream_layers(void) {
     for (unsigned i = 0; i < 3; i++) {
         const uint64_t base = page + 3 * i * bytes;
         table[i] = (ds4_gpu_stream_expert_table){
-            .model_map = map, .model_size = size, .layer = i, .n_total_expert = 1,
+            .model_map = map, .model_size = size, .layer = i, .n_total_expert = 2,
             .gate_offset = base, .up_offset = base + bytes, .down_offset = base + 2 * bytes,
-            .gate_expert_bytes = bytes, .down_expert_bytes = bytes,
+            .gate_expert_bytes = bytes / 2, .down_expert_bytes = bytes / 2,
         };
         for (unsigned j = 0; j < 3; j++) {
             const float value = 3 * i + j + 1;
@@ -2296,21 +2296,28 @@ static int check_stream_layers(void) {
     ds4_gpu_tensor *x = upload(row, sizeof(row)), *out = upload(NULL, sizeof(result));
     ds4_gpu_set_ssd_streaming(true);
     CHECK(x && out && ds4_gpu_set_model_map_range(map, size, 0, page, page));
-    CHECK(!ds4_gpu_stream_layers_open(table, fileno(f), 6 * bytes - 1, 2));
-    ds4_gpu_stream_layers *s = ds4_gpu_stream_layers_open(table, fileno(f), 6 * bytes, 2);
-    CHECK(s);
-    for (unsigned i = 0; i < 3; i++) {
-        CHECK(ds4_gpu_stream_layers_advance(s, i, i < 2 ? &table[i + 1] : NULL));
-        for (unsigned j = 0; j < 3; j++) {
-            const uint64_t off = table[i].gate_offset + (j + 1) * bytes - WIDTH * sizeof(row);
-            CHECK(ds4_gpu_matmul_f32_tensor(out, map, size, off, WIDTH, WIDTH, x, 1));
-            CHECK(ds4_gpu_tensor_read(out, 0, result, sizeof(result)));
-            CHECK(result[WIDTH - 1] == (float)(3 * i + j + 1));
+    CHECK(!ds4_gpu_stream_layers_open(table, fileno(f), 6 * bytes - 1, 2, 0));
+    ds4_gpu_stream_layers *s;
+    for (unsigned predict = 0; predict <= 1; predict++) {
+        s = ds4_gpu_stream_layers_open(table, fileno(f), 6 * bytes, 2, predict);
+        CHECK(s);
+        for (unsigned i = 0; i < 3; i++) {
+            CHECK(ds4_gpu_stream_layers_advance(s, i, i < 2 ? &table[i + 1] : NULL));
+            /* Miss the second expert completely on layer one, predict it
+             * correctly on layer two. Both rows always need that expert. */
+            const int32_t ids[] = {1, 1}, forecast[] = {i != 0, i != 0};
+            if (predict) CHECK(ds4_gpu_stream_layers_select(s, i, ids, forecast, 2, 1));
+            for (unsigned j = 0; j < 3; j++) {
+                const uint64_t off = table[i].gate_offset + (j + 1) * bytes - WIDTH * sizeof(row);
+                CHECK(ds4_gpu_matmul_f32_tensor(out, map, size, off, WIDTH, WIDTH, x, 1));
+                CHECK(ds4_gpu_tensor_read(out, 0, result, sizeof(result)));
+                CHECK(result[WIDTH - 1] == (float)(3 * i + j + 1));
+            }
         }
+        ds4_gpu_stream_layers_close(s);
     }
-    ds4_gpu_stream_layers_close(s);
     /* A cancelled sweep must join outstanding reads before freeing storage. */
-    s = ds4_gpu_stream_layers_open(table, fileno(f), 6 * bytes, 2);
+    s = ds4_gpu_stream_layers_open(table, fileno(f), 6 * bytes, 2, 0);
     CHECK(s);
     ds4_gpu_stream_layers_close(s);
     ds4_gpu_set_ssd_streaming(false);

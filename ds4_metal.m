@@ -13827,31 +13827,34 @@ static int ds4_gpu_stream_expert_cache_entry_matches(
            e->gate_buffer && e->up_buffer && e->down_buffer;
 }
 
-/* The static model views stay installed for the entire sweep. Add the three
- * expert matrices as ordinary views only after their reads have completed.
- * The other slot is then free for the next layer. All consumers, including
- * the decode cache's blits, see exactly the original GGUF offsets. */
+/* Keep the static weights mapped and alternate two layers of expert views.
+ * The ordinary case reads full matrices. A short prompt can defer part of
+ * the read until the router has selected all the experts it will use. In
+ * both cases kernels and cache blits see the original GGUF offsets. */
 struct ds4_gpu_stream_layers {
     ds4_gpu_tensor *slot[2][3];
     dispatch_group_t readers;
     int fd, failed;
-    uint32_t threads, base, loading;
+    uint32_t threads, base;
     uint32_t hit[DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT];
     uint32_t miss[DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT];
-    uint32_t cached;
+    uint32_t cached, lookahead;
+    ds4_gpu_stream_expert_table current, next;
+    bool prefetched[DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT];
     uint64_t offsets[3], bytes[3];
     bool bound, profile;
     double start_ms, read_ms[16];
 };
 
 static bool ds4_gpu_stream_layers_read(ds4_gpu_stream_layers *s,
-                                        const ds4_gpu_stream_expert_table *t) {
+                                        const ds4_gpu_stream_expert_table *t,
+                                        const bool *wanted) {
     if (t->model_map != g_model_map_ptr || t->model_size != g_model_map_size ||
         t->layer >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER ||
         t->n_total_expert > DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT ||
         !t->n_total_expert || t->gate_expert_bytes > t->model_size / t->n_total_expert ||
         t->down_expert_bytes > t->model_size / t->n_total_expert) return false;
-    s->loading = t->layer;
+    s->current = *t;
     s->offsets[0] = t->gate_offset;
     s->offsets[1] = t->up_offset;
     s->offsets[2] = t->down_offset;
@@ -13865,27 +13868,33 @@ static bool ds4_gpu_stream_layers_read(ds4_gpu_stream_layers *s,
      * three ranges without touching their decode frequency or LRU order. */
     const uint64_t gate = t->gate_expert_bytes, down = t->down_expert_bytes;
     const uint32_t total = t->n_total_expert;
+    uint32_t misses = 0;
     s->cached = 0;
     for (uint32_t e = 0; e < total; e++) {
+        if (wanted && !wanted[e]) continue;
         const ds4_gpu_stream_expert_cache_entry *entry = &g_stream_expert_cache[t->layer][e];
         if (ds4_gpu_stream_expert_cache_entry_matches(entry, t->model_map, t->model_size,
                 t->gate_offset + e * gate, t->up_offset + e * gate, t->down_offset + e * down,
                 gate, down)) s->hit[s->cached++] = e;
-        else s->miss[e - s->cached] = e;
+        else s->miss[misses++] = e;
     }
 
     /* Stripe a cold layer in 1 MiB reads. For a warm layer, read only the
      * missing experts, directly into their original positions. */
     dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-    if (s->profile) s->start_ms = ds4_gpu_now_ms();
-    for (uint32_t i = 0; i < s->threads; i++) {
+    const bool stripe = misses == total;
+    if (s->profile) {
+        memset(s->read_ms, 0, sizeof(s->read_ms));
+        s->start_ms = ds4_gpu_now_ms();
+    }
+    for (uint32_t i = 0; misses && i < s->threads; i++) {
         dispatch_group_async(s->readers, q, ^{
             for (unsigned j = 0; j < 3; j++) {
                 uint8_t *dst = ds4_gpu_tensor_contents(slot[j]);
-                const uint64_t chunk = s->cached ? s->bytes[j] / total : 1u << 20;
-                const uint64_t count = s->cached ? total - s->cached : (s->bytes[j] + chunk - 1) / chunk;
+                const uint64_t chunk = stripe ? 1u << 20 : s->bytes[j] / total;
+                const uint64_t count = stripe ? (s->bytes[j] + chunk - 1) / chunk : misses;
                 for (uint64_t k = i; k < count; k += s->threads) {
-                    const uint64_t off = (s->cached ? s->miss[k] : k) * chunk;
+                    const uint64_t off = (stripe ? k : s->miss[k]) * chunk;
                     const uint64_t left = s->bytes[j] - off;
                     const size_t n = left < chunk ? (size_t)left : chunk;
                     if (!ds4_gpu_pread_full(s->fd, dst + off, n, s->offsets[j] + off)) {
@@ -13906,7 +13915,7 @@ static bool ds4_gpu_stream_layers_read(ds4_gpu_stream_layers *s,
         dispatch_apply(s->cached, q, ^(size_t k) {
             @autoreleasepool {
                 const uint32_t e = s->hit[k];
-                const ds4_gpu_stream_expert_cache_entry *entry = &g_stream_expert_cache[s->loading][e];
+                const ds4_gpu_stream_expert_cache_entry *entry = &g_stream_expert_cache[s->current.layer][e];
                 memcpy(g + gate * e, (uint8_t *)entry->gate_buffer.contents + entry->gate_inner, gate);
                 memcpy(u + gate * e, (uint8_t *)entry->up_buffer.contents + entry->up_inner, gate);
                 memcpy(d + down * e, (uint8_t *)entry->down_buffer.contents + entry->down_inner, down);
@@ -13931,7 +13940,7 @@ void ds4_gpu_stream_layers_close(ds4_gpu_stream_layers *s) {
 
 ds4_gpu_stream_layers *ds4_gpu_stream_layers_open(
         const ds4_gpu_stream_expert_table *t,
-        int fd, uint64_t reserve, uint32_t readers) {
+        int fd, uint64_t reserve, uint32_t readers, uint32_t lookahead) {
     /* A reduced cache budget may not include two complete layers. In that
      * case the caller retains the mmap path, as it does on allocation failure. */
     if (!t || !g_ssd_streaming_mode || fd < 0 || !readers || readers > 16 ||
@@ -13944,6 +13953,7 @@ ds4_gpu_stream_layers *ds4_gpu_stream_layers_open(
     if (!s) return NULL;
     s->fd = fd;
     s->threads = readers;
+    s->lookahead = lookahead;
     s->base = g_model_view_count;
     s->profile = getenv("DS4_METAL_STREAMING_PREFILL_LAYER_PREAD_PROFILE") != NULL;
     s->readers = dispatch_group_create();
@@ -13955,7 +13965,8 @@ ds4_gpu_stream_layers *ds4_gpu_stream_layers_open(
             if (!s->slot[i][j]) goto fail;
         }
     }
-    if (s->readers && ds4_gpu_stream_layers_read(s, t)) return s;
+    /* No forecast exists for layer zero. Its empty mask defers all reads. */
+    if (s->readers && ds4_gpu_stream_layers_read(s, t, lookahead ? s->prefetched : NULL)) return s;
 fail:
     ds4_gpu_stream_layers_close(s);
     return NULL;
@@ -13968,12 +13979,12 @@ int ds4_gpu_stream_layers_advance(ds4_gpu_stream_layers *s,
     if (s->profile) {
         double ms = 0;
         for (uint32_t i = 0; i < s->threads; i++) if (s->read_ms[i] > ms) ms = s->read_ms[i];
-        fprintf(stderr, "ds4: Metal streaming prefill direct layer=%u threads=%u bytes=%.2f GiB "
+        fprintf(stderr, "ds4: Metal streaming prefill direct layer=%u threads=%u layer_size=%.2f GiB "
                 "wait=%.3f ms thread=%.3f ms cached=%u\n", layer, s->threads,
                 ds4_gpu_gib(s->bytes[0] + s->bytes[1] + s->bytes[2]), ds4_gpu_now_ms() - t0, ms, s->cached);
     }
-    if (__atomic_load_n(&s->failed, __ATOMIC_RELAXED) || layer != s->loading ||
-        (next && next->layer != layer + 1u) ||
+    if (__atomic_load_n(&s->failed, __ATOMIC_RELAXED) || layer != s->current.layer ||
+        (next && (next->layer != layer + 1u || next->n_total_expert != s->current.n_total_expert)) ||
         g_model_view_count != s->base + (s->bound ? 3u : 0u)) {
         fprintf(stderr, "ds4: Metal failed to load SSD layer %u\n", layer);
         return 0;
@@ -13987,7 +13998,59 @@ int ds4_gpu_stream_layers_advance(ds4_gpu_stream_layers *s,
     }
     s->bound = true;
     g_model_view_count = s->base + 3;
-    return !next || ds4_gpu_stream_layers_read(s, next);
+    if (s->lookahead) {
+        s->next = next ? *next : (ds4_gpu_stream_expert_table){0};
+        return 1;
+    }
+    return !next || ds4_gpu_stream_layers_read(s, next, NULL);
+}
+
+int ds4_gpu_stream_layers_select(ds4_gpu_stream_layers *s, uint32_t layer,
+        const int32_t *selected, const int32_t *forecast, uint32_t rows, uint32_t active) {
+    if (!s || !s->lookahead || !s->bound || s->current.layer != layer || !selected ||
+        !rows || !active || active > s->current.n_total_expert) return 0;
+    const uint32_t total = s->current.n_total_expert;
+    bool missing[DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT] = {0};
+    uint32_t useful = 0, needed = 0;
+    for (uint64_t i = 0; i < (uint64_t)rows * active; i++) {
+        const uint32_t e = (uint32_t)selected[i];
+        if (e >= total) return 0;
+        if (!missing[e]) {
+            needed++;
+            if (s->prefetched[e]) useful++;
+            missing[e] = true;
+        }
+    }
+    for (uint32_t e = 0; e < total; e++) missing[e] &= !s->prefetched[e];
+    if (!ds4_gpu_stream_layers_read(s, &s->current, missing)) return 0;
+
+    /* Rank the next layer's candidates during the demand reads. Frequent
+     * predictions near the top of a token's list get first choice. No
+     * predicted ID or weight ever goes into the actual MoE dispatch. */
+    memset(s->prefetched, 0, sizeof(s->prefetched));
+    if (s->next.n_total_expert && forecast) {
+        uint32_t score[DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT] = {0};
+        for (uint32_t t = 0; t < rows; t++) {
+            for (uint32_t i = 0; i < active; i++) {
+                const uint32_t e = (uint32_t)forecast[(uint64_t)t * active + i];
+                if (e < total) score[e] += active - i;
+            }
+        }
+        for (uint32_t n = 0; n < s->lookahead; n++) {
+            uint32_t best = 0;
+            for (uint32_t e = 1; e < total; e++)
+                if (score[e] > score[best]) best = e;
+            if (!score[best]) break;
+            score[best] = 0;
+            s->prefetched[best] = true;
+        }
+    }
+    dispatch_group_wait(s->readers, DISPATCH_TIME_FOREVER);
+    if (__atomic_load_n(&s->failed, __ATOMIC_RELAXED)) return 0;
+    if (s->profile)
+        fprintf(stderr, "ds4: Metal prefill layer=%u selected=%u predicted=%u demand=%.3f ms\n",
+                layer, needed, useful, ds4_gpu_now_ms() - s->start_ms);
+    return !s->next.n_total_expert || ds4_gpu_stream_layers_read(s, &s->next, s->prefetched);
 }
 
 static int ds4_gpu_stream_expert_pread_into(

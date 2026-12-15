@@ -484,9 +484,13 @@ int ds4_gpu_stream_expert_cache_decode_reserve(uint64_t bytes);
 typedef struct ds4_gpu_stream_layers ds4_gpu_stream_layers;
 ds4_gpu_stream_layers *ds4_gpu_stream_layers_open(
         const ds4_gpu_stream_expert_table *first,
-        int fd, uint64_t reserve, uint32_t readers);
+        int fd, uint64_t reserve, uint32_t readers, uint32_t lookahead);
 int ds4_gpu_stream_layers_advance(ds4_gpu_stream_layers *layers,
                                   uint32_t layer, const ds4_gpu_stream_expert_table *next);
+/* With nonzero lookahead, supply the real route for the whole layer before
+ * the first expert kernel. Predictions are optional and only schedule I/O. */
+int ds4_gpu_stream_layers_select(ds4_gpu_stream_layers *layers, uint32_t layer,
+        const int32_t *selected, const int32_t *forecast, uint32_t rows, uint32_t active);
 void ds4_gpu_stream_layers_close(ds4_gpu_stream_layers *layers);
 #endif
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)

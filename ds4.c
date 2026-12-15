@@ -41306,6 +41306,7 @@ typedef struct {
     uint32_t ctx, pos, prefill_cap, carry_cap;
 #ifdef __APPLE__
     ds4_gpu_tensor *forecast_ids;
+    ds4_gpu_stream_layers *selective_layers;   /* borrowed during a single-tile SSD sweep */
     uint64_t prefill_expert_reserve;
     uint64_t forecast_last_read, forecast_read_avg;
     uint32_t forecast_pos;
@@ -43529,6 +43530,30 @@ static bool ds41_router_batch(ds41_gpu_graph *g, const ds4_model *m,
     return ds41_matmul_batch(g->batch.route_logits, m, l->ffn_gate_inp, g->batch.norm, count, false);
 }
 
+#ifdef __APPLE__
+/* Predict the next route from this layer's collapsed FFN input, just as
+ * in decode. HC has finished with mix, which has room for six IDs per row.
+ * The true router below replaces the logits, probabilities and weights. */
+static bool ds41_prefill_forecast(ds41_gpu_graph *g, const ds4_model *m,
+                                   const ds4_layer_weights *next, uint32_t count) {
+    ds41_prefill_row *b = &g->batch;
+    return ds41_norm_batch(b->routed, b->x, m, next->ffn_norm, count) &&
+        ds41_matmul_batch(b->route_logits, m, next->ffn_gate_inp, b->routed, count, false) &&
+        ds4_gpu_router_select_batch_tensor(b->mix, b->route_weights, b->route_probs, m->map, m->size,
+            next->ffn_exp_probs_b->abs_offset, 0, 0, 0, 0, true, false,
+            b->route_logits, g->prefill_tokens, DS4_N_EXPERT, DS4_N_EXPERT_USED,
+            DS4_EXPERT_WEIGHT_SCALE, count);
+}
+
+static bool ds41_prefill_load_selected(ds41_gpu_graph *g, uint32_t il, uint32_t count) {
+    if (!ds4_gpu_end_commands()) return false;
+    const int32_t *selected = ds4_gpu_tensor_contents(g->batch.selected);
+    const int32_t *forecast = il + 1u < DS4_N_LAYER ? ds4_gpu_tensor_contents(g->batch.mix) : NULL;
+    return ds4_gpu_stream_layers_select(g->selective_layers, il, selected, forecast, count, DS4_N_EXPERT_USED) &&
+        ds4_gpu_begin_commands();
+}
+#endif
+
 /* Without shared_down the shared expert's down projection waits for
  * ds41_moe_expand_batch, which folds it into the expand. */
 static bool ds41_moe_batch(ds41_gpu_graph *g, const ds4_model *m,
@@ -43540,6 +43565,8 @@ static bool ds41_moe_batch(ds41_gpu_graph *g, const ds4_model *m,
     const bool balance_shared = shared_owner && ds41_balance_shared(g, l, count);
     bool mid_f16 = false, routed = false;
 #ifdef __APPLE__
+    if (g->selective_layers && il + 1u < DS4_N_LAYER && !ds41_prefill_forecast(g, m, l + 1, count))
+        return false;
     /* a few rows: the decode router per row, two dispatches */
     routed = !g->image_count && count <= DS4_TP_BATCH_MAX_ROWS &&
         l->ffn_gate_inp->type == DS4_TENSOR_F32 && !ds41_router_one_off() &&
@@ -43565,6 +43592,9 @@ static bool ds41_moe_batch(ds41_gpu_graph *g, const ds4_model *m,
            ds4_gpu_dsv41_quantize(b->shared_mid, DS4_N_FF_EXP, count, DS4_V41_BF16))) &&
          (!shared_down ||
           ds41_shared_down_batch(b, m, l, count)))) &&
+#ifdef __APPLE__
+        (!g->selective_layers || ds41_prefill_load_selected(g, il, count)) &&
+#endif
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
         (!balance_shared || ds4_gpu_dsv41_shared_mask(b->shared, b->selected,
             DS4_N_EMBD, count, DS4_N_EXPERT, DS4_N_EXPERT_USED, g->tp_rank, il & 1u)) &&
@@ -44205,9 +44235,19 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
         !getenv("DS4_METAL_DISABLE_STREAMING_PREFILL_LAYER_PREAD") &&
         !getenv("DS4_METAL_DISABLE_STREAMING_PREFILL_LAYER_PREPARE")) {
         const ds4_gpu_stream_expert_table first = ds41_expert_table(m, w->layer, 0);
+        /* In a single short batch the router tells us the entire working
+         * set at once. Predict more as the batch grows. Beyond this range
+         * straight sequential reads overlap better on the M5 Max. */
+        const char *policy = getenv("DS4_METAL_V41_SSD_LOOKAHEAD");
+        const uint32_t limit = w->layer[0].ffn_gate_exps->type == DS4_TENSOR_MXFP4 ? 1536u : 1024u;
+        const bool selective = !wide && batch_hc && !g->image_count && !g->quality &&
+            DS4_N_EXPERT_USED == 6 && total_count <= limit &&
+            (!policy || strcmp(policy, "0")) && !getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_READAHEAD");
+        const uint32_t lookahead = selective ? 64u + total_count / 8u : 0;
         ok = metal_graph_stream_map_decode_static_all(m, w);
         if (ok) layers = ds4_gpu_stream_layers_open(&first, g->table[0].fd,
-            g->prefill_expert_reserve, metal_graph_stream_prefill_layer_pagein_threads());
+            g->prefill_expert_reserve, metal_graph_stream_prefill_layer_pagein_threads(), lookahead);
+        if (selective) g->selective_layers = layers;
         static_mapped = layers != NULL;
     }
 #endif
@@ -44532,6 +44572,7 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
     }
     if (!ds41_engram_prefetch_join(&engram_prefetch, !ok)) ok = false;
 #ifdef __APPLE__
+    g->selective_layers = NULL;
     ds4_gpu_stream_layers_close(layers);
 #endif
 #ifdef DS4_ROCM_BUILD
