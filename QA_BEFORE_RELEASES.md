@@ -1526,9 +1526,14 @@ the long sparse-boundary tests; neither substitutes for the other.
   the V4.1 manifest tests and the official RoPE/quantization primitive checks.
   Run `make test-download-model` to check verified downloads, damaged files,
   partial transfers and the default model link. Check the published artifacts
-  using `ds41f-q2`, `ds41f-q4` and `ds41f-vision` on a runtime host. Q4 comes
+  using `ds41f-q2`, `ds41f-q4` and `ds41f-mxfp4` on a runtime host. Q4 comes
   in two transport parts: check interrupted assembly, insufficient disk space,
   corrupt parts and the final complete-file checksum before opening the model.
+- On Metal, check each [V4.1 encoder](docs/MODELS.md#deepseek-v41-flash)
+  with `./ds4 --inspect -m MODEL --vision ENCODER`. Require a matching pair
+  to load and a different release to fail. With SSD streaming, ask the model
+  to read the access code in `tests/vision-fixtures/glm53/text.png` and check
+  that it returns `MINT-731`.
 - With real weights, run `tests/test_deepseek41_graph MODEL --session-fixture`
   and `tests/test_deepseek41_graph MODEL --partitions` under Metal API validation.
   Check restored continuation logits, compression carry, sliding-window wrap,

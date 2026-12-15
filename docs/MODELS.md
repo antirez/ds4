@@ -125,12 +125,22 @@ continuation test, with unchanged overall top-token agreement. See the
 [QA results](../QA_BEFORE_RELEASES.md#17-deepseek-v41-flash) for details
 and remaining differences.
 
-For images, download the matching encoder and add it to the same command:
+For images on Metal, pick the encoder by the date in the language GGUF's
+filename. Q2 and MXFP4 from the same release use the same 0.90 GiB encoder.
+If you already have the language GGUF, you only need to download the encoder.
+
+| Language GGUF | Download command | File to pass with `--vision` |
+| --- | --- | --- |
+| 1214 Q2 or MXFP4 | `./download_model.sh ds41f-vision` | `gguf/DeepSeek-V4.1-Flash-1214-Vision.gguf` |
+| 1017 Q2 or MXFP4 | `./download_model.sh ds41f-vision-1017` | `gguf/DeepSeek-V4.1-Flash-1017-Vision.gguf` |
+| Original release, including Q4 | `./download_model.sh ds41f-vision-original` | `gguf/DeepSeek-V4.1-Flash-Vision.gguf` |
+
+For example, with the current Q2 download, run
 
 ```sh
 ./download_model.sh ds41f-vision
 ./ds4-agent -m gguf/DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf \
-  --ssd-streaming --vision gguf/DeepSeek-V4.1-Flash-Vision.gguf
+  --ssd-streaming --vision gguf/DeepSeek-V4.1-Flash-1214-Vision.gguf
 ```
 
 Vision works with SSD streaming, full residency and two-Mac TP. Pass the encoder

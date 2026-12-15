@@ -13,7 +13,9 @@ DS41_REPO="antirez/deepseek-v4.1-flash-gguf"
 DS41_Q2_FILE="DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf"
 DS41_Q4_FILE="DeepSeek-V4.1-Flash-Q4.gguf"
 DS41_MXFP4_BASE="DeepSeek-V4.1-Flash-1214-MXFP4-experts"
-DS41_VISION_FILE="DeepSeek-V4.1-Flash-Vision.gguf"
+DS41_VISION_FILE="DeepSeek-V4.1-Flash-1214-Vision.gguf"
+DS41_VISION_1017_FILE="DeepSeek-V4.1-Flash-1017-Vision.gguf"
+DS41_VISION_ORIGINAL_FILE="DeepSeek-V4.1-Flash-Vision.gguf"
 DS4F_Q2_FILE="DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix-0731.gguf"
 DS4F_Q4_FILE="DeepSeek-V4-Flash-Q4KExperts-F16HC-F16Compressor-F16Indexer-Q8Attn-Q8Shared-Q8Out-chat-v2-imatrix-0731.gguf"
 DS4F_MXFP4_FILE="DeepSeek-V4-Flash-MXFP4Experts-F16HC-F16Compressor-F16Indexer-Q8Attn-Q8Shared-Q8Out-chat-v2-mxfp4-0731.gguf"
@@ -71,6 +73,8 @@ Usage:
   ./download_model.sh ds41f-q4 [--token TOKEN]
   ./download_model.sh ds41f-mxfp4 [--token TOKEN]
   ./download_model.sh ds41f-vision [--token TOKEN]
+  ./download_model.sh ds41f-vision-1017 [--token TOKEN]
+  ./download_model.sh ds41f-vision-original [--token TOKEN]
   ./download_model.sh pro-q2-imatrix [--token TOKEN]
   ./download_model.sh pro-q4-layers00-30 [--token TOKEN]
   ./download_model.sh pro-q4-layers31-output [--token TOKEN]
@@ -141,8 +145,15 @@ Targets:
        streaming on one 128 GB Mac or DGX Spark, or tensor parallelism on two.
 
   ds41f-vision
-       Matching V4.1 Flash vision encoder, about 0.9 GiB. Add --vision FILE
-       to the language-model command. Does not update ./ds4flash.gguf.
+       V4.1 Flash 1214 vision encoder for ds41f-q2 and ds41f-mxfp4.
+       Pass it with --vision FILE on Metal. Each encoder is about 0.9 GiB
+       and leaves ./ds4flash.gguf alone.
+
+  ds41f-vision-1017
+       Vision encoder for the older V4.1 Flash 1017 Q2 and MXFP4 files.
+
+  ds41f-vision-original
+       Vision encoder for the original V4.1 Flash release, including ds41f-q4.
 
   ds41f-q4
        DeepSeek V4.1 Flash calibrated Q4, about 483 GiB on disk. Main weights
@@ -325,9 +336,13 @@ case "$MODEL" in
         done
         FORCE_HF_DOWNLOAD=1
         ;;
-    ds41f-vision)
+    ds41f-vision|ds41f-vision-1017|ds41f-vision-original)
         REPO=$DS41_REPO
-        MODEL_FILE=$DS41_VISION_FILE
+        case "$MODEL" in
+            ds41f-vision)          MODEL_FILE=$DS41_VISION_FILE ;;
+            ds41f-vision-1017)     MODEL_FILE=$DS41_VISION_1017_FILE ;;
+            ds41f-vision-original) MODEL_FILE=$DS41_VISION_ORIGINAL_FILE ;;
+        esac
         FORCE_HF_DOWNLOAD=1
         LINK_MODEL=0
         ;;
@@ -565,6 +580,14 @@ artifact_identity() {
             expected_sha=80f47e952b96c8e62f8c7baeac35f292fc1c506a4775d259c82ec2e6b43c03c5
             ;;
         "$DS41_VISION_FILE")
+            expected_bytes=970555552
+            expected_sha=3e31d657b6c4a45ecabc46a836abaaa32b8ef0700e6d467f3f5de04ffe968ee8
+            ;;
+        "$DS41_VISION_1017_FILE")
+            expected_bytes=970555552
+            expected_sha=861f1097e8686111fa23dc4a6bf139fd0c4cc114db2f1b4090a267f7683c0dbf
+            ;;
+        "$DS41_VISION_ORIGINAL_FILE")
             expected_bytes=970555552
             expected_sha=cc283f032b3e8b8d78aeb5fccaa14e97b859b0c53aae3cd6bffa690ddf0e9e15
             ;;
