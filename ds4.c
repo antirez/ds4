@@ -43692,7 +43692,9 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model 
     if (g->streaming && logits && !g->quality && !g->imatrix && g->tp_world == 1 &&
         !g->encoder_resident && g->prefill_expert_reserve &&
         !ds4_gpu_stream_expert_cache_decode_reserve(g->prefill_expert_reserve)) return false;
-    g->forecast_enabled = g->streaming && logits && !g->quality && !g->imatrix &&
+    /* A short token-major prompt pays the same read latency as decode,
+     * even though it skips the output head. Gate both on measured I/O. */
+    g->forecast_enabled = g->streaming && !g->quality && !g->imatrix &&
         DS4_N_EXPERT_USED >= DS4_V41_LOOKAHEAD_EXPERTS && g->tp_world == 1 && !ds41_image_at(g, g->pos) && ds41_should_forecast(g);
     if (g->forecast_enabled && !g->forecast_ids) {
         g->forecast_ids = ds4_gpu_tensor_alloc_managed(DS4_N_EXPERT_USED * sizeof(int32_t));
