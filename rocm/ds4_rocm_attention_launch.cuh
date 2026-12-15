@@ -570,18 +570,6 @@ extern "C" int ds4_gpu_attention_indexed_mixed_batch_heads_tensor(
         top_k <= DS4_ROCM_ATTENTION_INDEXED_TOPK_CAP) {
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
         if (!g_quality_mode && n_head <= 64u) {
-            /* The accumulator layout is specific to gfx1151. V4.0 uses
-             * different compression ratios and keeps its existing kernels. */
-            if (n_tokens >= 128u && top_k == 512u && window == 128u &&
-                (ratio == 1u || ratio == 2u) && (n_head == 32u || n_head == 64u) &&
-                ds4_rocm_is_gfx1151() && ds4_rocm_gfx1151_flag("DS4_ROCM_ATTN_GUFO")) {
-                dim3 grid(n_tokens, n_head / 32u, 1);
-                attention_mixed_heads32_gufo_wmma_kernel<<<grid, 1024>>>(
-                    (float *)heads->ptr, sinks, (const float *)q->ptr,
-                    (const float *)raw_kv->ptr, (const float *)comp_kv->ptr,
-                    topk_ptr, n_tokens, pos0, n_raw, raw_cap, raw_start, n_comp, ratio, n_head);
-                return cuda_ok(cudaGetLastError(), "Gufo indexed attention");
-            }
             const bool use_wmma32 =
                     ds4_rocm_gfx1151_flag("DS4_ROCM_ATTN_WMMA32_INDEXED");
             if (use_wmma32) {

@@ -139,7 +139,6 @@ extern "C" int ds4_gpu_dspark_gfx1151_fast_path(void) {
 #include "rocm/ds4_rocm_fp8_kv.cuh"
 
 #include "rocm/ds4_rocm_attention.cuh"
-#include "rocm/ds4_rocm_attention_gufo.cuh"
 
 #include "rocm/ds4_rocm_hc.cuh"
 
