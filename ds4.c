@@ -43821,23 +43821,27 @@ static uint32_t ds41_prefill_count(const ds41_gpu_graph *g, uint32_t remaining) 
 #if defined(__APPLE__) && !defined(DS4_NO_GPU)
     /* With at least half the experts cached, warm short appends beat a full
      * disk sweep. Leave a token-major tail to warm the following decode too. */
-    if (g->streaming && g->pos &&
-        ds4_gpu_stream_expert_cache_configured_count() >= DS4_N_LAYER * DS4_N_EXPERT / 2u)
-        minimum = 1024u;
+    const bool large_cache = g->streaming &&
+        ds4_gpu_stream_expert_cache_configured_count() >= DS4_N_LAYER * DS4_N_EXPERT / 2u;
+    if (large_cache && g->pos) minimum = 1024u;
 #endif
     if (remaining < minimum) return 1;
 #if !defined(DS4_ROCM_BUILD)
-    /* Keep a medium SSD append in one layer sweep without changing its
-     * 2048-row arithmetic partitions. Tiny tails retain the exact row path. */
+    /* A partial tile need not fetch the model a second time. Keep the
+     * partitions it would have used in a separate pass, including the
+     * token-at-a-time path for tails too small to batch. */
     if (g->streaming && g->tp_world == 1 && g->prefill_cap >= 2048u &&
-        g->carry_cap >= remaining &&
-        remaining > 2048u && remaining < 8192u && remaining % 2048u >= 256u &&
+        g->carry_cap >= remaining && remaining > 2048u && remaining % 2048u >= 256u &&
+        !getenv("DS4_METAL_DISABLE_V41_WIDE_PREFILL")) {
 #ifdef __APPLE__
-        !getenv("DS4_METAL_DISABLE_V41_MEDIUM_SWEEP") &&
+        const bool batch_tail = !large_cache || remaining % 2048u >= 1024u;
+        if (!getenv("DS4_METAL_DISABLE_V41_MEDIUM_SWEEP") &&
+            (remaining < 8192u || (batch_tail && !g->image_count && !g->dspark)))
+            return remaining;
 #else
-        !getenv("DS4_CUDA_DISABLE_SSD_MEDIUM_SWEEP") &&
+        if (remaining < 8192u && !getenv("DS4_CUDA_DISABLE_SSD_MEDIUM_SWEEP")) return remaining;
 #endif
-        !getenv("DS4_METAL_DISABLE_V41_WIDE_PREFILL")) return remaining;
+    }
 #endif
     if (g->carry_cap && remaining >= (ds41_short_sweep_off() ? 4096u : 3072u) &&
         !getenv("DS4_METAL_DISABLE_V41_WIDE_PREFILL")) {
@@ -44113,7 +44117,16 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
                               ds4_session_progress_fn progress, void *progress_ud,
                               int total, ds4_session_cancel_fn cancel, void *cancel_ud,
                               bool encoder_only, bool resume_encoder) {
-    const uint32_t encoder_chunk = ds41_encoder_chunk_cap(g, total_count);
+    /* A wide SSD sweep can carry one more partial tile. Prune the decoder
+     * relative to the original prefix, then run that tile separately on
+     * each layer while its experts are still mapped. This keeps both the
+     * matrix shapes and the 127 previous keys exactly as in two passes. */
+    uint32_t prefix = total_count;
+#ifdef __APPLE__
+    if (g->streaming && !g->encoder_resident && total_count >= 8192u)
+        prefix -= prefix % 2048u;
+#endif
+    const uint32_t encoder_chunk = ds41_encoder_chunk_cap(g, prefix);
     /* Short sweeps prune the decoder suffix inside the plain schedule's
      * chunks too, with the same kernels per row, so the output is unchanged
      * (DS4_METAL_DISABLE_V41_SUFFIX_ALL=1: whole tiles only). Fresh prompts
@@ -44237,10 +44250,10 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
         if (ok && decoder_suffix && il >= 20u) {
             if (il == 20u)
                 ok = ds41_decoder_prepare(g, m, &w->layer[il], il, initial_start,
-                    0, total_count, true, batch_hc, batch_attention, cancel, cancel_ud);
+                    0, prefix, true, batch_hc, batch_attention, cancel, cancel_ud);
             const uint32_t final_rows = medium_suffix || g->dspark ? 128u : 1u;
             const uint32_t needed = final_rows + (DS4_N_LAYER - 1u - il) * 127u;
-            first = needed < total_count ? total_count - needed : 0u;
+            first = needed < prefix ? prefix - needed : 0u;
             if (suffix_all) {
                 /* Skip the plain schedule's chunks before the cut and start
                  * the cut chunk at a 128-row boundary of the sequence (the
@@ -44263,11 +44276,11 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
             if (ok && first) ok = ds41_decoder_prepare(g, m, &w->layer[il], il, initial_start,
                 first - warm, warm, false, batch_hc, batch_attention, cancel, cancel_ud);
         }
-        for (uint32_t off = first; ok && off < total_count;
-             off += suffix_all ? chunk - off % chunk : chunk) {
+        for (uint32_t off = first; ok && off < total_count;) {
             if (cancel && cancel(cancel_ud)) { ok = false; break; }
             const uint32_t span = suffix_all ? chunk - off % chunk : chunk;
-            const uint32_t count = total_count - off < span ? total_count - off : span;
+            const uint32_t end = off < prefix ? prefix : total_count;
+            const uint32_t count = end - off < span ? end - off : span;
             const uint32_t chunk_rows = total_count - (off - off % chunk) < chunk ?
                 total_count - (off - off % chunk) : chunk;
             g->plan_rows = suffix_all ? chunk_rows : 0u;
@@ -44472,6 +44485,7 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
                 row.residual = g->rows_view[count - 1u].residual;
                 row.pre = g->rows_view[count - 1u].ffn_split;
             }
+            off += count;
         }
         g->plan_rows = 0;
     }

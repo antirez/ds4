@@ -30,9 +30,11 @@ static int check_dispatch(void) {
         127, 128, 255, 256, 257, 511, 512, 513, 1023, 1024,
         2047, 2048, 2049, 4095, 4096, 4097, 8191, 8192, 8193,
         16383, 16384, 16385, 32767, 32768, 32769, 65536};
+    const bool short_sweep = !ds41_short_sweep_off();
     const uint32_t cold[] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
         1, 1, 1, 256, 257, 511, 512, 513, 1023, 1024,
-        2047, 2048, 2048, 2048, 4096, 4096, 6144, 8192, 8192,
+        2047, 2048, 2048, short_sweep ? 4095 : 2048, 4096, 4096,
+        short_sweep ? 8191 : 6144, 8192, 8192,
         14336, 16384, 16384, 30720, 32768, 32768, 32768};
     _Static_assert(sizeof(remaining) == sizeof(cold), "prefill dispatch table sizes");
     for (uint32_t cache = half - 1; cache <= half; cache++) {
@@ -43,6 +45,7 @@ static int check_dispatch(void) {
                 uint32_t expected = cold[i];
 #ifdef __APPLE__
                 if (warm && cache == half && remaining[i] < 1024) expected = 1;
+                if (remaining[i] == 16383 || remaining[i] == 32767) expected = remaining[i];
 #endif
 #if !defined(DS4_ROCM_BUILD)
                 if (remaining[i] > 2048 && remaining[i] < 8192 && remaining[i] % 2048 >= 256)
@@ -67,11 +70,24 @@ static int check_dispatch(void) {
     CHECK(ds41_prefill_count(&g, 2303) == 2048);
     CHECK(ds41_prefill_count(&g, 2304) == 2304);
     CHECK(ds41_prefill_count(&g, 3241) == 3241);
+#ifdef __APPLE__
+    /* A tail appended after an 8K prefix uses the warm threshold, even
+     * when the whole prompt starts at zero. */
+    CHECK(ds41_prefill_count(&g, 8192 + 1023) == 8192);
+    CHECK(ds41_prefill_count(&g, 8192 + 1024) == 9216);
+    ds4_gpu_set_streaming_expert_cache_budget(half - 1);
+    CHECK(ds41_prefill_count(&g, 8192 + 255) == 8192);
+    CHECK(ds41_prefill_count(&g, 8192 + 256) == 8448);
+    CHECK(ds41_prefill_count(&g, 10000) == 10000);
+    CHECK(ds41_prefill_count(&g, 32768 + 1024) == 32768);
+#endif
     CHECK(setenv(MEDIUM_SWEEP_OFF, "1", 1) == 0);
-    CHECK(ds41_prefill_count(&g, 3241) == 2048);
+    /* Stay below 3072 so the independent short sweep cannot take over. */
+    CHECK(ds41_prefill_count(&g, 2304) == 2048);
+    CHECK(ds41_prefill_count(&g, 10000) == 8192);
     CHECK(unsetenv(MEDIUM_SWEEP_OFF) == 0);
     g.prefill_cap = 1024;
-    CHECK(ds41_prefill_count(&g, 3241) == 1024);
+    CHECK(ds41_prefill_count(&g, 2304) == 1024);
     g.prefill_cap = 8192;
 #endif
     g.tp_world = 2;
