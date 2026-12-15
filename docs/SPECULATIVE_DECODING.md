@@ -77,6 +77,32 @@ before speculation resumes. Measure speed on your prompts: acceptance and SSD
 cache size both matter. V4.1 DSpark can still be slower than ordinary decoding,
 including in TP mode.
 
+## Amazon Ergo: DSpark
+
+Ergo uses a separate support GGUF converted from `Amazon-FMR/Ergo-dspark`
+(about 6.1 GiB on disk, about 6.35 GiB resident GPU weights plus about 134 MiB
+host RAM for `markov_w1`; never streamed from SSD). See
+[conversion](../gguf-tools/README.md#convert-ergo-dspark) to build it.
+
+```sh
+./ds4 -m gguf/Ergo-IQ2_XXS-Q2_K.gguf \
+  --ssd-streaming --dspark \
+  --mtp-model gguf/Ergo-DSpark.gguf
+```
+
+The drafter is a 5-layer dense Qwen3 draft block sharing the target embeddings
+and LM head, paired with a rank-256 VanillaMarkov head and an optional
+confidence head. It proposes up to 8 draft tokens, so up to 9 target tokens are
+verified in one batch, amortizing SSD expert reads across shared routed
+experts.
+
+The default confidence threshold is `0.0` (propose all 8 draft tokens); pass
+`--dspark-confidence <T>` to enable confidence pruning. `--temp 0` (greedy,
+target-identical), opportunistic sampling, and `--mtp-exact-sampling` (with
+speculative rewind) are supported. Checkpoint snapshots do not store drafter
+KV; after restoring a snapshot at `pos > 0`, generation falls back cleanly to
+target-only decoding until replay from `pos = 0`.
+
 ## GLM: built-in MTP
 
 GLM's draft block is already in its main GGUF:

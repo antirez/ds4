@@ -1618,7 +1618,7 @@ clean:
 	rm -f tests/test_metal_qwen4_moe_down
 	rm -f tests/test_metal_qwen4_mxfp4_stage
 
-	rm -f tests/test_ergo_gpu tests/test_ergo_rocm tests/test_ergo_session tests/test_ergo_cli gguf-tools/tests/test_q2_sparse_importance
+	rm -f tests/test_ergo_gpu tests/test_ergo_rocm tests/test_ergo_session tests/test_ergo_dspark tests/test_ergo_cli gguf-tools/tests/test_q2_sparse_importance
 
 # The active tokenizer includes generated Unicode classes.
 ds4.o ds4_cpu.o ds4_cpu_test_hooks.o: ds4_qwen4_unicode.inc
@@ -1632,7 +1632,7 @@ gguf-tools/quality-testing/score_official_verify.o: gguf-tools/quality-testing/s
 gguf-tools/quality-testing/score_official_verify: gguf-tools/quality-testing/score_official_verify.o ds4_verify_test_hooks.o $(filter-out ds4.o,$(CORE_OBJS)) rax.o ds4_gpu_args.o
 	$(if $(filter Darwin,$(UNAME_S)),$(CC) $(CFLAGS),$(DS4_LINK)) -o $@ $^ $(if $(filter Darwin,$(UNAME_S)),$(METAL_LDLIBS),$(DS4_LINK_LIBS))
 
-ds4.o ds4_cpu.o ds4_cpu_test_hooks.o ds4_cuda_test_hooks.o ds4_verify_test_hooks.o: ds4_ergo_graph.inc ds4_ergo_tokenizer.inc ds4_ergo_gpu.h
+ds4.o ds4_cpu.o ds4_cpu_test_hooks.o ds4_cuda_test_hooks.o ds4_verify_test_hooks.o: ds4_ergo_graph.inc ds4_ergo_dspark.inc ds4_ergo_tokenizer.inc ds4_ergo_gpu.h
 
 ds4_metal.o ds4_cuda.o ds4_rocm.o: ds4_ergo_gpu.h ds4_ergo_gpu_impl.h metal/ergo.metal
 
@@ -1656,6 +1656,12 @@ tests/test_ergo_session.o: tests/test_ergo_session.c ds4.h ds4_gpu_mgpu.h
 	$(CC) $(CFLAGS) -fno-fast-math -c -o $@ $<
 
 tests/test_ergo_session: tests/test_ergo_session.o $(CORE_OBJS) ds4_gpu_args.o
+	$(if $(filter Darwin,$(UNAME_S)),$(CC) $(CFLAGS),$(DS4_LINK)) -o $@ $^ $(if $(filter Darwin,$(UNAME_S)),$(METAL_LDLIBS),$(DS4_LINK_LIBS))
+
+tests/test_ergo_dspark.o: tests/test_ergo_dspark.c ds4.h ds4_gpu_mgpu.h
+	$(CC) $(CFLAGS) -fno-fast-math -c -o $@ $<
+
+tests/test_ergo_dspark: tests/test_ergo_dspark.o $(CORE_OBJS) ds4_gpu_args.o
 	$(if $(filter Darwin,$(UNAME_S)),$(CC) $(CFLAGS),$(DS4_LINK)) -o $@ $^ $(if $(filter Darwin,$(UNAME_S)),$(METAL_LDLIBS),$(DS4_LINK_LIBS))
 
 tests/test_ergo_cli.o: tests/test_ergo_cli.c ds4_cli.c ds4.h
