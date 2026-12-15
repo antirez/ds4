@@ -67,7 +67,16 @@ static int check_dispatch(void) {
     }
     g.pos = 0;
 #if !defined(DS4_ROCM_BUILD)
+#ifdef __APPLE__
+    CHECK(ds41_prefill_count(&g, 2048 + 31) == 2048);
+    CHECK(ds41_prefill_count(&g, 2048 + 32) == 2080);
+    CHECK(ds41_prefill_count(&g, 2303) == 2303);
+    g.quality = true;
     CHECK(ds41_prefill_count(&g, 2303) == 2048);
+    g.quality = false;
+#else
+    CHECK(ds41_prefill_count(&g, 2303) == 2048);
+#endif
     CHECK(ds41_prefill_count(&g, 2304) == 2304);
     CHECK(ds41_prefill_count(&g, 3241) == 3241);
 #ifdef __APPLE__
@@ -76,7 +85,7 @@ static int check_dispatch(void) {
     CHECK(ds41_prefill_count(&g, 8192 + 1023) == 8192);
     CHECK(ds41_prefill_count(&g, 8192 + 1024) == 9216);
     ds4_gpu_set_streaming_expert_cache_budget(half - 1);
-    CHECK(ds41_prefill_count(&g, 8192 + 255) == 8192);
+    CHECK(ds41_prefill_count(&g, 8192 + 255) == 8447);
     CHECK(ds41_prefill_count(&g, 8192 + 256) == 8448);
     CHECK(ds41_prefill_count(&g, 10000) == 10000);
     CHECK(ds41_prefill_count(&g, 32768 + 1024) == 32768);
