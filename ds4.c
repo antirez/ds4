@@ -42528,6 +42528,24 @@ static bool ds41_router_logits(ds41_gpu_graph *g, const ds4_model *m, const ds4_
     return ds4_gpu_matmul_bf16_weights_tensor(g->route_logits, bf16,
             l->ffn_gate_inp->dim[0], l->ffn_gate_inp->dim[1], input);
 }
+
+static ds4_gpu_stream_expert_table ds41_expert_table(const ds4_model *m,
+                                                     const ds4_layer_weights *l, uint32_t il) {
+    return graph_stream_expert_table_make(m, l, il,
+        routed_expert_row_bytes(l->ffn_gate_exps) * DS4_N_FF_EXP,
+        routed_expert_row_bytes(l->ffn_down_exps) * DS4_N_EMBD);
+}
+
+static bool ds41_forecast_router(ds41_gpu_graph *g, const ds4_model *m,
+                                  const ds4_layer_weights *next, uint32_t il) {
+    /* The current collapsed FFN input is available before its experts run.
+     * Apply the next layer's norm and learned router to this estimate. */
+    if (!next->ffn_exp_probs_b || !ds41_norm(g->routed, g->x, m, next->ffn_norm) ||
+        !ds41_router_logits(g, m, next, il, g->routed)) return false;
+    return ds4_gpu_dsv41_router_one(g->forecast_ids, g->route_weights, g->route_probs, g->route_logits,
+        m->map, m->size, next->ffn_exp_probs_b->abs_offset, DS4_N_EXPERT, DS4_N_EXPERT_USED,
+        DS4_EXPERT_WEIGHT_SCALE) != 0;
+}
 #endif
 
 /* Without shared_down the shared expert's down projection waits for
@@ -42548,6 +42566,17 @@ static bool ds41_moe_partial(ds41_gpu_graph *g, const ds4_model *m,
     /* A rank must never switch expert ownership on its own after binding. */
     const bool balanced = g->tp_world == 2 && g->tp_balanced_route;
     if (balanced && !ds41_tp_balanced_views(g)) return false;
+    /* Predict just before the real route. Both sets of IDs become readable
+     * at the same time. Only forecast_ids survive the real router, which
+     * computes the selection and weights used by the model as usual. */
+    const bool read_early = g->forecast_enabled && g->scalar_decode && DS4_N_EXPERT_USED == 6 &&
+        ds4_gpu_commands_active() && !getenv("DS4_METAL_DISABLE_GLM_STREAMING_EXPERT_EARLY_LOAD") &&
+        ((l->ffn_gate_exps->type == DS4_TENSOR_IQ2_XXS && l->ffn_down_exps->type == DS4_TENSOR_Q2_K &&
+          !getenv("DS4_METAL_DISABLE_IQ2_SELECTED_EXPERT_VIEWS")) ||
+         (l->ffn_gate_exps->type == DS4_TENSOR_MXFP4 && l->ffn_down_exps->type == DS4_TENSOR_MXFP4 &&
+          !getenv("DS4_METAL_DISABLE_MXFP4_SELECTED_EXPERT_VIEWS")));
+    const bool forecast = read_early && il + 1u < DS4_N_LAYER &&
+        ds41_forecast_router(g, m, l + 1, il + 1u);
     if (!ds41_router_logits(g, m, l, il, g->norm)) return false;
 #else
     if (!ds41_matmul(g->route_logits, m, l->ffn_gate_inp, g->norm, false)) return false;
@@ -42566,13 +42595,7 @@ static bool ds41_moe_partial(ds41_gpu_graph *g, const ds4_model *m,
             DS4_N_EXPERT, DS4_N_EXPERT_USED, DS4_EXPERT_WEIGHT_SCALE, 0, 0, true, false,
             g->route_logits)) return false;
 #if defined(__APPLE__) || defined(DS4_ROCM_BUILD)
-#ifdef __APPLE__
-    /* The true route is ready. Start demand reads before encoding the
-     * always-used shared expert so that its work overlaps the misses. */
-    const bool read_early = g->forecast_enabled && g->scalar_decode && DS4_N_EXPERT_USED == 6 &&
-        l->ffn_gate_exps->type == DS4_TENSOR_IQ2_XXS && l->ffn_down_exps->type == DS4_TENSOR_Q2_K &&
-        !getenv("DS4_METAL_DISABLE_IQ2_SELECTED_EXPERT_VIEWS");
-#else
+#ifndef __APPLE__
     const bool read_early = g->streaming;
 #endif
     if (read_early) {
@@ -42587,6 +42610,14 @@ static bool ds41_moe_partial(ds41_gpu_graph *g, const ds4_model *m,
         };
         if (!ds4_gpu_glm_stream_expert_cache_begin_selected_load_tensor(
                 &table, g->selected, DS4_N_EXPERT_USED)) return false;
+#ifdef __APPLE__
+        /* Demand reads get first place in the SSD queue. Hint the next
+         * layer while those reads and this layer's shared expert run. */
+        if (forecast) {
+            const ds4_gpu_stream_expert_table next = ds41_expert_table(m, l + 1, il + 1u);
+            ds4_gpu_dsv41_hint_experts(&next, g->forecast_ids);
+        }
+#endif
     }
 #endif
     const bool shared_split = shared_owner && shared_down && ds41_tp_shared_split() &&
@@ -43383,47 +43414,13 @@ static bool ds41_should_forecast(ds41_gpu_graph *g) {
     g->forecast_pos = g->pos;
     return g->forecast_read_avg >= ((g->forecast_enabled ? 64ull : 128ull) << 20);
 }
-
-static uint64_t ds41_forecast_router(ds41_gpu_graph *g, const ds4_model *m,
-                                      const ds4_layer_weights *next, uint32_t il) {
-    /* The current collapsed FFN input is available before its experts run.
-     * Apply the next layer's norm and learned router to this estimate. */
-    if (!ds41_norm(g->routed, g->x, m, next->ffn_norm) ||
-        !ds41_router_logits(g, m, next, il, g->routed)) return 0;
-    uint64_t ready = 0;
-    if (!ds4_gpu_dsv41_router_one(g->forecast_ids, g->route_weights, g->route_probs, g->route_logits,
-            m->map, m->size, next->ffn_exp_probs_b->abs_offset, DS4_N_EXPERT, DS4_N_EXPERT_USED,
-            DS4_EXPERT_WEIGHT_SCALE) || !ds4_gpu_signal_selected_readback_ready(&ready)) return 0;
-    return ready;
-}
 #endif
 
 static bool ds41_graph_layer(ds41_gpu_graph *g, const ds4_model *m,
                             const ds4_layer_weights *l, uint32_t il, int token) {
-    if (!ds41_graph_before_moe(g, m, l, il)) return false;
-#ifdef __APPLE__
-    const uint64_t ready = g->forecast_enabled && g->scalar_decode && il + 1u < DS4_N_LAYER ?
-        ds41_forecast_router(g, m, l + 1, il + 1u) : 0;
-#endif
-    if (!ds41_moe(g, m, l, il, (uint32_t)token) ||
-        !ds41_graph_after_moe(g, m, l, il, il + 1u == DS4_N_LAYER)) return false;
-#ifdef __APPLE__
-    if (ready) {
-        const ds4_layer_weights *next = l + 1;
-        uint64_t gate_row, down_row;
-        if (tensor_nbytes(next->ffn_gate_exps->type, DS4_N_EMBD, &gate_row) &&
-            tensor_nbytes(next->ffn_down_exps->type, DS4_N_FF_EXP, &down_row)) {
-            const ds4_gpu_stream_expert_table table = {
-                .model_map = m->map, .model_size = m->size, .layer = il + 1u, .n_total_expert = DS4_N_EXPERT,
-                .gate_offset = next->ffn_gate_exps->abs_offset, .up_offset = next->ffn_up_exps->abs_offset,
-                .down_offset = next->ffn_down_exps->abs_offset,
-                .gate_expert_bytes = gate_row * DS4_N_FF_EXP, .down_expert_bytes = down_row * DS4_N_EMBD,
-            };
-            ds4_gpu_dsv41_hint_experts(&table, g->forecast_ids, ready);
-        }
-    }
-#endif
-    return true;
+    return ds41_graph_before_moe(g, m, l, il) &&
+        ds41_moe(g, m, l, il, (uint32_t)token) &&
+        ds41_graph_after_moe(g, m, l, il, il + 1u == DS4_N_LAYER);
 }
 
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
@@ -43754,13 +43751,6 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model 
 }
 
 #ifdef __APPLE__
-static ds4_gpu_stream_expert_table ds41_expert_table(const ds4_model *m,
-                                                     const ds4_layer_weights *l, uint32_t il) {
-    return graph_stream_expert_table_make(m, l, il,
-        routed_expert_row_bytes(l->ffn_gate_exps) * DS4_N_FF_EXP,
-        routed_expert_row_bytes(l->ffn_down_exps) * DS4_N_EMBD);
-}
-
 /* The streaming buffers are reused without resizing. A GGUF with larger
  * matrices on some layers must stay on the per-layer mapping path. */
 static bool ds41_stream_uniform_layers(const ds4_weights *w) {

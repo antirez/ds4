@@ -17195,9 +17195,8 @@ static int ds4_gpu_stream_expert_pending_load_matches(
 }
 
 void ds4_gpu_dsv41_hint_experts(const ds4_gpu_stream_expert_table *table,
-                                 ds4_gpu_tensor *selected, uint64_t ready) {
-    if (!ds4_gpu_stream_expert_readahead_enabled() || !g_selected_readback_event ||
-        g_selected_readback_event.signaledValue < ready || !table ||
+                                 ds4_gpu_tensor *selected) {
+    if (!ds4_gpu_stream_expert_readahead_enabled() || !table ||
         table->model_map != g_model_map_ptr || table->model_size != g_model_map_size ||
         table->layer >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER ||
         table->n_total_expert > DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT) return;
