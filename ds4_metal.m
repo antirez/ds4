@@ -1010,6 +1010,8 @@ enum {
     DS4_METAL_STREAM_EXPERT_VALIDATE_WORDS = 16,
 };
 
+static uint32_t g_stream_expert_cache_decay_tokens = DS4_METAL_STREAM_EXPERT_HOTNESS_DECAY_TOKENS;
+
 typedef struct {
     uint32_t layer;
     uint32_t expert;
@@ -4756,6 +4758,10 @@ void ds4_gpu_set_streaming_expert_cache_budget(uint32_t experts) {
     }
     g_stream_expert_cache_budget_override = experts;
     ds4_gpu_stream_expert_cache_clear_all(1);
+}
+
+void ds4_gpu_set_streaming_expert_cache_decay(uint32_t tokens) {
+    g_stream_expert_cache_decay_tokens = tokens ? tokens : DS4_METAL_STREAM_EXPERT_HOTNESS_DECAY_TOKENS;
 }
 
 void ds4_gpu_set_streaming_expert_cache_expert_bytes(uint64_t bytes) {
@@ -15004,10 +15010,9 @@ static void ds4_gpu_stream_expert_cache_maybe_decay_route_hotness(void) {
     }
     while (g_stream_expert_cache_decode_tokens -
            g_stream_expert_cache_hotness_decay_token >=
-           DS4_METAL_STREAM_EXPERT_HOTNESS_DECAY_TOKENS) {
+           g_stream_expert_cache_decay_tokens) {
         ds4_gpu_stream_expert_cache_decay_route_hotness();
-        g_stream_expert_cache_hotness_decay_token +=
-            DS4_METAL_STREAM_EXPERT_HOTNESS_DECAY_TOKENS;
+        g_stream_expert_cache_hotness_decay_token += g_stream_expert_cache_decay_tokens;
     }
 }
 

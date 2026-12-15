@@ -43859,7 +43859,8 @@ static bool ds41_prefill_seed(ds41_gpu_graph *g, const ds4_model *m,
             if (frequency[i] > frequency[best]) best = i;
         if (!frequency[best]) break;
         experts[n] = (int32_t)best;
-        priority[n] = metal_graph_streaming_builtin_hotness(target - n, target);
+        /* A few real hits should outweigh the prompt's initial ranking. */
+        priority[n] = 1u + 7u * (target - n) / target;
         n++;
         frequency[best] = 0;
     }
@@ -75352,6 +75353,10 @@ static int ds4_engine_open_internal(ds4_engine **out,
         }
         ds4_gpu_set_streaming_expert_cache_budget(e->ssd_streaming_cache_experts);
 #if defined(__APPLE__)
+        /* Six of 384 experts per layer. With a 16-token window even a
+         * useful expert often loses all its history between visits. */
+        ds4_gpu_set_streaming_expert_cache_decay(
+                e->ssd_streaming && DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41 ? 96u : 0u);
         /* Keep the weights used by every token from competing with streamed
          * experts in the file cache. These bytes are already in the model
          * budget; munmap in model_close releases the locks. */
