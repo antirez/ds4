@@ -41189,6 +41189,62 @@ bool ds4_tokens_starts_with(const ds4_tokens *tokens, const ds4_tokens *prefix) 
     return true;
 }
 
+#ifndef DS4_NO_GPU
+static bool graph_load_steering(ds4_gpu_tensor **out, const char *path, bool *active) {
+    const uint32_t n_layers = directional_steering_layer_count();
+    if (n_layers == 0) return false;
+    const uint64_t n = (uint64_t)n_layers * DS4_N_EMBD;
+    float *dirs = xmalloc((size_t)n * sizeof(dirs[0]));
+    bool ok = read_f32_binary_file(path, dirs, n);
+    /* A zero row deliberately leaves this layer untouched. Test the bits
+     * directly because some GPU builds compile the host with fast-math. */
+    for (uint64_t i = 0; ok && i < n; i++) {
+        uint32_t bits;
+        memcpy(&bits, &dirs[i], sizeof(bits));
+        if ((bits & 0x7f800000u) == 0x7f800000u) ok = false;
+        if (active && (bits & 0x7fffffffu)) active[i / DS4_N_EMBD] = true;
+    }
+    if (ok) {
+        *out = ds4_gpu_tensor_alloc(n * sizeof(dirs[0]));
+        ok = *out != NULL &&
+             ds4_gpu_tensor_write(*out, 0, dirs, n * sizeof(dirs[0])) != 0;
+    }
+    free(dirs);
+    if (!ok) {
+        fprintf(stderr, "ds4: failed to load directional steering vectors from %s\n", path);
+        return false;
+    }
+    return true;
+}
+
+/* Last prompt token, HC-mean of residual R. Filename uses pos0 so
+ * dir-steering/tools/build_direction.py can reuse the DeepSeek dump layout. */
+static void graph_dump_last_ffn(ds4_gpu_tensor *residual, uint32_t il, uint32_t T) {
+    const char *prefix = metal_graph_debug_prefix_for("ffn_out", il, 0);
+    if (!residual || T == 0 || !prefix) return;
+    if (ds4_gpu_synchronize() == 0) return;
+    const uint32_t E = DS4_N_EMBD, hc = DS4_N_HC;
+    float *hc_row = xmalloc((size_t)hc * E * sizeof(hc_row[0]));
+    const uint64_t off = (uint64_t)(T - 1u) * hc * E * sizeof(float);
+    if (ds4_gpu_tensor_read(residual, off, hc_row, (uint64_t)hc * E * sizeof(float)) != 0) {
+        float *mean = xmalloc((size_t)E * sizeof(mean[0]));
+        for (uint32_t i = 0; i < E; i++) {
+            float s = 0.0f;
+            for (uint32_t h = 0; h < hc; h++) s += hc_row[(uint64_t)h * E + i];
+            mean[i] = s / (float)hc;
+        }
+        char path[1024];
+        snprintf(path, sizeof(path), "%s_ffn_out-%u_pos0.bin", prefix, il);
+        if (write_f32_binary_file(path, mean, E)) {
+            fprintf(stderr, "ds4: dumped ffn_out layer %u last-token HC-mean to %s\n", il, path);
+        }
+        free(mean);
+    }
+    free(hc_row);
+    if (!ds4_gpu_commands_active()) (void)ds4_gpu_begin_commands();
+}
+#endif
+
 #ifdef DS4_HAS_DEEPSEEK41_GPU
 /* =========================================================================
  * DeepSeek V4.1 GPU Graph.
@@ -41305,6 +41361,9 @@ static uint32_t ds41_carry_cap(uint32_t ctx) {
 
 typedef struct {
     uint32_t ctx, pos, prefill_cap, carry_cap;
+    ds4_gpu_tensor *steer_dirs;
+    float steer_ffn_scale;
+    bool steer_layer[DS4_MAX_LAYER], dump_prompt_rows;
 #ifdef __APPLE__
     ds4_gpu_tensor *forecast_ids;
     ds4_gpu_stream_layers *selective_layers;   /* borrowed during a single-tile SSD sweep */
@@ -41376,6 +41435,7 @@ static bool ds41_index_bf16_on(void) { return !(ds4_gpu_v41_off() & DS4_GPU_V41_
 
 static void ds41_graph_free(ds41_gpu_graph *g) {
     if (!g) return;
+    ds4_gpu_tensor_free(g->steer_dirs);
 #ifdef __APPLE__
     ds4_gpu_tensor_free(g->forecast_ids);
 #endif
@@ -43397,6 +43457,18 @@ static bool ds41_attention_batch(ds41_gpu_graph *g, const ds4_model *m,
  * layer, for the next token and the head; the sweep's rows every layer.
  * With `l` the shared expert's down projection is still pending and lands
  * here, fused with the expand where the backend can. */
+/* The shared and routed experts may be fused with HC expansion. Steer
+ * the resulting four residuals separately, at the same BF16 boundary in
+ * scalar decode, layer-major prefill and the batched verifier. */
+static bool ds41_after_ffn(ds41_gpu_graph *g, ds4_gpu_tensor *residual,
+                           uint32_t il, uint32_t rows) {
+    if (g->dump_prompt_rows) graph_dump_last_ffn(residual, il, rows);
+    if (g->steer_ffn_scale == 0.0f || !g->steer_layer[il]) return true;
+    return ds4_gpu_directional_steering_project_tensor(residual, g->steer_dirs, il,
+                DS4_N_EMBD, rows * DS4_N_HC, g->steer_ffn_scale) &&
+           ds4_gpu_dsv41_quantize(residual, DS4_N_EMBD * DS4_N_HC, rows, DS4_V41_BF16);
+}
+
 static bool ds41_graph_after_moe(ds41_gpu_graph *g, const ds4_model *m,
                                  const ds4_layer_weights *l, uint32_t il, bool carry) {
     if (g->tp_world == 2) {
@@ -43412,6 +43484,7 @@ static bool ds41_graph_after_moe(ds41_gpu_graph *g, const ds4_model *m,
                  ds4_gpu_hc_expand_split_add_bf16_tensor(g->residual, g->routed, g->shared, g->after_attn, g->ffn_split,
                                                          DS4_N_EMBD, DS4_N_HC))) return false;
     g->shared_done = false;
+    if (!ds41_after_ffn(g, g->residual, il, 1)) return false;
     return !carry || ds4_gpu_tensor_copy(g->pre, 0, g->ffn_split, 0, DS4_N_HC * sizeof(float));
 }
 
@@ -44671,6 +44744,7 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
                         ds41_bf16(row.block, DS4_N_EMBD) && ds41_graph_after_moe(&row, NULL, NULL, il, true);
                 }
             }
+            if (ok && batch_hc) ok = ds41_after_ffn(g, active.residual, il, count);
             DS41_STAGE("hc expand");
 #undef DS41_STAGE
             /* the next layer may keep fewer rows than the draft window reads */
@@ -44751,7 +44825,8 @@ static ds41_gpu_graph *ds41_batch_workspace(ds41_gpu_graph *const *graphs, int c
     ds41_gpu_graph *largest = NULL;
     for (int i = 0; i < count; i++) {
         ds41_gpu_graph *g = graphs[i];
-        if (!g) return NULL;
+        /* One dispatch applies the same strength to all rows. */
+        if (!g || g->steer_ffn_scale != graphs[0]->steer_ffn_scale) return NULL;
         if (!largest || g->ctx > largest->ctx ||
             (g->ctx == largest->ctx && g->prefill_cap > largest->prefill_cap)) largest = g;
     }
@@ -44952,6 +45027,7 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step_batch(ds41_gpu_graph *const *graphs
               ds4_gpu_hc_expand_split_tensor(active.residual, active.block, active.after_attn,
                   active.ffn_split, DS4_N_EMBD, DS4_N_HC) &&
               ds4_gpu_dsv41_quantize(active.residual, DS4_N_EMBD * DS4_N_HC, rows, DS4_V41_BF16)));
+        if (ok) ok = ds41_after_ffn(g, active.residual, il, rows);
         /* Each Engram table owns its row buffer. Only the TP gates need the layer-13 drain. */
         if (ok && il == 13 && g->tp_world == 2) ok = ds4_gpu_end_commands() && ds4_gpu_begin_commands();
         else if (ok && batch_queue && il + 1u < DS4_N_LAYER && flush_layers &&
@@ -61045,21 +61121,7 @@ static bool qwen4_graph_load_steering(ds4_qwen4_gpu_graph *g,
         fprintf(stderr, "ds4: directional steering needs --dir-steering-file\n");
         return false;
     }
-    const uint32_t n_layers = directional_steering_layer_count();
-    if (n_layers == 0) return false;
-    const uint64_t n = (uint64_t)n_layers * DS4_N_EMBD;
-    float *dirs = xmalloc((size_t)n * sizeof(dirs[0]));
-    bool ok = read_f32_binary_file(path, dirs, n);
-    if (ok) {
-        g->steer_dirs = ds4_gpu_tensor_alloc(n * sizeof(dirs[0]));
-        ok = g->steer_dirs != NULL &&
-             ds4_gpu_tensor_write(g->steer_dirs, 0, dirs, n * sizeof(dirs[0])) != 0;
-    }
-    free(dirs);
-    if (!ok) {
-        fprintf(stderr, "ds4: failed to load directional steering vectors from %s\n", path);
-        return false;
-    }
+    if (!graph_load_steering(&g->steer_dirs, path, NULL)) return false;
     g->steer_attn_scale = attn_scale;
     g->steer_ffn_scale = ffn_scale;
     fprintf(stderr, "ds4: Qwen3.8 directional steering enabled: %s attn=%g ffn=%g\n",
@@ -61077,33 +61139,6 @@ static bool qwen4_graph_apply_steering_ffn(ds4_qwen4_gpu_graph *g, uint32_t il, 
     if (!g || !g->steer_dirs || g->steer_ffn_scale == 0.0f) return true;
     return ds4_gpu_directional_steering_project_tensor(
                g->R, g->steer_dirs, il, DS4_N_EMBD, T * DS4_N_HC, g->steer_ffn_scale) != 0;
-}
-
-/* Last prompt token, HC-mean of residual R. Filename uses pos0 so
- * dir-steering/tools/build_direction.py can reuse the DeepSeek dump layout. */
-static void qwen4_graph_dump_last_ffn(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t T) {
-    const char *prefix = metal_graph_debug_prefix_for("ffn_out", il, 0);
-    if (!g || !g->R || T == 0 || !prefix) return;
-    if (ds4_gpu_synchronize() == 0) return;
-    const uint32_t E = DS4_N_EMBD, hc = DS4_N_HC;
-    float *hc_row = xmalloc((size_t)hc * E * sizeof(hc_row[0]));
-    const uint64_t off = (uint64_t)(T - 1u) * hc * E * sizeof(float);
-    if (ds4_gpu_tensor_read(g->R, off, hc_row, (uint64_t)hc * E * sizeof(float)) != 0) {
-        float *mean = xmalloc((size_t)E * sizeof(mean[0]));
-        for (uint32_t i = 0; i < E; i++) {
-            float s = 0.0f;
-            for (uint32_t h = 0; h < hc; h++) s += hc_row[(uint64_t)h * E + i];
-            mean[i] = s / (float)hc;
-        }
-        char path[1024];
-        snprintf(path, sizeof(path), "%s_ffn_out-%u_pos0.bin", prefix, il);
-        if (write_f32_binary_file(path, mean, E)) {
-            fprintf(stderr, "ds4: dumped ffn_out layer %u last-token HC-mean to %s\n", il, path);
-        }
-        free(mean);
-    }
-    free(hc_row);
-    (void)glm_graph_begin_commands_if_needed();
 }
 
 static void qwen4_graph_dump_last_attn(ds4_qwen4_gpu_graph *g, uint32_t il, uint32_t T) {
@@ -62120,7 +62155,7 @@ qwen_encode_layer:
         if (ok && g->dump_prompt_rows)
             metal_graph_debug_dump_tensor("qwen_router", g->router,
                                            (uint64_t)T * DS4_N_EXPERT, il, pos0);
-        if (ok && g->dump_prompt_rows) qwen4_graph_dump_last_ffn(g, il, T);
+        if (ok && g->dump_prompt_rows) graph_dump_last_ffn(g->R, il, T);
         if (ok) ok = qwen4_graph_apply_steering_ffn(g, il, T);
         QWEN4_PROF(5);
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
@@ -74635,12 +74670,17 @@ static int ds4_engine_open_internal(ds4_engine **out,
             opt->distributed.role == DS4_DISTRIBUTED_NONE &&
             !load_slice && !opt->glm_mtp &&
             !opt->first_token_test && !opt->metal_graph_test &&
-            (!opt->directional_steering_file || !opt->directional_steering_file[0]) &&
             e->power_percent == 100 && opt->context_size <= 1048576;
         if (!supported) {
             fprintf(stderr, "ds4: V4.1 requires Metal, single-GPU CUDA or ROCm (network TP on Metal/CUDA); "
-                            "steering and legacy diagnostics "
-                            "are not supported (maximum context 1048576)\n");
+                            "legacy diagnostics are not supported (maximum context 1048576)\n");
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+        if (e->directional_steering_file &&
+            (opt->tp.role != DS4_TP_NONE || e->directional_steering_attn_scale != 0.0f)) {
+            fprintf(stderr, "ds4: V4.1 supports FFN steering on a single GPU only\n");
             ds4_engine_close(e);
             *out = NULL;
             return 1;
@@ -77106,6 +77146,16 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
         }
         s->ds41_graph_ready = true;
         s->ds41_graph.quality = e->quality;
+        if (e->directional_steering_file) {
+            ds41_gpu_graph *g = &s->ds41_graph;
+            if (!graph_load_steering(&g->steer_dirs, e->directional_steering_file, g->steer_layer)) {
+                ds41_graph_free(g);
+                free(s);
+                return 1;
+            }
+            g->steer_ffn_scale = e->directional_steering_ffn_scale;
+            g->allocation_bytes += (uint64_t)DS4_N_LAYER * DS4_N_EMBD * sizeof(float);
+        }
 #ifdef __APPLE__
         s->ds41_graph.prefill_expert_reserve = e->ssd_streaming_prefill_headroom_bytes;
         s->ds41_graph.can_stage_experts = ds41_stream_layers_fit(&e->weights,
@@ -77702,6 +77752,8 @@ float ds4_session_directional_steering_ffn(ds4_session *s) {
     if (!s || !s->engine) return 0.0f;
 #ifndef DS4_NO_GPU
     if (!ds4_session_is_cpu(s)) {
+        if (s->ds41_graph_ready) return s->ds41_graph.steer_ffn_scale;
+        if (s->qwen4_graph_ready) return s->qwen4_graph.steer_ffn_scale;
         return ds4_session_is_glm(s) ?
             s->glm_graph.directional_steering_ffn_scale :
             s->graph.directional_steering_ffn_scale;
@@ -77724,12 +77776,11 @@ int ds4_session_set_directional_steering_ffn(ds4_session *s, float scale) {
     bool loaded = s->engine->directional_steering_dirs != NULL;
 #ifndef DS4_NO_GPU
     if (!ds4_session_is_cpu(s)) {
-#ifdef DS4_HAS_QWEN4_GPU
-        if (s->qwen4_graph_ready) {
+        if (s->ds41_graph_ready) {
+            loaded = s->ds41_graph.steer_dirs != NULL;
+        } else if (s->qwen4_graph_ready) {
             loaded = s->qwen4_graph.steer_dirs != NULL;
-        } else
-#endif
-        if (ds4_session_is_glm(s)) {
+        } else if (ds4_session_is_glm(s)) {
             const int tier = glm_graph_directional_steering_tier(
                     &s->glm_graph, s->glm_graph.layer_start);
             loaded = tier >= 0 &&
@@ -77745,6 +77796,14 @@ int ds4_session_set_directional_steering_ffn(ds4_session *s, float scale) {
         return 1;
     }
 
+#ifdef DS4_HAS_DEEPSEEK41_GPU
+    /* Keep a live change private to this conversation. Already cached
+     * tokens, including the draft model's history, stay as they were. */
+    if (s->ds41_graph_ready) {
+        s->ds41_graph.steer_ffn_scale = scale;
+        return 0;
+    }
+#endif
     s->engine->directional_steering_ffn_scale = scale;
 #ifndef DS4_NO_GPU
     if (!ds4_session_is_cpu(s)) {
@@ -79923,6 +79982,7 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             /* Never add an encoder sweep just to defer the decoder. A short
              * remainder finishes the pending decoder here, then runs normally. */
             const bool layer_major = count > 1u;
+            g->dump_prompt_rows = metal_graph_debug_get_config()->prefix && count == remaining;
             const bool ok = short_count ?
                 ds41_graph_short_prefill(g, &e->model, &e->weights, prompt->v + i, count) :
                 layer_major ?
@@ -79933,6 +79993,7 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
                  ds41_graph_prefill(g, &e->model, &e->weights, prompt->v + i, count,
                     s->progress, s->progress_ud, prompt->len, s->cancel, s->cancel_ud)) :
                 ds41_graph_step(g, &e->model, &e->weights, prompt->v[i], NULL);
+            g->dump_prompt_rows = false;
             if (!ok) {
                 ds41_encoder_release(g, &e->model, &encoder);
                 s->checkpoint_valid = false;
