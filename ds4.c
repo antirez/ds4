@@ -44368,15 +44368,15 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
         prefix -= prefix % 2048u;
 #endif
     const uint32_t encoder_chunk = ds41_encoder_chunk_cap(g, prefix);
-    /* Short sweeps prune the decoder suffix inside the plain schedule's
-     * chunks too, with the same kernels per row, so the output is unchanged
-     * (DS4_METAL_DISABLE_V41_SUFFIX_ALL=1: whole tiles only). Fresh prompts
-     * of 384-511 rows changed the output, so pruning starts at 512. */
+    /* A resident TP rank needs the same trailing window as a single GPU.
+     * Both peers compute the same cut, so earlier rows need neither expert
+     * evaluation nor an exchange. Retain the single-GPU 512-row cutoff.
+     * TP starts at 1024, where the skipped work pays for staging the suffix. */
     static int suffix_all_off = -1;
     if (suffix_all_off < 0) suffix_all_off = getenv("DS4_METAL_DISABLE_V41_SUFFIX_ALL") != NULL;
     const bool suffix_all = !suffix_all_off && !getenv("DS4_METAL_DISABLE_V41_DECODER_SUFFIX") &&
-        !g->quality && g->tp_world == 1 && !g->streaming &&
-        !g->image_count && total_count >= 512u && total_count < 8192u && total_count <= g->carry_cap;
+        !g->quality && !g->streaming && !g->image_count && total_count <= g->carry_cap &&
+        total_count >= (g->tp_world == 2 ? 1024u : 512u) && total_count < 8192u;
     const bool wide = total_count > encoder_chunk || suffix_all;
     if ((!g->valid && !resume_encoder) || !total_count || (wide && total_count > g->carry_cap) ||
         total_count > g->ctx - g->pos || g->imatrix || !ds41_tp_batch_enabled(g))
