@@ -15,6 +15,7 @@ With no steering file or zero scales, ds4 follows the normal inference path.
 The file shape depends on the model:
 
 - DeepSeek V4 Flash: `43 x 4096`.
+- DeepSeek V4.1 Flash uses `40 x 5120` for the post-FFN residual. See below.
 - GLM 5.3 Flash: `45 x 4096`. The separate MTP predictor layer is omitted.
 - Qwen3.8 Flash Next: `48 x 2560`. FFN steering is applied to each
   hyper-connection branch of the residual; dumps average those branches
@@ -33,6 +34,56 @@ GLM 5.2 steering is not implemented.
 The FFN output is usually the best first target because it is late enough in
 each layer to represent behavior, style, and topic signals. Attention steering
 is available for experiments, but it can be more fragile.
+
+## DeepSeek V4.1 Flash
+
+V4.1 has four residual streams. We take their average at the last prompt
+token to learn a direction, then apply that direction to each stream
+independently, just after the experts have been combined. This works on a
+single Metal, CUDA or ROCm GPU, including with SSD streaming. Only FFN
+steering is supported on V4.1. A row of zeros skips that layer entirely.
+
+A V4.1 Flash file is 819,200 bytes. A V4.0 direction won't fit. Even for a
+checkpoint with the same shape, capture fresh activations and check the
+answers again. To make a simple direction from two lists of prompts, run
+
+```sh
+python3 dir-steering/tools/build_direction.py \
+  --profile deepseek-v4.1-flash --model "$model" --ssd-streaming \
+  --good-file target.txt --bad-file control.txt \
+  --out dir-steering/out/v41.json
+```
+
+Try the same prompt with and without the edit. The scale below is an
+example. The right value depends on how you built the vector.
+
+```sh
+./ds4 -m "$model" --ssd-streaming --nothink --temp 0 \
+  --dir-steering-file dir-steering/out/v41.f32 \
+  --dir-steering-ffn 0.65 --dir-steering-fade 12 \
+  -p "Explain the seasons in two sentences."
+```
+
+## Starting a reply
+
+`--prefix-file` supplies complete turns. If you already know how you want
+the next reply to start, use `--inject TEXT` in the CLI. This puts the text
+into the prompt immediately after the assistant marker and prints it once.
+With thinking enabled the text goes inside the reasoning. With `--nothink`
+it starts the visible answer. You can combine the two options.
+
+`--dir-steering-fade N` is a CLI option. Prefill, including the opening you
+supply, uses the selected FFN strength. The first generated token sees
+that full strength. Each token reduces it by one Nth of the initial value.
+For example, with strength 0.6 and a fade of three tokens the strengths are
+0.6, 0.4, 0.2, then zero. Tokens spent thinking count too. Speculative
+decoding can resume once the strength reaches zero. The next turn starts
+at the original strength or the last value set with `/steer`. Cached tokens
+stay as they were. Omit the option for constant steering.
+
+The same schedule applies to `--dump-logprobs` and `--perplexity-file`.
+Look at the complete answers too. A model can stop declining a question
+and still give an evasive or inaccurate answer.
 
 ## GLM 5.3 Example
 
