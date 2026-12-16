@@ -42026,9 +42026,8 @@ static bool ds41_tp_kslice_round_in_on(void) {
     return !metal_graph_env_flag("DS4_METAL_DISABLE_V41_TP_KSLICE_ROUND_IN", &cache);
 }
 
-/* TP decode: the rank's shared-expert half and the FFN HC mixer ride the
- * routed experts' concurrent encoder (DS4_METAL_DISABLE_V41_TP_CONCURRENT_FFN=1: serial).
- * That encoder needs the fixed-route experts, so their switch turns it off too. */
+/* The shared and routed expert projections use a concurrent encoder.
+ * Keep the existing serial fallback for fixed-route diagnostics. */
 static bool ds41_tp_concurrent_ffn_on(void) {
     static int cache = -1, fixed_off = -1;
     if (fixed_off < 0) fixed_off = getenv("DS4_METAL_DISABLE_V41_TP_FIXED_ROUTE") != NULL;
@@ -42719,12 +42718,17 @@ static bool ds41_moe_selected(ds41_gpu_graph *g, const ds4_model *m,
         ds4_gpu_parallel_ffn_start_bf16(g->shared_gate, g->shared_up, g->shared_mid, g->shared,
             m->map, m->size, l->ffn_gate_shexp->abs_offset, l->ffn_up_shexp->abs_offset,
             l->ffn_down_shexp->abs_offset, DS4_N_EMBD, DS4_N_FF_EXP, g->norm, DS4_SWIGLU_CLAMP_EXP);
-    /* A balanced TP rank's half of the shared expert rides its three routed
-     * experts the same way: its lanes' mid, then its K slice of the down. */
+    /* Each rank can run its half of the shared expert alongside its routed
+     * experts. IQ2 uses the rank's local expert range, MXFP4 three fixed slots. */
+    const bool iq2_shard = !g->tp_balanced_route && l->ffn_gate_exps->type == DS4_TENSOR_IQ2_XXS &&
+        l->ffn_down_exps->type == DS4_TENSOR_Q2_K && DS4_N_EMBD == 5120 && DS4_N_FF_EXP == 2304 &&
+        DS4_N_EXPERT == 384 && DS4_N_EXPERT_USED == 6;
     const bool concurrent_tp = !concurrent && shared_here && shared_split && shared_down &&
         g->tp_world == 2 && !g->streaming && !g->quality && ds41_concurrent_ffn_on() &&
-        ds41_tp_concurrent_ffn_on() && g->tp_balanced_route &&
-        l->ffn_gate_exps->type == DS4_TENSOR_MXFP4 && l->ffn_down_exps->type == DS4_TENSOR_MXFP4 &&
+        ds41_tp_concurrent_ffn_on() && !getenv("DS4_METAL_DISABLE_ROUTED_PAIR_SWIGLU_FUSION") &&
+        !getenv("DS4_METAL_MOE_WRITE_CLAMPED_ACT") &&
+        (iq2_shard || (g->tp_balanced_route && l->ffn_gate_exps->type == DS4_TENSOR_MXFP4 &&
+                       l->ffn_down_exps->type == DS4_TENSOR_MXFP4)) &&
         ds4_gpu_parallel_ffn_start_bf16_kslice(g->shared_gate, g->shared_up, g->shared_mid, g->shared,
             m->map, m->size, l->ffn_gate_shexp->abs_offset, l->ffn_up_shexp->abs_offset,
             l->ffn_down_shexp->abs_offset, DS4_N_EMBD, DS4_N_FF_EXP, g->tp_rank * shared_dim, shared_dim,
