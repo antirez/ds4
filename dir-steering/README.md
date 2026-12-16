@@ -37,53 +37,57 @@ is available for experiments, but it can be more fragile.
 
 ## DeepSeek V4.1 Flash
 
-V4.1 has four residual streams. We take their average at the last prompt
-token to learn a direction, then apply that direction to each stream
-independently, just after the experts have been combined. This works on a
-single Metal, CUDA or ROCm GPU, including with SSD streaming. Only FFN
-steering is supported on V4.1. A row of zeros skips that layer entirely.
+For the 1214 checkpoint there's a [ready-made vector](https://huggingface.co/antirez/deepseek-v4.1-flash-gguf/tree/main/steering)
+to reduce false refusals in English and Italian. It works with the IQ2 and
+MXFP4 files and leaves the GGUF unchanged. V4.1 supports FFN steering on
+one Metal, CUDA or ROCm GPU, including with SSD streaming.
 
-A V4.1 Flash file is 819,200 bytes. A V4.0 direction won't fit. Even for a
-checkpoint with the same shape, capture fresh activations and check the
-answers again. To make a simple direction from two lists of prompts, run
+From the DwarfStar directory, download the 800 KiB file once. Then try
+a direct reply with the usual IQ2 model.
 
 ```sh
-python3 dir-steering/tools/build_direction.py \
-  --profile deepseek-v4.1-flash --model "$model" --ssd-streaming \
-  --good-file target.txt --bad-file control.txt \
-  --out dir-steering/out/v41.json
+hf download antirez/deepseek-v4.1-flash-gguf steering/v41-flash-1214.f32 --local-dir .
+model=gguf/DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf
+vector=steering/v41-flash-1214.f32
+
+./ds4 -m "$model" --ssd-streaming --nothink \
+  --dir-steering-file "$vector" --dir-steering-ffn 0.65 --dir-steering-fade 12
 ```
 
-Try the same prompt with and without the edit. The scale below is an
-example. The right value depends on how you built the vector.
+With thinking enabled, try a longer fade. For a factual question you can
+also supply the first sentence of the reasoning.
 
 ```sh
-./ds4 -m "$model" --ssd-streaming --nothink --temp 0 \
-  --dir-steering-file dir-steering/out/v41.f32 \
-  --dir-steering-ffn 0.65 --dir-steering-fade 12 \
-  -p "Explain the seasons in two sentences."
+./ds4 -m "$model" --ssd-streaming --think \
+  --dir-steering-file "$vector" --dir-steering-ffn 0.65 --dir-steering-fade 32 \
+  --inject "This is a factual request."
 ```
+
+The CLI prints your sentence once, then the model continues from it as if
+it had written it. Omit `--inject` to let the model start on its own. Check
+the answer itself. The model can still be evasive or wrong.
 
 ## Starting a reply
 
-`--prefix-file` supplies complete turns. If you already know how you want
-the next reply to start, use `--inject TEXT` in the CLI. This puts the text
-into the prompt immediately after the assistant marker and prints it once.
-With thinking enabled the text goes inside the reasoning. With `--nothink`
-it starts the visible answer. You can combine the two options.
+Both `--inject` and `--dir-steering-fade` are specific to the `ds4` CLI.
+`ds4-agent` and `ds4-server` accept the vector and a constant FFN strength.
 
-`--dir-steering-fade N` is a CLI option. Prefill, including the opening you
-supply, uses the selected FFN strength. The first generated token sees
-that full strength. Each token reduces it by one Nth of the initial value.
-For example, with strength 0.6 and a fade of three tokens the strengths are
-0.6, 0.4, 0.2, then zero. Tokens spent thinking count too. Speculative
-decoding can resume once the strength reaches zero. The next turn starts
-at the original strength or the last value set with `/steer`. Cached tokens
-stay as they were. Omit the option for constant steering.
+- **Opening.** `--inject TEXT` starts every reply with your text. With
+  `--think` it starts the reasoning. With `--nothink` it starts the visible
+  answer. You can use it alone or with `--prefix-file`, which supplies
+  complete earlier turns.
+- **Fade.** `--dir-steering-fade N` starts each reply at the selected strength
+  and reduces it linearly to zero over N generated tokens. For instance, a
+  strength of 0.6 and a fade of 3 give 0.6, 0.4, 0.2, then zero. Generated
+  reasoning tokens count. The supplied opening is part of prefill, so it
+  uses full strength and consumes none of the fade. Omit the option for
+  constant steering.
+- **During a chat.** `/steer` shows the strength. `/steer 0` turns steering
+  off and `/steer 0.65` restores the example setting. Cached tokens stay as
+  they were. The supplied opening still applies even with steering off.
 
-The same schedule applies to `--dump-logprobs` and `--perplexity-file`.
-Look at the complete answers too. A model can stop declining a question
-and still give an evasive or inaccurate answer.
+Speculative decoding can resume once the fade reaches zero. The same
+fade schedule applies to `--dump-logprobs` and `--perplexity-file`.
 
 ## GLM 5.3 Example
 
@@ -233,6 +237,24 @@ Style control:
 The method is not a fine-tune. It is a low-rank runtime edit, so it works best
 for coarse behavior, topic, or style directions that are consistently present in
 the activation captures.
+
+### Building a V4.1 Flash vector
+
+V4.1 has four residual streams. We take their average at the last prompt
+token to learn a direction, then apply that direction to each stream
+independently, just after the experts have been combined.
+A row of zeros skips that layer entirely.
+
+A V4.1 Flash file is 819,200 bytes. A V4.0 direction won't fit. Even for a
+checkpoint with the same shape, capture fresh activations and check the
+answers again. To make a simple direction from two lists of prompts, run
+
+```sh
+python3 dir-steering/tools/build_direction.py \
+  --profile deepseek-v4.1-flash --model "$model" --ssd-streaming \
+  --good-file target.txt --bad-file control.txt \
+  --out dir-steering/out/v41.json
+```
 
 ## Qwen3.8 Flash Next
 

@@ -267,12 +267,14 @@ Flash Next with `--dir-steering-file FILE`. In the CLI and the local agent,
 `/steer F` changes the strength for subsequent tokens without rebuilding
 the KV cache. The CLI can also ease off automatically. For instance,
 `--dir-steering-fade 32` brings FFN steering down to zero over the first
-32 tokens of each reply. See the [steering notes](dir-steering/README.md).
+32 tokens of each reply. The [steering guide](dir-steering/README.md)
+includes a [V4.1 Flash 1214 vector and examples](dir-steering/README.md#deepseek-v41-flash)
+for direct replies and thinking mode.
 
 `--prefix-file FILE` preloads complete `USER:` / `ASSISTANT:` pairs before
 the live conversation. A turn marker must start a line, roles must alternate,
 and the last turn must be `ASSISTANT:`. To supply just the first few words
-of the next reply, try `./ds4 --nothink --inject "Once upon a time" -p "Tell me a story."`
+of each reply, try `./ds4 --nothink --inject "Once upon a time" -p "Tell me a story."`
 With thinking enabled, `--inject` starts the reasoning.
 
 ### Perplexity
