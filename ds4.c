@@ -42146,17 +42146,12 @@ static bool ds41_attention_low(ds41_gpu_graph *g, const ds4_model *m,
     const uint64_t offset = l->attn_output_a->abs_offset + (uint64_t)group0 * 1024u * output_row;
     const bool compressed = rope_il >= 0 && ds4_layer_compress_ratio((uint32_t)rope_il) != 0;
 #ifdef __APPLE__
-    if (transformed) {
-        if (!ds4_gpu_dsv41_attention_low_plain(g->low, m->map, m->size, offset, 4096, 1024, groups, g->heads))
-            return false;
-        return l->attn_output_b->type == DS4_TENSOR_Q8_0 || ds41_bf16(g->low, groups * DS4_N_LORA_O);
-    }
-#else
-    (void)transformed;
+    if (transformed && !ds4_gpu_dsv41_attention_low_plain(g->low, m->map, m->size, offset,
+                                                         4096, 1024, groups, g->heads)) return false;
 #endif
-    const bool fused = rope_il >= 0 &&
+    const bool fused = transformed || (rope_il >= 0 &&
         ds4_gpu_dsv41_attention_low(g->low, m->map, m->size, offset, 4096, 1024, groups,
-                                    g->heads, g->pos, compressed);
+                                    g->heads, g->pos, compressed));
     if (!fused &&
         ((rope_il >= 0 && !ds4_gpu_dsv41_rope_bf16(g->heads, DS4_N_HEAD_DIM, groups * 8u, 1,
                                                     g->pos, compressed, true)) ||
@@ -42292,7 +42287,7 @@ static bool ds41_attention_pick(ds41_gpu_graph *g, uint32_t il) {
  * else the rope and the quantization. */
 static bool ds41_index_q_rope_quantize(ds41_gpu_graph *g, uint32_t il, uint32_t pos) {
 #ifdef __APPLE__
-    if (ds4_layer_compress_ratio(il) != 0 && g->rope_tab_pos == pos + 1u && g->tp_world == 1 &&
+    if (ds4_layer_compress_ratio(il) != 0 && g->rope_tab_pos == pos + 1u &&
         ds4_gpu_dsv41_rope_quantize_heads_tab(g->index_q, 128, DS4_N_INDEXER_HEAD, pos, true, DS4_V41_FP4_E8M0,
                                               g->rope_tab))
         return true;
@@ -42426,7 +42421,7 @@ static bool ds41_attention(ds41_gpu_graph *g, const ds4_model *m,
         !ds41_attention_select(g, m, l, il)) return false;
 #ifdef __APPLE__
     /* with this step's RoPE table, the scalar decode's reduce writes the heads the low projection reads */
-    const bool arm = !projected && g->tp_world == 1 && g->rope_tab_pos == pos + 1u;
+    const bool arm = !projected && g->rope_tab_pos == pos + 1u;
     if (arm) ds4_gpu_dsv41_heads_once_arm(g->rope_tab, ratio != 0);
 #endif
     const uint32_t attended = n_comp < DS4_N_INDEXER_TOP_K ? n_comp : DS4_N_INDEXER_TOP_K;
@@ -42461,7 +42456,7 @@ static bool ds41_attention(ds41_gpu_graph *g, const ds4_model *m,
         ds4_gpu_tp_flag_fold_request(il, DS4_TP_GATE_ATTN);
     }
 #endif
-    return ds41_attention_output(g, m, l, (int)il, out) &&
+    return ds41_attention_low(g, m, l, (int)il, transformed) && ds41_attention_b(g, m, l, out) &&
            (g->tp_gate_fused ? ds41_gate_partial(g, g->block, il, DS4_TP_GATE_ATTN) :
             ds41_sum_partial(g, g->block, il, DS4_TP_GATE_ATTN) && ds41_bf16(g->block, DS4_N_EMBD));
 }
@@ -43836,7 +43831,7 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model 
     g->scalar_decode = true;
     g->rope_tab_pos = 0;
 #ifdef __APPLE__
-    if (logits && g->rope_tab && g->tp_world == 1 && !g->streaming && !g->quality && !layer_resident &&
+    if (logits && g->rope_tab && !g->streaming && !g->quality && !layer_resident &&
         !(ds4_gpu_v41_off() & DS4_GPU_V41_ROPE_TABLE) && ds4_gpu_commands_active() &&
         ds4_gpu_dsv41_rope_coeff_table(g->rope_tab, g->pos))
         g->rope_tab_pos = g->pos + 1u;   /* the step's RoPE table, read by the decode reduce and the index query */

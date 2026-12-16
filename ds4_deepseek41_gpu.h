@@ -300,7 +300,7 @@ int ds4_gpu_dsv41_attention_low(ds4_gpu_tensor *low, const void *model_map, uint
                                 uint32_t n_groups, ds4_gpu_tensor *heads, uint32_t pos, bool compressed);
 /* Metal: one decode step's RoPE coefficient table (64 float2: (cos, sin) of float(pos) * frequency, entries 0..31
  * raw, 32..63 compressed). rope_quantize_heads_tab: rope + quantization of heads rows of width in place, in one
- * dispatch reading it. heads_once_arm: the next single-row decode reduce of 64 heads x 512 writes its heads already
+ * dispatch reading it. heads_once_arm: the next single-row decode reduce of 32 or 64 heads x 512 writes its heads already
  * bf16-rounded and inverse-roped with the table; take returns 1 when it did (and disarms), and attention_low_plain
  * then projects them. reduce_check (test entry): that reduce on tmp's partials, plain or transformed. */
 int ds4_gpu_dsv41_rope_coeff_table(ds4_gpu_tensor *tab, uint32_t pos);
