@@ -44043,10 +44043,26 @@ static bool ds41_stream_row_tail(const ds41_gpu_graph *g, uint32_t n) {
 }
 #endif
 
+/* CUDA's eight-row path uses decode reductions. Keep them for the opening
+ * 256 tokens, where changing the reduction hurt short-prompt log loss.
+ * Later, one bulk exchange per layer and sublayer beats repeating the
+ * eight-row protocol as soon as the append spans two full groups. */
+static bool ds41_tp_bulk_append(const ds41_gpu_graph *g, uint32_t n) {
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+    return g->tp_world == 2 && g->pos >= 256u && n >= 2u * DS4_TP_BATCH_MAX_ROWS &&
+        n < 256u && n <= g->prefill_cap && !g->quality && !g->image_count &&
+        !getenv("DS4_METAL_DISABLE_V41_TP_SMALL_PREFILL");
+#else
+    (void)g; (void)n;
+    return false;
+#endif
+}
+
 static uint32_t ds41_prefill_count(const ds41_gpu_graph *g, uint32_t remaining) {
     /* TP batches use the bulk protocol; row-gate ablations stay token-major. */
     if (!ds41_tp_batch_enabled(g) || g->imatrix ||
         getenv("DS4_METAL_DISABLE_V41_LAYER_PREFILL")) return 1;
+    if (ds41_tp_bulk_append(g, remaining)) return remaining;
     uint32_t minimum = 256u;
 #ifdef __APPLE__
     minimum = g->tp_world == 2 &&
@@ -44853,7 +44869,7 @@ static bool ds41_cuda_row_batch_supported(const ds41_gpu_graph *g, const ds4_wei
 
 static uint32_t ds41_short_prefill_count(const ds41_gpu_graph *g, const ds4_weights *w,
                                         uint32_t remaining) {
-    if (remaining < 2u || remaining >= 256u ||
+    if (remaining < 2u || remaining >= 256u || ds41_tp_bulk_append(g, remaining) ||
         getenv("DS4_METAL_DISABLE_V41_LAYER_PREFILL") || !ds41_cuda_row_batch_supported(g, w))
         return 0;
     if (g->tp_world == 2 && (!ds41_tp_batch_enabled(g) ||

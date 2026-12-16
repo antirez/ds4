@@ -130,6 +130,19 @@ static int check_dispatch(void) {
         CHECK(ds41_prefill_count(&g, remaining[i]) == expected);
         CHECK(ds41_short_prefill_count(&g, &weights, remaining[i]) == small);
     }
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+    g.pos = 255;
+    CHECK(ds41_short_prefill_count(&g, &weights, 128) == 8);
+    g.pos = 256;
+    CHECK(ds41_short_prefill_count(&g, &weights, 15) == 8);
+    for (uint32_t n = 16; n < 256; n++) {
+        CHECK(ds41_short_prefill_count(&g, &weights, n) == 0);
+        CHECK(ds41_prefill_count(&g, n) == n);
+    }
+    g.quality = true;
+    CHECK(ds41_prefill_count(&g, 128) == 1);
+    g.quality = false;
+#endif
     CHECK(setenv("DS4_METAL_DISABLE_V41_TP_SMALL_PREFILL", "1", 1) == 0);
     CHECK(ds41_prefill_count(&g, 255) == 1);
     CHECK(ds41_short_prefill_count(&g, &weights, 255) == 0);
