@@ -76731,6 +76731,12 @@ int ds4_engine_tp_bind(ds4_engine *e, struct ds4_tp *tp, char *err, size_t errle
     }
     uint32_t execution_mode = e->cuda_tp_expert_split ?
         DS4_TP_MODE_EXPERT_INTERMEDIATE_SPLIT : 0u;
+    /* A half-head saves a full vocabulary projection between the ranks.
+     * Keep the replicated Metal head over TCP, where shipping 252 KiB per
+     * token can cost more than the saved projection. */
+    const bool split_v41 = DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41 &&
+        (e->backend == DS4_BACKEND_CUDA || ds4_tp_is_rdma(tp));
+    if (split_v41) execution_mode |= DS4_TP_MODE_V41_SPLIT_HEAD;
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41 && e->dspark)
         execution_mode |= DS4_TP_MODE_V41_DSPARK;
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41 &&
@@ -76849,9 +76855,7 @@ int ds4_engine_tp_bind(ds4_engine *e, struct ds4_tp *tp, char *err, size_t errle
     ds4_gpu_tp_set_batch_exchange(ds4_engine_tp_batch_exchange);
     g_tp_block_ctx = tp;
     ds4_gpu_tp_set_big_exchange(ds4_engine_tp_big_exchange);
-    /* Reuse the existing half-logit frames for V4.1 on CUDA as well. */
-    e->tp.vocab_split = DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK4 ||
-        (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41 && e->backend == DS4_BACKEND_CUDA);
+    e->tp.vocab_split = DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK4 || split_v41;
     e->tp.ctx = tp;
     e->tp.rank = ds4_tp_rank(tp);
     e->tp.eval_seq = 0;
