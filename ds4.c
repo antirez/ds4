@@ -44402,7 +44402,7 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
         (total_count >= 8192u || ds41_stream_row_tail(g, total_count)))
         prefix -= prefix % 2048u;
 #endif
-    const uint32_t encoder_chunk = ds41_encoder_chunk_cap(g, prefix);
+    uint32_t encoder_chunk = ds41_encoder_chunk_cap(g, prefix);
     /* A resident TP rank needs the same trailing window as a single GPU.
      * Both peers compute the same cut, so earlier rows need neither expert
      * evaluation nor an exchange. Retain the single-GPU 512-row cutoff.
@@ -44413,6 +44413,14 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
         !g->quality && !g->streaming && !g->image_count && total_count <= g->carry_cap &&
         total_count >= (g->tp_world == 2 ? 1024u : 512u) && total_count < 8192u;
     const bool wide = total_count > encoder_chunk || suffix_all;
+#ifdef __APPLE__
+    /* Decide whether to carry the decoder suffix before widening the encoder.
+     * On two Macs we can then use one exchange for up to 8192 rows without
+     * moving the decoder's 2048-row boundaries. */
+    if (wide && g->tp_world == 2 && !g->quality && !g->dspark && !g->image_count &&
+        prefix >= 4096u && !getenv("DS4_METAL_DISABLE_V41_WIDER_SHORT_CHUNKS"))
+        encoder_chunk = g->prefill_cap;
+#endif
     if ((!g->valid && !resume_encoder) || !total_count || (wide && total_count > g->carry_cap) ||
         total_count > g->ctx - g->pos || g->imatrix || !ds41_tp_batch_enabled(g))
         return false;
