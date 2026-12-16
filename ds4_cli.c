@@ -63,6 +63,7 @@ typedef struct {
     const char *prompt;
     const char *system;
     ds4_prompt_prefix prefix;
+    const char *inject;
     bool raw_prompt;
     int n_predict;
     int ctx_size;
@@ -486,6 +487,14 @@ static void token_printer_write_text(token_printer *p, const char *text, size_t 
     }
 }
 
+/* An injected opening is already in the KV cache. Echo it once, after
+ * prefill succeeds, with the same thinking display as generated tokens. */
+static void print_injection(token_printer *p, const char *text) {
+    if (!text) return;
+    token_printer_write_text(p, text, strlen(text));
+    fflush(p->fp);
+}
+
 static void print_generated_token(void *ud, int token) {
     token_printer *p = ud;
     size_t len = 0;
@@ -519,6 +528,7 @@ static void build_prompt(ds4_engine *engine, const cli_generation_options *gen, 
     } else {
         build_chat_prompt(engine, gen, out);
     }
+    if (gen->inject) ds4_tokenize_rendered_chat(engine, gen->inject, out);
 }
 
 static void cli_apply_model_sampling_defaults(
@@ -582,6 +592,7 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
     ds4_session_set_display_progress(session, NULL, NULL);
     const double t_prefill1 = cli_now_sec();
 
+    print_injection(&printer, cfg->gen.inject);
     ds4_session_begin_sampling(session, cfg->gen.sampling.presence_penalty);
     int max_tokens = cfg->gen.n_predict;
     int room = ds4_session_ctx(session) - ds4_session_pos(session);
@@ -1245,7 +1256,7 @@ static int run_generation(ds4_engine *engine, const cli_config *cfg) {
     } else {
         if (cfg->engine.distributed.role == DS4_DISTRIBUTED_COORDINATOR ||
             cfg->engine.tp.role == DS4_TP_LEADER ||
-            getenv("DS4_CLI_FORCE_SESSION") != NULL ||
+            cfg->gen.inject || getenv("DS4_CLI_FORCE_SESSION") != NULL ||
             cfg->gen.sampling.temperature > 0.0f || cfg->gen.sampling.presence_penalty != 0.0f ||
             ds4_engine_mtp_draft_tokens(engine) > 1) {
             /* TP leaders always drive the session path: the sync/eval
@@ -1547,6 +1558,8 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
         ds4_chat_append_message(engine, &chat->transcript, "user", user_text);
     }
     ds4_chat_append_assistant_prefix(engine, &chat->transcript, think_mode);
+    if (cfg->gen.inject)
+        ds4_tokenize_rendered_chat(engine, cfg->gen.inject, &chat->transcript);
 
     const int old_pos = ds4_session_pos(chat->session);
     const int common = ds4_session_common_prefix(chat->session, &chat->transcript);
@@ -1593,6 +1606,7 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
         .last_output_newline = true,
     };
 
+    print_injection(&printer, cfg->gen.inject);
     ds4_session_begin_sampling(chat->session, cfg->gen.sampling.presence_penalty);
     int max_tokens = cfg->gen.n_predict;
     int room = ds4_session_ctx(chat->session) - ds4_session_pos(chat->session);
@@ -1686,7 +1700,7 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
     generation_done(&printer);
 
     const bool interrupted = cli_interrupt_requested();
-    if (interrupted && generated == 0) {
+    if (interrupted && generated == 0 && !cfg->gen.inject) {
         chat->transcript.len = rollback_len;
         repl_chat_trim_images(chat, rollback_images);
         ds4_session_invalidate(chat->session);
@@ -2007,6 +2021,9 @@ static cli_config parse_options(int argc, char **argv) {
             }
             c.prompt_owned = read_prompt_file(need_arg(&i, argc, argv, arg), true);
             c.gen.prompt = c.prompt_owned;
+        } else if (!strcmp(arg, "--inject")) {
+            const char *text = need_arg(&i, argc, argv, arg);
+            c.gen.inject = text[0] ? text : NULL;
         } else if (!strcmp(arg, "--prefix-file")) {
             if (c.gen.prefix.count != 0) {
                 fprintf(stderr, "ds4: specify --prefix-file only once\n");
@@ -2232,6 +2249,11 @@ static cli_config parse_options(int argc, char **argv) {
 
     if (c.engine.directional_steering_file && !directional_steering_scale_set) {
         c.engine.directional_steering_ffn = 1.0f;
+    }
+    if (c.gen.inject && (c.gen.perplexity_file_path || c.gen.dump_tokens ||
+                         c.gen.imatrix_dataset_path)) {
+        fprintf(stderr, "ds4: --inject requires a generation prompt\n");
+        exit(2);
     }
     if (c.gen.imatrix_output_path && !c.gen.imatrix_dataset_path) {
         fprintf(stderr, "ds4: --imatrix-out requires --imatrix-dataset\n");

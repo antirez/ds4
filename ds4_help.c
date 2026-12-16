@@ -276,6 +276,7 @@ static void print_cli_specific(FILE *fp, const help_colors *c, bool full) {
     opt(fp, c, "ds4 -p TEXT", "Run one prompt and exit.");
     opt(fp, c, "ds4 --prompt-file FILE", "Run a long prompt from a file and exit.");
     opt(fp, c, "--prefix-file FILE", "Preload complete alternating USER:/ASSISTANT: turns before the live conversation.");
+    opt(fp, c, "--inject TEXT", "Start each reply with TEXT. With thinking enabled it starts the reasoning.");
     fputc('\n', fp);
     if (full) {
         print_cli_diagnostics(fp, c);

@@ -14,6 +14,20 @@ int main(int argc, char **argv) {
     const ds4_think_mode modes[] = {DS4_THINK_NONE, DS4_THINK_HIGH,
         (ds4_think_mode)(DS4_THINK_LEVEL_BASE + 25), DS4_THINK_MAX,
         (ds4_think_mode)DS4_THINK_LEVEL_BASE, DS4_THINK_HIGH, DS4_THINK_NONE};
+    /* --inject continues the assistant turn after its thinking marker.
+     * It must never replace the system and user tokens already appended. */
+    for (int think = 0; think < 2; think++) {
+        cli_generation_options gen = {.think_mode = modes[think], .ctx_size = 2048,
+            .system = "System text.", .prompt = "First question"};
+        ds4_tokens expected = {0}, actual = {0};
+        build_prompt(engine, &gen, &expected);
+        gen.inject = "In breve,";
+        ds4_tokenize_text(engine, gen.inject, &expected);
+        build_prompt(engine, &gen, &actual);
+        assert(expected.len == actual.len && ds4_tokens_starts_with(&actual, &expected));
+        ds4_tokens_free(&expected);
+        ds4_tokens_free(&actual);
+    }
     for (int system = 0; system < 2; system++) {
         repl_chat chat = {.initial_system_text = system != 0};
         ds4_chat_begin(engine, &chat.transcript);
