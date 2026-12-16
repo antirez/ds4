@@ -50879,7 +50879,7 @@ int ds4_gpu_dsv41_flash_attn_reduce_check(ds4_gpu_tensor *heads, const ds4_gpu_t
                                           int transform, const ds4_gpu_tensor *tab, bool compressed) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
     const uint32_t dv = 512u, nwg = 32u;
-    if (!heads || !tmp || !nrows || nrows > 4096u || (transform && (!tab || nrows != 64u)) ||
+    if (!heads || !tmp || !nrows || nrows > 4096u || (transform && (!tab || (nrows != 32u && nrows != 64u))) ||
         ds4_gpu_tensor_bytes(heads) < (uint64_t)nrows * dv * sizeof(float) ||
         ds4_gpu_tensor_bytes(tmp) < (uint64_t)nrows * (dv * nwg + 2u * nwg) * sizeof(float)) return 0;
     @autoreleasepool {

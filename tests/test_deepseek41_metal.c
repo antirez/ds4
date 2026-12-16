@@ -787,8 +787,9 @@ static void *q8_weights(uint32_t rows, uint32_t cols, uint64_t *bytes) {
 /* One RoPE table per decode token. From the same attention partials: the reduce that writes the heads inverse-roped
  * and bf16-rounded, then the plain low (literal and generic), gives the plain reduce and inline-rope low's bits; the
  * indexer query's one-dispatch rope + quantize gives rope then quantize. Raw and compressed, up to the 1M limit. */
-static int check_rope_tab(void) {
-    enum { GROUP = 4096, RANK = 1024, GROUPS = 8, NROWS = 64, DV = 512, NWG = 32, QN = 32 * 128 };
+static int check_rope_tab_groups(unsigned groups) {
+    enum { GROUP = 4096, RANK = 1024, DV = 512, NWG = 32, QN = 32 * 128 };
+    const unsigned GROUPS = groups, NROWS = 8 * groups;
     const uint64_t hb = (uint64_t)NROWS * DV * 4, lb = (uint64_t)GROUPS * RANK * 4;
     const uint64_t tn = (uint64_t)NROWS * (DV * NWG + 2u * NWG);
     uint64_t wb = 0;
@@ -833,7 +834,7 @@ static int check_rope_tab(void) {
         CHECK(!memcmp(ds4_gpu_tensor_contents(low[0]), ds4_gpu_tensor_contents(low[1]), lb));
         CHECK(!memcmp(ds4_gpu_tensor_contents(low[0]), ds4_gpu_tensor_contents(low[2]), lb));
         CHECK(ds4_gpu_test_kernel_runs("kernel_dsv41_flash_attn_vec_reduce_heads") == reduce + 1);
-        CHECK(ds4_gpu_test_kernel_runs("kernel_dsv4_attn_out_low_q8_0_f32_static") == literal + 1);
+        CHECK(ds4_gpu_test_kernel_runs("kernel_dsv4_attn_out_low_q8_0_f32_static") == literal + (groups == 8));
     }
     ds4_gpu_tensor *tensors[] = {tmp, plain, once, q, tab, low[0], low[1], low[2]};
     for (size_t i = 0; i < sizeof(tensors) / sizeof(*tensors); i++) ds4_gpu_tensor_free(tensors[i]);
@@ -841,6 +842,10 @@ static int check_rope_tab(void) {
     fprintf(stderr, "V4.1 RoPE table: transformed heads + plain low == inline rope low; indexer query rope + quantize "
             "in one dispatch == two PASS\n");
     return 1;
+}
+
+static int check_rope_tab(void) {
+    return check_rope_tab_groups(8) && check_rope_tab_groups(4);
 }
 
 /* The V4.1 decode calls that take literal-shape kernels give the generic kernels' bits. */
