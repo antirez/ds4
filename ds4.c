@@ -42540,7 +42540,7 @@ static void ds41_narrow_free(void) {
     memset(&g_ds41_narrow, 0, sizeof(g_ds41_narrow));
 }
 
-#ifdef __APPLE__
+#ifndef DS4_ROCM_BUILD
 static void ds41_narrow_own(const ds4_model *m) {
     if (g_ds41_narrow.owner == m) return;
     ds41_narrow_free();
@@ -42552,9 +42552,14 @@ static void ds41_narrow_own(const ds4_model *m) {
  * Decode reads them as BF16 again (half the bytes) once every value is
  * checked to be exact, so the matvec's products and sums are unchanged. */
 static ds4_gpu_tensor *ds41_router_bf16(const ds4_model *m, const ds4_layer_weights *l, uint32_t il) {
+#ifndef DS4_ROCM_BUILD
 #ifdef __APPLE__
+    if (getenv("DS4_METAL_DISABLE_V41_ROUTER_BF16")) return NULL;
+#else
+    if (!ds4_gpu_device_is_spark() || getenv("DS4_CUDA_DISABLE_V41_ROUTER_BF16")) return NULL;
+#endif
     const ds4_tensor *t = l->ffn_gate_inp;
-    if (getenv("DS4_METAL_DISABLE_V41_ROUTER_BF16") || il >= 64u || !t || t->type != DS4_TENSOR_F32)
+    if (il >= 64u || !t || t->type != DS4_TENSOR_F32)
         return NULL;
     ds41_narrow_own(m);
     if (g_ds41_narrow.router_failed) return NULL;
@@ -42563,7 +42568,11 @@ static ds4_gpu_tensor *ds41_router_bf16(const ds4_model *m, const ds4_layer_weig
         const uint32_t *src = (const uint32_t *)(m->map + t->abs_offset);
         for (uint64_t i = 0; i < n; i++)
             if (src[i] & 0xffffu) { g_ds41_narrow.router_failed = true; return NULL; }
+#ifdef __APPLE__
         ds4_gpu_tensor *dst = ds4_gpu_tensor_alloc_weights(n * sizeof(uint16_t));
+#else
+        ds4_gpu_tensor *dst = ds4_gpu_tensor_alloc_managed(n * sizeof(uint16_t));
+#endif
         uint16_t *out = dst ? ds4_gpu_tensor_contents(dst) : NULL;
         if (!out) { ds4_gpu_tensor_free(dst); g_ds41_narrow.router_failed = true; return NULL; }
         for (uint64_t i = 0; i < n; i++) out[i] = (uint16_t)(src[i] >> 16);
@@ -42585,15 +42594,23 @@ static ds4_gpu_stream_expert_table ds41_expert_table(const ds4_model *m,
 }
 #endif
 
-#ifdef __APPLE__
+#ifndef DS4_ROCM_BUILD
 static bool ds41_router_logits(ds41_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l,
                                uint32_t il, const ds4_gpu_tensor *input) {
+#ifdef __APPLE__
     ds4_gpu_tensor *bf16 = g->quality ? NULL : ds41_router_bf16(m, l, il);
+#else
+    /* CUDA graph captures can only use weights prepared at graph allocation. */
+    ds4_gpu_tensor *bf16 = !g->quality && g_ds41_narrow.owner == m && il < 64u ?
+        g_ds41_narrow.router[il] : NULL;
+#endif
     if (!bf16) return ds41_matmul(g->route_logits, m, l->ffn_gate_inp, input, false);
     return ds4_gpu_matmul_bf16_weights_tensor(g->route_logits, bf16,
             l->ffn_gate_inp->dim[0], l->ffn_gate_inp->dim[1], input);
 }
+#endif
 
+#ifdef __APPLE__
 static bool ds41_forecast_router(ds41_gpu_graph *g, const ds4_model *m,
                                   const ds4_layer_weights *next, uint32_t il) {
     /* The current collapsed FFN input is available before its experts run.
@@ -42624,6 +42641,8 @@ static bool ds41_route_one(ds41_gpu_graph *g, const ds4_model *m,
           !getenv("DS4_METAL_DISABLE_MXFP4_SELECTED_EXPERT_VIEWS")));
     const bool forecast = read_early && il + 1u < DS4_N_LAYER &&
         ds41_forecast_router(g, m, l + 1, il + 1u);
+#endif
+#ifndef DS4_ROCM_BUILD
     if (!ds41_router_logits(g, m, l, il, g->norm)) return false;
 #else
     (void)il;
