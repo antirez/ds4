@@ -9200,10 +9200,28 @@ static void append_anthropic_usage_json(buf *b, const request *r,
                input_tokens, completion_tokens, cache_read_tokens, cache_write_tokens);
 }
 
+static bool anthropic_api_error_response(int fd, bool enable_cors,
+                                         int code, const char *msg) {
+    const char *message = msg && msg[0] ? msg : "generation failed";
+    buf b = {0};
+    buf_puts(&b, "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":");
+    json_escape(&b, message);
+    buf_puts(&b, "}}\n");
+    bool ok = http_response(fd, enable_cors, code, "application/json", b.ptr);
+    buf_free(&b);
+    return ok;
+}
+
 static bool anthropic_final_response(int fd, bool enable_cors,
                                      const request *r, const char *id, const char *text,
                                      const char *reasoning, const tool_calls *calls, const char *finish,
+                                     const char *err_msg,
                                      int prompt_tokens, int completion_tokens) {
+    /* Anthropic stop_reason has no error value; surface generation faults with
+     * the API error envelope instead of reporting a normal 200 end_turn. */
+    if (finish && !strcmp(finish, "error")) {
+        return anthropic_api_error_response(fd, enable_cors, 500, err_msg);
+    }
     buf b = {0};
     buf_printf(&b, "{\"id\":\"%s\",\"type\":\"message\",\"role\":\"assistant\",\"model\":", id);
     json_escape(&b, r->model);
@@ -9927,7 +9945,14 @@ static bool anthropic_sse_stop_live(int fd, const char *finish,
 static bool anthropic_sse_finish_live(int fd, server *s, const request *r, const char *id,
                                       anthropic_stream *st, const char *raw,
                                       size_t raw_len, const tool_calls *calls,
-                                      const char *finish, int completion_tokens) {
+                                      const char *finish, const char *err_msg,
+                                      int completion_tokens) {
+    /* Terminate failed Anthropic streams with an error event instead of
+     * emitting message_delta(stop_reason=end_turn) and message_stop. */
+    if (finish && !strcmp(finish, "error")) {
+        const char *message = err_msg && err_msg[0] ? err_msg : "generation failed";
+        return sse_error_event(fd, r, message);
+    }
     if (!anthropic_sse_stream_update(fd, s, r, id, st, raw, raw_len, true)) return false;
 
     if (st->sent_thinking && !st->sent_text && (!calls || calls->len == 0)) {
@@ -14704,7 +14729,7 @@ decode_again:
         if (j->req.api == API_ANTHROPIC) {
             response_ok = anthropic_sse_finish_live(j->fd, s, &j->req, id, &anthropic_live,
                                                     text.ptr ? text.ptr : "", text.len,
-                                                    &parsed_calls, final_finish, completion);
+                                                    &parsed_calls, final_finish, err, completion);
         } else if (openai_live_chat) {
             response_ok = openai_sse_finish_live(j->fd, s, &j->req, id, &openai_live,
                                                  text.ptr ? text.ptr : "", text.len,
@@ -14737,7 +14762,7 @@ decode_again:
         response_ok = anthropic_final_response(j->fd, s->enable_cors, &j->req, id,
                                                parsed_content ? parsed_content : (text.ptr ? text.ptr : ""),
                                                parsed_reasoning,
-                                               &parsed_calls, final_finish,
+                                               &parsed_calls, final_finish, err,
                                                prompt_tokens, completion);
     } else if (response_ok && j->req.api == API_RESPONSES) {
         response_ok = responses_final_response(j->fd, s->enable_cors, &j->req, id,
@@ -17315,7 +17340,7 @@ static void test_anthropic_live_stream_sends_incremental_blocks(void) {
     tool_calls calls = make_swapped_bash_call();
     TEST_ASSERT(anthropic_sse_finish_live(sv[0], NULL, &r, "msg_test", &st,
                                           raw, strlen(raw), &calls,
-                                          "tool_calls", 8));
+                                          "tool_calls", NULL, 8));
     shutdown(sv[0], SHUT_WR);
     char *out = read_socket_text(sv[1]);
 
@@ -17366,7 +17391,7 @@ static void test_anthropic_stream_reroutes_second_reasoning_pass(void) {
     const char *complete = "first pass</think>escaped draft</think>final answer";
     TEST_ASSERT(anthropic_sse_finish_live(sv[0], NULL, &r, "msg_second_think",
                                           &st, complete, strlen(complete), NULL,
-                                          "stop", 9));
+                                          "stop", NULL, 9));
     shutdown(sv[0], SHUT_WR);
     char *out = read_socket_text(sv[1]);
 
@@ -17428,7 +17453,7 @@ static void test_anthropic_tool_stream_sends_live_tool_use(void) {
     TEST_ASSERT(!strncmp(calls.v[0].id, "toolu_", 6));
     TEST_ASSERT(anthropic_sse_finish_live(sv[0], NULL, &r, "msg_tool", &st,
                                           raw_complete, strlen(raw_complete),
-                                          &calls, "tool_calls", 5));
+                                          &calls, "tool_calls", NULL, 5));
     shutdown(sv[0], SHUT_WR);
     char *out = read_socket_text(sv[1]);
 
@@ -17482,7 +17507,7 @@ static void test_anthropic_usage_reports_cache_details(void) {
         return;
     }
 
-    TEST_ASSERT(anthropic_final_response(sv[0], false, &r, "msg_usage", "OK", NULL, NULL, "stop", 10, 2));
+    TEST_ASSERT(anthropic_final_response(sv[0], false, &r, "msg_usage", "OK", NULL, NULL, "stop", NULL, 10, 2));
     shutdown(sv[0], SHUT_WR);
     char *out = read_socket_text(sv[1]);
 
@@ -17515,6 +17540,95 @@ static void test_anthropic_usage_reports_cache_details(void) {
     free(out);
     close(sv[0]);
     close(sv[1]);
+    request_free(&r);
+}
+
+static void test_anthropic_finish_error_surfaces_api_error(void) {
+    request r;
+    request_init(&r, REQ_CHAT, 128);
+    r.api = API_ANTHROPIC;
+
+    /* Non-streaming error with explicit message returns HTTP 500 api_error. */
+    int sv[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    if (sv[0] >= 0 && sv[1] >= 0) {
+        TEST_ASSERT(anthropic_final_response(sv[0], false, &r, "msg_err",
+                                             "partial output", NULL, NULL,
+                                             "error", "decode returned no tokens",
+                                             10, 2));
+        shutdown(sv[0], SHUT_WR);
+        char *out = read_socket_text(sv[1]);
+        TEST_ASSERT(strstr(out, "HTTP/1.1 500 ") != NULL);
+        TEST_ASSERT(strstr(out, "\"type\":\"error\"") != NULL);
+        TEST_ASSERT(strstr(out, "\"type\":\"api_error\"") != NULL);
+        TEST_ASSERT(strstr(out, "\"message\":\"decode returned no tokens\"") != NULL);
+        TEST_ASSERT(strstr(out, "\"stop_reason\":\"end_turn\"") == NULL);
+        free(out);
+        close(sv[0]);
+        close(sv[1]);
+    }
+
+    /* Non-streaming error with empty message falls back to "generation failed". */
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    if (sv[0] >= 0 && sv[1] >= 0) {
+        TEST_ASSERT(anthropic_final_response(sv[0], false, &r, "msg_err_default",
+                                             "", NULL, NULL,
+                                             "error", "", 10, 0));
+        shutdown(sv[0], SHUT_WR);
+        char *out = read_socket_text(sv[1]);
+        TEST_ASSERT(strstr(out, "HTTP/1.1 500 ") != NULL);
+        TEST_ASSERT(strstr(out, "\"message\":\"generation failed\"") != NULL);
+        free(out);
+        close(sv[0]);
+        close(sv[1]);
+    }
+
+    /* Streaming error terminates with event: error instead of message_delta/stop. */
+    r.stream = true;
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    if (sv[0] >= 0 && sv[1] >= 0) {
+        anthropic_stream st;
+        TEST_ASSERT(anthropic_sse_start_live(sv[0], &r, "msg_err_stream", 10, &st));
+        const char *partial = "partial";
+        TEST_ASSERT(anthropic_sse_stream_update(sv[0], NULL, &r, "msg_err_stream", &st,
+                                                partial, strlen(partial), false));
+        TEST_ASSERT(anthropic_sse_finish_live(sv[0], NULL, &r, "msg_err_stream", &st,
+                                              partial, strlen(partial), NULL,
+                                              "error", "shutdown requested", 2));
+        shutdown(sv[0], SHUT_WR);
+        char *out = read_socket_text(sv[1]);
+        TEST_ASSERT(strstr(out, "event: error") != NULL);
+        TEST_ASSERT(strstr(out, "\"type\":\"error\"") != NULL);
+        TEST_ASSERT(strstr(out, "\"type\":\"api_error\"") != NULL);
+        TEST_ASSERT(strstr(out, "\"message\":\"shutdown requested\"") != NULL);
+        TEST_ASSERT(strstr(out, "event: message_delta") == NULL);
+        TEST_ASSERT(strstr(out, "event: message_stop") == NULL);
+        TEST_ASSERT(strstr(out, "\"stop_reason\":\"end_turn\"") == NULL);
+        free(out);
+        anthropic_stream_free(&st);
+        close(sv[0]);
+        close(sv[1]);
+    }
+
+    /* Streaming error with NULL message falls back to "generation failed". */
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    if (sv[0] >= 0 && sv[1] >= 0) {
+        anthropic_stream st;
+        TEST_ASSERT(anthropic_sse_start_live(sv[0], &r, "msg_err_stream_default", 10, &st));
+        TEST_ASSERT(anthropic_sse_finish_live(sv[0], NULL, &r, "msg_err_stream_default", &st,
+                                              "", 0, NULL,
+                                              "error", NULL, 0));
+        shutdown(sv[0], SHUT_WR);
+        char *out = read_socket_text(sv[1]);
+        TEST_ASSERT(strstr(out, "event: error") != NULL);
+        TEST_ASSERT(strstr(out, "\"message\":\"generation failed\"") != NULL);
+        TEST_ASSERT(strstr(out, "event: message_stop") == NULL);
+        free(out);
+        anthropic_stream_free(&st);
+        close(sv[0]);
+        close(sv[1]);
+    }
+
     request_free(&r);
 }
 
@@ -23148,6 +23262,7 @@ static void ds4_server_unit_tests_run(void) {
     test_anthropic_live_stream_sends_incremental_blocks();
     test_anthropic_stream_reroutes_second_reasoning_pass();
     test_anthropic_usage_reports_cache_details();
+    test_anthropic_finish_error_surfaces_api_error();
     test_anthropic_tool_stream_sends_live_tool_use();
     test_openai_tool_stream_sends_incremental_text();
     test_openai_stream_reroutes_second_reasoning_pass();
