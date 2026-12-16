@@ -43821,7 +43821,7 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model 
                                                    : "DS4_METAL_DISABLE_V41_DECODE_PIPELINE")) &&
         !getenv(g->tp_world == 2 ? "DS4_METAL_DISABLE_V41_TP_DECODE_QUEUE"
                                  : "DS4_METAL_DISABLE_V41_DECODE_QUEUE");
-    const bool queued_head = queue_layers && logits && g->tp_world == 1 && !ds41_queued_head_off();
+    const bool queued_head = queue_layers && logits && !ds41_queued_head_off();
     /* Streamed decode has to read back the route on each layer. Submit
      * attention while the CPU encodes the router, in place of the usual
      * end-of-layer flush. Honour explicit command buffer settings. */
@@ -43869,11 +43869,10 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model 
             ok = ds41_graph_layer(g, m, l, il, token, submit_attention);
 #endif
         }
-        /* TP gates already submit ordered, bounded command buffers; they keep
-         * the layer 13 drain. Drain before publishing the token to the CPU. */
-        const bool drain = !queue_layers || (g->tp_world == 2 && il == 13) ||
-            il + 1u == DS4_N_LAYER;
-        /* the head only needs the last layer: encode it before the drain */
+        /* The two Engram uploads have separate buffers. TP gates order the
+         * partial sums, so each rank can queue its half of the output head
+         * after the last layer and wait just once before reading logits. */
+        const bool drain = !queue_layers || il + 1u == DS4_N_LAYER;
         if (ok && queued_head && il + 1u == DS4_N_LAYER) ok = ds41_graph_encode_logits(g, m, w);
         if (drain && !ds4_gpu_end_commands()) ok = false;
         if (g->tp_world == 2 && ds4_gpu_tp_failed()) ok = false;
