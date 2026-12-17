@@ -3904,6 +3904,101 @@ int ds4_gpu_qwen4_mtp_project_tensor(
 int ds4_gpu_qwen4_mtp_combine_tensor(
         ds4_gpu_tensor *R_out, const ds4_gpu_tensor *proj, uint32_t n_embd, uint32_t n_hc);
 
+/* Mistral 5 (Nano / Flash / Mini) Metal kernels (metal/mistral5.metal). */
+int ds4_gpu_m5_embed_replicate_tensor(
+        ds4_gpu_tensor *R_out, const ds4_gpu_tensor *token_ids,
+        const void *model_map, uint64_t model_size, uint64_t embd_offset, uint32_t weight_type,
+        uint32_t n_tokens, uint32_t n_embd, uint32_t n_vocab, uint32_t n_wr);
+int ds4_gpu_m5_wr_read_rms_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *R,
+        const void *model_map, uint64_t model_size, uint64_t read_offset, uint64_t norm_offset,
+        uint32_t n_tokens, uint32_t n_embd, uint32_t n_wr, float eps);
+int ds4_gpu_m5_wr_write_tensor(
+        ds4_gpu_tensor *R, const ds4_gpu_tensor *u, const ds4_gpu_tensor *u_add,
+        const void *model_map, uint64_t model_size, uint64_t write_offset, uint64_t retain_offset,
+        uint32_t n_tokens, uint32_t n_embd, uint32_t n_wr, float max_forget);
+int ds4_gpu_m5_rmsnorm_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+        const void *model_map, uint64_t model_size, uint64_t norm_offset,
+        uint32_t n_tokens, uint32_t dim, uint32_t dst_row_offset, float eps);
+int ds4_gpu_m5_layernorm_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+        const void *model_map, uint64_t model_size, uint64_t g_offset, uint64_t b_offset,
+        uint32_t n_tokens, uint32_t dim, uint32_t dst_row_offset, float eps);
+int ds4_gpu_m5_sqrelu_tensor(ds4_gpu_tensor *x, uint32_t count, float clamp_scale);
+int ds4_gpu_m5_conv1d_silu_tensor(
+        ds4_gpu_tensor *out, ds4_gpu_tensor *hist, ds4_gpu_tensor *hist_snap_t0,
+        const ds4_gpu_tensor *x,
+        const void *model_map, uint64_t model_size, uint64_t cw_offset,
+        uint32_t n_tokens, uint32_t channels, uint32_t conv_k);
+int ds4_gpu_m5_gdp_scan_tensor(
+        ds4_gpu_tensor *o_out, ds4_gpu_tensor *S_buf, ds4_gpu_tensor *S_snap_t0,
+        const ds4_gpu_tensor *q, const ds4_gpu_tensor *k, const ds4_gpu_tensor *v,
+        const ds4_gpu_tensor *dec_raw, const ds4_gpu_tensor *beta_raw,
+        const void *model_map, uint64_t model_size, uint64_t a_log_offset, uint64_t dt_bias_offset,
+        uint32_t n_tokens, uint32_t qk_heads, uint32_t v_heads,
+        uint32_t qk_head_dim, uint32_t v_head_dim, uint32_t num_householder,
+        float decay_lower_bound);
+int ds4_gpu_m5_gdp_gated_rms_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *o, const ds4_gpu_tensor *gate,
+        const void *model_map, uint64_t model_size, uint64_t norm_offset,
+        uint32_t n_tokens, uint32_t n_groups, uint32_t group_size, float eps);
+int ds4_gpu_m5_kv_store_tensor(
+        ds4_gpu_tensor *kv_k, ds4_gpu_tensor *kv_v,
+        const ds4_gpu_tensor *k_in, const ds4_gpu_tensor *v_in,
+        uint32_t n_tokens, uint32_t kv_dim, uint32_t pos0);
+int ds4_gpu_m5_dsa_select_tensor(
+        ds4_gpu_tensor *sel, ds4_gpu_tensor *scores,
+        const ds4_gpu_tensor *qi, const ds4_gpu_tensor *wi, const ds4_gpu_tensor *idx_k,
+        uint32_t n_tokens, uint32_t pos0, uint32_t idx_heads, uint32_t idx_head_dim, uint32_t top_k);
+int ds4_gpu_m5_attn_nope_mqa_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *q,
+        const ds4_gpu_tensor *kv_k, const ds4_gpu_tensor *kv_v, const ds4_gpu_tensor *sel,
+        uint32_t n_tokens, uint32_t pos0, uint32_t n_heads, uint32_t n_kv_heads,
+        uint32_t head_dim, uint32_t dsa_top_k);
+int ds4_gpu_m5_moe_router_tensor(
+        ds4_gpu_tensor *top_idx, ds4_gpu_tensor *top_w, const ds4_gpu_tensor *logits,
+        const void *model_map, uint64_t model_size, uint64_t bias_offset,
+        uint32_t n_tokens, uint32_t n_experts, uint32_t top_k,
+        bool bias_logit, float routed_scale);
+int ds4_gpu_m5_moe_experts_up_sqrelu_tensor(
+        ds4_gpu_tensor *h_out, const ds4_gpu_tensor *latent, const ds4_gpu_tensor *top_idx,
+        const void *model_map, uint64_t model_size, uint64_t w_up_offset, uint32_t weight_type,
+        uint32_t n_tokens, uint32_t n_experts, uint32_t top_k,
+        uint32_t latent_dim, uint32_t ff_exp, float clamp_scale);
+int ds4_gpu_m5_moe_experts_down_accum_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *h_in,
+        const ds4_gpu_tensor *top_idx, const ds4_gpu_tensor *top_w,
+        const void *model_map, uint64_t model_size, uint64_t w_dn_offset, uint32_t weight_type,
+        uint32_t n_tokens, uint32_t n_experts, uint32_t top_k,
+        uint32_t ff_exp, uint32_t latent_dim);
+int ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(
+        ds4_gpu_tensor *h_out, const ds4_gpu_tensor *latent, const ds4_gpu_tensor *slot_idx,
+        const ds4_gpu_tensor *w_up_pool, uint32_t weight_type,
+        uint32_t n_tokens, uint32_t n_slots, uint32_t top_k,
+        uint32_t latent_dim, uint32_t ff_exp, float clamp_scale);
+int ds4_gpu_m5_moe_experts_down_accum_buf_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *h_in,
+        const ds4_gpu_tensor *slot_idx, const ds4_gpu_tensor *top_w,
+        const ds4_gpu_tensor *w_dn_pool, uint32_t weight_type,
+        uint32_t n_tokens, uint32_t n_slots, uint32_t top_k,
+        uint32_t ff_exp, uint32_t latent_dim);
+int ds4_gpu_m5_dense_gemv_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+        const void *model_map, uint64_t model_size, uint64_t w_offset, uint32_t weight_type,
+        uint32_t n_tokens, uint32_t in_dim, uint32_t out_dim);
+void ds4_gpu_m5_set_decode_pos_tensor(const ds4_gpu_tensor *d_pos0);
+
+/* Filter top-K expert indices/weights to a contiguous TP shard [exp_first, exp_first + exp_count).
+ * Owned experts are remapped to local index [0, exp_count); non-owned experts become -1 / 0.0f. */
+int ds4_gpu_m5_tp_filter_experts_tensor(ds4_gpu_tensor *idx_out,
+                                        ds4_gpu_tensor *w_out,
+                                        const ds4_gpu_tensor *idx_in,
+                                        const ds4_gpu_tensor *w_in,
+                                        uint32_t count,
+                                        uint32_t exp_first,
+                                        uint32_t exp_count);
+
 #ifdef __cplusplus
 }
 #endif

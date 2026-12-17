@@ -240,6 +240,51 @@ GLM uses graph-selected prefill chunks and does not accept `--prefill-chunk`
 or an external `--mtp-model`. It currently requires `--power 100`.
 Directional steering is supported for GLM 5.3, not GLM 5.2.
 
+## Mistral 5 (NemoChonk Nano & Flash)
+
+DwarfStar supports **Mistral 5 Nano (95B / 7B active)** and **Mistral 5 Flash
+(422B / 24B active)** on Metal and CUDA, including hybrid Gated DeltaProduct +
+NoPE MQA with DSA sparse indexing, Wide Residual (3 streams), Latent Shortcut
+MoE with native MXFP4 routed experts, Multi-Token Prediction (`--mtp`),
+Pixtral vision (`--vision`), SSD expert streaming (`--ssd-streaming`), and
+2-rank tensor parallelism (`--tensor-parallel`).
+
+Official Hugging Face checkpoints:
+
+| Model | Hugging Face repo |
+| --- | --- |
+| Mistral 5 Nano (95B-A7B) | https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview |
+| Mistral 5 Flash (422B-A24B) | https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview |
+
+Convert a downloaded checkpoint to a `ds4` GGUF (`Q8_0` dense + `MXFP4` routed
+experts, plus optional BF16 vision encoder):
+
+```sh
+hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir ./NemoChonk-Nano-95B-A7B-Preview
+
+# Language + MTP GGUF (~52 GiB for Nano, ~224 GiB for Flash)
+python3 gguf-tools/mistral5_convert.py \
+  --src ./NemoChonk-Nano-95B-A7B-Preview \
+  --out gguf/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf \
+  --quant q8_0 --expert-quant mxfp4
+
+# Matching Pixtral vision encoder (~3.2 GiB)
+python3 gguf-tools/mistral5_convert.py \
+  --src ./NemoChonk-Nano-95B-A7B-Preview \
+  --vision-out gguf/NemoChonk-Nano-95B-A7B-Preview-Vision-BF16.gguf
+```
+
+Run with CUDA or Metal (add `--mtp` for speculative decoding, `--vision` for
+images, and `--ssd-streaming` on lower-RAM systems). Mistral 5 automatically
+defaults to `min_p = 0.005` across `ds4`, `ds4-server`, `ds4-agent`, and
+`ds4-eval` (override with `--min-p` or `"min_p"` in API requests):
+
+```sh
+./ds4 --cuda --mtp \
+  -m gguf/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf \
+  --vision gguf/NemoChonk-Nano-95B-A7B-Preview-Vision-BF16.gguf
+```
+
 ## Vision
 
 PNG and JPEG input works in the CLI, native agent, and HTTP server on Metal,
