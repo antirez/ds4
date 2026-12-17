@@ -43553,9 +43553,14 @@ static bool ds41_moe_batch(ds41_gpu_graph *g, const ds4_model *m,
             m->map, m->size, l->ffn_exp_probs_b->abs_offset, DS4_N_EXPERT, DS4_N_EXPERT_USED,
             DS4_EXPERT_WEIGHT_SCALE, count);
 #endif
-    return (routed ||
+    if (!(routed ||
         (ds41_router_batch(g, m, l, count) &&
-         ds41_route_batch(g, m, l, count))) &&
+         ds41_route_batch(g, m, l, count)))) return false;
+#ifdef __APPLE__
+    /* The routes are encoded: let the host know as soon as they exist. */
+    if (g->streaming && g->tp_world == 1) ds4_gpu_stream_selected_poll_mark();
+#endif
+    return
         ((shared_owner && !balance_shared && g->tp_rank != (il & 1u)) ||
         (((count <= DS4_TP_BATCH_MAX_ROWS &&
            l->ffn_gate_shexp->type == DS4_TENSOR_Q8_0 && l->ffn_up_shexp->type == DS4_TENSOR_Q8_0 &&

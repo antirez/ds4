@@ -24,6 +24,7 @@ typedef enum {
 #ifdef __APPLE__
 enum { DS4_V41_LOOKAHEAD_EXPERTS = 4 };
 struct ds4_gpu_stream_expert_table;
+void ds4_gpu_stream_selected_poll_mark(void);
 void ds4_gpu_dsv41_hint_experts(const struct ds4_gpu_stream_expert_table *table,
                                 ds4_gpu_tensor *selected, uint64_t ready, uint32_t count);
 #endif

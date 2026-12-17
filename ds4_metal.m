@@ -10443,6 +10443,39 @@ int ds4_gpu_signal_selected_readback_ready(uint64_t *event_value) {
     return 0;
 }
 
+/* Blocking until the buffer that holds the router completes is a ~240 us
+ * round trip per layer even when every routed expert is cached (the host
+ * itself needs about 10 us), 40 times per pass. Signal a shared event right
+ * after the router instead and let the host spin on its value: the
+ * shared-expert work encoded behind the router keeps the GPU busy while the
+ * host prepares and commits the routed experts. Streamed V4.1 DSpark on an
+ * M5 Max: 28.85 -> 29.8 t/s, GPU busy 77% -> 83%, identical output. */
+static uint64_t g_stream_selected_poll_value;
+void ds4_gpu_stream_selected_poll_mark(void) {
+    g_stream_selected_poll_value = 0;
+    if (!g_ssd_streaming_mode || !g_batch_cb) return;
+    uint64_t value = 0;
+    if (ds4_gpu_signal_selected_readback_ready(&value)) g_stream_selected_poll_value = value;
+}
+/* Returns 1 once the router has run, with the command batch still open. */
+static int ds4_gpu_stream_selected_poll_wait(void) {
+    const uint64_t value = g_stream_selected_poll_value;
+    g_stream_selected_poll_value = 0;
+    if (!value || !g_selected_readback_event || !g_batch_cb) return 0;
+    if (ds4_gpu_flush_commands() == 0) return 0;
+    const double until = ds4_gpu_now_ms() + 50.0;
+    while (g_selected_readback_event.signaledValue < value) {
+        if (ds4_gpu_now_ms() > until) {
+            /* Never trade a stall for a spin: fall back to the blocking wait. */
+            return ds4_gpu_wait_pending_command_buffers("selected-id poll") != 0;
+        }
+#if defined(__arm64__) || defined(__aarch64__)
+        __asm__ volatile("yield");
+#endif
+    }
+    return 1;
+}
+
 int ds4_gpu_commit_and_wait_selected_readback(uint64_t event_value, const char *label) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
     ds4_gpu_parallel_ffn_reset_state(YES);
@@ -45671,7 +45704,8 @@ int ds4_gpu_routed_moe_batch_tensor(
         }
         if (use_cached_batch) {
             const int had_batch = g_batch_cb != nil;
-            if (had_batch && ds4_gpu_end_commands() == 0) {
+            const int polled = had_batch && ds4_gpu_stream_selected_poll_wait();
+            if (had_batch && !polled && ds4_gpu_end_commands() == 0) {
                 return 0;
             }
             g_stream_prefill_batch_selected_addr_building++;
@@ -45726,7 +45760,7 @@ int ds4_gpu_routed_moe_batch_tensor(
                     return 0;
                 }
             }
-            if (had_batch && ds4_gpu_begin_commands() == 0) {
+            if (had_batch && !g_batch_cb && ds4_gpu_begin_commands() == 0) {
                 fprintf(stderr,
                         "ds4: Metal streaming prefill batch selected addr layer=%u "
                         "failed to reopen command batch after preparation\n",
