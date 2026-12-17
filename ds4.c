@@ -45983,6 +45983,9 @@ struct ds4_vocab {
     int sop_id;
     int think_start_id;
     int think_end_id;
+    int available_tools_start_id;
+    int available_tools_end_id;
+    int tool_args_id;
     int tool_call_start_id;
     int tool_call_end_id;
     int tool_response_start_id;
@@ -47376,6 +47379,9 @@ static void vocab_load(ds4_vocab *vocab, const ds4_model *model) {
         vocab->sop_id = -1;
         vocab->think_start_id = vocab_lookup_optional(vocab, "[THINK]");
         vocab->think_end_id = vocab_lookup_optional(vocab, "[/THINK]");
+        vocab->available_tools_start_id = vocab_lookup_optional(vocab, "[AVAILABLE_TOOLS]");
+        vocab->available_tools_end_id = vocab_lookup_optional(vocab, "[/AVAILABLE_TOOLS]");
+        vocab->tool_args_id = vocab_lookup_optional(vocab, "[ARGS]");
         vocab->tool_call_start_id = vocab_lookup_optional(vocab, "[TOOL_CALLS]");
         vocab->tool_call_end_id = -1;
         vocab->tool_response_start_id = vocab_lookup_optional(vocab, "[TOOL_RESULTS]");
@@ -47727,6 +47733,9 @@ static bool special_token_at(const ds4_vocab *vocab, const char *p, int *token, 
         {"[/MODEL_SETTINGS]",      vocab->settings_end_id},
         {"[THINK]",                ds4_model_is_mistral5() ? vocab->think_start_id : -1},
         {"[/THINK]",               ds4_model_is_mistral5() ? vocab->think_end_id : -1},
+        {"[AVAILABLE_TOOLS]",      ds4_model_is_mistral5() ? vocab->available_tools_start_id : -1},
+        {"[/AVAILABLE_TOOLS]",     ds4_model_is_mistral5() ? vocab->available_tools_end_id : -1},
+        {"[ARGS]",                 ds4_model_is_mistral5() ? vocab->tool_args_id : -1},
         {"[TOOL_CALLS]",           ds4_model_is_mistral5() ? vocab->tool_call_start_id : -1},
         {"[TOOL_RESULTS]",         ds4_model_is_mistral5() ? vocab->tool_response_start_id : -1},
         {"[/TOOL_RESULTS]",        ds4_model_is_mistral5() ? vocab->tool_response_end_id : -1},
