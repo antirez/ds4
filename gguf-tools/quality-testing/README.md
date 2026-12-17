@@ -202,6 +202,14 @@ Use `data/flash/manifest.tsv` for Flash GGUFs and
 care which model produced the manifest; the manifest path selects the
 continuation set.
 
+For resident Qwen4-35B Q4_K or IQ2_XXS/Q2_K on Vulkan, build the scorer from the repository
+root with `make VULKAN=1 gguf-tools/quality-testing/score_official` after
+`make vulkan`. Score the same manifest twice, adding
+`--qwen-refit gguf/Qwen4-35B-A3B-BF16.gguf` to the second run. Keep the
+case order fixed. Adaptive weights carry over between cases in the same
+process, and background update timing can vary between runs. Check the
+published update count on stderr before interpreting differences.
+
 Add `--continued-prefill N` to process each prompt in two calls, leaving its
 last `N` tokens for the second call. This checks continued-prefill quality
 against the same official answers. Every prompt must contain more than `N`
@@ -310,6 +318,63 @@ gguf-tools/quality-testing/score_official \
   4096 \
   --ssd-streaming
 ```
+
+### Local Qwen4 topic benchmark
+
+Run from the repository root with both Qwen4-35B-A3B GGUFs in `gguf/`
+and a fresh output directory. Use `--model` and `--bf16` to override the
+Q4_K and BF16 paths.
+
+```sh
+make VULKAN=1 gguf-tools/quality-testing/score_official
+python3 gguf-tools/quality-testing/qwen4_topics.py misc/qwen4-results
+python3 gguf-tools/quality-testing/qwen4_topics.py --long misc/qwen4-long
+```
+
+The [16 prompts](qwen4-local-bf16/prompts.jsonl) cover eight topics,
+including Logudorese storytelling and Campidanese translation. The
+[reference](qwen4-local-bf16/reference.jsonl) was generated locally with
+`Qwen4-35B-A3B-BF16.gguf` on Vulkan, cold SSD streaming, a 24 GiB expert
+cache, context 2048, no system message and thinking disabled. Each step
+stores the five highest log probabilities and token bytes in descending
+order. The first entry is the greedy choice. Generation stopped at 80
+tokens per case. These short continuations test fidelity to BF16 and
+provide no ground truth for factual accuracy or language quality.
+
+The `--long` suite uses a 20,480-token context and six prompts of 2,107 to
+16,360 tokens. Four reuse the archive and C inputs from
+`data/qwen38-flash-alibaba-long`. Two ask about passages from
+`speed-bench/promessi_sposi.txt` in English and Italian. All six use
+[local Qwen4 BF16 continuations](qwen4-local-bf16/long-reference.jsonl)
+generated with the same settings as above except for context capacity and
+a limit of 160 tokens or the first stop token. The benchmark verifies each
+prompt's SHA-256 against the bytes used for BF16 generation.
+The [long-context results](qwen4-local-bf16/long-results.md) compare
+static Q4_K, the original adaptive fit and the revised scale search.
+
+The scorer's optional `--reference-tokens` mode preserves the generated
+token boundaries. Use it with exact token bytes and a matching vocabulary.
+It rejects missing or ambiguous target tokens and checks that their bytes
+reproduce the continuation. Tokenizing the combined text otherwise merges
+two tokens in each Sardinian case.
+
+The script scores a static baseline and two fresh adaptive processes in
+opposite prompt orders. It validates both pairs, checks the update traces
+against the engine totals and writes `report.md` alongside the TSVs and
+logs. Each adaptive process retains its updates across prompts. Topic
+counts reflect when the workers' results were applied. Timing and prompt
+order affect the counts. See [runtime metrics](../../docs/VULKAN_PORT.md)
+for how errors are weighted. An [example run](qwen4-local-bf16/results.md)
+shows the effect of prompt order on the M1 Max.
+
+For both suites, the report checks prompt and continuation lengths against
+the BF16 references and requires all five alternatives to map at every step.
+It also verifies that each case's NLL plus its mean signed logprob delta
+recovers the stored mean BF16 NLL within the scorer's print precision.
+A failed worker or an adaptive pass with no published changes fails validation.
+Read top-1 agreement together with target logprob MAE and top-five recall.
+Lower NLL alone can reflect higher confidence in the greedy choice even when
+the probabilities move farther from BF16.
 
 ## 5. Compare
 

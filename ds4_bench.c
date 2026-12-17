@@ -65,6 +65,7 @@ typedef struct {
     bool warm_weights;
     bool quality;
     bool ngrams_in_ram;
+    const char *qwen_refit_path;
     bool ssd_streaming;
     bool ssd_streaming_cold;
     bool ssd_streaming_full_layers_set;
@@ -149,6 +150,7 @@ static const char *need_arg(int *i, int argc, char **argv, const char *opt) {
 
 static ds4_backend parse_backend(const char *s, const char *opt) {
     if (!strcmp(s, "metal")) return DS4_BACKEND_METAL;
+    if (!strcmp(s, "vulkan")) return DS4_BACKEND_VULKAN;
 #ifdef DS4_ROCM_BUILD
     if (!strcmp(s, "rocm")) return DS4_BACKEND_CUDA;
 #else
@@ -157,9 +159,9 @@ static ds4_backend parse_backend(const char *s, const char *opt) {
     if (!strcmp(s, "cpu")) return DS4_BACKEND_CPU;
     fprintf(stderr, "ds4-bench: invalid value for %s: %s\n", opt, s);
 #ifdef DS4_ROCM_BUILD
-    fprintf(stderr, "ds4-bench: valid backends are: metal, rocm, cpu\n");
+    fprintf(stderr, "ds4-bench: valid backends are: metal, rocm, vulkan, cpu\n");
 #else
-    fprintf(stderr, "ds4-bench: valid backends are: metal, cuda, cpu\n");
+    fprintf(stderr, "ds4-bench: valid backends are: metal, cuda, vulkan, cpu\n");
 #endif
     exit(2);
 }
@@ -167,6 +169,8 @@ static ds4_backend parse_backend(const char *s, const char *opt) {
 static ds4_backend default_backend(void) {
 #ifdef DS4_NO_GPU
     return DS4_BACKEND_CPU;
+#elif defined(DS4_VULKAN_BUILD)
+    return DS4_BACKEND_VULKAN;
 #elif defined(__APPLE__)
     return DS4_BACKEND_METAL;
 #else
@@ -329,6 +333,8 @@ static bench_config parse_options(int argc, char **argv) {
             c.backend = DS4_BACKEND_CPU;
         } else if (!strcmp(arg, "--quality")) {
             c.quality = true;
+        } else if (!strcmp(arg, "--qwen-refit")) {
+            c.qwen_refit_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--ngrams-in-ram")) {
             c.ngrams_in_ram = true;
         } else if (!strcmp(arg, "--ssd-streaming")) {
@@ -668,6 +674,7 @@ int main(int argc, char **argv) {
         .dspark_confidence_threshold_set = cfg.dspark_confidence_threshold_set,
         .cuda_tensor_parallel = cfg.cuda_tensor_parallel,
         .ngrams_in_ram = cfg.ngrams_in_ram,
+        .qwen_refit_path = cfg.qwen_refit_path,
         .ssd_streaming = cfg.ssd_streaming,
         .ssd_streaming_cold = cfg.ssd_streaming_cold,
         .ssd_streaming_full_layers_set = cfg.ssd_streaming_full_layers_set,

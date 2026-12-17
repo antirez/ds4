@@ -1,0 +1,287 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+/* Qwen4 decode attention:
+ * - mode 2 (fast D=256 subgroup decode, grid=(splits, kv_heads, tokens)):
+ *   Direct port of Metal kernel_qwen4_attn_decode<8>: 4 subgroups share K/V
+ *   for one KV head, each subgroup owns ceil(group/4) <= 4 query heads, each
+ *   lane owns 8 dims (2x f16vec4 loads). ZERO workgroup barriers in the key
+ *   loop; writes gated output directly when splits == 1.
+ * - mode 3 (fast D=256 barrier-free merge, grid=(heads, tokens, 1)):
+ *   128 threads handle 2 dims/thread across all splits, zero barriers.
+ * - mode 0 / mode 1: generic fallback for arbitrary head_dim <= 512. */
+/* Mode 2 may specialize the workgroup to NSG subgroups (id 1) with up to HPS
+ * query heads each (id 2); every other mode assumes the 128-thread default. */
+layout(local_size_x = 128, local_size_x_id = 1) in;
+layout(constant_id = 2) const uint HPS = 4u;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U32V4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I { int v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer H { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer H4 { f16vec4 v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t out_data, q, gate, k, v, selected, counts, partial;
+    uint mode, heads, kv_heads, dim, pos0, sparse, stride, splits;
+    float scale;
+} pc;
+
+shared float ssum[8];
+shared float s_corr[64];
+
+float wg_sum(float v) {
+    float r = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) ssum[gl_SubgroupID] = r;
+    barrier();
+    float tot = ssum[0] + ssum[1] + ssum[2] + ssum[3];
+    barrier();
+    return tot;
+}
+
+float wg_max(float v) {
+    float r = subgroupMax(v);
+    if (gl_SubgroupInvocationID == 0u) ssum[gl_SubgroupID] = r;
+    barrier();
+    float mx = max(max(ssum[0], ssum[1]), max(ssum[2], ssum[3]));
+    barrier();
+    return mx;
+}
+
+float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
+
+/* MODE != 0xffffffff compiles a single mode, so registers are allocated for
+ * that mode alone instead of the largest of all four. */
+layout(constant_id = 0) const uint MODE = 0xffffffffu;
+
+void main() {
+    const uint mode = MODE != 0xffffffffu ? MODE : pc.mode;
+    uint l = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint D = pc.dim;
+
+    if (mode == 2u) {
+        /* Fast D=256 subgroup decode: grid = (splits, kv_heads, tokens). */
+        uint split = gl_WorkGroupID.x;
+        uint kvh = gl_WorkGroupID.y;
+        uint t = gl_WorkGroupID.z;
+        uint n_heads = pc.heads;
+        uint Hkv = pc.kv_heads;
+        uint group = n_heads / Hkv;
+        uint nsg = gl_WorkGroupSize.x / 32u;
+        uint hps = (group + nsg - 1u) / nsg;
+        uint g0 = sg * hps;
+        if (g0 >= group) return;
+        uint ng = min(hps, group - g0);
+
+        uint limit = pc.pos0 + t;
+        uint count = pc.sparse != 0u ? uint(max(I(pc.counts).v[t], 0)) : (limit + 1u);
+        if (pc.sparse != 0u) count = min(count, pc.stride);
+        uint per = (count + pc.splits - 1u) / pc.splits;
+        uint k0 = split * per;
+        uint k1 = min(count, k0 + per);
+        uint64_t sel_base = pc.selected + uint64_t(t) * uint64_t(pc.stride) * 4ul;
+
+        vec4 qa[HPS], qb[HPS];
+        vec4 oa[HPS], ob[HPS];
+        float m[HPS], den[HPS];
+        const float qscale = pc.scale * 1.4426950408889634;
+        uint d_off = lane * 8u;
+        for (uint g = 0u; g < HPS; g++) {
+            uint h = kvh * group + g0 + min(g, ng - 1u);
+            uint64_t qoff = ((uint64_t(t) * uint64_t(n_heads) + uint64_t(h)) * 256ul + uint64_t(d_off)) * 4ul;
+            V4 qr = V4(pc.q + qoff);
+            qa[g] = qr.v[0] * qscale;
+            qb[g] = qr.v[1] * qscale;
+            oa[g] = vec4(0.0);
+            ob[g] = vec4(0.0);
+            m[g] = -3.0e38;
+            den[g] = 0.0;
+        }
+
+        if (pc.sparse == 0u) {
+            uint64_t kv_stride = uint64_t(Hkv) * 512ul;
+            uint64_t kv0 = (((uint64_t(k0) * uint64_t(Hkv) + uint64_t(kvh)) * 256ul) + uint64_t(d_off)) * 2ul;
+            uint64_t kp = pc.k + kv0;
+            uint64_t vp = pc.v + kv0;
+            for (uint idx = k0; idx < k1; idx++) {
+                H4 kr = H4(kp);
+                H4 vr = H4(vp);
+                vec4 ka = vec4(kr.v[0]), kb = vec4(kr.v[1]);
+                vec4 va = vec4(vr.v[0]), vb = vec4(vr.v[1]);
+                kp += kv_stride;
+                vp += kv_stride;
+                /* Constant trip count keeps qa/oa/m/den in registers;
+                 * a runtime bound left them dynamically indexed. */
+                for (uint g = 0u; g < HPS; g++) {
+                    if (g < ng) {
+                        float s = subgroupAdd(dot(qa[g], ka) + dot(qb[g], kb));
+                        float mn = max(m[g], s);
+                        float corr = exp2(m[g] - mn);
+                        float w = exp2(s - mn);
+                        den[g] = den[g] * corr + w;
+                        oa[g] = oa[g] * corr + w * va;
+                        ob[g] = ob[g] * corr + w * vb;
+                        m[g] = mn;
+                    }
+                }
+            }
+        } else {
+            I sel = I(sel_base);
+            for (uint idx = k0; idx < k1; idx++) {
+                int p = sel.v[idx];
+                if (p < 0 || uint(p) > limit) continue;
+                uint64_t kvoff = (((uint64_t(p) * uint64_t(Hkv) + uint64_t(kvh)) * 256ul) + uint64_t(d_off)) * 2ul;
+                H4 kr = H4(pc.k + kvoff);
+                H4 vr = H4(pc.v + kvoff);
+                vec4 ka = vec4(kr.v[0]), kb = vec4(kr.v[1]);
+                vec4 va = vec4(vr.v[0]), vb = vec4(vr.v[1]);
+                /* Constant trip count keeps qa/oa/m/den in registers;
+                 * a runtime bound left them dynamically indexed. */
+                for (uint g = 0u; g < HPS; g++) {
+                    if (g < ng) {
+                        float s = subgroupAdd(dot(qa[g], ka) + dot(qb[g], kb));
+                        float mn = max(m[g], s);
+                        float corr = exp2(m[g] - mn);
+                        float w = exp2(s - mn);
+                        den[g] = den[g] * corr + w;
+                        oa[g] = oa[g] * corr + w * va;
+                        ob[g] = ob[g] * corr + w * vb;
+                        m[g] = mn;
+                    }
+                }
+            }
+        }
+
+        for (uint g = 0u; g < HPS; g++) {
+            if (g >= ng) break;
+            uint h = kvh * group + g0 + g;
+            if (pc.splits == 1u) {
+                uint64_t ooff = ((uint64_t(t) * uint64_t(n_heads) + uint64_t(h)) * 256ul + uint64_t(d_off)) * 4ul;
+                float inv = den[g] > 0.0 ? (1.0 / den[g]) : 0.0;
+                V4 gr = V4(pc.gate + ooff);
+                vec4 ga = gr.v[0], gb = gr.v[1];
+                vec4 sa = vec4(sigmoid(ga.x), sigmoid(ga.y), sigmoid(ga.z), sigmoid(ga.w));
+                vec4 sb = vec4(sigmoid(gb.x), sigmoid(gb.y), sigmoid(gb.z), sigmoid(gb.w));
+                V4 outr = V4(pc.out_data + ooff);
+                outr.v[0] = oa[g] * inv * sa;
+                outr.v[1] = ob[g] * inv * sb;
+            } else {
+                uint64_t pbase = ((uint64_t(t) * uint64_t(n_heads) + uint64_t(h)) * 64ul + uint64_t(split)) * 258ul;
+                F part = F(pc.partial + pbase * 4ul);
+                part.v[d_off + 0u] = oa[g].x; part.v[d_off + 1u] = oa[g].y;
+                part.v[d_off + 2u] = oa[g].z; part.v[d_off + 3u] = oa[g].w;
+                part.v[d_off + 4u] = ob[g].x; part.v[d_off + 5u] = ob[g].y;
+                part.v[d_off + 6u] = ob[g].z; part.v[d_off + 7u] = ob[g].w;
+                if (lane == 0u) {
+                    part.v[256u] = m[g];
+                    part.v[257u] = den[g];
+                }
+            }
+        }
+        return;
+    }
+
+    if (mode == 3u) {
+        /* Parallelized merge for D=256 (splits <= 64): grid = (heads, tokens, 1).
+         * Precomputes split correction factors once in parallel (zero exp() in inner loop). */
+        uint h = gl_WorkGroupID.x;
+        uint t = gl_WorkGroupID.y;
+        uint64_t base = (uint64_t(t) * uint64_t(pc.heads) + uint64_t(h)) * 64ul * 258ul;
+        F pbase = F(pc.partial + base * 4ul);
+        uint splits = pc.splits;
+        float sm = l < splits ? pbase.v[l * 258u + 256u] : -3.0e38;
+        float sl = l < splits ? pbase.v[l * 258u + 257u] : 0.0;
+        float rmx = subgroupMax(sm);
+        if (lane == 0u) ssum[sg] = rmx;
+        barrier();
+        float peak = max(ssum[0], ssum[1]);
+        float c = (l < splits && sl > 0.0) ? exp2(sm - peak) : 0.0;
+        if (l < splits) s_corr[l] = c;
+        float rden = subgroupAdd(l < splits ? sl * c : 0.0);
+        if (lane == 0u) ssum[4u + sg] = rden;
+        barrier();
+        float den = ssum[4] + ssum[5];
+        float a0 = 0.0, a1 = 0.0;
+        uint d0 = l, d1 = l + 128u;
+        for (uint s = 0u; s < splits; s++) {
+            float cs = s_corr[s];
+            uint so = s * 258u;
+            a0 += pbase.v[so + d0] * cs;
+            a1 += pbase.v[so + d1] * cs;
+        }
+        float inv = den > 0.0 ? (1.0 / den) : 0.0;
+        uint64_t qoff = (uint64_t(t) * uint64_t(pc.heads) + uint64_t(h)) * 256ul;
+        F outr = F(pc.out_data + qoff * 4ul);
+        F gater = F(pc.gate + qoff * 4ul);
+        outr.v[d0] = a0 * inv * sigmoid(gater.v[d0]);
+        outr.v[d1] = a1 * inv * sigmoid(gater.v[d1]);
+        return;
+    }
+
+    /* Generic fallback (mode 0 / mode 1) for arbitrary head_dim <= 512. */
+    uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y;
+    uint kh = h / (pc.heads / pc.kv_heads);
+    uint64_t qoff = (uint64_t(t) * uint64_t(pc.heads) + uint64_t(h)) * uint64_t(D);
+    uint64_t base = (uint64_t(t) * uint64_t(pc.heads) + uint64_t(h)) * 64ul * uint64_t(D + 2u);
+    if (mode == 0u) {
+        uint split = gl_WorkGroupID.z, limit = pc.pos0 + t;
+        uint count = pc.sparse != 0u ? uint(max(I(pc.counts).v[t], 0)) : limit + 1u;
+        if (pc.sparse != 0u) count = min(count, pc.stride);
+        uint per = (count + pc.splits - 1u) / pc.splits;
+        float qv[4], acc[4];
+        F qr = F(pc.q + qoff * 4ul);
+        for (uint j = 0u; j < 4u; j++) {
+            uint d = l + j * 128u;
+            qv[j] = d < D ? qr.v[d] * pc.scale : 0.0;
+            acc[j] = 0.0;
+        }
+        float peak = -3e38, denom = 0.0;
+        uint64_t sel_base = pc.selected + uint64_t(t) * uint64_t(pc.stride) * 4ul;
+        uint end_i = min(count, (split + 1u) * per);
+        for (uint i = split * per; i < end_i; i++) {
+            int p = pc.sparse != 0u ? I(sel_base).v[i] : int(i);
+            if (p < 0 || uint(p) > limit) continue;
+            uint64_t koff = ((uint64_t(p) * uint64_t(pc.kv_heads) + uint64_t(kh)) * uint64_t(D)) * 2ul;
+            H kr = H(pc.k + koff);
+            H vr = H(pc.v + koff);
+            float score = 0.0;
+            for (uint j = 0u; j < 4u; j++) {
+                uint d = l + j * 128u;
+                if (d < D) score += qv[j] * float(kr.v[d]);
+            }
+            score = wg_sum(score);
+            float next = max(peak, score), old = exp(peak - next), w = exp(score - next);
+            denom = denom * old + w;
+            peak = next;
+            for (uint j = 0u; j < 4u; j++) {
+                uint d = l + j * 128u;
+                if (d < D) acc[j] = acc[j] * old + w * float(vr.v[d]);
+            }
+        }
+        F partial = F(pc.partial + (base + uint64_t(split) * uint64_t(D + 2u)) * 4ul);
+        for (uint j = 0u; j < 4u; j++) {
+            uint d = l + j * 128u;
+            if (d < D) partial.v[d] = acc[j];
+        }
+        if (l == 0u) { partial.v[D] = peak; partial.v[D + 1u] = denom; }
+    } else {
+        F pbase = F(pc.partial + base * 4ul);
+        float peak = wg_max(l < pc.splits ? pbase.v[l * (D + 2u) + D] : -3e38);
+        float den = l < pc.splits ? pbase.v[l * (D + 2u) + D + 1u] * exp(pbase.v[l * (D + 2u) + D] - peak) : 0.0;
+        den = wg_sum(den);
+        F outr = F(pc.out_data + qoff * 4ul);
+        F gater = F(pc.gate + qoff * 4ul);
+        for (uint d = l; d < D; d += 128u) {
+            float acc = 0.0;
+            for (uint s = 0u; s < pc.splits; s++) acc += pbase.v[s * (D + 2u) + d] * exp(pbase.v[s * (D + 2u) + D] - peak);
+            outr.v[d] = den > 0.0 ? acc / den / (1.0 + exp(-gater.v[d])) : 0.0;
+        }
+    }
+}

@@ -1,0 +1,25 @@
+2026-11-26T16:49:20.420729+00:00 starting resident
+2026-11-26T16:49:29.705533+00:00 resident ready in 9.28s (disk 41.42 GiB)
+2026-11-26T16:49:31.091136+00:00 resident first_request: 30 in (0 cached), 20 out, TTFT 0.64s, wall 1.38s
+2026-11-26T16:49:34.093585+00:00 resident chat: 54 in (0 cached), 64 out, TTFT 0.65s, wall 3.00s
+2026-11-26T16:49:43.272306+00:00 resident coding: 72 in (0 cached), 235 out, TTFT 0.76s, wall 9.16s
+2026-11-26T16:49:58.354113+00:00 resident technical_brief: 2368 in (0 cached), 192 out, TTFT 8.00s, wall 15.06s
+2026-11-26T16:50:17.495570+00:00 resident document: 5663 in (0 cached), 32 out, TTFT 17.97s, wall 19.13s
+2026-11-26T16:50:18.461829+00:00 resident follow_up: 5730 in (5695 cached), 13 out, TTFT 0.51s, wall 0.96s
+2026-11-26T16:50:23.334486+00:00 resident tool_call: 311 in (0 cached), 95 out, TTFT 1.53s, wall 4.87s
+2026-11-26T16:50:29.113997+00:00 resident sampled_writing: 63 in (0 cached), 127 out, TTFT 0.63s, wall 5.77s
+2026-11-26T16:50:30.286980+00:00 starting resident-mtp
+2026-11-26T16:50:39.576773+00:00 resident-mtp ready in 9.29s (disk 41.33 GiB)
+2026-11-26T16:50:40.899062+00:00 resident-mtp first_request: 30 in (0 cached), 20 out, TTFT 0.64s, wall 1.32s
+2026-11-26T16:50:43.672052+00:00 resident-mtp chat: 54 in (0 cached), 64 out, TTFT 0.62s, wall 2.77s
+2026-11-26T16:50:51.207824+00:00 resident-mtp coding: 72 in (0 cached), 235 out, TTFT 0.75s, wall 7.52s
+2026-11-26T16:51:05.458717+00:00 resident-mtp technical_brief: 2368 in (0 cached), 192 out, TTFT 8.03s, wall 14.24s
+2026-11-26T16:51:24.300471+00:00 resident-mtp document: 5663 in (0 cached), 32 out, TTFT 17.91s, wall 18.83s
+2026-11-26T16:51:25.300774+00:00 resident-mtp follow_up: 5730 in (5695 cached), 13 out, TTFT 0.52s, wall 0.99s
+2026-11-26T16:51:29.454849+00:00 resident-mtp tool_call: 311 in (0 cached), 95 out, TTFT 1.45s, wall 4.15s
+2026-11-26T16:51:34.379732+00:00 resident-mtp sampled_writing: 63 in (0 cached), 124 out, TTFT 0.62s, wall 4.92s
+2026-11-26T16:51:35.601710+00:00 starting cli-detail clean
+2026-11-26T16:51:55.113964+00:00 finished cli-detail clean: rc=0, wall=19.51s
+2026-11-26T16:51:55.115537+00:00 starting cli-detail profile
+2026-11-26T16:52:14.624819+00:00 finished cli-detail profile: rc=0, wall=19.51s
+2026-11-26T16:52:14.625177+00:00 OPT SUITE DONE

@@ -1,0 +1,153 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#include "qwen_moe_common.glsl"
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4Ref { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U32V2Ref { uvec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Ref { uint16_t v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer F16V2Ref { f16vec2 v[]; };
+
+/* Small-batch grouped Compact224 Q2_K MoE Down (128T, 32 rows/WG,
+ * up to 4 tokens per expert tile via pc.work with tile_toks=4):
+ * - Zero barriers inside the K loop! Streams each touched expert's Compact224
+ *   weights ONCE across 1..4 tokens in registers.
+ * - Uses identical FP16 weight & activation operands + FP32 accumulation as
+ *   qwen_moe_mm_down_q2k.comp (< 1e-6 parity).
+ * - Shared memory (in_dim <= 640): s_lut[256] (2,048 B) + s_x[4][160] (5,120 B)
+ *   + s_out_idx[4] (16 B) = 7,184 B (< 8 KiB -> 4 WGs/core). */
+layout(local_size_x = 128) in;
+
+shared f16vec4 s_lut[256];   /* 2,048 B */
+shared f16vec4 s_x[4][160];  /* 5,120 B (supports in_dim <= 640) */
+shared int     s_out_idx[4]; /*    16 B -> total 7,184 B */
+
+void main() {
+    uint tid  = gl_LocalInvocationID.x;
+    uint sg   = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint row0 = gl_WorkGroupID.x * 32u;
+    if (row0 >= pc.out_dim) return;
+
+    uint expert = pc.expert;
+    uint start  = gl_WorkGroupID.y * 4u;
+    if (pc.work != 0ul) {
+        uint tile = gl_WorkGroupID.y + gl_WorkGroupID.z * 65535u;
+        if (tile >= uint(I32Ref(pc.work).v[3])) return;
+        expert = uint(I32Ref(pc.work).v[4u + tile * 2u]);
+        start  = uint(I32Ref(pc.work).v[5u + tile * 2u]);
+    }
+    uint count = min(uint(max(I32Ref(pc.counts).v[expert], 0)), pc.list_cap);
+    if (start >= count) return;
+    uint n_tile = min(count - start, 4u);
+
+    s_lut[tid] = f16vec4(float16_t(tid & 3u), float16_t((tid >> 2u) & 3u),
+                         float16_t((tid >> 4u) & 3u), float16_t((tid >> 6u) & 3u));
+    uint i2 = tid + 128u;
+    s_lut[i2]  = f16vec4(float16_t(i2 & 3u), float16_t((i2 >> 2u) & 3u),
+                         float16_t((i2 >> 4u) & 3u), float16_t((i2 >> 6u) & 3u));
+
+    if (tid < 4u) {
+        int pr = tid < n_tile ? I32Ref(pc.lists).v[expert * pc.list_cap + start + tid] : -1;
+        if (pr >= 0) {
+            uint pt = uint(pr) / pc.n_slots;
+            uint ps = uint(pr) % pc.n_slots;
+            s_out_idx[tid] = pt < pc.tokens ? int(pt * pc.n_out + ps) : -1;
+        } else {
+            s_out_idx[tid] = -1;
+        }
+    }
+    barrier();
+
+    uint n4 = pc.in_dim >> 2u;
+    uint ng = pc.in_dim >> 4u;
+    for (uint k = 0u; k < n_tile; k++) {
+        int oi = s_out_idx[k];
+        if (oi >= 0) {
+            V4Ref x4 = V4Ref(pc.x + uint64_t(oi) * uint64_t(pc.in_dim) * 4ul);
+            for (uint i = tid; i < n4; i += 128u) s_x[k][i] = f16vec4(x4.v[i]);
+        } else {
+            for (uint i = tid; i < n4; i += 128u) s_x[k][i] = f16vec4(0.0);
+        }
+    }
+    barrier();
+
+    uint r_in_sg = lane >> 2u;
+    uint k_lane  = lane & 3u;
+    uint row = row0 + sg * 8u + r_in_sg;
+    if (row >= pc.out_dim) return;
+
+    uint nk = pc.in_dim >> 5u;
+    uint64_t rptr = pc.gate + (uint64_t(expert) * uint64_t(pc.out_dim) + uint64_t(row)) * uint64_t(pc.row_bytes);
+    uint sc_off = ng * 4u;
+    uint dm_off = (ng * 5u + 3u) & ~3u;
+    uint nb = (pc.in_dim + 255u) >> 8u;
+    bool fast_dm = nb <= 3u;
+    f16vec2 dm0 = fast_dm ? F16V2Ref(rptr + uint64_t(dm_off)).v[0] : f16vec2(0.0);
+    f16vec2 dm1 = (fast_dm && nb > 1u) ? F16V2Ref(rptr + uint64_t(dm_off) + 4ul).v[0] : f16vec2(0.0);
+    f16vec2 dm2 = (fast_dm && nb > 2u) ? F16V2Ref(rptr + uint64_t(dm_off) + 8ul).v[0] : f16vec2(0.0);
+
+    uint64_t qp = rptr + uint64_t(k_lane) * 8ul;
+    uint64_t sp = rptr + uint64_t(sc_off) + uint64_t(k_lane) * 2ul;
+
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    for (uint kb = k_lane; kb < nk; kb += 4u) {
+        uvec2 q = U32V2Ref(qp).v[0]; qp += 32ul;
+        uint sc16 = uint(U16Ref(sp).v[0]); sp += 8ul;
+        f16vec2 dm_h = fast_dm ? ((kb < 8u) ? dm0 : (kb < 16u) ? dm1 : dm2)
+                               : F16V2Ref(rptr + uint64_t(dm_off) + uint64_t(kb >> 3u) * 4ul).v[0];
+        uint xi = kb * 8u;
+        uint sc0 = sc16 & 255u, sc1 = sc16 >> 8u;
+        uint w0 = q.x, w1 = q.y;
+        float ds0 = float(dm_h.x) * float(sc0 & 15u);
+        float dm0v = float(dm_h.y) * float(sc0 >> 4u);
+        float ds1 = float(dm_h.x) * float(sc1 & 15u);
+        float dm1v = float(dm_h.y) * float(sc1 >> 4u);
+
+        vec4 l0 = vec4(f16vec4(vec4(s_lut[w0 & 255u])          * ds0 - dm0v));
+        vec4 l1 = vec4(f16vec4(vec4(s_lut[(w0 >> 8u) & 255u])  * ds0 - dm0v));
+        vec4 l2 = vec4(f16vec4(vec4(s_lut[(w0 >> 16u) & 255u]) * ds0 - dm0v));
+        vec4 l3 = vec4(f16vec4(vec4(s_lut[w0 >> 24u])          * ds0 - dm0v));
+        vec4 l4 = vec4(f16vec4(vec4(s_lut[w1 & 255u])          * ds1 - dm1v));
+        vec4 l5 = vec4(f16vec4(vec4(s_lut[(w1 >> 8u) & 255u])  * ds1 - dm1v));
+        vec4 l6 = vec4(f16vec4(vec4(s_lut[(w1 >> 16u) & 255u]) * ds1 - dm1v));
+        vec4 l7 = vec4(f16vec4(vec4(s_lut[w1 >> 24u])          * ds1 - dm1v));
+
+        #define ACC_TOK(A, K) do { \
+            (A) += (dot(l0, vec4(s_x[(K)][xi + 0u])) + dot(l1, vec4(s_x[(K)][xi + 1u])) \
+                  + dot(l2, vec4(s_x[(K)][xi + 2u])) + dot(l3, vec4(s_x[(K)][xi + 3u]))) \
+                 + (dot(l4, vec4(s_x[(K)][xi + 4u])) + dot(l5, vec4(s_x[(K)][xi + 5u])) \
+                  + dot(l6, vec4(s_x[(K)][xi + 6u])) + dot(l7, vec4(s_x[(K)][xi + 7u]))); \
+        } while (false)
+
+        ACC_TOK(a0, 0u);
+        if (n_tile > 1u) ACC_TOK(a1, 1u);
+        if (n_tile > 2u) ACC_TOK(a2, 2u);
+        if (n_tile > 3u) ACC_TOK(a3, 3u);
+        #undef ACC_TOK
+    }
+
+    #define RED_STORE(A, K) do { \
+        (A) += subgroupShuffleXor((A), 1u); \
+        (A) += subgroupShuffleXor((A), 2u); \
+        if (k_lane == 0u) { \
+            int oi_ = s_out_idx[(K)]; \
+            if (oi_ >= 0) F32Ref(pc.y + (uint64_t(oi_) * uint64_t(pc.out_dim) + uint64_t(row)) * 4ul).v[0] = (A); \
+        } \
+    } while (false)
+
+    RED_STORE(a0, 0u);
+    if (n_tile > 1u) RED_STORE(a1, 1u);
+    if (n_tile > 2u) RED_STORE(a2, 2u);
+    if (n_tile > 3u) RED_STORE(a3, 3u);
+    #undef RED_STORE
+}

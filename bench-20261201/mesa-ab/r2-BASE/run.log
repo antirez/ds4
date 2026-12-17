@@ -1,0 +1,8 @@
+ds4: Linux vulkan backend set oom_score_adj=1000
+ds4: Qwen BF16 n-grams: 95.37 GiB, disk reads only
+ds4 vulkan: loading 41.72 GiB resident weights
+ds4 vulkan: repacked 48 Q2_K Compact224 (-1.64 GiB active) + 48 IQ2_XXS Byte-Neutral (0.00 GiB) in-place in 2.43 s
+ds4: vulkan backend initialized for graph diagnostics
+ds4: memory: KV 0.07 GiB (raw 0.05 + compressed 0.02) + buffers 1.36 GiB + resident model 41.72 GiB = 43.15 GiB planned
+ds4: memory detail: ctx=2177 prefill_cap=1024 raw_kv_rows=2177 compressed_kv_rows=545 backend=vulkan
+ds4-bench: context buffers 1467.06 MiB (ctx=2177, backend=vulkan, prefill_chunk=1024, raw_kv_rows=2177, compressed_kv_rows=545)

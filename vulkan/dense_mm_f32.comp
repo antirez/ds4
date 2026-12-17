@@ -1,0 +1,252 @@
+#version 460
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+/* Exact-FP32 dense matrix multiply using 8x8x8 FP32xFP32->FP32 cooperative
+ * matrices (32 rows x 32 tokens x 32 K, 128 threads = 4 subgroups):
+ * - Bank-conflict-free shared tiles (X_STR = W_STR = 33, total 8,448 B -> 3 WGs/core).
+ * - Vectorized global loads (V4Ref/H4Ref/I8V4Ref/U16V4Ref) software-pipelined
+ *   into registers before barrier().
+ * - Direct coalesced RowMajor coopMatStore to pc.y on interior tiles, and
+ *   zero-shared-memory pos_c probe on boundary tiles (eliminates 4 KiB sc[]). */
+layout(local_size_x = 128) in;
+
+layout(constant_id = 0) const uint WEIGHT_TYPE = 0u;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Ref { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4Ref { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer H4Ref { f16vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer H4A16Ref { f16vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer I8V4Ref { i8vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer U16V4Ref { u16vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16Ref { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Ref { uint16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer U8Ref { uint8_t v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t w, x, y;
+    uint cols, rows, row_bytes, type, tokens;
+} pc;
+
+const uint X_STR = 33u;
+const uint W_STR = 33u;
+
+shared float sx[32u * X_STR]; /* [tok][k], 4,224 B */
+shared float sw[32u * W_STR]; /* [k][row], 4,224 B */
+
+void main() {
+    uint r0 = (gl_WorkGroupID.x + gl_WorkGroupID.y * 65535u) * 32u;
+    uint t0 = gl_WorkGroupID.z * 32u;
+    if (r0 >= pc.rows || t0 >= pc.tokens) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;
+    uint sg_t = sg * 8u;
+
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> mc0 =
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> mc1 = mc0;
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> mc2 = mc0;
+    coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> mc3 = mc0;
+
+    uint wr = tid >> 2u;          /* 0..31 weight row */
+    uint wq = (tid & 3u) * 8u;    /* 0, 8, 16, 24 */
+    uint row_idx = r0 + wr;
+    bool row_ok = row_idx < pc.rows;
+    uint64_t wrow = pc.w + uint64_t(row_idx) * uint64_t(pc.row_bytes);
+
+    uint xt = tid >> 2u;          /* 0..31 token */
+    uint xq = (tid & 3u) * 8u;    /* 0, 8, 16, 24 */
+    uint tok_idx = t0 + xt;
+    bool tok_ok = tok_idx < pc.tokens;
+    uint64_t xrow = pc.x + uint64_t(tok_idx) * uint64_t(pc.cols) * 4ul;
+    uint xdst = xt * X_STR + xq;
+
+    uint nk = (pc.cols + 31u) / 32u;
+    bool fast_x = tok_ok && ((pc.cols & 31u) == 0u) && ((xrow & 15ul) == 0ul);
+    bool fast_w0 = row_ok && ((pc.cols & 31u) == 0u) && ((wrow & 15ul) == 0ul);
+    bool fast_w1 = row_ok && ((pc.cols & 31u) == 0u) && ((wrow & 7ul) == 0ul);
+    bool fast_f32_pair = (WEIGHT_TYPE == 0u) && fast_x && fast_w0;
+    uint64_t xp = xrow + uint64_t(xq) * 4ul;
+    uint64_t wp0 = wrow + uint64_t(wq) * 4ul;
+
+    for (uint kb = 0u; kb < nk; kb++) {
+        uint k0 = kb * 32u;
+
+        /* Software-pipelined loads + dequant into registers BEFORE barrier(). */
+        vec4 xv0, xv1, wv0, wv1;
+        if (fast_f32_pair) {
+            V4Ref xr = V4Ref(xp);
+            xv0 = xr.v[0]; xv1 = xr.v[1];
+            V4Ref fr = V4Ref(wp0);
+            wv0 = fr.v[0]; wv1 = fr.v[1];
+            xp += 128ul;
+            wp0 += 128ul;
+        } else {
+        if (fast_x || (tok_ok && k0 + xq + 8u <= pc.cols && ((xrow & 15ul) == 0ul))) {
+            V4Ref xr = V4Ref(xrow + uint64_t(k0 + xq) * 4ul);
+            xv0 = xr.v[0]; xv1 = xr.v[1];
+        } else {
+            F32Ref xr = F32Ref(xrow);
+            float t[8];
+            for (uint i = 0u; i < 8u; i++) {
+                uint kk = k0 + xq + i;
+                t[i] = (tok_ok && kk < pc.cols) ? xr.v[kk] : 0.0;
+            }
+            xv0 = vec4(t[0], t[1], t[2], t[3]);
+            xv1 = vec4(t[4], t[5], t[6], t[7]);
+        }
+
+        if (!row_ok) {
+            wv0 = vec4(0.0); wv1 = vec4(0.0);
+        } else if (WEIGHT_TYPE == 0u) {
+            if (fast_w0 || (k0 + wq + 8u <= pc.cols && ((wrow & 15ul) == 0ul))) {
+                V4Ref fr = V4Ref(wrow + uint64_t(k0 + wq) * 4ul);
+                wv0 = fr.v[0]; wv1 = fr.v[1];
+            } else {
+                F32Ref fr = F32Ref(wrow);
+                float t[8];
+                for (uint i = 0u; i < 8u; i++) {
+                    uint kk = k0 + wq + i;
+                    t[i] = kk < pc.cols ? fr.v[kk] : 0.0;
+                }
+                wv0 = vec4(t[0], t[1], t[2], t[3]);
+                wv1 = vec4(t[4], t[5], t[6], t[7]);
+            }
+        } else if (WEIGHT_TYPE == 1u) {
+            if (fast_w1 || (k0 + wq + 8u <= pc.cols && ((wrow & 7ul) == 0ul))) {
+                H4Ref hr = H4Ref(wrow + uint64_t(k0 + wq) * 2ul);
+                wv0 = vec4(hr.v[0]); wv1 = vec4(hr.v[1]);
+            } else {
+                F16Ref hr = F16Ref(wrow);
+                float t[8];
+                for (uint i = 0u; i < 8u; i++) {
+                    uint kk = k0 + wq + i;
+                    t[i] = kk < pc.cols ? float(hr.v[kk]) : 0.0;
+                }
+                wv0 = vec4(t[0], t[1], t[2], t[3]);
+                wv1 = vec4(t[4], t[5], t[6], t[7]);
+            }
+        } else if (WEIGHT_TYPE == 8u) {
+            uint64_t blk = wrow + uint64_t(kb) * 34ul;
+            float d = float(F16Ref(blk).v[0]);
+            I8V4Ref qr = I8V4Ref(blk + 2ul + uint64_t(wq));
+            wv0 = vec4(qr.v[0]) * d;
+            wv1 = vec4(qr.v[1]) * d;
+        } else if (WEIGHT_TYPE == 30u) {
+            if (k0 + wq + 8u <= pc.cols) {
+                U16V4Ref br = U16V4Ref(wrow + uint64_t(k0 + wq) * 2ul);
+                u16vec4 a = br.v[0], b = br.v[1];
+                wv0 = vec4(uintBitsToFloat(uint(a.x) << 16u), uintBitsToFloat(uint(a.y) << 16u),
+                           uintBitsToFloat(uint(a.z) << 16u), uintBitsToFloat(uint(a.w) << 16u));
+                wv1 = vec4(uintBitsToFloat(uint(b.x) << 16u), uintBitsToFloat(uint(b.y) << 16u),
+                           uintBitsToFloat(uint(b.z) << 16u), uintBitsToFloat(uint(b.w) << 16u));
+            } else {
+                U16Ref br = U16Ref(wrow);
+                float t[8];
+                for (uint i = 0u; i < 8u; i++) {
+                    uint kk = k0 + wq + i;
+                    t[i] = kk < pc.cols ? uintBitsToFloat(uint(br.v[kk]) << 16u) : 0.0;
+                }
+                wv0 = vec4(t[0], t[1], t[2], t[3]);
+                wv1 = vec4(t[4], t[5], t[6], t[7]);
+            }
+        } else {
+            uint64_t blk = wrow + uint64_t(kb) * 18ul;
+            float d = float(F16Ref(blk).v[0]);
+            bool hi = (wq >= 16u);
+            u16vec4 q4 = U16V4Ref(blk + 2ul + uint64_t(wq & 8u)).v[0];
+            uint p0 = uint(q4.x), p1 = uint(q4.y), p2 = uint(q4.z), p3 = uint(q4.w);
+            uint b0 = p0 & 0xffu, b1 = p0 >> 8u, b2 = p1 & 0xffu, b3 = p1 >> 8u;
+            uint b4 = p2 & 0xffu, b5 = p2 >> 8u, b6 = p3 & 0xffu, b7 = p3 >> 8u;
+            if (hi) {
+                wv0 = vec4(float(int(b0 >> 4u) - 8), float(int(b1 >> 4u) - 8),
+                           float(int(b2 >> 4u) - 8), float(int(b3 >> 4u) - 8)) * d;
+                wv1 = vec4(float(int(b4 >> 4u) - 8), float(int(b5 >> 4u) - 8),
+                           float(int(b6 >> 4u) - 8), float(int(b7 >> 4u) - 8)) * d;
+            } else {
+                wv0 = vec4(float(int(b0 & 15u) - 8), float(int(b1 & 15u) - 8),
+                           float(int(b2 & 15u) - 8), float(int(b3 & 15u) - 8)) * d;
+                wv1 = vec4(float(int(b4 & 15u) - 8), float(int(b5 & 15u) - 8),
+                           float(int(b6 & 15u) - 8), float(int(b7 & 15u) - 8)) * d;
+            }
+        }
+        }
+
+        barrier();
+
+        sx[xdst + 0u] = xv0.x; sx[xdst + 1u] = xv0.y; sx[xdst + 2u] = xv0.z; sx[xdst + 3u] = xv0.w;
+        sx[xdst + 4u] = xv1.x; sx[xdst + 5u] = xv1.y; sx[xdst + 6u] = xv1.z; sx[xdst + 7u] = xv1.w;
+
+        sw[(wq + 0u) * W_STR + wr] = wv0.x; sw[(wq + 1u) * W_STR + wr] = wv0.y;
+        sw[(wq + 2u) * W_STR + wr] = wv0.z; sw[(wq + 3u) * W_STR + wr] = wv0.w;
+        sw[(wq + 4u) * W_STR + wr] = wv1.x; sw[(wq + 5u) * W_STR + wr] = wv1.y;
+        sw[(wq + 6u) * W_STR + wr] = wv1.z; sw[(wq + 7u) * W_STR + wr] = wv1.w;
+
+        barrier();
+
+        for (uint ik = 0u; ik < 32u; ik += 8u) {
+            coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> ma;
+            coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> mb0, mb1, mb2, mb3;
+            coopMatLoad(ma, sx, sg_t * X_STR + ik, X_STR, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mb0, sw, ik * W_STR + 0u,  W_STR, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mb1, sw, ik * W_STR + 8u,  W_STR, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mb2, sw, ik * W_STR + 16u, W_STR, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mb3, sw, ik * W_STR + 24u, W_STR, gl_CooperativeMatrixLayoutRowMajor);
+            mc0 = coopMatMulAdd(ma, mb0, mc0);
+            mc1 = coopMatMulAdd(ma, mb1, mc1);
+            mc2 = coopMatMulAdd(ma, mb2, mc2);
+            mc3 = coopMatMulAdd(ma, mb3, mc3);
+        }
+    }
+
+    if (r0 + 32u <= pc.rows && t0 + 32u <= pc.tokens) {
+        uint64_t row_str = uint64_t(pc.rows);
+        uint ot = t0 + sg_t;
+        coopMatStore(mc0, F32Out(pc.y + (uint64_t(ot) * row_str + uint64_t(r0 + 0u))  * 4ul).v, 0u, pc.rows, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(mc1, F32Out(pc.y + (uint64_t(ot) * row_str + uint64_t(r0 + 8u))  * 4ul).v, 0u, pc.rows, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(mc2, F32Out(pc.y + (uint64_t(ot) * row_str + uint64_t(r0 + 16u)) * 4ul).v, 0u, pc.rows, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(mc3, F32Out(pc.y + (uint64_t(ot) * row_str + uint64_t(r0 + 24u)) * 4ul).v, 0u, pc.rows, gl_CooperativeMatrixLayoutRowMajor);
+    } else {
+        barrier();
+        if (tid < 64u) {
+            sx[tid] = ((tid >> 3u) == (tid & 7u)) ? 1.0 : 0.0;
+            sx[64u + tid] = float(tid);
+        }
+        barrier();
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> id_a;
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> ramp_b;
+        coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> pos_c =
+            coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);
+        coopMatLoad(id_a, sx, 0u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(ramp_b, sx, 64u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+        pos_c = coopMatMulAdd(id_a, ramp_b, pos_c);
+        uint p0 = uint(pos_c[0] + 0.5);
+        uint p1 = uint(pos_c[1] + 0.5);
+        uint lt0 = p0 >> 3u, lr0 = p0 & 7u;
+        uint lt1 = p1 >> 3u, lr1 = p1 & 7u;
+        uint ot0 = t0 + sg_t + lt0;
+        uint ot1 = t0 + sg_t + lt1;
+        #define STORE_TILE(MC, R_OFF) do { \
+            uint or0_ = r0 + (R_OFF) + lr0; \
+            if (or0_ < pc.rows && ot0 < pc.tokens) \
+                F32Out(pc.y + (uint64_t(ot0) * uint64_t(pc.rows) + uint64_t(or0_)) * 4ul).v[0] = (MC)[0]; \
+            uint or1_ = r0 + (R_OFF) + lr1; \
+            if (or1_ < pc.rows && ot1 < pc.tokens) \
+                F32Out(pc.y + (uint64_t(ot1) * uint64_t(pc.rows) + uint64_t(or1_)) * 4ul).v[0] = (MC)[1]; \
+        } while (false)
+        STORE_TILE(mc0, 0u);
+        STORE_TILE(mc1, 8u);
+        STORE_TILE(mc2, 16u);
+        STORE_TILE(mc3, 24u);
+        #undef STORE_TILE
+    }
+}

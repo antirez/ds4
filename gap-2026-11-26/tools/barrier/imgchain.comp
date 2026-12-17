@@ -1,0 +1,18 @@
+#version 460
+/* Image version of the dependent chain: each launch reads a texel written by
+ * another workgroup in the previous launch (texture path or image load) and
+ * stores value+1 to the other image. */
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0, r32ui) uniform writeonly uimage2D dst_img;
+layout(set = 0, binding = 1) uniform usampler2D src_tex;
+layout(set = 0, binding = 2, r32ui) uniform readonly uimage2D src_img;
+layout(push_constant) uniform PC { uint n, step, mode; } pc;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.n) || p.y >= int(pc.n)) return;
+    uint i = uint(p.y) * pc.n + uint(p.x);
+    uint j = (i * 2654435761u + pc.step) % (pc.n * pc.n);
+    ivec2 q = ivec2(int(j % pc.n), int(j / pc.n));
+    uint v = pc.mode == 0u ? texelFetch(src_tex, q, 0).x : imageLoad(src_img, q).x;
+    imageStore(dst_img, p, uvec4(v + 1u));
+}

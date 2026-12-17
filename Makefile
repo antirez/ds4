@@ -69,7 +69,15 @@ DS4_LINK_LIBS ?= $(CUDA_LDLIBS)
 METAL_LDLIBS := $(LDLIBS)
 endif
 
-.PHONY: all help clean test test-rocm test-glm53-kda-rocm test-metal-session-batch test-mxfp4-cuda test-mxfp4-rocm test-cuda-session-batch test-cuda-mixed-batch dspark-acceptance dspark-verify-depth mtp-verify-depth cpu cuda cuda-spark cuda-generic cuda-regression strix-halo rocm
+ifeq ($(VULKAN),1)
+CFLAGS += -DDS4_VULKAN_BUILD
+QUALITY_CFLAGS += -DDS4_VULKAN_BUILD
+CORE_OBJS = ds4.o ds4_vulkan.o ds4_qwen_refit.o ds4_refit_quants.o ds4_vulkan_unavailable.o ds4_image.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_layer_pack.o ds4_engram.o
+DS4_LINK = $(CC)
+DS4_LINK_LIBS = $(VULKAN_LDLIBS)
+endif
+
+.PHONY: all help clean test test-qwen4-vulkan test-rocm test-glm53-kda-rocm test-metal-session-batch test-mxfp4-cuda test-mxfp4-rocm test-cuda-session-batch test-cuda-mixed-batch dspark-acceptance dspark-verify-depth mtp-verify-depth cpu cuda cuda-spark cuda-generic cuda-regression strix-halo rocm
 
 ifeq ($(UNAME_S),Darwin)
 .PHONY: metal-decode-schedule-bench metal-prefill-variant-bench session-concurrency-bench check-mxfp4-half-lut
@@ -113,7 +121,7 @@ ds4-eval: ds4_eval.o ds4_eval_cases.o ds4_help.o $(CORE_OBJS)
 ds4-agent: ds4_agent.o ds4_help.o ds4_prompt_prefix.o ds4_web.o ds4_kvstore.o linenoise.o ds4_gpu_args.o $(CORE_OBJS)
 	$(CC) $(CFLAGS) -o $@ ds4_agent.o ds4_help.o ds4_prompt_prefix.o ds4_web.o ds4_kvstore.o linenoise.o ds4_gpu_args.o $(CORE_OBJS) $(METAL_LDLIBS)
 
-gguf-tools/quality-testing/score_official: gguf-tools/quality-testing/score_official.c ds4.h ds4_distributed.h ds4_tp.h $(CORE_OBJS) rax.o ds4_gpu_args.o
+gguf-tools/quality-testing/score_official: gguf-tools/quality-testing/score_official.c ds4.h rax.h ds4_distributed.h ds4_tp.h $(CORE_OBJS) rax.o ds4_gpu_args.o
 	$(CC) $(QUALITY_CFLAGS) -I. -o $@ gguf-tools/quality-testing/score_official.c $(CORE_OBJS) rax.o ds4_gpu_args.o $(METAL_LDLIBS)
 
 tests/test_metal_session_batch.o: tests/test_metal_session_batch.c ds4.h
@@ -409,7 +417,11 @@ cpu: ds4_cli_cpu.o ds4_server_cpu.o ds4_bench_cpu.o ds4_eval_cpu.o ds4_eval_case
 cuda-regression:
 	@echo "cuda-regression requires a CUDA build"
 else
+ifeq ($(VULKAN),1)
+all: ds4 ds4-server ds4-bench ds4-eval ds4-agent
+else
 all: help
+endif
 
 help:
 	@echo "DS4 build targets:"
@@ -418,6 +430,7 @@ help:
 	@echo "  make cuda CUDA_ARCH=sm_N Build CUDA with an explicit nvcc -arch value"
 	@echo "  make strix-halo          Build ROCm for Strix Halo / gfx1151"
 	@echo "  make rocm                Alias for make strix-halo"
+	@echo "  make vulkan              Build Vulkan (Linux / Apple Silicon)"
 	@echo "  make test-mxfp4-rocm     Build and run the synthetic ROCm MXFP4 MoE test"
 	@echo "  make test-rocm           Core regression suite on ROCm-only hosts"
 	@echo "  make cpu                 Build CPU-only ./ds4, ./ds4-server, ./ds4-bench, ./ds4-eval, and ./ds4-agent"
@@ -486,7 +499,7 @@ ds4-eval: ds4_eval.o ds4_eval_cases.o ds4_help.o $(CORE_OBJS)
 ds4-agent: ds4_agent.o ds4_help.o ds4_prompt_prefix.o ds4_web.o ds4_kvstore.o linenoise.o ds4_gpu_args.o $(CORE_OBJS)
 	$(DS4_LINK) -o $@ $^ $(DS4_LINK_LIBS)
 
-gguf-tools/quality-testing/score_official.o: gguf-tools/quality-testing/score_official.c ds4.h
+gguf-tools/quality-testing/score_official.o: gguf-tools/quality-testing/score_official.c ds4.h rax.h
 	$(CC) $(filter-out -ffast-math,$(QUALITY_CFLAGS)) $(ROCM_HOST_CFLAGS) -I. -c -o $@ $<
 
 gguf-tools/quality-testing/score_official: gguf-tools/quality-testing/score_official.o $(CORE_OBJS) rax.o ds4_gpu_args.o
@@ -815,6 +828,77 @@ cpu: ds4_cli_cpu.o ds4_server_cpu.o ds4_bench_cpu.o ds4_eval_cpu.o ds4_eval_case
 	$(CC) $(CFLAGS) -o ds4-bench ds4_bench_cpu.o ds4_help.o ds4_gpu_args_cpu.o $(CPU_CORE_OBJS) $(LDLIBS)
 	$(CC) $(CFLAGS) -o ds4-eval ds4_eval_cpu.o ds4_eval_cases.o ds4_help.o $(CPU_CORE_OBJS) $(LDLIBS)
 	$(CC) $(CFLAGS) -o ds4-agent ds4_agent_cpu.o ds4_help.o ds4_prompt_prefix.o ds4_web.o ds4_kvstore.o linenoise.o ds4_gpu_args_cpu.o $(CPU_CORE_OBJS) $(LDLIBS)
+
+# Vulkan uses the common engine API. DS4_TEST_QWEN4_ONLY=q2 selects Q2 parity.
+VULKAN_CFLAGS := $(filter-out -DDS4_VULKAN_BUILD,$(CFLAGS)) -DDS4_VULKAN_BUILD
+VULKAN_LDLIBS := -lvulkan -lm -pthread
+GLSLC ?= glslc
+VULKAN_SHADERS := $(wildcard vulkan/*.comp)
+VULKAN_SPV := $(VULKAN_SHADERS:.comp=.spv)
+ifeq ($(VULKAN),1)
+ds4 ds4-server ds4-bench ds4-eval ds4-agent ds4_test gguf-tools/quality-testing/score_official tests/test_qwen4_prefill tests/test_qwen4_ngram_state tests/test_qwen4_vision: | $(VULKAN_SPV)
+ds4.o ds4_verify_test_hooks.o tests/test_session_state_gpu.o tests/test_qwen4_ngram_state.o: ds4_vulkan.h ds4_qwen_refit.h
+endif
+
+vulkan/%.spv: vulkan/%.comp vulkan/float16.glsl vulkan/qwen_moe_common.glsl
+	$(GLSLC) --target-env=vulkan1.3 -O $< -o $@
+
+ds4_qwen_refit.o: ds4_qwen_refit.c ds4_qwen_refit.h ds4_vulkan.h ds4_gpu.h gguf-tools/quants.h vulkan/iq2_tables.h
+	$(CC) $(VULKAN_CFLAGS) -c -o $@ $<
+
+ds4_refit_quants.o: gguf-tools/quants.c gguf-tools/quants.h
+	$(CC) $(VULKAN_CFLAGS) -DNDEBUG -c -o $@ $<
+
+ds4_vulkan.o: ds4_vulkan.c ds4_vulkan.h ds4_qwen_refit.h ds4.h ds4_gpu.h vulkan/iq2_tables.h
+	$(CC) $(VULKAN_CFLAGS) -c -o $@ ds4_vulkan.c
+
+tests/test_qwen4_kernels_vulkan.o: tests/test_qwen4_kernels.c ds4.h ds4_gpu.h ds4_vulkan.h
+	$(CC) $(VULKAN_CFLAGS) -I. -Wno-unused-function -c -o $@ tests/test_qwen4_kernels.c
+
+test-qwen4-vulkan: tests/test_qwen4_kernels_vulkan
+	./tests/test_qwen4_kernels_vulkan
+
+tests/test_qwen4_kernels_vulkan: tests/test_qwen4_kernels_vulkan.o ds4_vulkan.o | $(VULKAN_SPV)
+	$(CC) $(VULKAN_CFLAGS) -o $@ tests/test_qwen4_kernels_vulkan.o ds4_vulkan.o $(VULKAN_LDLIBS)
+
+tests/test_qwen4_production_vulkan.o: tests/test_qwen4_production.c tests/test_qwen4_kernels.c ds4.h ds4_gpu.h ds4_vulkan.h
+	$(CC) $(VULKAN_CFLAGS) -I. -Wno-unused-function -c -o $@ tests/test_qwen4_production.c
+
+tests/test_qwen4_production_vulkan: tests/test_qwen4_production_vulkan.o ds4_vulkan.o | $(VULKAN_SPV)
+	$(CC) $(VULKAN_CFLAGS) -o $@ tests/test_qwen4_production_vulkan.o ds4_vulkan.o $(VULKAN_LDLIBS)
+
+.PHONY: test-qwen4-vulkan-production
+test-qwen4-vulkan-production: tests/test_qwen4_production_vulkan
+	@for rows in 33 769 2049; do ./tests/test_qwen4_production_vulkan Q4-35B $$rows || exit 1; done
+	@for rows in 33 769 2049; do ./tests/test_qwen4_production_vulkan Q2-35B $$rows || exit 1; done
+	@for rows in 33 769; do ./tests/test_qwen4_production_vulkan BF16-35B $$rows || exit 1; done
+
+tests/test_qwen_refit: tests/test_qwen_refit.c ds4_qwen_refit.c ds4_qwen_refit.h vulkan/iq2_tables.h ds4_refit_quants.o ds4_vulkan.o | $(VULKAN_SPV)
+	$(CC) $(VULKAN_CFLAGS) -I. -o $@ $< ds4_refit_quants.o ds4_vulkan.o $(VULKAN_LDLIBS)
+
+tests/test_vulkan_runtime: tests/test_vulkan_runtime.c ds4_vulkan.h ds4_vulkan.o | $(VULKAN_SPV)
+	$(CC) $(VULKAN_CFLAGS) -I. -o $@ $< ds4_vulkan.o $(VULKAN_LDLIBS)
+
+tests/test_vulkan_streaming: tests/test_vulkan_streaming.c ds4_vulkan.h ds4_vulkan.o | $(VULKAN_SPV)
+	$(CC) $(VULKAN_CFLAGS) -I. -o $@ $< ds4_vulkan.o $(VULKAN_LDLIBS)
+
+tests/test_vulkan_moe_repack: tests/test_vulkan_moe_repack.c ds4_vulkan.h ds4_vulkan.o | $(VULKAN_SPV)
+	$(CC) $(VULKAN_CFLAGS) -I. -o $@ $< ds4_vulkan.o $(VULKAN_LDLIBS)
+
+ifeq ($(VULKAN),1)
+tests/test_qwen4_vulkan_ssd: tests/test_qwen4_vulkan_ssd.c $(CORE_OBJS) | $(VULKAN_SPV)
+	$(CC) $(CFLAGS) -I. -o $@ $< $(CORE_OBJS) $(DS4_LINK_LIBS)
+endif
+
+# Follow the CUDA/ROCm entry points: rebuild the standard programs with the
+# selected backend, so switching backends never reuses incompatible objects.
+.PHONY: vulkan
+vulkan:
+	$(MAKE) -B VULKAN=1 all
+
+ds4_vulkan_unavailable.o: ds4_vulkan_unavailable.c $(wildcard ds4*.h)
+	$(CC) $(VULKAN_CFLAGS) -Wno-unused-parameter -c -o $@ $<
+
 
 cuda-regression: tests/cuda_long_context_smoke
 	./tests/cuda_long_context_smoke
@@ -1489,6 +1573,17 @@ test-web-recovery: tests/test_web_recovery
 tests/test_web_recovery: tests/test_web_recovery.c ds4_web.c ds4_web.h
 	$(CC) $(CFLAGS) -Wno-unused-function -o $@ tests/test_web_recovery.c
 
+ifeq ($(VULKAN),1)
+test: test-frontends ds4-eval tests/test_qwen4_kernels_vulkan tests/test_qwen_refit tests/test_vulkan_runtime tests/test_vulkan_streaming tests/test_vulkan_moe_repack
+	./ds4-eval --validate-cases
+	./ds4-eval --self-test-extractors
+	./tests/test_qwen4_kernels_vulkan
+	./tests/test_qwen_refit
+	./tests/test_vulkan_runtime
+	./tests/test_vulkan_streaming
+	./tests/test_vulkan_moe_repack
+	./tests/test_vulkan_moe_repack qwen35b
+else
 test: ds4_test ds4_agent_test ds4-eval q4k-dot-test mxfp4-dot-test test-session-state test-linux-memory test-engram test-web-recovery \
 	tests/test_layer_pack tests/test_engine_mgpu_placement tests/test_gpu_args \
 	tests/test_deepseek4_vision_image tests/test_image_decode tests/test_prompt_prefix $(SAMPLING_TEST) ds4 ds4-server ds4-bench ds4-agent
@@ -1504,6 +1599,7 @@ test: ds4_test ds4_agent_test ds4-eval q4k-dot-test mxfp4-dot-test test-session-
 	./tests/test_sampling
 	./tests/test_deepseek4_vision_image
 	./tests/test_image_decode
+endif
 
 dspark-acceptance: ds4
 	DS4_DSPARK_MODEL="$(DS4_DSPARK_MODEL)" \
@@ -1543,9 +1639,9 @@ test-download-model:
 	python3 tests/test_model_download.py
 
 .PHONY: test-quality-api
-# Only the scorer's JSON parser is needed; discard the unused engine entry point.
-test-quality-api: tests/test_quality_api.c gguf-tools/quality-testing/score_official.c
-	$(CC) $(QUALITY_CFLAGS) -I. -ffunction-sections -fdata-sections -o tests/test_quality_api tests/test_quality_api.c -Wl,$(if $(filter Darwin,$(UNAME_S)),-dead_strip,--gc-sections) -lm
+# Test the scorer without the engine entry point.
+test-quality-api: tests/test_quality_api.c gguf-tools/quality-testing/score_official.c rax.o
+	$(CC) $(QUALITY_CFLAGS) -I. -ffunction-sections -fdata-sections -o tests/test_quality_api tests/test_quality_api.c rax.o -Wl,$(if $(filter Darwin,$(UNAME_S)),-dead_strip,--gc-sections) -lm
 	./tests/test_quality_api
 	python3 tests/test_collect_official.py
 
@@ -1555,6 +1651,7 @@ ds4_cpu_test_hooks.o ds4_cuda_test_hooks.o tests/test_session_state.o \
 tests/test_session_state_gpu.o: ds4_tool_text.h
 
 clean:
+	rm -f tests/test_qwen4_kernels_vulkan tests/test_qwen4_production_vulkan tests/test_qwen_refit tests/test_vulkan_runtime tests/test_vulkan_streaming tests/test_vulkan_moe_repack tests/test_qwen4_vulkan_ssd vulkan/*.spv
 	rm -f tests/test_mmvq_cuda tests/test_mmvq_rocm
 	rm -f tests/test_qwen4_ngrams
 	rm -f tests/test_qwen4_memory tests/test_qwen4_mtp_policy tests/test_qwen4_ssd_experts
@@ -1636,7 +1733,7 @@ ds4.o ds4_cpu.o ds4_cpu_test_hooks.o: ds4_qwen4_unicode.inc
 ds4_verify_test_hooks.o: ds4.c ds4.h ds4_deepseek41_dspark.h ds4_gpu.h
 	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -DDS4_TEST_HOOKS -Wno-unused-function -c -o $@ $<
 
-gguf-tools/quality-testing/score_official_verify.o: gguf-tools/quality-testing/score_official.c ds4.h
+gguf-tools/quality-testing/score_official_verify.o: gguf-tools/quality-testing/score_official.c ds4.h rax.h
 	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -DDS4_TEST_HOOKS -I. -c -o $@ $<
 
 gguf-tools/quality-testing/score_official_verify: gguf-tools/quality-testing/score_official_verify.o ds4_verify_test_hooks.o $(filter-out ds4.o,$(CORE_OBJS)) rax.o ds4_gpu_args.o

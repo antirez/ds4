@@ -9,9 +9,9 @@ a small native inference engine optimized first for
 **DeepSeek V4 Flash** (including the experimental vision model),
 **DeepSeek V4.1 Flash** (Metal, and text inference on CUDA),
 and additionally **GLM 5.2 and 5.3**, **GLM 5.3 Flash** and
-**DeepSeek V4 PRO**, and **Qwen3.8 Flash Next** (Metal, CUDA and ROCm on Strix Halo).
+**DeepSeek V4 PRO**, and **Qwen3.8 Flash Next** (Metal, CUDA, ROCm on Strix Halo, and Vulkan on Linux/Apple Silicon).
 If you want a smaller model that answers quickly, we also support
-**Qwen4-35B-A3B** for text and images on Metal, CUDA and ROCm.
+**Qwen4-35B-A3B** for text and images on Metal, CUDA, ROCm and Vulkan.
 The code is self-contained and
 deliberately narrow, not a general GGUF runner: you need to use the
 GGUF files the project produces, that are part of the project
@@ -26,6 +26,7 @@ The repository also includes tools and data for GGUF, imatrix, quality, and spee
 * **Metal**, the primary target, on Macs with 64 GB (for Qwen Flash next) and 96 GB or more (for DeepSeek and GLM). Smaller machines can use SSD streaming. SSD streaming is also needed in order to run very large models such as full GLM 5.x (not Flash) on 128GB systems.
 * **NVIDIA CUDA**, the DGX Spark is our main gaol. DwarfStar also supports multi-GPU systems that are not supported by other backends, for instance it can run DeepSeek v4 Flash on Ada Lovelace cards.
 * **ROCm** on Strix Halo systems such as the Framework Desktop.
+* **Vulkan** on the Aurora stack (the linux-aurora kernel with the Borealis Mesa Vulkan driver) on Apple Silicon Macs running Linux, for Qwen3.8 Flash Next Q2 (text and vision) and Qwen4-35B-A3B (BF16 and Q4_K-Routed-BF16, text and vision), with optional SSD expert streaming. See the [Vulkan guide](docs/VULKAN_PORT.md).
 
 This project would not exist without **llama.cpp and GGML**, make sure to read
 the acknowledgements section, a big thank you to Georgi Gerganov and all the
@@ -96,6 +97,7 @@ and hardware-specific setups:
 | [Metal on Apple Silicon](docs/METAL.md) | `make` |
 | [DGX Spark](docs/DGX_SPARK.md) | `make cuda-spark` |
 | [Strix Halo / Framework Desktop](docs/STRIX_HALO.md) | `make strix-halo` |
+| [Linux / Apple Silicon (Qwen Q2)](docs/VULKAN_PORT.md) | `make vulkan` |
 | [One or more CUDA cards, including Ada/L40S](docs/CUDA_MULTI_GPU.md) | `make cuda-generic` |
 
 For a first run on a 96 or 128 GB machine, download DeepSeek V4 Flash Q2:
@@ -126,6 +128,8 @@ root; use `--chdir /path/to/ds4` when launching elsewhere.
 
 The server listens at `http://127.0.0.1:8000` by default; see [serving](docs/SERVER.md)
 for API access and multiple sessions.
+For Qwen Q2 on a Linux M1 Max, build with `make vulkan`. The same binaries serve
+the model and run interactive sessions. [Qwen server setup](docs/SERVER.md#qwen-on-linux--apple-silicon)
 
 The interactive CLI keeps a multi-turn conversation. Use `/help`, `/read FILE`,
 `/ctx N`, and `/quit`. Ctrl+C interrupts generation and returns to the prompt.

@@ -1,0 +1,84 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+/* Coalesced Q8_0 GEMV, modeled on metal/dense.metal's mul_mv_q8_0 path.
+ *
+ * 128 threads = 4 simdgroups per output row. Each simdgroup owns 8 blocks per
+ * iteration; four lanes cooperate on one block, each lane reading 8 contiguous
+ * int8 values (4 aligned uint16 loads) and 8 contiguous floats. This keeps the
+ * global loads coalesced across the 32-lane subgroup instead of striding by the
+ * 34-byte block size. Assumes subgroupSize == 32.
+ */
+layout(local_size_x = 128) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32Ref { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4Ref  { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer F16Ref { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer U16Ref { uint16_t v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t w;
+    uint64_t x;
+    uint64_t y;
+    uint in_dim;
+    uint out_dim;
+    uint row_bytes;
+    uint pad;
+} pc;
+
+shared float ssum[4];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.out_dim) return;
+    uint lane = gl_SubgroupInvocationID;
+    uint sg = gl_SubgroupID;
+    uint ix = lane / 4u;
+    uint il = lane % 4u;
+    uint nblocks = pc.in_dim / 32u;
+    uint64_t base = pc.w + uint64_t(row) * uint64_t(pc.row_bytes);
+    V4Ref x4 = V4Ref(pc.x);
+
+    float acc = 0.0;
+    for (uint ib = sg * 8u + ix; ib < nblocks; ib += 32u) {
+        uint64_t boff = base + uint64_t(ib) * uint64_t(34);
+        float d = float(F16Ref(boff).v[0]);
+        U16Ref q = U16Ref(boff + uint64_t(2) + uint64_t(8u * il));
+        vec4 xa = x4.v[ib * 8u + il * 2u + 0u];
+        vec4 xb = x4.v[ib * 8u + il * 2u + 1u];
+
+        uint16_t p0 = q.v[0];
+        uint16_t p1 = q.v[1];
+        uint16_t p2 = q.v[2];
+        uint16_t p3 = q.v[3];
+        int q0 = int(int8_t(uint8_t(p0 & 0xffu)));
+        int q1 = int(int8_t(uint8_t(p0 >> 8)));
+        int q2 = int(int8_t(uint8_t(p1 & 0xffu)));
+        int q3 = int(int8_t(uint8_t(p1 >> 8)));
+        int q4 = int(int8_t(uint8_t(p2 & 0xffu)));
+        int q5 = int(int8_t(uint8_t(p2 >> 8)));
+        int q6 = int(int8_t(uint8_t(p3 & 0xffu)));
+        int q7 = int(int8_t(uint8_t(p3 >> 8)));
+
+        float s = xa.x * float(q0) + xa.y * float(q1) +
+                  xa.z * float(q2) + xa.w * float(q3) +
+                  xb.x * float(q4) + xb.y * float(q5) +
+                  xb.z * float(q6) + xb.w * float(q7);
+        acc += d * s;
+    }
+
+    float red = subgroupAdd(acc);
+    if (lane == 0) ssum[sg] = red;
+    barrier();
+    if (gl_LocalInvocationID.x == 0) {
+        float total = ssum[0] + ssum[1] + ssum[2] + ssum[3];
+        F32Ref y = F32Ref(pc.y);
+        y.v[row] = total;
+    }
+}

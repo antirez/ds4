@@ -20,6 +20,7 @@ typedef enum {
     DS4_BACKEND_METAL,
     DS4_BACKEND_CUDA,
     DS4_BACKEND_CPU,
+    DS4_BACKEND_VULKAN,
 } ds4_backend;
 
 typedef enum {
@@ -190,6 +191,7 @@ typedef struct {
     bool load_output;
     ds4_distributed_options distributed;
     ds4_tp_options tp;
+    const char *qwen_refit_path; /* Optional BF16 archive for resident Vulkan Qwen4-35B. */
 } ds4_engine_options;
 
 typedef struct {

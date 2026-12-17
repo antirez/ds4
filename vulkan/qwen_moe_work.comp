@@ -1,0 +1,65 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+/* Single-workgroup atomic-free expert tile prefix scan:
+ * Replaces vk_fill(g_moe_work) + atomic qwen_moe_work + finalize dispatch
+ * with ONE 128-thread workgroup (eliminates 2 commands + 2 GPU barriers per
+ * MoE GEMM, and emits expert tiles in deterministic ascending order for L2
+ * weight locality). */
+layout(local_size_x = 128) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I { int v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U { uint v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t counts, work;
+    uint experts, capacity, rows, finalize, tile_toks;
+} pc;
+
+shared uint s_sg[4];
+shared uint s_chunk_total;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    I counts = I(pc.counts);
+    U work = U(pc.work);
+    uint tsz = pc.tile_toks != 0u ? pc.tile_toks : 8u;
+
+    uint running = 0u;
+    for (uint base = 0u; base < pc.experts; base += 128u) {
+        uint e = base + tid;
+        uint tiles = 0u;
+        if (e < pc.experts) {
+            uint count = min(uint(max(counts.v[e], 0)), pc.capacity);
+            tiles = (count + tsz - 1u) / tsz;
+        }
+        uint p = subgroupExclusiveAdd(tiles);
+        if (lane == 31u) s_sg[sg] = p + tiles;
+        barrier();
+        if (sg == 0u) {
+            uint sv = lane < 4u ? s_sg[lane] : 0u;
+            uint sp = subgroupExclusiveAdd(sv);
+            if (lane < 4u) s_sg[lane] = sp;
+            if (lane == 3u) s_chunk_total = sp + sv;
+        }
+        barrier();
+        uint first = running + p + s_sg[sg];
+        for (uint j = 0u; j < tiles; j++) {
+            work.v[4u + (first + j) * 2u] = e;
+            work.v[5u + (first + j) * 2u] = j * tsz;
+        }
+        running += s_chunk_total;
+        barrier();
+    }
+    if (tid == 0u) {
+        work.v[0] = pc.rows;
+        work.v[1] = min(running, 65535u);
+        work.v[2] = (running + 65534u) / 65535u;
+        work.v[3] = running;
+    }
+}

@@ -216,6 +216,7 @@ static float parse_float_range(const char *s, const char *opt, float min, float 
 
 static ds4_backend parse_backend(const char *s) {
     if (!strcmp(s, "metal")) return DS4_BACKEND_METAL;
+    if (!strcmp(s, "vulkan")) return DS4_BACKEND_VULKAN;
 #ifdef DS4_ROCM_BUILD
     if (!strcmp(s, "rocm")) return DS4_BACKEND_CUDA;
 #else
@@ -224,9 +225,9 @@ static ds4_backend parse_backend(const char *s) {
     if (!strcmp(s, "cpu")) return DS4_BACKEND_CPU;
     fprintf(stderr, "ds4: invalid backend: %s\n", s);
 #ifdef DS4_ROCM_BUILD
-    fprintf(stderr, "ds4: valid backends are: metal, rocm, cpu\n");
+    fprintf(stderr, "ds4: valid backends are: metal, rocm, vulkan, cpu\n");
 #else
-    fprintf(stderr, "ds4: valid backends are: metal, cuda, cpu\n");
+    fprintf(stderr, "ds4: valid backends are: metal, cuda, vulkan, cpu\n");
 #endif
     exit(2);
 }
@@ -234,6 +235,8 @@ static ds4_backend parse_backend(const char *s) {
 static ds4_backend default_backend(void) {
 #ifdef DS4_NO_GPU
     return DS4_BACKEND_CPU;
+#elif defined(DS4_VULKAN_BUILD)
+    return DS4_BACKEND_VULKAN;
 #elif defined(__APPLE__)
     return DS4_BACKEND_METAL;
 #else
@@ -2121,6 +2124,8 @@ static cli_config parse_options(int argc, char **argv) {
             c.gen.seed = parse_u64(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--quality")) {
             c.engine.quality = true;
+        } else if (!strcmp(arg, "--qwen-refit")) {
+            c.engine.qwen_refit_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--ngrams-in-ram")) {
             c.engine.ngrams_in_ram = true;
         } else if (!strcmp(arg, "--ssd-streaming")) {

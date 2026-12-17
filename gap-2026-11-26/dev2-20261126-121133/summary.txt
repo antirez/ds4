@@ -1,0 +1,28 @@
+== identity 2026-11-26T12:11:33+01:00
+kernel: 7.2.11-14-1-ARCH-dev-2
+  dev_user_memattr = 2
+  dev_memattr_tgid = 0
+  dev_cached_binds = 0
+  dev_inline_submit = default
+  dev_rx_fastpath = 0
+  dev_rx_util_min = 512
+  [    0.726066] asahi 406400000.gpu: dev-2 perf controller: base pstate 1 of 6, target util 85%, boost min util 90%, filter tc 5
+no perf controller line
+mesa: 3c106ffde81 asahi: require ordered fragment waits in GL and Vulkan (+ uncommitted pass18)
+ds4: 3e3ed09 vulkan: parallelize cold model weight reads (+ uncommitted Vulkan work)
+== validate
+cached binds during the cached run: 21
+stock frontier logits DIFFER from the reference: 
+(the ds4 or Mesa build changed since the reference; compare cached against this run instead)
+stock greedy logprobs: identical to reference
+cached frontier logits DIFFER: 
+cached greedy logprobs: identical to stock
+cached attribute output valid: no
+== memattr A/B (alternating; decode tok/s is the 7th CSV field)
+WARNING: cached output was not valid; timings are informational only
+== per-kernel decode profile, ms/token (gen 40 minus gen 8)
+-- stock
+kernel sum per token 0
+-- cached
+kernel sum per token 0
+== latency switches A/B (inline submit + event-drain fast path)

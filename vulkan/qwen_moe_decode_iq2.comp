@@ -1,0 +1,270 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#include "qwen_moe_common.glsl"
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4Ref { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer H4Ref { f16vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer U16V4Ref { u16vec4 v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer I8V4Ref { i8vec4 v[]; };
+
+layout(constant_id = 0) const uint WEIGHT_TYPE = 16u;
+layout(constant_id = 1) const uint MODE_SPEC = 1u; /* bit 0 = NR1, bits 1..3 = TB (1..4) */
+layout(constant_id = 2) const uint SHARED_TYPE = 8u;
+
+/* High-occupancy 256-thread (8 subgroups) IQ2_XXS MoE gate+up decode:
+ * - 6 KiB shared f16vec4 codebook x 4 WGs/core = 24 KiB <= 32 KiB -> 1024 threads/core.
+ * - Specialized TB == 1 keeps zero multi-token registers for max occupancy.
+ * - Specialized TB == 2..4 (MTP verify) reuses Q8_0 shared expert weights across
+ *   all TB tokens with zero extra dispatches (bit-exact with TB == 1). */
+layout(local_size_x = 256) in;
+
+shared f16vec4 s_grid_h[512];  /* 4 KiB */
+shared f16vec4 s_sgn_h[256];   /* 2 KiB */
+
+void main() {
+    const uint NR1 = MODE_SPEC & 1u;
+    const uint TB = (MODE_SPEC >> 1u) != 0u ? (MODE_SPEC >> 1u) : 1u;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+
+    uint slot = gl_WorkGroupID.y;
+    uint t = gl_WorkGroupID.z;
+    bool is_shared = pc.grouped == 0u && slot == pc.n_slots;
+
+    if (TB >= 2u && is_shared && t > 0u) return;
+
+    if (!is_shared) {
+        H4Ref gh = H4Ref(pc.grid + 2176ul);
+        H4Ref sh = H4Ref(pc.grid + 6272ul);
+        s_grid_h[tid]        = gh.v[tid];
+        s_grid_h[tid + 256u] = gh.v[tid + 256u];
+        s_sgn_h[tid]         = sh.v[tid];
+        barrier();
+    }
+
+    uint nr = NR1 != 0u ? 1u : 2u;
+    uint row0 = (gl_WorkGroupID.x * 8u + sg) * nr;
+    if (row0 >= pc.out_dim) return;
+
+    uint expert = is_shared ? 0u : uint(I32Ref(pc.selected).v[t * pc.n_slots + slot]);
+    uint stride = is_shared ? pc.shared_row_bytes : pc.row_bytes;
+    uint64_t ebase = uint64_t(expert) * uint64_t(pc.out_dim) * uint64_t(stride);
+    uint64_t gbase = (is_shared ? pc.shared_gate : pc.gate) + ebase;
+    uint64_t ubase = (is_shared ? pc.shared_up : pc.up) + ebase;
+    uint64_t pair = uint64_t(t) * uint64_t(pc.n_out) + uint64_t(slot);
+    uint64_t xbase = pc.x + uint64_t(t) * uint64_t(pc.in_dim) * 4ul;
+
+    bool has_r1 = (NR1 == 0u) && ((row0 + 1u) < pc.out_dim);
+
+    if (!is_shared) {
+        uint64_t gr0 = gbase + uint64_t(row0) * uint64_t(stride);
+        uint64_t ur0 = ubase + uint64_t(row0) * uint64_t(stride);
+        uint nb = pc.in_dim >> 8u;
+        uint ib32 = lane >> 2u;
+        uint j = lane & 3u;
+        uint64_t qo = 2ul + uint64_t(ib32) * 8ul;
+        uint sh_g = 8u * j;
+        uint sh_s = 7u * j;
+        uint64_t xp = xbase + uint64_t(ib32 * 32u + j * 8u) * 4ul;
+
+        #define IQ2_ROW(ACC, PTR) do { \
+            float d_ = float(F16Ref((PTR)).v[0]); \
+            u16vec4 qv_ = U16V4Ref((PTR) + qo).v[0]; \
+            uint ag_ = uint(qv_.x) | (uint(qv_.y) << 16u); \
+            uint as_ = uint(qv_.z) | (uint(qv_.w) << 16u); \
+            float dl_ = d_ * fma(float(as_ >> 28u), 0.25, 0.125); \
+            uint gidx_ = ((ag_ >> sh_g) & 0xffu) * 2u; \
+            uint sidx_ = ((as_ >> sh_s) & 127u) * 2u; \
+            f16vec4 w0_ = s_grid_h[gidx_] * s_sgn_h[sidx_]; \
+            f16vec4 w1_ = s_grid_h[gidx_ + 1u] * s_sgn_h[sidx_ + 1u]; \
+            (ACC) += dl_ * (dot(vec4(w0_), y0) + dot(vec4(w1_), y1)); \
+            (PTR) += 66ul; \
+        } while (false)
+        if (NR1 != 0u) {
+            float g0 = 0.0, u0 = 0.0;
+            for (uint ib = 0u; ib < nb; ib++) {
+                V4Ref yv = V4Ref(xp);
+                vec4 y0 = yv.v[0], y1 = yv.v[1];
+                float16_t dg = F16Ref(gr0).v[0];
+                u16vec4 qvg = U16V4Ref(gr0 + qo).v[0];
+                float16_t du = F16Ref(ur0).v[0];
+                u16vec4 qvu = U16V4Ref(ur0 + qo).v[0];
+                gr0 += 66ul; ur0 += 66ul;
+                xp += 1024ul;
+                {
+                    uint ag = uint(qvg.x) | (uint(qvg.y) << 16u);
+                    uint as = uint(qvg.z) | (uint(qvg.w) << 16u);
+                    float dl = float(dg) * fma(float(as >> 28u), 0.25, 0.125);
+                    uint gidx = ((ag >> sh_g) & 0xffu) * 2u;
+                    uint sidx = ((as >> sh_s) & 127u) * 2u;
+                    f16vec4 w0 = s_grid_h[gidx] * s_sgn_h[sidx];
+                    f16vec4 w1 = s_grid_h[gidx + 1u] * s_sgn_h[sidx + 1u];
+                    g0 += dl * (dot(vec4(w0), y0) + dot(vec4(w1), y1));
+                }
+                {
+                    uint ag = uint(qvu.x) | (uint(qvu.y) << 16u);
+                    uint as = uint(qvu.z) | (uint(qvu.w) << 16u);
+                    float dl = float(du) * fma(float(as >> 28u), 0.25, 0.125);
+                    uint gidx = ((ag >> sh_g) & 0xffu) * 2u;
+                    uint sidx = ((as >> sh_s) & 127u) * 2u;
+                    f16vec4 w0 = s_grid_h[gidx] * s_sgn_h[sidx];
+                    f16vec4 w1 = s_grid_h[gidx + 1u] * s_sgn_h[sidx + 1u];
+                    u0 += dl * (dot(vec4(w0), y0) + dot(vec4(w1), y1));
+                }
+            }
+            g0 = subgroupAdd(g0); u0 = subgroupAdd(u0);
+            if (lane == 0u) {
+                uint64_t out0 = (pair * uint64_t(pc.out_dim) + uint64_t(row0)) * 4ul;
+                F32Ref(pc.y + out0).v[0] = (g0 / (1.0 + exp(-g0))) * u0;
+            }
+        } else {
+            uint64_t gr1 = has_r1 ? (gr0 + uint64_t(stride)) : gr0;
+            uint64_t ur1 = has_r1 ? (ur0 + uint64_t(stride)) : ur0;
+            float g0 = 0.0, u0 = 0.0, g1 = 0.0, u1 = 0.0;
+            for (uint ib = 0u; ib < nb; ib++) {
+                V4Ref yv = V4Ref(xp);
+                vec4 y0 = yv.v[0], y1 = yv.v[1];
+                IQ2_ROW(g0, gr0);
+                IQ2_ROW(u0, ur0);
+                IQ2_ROW(g1, gr1);
+                IQ2_ROW(u1, ur1);
+                xp += 1024ul;
+            }
+            g0 = subgroupAdd(g0); u0 = subgroupAdd(u0);
+            g1 = subgroupAdd(g1); u1 = subgroupAdd(u1);
+            if (lane == 0u) {
+                uint64_t out0 = (pair * uint64_t(pc.out_dim) + uint64_t(row0)) * 4ul;
+                F32Ref(pc.y + out0).v[0] = (g0 / (1.0 + exp(-g0))) * u0;
+                if (has_r1) F32Ref(pc.y + out0 + 4ul).v[0] = (g1 / (1.0 + exp(-g1))) * u1;
+            }
+        }
+        #undef IQ2_ROW
+        return;
+    }
+
+    /* Shared expert slot (Q8_0): zero barriers. */
+    uint ix = lane >> 2u;
+    uint il = lane & 3u;
+    uint nb = pc.in_dim >> 5u;
+    uint64_t qoff = 2ul + uint64_t(8u * il);
+    uint64_t b0 = uint64_t(ix) * 34ul;
+    uint xi = ix * 8u + il * 2u;
+    uint64_t gr0 = gbase + uint64_t(row0) * uint64_t(stride) + b0;
+    uint64_t ur0 = ubase + uint64_t(row0) * uint64_t(stride) + b0;
+
+    if (NR1 != 0u) {
+        if (TB >= 2u) {
+            /* Sequential gate then up keeps peak live registers <= IQ2_XXS branch (zero occupancy loss). */
+            uint64_t xstride = uint64_t(pc.in_dim) * 4ul;
+            uint64_t x0 = pc.x;
+            uint64_t x1 = pc.x + xstride;
+            uint64_t x2 = pc.x + 2ul * xstride;
+            uint64_t x3 = pc.x + 3ul * xstride;
+            float g0 = 0.0, g1 = 0.0, g2 = 0.0, g3 = 0.0;
+            uint xig = xi;
+            for (uint ib = ix; ib < nb; ib += 8u) {
+                float dg = float(F16Ref(gr0).v[0]);
+                I8V4Ref qg = I8V4Ref(gr0 + qoff);
+                vec4 q0 = vec4(qg.v[0]), q1 = vec4(qg.v[1]);
+                V4Ref r0x = V4Ref(x0); g0 += dg * (dot(q0, r0x.v[xig]) + dot(q1, r0x.v[xig + 1u]));
+                V4Ref r1x = V4Ref(x1); g1 += dg * (dot(q0, r1x.v[xig]) + dot(q1, r1x.v[xig + 1u]));
+                if (TB >= 3u) { V4Ref r2x = V4Ref(x2); g2 += dg * (dot(q0, r2x.v[xig]) + dot(q1, r2x.v[xig + 1u])); }
+                if (TB >= 4u) { V4Ref r3x = V4Ref(x3); g3 += dg * (dot(q0, r3x.v[xig]) + dot(q1, r3x.v[xig + 1u])); }
+                gr0 += 272ul;
+                xig += 64u;
+            }
+            g0 = subgroupAdd(g0); g1 = subgroupAdd(g1);
+            if (TB >= 3u) g2 = subgroupAdd(g2);
+            if (TB >= 4u) g3 = subgroupAdd(g3);
+            float u0 = 0.0, u1 = 0.0, u2 = 0.0, u3 = 0.0;
+            for (uint ib = ix; ib < nb; ib += 8u) {
+                float du = float(F16Ref(ur0).v[0]);
+                I8V4Ref qu = I8V4Ref(ur0 + qoff);
+                vec4 q0 = vec4(qu.v[0]), q1 = vec4(qu.v[1]);
+                V4Ref r0x = V4Ref(x0); u0 += du * (dot(q0, r0x.v[xi]) + dot(q1, r0x.v[xi + 1u]));
+                V4Ref r1x = V4Ref(x1); u1 += du * (dot(q0, r1x.v[xi]) + dot(q1, r1x.v[xi + 1u]));
+                if (TB >= 3u) { V4Ref r2x = V4Ref(x2); u2 += du * (dot(q0, r2x.v[xi]) + dot(q1, r2x.v[xi + 1u])); }
+                if (TB >= 4u) { V4Ref r3x = V4Ref(x3); u3 += du * (dot(q0, r3x.v[xi]) + dot(q1, r3x.v[xi + 1u])); }
+                ur0 += 272ul;
+                xi += 64u;
+            }
+            u0 = subgroupAdd(u0); u1 = subgroupAdd(u1);
+            if (TB >= 3u) u2 = subgroupAdd(u2);
+            if (TB >= 4u) u3 = subgroupAdd(u3);
+            if (lane == 0u) {
+                uint64_t p0 = uint64_t(slot);
+                F32Ref(pc.y + (p0 * uint64_t(pc.out_dim) + uint64_t(row0)) * 4ul).v[0] = (g0 / (1.0 + exp(-g0))) * u0;
+                uint64_t p1 = uint64_t(pc.n_out) + uint64_t(slot);
+                F32Ref(pc.y + (p1 * uint64_t(pc.out_dim) + uint64_t(row0)) * 4ul).v[0] = (g1 / (1.0 + exp(-g1))) * u1;
+                if (TB >= 3u) {
+                    uint64_t p2 = 2ul * uint64_t(pc.n_out) + uint64_t(slot);
+                    F32Ref(pc.y + (p2 * uint64_t(pc.out_dim) + uint64_t(row0)) * 4ul).v[0] = (g2 / (1.0 + exp(-g2))) * u2;
+                }
+                if (TB >= 4u) {
+                    uint64_t p3 = 3ul * uint64_t(pc.n_out) + uint64_t(slot);
+                    F32Ref(pc.y + (p3 * uint64_t(pc.out_dim) + uint64_t(row0)) * 4ul).v[0] = (g3 / (1.0 + exp(-g3))) * u3;
+                }
+            }
+            return;
+        }
+        V4Ref x4 = V4Ref(xbase);
+        float g0 = 0.0, u0 = 0.0;
+        for (uint ib = ix; ib < nb; ib += 8u) {
+            vec4 xa = x4.v[xi];
+            vec4 xb = x4.v[xi + 1u];
+            float16_t dg = F16Ref(gr0).v[0];
+            I8V4Ref qg0 = I8V4Ref(gr0 + qoff);
+            i8vec4 gq0 = qg0.v[0], gq1 = qg0.v[1];
+            float16_t du = F16Ref(ur0).v[0];
+            I8V4Ref qu0 = I8V4Ref(ur0 + qoff);
+            i8vec4 uq0 = qu0.v[0], uq1 = qu0.v[1];
+            gr0 += 272ul; ur0 += 272ul;
+            xi += 64u;
+            g0 += float(dg) * (dot(vec4(gq0), xa) + dot(vec4(gq1), xb));
+            u0 += float(du) * (dot(vec4(uq0), xa) + dot(vec4(uq1), xb));
+        }
+        g0 = subgroupAdd(g0); u0 = subgroupAdd(u0);
+        if (lane == 0u) {
+            uint64_t out0 = (pair * uint64_t(pc.out_dim) + uint64_t(row0)) * 4ul;
+            F32Ref(pc.y + out0).v[0] = (g0 / (1.0 + exp(-g0))) * u0;
+        }
+        return;
+    }
+
+    V4Ref x4 = V4Ref(xbase);
+    uint64_t gr1 = has_r1 ? (gr0 + uint64_t(stride)) : gr0;
+    uint64_t ur1 = has_r1 ? (ur0 + uint64_t(stride)) : ur0;
+    float g0 = 0.0, u0 = 0.0, g1 = 0.0, u1 = 0.0;
+    for (uint ib = ix; ib < nb; ib += 8u) {
+        vec4 xa = x4.v[xi];
+        vec4 xb = x4.v[xi + 1u];
+        I8V4Ref qg0 = I8V4Ref(gr0 + qoff);
+        g0 += float(F16Ref(gr0).v[0]) * (dot(vec4(qg0.v[0]), xa) + dot(vec4(qg0.v[1]), xb));
+        I8V4Ref qu0 = I8V4Ref(ur0 + qoff);
+        u0 += float(F16Ref(ur0).v[0]) * (dot(vec4(qu0.v[0]), xa) + dot(vec4(qu0.v[1]), xb));
+        I8V4Ref qg1 = I8V4Ref(gr1 + qoff);
+        g1 += float(F16Ref(gr1).v[0]) * (dot(vec4(qg1.v[0]), xa) + dot(vec4(qg1.v[1]), xb));
+        I8V4Ref qu1 = I8V4Ref(ur1 + qoff);
+        u1 += float(F16Ref(ur1).v[0]) * (dot(vec4(qu1.v[0]), xa) + dot(vec4(qu1.v[1]), xb));
+        gr0 += 272ul; ur0 += 272ul; gr1 += 272ul; ur1 += 272ul;
+        xi += 64u;
+    }
+    g0 = subgroupAdd(g0); u0 = subgroupAdd(u0);
+    g1 = subgroupAdd(g1); u1 = subgroupAdd(u1);
+    if (lane == 0u) {
+        uint64_t out0 = (pair * uint64_t(pc.out_dim) + uint64_t(row0)) * 4ul;
+        F32Ref(pc.y + out0).v[0] = (g0 / (1.0 + exp(-g0))) * u0;
+        if (has_r1) F32Ref(pc.y + out0 + 4ul).v[0] = (g1 / (1.0 + exp(-g1))) * u1;
+    }
+}

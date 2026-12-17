@@ -1,0 +1,11 @@
+#sessionInfo releaseName 30a800ba789f14a311923a8d0e94d2c7d3bc41b2
+#sessionInfo releaseId 0x30a800ba
+#sessionInfo targetName "Default"
+#sessionInfo logFormatVersion "0.3.4"
+#sessionInfo commandLineParameters "--deqp-runmode=txt-caselist --deqp-case=dEQP-VK.synchronization2.basic.*"
+
+#beginSession
+
+Run took 0.01 seconds
+
+#endSession

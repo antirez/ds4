@@ -1,0 +1,502 @@
+{
+  "start_mono": 1013.108712222,
+  "end_mono": 1024.780104747,
+  "e2e_s": 11.671392524999987,
+  "ttft_s": 6.1801303790000475,
+  "visible_events": 20,
+  "payload_gaps_s": [
+    0.8609529579999844,
+    0.00011133299994980916,
+    0.6854361540000582,
+    0.00012370799993277615,
+    0.7514789470000096,
+    0.00011887499999829743,
+    0.38219350300005317,
+    0.00010633299996243295,
+    0.5000398669999413,
+    0.00010466600008385285,
+    0.38582016199995905,
+    0.4233124239999597,
+    0.0001158750000058717,
+    0.43137328500006333,
+    8.27080000362912e-05,
+    0.39686813900004836,
+    0.3430954049999855,
+    0.329541387999825,
+    0.00016637500016258855
+  ],
+  "finish": "stop",
+  "usage": {
+    "prompt_tokens": 30,
+    "completion_tokens": 20,
+    "total_tokens": 50,
+    "prompt_tokens_details": {
+      "cached_tokens": 0,
+      "cache_write_tokens": 30
+    }
+  },
+  "output": "1. Waterproof jacket with hood\n2. Sturdy waterproof hiking boots\n3. Dry spare socks",
+  "tool_deltas": [],
+  "events": [
+    [
+      5.544035088999976,
+      {
+        "id": "chatcmpl-110f6ba9a42e43acaeb18982",
+        "object": "chat.completion.chunk",
+        "created": 1795705544,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "role": "assistant"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      6.1801303790000475,
+      {
+        "id": "chatcmpl-110f6ba9a42e43acaeb18982",
+        "object": "chat.completion.chunk",
+        "created": 1795705545,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "1"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      7.041083337000032,
+      {
+        "id": "chatcmpl-110f6ba9a42e43acaeb18982",
+        "object": "chat.completion.chunk",
+        "created": 1795705546,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "."
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      7.041194669999982,
+      {
+        "id": "chatcmpl-110f6ba9a42e43acaeb18982",
+        "object": "chat.completion.chunk",
+        "created": 1795705546,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " Waterproof"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      7.72663082400004,
+      {
+        "id": "chatcmpl-110f6ba9a42e43acaeb18982",
+        "object": "chat.completion.chunk",
+        "created": 1795705546,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " jacket"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      7.726754531999973,
+      {
+        "id": "chatcmpl-110f6ba9a42e43acaeb18982",
+        "object": "chat.completion.chunk",
+        "created": 1795705546,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " with"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      8.478233478999982,
+      {
+        "id": "chatcmpl-110f6ba9a42e43acaeb18982",
+        "object": "chat.completion.chunk",
+        "created": 1795705547,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " hood"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      8.47835235399998,
+      {
+        "id": "chatcmpl-110f6ba9a42e43acaeb18982",
+        "object": "chat.completion.chunk",
+        "created": 1795705547,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "\n"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      8.860545857000034,
+      {
+        "id": "chatcmpl-110f6ba9a42e43acaeb18982",
+        "object": "chat.completion.chunk",
+        "created": 1795705548,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "2"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      8.860652189999996,
+      {
+        "id": "chatcmpl-110f6ba9a42e43acaeb18982",
+        "object": "chat.completion.chunk",
+        "created": 1795705548,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "."
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      9.360692056999937,
+      {
+        "id": "chatcmpl-110f6ba9a42e43acaeb18982",
+        "object": "chat.completion.chunk",
+        "created": 1795705548,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " St"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      9.360796723000021,
+      {
+        "id": "chatcmpl-110f6ba9a42e43acaeb18982",
+        "object": "chat.completion.chunk",
+        "created": 1795705548,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "urdy"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      9.74661688499998,
+      {
+        "id": "chatcmpl-110f6ba9a42e43acaeb18982",
+        "object": "chat.completion.chunk",
+        "created": 1795705549,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " waterproof"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      10.16992930899994,
+      {
+        "id": "chatcmpl-110f6ba9a42e43acaeb18982",
+        "object": "chat.completion.chunk",
+        "created": 1795705549,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " hiking"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      10.170045183999946,
+      {
+        "id": "chatcmpl-110f6ba9a42e43acaeb18982",
+        "object": "chat.completion.chunk",
+        "created": 1795705549,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " boots"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      10.60141846900001,
+      {
+        "id": "chatcmpl-110f6ba9a42e43acaeb18982",
+        "object": "chat.completion.chunk",
+        "created": 1795705549,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "\n"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      10.601501177000046,
+      {
+        "id": "chatcmpl-110f6ba9a42e43acaeb18982",
+        "object": "chat.completion.chunk",
+        "created": 1795705549,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "3"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      10.998369316000094,
+      {
+        "id": "chatcmpl-110f6ba9a42e43acaeb18982",
+        "object": "chat.completion.chunk",
+        "created": 1795705550,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "."
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      11.34146472100008,
+      {
+        "id": "chatcmpl-110f6ba9a42e43acaeb18982",
+        "object": "chat.completion.chunk",
+        "created": 1795705550,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " Dry"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      11.671006108999904,
+      {
+        "id": "chatcmpl-110f6ba9a42e43acaeb18982",
+        "object": "chat.completion.chunk",
+        "created": 1795705550,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " spare"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      11.671172484000067,
+      {
+        "id": "chatcmpl-110f6ba9a42e43acaeb18982",
+        "object": "chat.completion.chunk",
+        "created": 1795705550,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": " socks"
+            },
+            "finish_reason": null
+          }
+        ]
+      }
+    ],
+    [
+      11.671187734,
+      {
+        "id": "chatcmpl-110f6ba9a42e43acaeb18982",
+        "object": "chat.completion.chunk",
+        "created": 1795705550,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [
+          {
+            "index": 0,
+            "delta": {},
+            "finish_reason": "stop"
+          }
+        ]
+      }
+    ],
+    [
+      11.671201816999996,
+      {
+        "id": "chatcmpl-110f6ba9a42e43acaeb18982",
+        "object": "chat.completion.chunk",
+        "created": 1795705550,
+        "model": "qwen3.8-flash-next-chat",
+        "choices": [],
+        "usage": {
+          "prompt_tokens": 30,
+          "completion_tokens": 20,
+          "total_tokens": 50,
+          "prompt_tokens_details": {
+            "cached_tokens": 0,
+            "cache_write_tokens": 30
+          }
+        }
+      }
+    ]
+  ],
+  "name": "first_request",
+  "mode": "ssd-mtp",
+  "request": {
+    "model": "qwen3.8-flash-next-chat",
+    "temperature": 0,
+    "seed": 4931,
+    "stream": true,
+    "stream_options": {
+      "include_usage": true
+    },
+    "messages": [
+      {
+        "role": "user",
+        "content": "List three items to pack for a rainy day hike. Keep each item under six words."
+      }
+    ],
+    "max_tokens": 48
+  },
+  "log_offset": 814,
+  "before": {
+    "internal_read_B": 573985632256,
+    "internal_write_B": 525479936,
+    "rchar": 6790013199,
+    "wchar": 825,
+    "syscr": 2134,
+    "syscw": 19,
+    "read_bytes": 6382747648,
+    "write_bytes": 16384,
+    "cancelled_write_bytes": 0,
+    "VmHWM_kB": 56384,
+    "VmRSS_kB": 56384,
+    "VmSwap_kB": 0
+  },
+  "after": {
+    "internal_read_B": 585507958784,
+    "internal_write_B": 538742784,
+    "rchar": 18458003735,
+    "wchar": 26016,
+    "syscr": 27364,
+    "syscw": 40,
+    "read_bytes": 17905074176,
+    "write_bytes": 491520,
+    "cancelled_write_bytes": 0,
+    "VmHWM_kB": 73600,
+    "VmRSS_kB": 73600,
+    "VmSwap_kB": 0
+  }
+}

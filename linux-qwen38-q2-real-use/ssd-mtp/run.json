@@ -1,0 +1,27 @@
+{
+  "mode": "ssd-mtp",
+  "argv": [
+    "/home/dante/Projects/ds4/ds4-server",
+    "-m",
+    "/home/dante/Projects/ds4/gguf/Qwen3.8-Flash-Next-Q2.gguf",
+    "--backend",
+    "vulkan",
+    "--ctx",
+    "8192",
+    "--prefill-chunk",
+    "1024",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "44057",
+    "--ssd-streaming",
+    "--mtp",
+    "--mtp-timing"
+  ],
+  "utc_start": "2026-11-26T15:05:37.678608+00:00",
+  "icd": "/home/dante/Projects/aurora/mesa/build/src/asahi/vulkan/asahi_devenv_icd.aarch64.json",
+  "ready_s": 1.5755876029999172,
+  "startup_internal_read_B": 6382747648,
+  "exit_code": 0,
+  "utc_end": "2026-11-26T15:12:03.306821+00:00"
+}

@@ -1,0 +1,39 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Rank-two update U(Vx) on each selected expert, before router weighting.
+// One workgroup owns all 2048 output channels of a token/slot pair.
+layout(local_size_x = 128) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V { vec4 v[]; };
+layout(push_constant) uniform PC {
+    uint64_t x, y, selected, slots, factors;
+    uint stride;
+} pc;
+shared vec2 sums[4];
+void main() {
+    uint t = gl_WorkGroupID.y, s = gl_WorkGroupID.x;
+    uint e = I(pc.selected).v[t * 8u + s];
+    if (e >= 256u) return;
+    uint hot = I(pc.slots).v[e];
+    if (hot == 0u) return;
+    uint base = (hot - 1u) * 2048u;
+    uint tid = gl_LocalInvocationID.x;
+    V f = V(pc.factors);
+    vec2 acc = vec2(0);
+    for (uint j = tid; j < 512u; j += 128u) {
+        vec4 a = V(pc.x).v[t * 512u + j];
+        acc += vec2(dot(a, f.v[base + j]), dot(a, f.v[base + 512u + j]));
+    }
+    acc = subgroupAdd(acc);
+    if (subgroupElect()) sums[gl_SubgroupID] = acc;
+    barrier();
+    vec2 coeff = (sums[0] + sums[1]) + (sums[2] + sums[3]);
+    for (uint j = tid; j < 512u; j += 128u) {
+        uint dst = (t * pc.stride + s) * 512u + j;
+        V(pc.y).v[dst] += coeff.x * f.v[base + 1024u + j] + coeff.y * f.v[base + 1536u + j];
+    }
+}
