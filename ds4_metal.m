@@ -34412,6 +34412,7 @@ static int ds4_gpu_stream_v41_pairs(
         .up_row_stride = stride, .mid_row_stride = stride,
         .weight_stride = sizeof(float), .clamp_value = clamp,
     };
+    uint32_t launches = 0;
     uint32_t remaining = 0x3fu;
     while (remaining) {
         pthread_mutex_lock(&g_stream_expert_pread_pool_mutex);
@@ -34447,8 +34448,13 @@ static int ds4_gpu_stream_v41_pairs(
                     down_smem, 2, 0, prefix)) return 0;
             *down_prefix = prefix;
         }
+        launches++;
         remaining &= ~ready;
         if (reading && !ds4_gpu_flush_commands()) return 0;
+    }
+    if (getenv("DS4_METAL_STREAMING_EXPERT_SPLIT_PROFILE")) {
+        fprintf(stderr, "ds4: Metal V4.1 streaming pairs layer=%u resident=0x%02x "
+                "launches=%u down_prefix=%u\n", p->layer, resident, launches, *down_prefix);
     }
     return 1;
 }

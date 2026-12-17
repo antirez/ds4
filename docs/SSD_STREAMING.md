@@ -122,6 +122,10 @@ lane's running sum and resume there once the remaining weights are ready.
 For comparisons, set `DS4_METAL_V41_SSD_LOOKAHEAD=0` to disable prediction
 or `DS4_METAL_V41_SSD_LOOKAHEAD=1` to force it during streamed decode.
 `DS4_METAL_DISABLE_V41_STREAM_PAIRS=1` disables the progressive dispatch.
+`DS4_METAL_STREAMING_EXPERT_SPLIT_PROFILE=1` shows how many groups we
+submitted per layer and how many leading slots ran the output projection
+early. Use `make test-v41-ssd-pairs V41_GGUF=path/to/model.gguf` to compare
+all the logits with and without progressive dispatch.
 `DS4_METAL_DISABLE_V41_DIRECT_PREFILL=1` uses the older memory-mapped
 layer reads. Unset the variables to restore the defaults.
 
