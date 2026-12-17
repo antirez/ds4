@@ -41306,6 +41306,7 @@ typedef struct {
     uint32_t ctx, pos, prefill_cap, carry_cap;
 #ifdef __APPLE__
     ds4_gpu_tensor *forecast_ids;
+    ds4_gpu_tensor *forecast_rows;
     uint64_t forecast_last_read, forecast_read_avg;
     uint32_t forecast_pos;
     bool forecast_enabled;
@@ -41375,6 +41376,7 @@ static void ds41_graph_free(ds41_gpu_graph *g) {
     if (!g) return;
 #ifdef __APPLE__
     ds4_gpu_tensor_free(g->forecast_ids);
+    ds4_gpu_tensor_free(g->forecast_rows);
 #endif
     ds41_dspark_free(g->dspark);
     ds4_engram_reader_free(g->engram_reader);
@@ -43418,7 +43420,7 @@ static bool ds41_graph_layer(ds41_gpu_graph *g, const ds4_model *m,
                 .down_offset = next->ffn_down_exps->abs_offset,
                 .gate_expert_bytes = gate_row * DS4_N_FF_EXP, .down_expert_bytes = down_row * DS4_N_EMBD,
             };
-            ds4_gpu_dsv41_hint_experts(&table, g->forecast_ids, ready);
+            ds4_gpu_dsv41_hint_experts(&table, g->forecast_ids, ready, DS4_V41_LOOKAHEAD_EXPERTS);
         }
     }
 #endif
@@ -43757,7 +43759,10 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model 
 static bool ds41_prefill_seed(ds41_gpu_graph *g, const ds4_model *m,
                              const ds4_layer_weights *l, uint32_t il, uint32_t count) {
 #if defined(__APPLE__) && !defined(DS4_NO_GPU)
-    if (!g->streaming || getenv("DS4_METAL_DISABLE_STREAMING_PREFILL_CACHE_SEED")) return true;
+    /* Seeding evicts what decoding routed to (46% more expert reads on
+     * 10k-token contexts), so it is opt-in. */
+    if (!g->streaming || getenv("DS4_METAL_DISABLE_STREAMING_PREFILL_CACHE_SEED") ||
+        !getenv("DS4_METAL_ENABLE_STREAMING_PREFILL_CACHE_SEED")) return true;
     uint32_t target = ds4_gpu_stream_expert_cache_configured_count() / DS4_N_LAYER;
     if (target > DS4_N_EXPERT) target = DS4_N_EXPERT;
     if (!target) return true;
@@ -44544,6 +44549,41 @@ static uint32_t ds41_short_prefill_count(const ds41_gpu_graph *g, const ds4_weig
     return remaining < DS4_TP_BATCH_MAX_ROWS ? remaining : DS4_TP_BATCH_MAX_ROWS;
 }
 
+#ifdef __APPLE__
+/* Verification rows wait on the SSD for every routed expert the cache lacks.
+ * Route the next layer from this layer's collapsed FFN input, as the scalar
+ * forecast does, so those reads can start one layer early. The forecast only
+ * advises the reads: it is right about 45% of the time, and loading its
+ * experts into the cache evicted live entries. */
+static bool ds41_batch_forecast(ds41_gpu_graph *g, const ds4_model *m,
+                                const ds4_layer_weights *next, uint32_t rows) {
+    ds41_prefill_row *b = &g->batch;
+    if (next->ffn_gate_inp->type != DS4_TENSOR_F32) return true;
+    if (!g->forecast_rows)
+        g->forecast_rows = ds4_gpu_tensor_alloc_managed(
+            (uint64_t)DS4_TP_BATCH_MAX_ROWS * DS4_N_EXPERT_USED * sizeof(int32_t));
+
+    if (!g->forecast_rows) return true;
+    /* The routed output and router scratch are rewritten by this layer's MoE. */
+    return ds41_norm_batch(b->routed, b->x, m, next->ffn_norm, rows) &&
+        ds4_gpu_dsv41_matmul_f32_rows(b->route_logits, m->map, m->size, next->ffn_gate_inp->abs_offset,
+            DS4_N_EMBD, DS4_N_EXPERT, b->routed, rows) &&
+        ds4_gpu_dsv41_router_rows(g->forecast_rows, b->route_weights, b->route_probs, b->route_logits,
+            m->map, m->size, next->ffn_exp_probs_b->abs_offset, DS4_N_EXPERT, DS4_N_EXPERT_USED,
+            DS4_EXPERT_WEIGHT_SCALE, rows);
+}
+
+/* Called once this layer's selected-id readback has drained the forecast. */
+static void ds41_batch_forecast_hint(ds41_gpu_graph *g, const ds4_model *m,
+                                     const ds4_layer_weights *next, uint32_t il, uint32_t rows) {
+    if (!g->forecast_rows) return;
+    const ds4_gpu_stream_expert_table table = graph_stream_expert_table_make(m, next, il,
+        routed_expert_row_bytes(next->ffn_gate_exps) * DS4_N_FF_EXP,
+        routed_expert_row_bytes(next->ffn_down_exps) * DS4_N_EMBD);
+    ds4_gpu_dsv41_hint_experts(&table, g->forecast_rows, 0, rows * DS4_N_EXPERT_USED);
+}
+#endif
+
 static DS4_MAYBE_UNUSED bool ds41_graph_step_batch(ds41_gpu_graph *const *graphs, const int *tokens, int count,
                                    uint32_t prefill_rows,
                                    const ds4_model *model, const ds4_weights *weights) {
@@ -44698,7 +44738,14 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step_batch(ds41_gpu_graph *const *graphs
                     l->attn_output_b->abs_offset, g->batch.heads, rows);
         if (ok && !expanded) ok = ds41_sum_partial_batch(g, active.block, il, DS4_TP_GATE_ATTN, rows) &&
             ds4_gpu_dsv41_quantize(active.block, DS4_N_EMBD, rows, DS4_V41_BF16);
-        if (ok) ok = ds41_after_attention_batch(&active, model, l, rows, expanded) &&
+        if (ok) ok = ds41_after_attention_batch(&active, model, l, rows, expanded);
+#ifdef __APPLE__
+        const bool forecast = ok && !expanded && il + 1u < DS4_N_LAYER && g->streaming &&
+            !prefill_only && g->tp_world == 1 && !g->image_count && !g->quality && !g->imatrix &&
+            rows <= DS4_TP_BATCH_MAX_ROWS;
+        if (forecast) ok = ds41_batch_forecast(g, model, l + 1, rows);
+#endif
+        if (ok) ok =
             ds41_moe_batch(g, model, l, il, rows, shared_owner, !expanded) &&
             (expanded ? ds41_moe_expand_batch(&active, model, l, rows) :
              ((shared_owner ? ds4_gpu_tensor_copy(active.block, 0, active.routed, 0,
@@ -44708,6 +44755,9 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step_batch(ds41_gpu_graph *const *graphs
               ds4_gpu_hc_expand_split_tensor(active.residual, active.block, active.after_attn,
                   active.ffn_split, DS4_N_EMBD, DS4_N_HC) &&
               ds4_gpu_dsv41_quantize(active.residual, DS4_N_EMBD * DS4_N_HC, rows, DS4_V41_BF16)));
+#ifdef __APPLE__
+        if (ok && forecast) ds41_batch_forecast_hint(g, model, l + 1, il + 1u, rows);
+#endif
         /* Each Engram table owns its row buffer. Only the TP gates need the layer-13 drain. */
         if (ok && il == 13 && g->tp_world == 2) ok = ds4_gpu_end_commands() && ds4_gpu_begin_commands();
         else if (ok && batch_queue && il + 1u < DS4_N_LAYER && flush_layers &&

@@ -147,11 +147,16 @@ static bool ds41_dspark_capture(ds41_dspark *d, uint32_t layer, uint32_t pos,
 
 static bool ds41_dspark_matmul_batch(ds4_gpu_tensor *out, const ds4_model *m,
         const ds4_tensor *weight, const ds4_gpu_tensor *in, uint32_t count, bool round) {
-#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+#if !defined(DS4_ROCM_BUILD)
     /* Draft rows share a GEMM. Target verification retains its scalar-reduction
-     * kernels; proposal arithmetic need not reproduce their reduction order. */
+     * kernels; proposal arithmetic need not reproduce their reduction order.
+     * On Metal this saves about 2 ms of the 11 ms drafter pass (M5 Max). */
+#ifdef __APPLE__
+    if (count > 1 && (weight->type == DS4_TENSOR_F16 || weight->type == DS4_TENSOR_F32))
+#else
     if (count > 1 && weight->type == DS4_TENSOR_F16 &&
         !getenv("DS4_DISABLE_V41_DRAFT_GEMM"))
+#endif
         return metal_graph_matmul_plain_tensor(out, m, weight, weight->dim[0],
             weight->dim[1], in, count) && (!round ||
             ds4_gpu_dsv41_quantize(out, (uint32_t)weight->dim[1], count, DS4_V41_BF16));

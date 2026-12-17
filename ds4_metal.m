@@ -17022,18 +17022,22 @@ static int ds4_gpu_stream_expert_pending_load_matches(
 }
 
 void ds4_gpu_dsv41_hint_experts(const ds4_gpu_stream_expert_table *table,
-                                 ds4_gpu_tensor *selected, uint64_t ready) {
+                                 ds4_gpu_tensor *selected, uint64_t ready, uint32_t count) {
+    enum { MAX_HINTS = 48 }; /* eight rows of six */
     if (!ds4_gpu_stream_expert_readahead_enabled() || !g_selected_readback_event ||
-        g_selected_readback_event.signaledValue < ready || !table ||
+        g_selected_readback_event.signaledValue < ready || !table || count > MAX_HINTS ||
         table->model_map != g_model_map_ptr || table->model_size != g_model_map_size ||
         table->layer >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER ||
         table->n_total_expert > DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT) return;
     const int32_t *ids = ds4_gpu_tensor_contents(selected);
     if (!ids) return;
-    struct { uint32_t count, id[DS4_V41_LOOKAHEAD_EXPERTS]; } cold = {0};
-    for (uint32_t i = 0; i < DS4_V41_LOOKAHEAD_EXPERTS; i++) {
+    struct { uint32_t count, id[MAX_HINTS]; } cold = {0};
+    for (uint32_t i = 0; i < count; i++) {
         const uint32_t e = (uint32_t)ids[i];
         if (e >= table->n_total_expert) continue;
+        uint32_t seen = 0;
+        while (seen < cold.count && cold.id[seen] != e) seen++;
+        if (seen < cold.count) continue; /* rows repeat experts */
         const uint64_t gate = table->gate_offset + e * table->gate_expert_bytes;
         const uint64_t up = table->up_offset + e * table->gate_expert_bytes;
         const uint64_t down = table->down_offset + e * table->down_expert_bytes;
@@ -46417,15 +46421,11 @@ int ds4_gpu_routed_moe_batch_tensor(
         }
         if (use_cached_batch) {
             if (!owned) {
-                if (ds4_gpu_end_commands() == 0) {
+                /* The next layer's selected-id readback waits for every
+                 * pending buffer before the cache is touched again, so the
+                 * routed work can run while the host encodes what follows. */
+                if (ds4_gpu_flush_commands() == 0) {
                     ds4_gpu_stream_expert_cache_clear_layer(layer_index);
-                    return 0;
-                }
-                if (ds4_gpu_begin_commands() == 0) {
-                    fprintf(stderr,
-                            "ds4: Metal streaming prefill batch selected addr layer=%u "
-                            "failed to reopen command batch after execution\n",
-                            layer_index);
                     return 0;
                 }
             }
