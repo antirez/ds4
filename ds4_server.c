@@ -3821,6 +3821,17 @@ static void append_mistral5_tools(buf *out, const char *schemas) {
     if (!first) buf_puts(out, "][/AVAILABLE_TOOLS]");
 }
 
+static void append_mistral5_assistant(buf *out, const char *content,
+                                      const char *reasoning, const tool_calls *calls) {
+    if (reasoning && reasoning[0]) {
+        buf_puts(out, "[THINK]");
+        buf_puts(out, reasoning);
+        buf_puts(out, "[/THINK]");
+    }
+    if (content) buf_puts(out, content);
+    append_tool_calls_text_for_syntax(out, SERVER_MODEL_SYNTAX_MISTRAL5, calls, NULL);
+}
+
 static char *render_mistral5_chat_prompt_text(const chat_msgs *msgs, int start,
                                               const char *tool_schemas,
                                               ds4_think_mode think_mode, bool live_tail,
@@ -3863,13 +3874,7 @@ static char *render_mistral5_chat_prompt_text(const chat_msgs *msgs, int start,
             if (m->content) buf_puts(&out, m->content);
             buf_puts(&out, "[/TOOL_RESULTS]");
         } else if (!strcmp(m->role, "assistant")) {
-            if (m->reasoning && m->reasoning[0]) {
-                buf_puts(&out, "[THINK]");
-                buf_puts(&out, m->reasoning);
-                buf_puts(&out, "[/THINK]");
-            }
-            if (m->content) buf_puts(&out, m->content);
-            append_tool_calls_text_for_syntax(&out, SERVER_MODEL_SYNTAX_MISTRAL5, &m->calls, NULL);
+            append_mistral5_assistant(&out, m->content, m->reasoning, &m->calls);
             buf_puts(&out, "</s>");
         }
     }
@@ -10336,6 +10341,7 @@ typedef struct {
     /* Keep exact disk replay for clients that preserve reasoning. Switch to
      * the visible key once a request actually continues without reasoning. */
     bool token_text_disk_key;
+    bool mistral5_tool_turn;
 } visible_live_state;
 
 struct server_slot {
@@ -10802,6 +10808,7 @@ static void visible_live_clear_locked(visible_live_state *st) {
     st->live_tokens = 0;
     st->valid = false;
     st->token_text_disk_key = false;
+    st->mistral5_tool_turn = false;
 }
 
 static void visible_live_free(visible_live_state *st) {
@@ -10818,7 +10825,8 @@ static void thinking_live_clear(server *s, server_slot *slot) {
 }
 
 static void thinking_live_remember(server *s, server_slot *slot,
-                                   const char *visible_text, const request *req) {
+                                   const char *visible_text, const request *req,
+                                   bool mistral5_tool_turn) {
     if (!s || !slot || !visible_text || !visible_text[0]) return;
     visible_image_key images;
     char *key = visible_prompt_key(req, visible_text, &images);
@@ -10829,6 +10837,8 @@ static void thinking_live_remember(server *s, server_slot *slot,
     slot->thinking_live.images = images;
     slot->thinking_live.live_tokens = ds4_session_pos(slot->session);
     slot->thinking_live.valid = key != NULL;
+    slot->thinking_live.mistral5_tool_turn = mistral5_tool_turn;
+    slot->thinking_live.token_text_disk_key = mistral5_tool_turn;
     pthread_mutex_unlock(&s->tool_mu);
 }
 
@@ -12035,6 +12045,13 @@ static slot_reuse slot_probe_reuse_locked(server *s, server_slot *slot,
                       byte_prefix_match(vkey, vlen,
                           slot->thinking_live.visible_text,
                           slot->thinking_live.visible_len);
+            /* Nano stops before EOS. The next suffix must supply it and
+             * begin a tool result, never extend the previous call list. */
+            if (ok && slot->thinking_live.mistral5_tool_turn) {
+                const char boundary[] = "</s>[TOOL_RESULTS]";
+                ok = req->api == API_OPENAI && req->model_syntax == SERVER_MODEL_SYNTAX_MISTRAL5 &&
+                     !strncmp(ptext + slot->thinking_live.visible_len, boundary, sizeof(boundary) - 1);
+            }
             if (ok) {
                 pr.kind = REUSE_THINKING_VISIBLE;
                 pr.reuse_tokens = live_pos;
@@ -13260,7 +13277,7 @@ static void remember_thinking_checkpoint(server *s, server_slot *slot,
     char *visible = build_thinking_visible_text(&j->req, content);
     if (!visible) return;
 
-    thinking_live_remember(s, slot, visible, &j->req);
+    thinking_live_remember(s, slot, visible, &j->req, false);
     pthread_mutex_lock(&s->tool_mu);
     slot->thinking_live.token_text_disk_key =
         j->req.prompt_preserves_reasoning && !visible_continuation;
@@ -13299,16 +13316,35 @@ static char *build_qwen_tool_turn_visible_text(const request *r,
     return buf_take(&visible);
 }
 
-static bool remember_qwen_tool_turn_visible_checkpoint(server *s, server_slot *slot,
-                                                       job *j, const char *ctx,
-                                                       const char *finish,
-                                                       bool inside_thinking,
-                                                       const char *content,
-                                                       const tool_calls *calls) {
-    char *visible = build_qwen_tool_turn_visible_text(&j->req, finish,
-                                                     inside_thinking, content, calls);
+static bool remember_tool_turn_visible_checkpoint(server *s, server_slot *slot,
+                                                  job *j, const char *ctx,
+                                                  const char *finish, bool inside_thinking,
+                                                  const char *content, const char *reasoning,
+                                                  const tool_calls *calls) {
+    const request *r = &j->req;
+    if (r->model_syntax == SERVER_MODEL_SYNTAX_MISTRAL5) {
+        if (r->api != API_OPENAI || r->kind != REQ_CHAT || !r->prompt_text ||
+            !finish || strcmp(finish, "stop") || inside_thinking ||
+            !calls || !calls->len || !calls->raw_tool_text || !calls->raw_tool_text[0]) return false;
+
+        /* Match the replayed transcript while retaining the sampled tokens.
+         * The prompt already opened the reasoning block when enabled. */
+        size_t len = strlen(r->prompt_text);
+        if (ds4_think_mode_enabled(r->think_mode)) {
+            const size_t tag = strlen("[THINK]");
+            if (len < tag || strcmp(r->prompt_text + len - tag, "[THINK]")) return false;
+            len -= tag;
+        }
+        buf visible = {0};
+        buf_append(&visible, r->prompt_text, len);
+        append_mistral5_assistant(&visible, content, reasoning, calls);
+        thinking_live_remember(s, slot, visible.ptr, r, true);
+        buf_free(&visible);
+        return true;
+    }
+    char *visible = build_qwen_tool_turn_visible_text(r, finish, inside_thinking, content, calls);
     if (!visible) return false;
-    thinking_live_remember(s, slot, visible, &j->req);
+    thinking_live_remember(s, slot, visible, r, false);
     server_log(DS4_LOG_KVCACHE,
                "ds4-server: qwen tool-turn visible checkpoint remembered ctx=%s live=%d visible=%zu",
                ctx, ds4_session_pos(slot->session),
@@ -14943,9 +14979,9 @@ decode_again:
                                      parsed_reasoning, &parsed_calls);
         thinking_live_clear(s, slot);
     } else if (parsed_calls.len) {
-        if (!remember_qwen_tool_turn_visible_checkpoint(
+        if (!remember_tool_turn_visible_checkpoint(
                 s, slot, j, ctx_span, finish, thinking.inside,
-                parsed_content ? parsed_content : "",
+                parsed_content ? parsed_content : "", parsed_reasoning,
                 &parsed_calls))
         {
             thinking_live_clear(s, slot);
@@ -19000,6 +19036,80 @@ static void test_mistral5_tool_history(void) {
     free(assistant.content);
     free(assistant.reasoning);
     tool_calls_free(&assistant.calls);
+}
+
+static void test_mistral5_tool_visible_checkpoint(bool with_image) {
+    server s = {0};
+    pthread_mutex_init(&s.tool_mu, NULL);
+    int tokens[] = {1, 2, 3, 4, 5};
+    server_slot slot = {.session = ds4_session_new_test_checkpoint(tokens, 5)};
+    ds4_vision_span image = {.token_start = 1,
+        .embedding = {.token_count = 1, .fingerprint = {7}}};
+    if (with_image) ds4_session_set_test_images(slot.session, &image, 1);
+    char markers[2][SERVER_IMAGE_MARKER_BYTES] = {"<old>", "<new>"};
+    job j = {0};
+    request *r = &j.req;
+    r->kind = REQ_CHAT;
+    r->api = API_OPENAI;
+    r->model_syntax = SERVER_MODEL_SYNTAX_MISTRAL5;
+    r->think_mode = DS4_THINK_HIGH;
+    r->has_tools = true;
+    r->images = &image;
+    r->image_count = with_image ? 1 : 0;
+    r->image_markers = markers;
+    chat_msg user = {.role = "user", .content = with_image ? "<old>" : "read"};
+    chat_msgs initial = {.v = &user, .len = 1};
+    r->prompt_text = render_mistral5_chat_prompt_text(&initial, 0, NULL, r->think_mode, false, NULL);
+    chat_msg assistant = {.role = "assistant"};
+    TEST_ASSERT(parse_generated_message_ex_for_syntax(r->model_syntax,
+        "plan[/THINK]Checking.\n[TOOL_CALLS]agent_browser[ARGS]{\"action\": \"read\"}",
+        true, &assistant.content, &assistant.reasoning, &assistant.calls));
+    TEST_ASSERT(!remember_tool_turn_visible_checkpoint(&s, &slot, &j, "", "length", false,
+        assistant.content, assistant.reasoning, &assistant.calls));
+    TEST_ASSERT(!remember_tool_turn_visible_checkpoint(&s, &slot, &j, "", "stop", true,
+        assistant.content, assistant.reasoning, &assistant.calls));
+    TEST_ASSERT(remember_tool_turn_visible_checkpoint(&s, &slot, &j, "", "stop", false,
+        assistant.content, assistant.reasoning, &assistant.calls));
+
+    free(r->prompt_text);
+
+    /* The same assistant text can tokenize differently on replay. */
+    chat_msg turns[] = {{.role = "user", .content = with_image ? "<new>" : "read"}, assistant,
+                        {.role = "tool", .content = "ok"}};
+    chat_msgs msgs = {.v = turns, .len = 3};
+    r->prompt_text = render_mistral5_chat_prompt_text(&msgs, 0, NULL, r->think_mode, false, NULL);
+    r->image_markers = markers + 1;
+    int replay[] = {1, 2, 3, 99, 5, 6};
+    r->prompt = (ds4_tokens){.v = replay, .len = 6};
+    slot_reuse hit = slot_probe_reuse_locked(&s, &slot, r);
+    TEST_ASSERT(hit.kind == REUSE_THINKING_VISIBLE && hit.reuse_tokens == 5);
+    TEST_ASSERT(!strcmp(r->prompt_text + hit.suffix_off, "</s>[TOOL_RESULTS]ok[/TOOL_RESULTS][THINK]"));
+    if (with_image) {
+        image.embedding.fingerprint[0]++;
+        TEST_ASSERT(slot_probe_reuse_locked(&s, &slot, r).kind == REUSE_NONE);
+        image.embedding.fingerprint[0]--;
+    }
+    char *args = strstr(r->prompt_text, "[ARGS]");
+    TEST_ASSERT(args != NULL);
+    if (args) {
+        args[6] = '!';
+        TEST_ASSERT(slot_probe_reuse_locked(&s, &slot, r).kind == REUSE_NONE);
+        args[6] = '{';
+    }
+    char *plan = strstr(r->prompt_text, "plan");
+    if (plan) *plan = 'P';
+    TEST_ASSERT(slot_probe_reuse_locked(&s, &slot, r).kind == REUSE_NONE);
+    if (plan) *plan = 'p';
+    char *boundary = strstr(r->prompt_text, "</s>");
+    if (boundary) *boundary = '!';
+    TEST_ASSERT(slot_probe_reuse_locked(&s, &slot, r).kind == REUSE_NONE);
+    free(r->prompt_text);
+    free(assistant.content);
+    free(assistant.reasoning);
+    tool_calls_free(&assistant.calls);
+    visible_live_free(&slot.thinking_live);
+    ds4_session_free_test_checkpoint(slot.session);
+    pthread_mutex_destroy(&s.tool_mu);
 }
 
 static void test_mistral5_tool_boundaries(void) {
@@ -23608,6 +23718,8 @@ static void ds4_server_unit_tests_run(void) {
     test_render_qwen_chat_prompt_text();
     test_mistral5_tool_round_trip();
     test_mistral5_tool_history();
+    test_mistral5_tool_visible_checkpoint(false);
+    test_mistral5_tool_visible_checkpoint(true);
     test_mistral5_tool_boundaries();
     test_mistral5_tool_stream();
     test_render_qwen_tool_round_trip();
