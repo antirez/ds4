@@ -44690,6 +44690,14 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step_batch(ds41_gpu_graph *const *graphs
             active.engram_rows = saved_engram;
             if (ok) ok = ds41_attention_project_batch(g, model, l, rows);
         }
+        /* Commit a row batch stage by stage so the GPU starts on the
+         * projections while the host still encodes attention and its output. */
+#ifdef __APPLE__
+        const bool stage_flush = g->tp_world == 1;
+#else
+        const bool stage_flush = false;
+#endif
+        if (ok && stage_flush) ok = ds4_gpu_flush_commands() != 0;
         /* One session's consecutive rows publish, index and attend as a batch
          * on Metal; the CUDA row batches keep the per-row decode kernels. */
 #ifdef __APPLE__
@@ -44728,6 +44736,7 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step_batch(ds41_gpu_graph *const *graphs
             ok = (batch_attention || ds41_attention(&row, model, l, il, true)) &&
                 (rows_output || ds41_attention_output(&row, model, l, -1, row.block));
         }
+        if (ok && stage_flush) ok = ds4_gpu_flush_commands() != 0;
         if (ok && rows_output)
             ok = g->tp_world == 2 ?
                 ds4_gpu_dsv41_attention_output_tp_batch(active.block, active.low,
@@ -44745,6 +44754,7 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step_batch(ds41_gpu_graph *const *graphs
             rows <= DS4_TP_BATCH_MAX_ROWS;
         if (forecast) ok = ds41_batch_forecast(g, model, l + 1, rows);
 #endif
+        if (ok && stage_flush) ok = ds4_gpu_flush_commands() != 0;
         if (ok) ok =
             ds41_moe_batch(g, model, l, il, rows, shared_owner, !expanded) &&
             (expanded ? ds41_moe_expand_batch(&active, model, l, rows) :
@@ -63707,9 +63717,16 @@ static bool ds4_session_dspark_seed_batch_short_fallback(const ds4_session *s) {
 #endif
 }
 
+static bool ds4_session_is_ds41(const ds4_session *s);
 static bool ds4_dspark_scheduler_enabled(const ds4_session *s) {
     const char *env = getenv("DS4_DSPARK_SCHEDULER");
     if (env && env[0]) return strcmp(env, "0") != 0;
+#if defined(__APPLE__) && defined(DS4_HAS_DEEPSEEK41_GPU)
+    /* A streamed V4.1 pass pays a roughly fixed wait whether it verifies one
+     * row or six, so a pass without drafts is the expensive kind: keep
+     * drafting after short accepts. DS4_DSPARK_SCHEDULER=1 restores the pause. */
+    if (s && s->engine && s->engine->ssd_streaming && ds4_session_is_ds41(s)) return false;
+#endif
     (void)s;
     return true;
 }

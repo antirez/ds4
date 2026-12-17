@@ -57,6 +57,15 @@ static id<MTLCommandQueue> g_queue;
 static id<MTLLibrary> g_library;
 static id<MTLCommandBuffer> g_batch_cb;
 static id<MTLComputeCommandEncoder> g_batch_enc;
+/* Consecutive tensor copies in a batch share one blit encoder. DSpark saves
+ * and restores a few hundred small ranges per verify cycle; each used to end
+ * the compute encoder and open its own blit pass. */
+static id<MTLBlitCommandEncoder> g_batch_blit;
+static void ds4_gpu_close_batch_blit(void) {
+    if (!g_batch_blit) return;
+    [g_batch_blit endEncoding];
+    g_batch_blit = nil;
+}
 static BOOL g_batch_encoder_concurrent;
 static BOOL g_batch_has_work;
 
@@ -773,6 +782,14 @@ static int g_model_buffer_cache_over_limit;
 static uint64_t g_stream_expert_cache_bytes;
 static uint64_t g_stream_expert_cache_expert_bytes;
 static uint32_t g_stream_expert_cache_entry_count;
+/* Exclusive bounds of the layers and experts that ever held an entry: victim
+ * scans stop there instead of walking the whole 80x512 table. */
+static uint32_t g_stream_expert_cache_scan_layers;
+static uint32_t g_stream_expert_cache_scan_experts;
+static void ds4_gpu_stream_expert_cache_note_valid(uint32_t layer, uint32_t expert) {
+    if (layer >= g_stream_expert_cache_scan_layers) g_stream_expert_cache_scan_layers = layer + 1u;
+    if (expert >= g_stream_expert_cache_scan_experts) g_stream_expert_cache_scan_experts = expert + 1u;
+}
 static uint32_t g_stream_expert_cache_budget_override;
 static uint64_t g_stream_expert_cache_hits;
 static uint64_t g_stream_expert_cache_misses;
@@ -1355,6 +1372,7 @@ static id<MTLCommandBuffer> ds4_gpu_command_buffer(int *owned) {
 
 static id<MTLComputeCommandEncoder> ds4_gpu_compute_encoder(id<MTLCommandBuffer> cb) {
     if (g_batch_cb && cb == g_batch_cb) {
+        ds4_gpu_close_batch_blit();
         g_batch_has_work = YES;
         if (g_timeline_enabled && g_timeline_batch) {
             /* Diagnostic: one timestamped pass per dispatch group. A
@@ -1387,6 +1405,7 @@ static void ds4_gpu_end_compute_encoder(id<MTLCommandBuffer> cb, id<MTLComputeCo
 }
 
 static void ds4_gpu_close_batch_encoder(void) {
+    ds4_gpu_close_batch_blit();
     if (!g_batch_enc) return;
     [g_batch_enc endEncoding];
     g_batch_enc = nil;
@@ -9583,16 +9602,22 @@ int ds4_gpu_tensor_copy(ds4_gpu_tensor *dst, uint64_t dst_offset,
     /* C inference callers have no surrounding autorelease pool. In particular,
      * validation-layer blit bookkeeping otherwise accumulates across tokens. */
     @autoreleasepool {
-        ds4_gpu_close_batch_encoder();
+        /* The timeline profiler attaches one sample pair per blit pass. */
+        const int shared = !g_timeline_enabled;
+        id<MTLBlitCommandEncoder> blit = shared ? g_batch_blit : nil;
+        if (!blit) {
+            ds4_gpu_close_batch_encoder();
+            blit = ds4_gpu_blit_encoder(g_batch_cb, "tensor_copy", 1u);
+            if (!blit) return 0;
+            if (shared) g_batch_blit = blit;
+        }
         g_batch_has_work = YES;
-        id<MTLBlitCommandEncoder> blit = ds4_gpu_blit_encoder(g_batch_cb, "tensor_copy", 1u);
-        if (!blit) return 0;
         [blit copyFromBuffer:s.buffer
                 sourceOffset:(NSUInteger)(s.offset + src_offset)
                     toBuffer:d.buffer
            destinationOffset:(NSUInteger)(d.offset + dst_offset)
                         size:(NSUInteger)bytes];
-        [blit endEncoding];
+        if (!shared) [blit endEncoding];
     }
     return 1;
 }
@@ -15329,6 +15354,7 @@ static int ds4_gpu_stream_full_expert_addr_table_prepare(
         entry->up_inner = (NSUInteger)up_inner;
         entry->down_inner = (NSUInteger)down_inner;
         entry->valid = 1;
+        ds4_gpu_stream_expert_cache_note_valid(layer, n_total_expert ? n_total_expert - 1u : 0);
 
         if (!ds4_gpu_stream_expert_cache_ensure_addr_buffers(layer)) {
             ds4_gpu_stream_full_expert_addr_clear_layer(layer);
@@ -15839,10 +15865,10 @@ retry:
     const double scan_t0 = timing ? ds4_gpu_now_ms() : 0.0;
     uint64_t scan_entries = 0;
     for (uint32_t layer = 0;
-         layer < DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER;
+         layer < g_stream_expert_cache_scan_layers;
          layer++) {
         for (uint32_t expert = 0;
-             expert < DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT;
+             expert < g_stream_expert_cache_scan_experts;
              expert++) {
             scan_entries++;
             ds4_gpu_stream_expert_cache_entry *e =
@@ -15963,8 +15989,8 @@ static int ds4_gpu_stream_expert_cache_plan_reuse(
     const int timing = ds4_gpu_stream_expert_timing_summary_enabled();
     const double t0 = timing ? ds4_gpu_now_ms() : 0.0;
     int inflight = 0;
-    for (uint32_t layer = 0; layer < DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER; layer++) {
-        for (uint32_t expert = 0; expert < DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT; expert++) {
+    for (uint32_t layer = 0; layer < g_stream_expert_cache_scan_layers; layer++) {
+        for (uint32_t expert = 0; expert < g_stream_expert_cache_scan_experts; expert++) {
             const ds4_gpu_stream_expert_cache_entry *e = &g_stream_expert_cache[layer][expert];
             if (!ds4_gpu_stream_expert_cache_entry_reusable(e, gate_expert_bytes, down_expert_bytes)) continue;
             if (ds4_gpu_stream_expert_cache_entry_inflight(e)) { inflight = 1; continue; }
@@ -16073,10 +16099,10 @@ retry:
     }
 
     for (uint32_t layer = 0;
-         layer < DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER;
+         layer < g_stream_expert_cache_scan_layers;
          layer++) {
         for (uint32_t expert = 0;
-             expert < DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT;
+             expert < g_stream_expert_cache_scan_experts;
              expert++) {
             scan_entries++;
             ds4_gpu_stream_expert_cache_entry *e =
@@ -16689,6 +16715,7 @@ ds4_gpu_stream_expert_cache_install_loaded(
         e->slab_slot = 0;
     }
     e->valid = 1;
+    ds4_gpu_stream_expert_cache_note_valid(layer, expert);
     g_stream_expert_cache_layer_count[layer]++;
     if (g_stream_expert_cache_entry_count < UINT32_MAX) {
         g_stream_expert_cache_entry_count++;

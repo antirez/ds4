@@ -16,6 +16,7 @@ struct ds41_dspark {
     ds4_gpu_tensor *mean_weights, *mean, *input, *projected, *main_x, *main_kv;
     ds4_gpu_tensor *logits, *tokens, *markov_embed, *markov_logits, *confidence_input, *confidence;
     float *host_logits, *draft_probs;
+    ds4_gpu_tensor *out_heads, *out_low;
     ds4_gpu_tensor *verify_residual, *verify_pre, *verify_logits, *verify_pool;
     ds4_gpu_tensor *old_raw, *old_features;
     uint32_t old_positions[3][DS41_VERIFY_ROWS];
@@ -59,6 +60,7 @@ static void ds41_dspark_free(ds41_dspark *d) {
             ds4_gpu_tensor_free(g->verify_previous_score[j]);
         }
     }
+    ds4_gpu_tensor_free(d->out_heads); ds4_gpu_tensor_free(d->out_low);
     ds4_gpu_tensor_free(d->verify_residual); ds4_gpu_tensor_free(d->verify_pre);
     ds4_gpu_tensor_free(d->verify_logits); ds4_gpu_tensor_free(d->verify_pool);
     ds4_gpu_tensor_free(d->old_raw); ds4_gpu_tensor_free(d->old_features);
@@ -98,6 +100,8 @@ static DS4_MAYBE_UNUSED ds41_dspark *ds41_dspark_alloc(const ds4_dspark_weights 
     DS41_DRAFT_A(markov_logits, DS4_N_VOCAB)
     DS41_DRAFT_A(confidence_input, DS4_N_EMBD + dw->markov_rank)
     DS41_DRAFT_A(confidence, 1)
+    DS41_DRAFT_A(out_heads, DS41_DRAFT_ROWS * DS4_N_HEAD * DS4_N_HEAD_DIM)
+    DS41_DRAFT_A(out_low, DS41_DRAFT_ROWS * DS4_N_OUT_GROUP * DS4_N_LORA_O)
     DS41_DRAFT_A(verify_residual, (DS41_VERIFY_ROWS + 1u) * DS4_N_HC * DS4_N_EMBD)
     DS41_DRAFT_A(verify_pre, (DS41_VERIFY_ROWS + 1u) * DS4_N_HC)
     DS41_DRAFT_A(verify_logits, (DS41_VERIFY_ROWS + 1u) * DS4_N_VOCAB)
@@ -145,6 +149,16 @@ static bool ds41_dspark_capture(ds41_dspark *d, uint32_t layer, uint32_t pos,
     return ok;
 }
 
+/* The drafter commits stage by stage on Metal, like the verification rows,
+ * so the GPU starts while the host encodes the next stage. */
+static bool ds41_dspark_stage_flush(void) {
+#ifdef __APPLE__
+    return ds4_gpu_flush_commands() != 0;
+#else
+    return true;
+#endif
+}
+
 static bool ds41_dspark_matmul_batch(ds4_gpu_tensor *out, const ds4_model *m,
         const ds4_tensor *weight, const ds4_gpu_tensor *in, uint32_t count, bool round) {
 #if !defined(DS4_ROCM_BUILD)
@@ -181,9 +195,11 @@ static bool ds41_dspark_seed(ds41_dspark *d, const ds4_model *m, uint32_t pos) {
                     d->target[stage], slot * row_bytes, row_bytes)) return false;
         }
     }
+    if (!ds41_dspark_stage_flush()) return false;
     const ds4_dspark_stage_weights *first = &d->weights->stage[0];
     if (!ds41_dspark_matmul_batch(d->projected, m, first->main_proj, d->input, count, true) ||
         !ds41_norm_batch(d->main_x, d->projected, m, first->main_norm, count)) return false;
+    if (!ds41_dspark_stage_flush()) return false;
     const uint64_t kv_bytes = DS4_N_HEAD_DIM * sizeof(float);
     for (unsigned stage = 0; stage < 3; stage++) {
         const ds4_layer_weights *l = &d->weights->stage[stage].block;
@@ -199,14 +215,45 @@ static bool ds41_dspark_seed(ds41_dspark *d, const ds4_model *m, uint32_t pos) {
     }
     d->kv_end = pos;
     d->kv_valid = true;
+    if (!ds41_dspark_stage_flush()) return false;
     return true;
 }
 
-static bool ds41_dspark_attention_output(ds41_prefill_row *b, const ds4_model *m,
+static bool ds41_dspark_attention_output(ds41_dspark *d, ds41_prefill_row *b, const ds4_model *m,
                                           const ds4_layer_weights *l) {
     const uint32_t groups = DS4_N_OUT_GROUP, width = DS4_N_HEAD * DS4_N_HEAD_DIM / groups;
     uint64_t weight_row;
     if (!tensor_nbytes(l->attn_output_a->type, width, &weight_row)) return false;
+#ifdef __APPLE__
+    /* One product per row and group reads each group's weights once per row
+     * (40 dispatches, 2.5 ms of an 8.6 ms draft on an M5 Max). Regroup the
+     * rows so each group is one five-row product. */
+    {
+        const uint64_t in_bytes = (uint64_t)width * 4u, low_bytes = (uint64_t)DS4_N_LORA_O * 4u;
+        bool ok = true;
+        for (uint32_t row = 0; ok && row < DS41_DRAFT_ROWS; row++)
+            for (uint32_t group = 0; ok && group < groups; group++)
+                ok = ds4_gpu_tensor_copy(d->out_heads, ((uint64_t)group * DS41_DRAFT_ROWS + row) * in_bytes,
+                    b->heads, ((uint64_t)row * groups + group) * in_bytes, in_bytes);
+        for (uint32_t group = 0; ok && group < groups; group++) {
+            ds4_tensor slice = *l->attn_output_a;
+            slice.abs_offset += group * DS4_N_LORA_O * weight_row;
+            slice.dim[1] = DS4_N_LORA_O;
+            ds4_gpu_tensor *x = ds4_gpu_tensor_view(d->out_heads,
+                (uint64_t)group * DS41_DRAFT_ROWS * in_bytes, DS41_DRAFT_ROWS * in_bytes);
+            ds4_gpu_tensor *y = ds4_gpu_tensor_view(d->out_low,
+                (uint64_t)group * DS41_DRAFT_ROWS * low_bytes, DS41_DRAFT_ROWS * low_bytes);
+            ok = x && y && ds41_dspark_matmul_batch(y, m, &slice, x, DS41_DRAFT_ROWS, true);
+            ds4_gpu_tensor_free(y); ds4_gpu_tensor_free(x);
+        }
+        for (uint32_t row = 0; ok && row < DS41_DRAFT_ROWS; row++)
+            for (uint32_t group = 0; ok && group < groups; group++)
+                ok = ds4_gpu_tensor_copy(b->low, ((uint64_t)row * groups + group) * low_bytes,
+                    d->out_low, ((uint64_t)group * DS41_DRAFT_ROWS + row) * low_bytes, low_bytes);
+        return ok && ds41_dspark_matmul_batch(b->block, m, l->attn_output_b, b->low, DS41_DRAFT_ROWS, true);
+    }
+#else
+    (void)d;
     for (uint32_t row = 0; row < DS41_DRAFT_ROWS; row++) {
         for (uint32_t group = 0; group < groups; group++) {
             ds4_tensor slice = *l->attn_output_a;
@@ -222,6 +269,7 @@ static bool ds41_dspark_attention_output(ds41_prefill_row *b, const ds4_model *m
         }
     }
     return ds41_dspark_matmul_batch(b->block, m, l->attn_output_b, b->low, DS41_DRAFT_ROWS, true);
+#endif
 }
 
 static bool ds41_dspark_stage(ds41_dspark *d, const ds4_model *m, uint32_t stage, uint32_t pos) {
@@ -243,16 +291,20 @@ static bool ds41_dspark_stage(ds41_dspark *d, const ds4_model *m, uint32_t stage
         !ds4_gpu_dsv41_quantize(b->kv, DS4_N_HEAD_DIM, n, DS4_V41_FP8_E8M0) ||
         !ds4_gpu_tensor_copy(d->window[stage], (uint64_t)past * DS4_N_HEAD_DIM * 4u,
             b->kv, 0, (uint64_t)n * DS4_N_HEAD_DIM * 4u) ||
+        !ds41_dspark_stage_flush() ||
         !ds4_gpu_attention_noncausal_raw_batch_heads_tensor(b->heads, m->map, m->size,
             l->attn_sinks->abs_offset, b->q, d->window[stage], n, past + n,
             DS41_DRAFT_WINDOW + n, 0, DS4_N_HEAD, DS4_N_HEAD_DIM) ||
         !ds4_gpu_dsv41_quantize(b->heads, DS4_N_HEAD * DS4_N_HEAD_DIM, n, DS4_V41_BF16) ||
         !ds4_gpu_dsv41_rope(b->heads, DS4_N_HEAD_DIM, DS4_N_HEAD, n, pos, false, true) ||
-        !ds41_dspark_attention_output(b, m, l) ||
+        !ds41_dspark_stage_flush() ||
+        !ds41_dspark_attention_output(d, b, m, l) ||
+        !ds41_dspark_stage_flush() ||
         !ds41_after_attention_batch(b, m, l, n, false)) {
         fprintf(stderr, "ds4: V4.1 draft attention failed\n");
         return false;
     }
+    if (!ds41_dspark_stage_flush()) return false;
     const uint32_t experts = d->weights->n_experts, active = d->weights->n_experts_used;
     const uint64_t gate_row = routed_expert_row_bytes(l->ffn_gate_exps);
     const uint64_t down_row = routed_expert_row_bytes(l->ffn_down_exps);
@@ -271,6 +323,7 @@ static bool ds41_dspark_stage(ds41_dspark *d, const ds4_model *m, uint32_t stage
         ds41_dspark_matmul_batch(b->shared, m, l->ffn_down_shexp, b->shared_mid, n, true))) {
         fprintf(stderr, "ds4: V4.1 draft shared expert failed\n"); return false;
     }
+    if (!ds41_dspark_stage_flush()) return false;
     if (!ds4_gpu_routed_moe_batch_tensor(b->routed, b->gate, b->up, b->mid, b->experts,
             m->map, m->size, l->ffn_gate_exps->abs_offset, l->ffn_up_exps->abs_offset,
             l->ffn_down_exps->abs_offset, l->ffn_gate_exps->type, l->ffn_down_exps->type,
@@ -279,6 +332,7 @@ static bool ds41_dspark_stage(ds41_dspark *d, const ds4_model *m, uint32_t stage
             experts, active, DS4_SWIGLU_CLAMP_EXP, b->norm, stage, n, &mid_f16, true)) {
         fprintf(stderr, "ds4: V4.1 draft routed experts failed\n"); return false;
     }
+    if (!ds41_dspark_stage_flush()) return false;
     return ds4_gpu_add_tensor(b->block, b->routed, b->shared, n * DS4_N_EMBD) &&
         ds4_gpu_dsv41_quantize(b->block, DS4_N_EMBD, n, DS4_V41_BF16) &&
         ds4_gpu_hc_expand_split_tensor(b->residual, b->block, b->after_attn,
@@ -307,6 +361,7 @@ static DS4_MAYBE_UNUSED bool ds41_dspark_forward(ds41_dspark *d, const ds4_model
             DS4_N_EMBD, DS4_N_HC);
         ds4_gpu_tensor_free(out);
     }
+    if (ok) ok = ds41_dspark_stage_flush();
     for (uint32_t stage = 0; ok && stage < 3; stage++) {
         ok = ds41_dspark_stage(d, draft, stage, pos);
         if (!ok) fprintf(stderr, "ds4: V4.1 DSpark stage %u failed\n", stage);
