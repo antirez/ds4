@@ -5305,11 +5305,13 @@ static void agent_worker_build_system_tokens(agent_worker *w, ds4_tokens *out) {
     if (ds4_engine_is_qwen4(w->engine)) {
         const char *effort = ds4_qwen4_reasoning_effort_text(think_mode);
         if (effort) ds4_chat_append_message(w->engine, out, "system", effort);
-    } else {
+    } else if (!ds4_engine_is_mistral5(w->engine)) {
         ds4_chat_append_think_prefix(w->engine, out, think_mode);
     }
     agent_append_system_prompt(w->engine, out, w->cfg->gen.system,
                                w->cfg->edit_upto);
+    if (ds4_engine_is_mistral5(w->engine)) /* settings follow the system prompt */
+        ds4_chat_append_think_prefix(w->engine, out, think_mode);
     ds4_prompt_prefix_append(w->engine, out, &w->cfg->gen.prefix);
 }
 

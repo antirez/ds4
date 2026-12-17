@@ -394,6 +394,8 @@ N-grams always retain the original BF16 bytes. The converter finishes through
 the native packer above; its temporary main-weight file is removed on success.
 `gen_qwen4_unicode.py` regenerates `ds4_qwen4_unicode.inc` for the `qwen35`
 pre-tokenizer from a current `regex` release.
+`gen_tekken_unicode.py` does the same for `ds4_tekken_unicode.inc`, the case
+classes of the Tekken v15 (Mistral 5) split.
 
 `make test-qwen4-kernels` runs the Metal kernel tests and
 `make test-qwen4-vision` checks the vision tower against the HF implementation

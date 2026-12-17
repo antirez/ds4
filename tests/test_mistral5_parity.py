@@ -486,8 +486,46 @@ def test_tokenizer_and_generation(tmp: str) -> None:
     assert m2
     ids_nothink = [int(x.strip()) for x in m2.group(1).split(",") if x.strip()]
     assert ids_nothink[-1] == 4, f"Expected trailing [/INST]=4 for --nothink, got {ids_nothink}"
-    assert ids_nothink == ids_think[:-1], (ids_nothink, ids_think)
+    # mistral-common renders the effort between the system prompt and the first [INST]
+    set_start, set_end = ids_think.index(36), ids_think.index(37)
+    assert ids_think[set_start - 1] == 18 and ids_think[set_end + 1] == 3, ids_think
+    assert ids_nothink == ids_think[:set_start] + ids_think[set_end + 1 : -1], (ids_nothink, ids_think)
     print(f"[PASS] tekken_chat_template: think_len={len(ids_think)} nothink_len={len(ids_nothink)}")
+
+    # 2b. Tekken v15 pre-tokenizer split (the fixture vocabulary has merges that
+    # only apply, or must not apply, when the text is split like tekken.json)
+    vocab, _ = m5c.build_synthetic_tekken_tokens()
+    split_cases = [
+        ("100", [b"100"]),
+        ("1234567", [b"1", b"234", b"567"]),  # groups of three from the right
+        ("4567", [b"4", b"567"]),
+        ("12", [b"12"]),
+        ("xaB", [b"x", b"a", b"B"]),  # lower-to-upper boundary splits a word
+        (";\n/x", [b";", b"\n/", b"x"]),  # punctuation keeps trailing newlines and slashes
+    ]
+    for text, pieces in split_cases:
+        out = run([DS4_BIN, "--cpu", "-m", gguf_path, "--dump-tokens", "--raw", "-p", text], env=lock_env)
+        ids = [int(x) for x in re.search(r"\[([0-9,\s]+)\]", out.stdout).group(1).split(",")]
+        want = [vocab.index(m5c.gpt2_encode_bytes(b)) for b in pieces]
+        assert ids == want, (text, ids, want)
+    print(f"[PASS] tekken_pretokenizer: {len(split_cases)} split cases")
+
+    # 2c. Changing the effort in the REPL replaces the settings block, so the next
+    # turn reprocesses the whole transcript instead of only the new message.
+    def repl_turns(commands: str) -> list[int]:
+        proc = subprocess.run(
+            [DS4_BIN, "--cpu", "-m", gguf_path, "--system", "Be brief.", "--ctx", "512", "-n", "3", "--temp", "0"],
+            input=commands.encode(), capture_output=True, env={**os.environ, **lock_env},
+        )
+        assert proc.returncode == 0, proc.stderr.decode(errors="replace")
+        counts = [int(n) for n in re.findall(rb"processing (\d+) input tokens", proc.stdout + proc.stderr)]
+        return [n for i, n in enumerate(counts) if i == 0 or n != counts[i - 1]]  # progress repeats the line
+
+    first, second = repl_turns("Hi\nHi\n/quit\n")
+    assert second < first, (first, second)
+    first_max, second_max = repl_turns("Hi\n/think-max\nHi\n/quit\n")
+    assert first_max == first and second_max > first, (first, first_max, second_max)
+    print(f"[PASS] repl_effort_switch: suffix={second} after_switch={second_max}")
 
     # 3. Live --cpu autoregressive generation via ds4_session (greedy --temp 0)
     p_gen = run(
@@ -887,6 +925,15 @@ def test_vision_multimodal_parity(tmp: str) -> None:
         expected_grid = [10, 10, 10, 12, 10, 10, 10, 13]
         found_grid = any(ids[i : i + len(expected_grid)] == expected_grid for i in range(len(ids)))
         assert found_grid, f"Expected Pixtral grid {expected_grid} in tokens {ids}"
+
+        # Thinking adds the settings block before [INST]; the image span must still match
+        p_think = run(
+            [DS4_BIN, "--cpu", "-m", llm_gguf, "--vision", vis_gguf, "--image", img1,
+             "-p", "Describe", "--think", "-n", "4", "--temp", "0", "--ctx", "128"],
+            env=lock_env,
+            binary=True,
+        )
+        assert p_think.returncode == 0
 
         # 2. Verify multimodal generation CPU vs GPU vs GPU SSD streaming
         base = ["-m", llm_gguf, "--vision", vis_gguf, "--image", img1,

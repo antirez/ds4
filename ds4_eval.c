@@ -2649,7 +2649,7 @@ static int eval_auto_context_size(ds4_engine *engine,
     int ctx = EVAL_MAX_CONTEXT;
     int max_prompt = 0;
     int max_case = -1;
-    const int min_ctx = cfg->think_mode == DS4_THINK_MAX ?
+    const int min_ctx = cfg->think_mode == DS4_THINK_MAX && !ds4_engine_is_mistral5(engine) ?
                         (int)ds4_think_max_min_context() : 1;
 
     /* Think Max downgrades to normal thinking under its minimum context.  Size
