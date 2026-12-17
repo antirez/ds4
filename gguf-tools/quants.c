@@ -68,7 +68,7 @@ static const ds4q_traits ds4q_type_traits[DS4Q_TYPE_COUNT] = {
     [DS4Q_TYPE_BF16]    = { "bf16",        1,   2, false, false },
     [DS4Q_TYPE_TQ1_0]   = { "tq1_0",   QK_K,  54, false, false },
     [DS4Q_TYPE_TQ2_0]   = { "tq2_0",   QK_K,  66, false, false },
-    [DS4Q_TYPE_MXFP4]   = { "mxfp4",      32,  17, false, false },
+    [DS4Q_TYPE_MXFP4]   = { "mxfp4",      32,  17, true,  false },
     [DS4Q_TYPE_NVFP4]   = { "nvfp4",      64,  36, false, false },
     [DS4Q_TYPE_Q1_0]    = { "q1_0",      128,  18, false, false },
 };
@@ -1149,6 +1149,62 @@ void ds4q_quantize_init(ds4q_type type) {
     }
 }
 
+static inline uint8_t ds4q_mxfp4_nibble(float v) {
+    uint8_t sign = 0;
+    if (v < 0.0f) {
+        sign = 8;
+        v = -v;
+    }
+    uint8_t idx = 0;
+    if (v >= 0.25f) idx = 1;
+    if (v >= 0.75f) idx = 2;
+    if (v >= 1.25f) idx = 3;
+    if (v >= 1.75f) idx = 4;
+    if (v >= 2.50f) idx = 5;
+    if (v >= 3.50f) idx = 6;
+    if (v >= 5.00f) idx = 7;
+    return (uint8_t)(sign | idx);
+}
+
+static size_t ds4q_quantize_mxfp4(const float *src, void *dst, int64_t start,
+                                  int64_t nrows, int64_t ncols) {
+    assert(ncols % 32 == 0);
+    const int64_t nblocks = ncols / 32;
+    const size_t row_bytes = (size_t)nblocks * 17;
+    uint8_t *out = (uint8_t *)dst;
+    for (int64_t r = 0; r < nrows; r++) {
+        const float *x = src + (start + r) * ncols;
+        uint8_t *o = out + (size_t)r * row_bytes;
+        for (int64_t b = 0; b < nblocks; b++) {
+            const float *xb = x + b * 32;
+            float amax = 0.0f;
+            for (int i = 0; i < 32; i++) {
+                float a = fabsf(xb[i]);
+                if (a > amax) amax = a;
+            }
+            uint8_t e = 0;
+            float inv_d = 0.0f;
+            if (amax > 0.0f) {
+                int exp_i = (int)ceilf(log2f(amax / 6.0f));
+                int ei = 127 + exp_i;
+                if (ei < 0) ei = 0;
+                if (ei > 254) ei = 254;
+                e = (uint8_t)ei;
+                float d = (e > 0) ? ldexpf(1.0f, (int)e - 127) : ldexpf(1.0f, -127);
+                inv_d = 1.0f / d;
+            }
+            o[0] = e;
+            for (int j = 0; j < 16; j++) {
+                uint8_t lo = ds4q_mxfp4_nibble(xb[j] * inv_d);
+                uint8_t hi = ds4q_mxfp4_nibble(xb[16 + j] * inv_d);
+                o[1 + j] = (uint8_t)(lo | (hi << 4));
+            }
+            o += 17;
+        }
+    }
+    return (size_t)nrows * row_bytes;
+}
+
 size_t ds4q_quantize_chunk(ds4q_type type, const float *src, void *dst,
                            int64_t start, int64_t nrows, int64_t ncols,
                            const float *imatrix) {
@@ -1159,6 +1215,10 @@ size_t ds4q_quantize_chunk(ds4q_type type, const float *src, void *dst,
     if (type == DS4Q_TYPE_Q8_0) {
         (void)imatrix;
         return ds4q_quantize_q8_0(src, dst, start, nrows, ncols);
+    }
+    if (type == DS4Q_TYPE_MXFP4) {
+        (void)imatrix;
+        return ds4q_quantize_mxfp4(src, dst, start, nrows, ncols);
     }
     if (type == DS4Q_TYPE_Q8_K) {
         (void)imatrix;
@@ -1216,4 +1276,89 @@ void ds4q_f32_to_bf16_row(const float *src, uint16_t *dst, int64_t n) {
             dst[i] = (uint16_t)((bits + (UINT32_C(0x7fff) + ((bits >> 16) & 1))) >> 16);
         }
     }
+}
+
+typedef struct {
+    ds4q_type   dst_type;
+    int         src_fmt; /* 0=F32, 1=F16, 2=BF16 */
+    const void *src;
+    uint8_t    *dst;
+    int64_t     row_start;
+    int64_t     row_end;
+    int64_t     ncols;
+    size_t      dst_row_bytes;
+} ds4q_mt_task;
+
+static void *ds4q_mt_worker(void *arg) {
+    const ds4q_mt_task *t = (const ds4q_mt_task *)arg;
+    const int64_t ncols = t->ncols;
+    float *row_f32 = NULL;
+    const bool need_f32 = !(t->src_fmt == 0 && t->dst_type == DS4Q_TYPE_F32) &&
+                          !(t->src_fmt == 1 && t->dst_type == DS4Q_TYPE_F16) &&
+                          !(t->src_fmt == 2 && t->dst_type == DS4Q_TYPE_BF16);
+    if (need_f32 && t->src_fmt != 0) {
+        row_f32 = (float *)malloc((size_t)ncols * sizeof(float));
+        if (!row_f32) return NULL;
+    }
+    for (int64_t r = t->row_start; r < t->row_end; r++) {
+        uint8_t *dst_row = t->dst + (size_t)r * t->dst_row_bytes;
+        if (!need_f32) {
+            const size_t elem_sz = (t->src_fmt == 0) ? 4 : 2;
+            memcpy(dst_row, (const uint8_t *)t->src + (size_t)r * (size_t)ncols * elem_sz,
+                   (size_t)ncols * elem_sz);
+            continue;
+        }
+        const float *fsrc = NULL;
+        if (t->src_fmt == 0) {
+            fsrc = (const float *)t->src + (size_t)r * (size_t)ncols;
+        } else if (t->src_fmt == 1) {
+            const uint16_t *hsrc = (const uint16_t *)t->src + (size_t)r * (size_t)ncols;
+            for (int64_t c = 0; c < ncols; c++) row_f32[c] = ds4q_f16_to_f32(hsrc[c]);
+            fsrc = row_f32;
+        } else {
+            const uint16_t *bsrc = (const uint16_t *)t->src + (size_t)r * (size_t)ncols;
+            for (int64_t c = 0; c < ncols; c++) row_f32[c] = ds4q_bf16_to_f32(bsrc[c]);
+            fsrc = row_f32;
+        }
+        if (t->dst_type == DS4Q_TYPE_F32) {
+            memcpy(dst_row, fsrc, (size_t)ncols * sizeof(float));
+        } else if (t->dst_type == DS4Q_TYPE_F16) {
+            ds4q_f32_to_f16_row(fsrc, (uint16_t *)dst_row, ncols);
+        } else if (t->dst_type == DS4Q_TYPE_BF16) {
+            ds4q_f32_to_bf16_row(fsrc, (uint16_t *)dst_row, ncols);
+        } else {
+            ds4q_quantize_chunk(t->dst_type, fsrc, dst_row, 0, 1, ncols, NULL);
+        }
+    }
+    free(row_f32);
+    return NULL;
+}
+
+size_t ds4q_quantize_raw_mt(ds4q_type dst_type, int src_fmt, const void *src, void *dst,
+                            int64_t nrows, int64_t ncols, int n_threads) {
+    if (nrows <= 0 || ncols <= 0) return 0;
+    const size_t row_bytes = ds4q_row_size(dst_type, ncols);
+    if (row_bytes == 0) return 0;
+    if (dst_type == DS4Q_TYPE_IQ2_XXS) ds4q_quantize_init(dst_type);
+    if (n_threads < 1) n_threads = 1;
+    if (n_threads > 64) n_threads = 64;
+    if ((int64_t)n_threads > nrows) n_threads = (int)nrows;
+    if (n_threads == 1 || nrows < 8) {
+        ds4q_mt_task task = { dst_type, src_fmt, src, (uint8_t *)dst, 0, nrows, ncols, row_bytes };
+        ds4q_mt_worker(&task);
+        return (size_t)nrows * row_bytes;
+    }
+    pthread_t th[64];
+    ds4q_mt_task tasks[64];
+    const int64_t base = nrows / n_threads;
+    const int64_t rem = nrows % n_threads;
+    int64_t cur = 0;
+    for (int i = 0; i < n_threads; i++) {
+        const int64_t cnt = base + (i < rem ? 1 : 0);
+        tasks[i] = (ds4q_mt_task){ dst_type, src_fmt, src, (uint8_t *)dst, cur, cur + cnt, ncols, row_bytes };
+        cur += cnt;
+        pthread_create(&th[i], NULL, ds4q_mt_worker, &tasks[i]);
+    }
+    for (int i = 0; i < n_threads; i++) pthread_join(th[i], NULL);
+    return (size_t)nrows * row_bytes;
 }

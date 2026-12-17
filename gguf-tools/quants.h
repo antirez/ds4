@@ -66,6 +66,9 @@ void ds4q_quantize_init(ds4q_type type);
 size_t ds4q_quantize_chunk(ds4q_type type, const float *src, void *dst,
                            int64_t start, int64_t nrows, int64_t ncols,
                            const float *imatrix);
+/* Multi-threaded row-streaming quantization directly from raw F32 (0), F16 (1), or BF16 (2). */
+size_t ds4q_quantize_raw_mt(ds4q_type dst_type, int src_fmt, const void *src, void *dst,
+                            int64_t nrows, int64_t ncols, int n_threads);
 
 float ds4q_f16_to_f32(uint16_t bits);
 float ds4q_bf16_to_f32(uint16_t bits);

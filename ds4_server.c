@@ -673,6 +673,7 @@ typedef enum {
     SERVER_MODEL_SYNTAX_GLM,
     SERVER_MODEL_SYNTAX_DEEPSEEK41,
     SERVER_MODEL_SYNTAX_QWEN,
+    SERVER_MODEL_SYNTAX_MISTRAL5,
 } server_model_syntax;
 
 #define DS41_TOOL_CALLS_START "<｜DSML｜ calls>"
@@ -1182,8 +1183,25 @@ static const char *qwen4_35b_alias_suffix(const char *model) {
     return !strncmp(model, base, sizeof(base) - 1) ? model + sizeof(base) - 1 : NULL;
 }
 
+static const char *mistral5_alias_suffix(const char *model) {
+    static const char *const bases[] = {
+        "mistral-5-nano",
+        "mistral-5-flash",
+        "mistral-5-mini",
+    };
+    if (!model) return NULL;
+    if (!strncmp(model, "mistralai/", 10)) model += 10;
+    else if (!strncmp(model, "mistral/", 8)) model += 8;
+    for (size_t i = 0; i < sizeof(bases) / sizeof(bases[0]); i++) {
+        const size_t n = strlen(bases[i]);
+        if (!strncmp(model, bases[i], n)) return model + n;
+    }
+    return NULL;
+}
+
 static bool model_alias_disables_thinking(const char *model) {
     const char *suffix = qwen4_35b_alias_suffix(model);
+    if (!suffix) suffix = mistral5_alias_suffix(model);
     if (suffix) return !strcmp(suffix, "-chat") || !strcmp(suffix, "-no-think") ||
                        !strcmp(suffix, "-nothink");
     return model &&
@@ -1204,6 +1222,7 @@ static bool model_alias_disables_thinking(const char *model) {
 
 static bool model_alias_enables_thinking(const char *model) {
     const char *suffix = qwen4_35b_alias_suffix(model);
+    if (!suffix) suffix = mistral5_alias_suffix(model);
     if (suffix) return !strcmp(suffix, "-reasoner");
     return model &&
            (!strcmp(model, "deepseek-reasoner") ||
@@ -1216,6 +1235,7 @@ static bool model_alias_enables_thinking(const char *model) {
 }
 
 static server_model_syntax server_model_syntax_for_engine(ds4_engine *engine) {
+    if (ds4_engine_is_mistral5(engine)) return SERVER_MODEL_SYNTAX_MISTRAL5;
     if (ds4_engine_is_qwen4(engine)) return SERVER_MODEL_SYNTAX_QWEN;
     return ds4_engine_is_glm_dsa(engine) ?
            SERVER_MODEL_SYNTAX_GLM : ds4_engine_is_deepseek41(engine) ?
@@ -1223,6 +1243,7 @@ static server_model_syntax server_model_syntax_for_engine(ds4_engine *engine) {
 }
 
 static const char *server_model_id_from_engine(ds4_engine *engine) {
+    if (ds4_engine_is_mistral5(engine)) return ds4_engine_mistral5_model_id(engine);
     if (ds4_engine_is_deepseek41(engine)) return "deepseek-v4.1-flash";
     if (ds4_engine_is_qwen4(engine)) {
         if (ds4_engine_is_qwen4_35b(engine)) return "qwen4-35b-a3b";
@@ -1236,6 +1257,7 @@ static const char *server_model_id_from_engine(ds4_engine *engine) {
 
 static bool server_model_alias_known(const char *id) {
     const char *suffix = qwen4_35b_alias_suffix(id);
+    if (!suffix) suffix = mistral5_alias_suffix(id);
     if (suffix) return !*suffix || model_alias_disables_thinking(id) || model_alias_enables_thinking(id);
     return id &&
            (!strcmp(id, "deepseek-v4-flash") ||
@@ -3757,11 +3779,69 @@ static char *render_qwen_chat_prompt_text(const chat_msgs *msgs,
     return buf_take(&out);
 }
 
+static char *render_mistral5_chat_prompt_text(const chat_msgs *msgs,
+                                              const char *tool_schemas,
+                                              ds4_think_mode think_mode) {
+    buf out = {0};
+    buf_puts(&out, "<s>");
+    bool has_sys = false;
+    for (int i = 0; i < msgs->len; i++) {
+        if (!strcmp(msgs->v[i].role, "system") || !strcmp(msgs->v[i].role, "developer")) {
+            if (!has_sys) {
+                buf_puts(&out, "[SYSTEM_PROMPT]");
+                has_sys = true;
+            } else {
+                buf_puts(&out, "\n\n");
+            }
+            if (msgs->v[i].content) buf_puts(&out, msgs->v[i].content);
+        }
+    }
+    if (tool_schemas && tool_schemas[0]) {
+        if (!has_sys) {
+            buf_puts(&out, "[SYSTEM_PROMPT]");
+            has_sys = true;
+        } else {
+            buf_puts(&out, "\n\n");
+        }
+        buf_puts(&out, tool_schemas);
+    }
+    if (has_sys) buf_puts(&out, "[/SYSTEM_PROMPT]");
+
+    for (int i = 0; i < msgs->len; i++) {
+        const chat_msg *m = &msgs->v[i];
+        if (!strcmp(m->role, "system") || !strcmp(m->role, "developer")) continue;
+        if (!strcmp(m->role, "user")) {
+            buf_puts(&out, "[INST]");
+            if (m->content) buf_puts(&out, m->content);
+            buf_puts(&out, "[/INST]");
+        } else if (!strcmp(m->role, "tool")) {
+            buf_puts(&out, "[TOOL_RESULTS]");
+            if (m->content) buf_puts(&out, m->content);
+            buf_puts(&out, "[/TOOL_RESULTS]");
+        } else if (!strcmp(m->role, "assistant")) {
+            if (m->reasoning && m->reasoning[0]) {
+                buf_puts(&out, "[THINK]");
+                buf_puts(&out, m->reasoning);
+                buf_puts(&out, "[/THINK]");
+            }
+            if (m->content) buf_puts(&out, m->content);
+            buf_puts(&out, "</s>");
+        }
+    }
+    if (ds4_think_mode_enabled(think_mode)) {
+        buf_puts(&out, "[THINK]");
+    }
+    return buf_take(&out);
+}
+
 static char *render_chat_prompt_text_for_syntax(server_model_syntax syntax,
                                                 const chat_msgs *msgs,
                                                 const char *tool_schemas,
                                                 const tool_schema_orders *tool_orders,
                                                 ds4_think_mode think_mode) {
+    if (syntax == SERVER_MODEL_SYNTAX_MISTRAL5) {
+        return render_mistral5_chat_prompt_text(msgs, tool_schemas, think_mode);
+    }
     if (syntax == SERVER_MODEL_SYNTAX_GLM) {
         return render_glm_chat_prompt_text(msgs, tool_schemas,
                                            tool_orders, think_mode);
@@ -6760,12 +6840,38 @@ static bool parse_qwen_generated_message_ex(const char *text,
     return true;
 }
 
+static bool parse_mistral5_generated_message_ex(const char *text,
+                                                bool require_thinking_closed,
+                                                char **content_out,
+                                                char **reasoning_out) {
+    *content_out = NULL;
+    *reasoning_out = NULL;
+    if (!text) return true;
+    const char *p = text;
+    if (!strncmp(p, "[THINK]", 7)) p += 7;
+    const char *close = strstr(p, "[/THINK]");
+    if (close) {
+        *reasoning_out = strndup(p, (size_t)(close - p));
+        *content_out = strdup(close + 8);
+    } else if (require_thinking_closed) {
+        *reasoning_out = strdup(p);
+        *content_out = strdup("");
+    } else {
+        *content_out = strdup(text);
+    }
+    return true;
+}
+
 static bool parse_generated_message_ex_for_syntax(server_model_syntax syntax,
                                                   const char *text,
                                                   bool require_thinking_closed,
                                                   char **content_out,
                                                   char **reasoning_out,
                                                   tool_calls *calls) {
+    if (syntax == SERVER_MODEL_SYNTAX_MISTRAL5) {
+        return parse_mistral5_generated_message_ex(text, require_thinking_closed,
+                                                   content_out, reasoning_out);
+    }
     if (syntax == SERVER_MODEL_SYNTAX_GLM) {
         return parse_glm_generated_message_ex(text, require_thinking_closed,
                                               content_out, reasoning_out,
@@ -12964,6 +13070,16 @@ static char *build_thinking_visible_text(const request *r,
     if (!ds4_think_mode_enabled(r->think_mode)) return NULL;
 
     size_t pt_len = strlen(r->prompt_text);
+    if (r->model_syntax == SERVER_MODEL_SYNTAX_MISTRAL5) {
+        const char *m5_tag = "[THINK]";
+        const size_t m5_len = strlen(m5_tag);
+        if (pt_len < m5_len || memcmp(r->prompt_text + pt_len - m5_len, m5_tag, m5_len) != 0) return NULL;
+        buf visible = {0};
+        buf_append(&visible, r->prompt_text, pt_len - m5_len);
+        buf_puts(&visible, content ? content : "");
+        buf_puts(&visible, "</s>");
+        return buf_take(&visible);
+    }
     if (r->model_syntax == SERVER_MODEL_SYNTAX_QWEN) {
         /* the next request renders this turn as an empty think block plus the
          * trimmed content, closed by <|im_end|> */
@@ -15240,7 +15356,7 @@ static bool send_models(server *s, int fd) {
     buf_puts(&b, "{\"object\":\"list\",\"data\":[");
     if (ds4_engine_is_deepseek41(s->engine)) {
         append_model_json(&b, s, server_model_id_from_engine(s->engine));
-    } else if (ds4_engine_is_qwen4(s->engine) || ds4_engine_is_glm_dsa(s->engine)) {
+    } else if (ds4_engine_is_qwen4(s->engine) || ds4_engine_is_glm_dsa(s->engine) || ds4_engine_is_mistral5(s->engine)) {
         const char *base = server_model_id_from_engine(s->engine);
         char variant[64];
         append_model_json(&b, s, base);

@@ -62,6 +62,7 @@ static bool cli_greedy_argmax_requested(bool speculative_requested) {
 typedef struct {
     const char *prompt;
     const char *system;
+    const char *image_path;
     ds4_prompt_prefix prefix;
     const char *inject;
     int steering_fade;
@@ -559,7 +560,10 @@ static int eval_generated(ds4_session *s, const cli_config *cfg, int token,
     return ds4_session_eval(s, token, err, errlen);
 }
 
-static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, const ds4_tokens *prompt) {
+static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg,
+                                  const ds4_tokens *prompt,
+                                  const ds4_vision_span *images,
+                                  size_t image_count) {
     ds4_session *session = NULL;
     if (ds4_session_create(&session, engine, cfg->gen.ctx_size) != 0) {
         fprintf(stderr, "ds4: sampled CLI generation requires a session backend\n");
@@ -595,7 +599,9 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
                                      progress.use_color ? cli_prefill_progress_cb : NULL,
                                      progress.use_color ? &progress : NULL);
     cli_dist_busy_set(cfg, true);
-    int sync_rc = ds4_session_sync(session, prompt, err, sizeof(err));
+    int sync_rc = (image_count > 0)
+        ? ds4_session_sync_multimodal(session, prompt, images, image_count, err, sizeof(err))
+        : ds4_session_sync(session, prompt, err, sizeof(err));
     cli_dist_busy_set(cfg, false);
     if (sync_rc != 0) {
         ds4_session_set_progress(session, NULL, NULL);
@@ -669,7 +675,16 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
             }
 
             cli_dist_busy_set(cfg, true);
-            int eval_rc = eval_generated(session, cfg, token, generated, err, sizeof(err));
+            int eval_rc = 0;
+            if (greedy_argmax && cfg->gen.sampling.presence_penalty == 0.0f &&
+                cfg->gen.steering_fade <= 0 &&
+                ds4_session_can_eval_argmax(session)) {
+                greedy_next = ds4_session_eval_argmax(session, token, err, sizeof(err));
+                if (greedy_next < 0) eval_rc = -1;
+                else have_greedy_next = true;
+            } else {
+                eval_rc = eval_generated(session, cfg, token, generated, err, sizeof(err));
+            }
             cli_dist_busy_set(cfg, false);
             if (eval_rc != 0) {
                 fprintf(stderr, "ds4: decode failed: %s\n", err);
@@ -1218,36 +1233,74 @@ static int run_perplexity_file(ds4_engine *engine, const cli_config *cfg) {
 
 static int run_generation(ds4_engine *engine, const cli_config *cfg) {
     ds4_tokens prompt = {0};
-    build_prompt(engine, &cfg->gen, &prompt);
+    ds4_vision_span image_span = {0};
+    size_t image_count = 0;
+
+    if (cfg->gen.image_path) {
+        ds4_vision_embedding emb = {0};
+        char image_err[256] = {0};
+        if (!ds4_engine_vision_encode_file(engine, cfg->gen.image_path, &emb,
+                                           image_err, sizeof(image_err))) {
+            fprintf(stderr, "ds4: --image failed: %s\n",
+                    image_err[0] ? image_err : "failed to encode image");
+            return 1;
+        }
+        const ds4_think_mode think_mode = cli_effective_think_mode(&cfg->gen);
+        ds4_chat_begin(engine, &prompt);
+        ds4_chat_append_think_prefix(engine, &prompt, think_mode);
+        if (cfg->gen.system && cfg->gen.system[0])
+            ds4_chat_append_message(engine, &prompt, "system", cfg->gen.system);
+        ds4_prompt_prefix_append(engine, &prompt, &cfg->gen.prefix);
+        const char *text_parts[] = {"", cfg->gen.prompt ? cfg->gen.prompt : ""};
+        if (!ds4_chat_append_multimodal_message(engine, &prompt, "user", text_parts,
+                                                &emb, 1, &image_span,
+                                                image_err, sizeof(image_err))) {
+            ds4_vision_embedding_free(&emb);
+            ds4_tokens_free(&prompt);
+            fprintf(stderr, "ds4: --image prompt failed: %s\n",
+                    image_err[0] ? image_err : "unsupported multimodal prompt");
+            return 1;
+        }
+        ds4_chat_append_assistant_prefix(engine, &prompt, think_mode);
+        image_count = 1;
+    } else {
+        build_prompt(engine, &cfg->gen, &prompt);
+    }
 
     int rc = 0;
     if (cfg->gen.metal_graph_test) {
         rc = ds4_engine_metal_graph_test(engine, &prompt);
+        ds4_vision_embedding_free(&image_span.embedding);
         ds4_tokens_free(&prompt);
         return rc;
     }
     if (cfg->gen.metal_graph_full_test) {
         rc = ds4_engine_metal_graph_full_test(engine, &prompt);
+        ds4_vision_embedding_free(&image_span.embedding);
         ds4_tokens_free(&prompt);
         return rc;
     }
     if (cfg->gen.metal_graph_prompt_test) {
         rc = ds4_engine_metal_graph_prompt_test(engine, &prompt, cfg->gen.ctx_size);
+        ds4_vision_embedding_free(&image_span.embedding);
         ds4_tokens_free(&prompt);
         return rc;
     }
     if (cfg->gen.dump_logits_path) {
         rc = run_logits_dump(engine, cfg, &prompt);
+        ds4_vision_embedding_free(&image_span.embedding);
         ds4_tokens_free(&prompt);
         return rc;
     }
     if (cfg->gen.dump_logprobs_path) {
         rc = run_logprob_dump(engine, cfg, &prompt);
+        ds4_vision_embedding_free(&image_span.embedding);
         ds4_tokens_free(&prompt);
         return rc;
     }
     if (cfg->gen.decode_consistency_tokens > 0) {
         rc = run_decode_consistency(engine, cfg, &prompt);
+        ds4_vision_embedding_free(&image_span.embedding);
         ds4_tokens_free(&prompt);
         return rc;
     }
@@ -1271,7 +1324,8 @@ static int run_generation(ds4_engine *engine, const cli_config *cfg) {
                     ds4_backend_name(cfg->engine.backend));
         }
     } else {
-        if (cfg->engine.distributed.role == DS4_DISTRIBUTED_COORDINATOR ||
+        if (image_count > 0 ||
+            cfg->engine.distributed.role == DS4_DISTRIBUTED_COORDINATOR ||
             cfg->engine.tp.role == DS4_TP_LEADER ||
             cfg->gen.inject || cfg->gen.steering_fade ||
             getenv("DS4_CLI_FORCE_SESSION") != NULL ||
@@ -1281,7 +1335,9 @@ static int run_generation(ds4_engine *engine, const cli_config *cfg) {
              * mirroring that keeps the worker in lockstep lives there.
              * The env override exists so TP-vs-single-node validation
              * compares like with like. */
-            rc = run_sampled_generation(engine, cfg, &prompt);
+            rc = run_sampled_generation(engine, cfg, &prompt,
+                                        image_count > 0 ? &image_span : NULL,
+                                        image_count);
         } else {
             token_printer printer = {
                 .engine = engine,
@@ -1306,6 +1362,7 @@ static int run_generation(ds4_engine *engine, const cli_config *cfg) {
         }
     }
 
+    ds4_vision_embedding_free(&image_span.embedding);
     ds4_tokens_free(&prompt);
     return rc;
 }
@@ -1685,7 +1742,16 @@ static int chat_generate(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
             generated++;
 
             cli_dist_busy_set(cfg, true);
-            int eval_rc = eval_generated(chat->session, cfg, token, generated, err, sizeof(err));
+            int eval_rc = 0;
+            if (greedy_argmax && cfg->gen.sampling.presence_penalty == 0.0f &&
+                cfg->gen.steering_fade <= 0 &&
+                ds4_session_can_eval_argmax(chat->session)) {
+                greedy_next = ds4_session_eval_argmax(chat->session, token, err, sizeof(err));
+                if (greedy_next < 0) eval_rc = -1;
+                else have_greedy_next = true;
+            } else {
+                eval_rc = eval_generated(chat->session, cfg, token, generated, err, sizeof(err));
+            }
             cli_dist_busy_set(cfg, false);
             if (eval_rc != 0) {
                 fprintf(stderr, "ds4: decode failed: %s\n", err);
@@ -2075,6 +2141,8 @@ static cli_config parse_options(int argc, char **argv) {
             c.engine.model_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--vision")) {
             c.engine.vision_path = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--image")) {
+            c.gen.image_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--mtp")) {
             c.engine.glm_mtp = true;
         } else if (!strcmp(arg, "--mtp-model")) {
@@ -2342,7 +2410,7 @@ static cli_config parse_options(int argc, char **argv) {
 
 int main(int argc, char **argv) {
     cli_config cfg = parse_options(argc, argv);
-    if (cfg.gen.dump_tokens) {
+    if (cfg.gen.dump_tokens && !cfg.gen.image_path) {
         if (cfg.gen.prefix.count != 0) {
             fprintf(stderr, "ds4: --dump-tokens does not support --prefix-file\n");
             ds4_prompt_prefix_free(&cfg.gen.prefix);
@@ -2507,7 +2575,7 @@ int main(int argc, char **argv) {
                                         cfg.gen.imatrix_min_expert_samples);
     } else if (cfg.gen.perplexity_file_path) {
         rc = run_perplexity_file(engine, &cfg);
-    } else if (cfg.gen.prompt == NULL) {
+    } else if (cfg.gen.prompt == NULL && cfg.gen.image_path == NULL) {
         rc = run_repl(engine, &cfg);
     } else {
         rc = run_generation(engine, &cfg);
