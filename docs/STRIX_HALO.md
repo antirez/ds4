@@ -97,5 +97,28 @@ Both GLM 5.3 Flash and DeepSeek Flash Vision Experimental support images on
 ROCm. Add the matching encoder with `--vision FILE`, as described in
 [models and vision](MODELS.md#vision).
 
+## Mistral 5 Nano
+
+Mistral 5 Nano (95B / 7B active, `Q8_0` dense + native `MXFP4` routed experts,
+`51.4 GiB` GGUF) runs on Strix Halo with ROCm, including native MXFP4 MMQ
+routed-expert kernels, `--mtp`, `--vision`, and `ds4-server`. On a 64 GB Strix
+Halo (or hosts with a 31 GiB GTT pool), use `--ssd-streaming` with automatic
+cache sizing:
+
+```sh
+./ds4 --rocm --ssd-streaming --mtp \
+  -m gguf/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf \
+  --vision gguf/NemoChonk-Nano-95B-A7B-Preview-Vision-BF16.gguf \
+  --ctx 4096
+```
+
+Auto-sizing reserves room for the non-routed weights and sidecar `--vision`
+encoder before sizing the GPU routed-expert LRU pool (e.g. `5296` slots /
+`16.49 GiB` text-only or `4296` slots / `13.37 GiB` with `--vision` on a 31 GiB
+GTT pool; override with `--ssd-streaming-cache-experts N` if needed). On a
+128 GB Strix Halo with expanded GTT/TTM limits, Mistral 5 Nano also fits
+resident without `--ssd-streaming`. See [models](MODELS.md#mistral-5-nemochonk-nano--flash)
+for conversion instructions.
+
 For a model-free routed-kernel check, use `make test-mxfp4-rocm`.
 Full-model validation is described in [testing](TESTING.md).

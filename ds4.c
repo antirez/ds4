@@ -73252,9 +73252,9 @@ static void m5_layernorm(float *out, const float *x, const float *g, const float
         const double d = (double)x[i] - mean;
         var += d * d;
     }
-    const float inv = 1.0f / sqrtf((float)(var / (double)n) + eps);
+    const double inv = 1.0 / sqrt(var / (double)n + (double)eps);
     for (uint32_t i = 0; i < n; i++) {
-        out[i] = ((x[i] - (float)mean) * inv) * g[i] + b[i];
+        out[i] = (float)((((double)x[i] - mean) * inv) * (double)g[i] + (double)b[i]);
     }
 }
 
@@ -73472,19 +73472,19 @@ static void mistral5_ref_gdp(const ds4_model *m, const ds4_layer_weights *l, uin
     m5_conv_silu_step(st->gdp_k_hist[il], k_raw, qwen4_ref_f32(m, l->m5_gdp_k_conv), k, nh * qk_dim, ck);
     m5_conv_silu_step(st->gdp_v_hist[il], v_raw, qwen4_ref_f32(m, l->m5_gdp_v_conv), v, nh * v_dim, ck);
 
-    const float q_scale = 1.0f / sqrtf((float)qk_d);
+    const double q_scale = 1.0 / sqrt((double)qk_d);
     for (uint32_t h = 0; h < qk_h; h++) {
         float *qh = q + (uint64_t)h * qk_d;
         double ss = 0.0;
         for (uint32_t d = 0; d < qk_d; d++) ss += (double)qh[d] * qh[d];
-        const float inv = (1.0f / sqrtf((float)ss + 1e-6f)) * q_scale;
-        for (uint32_t d = 0; d < qk_d; d++) qh[d] *= inv;
+        const double inv = (1.0 / sqrt(ss + 1e-6)) * q_scale;
+        for (uint32_t d = 0; d < qk_d; d++) qh[d] = (float)((double)qh[d] * inv);
         for (uint32_t u = 0; u < nh; u++) {
             float *khu = k + (uint64_t)(h * nh + u) * qk_d;
             double kss = 0.0;
             for (uint32_t d = 0; d < qk_d; d++) kss += (double)khu[d] * khu[d];
-            const float kinv = 1.0f / sqrtf((float)kss + 1e-6f);
-            for (uint32_t d = 0; d < qk_d; d++) khu[d] *= kinv;
+            const double kinv = 1.0 / sqrt(kss + 1e-6);
+            for (uint32_t d = 0; d < qk_d; d++) khu[d] = (float)((double)khu[d] * kinv);
         }
     }
 
@@ -73504,18 +73504,18 @@ static void mistral5_ref_gdp(const ds4_model *m, const ds4_layer_weights *l, uin
             const float *ku = k + (uint64_t)(qkh * nh + u) * qk_d;
             const float *vu = v + (uint64_t)(h * nh + u) * v_d;
             for (uint32_t j = 0; j < v_d; j++) {
-                float v_pred = 0.0f;
-                for (uint32_t i = 0; i < qk_d; i++) v_pred += S[i * v_d + j] * ku[i];
-                const float diff = (vu[j] - v_pred) * beta;
-                for (uint32_t i = 0; i < qk_d; i++) S[i * v_d + j] += ku[i] * diff;
+                double v_pred = 0.0;
+                for (uint32_t i = 0; i < qk_d; i++) v_pred += (double)S[i * v_d + j] * ku[i];
+                const double diff = ((double)vu[j] - v_pred) * (double)beta;
+                for (uint32_t i = 0; i < qk_d; i++) S[i * v_d + j] = (float)((double)S[i * v_d + j] + (double)ku[i] * diff);
             }
         }
         const float *qh = q + (uint64_t)qkh * qk_d;
         float *oh = o + (uint64_t)h * v_d;
         for (uint32_t j = 0; j < v_d; j++) {
-            float acc = 0.0f;
-            for (uint32_t i = 0; i < qk_d; i++) acc += S[i * v_d + j] * qh[i];
-            oh[j] = acc;
+            double acc = 0.0;
+            for (uint32_t i = 0; i < qk_d; i++) acc += (double)S[i * v_d + j] * qh[i];
+            oh[j] = (float)acc;
         }
     }
 
@@ -73599,7 +73599,7 @@ static void mistral5_ref_attention(const ds4_model *m, const ds4_layer_weights *
         for (uint32_t j = 0; j <= pos; j++) sel[j] = j;
     }
 
-    const float scale = 1.0f / sqrtf((float)HD);
+    const double scale = 1.0 / sqrt((double)HD);
     float *attn_o = xcalloc((size_t)H * HD, sizeof(float));
     float *scores = xmalloc((size_t)n_sel * sizeof(float));
     const uint32_t kv_rep = H / KV_H;
@@ -73609,9 +73609,9 @@ static void mistral5_ref_attention(const ds4_model *m, const ds4_layer_weights *
         float mx = -FLT_MAX;
         for (uint32_t s = 0; s < n_sel; s++) {
             const float *kj = st->kv_k[il] + (uint64_t)sel[s] * KV_DIM + (uint64_t)kvh * HD;
-            float dot = 0.0f;
-            for (uint32_t d = 0; d < HD; d++) dot += qh[d] * kj[d];
-            scores[s] = dot * scale;
+            double dot = 0.0;
+            for (uint32_t d = 0; d < HD; d++) dot += (double)qh[d] * kj[d];
+            scores[s] = (float)(dot * scale);
             if (scores[s] > mx) mx = scores[s];
         }
         double denom = 0.0;
@@ -74337,7 +74337,7 @@ static bool m5_graph_dense_mm(ds4_gpu_tensor *out, const ds4_model *m, const ds4
     int rc = 0;
     switch (w->type) {
     case DS4_TENSOR_Q8_0:
-#ifndef __APPLE__
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
         if ((in_dim & 31u) == 0u) {
             rc = ds4_gpu_matmul_q8_0_tensor(out, m->map, m->size, w->abs_offset, in_dim, out_dim, x, T);
             break;
@@ -74349,6 +74349,13 @@ static bool m5_graph_dense_mm(ds4_gpu_tensor *out, const ds4_model *m, const ds4
         rc = ds4_gpu_matmul_f16_tensor(out, m->map, m->size, w->abs_offset, in_dim, out_dim, x, T);
         break;
     case DS4_TENSOR_F32:
+#ifdef DS4_ROCM_BUILD
+        if (T <= 8u) {
+            rc = ds4_gpu_m5_dense_gemv_tensor(out, x, m->map, m->size, w->abs_offset, w->type,
+                                              T, (uint32_t)in_dim, (uint32_t)out_dim);
+            break;
+        }
+#endif
         rc = ds4_gpu_matmul_f32_tensor(out, m->map, m->size, w->abs_offset, in_dim, out_dim, x, T);
         break;
     case DS4_TENSOR_Q4_0:
@@ -75801,6 +75808,8 @@ static bool ds4_engine_configure_streaming_auto_cache(ds4_engine *e, int ctx_siz
                 "ds4: SSD streaming auto cache could not measure non-routed model weights\n");
         return false;
     }
+    non_routed_bytes = ds4_add_sat_u64(non_routed_bytes, e->vision_model.size);
+    non_routed_bytes = ds4_add_sat_u64(non_routed_bytes, e->mtp_model.size);
 
     uint64_t per_expert_bytes = 0;
     if (!ds4_streaming_routed_expert_bytes(&e->weights, &per_expert_bytes)) {

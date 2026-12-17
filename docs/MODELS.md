@@ -243,11 +243,11 @@ Directional steering is supported for GLM 5.3, not GLM 5.2.
 ## Mistral 5 (NemoChonk Nano & Flash)
 
 DwarfStar supports **Mistral 5 Nano (95B / 7B active)** and **Mistral 5 Flash
-(422B / 24B active)** on Metal and CUDA, including hybrid Gated DeltaProduct +
-NoPE MQA with DSA sparse indexing, Wide Residual (3 streams), Latent Shortcut
-MoE with native MXFP4 routed experts, Multi-Token Prediction (`--mtp`),
-Pixtral vision (`--vision`), SSD expert streaming (`--ssd-streaming`), and
-2-rank tensor parallelism (`--tensor-parallel`).
+(422B / 24B active)** on Metal, CUDA, and ROCm (Strix Halo), including hybrid
+Gated DeltaProduct + NoPE MQA with DSA sparse indexing, Wide Residual (3 streams),
+Latent Shortcut MoE with native MXFP4 routed experts, Multi-Token Prediction
+(`--mtp`), Pixtral vision (`--vision`), SSD expert streaming (`--ssd-streaming`),
+and 2-rank tensor parallelism (`--tensor-parallel`, Metal and CUDA).
 
 Official Hugging Face checkpoints:
 
@@ -274,8 +274,9 @@ python3 gguf-tools/mistral5_convert.py \
   --vision-out gguf/NemoChonk-Nano-95B-A7B-Preview-Vision-BF16.gguf
 ```
 
-Run with CUDA or Metal (add `--mtp` for speculative decoding, `--vision` for
-images, and `--ssd-streaming` on lower-RAM systems). Mistral 5 automatically
+Run with CUDA, Metal, or ROCm (add `--mtp` for speculative decoding, `--vision`
+for images, and `--ssd-streaming` on lower-RAM systems such as a 64 GB Strix
+Halo). Mistral 5 automatically
 defaults to `min_p = 0.005` across `ds4`, `ds4-server`, `ds4-agent`, and
 `ds4-eval` (override with `--min-p` or `"min_p"` in API requests):
 

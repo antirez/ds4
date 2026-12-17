@@ -19,7 +19,11 @@ static const char *weight_ptr(const void *map, uint64_t size, uint64_t off, uint
 
 static inline cudaStream_t m5_stream(void) { return (cudaStream_t)0; }
 static inline bool m5_stream_capturing(cudaStream_t) { return false; }
-static inline bool m5_use_mxfp4_mmq(void) { return ds4_mmq_init(0) == 0; }
+static inline bool m5_use_mxfp4_mmq(void) {
+    const char *s = getenv("DS4_CUDA_MMQ");
+    if (s && s[0] == '0') return false;
+    return ds4_mmq_init(0) == 0;
+}
 static inline bool m5_tp_disabled(void) { return true; }
 #else
 using qwen4_cuda::dot;
