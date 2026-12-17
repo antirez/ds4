@@ -3905,6 +3905,14 @@ int ds4_gpu_qwen4_mtp_combine_tensor(
         ds4_gpu_tensor *R_out, const ds4_gpu_tensor *proj, uint32_t n_embd, uint32_t n_hc);
 
 /* Mistral 5 (Nano / Flash / Mini) Metal kernels (metal/mistral5.metal). */
+#ifdef __APPLE__
+int ds4_gpu_m5_vis_attention(ds4_gpu_tensor *out, ds4_gpu_tensor *q, ds4_gpu_tensor *k,
+        const ds4_gpu_tensor *v, const ds4_gpu_tensor *rc, const ds4_gpu_tensor *rs,
+        uint32_t rows, uint32_t heads);
+int ds4_gpu_m5_vis_merge(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+        uint32_t width, uint32_t height, uint32_t dim);
+int ds4_gpu_m5_vis_gelu(ds4_gpu_tensor *x, uint32_t n, bool tanh_approx);
+#endif
 int ds4_gpu_m5_embed_replicate_tensor(
         ds4_gpu_tensor *R_out, const ds4_gpu_tensor *token_ids,
         const void *model_map, uint64_t model_size, uint64_t embd_offset, uint32_t weight_type,

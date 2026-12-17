@@ -73987,10 +73987,130 @@ static inline float m5_vis_gelu(float x, bool tanh_approx) {
     return 0.5f * x * (1.0f + erff(x * 0.7071067811865475f));
 }
 
+/* Keep other vision GGUFs (including the miniature parity fixture) on
+ * the reference path. The Metal attention kernel owns 128 channels/head. */
+static bool m5_vis_use_metal(const ds4_engine *e) {
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    if (e->backend != DS4_BACKEND_METAL) return false;
+    const ds4_mistral5_vision_weights *w = &e->mistral5_vision_weights;
+    if (w->head_dim != 128u || w->spatial_merge_size != 2u ||
+        w->patch_size != 14u || w->dim != 2048u || w->ff_dim != 6144u ||
+        w->proj_dim != 3072u || w->proj0_b || w->proj2_b ||
+        w->patch_conv->type != DS4_TENSOR_F32 ||
+        w->patch_merger->type != DS4_TENSOR_BF16 ||
+        w->proj0_w->type != DS4_TENSOR_BF16 || w->proj2_w->type != DS4_TENSOR_BF16 ||
+        (w->ln_pre && w->ln_pre->type != DS4_TENSOR_F32) ||
+        (w->pre_proj_norm && w->pre_proj_norm->type != DS4_TENSOR_F32)) return false;
+    for (uint32_t i = 0; i < w->n_layers; i++) {
+        if (w->layer[i].attn_norm->type != DS4_TENSOR_F32 ||
+            w->layer[i].ffn_norm->type != DS4_TENSOR_F32 ||
+            w->layer[i].attn_q->type != DS4_TENSOR_BF16 ||
+            w->layer[i].attn_k->type != DS4_TENSOR_BF16 ||
+            w->layer[i].attn_v->type != DS4_TENSOR_BF16 ||
+            w->layer[i].attn_out->type != DS4_TENSOR_BF16 ||
+            w->layer[i].ffn_gate->type != DS4_TENSOR_BF16 ||
+            w->layer[i].ffn_up->type != DS4_TENSOR_BF16 ||
+            w->layer[i].ffn_down->type != DS4_TENSOR_BF16) return false;
+    }
+    return true;
+#else
+    (void)e;
+    return false;
+#endif
+}
+
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+#ifdef DS4_TEST_HOOKS
+static unsigned m5_vis_metal_encodes;
+#endif
+
+static bool m5_vis_metal_encode(const ds4_model *vm, const ds4_mistral5_vision_weights *w,
+        const float *patches, const float *rope_cos, const float *rope_sin,
+        uint32_t width, uint32_t height, float *out) {
+    const uint32_t D = w->dim, F = w->ff_dim, E = w->proj_dim;
+    const uint32_t P = 3u * w->patch_size * w->patch_size;
+    if (ds4_gpu_commands_active() || !width || !height || width > UINT32_MAX / height / F) return false;
+    const uint32_t n = width * height, m = n / 4u;
+    const uint64_t row_bytes = (uint64_t)n * sizeof(float);
+    const uint64_t rope_bytes = row_bytes * (w->head_dim / 2u);
+    ds4_gpu_tensor *h = ds4_gpu_tensor_alloc(row_bytes * D);
+    ds4_gpu_tensor *tmp = ds4_gpu_tensor_alloc(row_bytes * D);
+    ds4_gpu_tensor *v = ds4_gpu_tensor_alloc(row_bytes * D);
+    /* Q and K expire before the FFN. Reuse those allocations for gate and up. */
+    ds4_gpu_tensor *q = ds4_gpu_tensor_alloc(row_bytes * F);
+    ds4_gpu_tensor *k = ds4_gpu_tensor_alloc(row_bytes * F);
+    ds4_gpu_tensor *rc = ds4_gpu_tensor_alloc(rope_bytes);
+    ds4_gpu_tensor *rs = ds4_gpu_tensor_alloc(rope_bytes);
+    bool ok = h && tmp && v && q && k && rc && rs &&
+              ds4_gpu_tensor_write(tmp, 0, patches, row_bytes * P) &&
+              ds4_gpu_tensor_write(rc, 0, rope_cos, rope_bytes) &&
+              ds4_gpu_tensor_write(rs, 0, rope_sin, rope_bytes) &&
+              ds4_gpu_begin_commands();
+    if (!ok) goto cleanup;
+
+/* The Qwen dense path keeps activations in FP32 even with BF16 weights.
+ * Half intermediates can overflow on full-resolution images. */
+#define M5_VIS_MM(y, weight, x, in_dim, out_dim, rows) \
+    ds4_gpu_qwen4_dense_mm_tensor(y, x, vm->map, vm->size, (weight)->abs_offset, (weight)->type, rows, in_dim, out_dim)
+#define M5_VIS_NORM(y, weight, x) \
+    ds4_gpu_m5_rmsnorm_tensor(y, x, vm->map, vm->size, (weight)->abs_offset, n, D, 0, w->norm_eps)
+    ok = ds4_gpu_matmul_f32_tensor(h, vm->map, vm->size, w->patch_conv->abs_offset, P, D, tmp, n);
+    if (ok && w->ln_pre) ok = M5_VIS_NORM(h, w->ln_pre, h);
+    for (uint32_t i = 0; ok && i < w->n_layers; i++) {
+        ok = M5_VIS_NORM(tmp, w->layer[i].attn_norm, h) &&
+             M5_VIS_MM(q, w->layer[i].attn_q, tmp, D, D, n) &&
+             M5_VIS_MM(k, w->layer[i].attn_k, tmp, D, D, n) &&
+             M5_VIS_MM(v, w->layer[i].attn_v, tmp, D, D, n) &&
+             ds4_gpu_m5_vis_attention(tmp, q, k, v, rc, rs, n, w->n_heads) &&
+             M5_VIS_MM(v, w->layer[i].attn_out, tmp, D, D, n) &&
+             ds4_gpu_add_tensor(h, h, v, n * D) &&
+             M5_VIS_NORM(tmp, w->layer[i].ffn_norm, h) &&
+             M5_VIS_MM(q, w->layer[i].ffn_gate, tmp, D, F, n) &&
+             M5_VIS_MM(k, w->layer[i].ffn_up, tmp, D, F, n) &&
+             ds4_gpu_swiglu_tensor(q, q, k, n * F, 0.0f, 1.0f) &&
+             M5_VIS_MM(v, w->layer[i].ffn_down, q, F, D, n) &&
+             ds4_gpu_add_tensor(h, h, v, n * D);
+    }
+    if (ok && w->pre_proj_norm) ok = M5_VIS_NORM(h, w->pre_proj_norm, h);
+    ok = ok && ds4_gpu_m5_vis_merge(tmp, h, width, height, D) &&
+         M5_VIS_MM(h, w->patch_merger, tmp, 4u * D, D, m) &&
+         M5_VIS_MM(tmp, w->proj0_w, h, D, E, m) &&
+         ds4_gpu_m5_vis_gelu(tmp, m * E, w->gelu_tanh) &&
+         M5_VIS_MM(h, w->proj2_w, tmp, E, E, m);
+#undef M5_VIS_NORM
+#undef M5_VIS_MM
+    if (!ds4_gpu_end_commands()) ok = false;
+    if (ok) ok = ds4_gpu_tensor_read(h, 0, out, (uint64_t)m * E * sizeof(float));
+    /* Never inject a non-finite image row into the text KV cache. Check
+     * exponent bits directly because release builds use -ffast-math. */
+    for (size_t i = 0; ok && i < (size_t)m * E; i++) {
+        uint32_t bits;
+        memcpy(&bits, out + i, sizeof(bits));
+        if ((bits & 0x7f800000u) == 0x7f800000u) {
+            fprintf(stderr, "ds4: non-finite Mistral 5 vision embedding at %zu\n", i);
+            ok = false;
+        }
+    }
+#ifdef DS4_TEST_HOOKS
+    if (ok) m5_vis_metal_encodes++;
+#endif
+cleanup:
+    ds4_gpu_tensor_free(rs);
+    ds4_gpu_tensor_free(rc);
+    ds4_gpu_tensor_free(k);
+    ds4_gpu_tensor_free(q);
+    ds4_gpu_tensor_free(v);
+    ds4_gpu_tensor_free(tmp);
+    ds4_gpu_tensor_free(h);
+    return ok;
+}
+#endif
+
 static int mistral5_vision_encode_image(
         const ds4_model                   *vm,
         const ds4_mistral5_vision_weights *vw,
         const ds4_image                   *image,
+        bool                               metal,
         float                            **out_emb,
         uint32_t                          *out_tokens,
         uint32_t                          *out_gw,
@@ -74072,18 +74192,7 @@ static int mistral5_vision_encode_image(
     }
     free(chw);
 
-    /* 3. patch_conv + ln_pre */
-    float *h = xmalloc((size_t)Np * D * sizeof(float));
-    m5_vis_mm_mt(vm, vw->patch_conv, patches, h, Np);
-    free(patches);
-    if (vw->ln_pre) {
-        const float *g = qwen4_ref_f32(vm, vw->ln_pre);
-        for (uint32_t i = 0; i < Np; i++) {
-            qwen4_ref_rms(h + (size_t)i * D, h + (size_t)i * D, g, D, vw->norm_eps);
-        }
-    }
-
-    /* 4. Precompute 2D RoPE (freqs[::2] for row, freqs[1::2] for col) */
+    /* 3. Precompute 2D RoPE (freqs[::2] for row, freqs[1::2] for col) */
     const uint32_t half = HD / 2u;
     const uint32_t qtr = HD / 4u;
     float *rope_cos = xmalloc((size_t)Np * half * sizeof(float));
@@ -74106,6 +74215,42 @@ static int mistral5_vision_encode_image(
         }
     }
     free(inv_freq);
+
+    *out_tokens = Nm;
+    *out_gw     = Wm;
+    *out_gh     = Hm;
+    *out_cw     = tw;
+    *out_ch     = th;
+
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    if (metal) {
+        float *out = xmalloc((size_t)Nm * E * sizeof(float));
+        const bool ok = m5_vis_metal_encode(vm, vw, patches, rope_cos, rope_sin, Wp, Hp, out);
+        free(rope_sin);
+        free(rope_cos);
+        free(patches);
+        if (!ok) {
+            free(out);
+            if (err && err_cap) snprintf(err, err_cap, "Mistral 5 Metal vision encoding failed");
+            return 0;
+        }
+        *out_emb = out;
+        return 1;
+    }
+#else
+    (void)metal;
+#endif
+
+    /* 4. patch_conv + ln_pre */
+    float *h = xmalloc((size_t)Np * D * sizeof(float));
+    m5_vis_mm_mt(vm, vw->patch_conv, patches, h, Np);
+    free(patches);
+    if (vw->ln_pre) {
+        const float *g = qwen4_ref_f32(vm, vw->ln_pre);
+        for (uint32_t i = 0; i < Np; i++) {
+            qwen4_ref_rms(h + (size_t)i * D, h + (size_t)i * D, g, D, vw->norm_eps);
+        }
+    }
 
     /* 5. ViT transformer layers (bidirectional MHA + SwiGLU FFN) */
     float *xn   = xmalloc((size_t)Np * D * sizeof(float));
@@ -74249,12 +74394,7 @@ static int mistral5_vision_encode_image(
         }
     }
 
-    *out_emb    = p2;
-    *out_tokens = Nm;
-    *out_gw     = Wm;
-    *out_gh     = Hm;
-    *out_cw     = tw;
-    *out_ch     = th;
+    *out_emb = p2;
     return 1;
 }
 
@@ -78888,15 +79028,17 @@ static int ds4_engine_open_internal(ds4_engine **out,
             return 1;
         }
         if (ds4_model_is_mistral5()) {
-            if (external_vision) model_open(&e->vision_model, opt->vision_path, false, false);
+            if (external_vision) {
+                model_open(&e->vision_model, opt->vision_path, opt->backend == DS4_BACKEND_METAL, false);
+            }
             mistral5_vision_weights_bind(&e->mistral5_vision_weights, &e->vision_model);
             config_expect_u32("Mistral 5 vision projection_dim", e->mistral5_vision_weights.proj_dim, DS4_N_EMBD);
             e->vision_kind = DS4_VISION_MISTRAL5;
             e->vision_ready = true;
-            fprintf(stderr, "ds4: Mistral 5 vision encoder loaded (%u layers, dim=%u->%u, patch=%u, merge=%u)\n",
+            fprintf(stderr, "ds4: Mistral 5 vision encoder loaded (%u layers, dim=%u->%u, patch=%u, merge=%u, backend=%s)\n",
                     e->mistral5_vision_weights.n_layers, e->mistral5_vision_weights.dim,
                     e->mistral5_vision_weights.proj_dim, e->mistral5_vision_weights.patch_size,
-                    e->mistral5_vision_weights.spatial_merge_size);
+                    e->mistral5_vision_weights.spatial_merge_size, m5_vis_use_metal(e) ? "metal" : "cpu");
         } else {
         if (external_vision) {
             if (opt->backend != DS4_BACKEND_METAL &&
@@ -80775,7 +80917,8 @@ static int ds4_engine_vision_encode_image(
         float *embedding = NULL;
         uint32_t token_count = 0, gw = 0, gh = 0, cw = 0, ch = 0;
         if (!mistral5_vision_encode_image(&e->vision_model, &e->mistral5_vision_weights,
-                                          image, &embedding, &token_count, &gw, &gh, &cw, &ch,
+                                          image, m5_vis_use_metal(e),
+                                          &embedding, &token_count, &gw, &gh, &cw, &ch,
                                           error, error_cap)) {
             return 0;
         }

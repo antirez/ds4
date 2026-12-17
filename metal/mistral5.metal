@@ -1002,3 +1002,75 @@ kernel void kernel_m5_tp_filter_experts(
         w_out[gid]   = 0.0f;
     }
 }
+
+/* Pixtral uses adjacent real/imaginary pairs. All heads share the same
+ * precomputed row/column angles for a patch. */
+struct m5_vis_args { uint rows, heads; };
+
+kernel void kernel_m5_vis_rope(
+        constant m5_vis_args &args,
+        device float2 *q, device float2 *k,
+        device const float *rc, device const float *rs,
+        uint i [[thread_position_in_grid]]) {
+    if (i >= args.rows * args.heads * 64u) return;
+    const uint j = (i / (64u * args.heads)) * 64u + i % 64u;
+    const float c = rc[j], s = rs[j];
+    const float2 a = q[i], b = k[i];
+    q[i] = a * c + float2(-a.y, a.x) * s;
+    k[i] = b * c + float2(-b.y, b.x) * s;
+}
+
+/* Four 128-wide queries share each K/V load. The 2x2 merge guarantees
+ * a multiple of four patches. Online softmax avoids a quadratic score buffer. */
+kernel void kernel_m5_vis_attention(
+        constant m5_vis_args &args,
+        device const float4 *q, device const float4 *k, device const float4 *v,
+        device float4 *out,
+        uint2 group [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    const uint stride = args.heads * 32u;
+    const uint start = group.y * 32u + lane;
+    const uint row = group.x * 4u * stride + start;
+    const float4 q0 = q[row], q1 = q[row + stride];
+    const float4 q2 = q[row + 2u * stride], q3 = q[row + 3u * stride];
+    float4 a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float4 m = -INFINITY, denom = 0.0f;
+    for (uint j = 0; j < args.rows; j++) {
+        const uint i = j * stride + start;
+        const float4 key = k[i], value = v[i];
+        const float4 score = simd_sum(float4(dot(q0, key), dot(q1, key),
+                                             dot(q2, key), dot(q3, key))) * rsqrt(128.0f);
+        const float4 next = max(score, m);
+        const float4 old = exp(m - next), p = exp(score - next);
+        denom = denom * old + p;
+        a0 = a0 * old.x + p.x * value;
+        a1 = a1 * old.y + p.y * value;
+        a2 = a2 * old.z + p.z * value;
+        a3 = a3 * old.w + p.w * value;
+        m = next;
+    }
+    out[row]               = a0 / denom.x;
+    out[row + stride]      = a1 / denom.y;
+    out[row + 2u * stride] = a2 / denom.z;
+    out[row + 3u * stride] = a3 / denom.w;
+}
+
+/* PatchMerger flattens [channel, dy, dx], unlike Qwen's patch-major order. */
+kernel void kernel_m5_vis_merge(
+        constant uint2 &shape, device const float *x, device float4 *out,
+        uint2 gid [[thread_position_in_grid]]) {
+    const uint width = shape.x, dim = shape.y;
+    if (gid.x >= dim) return;
+    const uint patch = (gid.y / (width / 2u)) * 2u * width + (gid.y % (width / 2u)) * 2u;
+    device const float *p = x + patch * dim + gid.x;
+    out[gid.y * dim + gid.x] = float4(p[0], p[dim], p[width * dim], p[(width + 1u) * dim]);
+}
+
+kernel void kernel_m5_vis_gelu(
+        constant uint2 &args, device float *x, uint i [[thread_position_in_grid]]) {
+    if (i >= args.x) return;
+    const float a = x[i];
+    const float t = args.y ? tanh(0.7978845608028654f * (a + 0.044715f * a * a * a))
+                           : qwen4_vis_erf(a * 0.7071067811865475f);
+    x[i] = 0.5f * a * (1.0f + t);
+}
