@@ -16,6 +16,11 @@ static const char *weight_ptr(const void *map, uint64_t size, uint64_t off, uint
     if (!map || !bytes || off > size || bytes > size - off) return NULL;
     return cuda_model_range_ptr(map, off, bytes, "Mistral 5 weights", false);
 }
+
+static inline cudaStream_t m5_stream(void) { return (cudaStream_t)0; }
+static inline bool m5_stream_capturing(cudaStream_t) { return false; }
+static inline bool m5_use_mxfp4_mmq(void) { return ds4_mmq_init(0) == 0; }
+static inline bool m5_tp_disabled(void) { return true; }
 #else
 using qwen4_cuda::dot;
 using qwen4_cuda::scalar;
@@ -27,6 +32,14 @@ static const char *weight_ptr(const void *map, uint64_t size, uint64_t off, uint
     if (!map || !bytes || off > size || bytes > size - off) return NULL;
     return cuda_resolve_weight_ptr(map, off, bytes, 0, "Mistral 5 weights");
 }
+
+static inline cudaStream_t m5_stream(void) { return cuda_decode_stream(); }
+static inline bool m5_stream_capturing(cudaStream_t stream) {
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    return cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone;
+}
+static inline bool m5_use_mxfp4_mmq(void) { return cuda_use_mxfp4_mmq(); }
+static inline bool m5_tp_disabled(void) { return g_network_tp_rank < 0; }
 #endif
 
 static bool has_bytes(const ds4_gpu_tensor *t, uint64_t bytes) {
@@ -250,8 +263,7 @@ static float *mmq_down_scratch(size_t need_bytes, cudaStream_t stream) {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return NULL;
     if (g_ptr[dev] && g_cap[dev] >= need_bytes) return g_ptr[dev];
-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+    if (m5_stream_capturing(stream)) {
         return NULL;
     }
     size_t alloc_bytes = 4u * 1024u * 1024u;
@@ -641,8 +653,13 @@ __global__ void moe_router_kernel(int32_t *top_idx, float *top_w,
         }
         /* Intra-warp top-1 reduction via warp shuffle (zero barriers) */
         for (int off = 16; off > 0; off >>= 1) {
+#ifdef __HIP_PLATFORM_AMD__
+            const float ov = __shfl_down(best, off, 32);
+            const uint32_t oi = __shfl_down(best_e, off, 32);
+#else
             const float ov = __shfl_down_sync(0xffffffffu, best, off);
             const uint32_t oi = __shfl_down_sync(0xffffffffu, best_e, off);
+#endif
             if (ov > best || (ov == best && oi < best_e)) { best = ov; best_e = oi; }
         }
         if (lane == 0) { sh_v[warp] = best; sh_i[warp] = best_e; }
@@ -924,7 +941,7 @@ extern "C" int ds4_gpu_m5_embed_replicate_tensor(
     const char *embd = m5_gpu::weight_ptr(model_map, model_size, embd_offset, (uint64_t)n_vocab * stride);
     if (!embd) return 0;
     const dim3 grid((n_embd + 255u) / 256u, n_tokens);
-    m5_gpu::embed_replicate_kernel<<<grid, 256, 0, cuda_decode_stream()>>>(
+    m5_gpu::embed_replicate_kernel<<<grid, 256, 0, m5_gpu::m5_stream()>>>(
         (float *)R_out->ptr, (const int32_t *)token_ids->ptr, embd, weight_type, stride,
         n_tokens, n_embd, n_vocab, n_wr);
     return m5_gpu::ok_launch("Mistral 5 embed_replicate");
@@ -941,7 +958,7 @@ extern "C" int ds4_gpu_m5_wr_read_rms_tensor(
     const float *nw = (const float *)m5_gpu::weight_ptr(model_map, model_size, norm_offset, (uint64_t)n_embd * sizeof(float));
     if (!rl || !nw) return 0;
     const uint32_t tpb = (n_embd >= 2048u) ? 1024u : ((n_embd >= 1024u) ? 512u : 256u);
-    m5_gpu::wr_read_rms_kernel<<<n_tokens, tpb, 0, cuda_decode_stream()>>>(
+    m5_gpu::wr_read_rms_kernel<<<n_tokens, tpb, 0, m5_gpu::m5_stream()>>>(
         (float *)out->ptr, (const float *)R->ptr, rl, nw, n_tokens, n_embd, n_wr, eps);
     return m5_gpu::ok_launch("Mistral 5 wr_read_rms");
 }
@@ -958,7 +975,7 @@ extern "C" int ds4_gpu_m5_wr_write_tensor(
     const float *rl = (const float *)m5_gpu::weight_ptr(model_map, model_size, retain_offset, (uint64_t)n_wr * sizeof(float));
     if (!wl || !rl) return 0;
     const dim3 grid((n_embd + 255u) / 256u, n_tokens);
-    m5_gpu::wr_write_kernel<<<grid, 256, 0, cuda_decode_stream()>>>(
+    m5_gpu::wr_write_kernel<<<grid, 256, 0, m5_gpu::m5_stream()>>>(
         (float *)R->ptr, (const float *)u->ptr, u_add ? (const float *)u_add->ptr : NULL,
         wl, rl, n_tokens, n_embd, n_wr, max_forget);
     return m5_gpu::ok_launch("Mistral 5 wr_write");
@@ -973,7 +990,7 @@ extern "C" int ds4_gpu_m5_rmsnorm_tensor(
         !m5_gpu::has_bytes(x, (uint64_t)n_tokens * dim * sizeof(float))) return 0;
     const float *nw = (const float *)m5_gpu::weight_ptr(model_map, model_size, norm_offset, (uint64_t)dim * sizeof(float));
     if (!nw) return 0;
-    m5_gpu::rmsnorm_kernel<<<n_tokens, 256, 0, cuda_decode_stream()>>>(
+    m5_gpu::rmsnorm_kernel<<<n_tokens, 256, 0, m5_gpu::m5_stream()>>>(
         (float *)out->ptr, (const float *)x->ptr, nw, n_tokens, dim, dst_row_offset, eps);
     return m5_gpu::ok_launch("Mistral 5 rmsnorm");
 }
@@ -995,7 +1012,7 @@ extern "C" int ds4_gpu_m5_layernorm_tensor(
     const float *gw = (const float *)m5_gpu::weight_ptr(model_map, model_size, g_offset, (uint64_t)dim * sizeof(float));
     const float *bw = (const float *)m5_gpu::weight_ptr(model_map, model_size, b_offset, (uint64_t)dim * sizeof(float));
     if (!gw || !bw) return 0;
-    m5_gpu::layernorm_kernel<<<n_tokens, 256, 0, cuda_decode_stream()>>>(
+    m5_gpu::layernorm_kernel<<<n_tokens, 256, 0, m5_gpu::m5_stream()>>>(
         (float *)out->ptr, (const float *)x->ptr, gw, bw, n_tokens, dim,
         use_dpos ? 0u : dst_row_offset, use_dpos ? m5_gpu::g_m5_d_pos0 : NULL, eps);
     return m5_gpu::ok_launch("Mistral 5 layernorm");
@@ -1004,7 +1021,7 @@ extern "C" int ds4_gpu_m5_layernorm_tensor(
 extern "C" int ds4_gpu_m5_sqrelu_tensor(ds4_gpu_tensor *x, uint32_t count, float clamp_scale) {
     if (!count) return 1;
     if (!m5_gpu::has_bytes(x, (uint64_t)count * sizeof(float))) return 0;
-    m5_gpu::sqrelu_kernel<<<(count + 255u) / 256u, 256, 0, cuda_decode_stream()>>>(
+    m5_gpu::sqrelu_kernel<<<(count + 255u) / 256u, 256, 0, m5_gpu::m5_stream()>>>(
         (float *)x->ptr, count, clamp_scale);
     return m5_gpu::ok_launch("Mistral 5 sqrelu");
 }
@@ -1022,7 +1039,7 @@ extern "C" int ds4_gpu_m5_conv1d_silu_tensor(
         (hist_snap_t0 && !m5_gpu::has_bytes(hist_snap_t0, (uint64_t)ht * channels * sizeof(float)))) return 0;
     const float *cw = (const float *)m5_gpu::weight_ptr(model_map, model_size, cw_offset, (uint64_t)channels * conv_k * sizeof(float));
     if (!cw) return 0;
-    m5_gpu::conv1d_silu_kernel<<<(channels + 255u) / 256u, 256, 0, cuda_decode_stream()>>>(
+    m5_gpu::conv1d_silu_kernel<<<(channels + 255u) / 256u, 256, 0, m5_gpu::m5_stream()>>>(
         (float *)out->ptr, (float *)hist->ptr,
         hist_snap_t0 ? (float *)hist_snap_t0->ptr : NULL,
         (const float *)x->ptr, cw, n_tokens, channels, conv_k);
@@ -1044,7 +1061,7 @@ extern "C" int ds4_gpu_m5_gdp_scan_tensor(
     if (!m5_gpu::has_bytes(o_out, (uint64_t)n_tokens * v_heads * v_head_dim * sizeof(float)) ||
         !m5_gpu::has_bytes(S_buf, (uint64_t)v_heads * qk_head_dim * v_head_dim * sizeof(float)) ||
         (S_snap_t0 && !m5_gpu::has_bytes(S_snap_t0, (uint64_t)v_heads * qk_head_dim * v_head_dim * sizeof(float)))) return 0;
-    m5_gpu::gdp_scan_kernel<<<v_heads, v_head_dim, 0, cuda_decode_stream()>>>(
+    m5_gpu::gdp_scan_kernel<<<v_heads, v_head_dim, 0, m5_gpu::m5_stream()>>>(
         (float *)o_out->ptr, (float *)S_buf->ptr,
         S_snap_t0 ? (float *)S_snap_t0->ptr : NULL,
         (const float *)q->ptr, (const float *)k->ptr, (const float *)v->ptr,
@@ -1065,7 +1082,7 @@ extern "C" int ds4_gpu_m5_gdp_gated_rms_tensor(
     const float *nw = (const float *)m5_gpu::weight_ptr(model_map, model_size, norm_offset, total * sizeof(float));
     if (!nw) return 0;
     const dim3 grid(n_groups, n_tokens);
-    m5_gpu::gdp_gated_rms_kernel<<<grid, 256, 0, cuda_decode_stream()>>>(
+    m5_gpu::gdp_gated_rms_kernel<<<grid, 256, 0, m5_gpu::m5_stream()>>>(
         (float *)out->ptr, (const float *)o->ptr, (const float *)gate->ptr, nw,
         n_tokens, n_groups, group_size, eps);
     return m5_gpu::ok_launch("Mistral 5 gdp_gated_rms");
@@ -1081,7 +1098,7 @@ extern "C" int ds4_gpu_m5_kv_store_tensor(
         !m5_gpu::has_bytes(k_in, (uint64_t)n_tokens * kv_dim * sizeof(float)) ||
         !m5_gpu::has_bytes(v_in, (uint64_t)n_tokens * kv_dim * sizeof(float))) return 0;
     const dim3 grid((kv_dim + 255u) / 256u, n_tokens);
-    m5_gpu::kv_store_kernel<<<grid, 256, 0, cuda_decode_stream()>>>(
+    m5_gpu::kv_store_kernel<<<grid, 256, 0, m5_gpu::m5_stream()>>>(
         (float *)kv_k->ptr, (float *)kv_v->ptr, (const float *)k_in->ptr, (const float *)v_in->ptr,
         n_tokens, kv_dim, pos0, m5_gpu::g_m5_d_pos0);
     return m5_gpu::ok_launch("Mistral 5 kv_store");
@@ -1102,11 +1119,11 @@ extern "C" int ds4_gpu_m5_dsa_select_tensor(
     const uint32_t span = m5_gpu::g_m5_d_pos0 ? stride : max_seq;
     const uint32_t bx = ((span + 255u) / 256u) < 64u ? ((span + 255u) / 256u) : 64u;
     const dim3 grid(bx ? bx : 1u, n_tokens);
-    m5_gpu::dsa_scores_kernel<<<grid, 256, 0, cuda_decode_stream()>>>(
+    m5_gpu::dsa_scores_kernel<<<grid, 256, 0, m5_gpu::m5_stream()>>>(
         (float *)scores->ptr, (const float *)qi->ptr, (const float *)wi->ptr, (const float *)idx_k->ptr,
         n_tokens, pos0, m5_gpu::g_m5_d_pos0, idx_heads, idx_head_dim, top_k, stride);
     if (!m5_gpu::ok_launch("Mistral 5 dsa_scores")) return 0;
-    m5_gpu::dsa_topk_kernel<<<n_tokens, 256, 0, cuda_decode_stream()>>>(
+    m5_gpu::dsa_topk_kernel<<<n_tokens, 256, 0, m5_gpu::m5_stream()>>>(
         (int32_t *)sel->ptr, (float *)scores->ptr, n_tokens, pos0, m5_gpu::g_m5_d_pos0, top_k, stride);
     return m5_gpu::ok_launch("Mistral 5 dsa_topk");
 }
@@ -1120,7 +1137,7 @@ extern "C" int ds4_gpu_m5_attn_nope_mqa_tensor(
     if (!m5_gpu::has_bytes(out, (uint64_t)n_tokens * n_heads * head_dim * sizeof(float)) ||
         !m5_gpu::has_bytes(q, (uint64_t)n_tokens * n_heads * head_dim * sizeof(float))) return 0;
     const dim3 grid(n_heads, n_tokens);
-    m5_gpu::attn_nope_mqa_kernel<<<grid, head_dim, 0, cuda_decode_stream()>>>(
+    m5_gpu::attn_nope_mqa_kernel<<<grid, head_dim, 0, m5_gpu::m5_stream()>>>(
         (float *)out->ptr, (const float *)q->ptr, (const float *)kv_k->ptr, (const float *)kv_v->ptr,
         sel ? (const int32_t *)sel->ptr : NULL,
         n_tokens, pos0, m5_gpu::g_m5_d_pos0, n_heads, n_kv_heads, head_dim, dsa_top_k);
@@ -1138,7 +1155,7 @@ extern "C" int ds4_gpu_m5_moe_router_tensor(
         !m5_gpu::has_bytes(logits, (uint64_t)n_tokens * n_experts * sizeof(float))) return 0;
     const float *bias = (const float *)m5_gpu::weight_ptr(model_map, model_size, bias_offset, (uint64_t)n_experts * sizeof(float));
     if (!bias) return 0;
-    m5_gpu::moe_router_kernel<<<n_tokens, 256, 0, cuda_decode_stream()>>>(
+    m5_gpu::moe_router_kernel<<<n_tokens, 256, 0, m5_gpu::m5_stream()>>>(
         (int32_t *)top_idx->ptr, (float *)top_w->ptr, (const float *)logits->ptr, bias,
         n_tokens, n_experts, top_k, bias_logit, routed_scale);
     return m5_gpu::ok_launch("Mistral 5 moe_router");
@@ -1148,13 +1165,13 @@ static int m5_try_mxfp4_mmq_up(
         float *h_out, const float *latent, const int32_t *ids, const void *W,
         uint32_t n_tokens, uint32_t n_experts, uint32_t top_k,
         uint32_t latent_dim, uint32_t ff_exp, float clamp_scale) {
-    if ((latent_dim % 256u) != 0u || !cuda_use_mxfp4_mmq()) return 0;
-    const cudaStream_t stream = cuda_decode_stream();
+    if ((latent_dim % 256u) != 0u || !m5_gpu::m5_use_mxfp4_mmq()) return 0;
+    const cudaStream_t stream = m5_gpu::m5_stream();
     int rc = -1;
     if (n_tokens <= 8u) {
         rc = ds4_mmq_mxfp4_moe_vec(W, latent, ids, h_out,
                 (int)ff_exp, (int)latent_dim, (int)n_tokens, (int)n_experts, (int)top_k, stream);
-    } else if (g_network_tp_rank < 0) {
+    } else if (m5_gpu::m5_tp_disabled()) {
         rc = ds4_mmq_mxfp4_moe(W, latent, ids, h_out,
                 (int)ff_exp, (int)latent_dim, (int)n_tokens, (int)n_experts, (int)top_k, stream);
     }
@@ -1168,8 +1185,8 @@ static int m5_try_mxfp4_mmq_down(
         float *out, const float *h_in, const int32_t *ids, const float *top_w, const void *W,
         uint32_t n_tokens, uint32_t n_experts, uint32_t top_k,
         uint32_t ff_exp, uint32_t latent_dim) {
-    if ((ff_exp % 256u) != 0u || !cuda_use_mxfp4_mmq()) return 0;
-    const cudaStream_t stream = cuda_decode_stream();
+    if ((ff_exp % 256u) != 0u || !m5_gpu::m5_use_mxfp4_mmq()) return 0;
+    const cudaStream_t stream = m5_gpu::m5_stream();
     const size_t need = (size_t)n_tokens * top_k * latent_dim * sizeof(float);
     float *scratch = m5_gpu::mmq_down_scratch(need, stream);
     if (n_tokens <= 8u) {
@@ -1186,7 +1203,7 @@ static int m5_try_mxfp4_mmq_down(
         }
         return 0;
     }
-    if (g_network_tp_rank < 0) {
+    if (m5_gpu::m5_tp_disabled()) {
         if (scratch && ds4_mmq_mxfp4_moe(W, h_in, ids, scratch,
                 (int)latent_dim, (int)ff_exp, (int)(n_tokens * top_k), (int)n_experts, 1, stream) == 0) {
             m5_gpu::moe_down_weighted_sum_kernel<<<dim3((latent_dim + 255u) / 256u, n_tokens), 256, 0, stream>>>(
@@ -1213,7 +1230,7 @@ extern "C" int ds4_gpu_m5_moe_experts_up_sqrelu_tensor(
         if (mmq_rc != 0) return mmq_rc > 0 ? 1 : 0;
     }
     if (weight_type == 39u && (latent_dim & 31u) == 0u) {
-        m5_gpu::moe_up_sqrelu_mxfp4_kernel<<<dim3((ff_exp + 7u) / 8u, n_tokens * top_k), 128, 0, cuda_decode_stream()>>>(
+        m5_gpu::moe_up_sqrelu_mxfp4_kernel<<<dim3((ff_exp + 7u) / 8u, n_tokens * top_k), 128, 0, m5_gpu::m5_stream()>>>(
             (float *)h_out->ptr, (const float *)latent->ptr, (const int32_t *)top_idx->ptr, W,
             n_tokens, top_k, latent_dim, ff_exp, row_stride, exp_stride, clamp_scale);
         return m5_gpu::ok_launch("Mistral 5 moe_up_mxfp4");
@@ -1221,7 +1238,7 @@ extern "C" int ds4_gpu_m5_moe_experts_up_sqrelu_tensor(
     const m5_gpu::LaunchMoeUp fn{
         (float *)h_out->ptr, (const float *)latent->ptr, (const int32_t *)top_idx->ptr, W,
         n_tokens, top_k, latent_dim, ff_exp, row_stride, exp_stride, clamp_scale,
-        dim3((ff_exp + 3u) / 4u, n_tokens * top_k), cuda_decode_stream()
+        dim3((ff_exp + 3u) / 4u, n_tokens * top_k), m5_gpu::m5_stream()
     };
     return m5_gpu::dispatch_quant(weight_type, fn) && m5_gpu::ok_launch("Mistral 5 moe_up");
 }
@@ -1241,7 +1258,7 @@ extern "C" int ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(
         if (mmq_rc != 0) return mmq_rc > 0 ? 1 : 0;
     }
     if (weight_type == 39u && (latent_dim & 31u) == 0u) {
-        m5_gpu::moe_up_sqrelu_mxfp4_kernel<<<dim3((ff_exp + 7u) / 8u, n_tokens * top_k), 128, 0, cuda_decode_stream()>>>(
+        m5_gpu::moe_up_sqrelu_mxfp4_kernel<<<dim3((ff_exp + 7u) / 8u, n_tokens * top_k), 128, 0, m5_gpu::m5_stream()>>>(
             (float *)h_out->ptr, (const float *)latent->ptr, (const int32_t *)slot_idx->ptr,
             (const char *)w_up_pool->ptr,
             n_tokens, top_k, latent_dim, ff_exp, row_stride, exp_stride, clamp_scale);
@@ -1251,7 +1268,7 @@ extern "C" int ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(
         (float *)h_out->ptr, (const float *)latent->ptr, (const int32_t *)slot_idx->ptr,
         (const char *)w_up_pool->ptr,
         n_tokens, top_k, latent_dim, ff_exp, row_stride, exp_stride, clamp_scale,
-        dim3((ff_exp + 3u) / 4u, n_tokens * top_k), cuda_decode_stream()
+        dim3((ff_exp + 3u) / 4u, n_tokens * top_k), m5_gpu::m5_stream()
     };
     return m5_gpu::dispatch_quant(weight_type, fn) && m5_gpu::ok_launch("Mistral 5 moe_up_buf");
 }
@@ -1274,7 +1291,7 @@ extern "C" int ds4_gpu_m5_moe_experts_down_accum_tensor(
         if (mmq_rc != 0) return mmq_rc > 0 ? 1 : 0;
     }
     if (weight_type == 39u && (ff_exp & 31u) == 0u) {
-        m5_gpu::moe_down_accum_mxfp4_kernel<<<dim3((latent_dim + 1u) / 2u, n_tokens), 128, 0, cuda_decode_stream()>>>(
+        m5_gpu::moe_down_accum_mxfp4_kernel<<<dim3((latent_dim + 1u) / 2u, n_tokens), 128, 0, m5_gpu::m5_stream()>>>(
             (float *)out->ptr, (const float *)h_in->ptr, (const int32_t *)top_idx->ptr,
             (const float *)top_w->ptr, W, n_tokens, top_k, ff_exp, latent_dim, row_stride, exp_stride);
         return m5_gpu::ok_launch("Mistral 5 moe_down_mxfp4");
@@ -1283,7 +1300,7 @@ extern "C" int ds4_gpu_m5_moe_experts_down_accum_tensor(
         (float *)out->ptr, (const float *)h_in->ptr, (const int32_t *)top_idx->ptr,
         (const float *)top_w->ptr, W,
         n_tokens, top_k, ff_exp, latent_dim, row_stride, exp_stride,
-        dim3((latent_dim + 3u) / 4u, n_tokens), cuda_decode_stream()
+        dim3((latent_dim + 3u) / 4u, n_tokens), m5_gpu::m5_stream()
     };
     return m5_gpu::dispatch_quant(weight_type, fn) && m5_gpu::ok_launch("Mistral 5 moe_down");
 }
@@ -1305,7 +1322,7 @@ extern "C" int ds4_gpu_m5_moe_experts_down_accum_buf_tensor(
         if (mmq_rc != 0) return mmq_rc > 0 ? 1 : 0;
     }
     if (weight_type == 39u && (ff_exp & 31u) == 0u) {
-        m5_gpu::moe_down_accum_mxfp4_kernel<<<dim3((latent_dim + 1u) / 2u, n_tokens), 128, 0, cuda_decode_stream()>>>(
+        m5_gpu::moe_down_accum_mxfp4_kernel<<<dim3((latent_dim + 1u) / 2u, n_tokens), 128, 0, m5_gpu::m5_stream()>>>(
             (float *)out->ptr, (const float *)h_in->ptr, (const int32_t *)slot_idx->ptr,
             (const float *)top_w->ptr, (const char *)w_dn_pool->ptr,
             n_tokens, top_k, ff_exp, latent_dim, row_stride, exp_stride);
@@ -1315,7 +1332,7 @@ extern "C" int ds4_gpu_m5_moe_experts_down_accum_buf_tensor(
         (float *)out->ptr, (const float *)h_in->ptr, (const int32_t *)slot_idx->ptr,
         (const float *)top_w->ptr, (const char *)w_dn_pool->ptr,
         n_tokens, top_k, ff_exp, latent_dim, row_stride, exp_stride,
-        dim3((latent_dim + 3u) / 4u, n_tokens), cuda_decode_stream()
+        dim3((latent_dim + 3u) / 4u, n_tokens), m5_gpu::m5_stream()
     };
     return m5_gpu::dispatch_quant(weight_type, fn) && m5_gpu::ok_launch("Mistral 5 moe_down_buf");
 }
@@ -1332,7 +1349,7 @@ extern "C" int ds4_gpu_m5_dense_gemv_tensor(
     if (!W) return 0;
     const m5_gpu::LaunchDense fn{
         (float *)out->ptr, W, (const float *)x->ptr, n_tokens, in_dim, out_dim, stride,
-        dim3((out_dim + 3u) / 4u, n_tokens), cuda_decode_stream()
+        dim3((out_dim + 3u) / 4u, n_tokens), m5_gpu::m5_stream()
     };
     return m5_gpu::dispatch_quant(weight_type, fn) && m5_gpu::ok_launch("Mistral 5 dense_gemv");
 }
@@ -1346,7 +1363,7 @@ extern "C" int ds4_gpu_m5_tp_filter_experts_tensor(
         !m5_gpu::has_bytes(w_out, (uint64_t)count * sizeof(float)) ||
         !m5_gpu::has_bytes(idx_in, (uint64_t)count * sizeof(int32_t)) ||
         !m5_gpu::has_bytes(w_in, (uint64_t)count * sizeof(float))) return 0;
-    m5_gpu::tp_filter_experts_kernel<<<(count + 63u) / 64u, 64, 0, cuda_decode_stream()>>>(
+    m5_gpu::tp_filter_experts_kernel<<<(count + 63u) / 64u, 64, 0, m5_gpu::m5_stream()>>>(
         (int32_t *)idx_out->ptr, (float *)w_out->ptr,
         (const int32_t *)idx_in->ptr, (const float *)w_in->ptr,
         count, exp_first, exp_count);

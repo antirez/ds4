@@ -502,7 +502,9 @@ def test_tokenizer_and_generation(tmp: str) -> None:
 def detect_gpu_flag() -> str | None:
     if sys.platform == "darwin":
         return "--metal"
-    if os.environ.get("DS4_TEST_CUDA") == "1" or os.path.exists("/dev/nvidia0") or os.path.exists("/dev/kfd"):
+    if os.environ.get("DS4_TEST_ROCM") == "1" or (os.path.exists("/dev/kfd") and not os.path.exists("/dev/nvidia0")):
+        return "--rocm"
+    if os.environ.get("DS4_TEST_CUDA") == "1" or os.path.exists("/dev/nvidia0"):
         return "--cuda"
     return None
 
@@ -515,7 +517,7 @@ def test_metal_vs_cpu_parity(tmp: str) -> None:
     if gpu_flag is None:
         print("[SKIP] gpu_vs_cpu_parity (no GPU detected)")
         return
-    gpu_name = "Metal" if gpu_flag == "--metal" else "CUDA/ROCm"
+    gpu_name = "Metal" if gpu_flag == "--metal" else ("ROCm" if gpu_flag == "--rocm" else "CUDA")
 
     seq8 = [1, 65, 66, 67, 68, 69, 70, 71]
     tok_csv = ",".join(str(t) for t in seq8)
@@ -576,8 +578,8 @@ def test_metal_vs_cpu_parity(tmp: str) -> None:
                 max(range(V), key=lambda i: cpu[t * V + i]) == max(range(V), key=lambda i: got[t * V + i])
                 for t in range(T)
             )
-            if gpu_flag == "--cuda" and quant == "q8_0":
-                # CUDA ds4_gpu_matmul_q8_0_tensor uses fast dp4a/MMQ with Q8_1 activation quantization
+            if gpu_flag in ("--cuda", "--rocm") and quant == "q8_0":
+                # CUDA/ROCm ds4_gpu_matmul_q8_0_tensor uses fast dp4a/MMQ with Q8_1 activation quantization
                 # (vs FP32 activations on CPU); MXFP4 exactness is verified separately by m5_metal_f32_mxfp4_exps.
                 assert mean_cos >= 0.95, f"{label} chunk={ch}: mean_cos={mean_cos:.6f} < 0.95 (mad={mad:.3e})"
                 mads[ch] = mad
@@ -614,7 +616,7 @@ def test_metal_ssd_streaming_parity(tmp: str) -> None:
     if gpu_flag is None:
         print("[SKIP] gpu_ssd_streaming_parity (no GPU detected)")
         return
-    gpu_name = "Metal" if gpu_flag == "--metal" else "CUDA/ROCm"
+    gpu_name = "Metal" if gpu_flag == "--metal" else ("ROCm" if gpu_flag == "--rocm" else "CUDA")
 
     seq8 = [1, 65, 66, 67, 68, 69, 70, 71]
     tok_csv = ",".join(str(t) for t in seq8)
@@ -938,8 +940,8 @@ def test_tensor_parallel_parity(tmp: str) -> None:
     over loopback TCP produces byte-for-byte identical output to single-GPU on
     both F32+DSA and Q8_0+MXFP4 checkpoints, while sharding routed experts 50/50."""
     gpu_flag = detect_gpu_flag()
-    if not gpu_flag:
-        print("[SKIP] tensor_parallel_parity: no GPU backend available")
+    if not gpu_flag or gpu_flag == "--rocm":
+        print(f"[SKIP] tensor_parallel_parity: not supported on {gpu_flag or 'CPU'}")
         return
 
     for label, quant, exp_quant in (
