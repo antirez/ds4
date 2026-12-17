@@ -4041,13 +4041,14 @@ kernel void kernel_mul_mv_slots6_iq2_xxs_pair_swiglu_f32(
         device       char * dst_up,
         device       char * dst_mid,
         device const char * weights,
+        constant uchar *slots,
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
         ushort tiisg[[thread_index_in_simdgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
     const int iid1 = tgpig.z / args.nei0;
-    const int idx  = tgpig.z % args.nei0;
+    const int idx = slots[tgpig.z % args.nei0];
 
     tgpig.z = 0;
 
@@ -5164,13 +5165,14 @@ kernel void kernel_mul_mv_slots6_mxfp4_pair_swiglu_f32(
         device char *dst_up,
         device char *dst_mid,
         device const char *weights,
+        constant uchar *slots,
         threadgroup char *shmem [[threadgroup(0)]],
         uint3 tgpig [[threadgroup_position_in_grid]],
         ushort tiitg [[thread_index_in_threadgroup]],
         ushort tiisg [[thread_index_in_simdgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]]) {
     const int iid1 = tgpig.z / args.nei0;
-    const int idx = tgpig.z % args.nei0;
+    const int idx = slots[tgpig.z % args.nei0];
     device const char *gate_expert = gate0;
     device const char *up_expert = up0;
     switch (idx) {

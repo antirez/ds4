@@ -108,8 +108,16 @@ expert. As the file warms up we stop predicting. A wrong prediction can
 cost an extra read. Only the real router selects the six experts and their
 weights, in prefill and in generation.
 
+We can also start work on the six confirmed experts before the last read
+finishes. We submit the ones in memory together with the shared expert.
+As soon as both input matrices of another expert arrive, Metal can compute
+its activation while we read the output matrix. If several are ready we
+submit them together. Each result goes into its original slot, so the order
+in which the reads finish has no effect on the sum.
+
 For comparisons, set `DS4_METAL_V41_SSD_LOOKAHEAD=0` to disable prediction
 or `DS4_METAL_V41_SSD_LOOKAHEAD=1` to force it during streamed decode.
+`DS4_METAL_DISABLE_V41_STREAM_PAIRS=1` disables the progressive dispatch.
 `DS4_METAL_DISABLE_V41_DIRECT_PREFILL=1` uses the older memory-mapped
 layer reads. Unset the variables to restore the defaults.
 

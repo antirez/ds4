@@ -136,6 +136,24 @@ test-v41-ssd-lookahead: ds4-bench
 	done; \
 	test -s "$$dir/0.bin" && cmp "$$dir/0.bin" "$$dir/1.bin"
 
+# Compare every logit with the ordinary all-reads-complete path. A cold,
+# small cache exercises both newly loaded and already resident experts.
+.PHONY: test-v41-ssd-pairs
+test-v41-ssd-pairs: ds4-bench
+	@set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
+	for mode in reference progressive; do \
+	    unset DS4_METAL_DISABLE_V41_STREAM_PAIRS; \
+	    if test "$$mode" = reference; then export DS4_METAL_DISABLE_V41_STREAM_PAIRS=1; fi; \
+	    DS4_METAL_V41_SSD_LOOKAHEAD=1 DS4_BENCH_DECODE_LOGITS_HASH=1 \
+	    DS4_BENCH_DECODE_LOGITS_DUMP="$$dir/$$mode.bin" ./ds4-bench --metal -m "$(V41_GGUF)" \
+	        --ssd-streaming --ssd-streaming-cold --ssd-streaming-cache-experts 16GB \
+	        --ctx-start 64 --ctx-max 64 --gen-tokens 16 --teacher-forced-decode \
+	        --prompt-file speed-bench/promessi_sposi.txt \
+	        --csv "$$dir/$$mode.csv" 2>"$$dir/$$mode.log" || { cat "$$dir/$$mode.log"; exit 1; }; \
+	    test "$$(grep -c '^ds4-bench: decode-hash ' "$$dir/$$mode.log")" -eq 16; \
+	done; \
+	test -s "$$dir/reference.bin" && cmp "$$dir/reference.bin" "$$dir/progressive.bin"
+
 tests/test_v41_indexer_score.o: tests/test_v41_indexer_score.c ds4_gpu.h
 	$(CC) $(CFLAGS) -I. -c -o $@ $<
 
