@@ -45999,6 +45999,8 @@ struct ds4_vocab {
     int inst_end_id;
     int sys_start_id;
     int sys_end_id;
+    int settings_start_id;
+    int settings_end_id;
     bool tiktoken_bpe;
     int tiktoken_bpe_min_id;
     int tiktoken_bpe_max_id;
@@ -47058,6 +47060,122 @@ static void bpe_tokenize_text_qwen35(const ds4_vocab *vocab, const char *text, t
     }
 }
 
+#include "ds4_tekken_unicode.inc"
+
+#define DS4_TEKKEN_CLASS(name_, cp_) \
+    qwen4_urange_has(ds4_tekken_##name_##_ranges, \
+                     sizeof(ds4_tekken_##name_##_ranges) / sizeof(ds4_tekken_##name_##_ranges[0]), (cp_))
+
+/* Word part of the Tekken v15 split, starting after the optional prefix:
+ * U*W+ first, then U+W*, where U = Lu Lt Lm Lo M and W = Ll Lm Lo M.
+ * Returns the end of the match, or 0. */
+static uint64_t tekken_match_word(const char *text, uint64_t len, uint64_t pos, bool lower_form) {
+    uint64_t p = pos, shared_end = 0;
+    while (p < len) {
+        qwen4_char_info c = qwen4_char_at(text, len, p);
+        if (!c.valid || !(c.letter || c.mark) || DS4_TEKKEN_CLASS(lower, c.cp)) break;
+        p = c.next;
+        if (c.mark || !DS4_TEKKEN_CLASS(upper, c.cp)) shared_end = p;
+    }
+    if (!lower_form) return p > pos ? p : 0;
+    const uint64_t upper_end = p;
+    while (p < len) {
+        qwen4_char_info c = qwen4_char_at(text, len, p);
+        if (!c.valid || !(c.letter || c.mark) || (!c.mark && DS4_TEKKEN_CLASS(upper, c.cp))) break;
+        p = c.next;
+    }
+    /* without a lowercase tail U* backtracks to the last char that is also in W */
+    return p > upper_end ? p : shared_end;
+}
+
+/* Mistral 5 pre-tokenization, the split pattern of tekken.json v15:
+ *   [^\r\n\p{L}\p{N}]?U*W+ | [^\r\n\p{L}\p{N}]?U+W* |
+ *   \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})) | \p{N}{1,2} |
+ *    ?[^\s\p{L}\p{N}]+[\r\n/]* | \s*[\r\n]+ | \s+(?!\S) | \s+ */
+static void bpe_tokenize_text_tekken(const ds4_vocab *vocab, const char *text, token_vec *out) {
+    const uint64_t len = strlen(text);
+    uint64_t pos = 0;
+
+    while (pos < len) {
+        const uint64_t start = pos;
+        qwen4_char_info cur = qwen4_char_at(text, len, pos);
+        if (!cur.valid) break;
+
+        if (cur.number) {
+            uint64_t p = pos;
+            uint64_t n = 0;
+            while (p < len) {
+                qwen4_char_info c = qwen4_char_at(text, len, p);
+                if (!c.valid || !c.number) break;
+                p = c.next;
+                n++;
+            }
+            /* groups of three counted from the right */
+            uint64_t take = n % 3u ? n % 3u : 3u;
+            while (pos < p) {
+                const uint64_t piece = pos;
+                for (uint64_t i = 0; i < take; i++) pos = qwen4_char_at(text, len, pos).next;
+                bpe_emit_piece(vocab, (ds4_str){ text + piece, pos - piece }, out);
+                take = 3u;
+            }
+            continue;
+        }
+
+        if (cur.cp != '\r' && cur.cp != '\n') {
+            uint64_t end = 0;
+            for (int lower_form = 1; lower_form >= 0 && !end; lower_form--) {
+                if (!cur.letter) end = tekken_match_word(text, len, cur.next, lower_form);
+                if (!end && (cur.letter || cur.mark)) end = tekken_match_word(text, len, pos, lower_form);
+            }
+            if (end) {
+                pos = end;
+                bpe_emit_piece(vocab, (ds4_str){ text + start, pos - start }, out);
+                continue;
+            }
+        }
+
+        {
+            uint64_t p = cur.cp == ' ' ? cur.next : pos;
+            const uint64_t first = p;
+            while (p < len) {
+                qwen4_char_info c = qwen4_char_at(text, len, p);
+                if (!c.valid || c.space || c.letter || c.number) break;
+                p = c.next;
+            }
+            if (p > first) {
+                while (p < len && (text[p] == '\r' || text[p] == '\n' || text[p] == '/')) p++;
+                pos = p;
+                bpe_emit_piece(vocab, (ds4_str){ text + start, pos - start }, out);
+                continue;
+            }
+        }
+
+        if (cur.space) {
+            uint64_t p = pos;
+            uint64_t last_newline_end = 0;
+            uint64_t last_ws_start = pos;
+            int nspace = 0;
+            while (p < len) {
+                qwen4_char_info c = qwen4_char_at(text, len, p);
+                if (!c.valid || !c.space) break;
+                last_ws_start = p;
+                if (c.cp == '\r' || c.cp == '\n') last_newline_end = c.next;
+                p = c.next;
+                nspace++;
+            }
+            if (last_newline_end) pos = last_newline_end;
+            else if (nspace > 1 && p < len) pos = last_ws_start;
+            else pos = p;
+            bpe_emit_piece(vocab, (ds4_str){ text + start, pos - start }, out);
+            continue;
+        }
+
+        pos = cur.next;
+        if (pos == start) pos = next_utf8_char(text, len, pos);
+        bpe_emit_piece(vocab, (ds4_str){ text + start, pos - start }, out);
+    }
+}
+
 /*
  * DeepSeek V4 Flash declares tokenizer.ggml.pre = "joyai-llm".  The split
  * below mirrors the JoyAI BPE pre-tokenizer for the cases this model
@@ -47081,7 +47199,11 @@ static void bpe_tokenize_text(const ds4_vocab *vocab, const char *text, token_ve
         bpe_tokenize_text_glm4(vocab, text, out);
         return;
     }
-    if (ds4_model_is_qwen4() || ds4_model_is_mistral5()) {
+    if (ds4_model_is_mistral5()) {
+        bpe_tokenize_text_tekken(vocab, text, out);
+        return;
+    }
+    if (ds4_model_is_qwen4()) {
         bpe_tokenize_text_qwen35(vocab, text, out);
         return;
     }
@@ -47225,6 +47347,8 @@ static void vocab_load(ds4_vocab *vocab, const ds4_model *model) {
     vocab->inst_end_id = -1;
     vocab->sys_start_id = -1;
     vocab->sys_end_id = -1;
+    vocab->settings_start_id = -1;
+    vocab->settings_end_id = -1;
     vocab->tiktoken_bpe_min_id = 0;
     vocab->tiktoken_bpe_max_id = vocab->n_vocab;
 
@@ -47243,6 +47367,8 @@ static void vocab_load(ds4_vocab *vocab, const ds4_model *model) {
         vocab->inst_end_id = vocab_lookup_optional(vocab, "[/INST]");
         vocab->sys_start_id = vocab_lookup_optional(vocab, "[SYSTEM_PROMPT]");
         vocab->sys_end_id = vocab_lookup_optional(vocab, "[/SYSTEM_PROMPT]");
+        vocab->settings_start_id = vocab_lookup_optional(vocab, "[MODEL_SETTINGS]");
+        vocab->settings_end_id = vocab_lookup_optional(vocab, "[/MODEL_SETTINGS]");
         vocab->system_id = vocab->sys_start_id;
         vocab->user_id = vocab->inst_start_id;
         vocab->assistant_id = vocab->inst_end_id;
@@ -47381,6 +47507,16 @@ const char *ds4_deepseek41_reasoning_effort_text(ds4_think_mode mode) {
 static void chat_push_think_prefix(const ds4_vocab *vocab,
                                    ds4_think_mode   think_mode,
                                    token_vec       *out) {
+    if (ds4_model_is_mistral5()) {
+        /* Unlike the other families this follows the system prompt. */
+        const char *settings = ds4_mistral5_model_settings_text(think_mode);
+        if (settings && vocab->settings_start_id >= 0 && vocab->settings_end_id >= 0) {
+            token_vec_push(out, vocab->settings_start_id);
+            bpe_tokenize_text(vocab, settings, out);
+            token_vec_push(out, vocab->settings_end_id);
+        }
+        return;
+    }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA) {
         const char *effort = ds4_glm_reasoning_effort_text(think_mode);
         if (effort) {
@@ -47461,6 +47597,17 @@ static void qwen4_chat_system(const ds4_vocab *vocab, const char *system, ds4_th
     qwen4_chat_close(vocab, out);
 }
 
+/* mistral-common v15 always renders the reasoning effort between the system
+ * prompt and the first [INST]. Only low, high and max exist. */
+const char *ds4_mistral5_model_settings_text(ds4_think_mode mode) {
+    switch (mode) {
+    case DS4_THINK_NONE: return NULL;
+    case DS4_THINK_LOW:  return "{\"reasoning_effort\": \"low\"}";
+    case DS4_THINK_MAX:  return "{\"reasoning_effort\": \"max\"}";
+    default:             return "{\"reasoning_effort\": \"high\"}";
+    }
+}
+
 static void encode_chat_prompt(
         const ds4_vocab *vocab,
         const char      *system,
@@ -47481,6 +47628,7 @@ static void encode_chat_prompt(
                 bpe_tokenize_text(vocab, system, out);
             }
         }
+        chat_push_think_prefix(vocab, think_mode, out);
         token_vec_push(out, vocab->inst_start_id);
         bpe_tokenize_text(vocab, prompt, out);
         token_vec_push(out, vocab->inst_end_id);
@@ -47575,6 +47723,8 @@ static bool special_token_at(const ds4_vocab *vocab, const char *p, int *token, 
         {"[/INST]",                vocab->inst_end_id},
         {"[SYSTEM_PROMPT]",        vocab->sys_start_id},
         {"[/SYSTEM_PROMPT]",       vocab->sys_end_id},
+        {"[MODEL_SETTINGS]",       vocab->settings_start_id},
+        {"[/MODEL_SETTINGS]",      vocab->settings_end_id},
         {"[THINK]",                ds4_model_is_mistral5() ? vocab->think_start_id : -1},
         {"[/THINK]",               ds4_model_is_mistral5() ? vocab->think_end_id : -1},
         {"[TOOL_CALLS]",           ds4_model_is_mistral5() ? vocab->tool_call_start_id : -1},
@@ -64630,6 +64780,7 @@ uint32_t ds4_think_max_min_context(void) {
 
 ds4_think_mode ds4_think_mode_for_context(ds4_think_mode mode, int ctx_size) {
     if (DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK41 && DS4_MODEL_VARIANT != DS4_VARIANT_QWEN4_35B &&
+        !ds4_model_is_mistral5() &&
         mode == DS4_THINK_MAX && (uint32_t)(ctx_size > 0 ? ctx_size : 0) < DS4_THINK_MAX_MIN_CONTEXT) {
         return DS4_THINK_HIGH;
     }

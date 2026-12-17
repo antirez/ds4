@@ -539,7 +539,7 @@ def build_synthetic_tekken_tokens(vocab_size: int = 1024, num_special: int = 64)
     Ranks [0..num_special-1] are special tokens (matching real Tekken special IDs
     where applicable: 0=<unk>, 1=<s>, 2=</s>, 3=[INST], 4=[/INST], 10=[IMG],
     11=<pad>, 12=[IMG_BREAK], 13=[IMG_END], 17=[SYSTEM_PROMPT], 18=[/SYSTEM_PROMPT],
-    34=[THINK], 35=[/THINK]).
+    34=[THINK], 35=[/THINK], 36=[MODEL_SETTINGS], 37=[/MODEL_SETTINGS]).
     Ranks [num_special..num_special+255] are the 256 single bytes.
     Remaining ranks are common multi-byte ASCII words/subwords for BPE merges.
     """
@@ -563,6 +563,8 @@ def build_synthetic_tekken_tokens(vocab_size: int = 1024, num_special: int = 64)
         18: "[/SYSTEM_PROMPT]",
         34: "[THINK]",
         35: "[/THINK]",
+        36: "[MODEL_SETTINGS]",
+        37: "[/MODEL_SETTINGS]",
     }
     for idx, tok in specials.items():
         if idx < num_special:
@@ -576,6 +578,8 @@ def build_synthetic_tekken_tokens(vocab_size: int = 1024, num_special: int = 64)
         b"the", b"and", b"ing", b"ion", b"tio", b"ent", b"for", b"her", b"ter",
         b"Hello", b" world", b"Mistral", b" the", b" is", b" a", b" to", b" of",
         b" in", b" and", b" that", b" for", b" it", b" on", b" with", b" you",
+        # exercised by the pre-tokenizer split test
+        b"12", b"23", b"45", b"56", b"234", b"567", b"10", b"100", b"aB", b"\n/",
     ]
     next_id = num_special + 256
     used = set(tokens[:next_id])

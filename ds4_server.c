@@ -3806,6 +3806,12 @@ static char *render_mistral5_chat_prompt_text(const chat_msgs *msgs,
         buf_puts(&out, tool_schemas);
     }
     if (has_sys) buf_puts(&out, "[/SYSTEM_PROMPT]");
+    const char *settings = ds4_mistral5_model_settings_text(think_mode);
+    if (settings) {
+        buf_puts(&out, "[MODEL_SETTINGS]");
+        buf_puts(&out, settings);
+        buf_puts(&out, "[/MODEL_SETTINGS]");
+    }
 
     for (int i = 0; i < msgs->len; i++) {
         const chat_msg *m = &msgs->v[i];

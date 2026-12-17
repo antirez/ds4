@@ -325,6 +325,8 @@ bool ds4_engine_is_qwen4(ds4_engine *e);
 bool ds4_engine_is_qwen4_35b(ds4_engine *e);
 bool ds4_engine_is_mistral5(ds4_engine *e);
 const char *ds4_engine_mistral5_model_id(ds4_engine *e);
+/* Mistral 5 [MODEL_SETTINGS] payload for a think mode (NULL when thinking is off) */
+const char *ds4_mistral5_model_settings_text(ds4_think_mode mode);
 /* Qwen3.8 reasoning-effort system instruction for a think mode (NULL when none) */
 const char *ds4_qwen4_reasoning_effort_text(ds4_think_mode mode);
 const char *ds4_backend_name(ds4_backend backend);

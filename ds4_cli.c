@@ -512,14 +512,22 @@ static void print_generated_token(void *ud, int token) {
     free(text);
 }
 
+/* The thinking prefix comes first, except for Mistral 5, whose model settings
+ * follow the system prompt. */
+static void append_think_prefix_and_system(ds4_engine *engine, const char *system,
+                                           ds4_think_mode think_mode, ds4_tokens *out) {
+    const bool settings_last = ds4_engine_is_mistral5(engine);
+    if (!settings_last) ds4_chat_append_think_prefix(engine, out, think_mode);
+    if (system && system[0]) ds4_chat_append_message(engine, out, "system", system);
+    if (settings_last) ds4_chat_append_think_prefix(engine, out, think_mode);
+}
+
 static void build_chat_prompt(ds4_engine *engine,
                               const cli_generation_options *gen,
                               ds4_tokens *out) {
     const ds4_think_mode think_mode = cli_effective_think_mode(gen);
     ds4_chat_begin(engine, out);
-    ds4_chat_append_think_prefix(engine, out, think_mode);
-    if (gen->system && gen->system[0])
-        ds4_chat_append_message(engine, out, "system", gen->system);
+    append_think_prefix_and_system(engine, gen->system, think_mode, out);
     ds4_prompt_prefix_append(engine, out, &gen->prefix);
     ds4_chat_append_message(engine, out, "user", gen->prompt ? gen->prompt : "");
     ds4_chat_append_assistant_prefix(engine, out, think_mode);
@@ -1253,9 +1261,7 @@ static int run_generation(ds4_engine *engine, const cli_config *cfg) {
         }
         const ds4_think_mode think_mode = cli_effective_think_mode(&cfg->gen);
         ds4_chat_begin(engine, &prompt);
-        ds4_chat_append_think_prefix(engine, &prompt, think_mode);
-        if (cfg->gen.system && cfg->gen.system[0])
-            ds4_chat_append_message(engine, &prompt, "system", cfg->gen.system);
+        append_think_prefix_and_system(engine, cfg->gen.system, think_mode, &prompt);
         ds4_prompt_prefix_append(engine, &prompt, &cfg->gen.prefix);
         const char *text_parts[] = {"", cfg->gen.prompt ? cfg->gen.prompt : ""};
         if (!ds4_chat_append_multimodal_message(engine, &prompt, "user", text_parts,
@@ -1491,7 +1497,8 @@ static void repl_chat_build_think_prefix(ds4_engine *engine,
 
 /* Insert/replace the model-family thinking prefix inside the existing
  * transcript.  It lives immediately after the BOS sequence and before any
- * user/system text, matching the GGUF chat templates. */
+ * user/system text, matching the GGUF chat templates.  Mistral 5 keeps it
+ * after the system prompt instead. */
 static bool repl_chat_apply_think_prefix(ds4_engine *engine,
                                          repl_chat *chat,
                                          ds4_think_mode mode) {
@@ -1544,9 +1551,12 @@ static int repl_chat_init(ds4_engine *engine, repl_chat *chat, const cli_config 
     memset(chat, 0, sizeof(*chat));
     chat->initial_system_text = cfg->gen.system && cfg->gen.system[0];
     ds4_chat_begin(engine, &chat->transcript);
+    const bool settings_last = ds4_engine_is_mistral5(engine);
+    if (settings_last && chat->initial_system_text)
+        ds4_chat_append_message(engine, &chat->transcript, "system", cfg->gen.system);
     chat->think_prefix_pos = chat->transcript.len;
     repl_chat_apply_think_prefix(engine, chat, cli_effective_think_mode(&cfg->gen));
-    if (cfg->gen.system && cfg->gen.system[0]) {
+    if (!settings_last && chat->initial_system_text) {
         ds4_chat_append_message(engine, &chat->transcript, "system", cfg->gen.system);
     }
     ds4_prompt_prefix_append(engine, &chat->transcript, &cfg->gen.prefix);
