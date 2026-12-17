@@ -54872,13 +54872,16 @@ enum {
     M5_K_GDP_SCAN,
     M5_K_GDP_GATED_RMS,
     M5_K_KV_STORE,
+    M5_K_DSA_SCORE,
     M5_K_DSA_SELECT,
     M5_K_ATTN_NOPE_MQA,
     M5_K_MOE_ROUTER,
+    M5_K_MOE_ROUTER_SERIAL,
     M5_K_MOE_UP_SQRELU,
     M5_K_MOE_DOWN_ACCUM,
     M5_K_MOE_UP_MXFP4,
     M5_K_MOE_DOWN_MXFP4,
+    M5_K_MOE_DOWN_MXFP4_SPLIT,
     M5_K_DENSE_GEMV,
     M5_K_TP_FILTER,
     M5_K_COUNT
@@ -54895,21 +54898,59 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_gdp_scan",
     "kernel_m5_gdp_gated_rms",
     "kernel_m5_kv_store",
+    "kernel_m5_dsa_score",
     "kernel_m5_dsa_select",
     "kernel_m5_attn_nope_mqa",
     "kernel_m5_moe_router",
+    "kernel_m5_moe_router_serial",
     "kernel_m5_moe_experts_up_sqrelu",
     "kernel_m5_moe_experts_down_accum",
     "kernel_m5_moe_up_sqrelu_mxfp4",
     "kernel_m5_moe_down_accum_mxfp4",
+    "kernel_m5_moe_down_accum_mxfp4_split",
     "kernel_m5_dense_gemv",
     "kernel_m5_tp_filter_experts",
 };
 
 static id<MTLComputePipelineState> g_m5_pipelines[M5_K_COUNT];
 
+#define M5_MOE_DOWN_SPLIT_MAX_TOKENS 4u
+
 static void m5_release_pipelines(void) {
     for (unsigned i = 0; i < M5_K_COUNT; i++) g_m5_pipelines[i] = nil;
+}
+
+static id<MTLComputePipelineState> m5_pipeline(int kernel) {
+    if (!g_initialized && !ds4_gpu_init()) return nil;
+    if (!g_m5_pipelines[kernel]) {
+        g_m5_pipelines[kernel] = ds4_gpu_get_pipeline(m5_kernel_names[kernel]);
+        if (!g_m5_pipelines[kernel]) {
+            fprintf(stderr, "ds4: Mistral 5 kernel '%s' is absent from compiled Metal sources\n",
+                    m5_kernel_names[kernel]);
+        }
+    }
+    return g_m5_pipelines[kernel];
+}
+
+/* Threads per threadgroup for a kernel that takes whole simdgroups: `want`,
+ * or the most the pipeline allows. 0 if the pipeline is missing. */
+static NSUInteger m5_simd_threadgroup(int kernel, NSUInteger want) {
+    id<MTLComputePipelineState> pso = m5_pipeline(kernel);
+    if (!pso) return 0;
+    const NSUInteger w = pso.threadExecutionWidth;
+    NSUInteger n = pso.maxTotalThreadsPerThreadgroup;
+    if (n > want) n = want;
+    n -= n % w;
+    return n < w ? w : n;
+}
+
+/* The MXFP4 down projection of a decode-sized call runs one simdgroup per
+ * routed expert, where a threadgroup holds that many. Prefill fills the GPU
+ * either way and is faster with the experts in one loop. */
+static bool m5_moe_down_split(uint32_t n_tokens, uint32_t top_k) {
+    if (n_tokens > M5_MOE_DOWN_SPLIT_MAX_TOKENS || top_k > 16u) return false;
+    id<MTLComputePipelineState> pso = m5_pipeline(M5_K_MOE_DOWN_MXFP4_SPLIT);
+    return pso != nil && 32u * top_k <= pso.maxTotalThreadsPerThreadgroup;
 }
 
 static int m5_dispatch(int kernel, const void *args, size_t args_len,
@@ -54917,13 +54958,14 @@ static int m5_dispatch(int kernel, const void *args, size_t args_len,
                        MTLSize grid, MTLSize tg) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
     @autoreleasepool {
-        if (!g_m5_pipelines[kernel]) {
-            g_m5_pipelines[kernel] = ds4_gpu_get_pipeline(m5_kernel_names[kernel]);
-            if (!g_m5_pipelines[kernel]) {
-                fprintf(stderr, "ds4: Mistral 5 kernel '%s' is absent from compiled Metal sources\n",
-                        m5_kernel_names[kernel]);
-                return 0;
-            }
+        if (!m5_pipeline(kernel)) return 0;
+        const NSUInteger tg_threads = tg.width * tg.height * tg.depth;
+        if (tg_threads > g_m5_pipelines[kernel].maxTotalThreadsPerThreadgroup) {
+            fprintf(stderr, "ds4: Mistral 5 kernel '%s' takes %lu threads per threadgroup, %lu asked\n",
+                    m5_kernel_names[kernel],
+                    (unsigned long)g_m5_pipelines[kernel].maxTotalThreadsPerThreadgroup,
+                    (unsigned long)tg_threads);
+            return 0;
         }
         int owned = 0;
         id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
@@ -54972,7 +55014,8 @@ int ds4_gpu_m5_wr_read_rms_tensor(
         !qwen4_bind_tensor(&b[3], out, (uint64_t)n_tokens * n_embd * sizeof(float), "m5 wr_read out")) {
         return 0;
     }
-    const NSUInteger tg = n_embd >= 256u ? 256u : 128u;
+    const NSUInteger tg = m5_simd_threadgroup(M5_K_WR_READ_RMS, n_embd >= 2048u ? 1024u : 256u);
+    if (tg == 0) return 0;
     return m5_dispatch(M5_K_WR_READ_RMS, &args, sizeof(args), b, 4,
                        MTLSizeMake(n_tokens, 1, 1), MTLSizeMake(tg, 1, 1));
 }
@@ -55082,7 +55125,7 @@ int ds4_gpu_m5_gdp_scan_tensor(
     const uint64_t qk_dim = (uint64_t)qk_heads * qk_head_dim;
     const uint64_t v_dim = (uint64_t)v_heads * v_head_dim;
     qwen4_bind b[10];
-    if (n_tokens == 0 || v_head_dim == 0 || v_head_dim > 64u || qk_head_dim > 128u ||
+    if (n_tokens == 0 || v_head_dim == 0 || qk_head_dim == 0 ||
         !qwen4_bind_tensor(&b[0], q, (uint64_t)n_tokens * qk_dim * sizeof(float), "m5 gdp q") ||
         !qwen4_bind_tensor(&b[1], k, (uint64_t)n_tokens * num_householder * qk_dim * sizeof(float), "m5 gdp k") ||
         !qwen4_bind_tensor(&b[2], v, (uint64_t)n_tokens * num_householder * v_dim * sizeof(float), "m5 gdp v") ||
@@ -55095,8 +55138,17 @@ int ds4_gpu_m5_gdp_scan_tensor(
         !qwen4_bind_tensor(&b[9], S_snap_t0 ? S_snap_t0 : S_buf, (uint64_t)v_heads * qk_head_dim * v_head_dim * sizeof(float), "m5 gdp snap")) {
         return 0;
     }
+    /* One simdgroup per column of S; a lane holds four rows of it. */
+    id<MTLComputePipelineState> pso = m5_pipeline(M5_K_GDP_SCAN);
+    if (!pso) return 0;
+    const NSUInteger lanes = pso.threadExecutionWidth;
+    if (qk_head_dim > 4u * lanes) {
+        fprintf(stderr, "ds4: Mistral 5 GDP scan holds qk_head_dim <= %lu on this GPU, model has %u\n",
+                (unsigned long)(4u * lanes), qk_head_dim);
+        return 0;
+    }
     return m5_dispatch(M5_K_GDP_SCAN, &args, sizeof(args), b, 10,
-                       MTLSizeMake(v_heads, 1, 1), MTLSizeMake(v_head_dim, 1, 1));
+                       MTLSizeMake(v_head_dim, v_heads, 1), MTLSizeMake(lanes, 1, 1));
 }
 
 int ds4_gpu_m5_gdp_gated_rms_tensor(
@@ -55142,17 +55194,35 @@ int ds4_gpu_m5_dsa_select_tensor(
     struct { uint32_t n_tokens, pos0, idx_heads, idx_head_dim, top_k; } args = {
         n_tokens, pos0, idx_heads, idx_head_dim, top_k
     };
+    const uint64_t n_keys = (uint64_t)pos0 + n_tokens;
     qwen4_bind b[5];
     if (n_tokens == 0 || idx_heads == 0 || idx_head_dim == 0 || top_k == 0 ||
         !qwen4_bind_tensor(&b[0], qi, (uint64_t)n_tokens * idx_heads * idx_head_dim * sizeof(float), "m5 dsa qi") ||
         !qwen4_bind_tensor(&b[1], wi, (uint64_t)n_tokens * idx_heads * sizeof(float), "m5 dsa wi") ||
-        !qwen4_bind_tensor(&b[2], idx_k, (uint64_t)(pos0 + n_tokens) * idx_head_dim * sizeof(float), "m5 dsa idx_k") ||
-        !qwen4_bind_tensor(&b[3], scores, (uint64_t)n_tokens * (pos0 + n_tokens) * sizeof(float), "m5 dsa scores") ||
+        !qwen4_bind_tensor(&b[2], idx_k, n_keys * idx_head_dim * sizeof(float), "m5 dsa idx_k") ||
+        !qwen4_bind_tensor(&b[3], scores, (uint64_t)n_tokens * n_keys * sizeof(float), "m5 dsa scores") ||
         !qwen4_bind_tensor(&b[4], sel, (uint64_t)n_tokens * top_k * sizeof(int32_t), "m5 dsa sel")) {
         return 0;
     }
-    return m5_dispatch(M5_K_DSA_SELECT, &args, sizeof(args), b, 5,
-                       MTLSizeMake(n_tokens, 1, 1), MTLSizeMake(256, 1, 1));
+    /* No token of this chunk has more than top_k causal keys: attention
+     * takes all of them and never reads sel. */
+    if (n_keys <= top_k) return 1;
+    if (!m5_dispatch(M5_K_DSA_SCORE, &args, sizeof(args), b, 4,
+                     MTLSizeMake((NSUInteger)((n_keys + 255u) / 256u), n_tokens, 1),
+                     MTLSizeMake(256, 1, 1))) {
+        return 0;
+    }
+    /* The select kernel keeps one histogram per simdgroup, 32 at most. */
+    id<MTLComputePipelineState> pso = m5_pipeline(M5_K_DSA_SELECT);
+    const NSUInteger tg = m5_simd_threadgroup(M5_K_DSA_SELECT, 256u);
+    if (!pso) return 0;
+    if (tg / pso.threadExecutionWidth > 32u) {
+        fprintf(stderr, "ds4: Mistral 5 DSA select holds 32 simdgroups per threadgroup, %lu threads make %lu here\n",
+                (unsigned long)tg, (unsigned long)(tg / pso.threadExecutionWidth));
+        return 0;
+    }
+    return m5_dispatch(M5_K_DSA_SELECT, &args, sizeof(args), &b[3], 2,
+                       MTLSizeMake(n_tokens, 1, 1), MTLSizeMake(tg, 1, 1));
 }
 
 int ds4_gpu_m5_attn_nope_mqa_tensor(
@@ -55174,7 +55244,14 @@ int ds4_gpu_m5_attn_nope_mqa_tensor(
         !qwen4_bind_tensor(&b[4], out, (uint64_t)n_tokens * n_heads * head_dim * sizeof(float), "m5 attn out")) {
         return 0;
     }
-    const NSUInteger tg = head_dim >= 128u ? 128u : 64u;
+    id<MTLComputePipelineState> pso = m5_pipeline(M5_K_ATTN_NOPE_MQA);
+    if (!pso) return 0;
+    if (head_dim > 8u * pso.threadExecutionWidth) {
+        fprintf(stderr, "ds4: Mistral 5 attention holds head_dim <= %lu on this GPU, model has %u\n",
+                (unsigned long)(8u * pso.threadExecutionWidth), head_dim);
+        return 0;
+    }
+    const NSUInteger tg = m5_simd_threadgroup(M5_K_ATTN_NOPE_MQA, head_dim >= 128u ? 1024u : 256u);
     return m5_dispatch(M5_K_ATTN_NOPE_MQA, &args, sizeof(args), b, 5,
                        MTLSizeMake(n_heads, n_tokens, 1), MTLSizeMake(tg, 1, 1));
 }
@@ -55195,8 +55272,15 @@ int ds4_gpu_m5_moe_router_tensor(
         !qwen4_bind_tensor(&b[3], top_w, (uint64_t)n_tokens * top_k * sizeof(float), "m5 router top_w")) {
         return 0;
     }
+    if (n_experts > 1024u) {
+        return m5_dispatch(M5_K_MOE_ROUTER_SERIAL, &args, sizeof(args), b, 4,
+                           MTLSizeMake((n_tokens + 63u) / 64u, 1, 1), MTLSizeMake(64, 1, 1));
+    }
+    const NSUInteger tg = m5_simd_threadgroup(M5_K_MOE_ROUTER,
+            n_experts <= 256u ? 256u : (n_experts <= 512u ? 512u : 1024u));
+    if (tg == 0) return 0;
     return m5_dispatch(M5_K_MOE_ROUTER, &args, sizeof(args), b, 4,
-                       MTLSizeMake((n_tokens + 63u) / 64u, 1, 1), MTLSizeMake(64, 1, 1));
+                       MTLSizeMake(n_tokens, 1, 1), MTLSizeMake(tg, 1, 1));
 }
 
 int ds4_gpu_m5_moe_experts_up_sqrelu_tensor(
@@ -55252,6 +55336,10 @@ int ds4_gpu_m5_moe_experts_down_accum_tensor(
         return 0;
     }
     if (weight_type == 39u && (ff_exp & 31u) == 0u) {
+        if (m5_moe_down_split(n_tokens, top_k)) {
+            return m5_dispatch(M5_K_MOE_DOWN_MXFP4_SPLIT, &args, sizeof(args), b, 5,
+                               MTLSizeMake((latent_dim + 1u) / 2u, n_tokens, 1), MTLSizeMake(32, top_k, 1));
+        }
         return m5_dispatch(M5_K_MOE_DOWN_MXFP4, &args, sizeof(args), b, 5,
                            MTLSizeMake((latent_dim + 7u) / 8u, n_tokens, 1), MTLSizeMake(32, 4, 1));
     }
@@ -55312,6 +55400,10 @@ int ds4_gpu_m5_moe_experts_down_accum_buf_tensor(
         return 0;
     }
     if (weight_type == 39u && (ff_exp & 31u) == 0u) {
+        if (m5_moe_down_split(n_tokens, top_k)) {
+            return m5_dispatch(M5_K_MOE_DOWN_MXFP4_SPLIT, &args, sizeof(args), b, 5,
+                               MTLSizeMake((latent_dim + 1u) / 2u, n_tokens, 1), MTLSizeMake(32, top_k, 1));
+        }
         return m5_dispatch(M5_K_MOE_DOWN_MXFP4, &args, sizeof(args), b, 5,
                            MTLSizeMake((latent_dim + 7u) / 8u, n_tokens, 1), MTLSizeMake(32, 4, 1));
     }

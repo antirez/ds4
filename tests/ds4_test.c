@@ -5272,6 +5272,659 @@ static void test_metal_router_weights_batch_exact(void) {
 }
 #endif
 
+#if defined(__APPLE__)
+/* ---- Mistral 5 kernels (metal/mistral5.metal) ---------------------------- */
+
+static uint32_t test_m5_rand(uint32_t *state) {
+    uint32_t x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    return x;
+}
+
+/* Uniform in [-1, 1). */
+static float test_m5_randf(uint32_t *state) {
+    return (float)(test_m5_rand(state) >> 8) * (2.0f / 16777216.0f) - 1.0f;
+}
+
+static ds4_gpu_tensor *test_m5_tensor(const void *data, uint64_t bytes) {
+    ds4_gpu_tensor *t = ds4_gpu_tensor_alloc(bytes);
+    TEST_ASSERT(t != NULL);
+    if (t && data) TEST_ASSERT(ds4_gpu_tensor_write(t, 0, data, bytes) != 0);
+    return t;
+}
+
+static bool test_m5_close(double got, double ref, double tol) {
+    return fabs(got - ref) <= tol * (1.0 + fabs(ref));
+}
+
+typedef struct {
+    int32_t score;
+    uint32_t idx;
+} test_m5_dsa_key;
+
+static int test_m5_dsa_key_cmp(const void *a, const void *b) {
+    const test_m5_dsa_key *x = a, *y = b;
+    if (x->score != y->score) return x->score > y->score ? -1 : 1;
+    return x->idx < y->idx ? -1 : (x->idx > y->idx ? 1 : 0);
+}
+
+static int test_m5_u32_cmp(const void *a, const void *b) {
+    const uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+    return x < y ? -1 : (x > y ? 1 : 0);
+}
+
+/* The DSA indexer must pick exactly the top_k keys of the CPU reference:
+ * highest score first, the smaller index among equal scores. One indexer
+ * head of four dims with small integers keeps every score an exact float, so
+ * the reference ranks integers; few distinct values put many ties on the
+ * top_k boundary. The kernel returns the chosen keys in ascending order. */
+static void test_metal_m5_dsa_select_exact(void) {
+    static const struct {
+        uint32_t pos0, n_tokens, top_k;
+        int32_t spread;
+    } cases[] = {
+        { 5000, 3, 2048, 3 },     /* ties everywhere */
+        { 0, 300, 64, 50 },       /* a chunk that crosses top_k */
+        { 2048, 2, 2048, 2 },     /* one and two keys over top_k */
+        { 70000, 1, 2048, 4000 }, /* long context, few ties */
+    };
+    const uint32_t id = 4;
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
+        const uint32_t pos0 = cases[ci].pos0, T = cases[ci].n_tokens, K = cases[ci].top_k;
+        const int32_t spread = cases[ci].spread;
+        const uint32_t n_keys = pos0 + T;
+        uint32_t rng = 0x9e3779b9u + (uint32_t)ci;
+
+        float *k_host = malloc((size_t)n_keys * id * sizeof(float));
+        float *q_host = malloc((size_t)T * id * sizeof(float));
+        float *w_host = malloc((size_t)T * sizeof(float));
+        int32_t *sel_host = malloc((size_t)T * K * sizeof(int32_t));
+        test_m5_dsa_key *keys = malloc((size_t)n_keys * sizeof(*keys));
+        uint32_t *want = malloc((size_t)K * sizeof(uint32_t));
+        TEST_ASSERT(k_host && q_host && w_host && sel_host && keys && want);
+        if (!k_host || !q_host || !w_host || !sel_host || !keys || !want) {
+            free(k_host); free(q_host); free(w_host); free(sel_host); free(keys); free(want);
+            return;
+        }
+        for (uint64_t i = 0; i < (uint64_t)n_keys * id; i++) {
+            k_host[i] = (float)((int32_t)(test_m5_rand(&rng) % (uint32_t)(2 * spread + 1)) - spread);
+        }
+        for (uint64_t i = 0; i < (uint64_t)T * id; i++) {
+            q_host[i] = (float)((int32_t)(test_m5_rand(&rng) % 5u) - 2);
+        }
+        /* A negative weight turns the ranking around and makes the keys
+         * without a positive dot product (score 0) the best ones. */
+        for (uint32_t t = 0; t < T; t++) w_host[t] = (t % 3u == 1u) ? -2.0f : 1.0f;
+        for (uint64_t i = 0; i < (uint64_t)T * K; i++) sel_host[i] = -7;
+
+        ds4_gpu_tensor *idx_k = test_m5_tensor(k_host, (uint64_t)n_keys * id * sizeof(float));
+        ds4_gpu_tensor *qi = test_m5_tensor(q_host, (uint64_t)T * id * sizeof(float));
+        ds4_gpu_tensor *wi = test_m5_tensor(w_host, (uint64_t)T * sizeof(float));
+        ds4_gpu_tensor *sel = test_m5_tensor(sel_host, (uint64_t)T * K * sizeof(int32_t));
+        ds4_gpu_tensor *scores = test_m5_tensor(NULL, (uint64_t)T * n_keys * sizeof(float));
+        if (idx_k && qi && wi && sel && scores) {
+            TEST_ASSERT(ds4_gpu_m5_dsa_select_tensor(sel, scores, qi, wi, idx_k, T, pos0, 1, id, K) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_read(sel, 0, sel_host, (uint64_t)T * K * sizeof(int32_t)) != 0);
+
+            size_t bad = 0;
+            for (uint32_t t = 0; t < T; t++) {
+                const uint32_t n = pos0 + t + 1u;
+                const int32_t *got = sel_host + (uint64_t)t * K;
+                if (n <= K) {
+                    /* Attention takes all keys; the row stays untouched. */
+                    for (uint32_t s = 0; s < K; s++) bad += got[s] != -7;
+                    continue;
+                }
+                for (uint32_t j = 0; j < n; j++) {
+                    int32_t dot = 0;
+                    for (uint32_t d = 0; d < id; d++) {
+                        dot += (int32_t)q_host[(uint64_t)t * id + d] * (int32_t)k_host[(uint64_t)j * id + d];
+                    }
+                    keys[j].score = dot > 0 ? (int32_t)w_host[t] * dot : 0;
+                    keys[j].idx = j;
+                }
+                qsort(keys, n, sizeof(*keys), test_m5_dsa_key_cmp);
+                for (uint32_t s = 0; s < K; s++) want[s] = keys[s].idx;
+                qsort(want, K, sizeof(uint32_t), test_m5_u32_cmp);
+                for (uint32_t s = 0; s < K; s++) bad += got[s] != (int32_t)want[s];
+            }
+            if (bad) {
+                fprintf(stderr, "ds4-test: m5 dsa select case %zu: %zu wrong entries\n", ci, bad);
+            }
+            TEST_ASSERT(bad == 0);
+        }
+        ds4_gpu_tensor_free(idx_k); ds4_gpu_tensor_free(qi); ds4_gpu_tensor_free(wi);
+        ds4_gpu_tensor_free(sel); ds4_gpu_tensor_free(scores);
+        free(k_host); free(q_host); free(w_host); free(sel_host); free(keys); free(want);
+    }
+}
+
+/* Attention against a double-precision two-pass softmax: dense causal over a
+ * batch, the DSA path with a key list at Nano's sizes, and a dense context
+ * longer than one key chunk, where the kernel merges chunks. */
+static void test_metal_m5_attn_matches_reference(void) {
+    static const struct {
+        uint32_t pos0, n_tokens, n_heads, n_kv_heads, head_dim, top_k;
+    } cases[] = {
+        { 0, 6, 4, 2, 24, 0 },
+        { 3000, 2, 16, 1, 256, 2048 },
+        { 5000, 1, 2, 1, 64, 0 },
+        { 9, 3, 2, 1, 6, 4 },
+    };
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
+        const uint32_t pos0 = cases[ci].pos0, T = cases[ci].n_tokens, H = cases[ci].n_heads;
+        const uint32_t KV_H = cases[ci].n_kv_heads, HD = cases[ci].head_dim, K = cases[ci].top_k;
+        const uint32_t n_rows = pos0 + T, kv_dim = KV_H * HD, q_dim = H * HD;
+        uint32_t rng = 0x51ed270bu + (uint32_t)ci;
+
+        float *q_host = malloc((size_t)T * q_dim * sizeof(float));
+        float *k_host = malloc((size_t)n_rows * kv_dim * sizeof(float));
+        float *v_host = malloc((size_t)n_rows * kv_dim * sizeof(float));
+        float *out_host = malloc((size_t)T * q_dim * sizeof(float));
+        int32_t *sel_host = K ? malloc((size_t)T * K * sizeof(int32_t)) : NULL;
+        double *p = malloc((size_t)n_rows * sizeof(double));
+        TEST_ASSERT(q_host && k_host && v_host && out_host && p && (!K || sel_host));
+        if (!q_host || !k_host || !v_host || !out_host || !p || (K && !sel_host)) {
+            free(q_host); free(k_host); free(v_host); free(out_host); free(sel_host); free(p);
+            return;
+        }
+        for (uint64_t i = 0; i < (uint64_t)T * q_dim; i++) q_host[i] = 2.0f * test_m5_randf(&rng);
+        for (uint64_t i = 0; i < (uint64_t)n_rows * kv_dim; i++) {
+            k_host[i] = 2.0f * test_m5_randf(&rng);
+            v_host[i] = test_m5_randf(&rng);
+        }
+        for (uint32_t t = 0; K && t < T; t++) {
+            const uint32_t n = pos0 + t + 1u;
+            for (uint32_t s = 0; s < K; s++) {
+                sel_host[(uint64_t)t * K + s] = (int32_t)(((uint64_t)s * 37u + t * 11u) % n);
+            }
+        }
+
+        ds4_gpu_tensor *q = test_m5_tensor(q_host, (uint64_t)T * q_dim * sizeof(float));
+        ds4_gpu_tensor *kv_k = test_m5_tensor(k_host, (uint64_t)n_rows * kv_dim * sizeof(float));
+        ds4_gpu_tensor *kv_v = test_m5_tensor(v_host, (uint64_t)n_rows * kv_dim * sizeof(float));
+        ds4_gpu_tensor *out = test_m5_tensor(NULL, (uint64_t)T * q_dim * sizeof(float));
+        ds4_gpu_tensor *sel = K ? test_m5_tensor(sel_host, (uint64_t)T * K * sizeof(int32_t)) : NULL;
+        if (q && kv_k && kv_v && out && (!K || sel)) {
+            TEST_ASSERT(ds4_gpu_m5_attn_nope_mqa_tensor(out, q, kv_k, kv_v, sel, T, pos0, H, KV_H, HD, K) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_read(out, 0, out_host, (uint64_t)T * q_dim * sizeof(float)) != 0);
+
+            size_t bad = 0;
+            double worst = 0.0;
+            for (uint32_t t = 0; t < T; t++) {
+                const uint32_t n_causal = pos0 + t + 1u;
+                const bool use_sel = K > 0 && n_causal > K;
+                const uint32_t n = use_sel ? K : n_causal;
+                for (uint32_t h = 0; h < H; h++) {
+                    const uint32_t kvh = h / (H / KV_H);
+                    const float *qh = q_host + (uint64_t)t * q_dim + (uint64_t)h * HD;
+                    double mx = -1e300, denom = 0.0;
+                    for (uint32_t s = 0; s < n; s++) {
+                        const uint32_t j = use_sel ? (uint32_t)sel_host[(uint64_t)t * K + s] : s;
+                        const float *kj = k_host + (uint64_t)j * kv_dim + (uint64_t)kvh * HD;
+                        double dot = 0.0;
+                        for (uint32_t d = 0; d < HD; d++) dot += (double)qh[d] * kj[d];
+                        p[s] = dot / sqrt((double)HD);
+                        if (p[s] > mx) mx = p[s];
+                    }
+                    for (uint32_t s = 0; s < n; s++) {
+                        p[s] = exp(p[s] - mx);
+                        denom += p[s];
+                    }
+                    for (uint32_t d = 0; d < HD; d++) {
+                        double ref = 0.0;
+                        for (uint32_t s = 0; s < n; s++) {
+                            const uint32_t j = use_sel ? (uint32_t)sel_host[(uint64_t)t * K + s] : s;
+                            ref += p[s] * v_host[(uint64_t)j * kv_dim + (uint64_t)kvh * HD + d];
+                        }
+                        ref /= denom;
+                        const double got = out_host[(uint64_t)t * q_dim + (uint64_t)h * HD + d];
+                        if (fabs(got - ref) > worst) worst = fabs(got - ref);
+                        bad += !test_m5_close(got, ref, 1e-4);
+                    }
+                }
+            }
+            if (bad) {
+                fprintf(stderr, "ds4-test: m5 attention case %zu: %zu values off, worst %.3g\n", ci, bad, worst);
+            }
+            TEST_ASSERT(bad == 0);
+        }
+        ds4_gpu_tensor_free(q); ds4_gpu_tensor_free(kv_k); ds4_gpu_tensor_free(kv_v);
+        ds4_gpu_tensor_free(out); ds4_gpu_tensor_free(sel);
+        free(q_host); free(k_host); free(v_host); free(out_host); free(sel_host); free(p);
+    }
+}
+
+typedef struct {
+    uint32_t n_tokens, qk_heads, v_heads, qk_d, v_d, nh;
+    float lower_bound;
+} test_m5_gdp_shape;
+
+static void test_m5_gdp_reference(double *S, double *o, const test_m5_gdp_shape *sh,
+                                  const float *q, const float *k, const float *v,
+                                  const float *dec, const float *beta,
+                                  const float *a_log, const float *dt_bias) {
+    const uint32_t qk_d = sh->qk_d, v_d = sh->v_d, nh = sh->nh;
+    const uint32_t qk_dim = sh->qk_heads * qk_d, v_dim = sh->v_heads * v_d;
+    double kn[128];
+    for (uint32_t h = 0; h < sh->v_heads; h++) {
+        const uint32_t qkh = h / (sh->v_heads / sh->qk_heads);
+        double *Sh = S + (uint64_t)h * qk_d * v_d;
+        for (uint32_t t = 0; t < sh->n_tokens; t++) {
+            double ld = -exp((double)a_log[h]) * log1p(exp((double)dec[(uint64_t)t * sh->v_heads + h] + dt_bias[h]));
+            if (sh->lower_bound < 0.0f && ld < sh->lower_bound) ld = sh->lower_bound;
+            const double decay = exp(ld);
+            for (uint32_t i = 0; i < qk_d * v_d; i++) Sh[i] *= decay;
+            for (uint32_t u = 0; u < nh; u++) {
+                const float *ku = k + (uint64_t)t * nh * qk_dim + (uint64_t)(qkh * nh + u) * qk_d;
+                double ss = 0.0;
+                for (uint32_t i = 0; i < qk_d; i++) ss += (double)ku[i] * ku[i];
+                for (uint32_t i = 0; i < qk_d; i++) kn[i] = ku[i] / sqrt(ss + 1e-6);
+                const double b = 1.0 / (1.0 + exp(-(double)beta[(uint64_t)t * nh * sh->v_heads + h * nh + u]));
+                for (uint32_t j = 0; j < v_d; j++) {
+                    double pred = 0.0;
+                    for (uint32_t i = 0; i < qk_d; i++) pred += Sh[i * v_d + j] * kn[i];
+                    const double diff = (v[(uint64_t)t * nh * v_dim + (uint64_t)(h * nh + u) * v_d + j] - pred) * b;
+                    for (uint32_t i = 0; i < qk_d; i++) Sh[i * v_d + j] += kn[i] * diff;
+                }
+            }
+            const float *qt = q + (uint64_t)t * qk_dim + (uint64_t)qkh * qk_d;
+            double ss = 0.0;
+            for (uint32_t i = 0; i < qk_d; i++) ss += (double)qt[i] * qt[i];
+            const double qinv = 1.0 / sqrt(ss + 1e-6) / sqrt((double)qk_d);
+            for (uint32_t j = 0; j < v_d; j++) {
+                double acc = 0.0;
+                for (uint32_t i = 0; i < qk_d; i++) acc += Sh[i * v_d + j] * qt[i] * qinv;
+                o[(uint64_t)t * v_dim + (uint64_t)h * v_d + j] = acc;
+            }
+        }
+    }
+}
+
+/* The Gated DeltaProduct scan against a double-precision reference, at Nano's
+ * head sizes, at sizes that fill neither a float4 nor a simdgroup, and with
+ * more columns than a simdgroup has lanes. A chunk of T tokens must leave the
+ * same bits as T single-token calls, and the snapshot after the first token
+ * of a pair must be that token's state. */
+static void test_metal_m5_gdp_scan_matches_reference(void) {
+    static const test_m5_gdp_shape shapes[] = {
+        { 7, 2, 4, 128, 64, 3, 0.0f },
+        { 5, 1, 2, 10, 3, 2, -0.05f },
+        { 3, 1, 1, 32, 80, 1, 0.0f },
+    };
+    const uint64_t page = (uint64_t)getpagesize();
+    void *model_raw = NULL;
+    TEST_ASSERT(posix_memalign(&model_raw, (size_t)page, (size_t)page) == 0);
+    if (!model_raw) return;
+    memset(model_raw, 0, (size_t)page);
+    float *a_log = model_raw;
+    float *dt_bias = (float *)((uint8_t *)model_raw + 1024);
+    TEST_ASSERT(ds4_gpu_set_model_map(model_raw, page) != 0);
+
+    for (size_t ci = 0; ci < sizeof(shapes) / sizeof(shapes[0]); ci++) {
+        const test_m5_gdp_shape sh = shapes[ci];
+        const uint32_t T = sh.n_tokens, nh = sh.nh;
+        const uint32_t qk_dim = sh.qk_heads * sh.qk_d, v_dim = sh.v_heads * sh.v_d;
+        const uint64_t s_count = (uint64_t)sh.v_heads * sh.qk_d * sh.v_d;
+        const uint64_t q_n = (uint64_t)qk_dim, k_n = (uint64_t)nh * qk_dim, v_n = (uint64_t)nh * v_dim;
+        const uint64_t d_n = sh.v_heads, b_n = (uint64_t)nh * sh.v_heads;
+        uint32_t rng = 0x2545f491u + (uint32_t)ci;
+
+        float *q_host = malloc((size_t)(T * q_n) * sizeof(float));
+        float *k_host = malloc((size_t)(T * k_n) * sizeof(float));
+        float *v_host = malloc((size_t)(T * v_n) * sizeof(float));
+        float *d_host = malloc((size_t)(T * d_n) * sizeof(float));
+        float *b_host = malloc((size_t)(T * b_n) * sizeof(float));
+        float *s0_host = malloc((size_t)s_count * sizeof(float));
+        float *s_host = malloc((size_t)s_count * sizeof(float));
+        float *s1_host = malloc((size_t)s_count * sizeof(float));
+        float *snap_host = malloc((size_t)s_count * sizeof(float));
+        float *o_host = malloc((size_t)T * v_dim * sizeof(float));
+        float *o1_host = malloc((size_t)T * v_dim * sizeof(float));
+        double *s_ref = malloc((size_t)s_count * sizeof(double));
+        double *o_ref = malloc((size_t)T * v_dim * sizeof(double));
+        const bool have = q_host && k_host && v_host && d_host && b_host && s0_host && s_host &&
+                          s1_host && snap_host && o_host && o1_host && s_ref && o_ref;
+        TEST_ASSERT(have);
+        if (have) {
+            for (uint64_t i = 0; i < T * q_n; i++) q_host[i] = test_m5_randf(&rng);
+            for (uint64_t i = 0; i < T * k_n; i++) k_host[i] = test_m5_randf(&rng);
+            for (uint64_t i = 0; i < T * v_n; i++) v_host[i] = test_m5_randf(&rng);
+            for (uint64_t i = 0; i < T * d_n; i++) d_host[i] = 2.0f * test_m5_randf(&rng);
+            for (uint64_t i = 0; i < T * b_n; i++) b_host[i] = 2.0f * test_m5_randf(&rng);
+            for (uint64_t i = 0; i < s_count; i++) {
+                s0_host[i] = 0.5f * test_m5_randf(&rng);
+                s_ref[i] = s0_host[i];
+            }
+            for (uint32_t h = 0; h < sh.v_heads; h++) {
+                a_log[h] = test_m5_randf(&rng) - 1.0f;
+                dt_bias[h] = 0.5f * test_m5_randf(&rng);
+            }
+            test_m5_gdp_reference(s_ref, o_ref, &sh, q_host, k_host, v_host, d_host, b_host, a_log, dt_bias);
+
+            ds4_gpu_tensor *q = test_m5_tensor(q_host, T * q_n * sizeof(float));
+            ds4_gpu_tensor *k = test_m5_tensor(k_host, T * k_n * sizeof(float));
+            ds4_gpu_tensor *v = test_m5_tensor(v_host, T * v_n * sizeof(float));
+            ds4_gpu_tensor *dec = test_m5_tensor(d_host, T * d_n * sizeof(float));
+            ds4_gpu_tensor *beta = test_m5_tensor(b_host, T * b_n * sizeof(float));
+            ds4_gpu_tensor *S = test_m5_tensor(s0_host, s_count * sizeof(float));
+            ds4_gpu_tensor *snap = test_m5_tensor(NULL, s_count * sizeof(float));
+            ds4_gpu_tensor *o = test_m5_tensor(NULL, (uint64_t)T * v_dim * sizeof(float));
+            if (q && k && v && dec && beta && S && snap && o) {
+                /* One chunk of T tokens. */
+                TEST_ASSERT(ds4_gpu_m5_gdp_scan_tensor(o, S, NULL, q, k, v, dec, beta,
+                        model_raw, page, 0, 1024, T, sh.qk_heads, sh.v_heads,
+                        sh.qk_d, sh.v_d, nh, sh.lower_bound) != 0);
+                TEST_ASSERT(ds4_gpu_tensor_read(o, 0, o_host, (uint64_t)T * v_dim * sizeof(float)) != 0);
+                TEST_ASSERT(ds4_gpu_tensor_read(S, 0, s_host, s_count * sizeof(float)) != 0);
+                size_t bad = 0;
+                for (uint64_t i = 0; i < (uint64_t)T * v_dim; i++) bad += !test_m5_close(o_host[i], o_ref[i], 1e-4);
+                for (uint64_t i = 0; i < s_count; i++) bad += !test_m5_close(s_host[i], s_ref[i], 1e-4);
+                if (bad) fprintf(stderr, "ds4-test: m5 gdp scan shape %zu: %zu values off\n", ci, bad);
+                TEST_ASSERT(bad == 0);
+
+                /* The same tokens one call at a time, then the first two as a
+                 * pair with a snapshot after the first. */
+                TEST_ASSERT(ds4_gpu_tensor_write(S, 0, s0_host, s_count * sizeof(float)) != 0);
+                bool ok = true;
+                for (uint32_t t = 0; ok && t < T; t++) {
+                    ok = ds4_gpu_tensor_write(q, 0, q_host + t * q_n, q_n * sizeof(float)) != 0 &&
+                         ds4_gpu_tensor_write(k, 0, k_host + t * k_n, k_n * sizeof(float)) != 0 &&
+                         ds4_gpu_tensor_write(v, 0, v_host + t * v_n, v_n * sizeof(float)) != 0 &&
+                         ds4_gpu_tensor_write(dec, 0, d_host + t * d_n, d_n * sizeof(float)) != 0 &&
+                         ds4_gpu_tensor_write(beta, 0, b_host + t * b_n, b_n * sizeof(float)) != 0 &&
+                         ds4_gpu_m5_gdp_scan_tensor(o, S, NULL, q, k, v, dec, beta,
+                                 model_raw, page, 0, 1024, 1, sh.qk_heads, sh.v_heads,
+                                 sh.qk_d, sh.v_d, nh, sh.lower_bound) != 0 &&
+                         ds4_gpu_tensor_read(o, 0, o1_host + (uint64_t)t * v_dim, (uint64_t)v_dim * sizeof(float)) != 0;
+                    if (ok && t == 0) ok = ds4_gpu_tensor_read(S, 0, s1_host, s_count * sizeof(float)) != 0;
+                }
+                TEST_ASSERT(ok);
+                TEST_ASSERT(memcmp(o1_host, o_host, (size_t)T * v_dim * sizeof(float)) == 0);
+                TEST_ASSERT(ds4_gpu_tensor_read(S, 0, snap_host, s_count * sizeof(float)) != 0);
+                TEST_ASSERT(memcmp(snap_host, s_host, (size_t)s_count * sizeof(float)) == 0);
+
+                TEST_ASSERT(ds4_gpu_tensor_write(S, 0, s0_host, s_count * sizeof(float)) != 0);
+                TEST_ASSERT(ds4_gpu_tensor_write(q, 0, q_host, 2 * q_n * sizeof(float)) != 0);
+                TEST_ASSERT(ds4_gpu_tensor_write(k, 0, k_host, 2 * k_n * sizeof(float)) != 0);
+                TEST_ASSERT(ds4_gpu_tensor_write(v, 0, v_host, 2 * v_n * sizeof(float)) != 0);
+                TEST_ASSERT(ds4_gpu_tensor_write(dec, 0, d_host, 2 * d_n * sizeof(float)) != 0);
+                TEST_ASSERT(ds4_gpu_tensor_write(beta, 0, b_host, 2 * b_n * sizeof(float)) != 0);
+                TEST_ASSERT(ds4_gpu_m5_gdp_scan_tensor(o, S, snap, q, k, v, dec, beta,
+                        model_raw, page, 0, 1024, 2, sh.qk_heads, sh.v_heads,
+                        sh.qk_d, sh.v_d, nh, sh.lower_bound) != 0);
+                TEST_ASSERT(ds4_gpu_tensor_read(snap, 0, snap_host, s_count * sizeof(float)) != 0);
+                TEST_ASSERT(memcmp(snap_host, s1_host, (size_t)s_count * sizeof(float)) == 0);
+            }
+            ds4_gpu_tensor_free(q); ds4_gpu_tensor_free(k); ds4_gpu_tensor_free(v);
+            ds4_gpu_tensor_free(dec); ds4_gpu_tensor_free(beta); ds4_gpu_tensor_free(S);
+            ds4_gpu_tensor_free(snap); ds4_gpu_tensor_free(o);
+        }
+        free(q_host); free(k_host); free(v_host); free(d_host); free(b_host); free(s0_host);
+        free(s_host); free(s1_host); free(snap_host); free(o_host); free(o1_host); free(s_ref); free(o_ref);
+    }
+    free(model_raw);
+}
+
+/* The MoE router must return the experts in the order of the serial insertion
+ * sort: score descending, the smaller index among equal scores. Logit-space
+ * scores are sums of exact eighths, with many ties; score-space logits are far
+ * enough apart that sigmoid keeps their order. 1100 experts take the serial
+ * fallback kernel. */
+static void test_metal_m5_moe_router_exact(void) {
+    static const struct {
+        uint32_t n_experts, top_k;
+        bool bias_logit;
+    } cases[] = {
+        { 512, 10, true },
+        { 512, 10, false },
+        { 100, 16, true },
+        { 1100, 10, true },
+    };
+    const uint32_t T = 5;
+    const float routed_scale = 3.16f;
+    const uint64_t page = (uint64_t)getpagesize();
+    const uint64_t model_bytes = 2 * page;
+    void *model_raw = NULL;
+    TEST_ASSERT(posix_memalign(&model_raw, (size_t)page, (size_t)model_bytes) == 0);
+    if (!model_raw) return;
+    memset(model_raw, 0, (size_t)model_bytes);
+    float *bias = model_raw;
+    TEST_ASSERT(ds4_gpu_set_model_map(model_raw, model_bytes) != 0);
+
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
+        const uint32_t NE = cases[ci].n_experts, K = cases[ci].top_k;
+        const bool bias_logit = cases[ci].bias_logit;
+        uint32_t rng = 0x7f4a7c15u + (uint32_t)ci;
+        float *lg = malloc((size_t)T * NE * sizeof(float));
+        int32_t *idx_host = malloc((size_t)T * K * sizeof(int32_t));
+        float *w_host = malloc((size_t)T * K * sizeof(float));
+        TEST_ASSERT(lg && idx_host && w_host);
+        if (!lg || !idx_host || !w_host) { free(lg); free(idx_host); free(w_host); break; }
+
+        if (bias_logit) {
+            for (uint32_t e = 0; e < NE; e++) bias[e] = (float)((int32_t)(test_m5_rand(&rng) % 5u) - 2) * 0.25f;
+            for (uint64_t i = 0; i < (uint64_t)T * NE; i++) {
+                lg[i] = (float)((int32_t)(test_m5_rand(&rng) % 33u) - 16) * 0.125f;
+            }
+        } else {
+            /* A permutation of evenly spaced logits per token, no bias. */
+            for (uint32_t e = 0; e < NE; e++) bias[e] = 0.0f;
+            for (uint32_t t = 0; t < T; t++) {
+                float *lt = lg + (uint64_t)t * NE;
+                for (uint32_t e = 0; e < NE; e++) lt[e] = -2.0f + 4.0f * (float)e / (float)NE;
+                for (uint32_t e = NE - 1u; e > 0; e--) {
+                    const uint32_t o = test_m5_rand(&rng) % (e + 1u);
+                    const float tmp = lt[e]; lt[e] = lt[o]; lt[o] = tmp;
+                }
+            }
+        }
+
+        ds4_gpu_tensor *logits = test_m5_tensor(lg, (uint64_t)T * NE * sizeof(float));
+        ds4_gpu_tensor *top_idx = test_m5_tensor(NULL, (uint64_t)T * K * sizeof(int32_t));
+        ds4_gpu_tensor *top_w = test_m5_tensor(NULL, (uint64_t)T * K * sizeof(float));
+        if (logits && top_idx && top_w) {
+            TEST_ASSERT(ds4_gpu_m5_moe_router_tensor(top_idx, top_w, logits, model_raw, model_bytes, 0,
+                                                     T, NE, K, bias_logit, routed_scale) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_read(top_idx, 0, idx_host, (uint64_t)T * K * sizeof(int32_t)) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_read(top_w, 0, w_host, (uint64_t)T * K * sizeof(float)) != 0);
+            size_t bad_idx = 0, bad_w = 0;
+            for (uint32_t t = 0; t < T; t++) {
+                const float *lt = lg + (uint64_t)t * NE;
+                uint32_t idx[16];
+                double sc[16], ls[16];
+                for (uint32_t k = 0; k < K; k++) { idx[k] = UINT32_MAX; sc[k] = -1e300; }
+                for (uint32_t e = 0; e < NE; e++) {
+                    /* Without a bias the logit ranks like its sigmoid. */
+                    const double s = (double)lt[e] + (double)bias[e];
+                    uint32_t ins = K;
+                    while (ins > 0 && (s > sc[ins - 1u] || (s == sc[ins - 1u] && e < idx[ins - 1u]))) ins--;
+                    if (ins < K) {
+                        for (uint32_t k = K - 1u; k > ins; k--) { sc[k] = sc[k - 1u]; idx[k] = idx[k - 1u]; }
+                        sc[ins] = s;
+                        idx[ins] = e;
+                    }
+                }
+                double mx = -1e300, denom = 0.0;
+                for (uint32_t k = 0; k < K; k++) {
+                    const double x = lt[idx[k]];
+                    ls[k] = x >= 0.0 ? -log1p(exp(-x)) : x - log1p(exp(x));
+                    if (ls[k] > mx) mx = ls[k];
+                }
+                for (uint32_t k = 0; k < K; k++) denom += exp(ls[k] - mx);
+                for (uint32_t k = 0; k < K; k++) {
+                    bad_idx += idx_host[(uint64_t)t * K + k] != (int32_t)idx[k];
+                    bad_w += !test_m5_close(w_host[(uint64_t)t * K + k], exp(ls[k] - mx) * routed_scale / denom, 1e-5);
+                }
+            }
+            if (bad_idx || bad_w) {
+                fprintf(stderr, "ds4-test: m5 router case %zu: %zu wrong experts, %zu weights off\n", ci, bad_idx, bad_w);
+            }
+            TEST_ASSERT(bad_idx == 0);
+            TEST_ASSERT(bad_w == 0);
+        }
+        ds4_gpu_tensor_free(logits); ds4_gpu_tensor_free(top_idx); ds4_gpu_tensor_free(top_w);
+        free(lg); free(idx_host); free(w_host);
+    }
+    free(model_raw);
+}
+
+/* MXFP4 routed experts, down projection. Decode (up to four tokens) runs one
+ * simdgroup per expert, prefill keeps the experts in one loop: a token must
+ * get the same bits from both, and both must match the plain sum. */
+static void test_metal_m5_moe_down_mxfp4_split_exact(void) {
+    static const float mxfp4_values[16] = {
+         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+    };
+    const uint32_t NE = 5, K = 3, LD = 7, FE = 96, T_long = 6, T_short = 2;
+    const uint32_t row_bytes = (FE / 32u) * 17u;
+    const uint64_t exp_bytes = (uint64_t)LD * row_bytes;
+    const uint64_t page = (uint64_t)getpagesize();
+    void *model_raw = NULL;
+    TEST_ASSERT(posix_memalign(&model_raw, (size_t)page, (size_t)page) == 0);
+    if (!model_raw) return;
+    memset(model_raw, 0, (size_t)page);
+    TEST_ASSERT((uint64_t)NE * exp_bytes <= page);
+    uint32_t rng = 0x1b873593u;
+    uint8_t *w = model_raw;
+    for (uint64_t i = 0; i < (uint64_t)NE * exp_bytes; i++) {
+        /* First byte of a block is its E8M0 exponent: 2^-5 .. 2^2. */
+        w[i] = (i % 17u == 0u) ? (uint8_t)(122u + test_m5_rand(&rng) % 8u) : (uint8_t)(test_m5_rand(&rng) & 0xffu);
+    }
+    TEST_ASSERT(ds4_gpu_set_model_map(model_raw, page) != 0);
+
+    float *h_host = malloc((size_t)T_long * K * FE * sizeof(float));
+    int32_t *idx_host = malloc((size_t)T_long * K * sizeof(int32_t));
+    float *tw_host = malloc((size_t)T_long * K * sizeof(float));
+    float *long_host = malloc((size_t)T_long * LD * sizeof(float));
+    float *short_host = malloc((size_t)T_short * LD * sizeof(float));
+    TEST_ASSERT(h_host && idx_host && tw_host && long_host && short_host);
+    if (h_host && idx_host && tw_host && long_host && short_host) {
+        for (uint64_t i = 0; i < (uint64_t)T_long * K * FE; i++) h_host[i] = test_m5_randf(&rng);
+        for (uint64_t i = 0; i < (uint64_t)T_long * K; i++) {
+            idx_host[i] = (int32_t)(test_m5_rand(&rng) % NE);
+            tw_host[i] = 0.5f + 0.5f * test_m5_randf(&rng);
+        }
+        idx_host[1] = -1; /* an expert filtered out of the first token */
+
+        ds4_gpu_tensor *h = test_m5_tensor(h_host, (uint64_t)T_long * K * FE * sizeof(float));
+        ds4_gpu_tensor *top_idx = test_m5_tensor(idx_host, (uint64_t)T_long * K * sizeof(int32_t));
+        ds4_gpu_tensor *top_w = test_m5_tensor(tw_host, (uint64_t)T_long * K * sizeof(float));
+        ds4_gpu_tensor *out = test_m5_tensor(NULL, (uint64_t)T_long * LD * sizeof(float));
+        if (h && top_idx && top_w && out) {
+            TEST_ASSERT(ds4_gpu_m5_moe_experts_down_accum_tensor(out, h, top_idx, top_w, model_raw, page, 0,
+                                                                 39, T_long, NE, K, FE, LD) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_read(out, 0, long_host, (uint64_t)T_long * LD * sizeof(float)) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_fill_f32(out, 0.0f, (uint64_t)T_long * LD) != 0);
+            TEST_ASSERT(ds4_gpu_m5_moe_experts_down_accum_tensor(out, h, top_idx, top_w, model_raw, page, 0,
+                                                                 39, T_short, NE, K, FE, LD) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_read(out, 0, short_host, (uint64_t)T_short * LD * sizeof(float)) != 0);
+            TEST_ASSERT(memcmp(short_host, long_host, (size_t)T_short * LD * sizeof(float)) == 0);
+
+            size_t bad = 0;
+            for (uint32_t t = 0; t < T_long; t++) {
+                for (uint32_t r = 0; r < LD; r++) {
+                    double ref = 0.0;
+                    for (uint32_t k = 0; k < K; k++) {
+                        const int32_t e = idx_host[(uint64_t)t * K + k];
+                        if (e < 0) continue;
+                        const uint8_t *row = w + (uint64_t)e * exp_bytes + (uint64_t)r * row_bytes;
+                        const float *ht = h_host + ((uint64_t)t * K + k) * FE;
+                        double dot = 0.0;
+                        for (uint32_t c = 0; c < FE; c++) {
+                            const uint8_t *blk = row + (uint64_t)(c / 32u) * 17u;
+                            const uint32_t j = c % 32u;
+                            const uint8_t byte = blk[1u + (j & 15u)];
+                            const double scale = ldexp(1.0, (int)blk[0] - 127);
+                            dot += scale * mxfp4_values[j < 16u ? (byte & 0xfu) : (byte >> 4)] * ht[c];
+                        }
+                        ref += (double)tw_host[(uint64_t)t * K + k] * dot;
+                    }
+                    bad += !test_m5_close(long_host[(uint64_t)t * LD + r], ref, 1e-4);
+                }
+            }
+            if (bad) fprintf(stderr, "ds4-test: m5 moe down mxfp4: %zu values off\n", bad);
+            TEST_ASSERT(bad == 0);
+        }
+        ds4_gpu_tensor_free(h); ds4_gpu_tensor_free(top_idx); ds4_gpu_tensor_free(top_w); ds4_gpu_tensor_free(out);
+    }
+    free(h_host); free(idx_host); free(tw_host); free(long_host); free(short_host);
+    free(model_raw);
+}
+
+/* Wide residual read plus RMS norm, at Nano's width and at one that leaves
+ * most threads of the group without an element. */
+static void test_metal_m5_wr_read_rms_matches_reference(void) {
+    static const uint32_t widths[] = { 3072, 100 };
+    const uint32_t T = 3, WR = 3;
+    const float eps = 1e-5f;
+    const uint64_t page = (uint64_t)getpagesize();
+    const uint64_t model_bytes = 4 * page;
+    const uint64_t norm_offset = page;
+    void *model_raw = NULL;
+    TEST_ASSERT(posix_memalign(&model_raw, (size_t)page, (size_t)model_bytes) == 0);
+    if (!model_raw) return;
+    memset(model_raw, 0, (size_t)model_bytes);
+    float *read_logits = model_raw;
+    float *norm_w = (float *)((uint8_t *)model_raw + norm_offset);
+    TEST_ASSERT(ds4_gpu_set_model_map(model_raw, model_bytes) != 0);
+
+    for (size_t ci = 0; ci < sizeof(widths) / sizeof(widths[0]); ci++) {
+        const uint32_t E = widths[ci];
+        uint32_t rng = 0x85ebca6bu + (uint32_t)ci;
+        float *r_host = malloc((size_t)T * WR * E * sizeof(float));
+        float *out_host = malloc((size_t)T * E * sizeof(float));
+        double *acc = malloc((size_t)E * sizeof(double));
+        TEST_ASSERT(r_host && out_host && acc);
+        if (!r_host || !out_host || !acc) { free(r_host); free(out_host); free(acc); break; }
+        for (uint64_t i = 0; i < (uint64_t)T * WR * E; i++) r_host[i] = test_m5_randf(&rng);
+        for (uint32_t k = 0; k < WR; k++) read_logits[k] = 2.0f * test_m5_randf(&rng);
+        for (uint32_t d = 0; d < E; d++) norm_w[d] = 1.0f + 0.5f * test_m5_randf(&rng);
+
+        ds4_gpu_tensor *R = test_m5_tensor(r_host, (uint64_t)T * WR * E * sizeof(float));
+        ds4_gpu_tensor *out = test_m5_tensor(NULL, (uint64_t)T * E * sizeof(float));
+        if (R && out) {
+            TEST_ASSERT(ds4_gpu_m5_wr_read_rms_tensor(out, R, model_raw, model_bytes, 0, norm_offset,
+                                                      T, E, WR, eps) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_read(out, 0, out_host, (uint64_t)T * E * sizeof(float)) != 0);
+            size_t bad = 0;
+            for (uint32_t t = 0; t < T; t++) {
+                double ss = 0.0;
+                for (uint32_t d = 0; d < E; d++) {
+                    acc[d] = 0.0;
+                    for (uint32_t k = 0; k < WR; k++) {
+                        acc[d] += r_host[((uint64_t)t * WR + k) * E + d] / (1.0 + exp(-(double)read_logits[k]));
+                    }
+                    ss += acc[d] * acc[d];
+                }
+                const double inv = 1.0 / sqrt(ss / (double)E + (double)eps);
+                for (uint32_t d = 0; d < E; d++) {
+                    bad += !test_m5_close(out_host[(uint64_t)t * E + d], acc[d] * inv * norm_w[d], 1e-5);
+                }
+            }
+            if (bad) fprintf(stderr, "ds4-test: m5 wr read rms width %u: %zu values off\n", E, bad);
+            TEST_ASSERT(bad == 0);
+        }
+        ds4_gpu_tensor_free(R); ds4_gpu_tensor_free(out);
+        free(r_host); free(out_host); free(acc);
+    }
+    free(model_raw);
+}
+
+static void test_metal_m5_kernels(void) {
+    test_metal_m5_dsa_select_exact();
+    test_metal_m5_attn_matches_reference();
+    test_metal_m5_gdp_scan_matches_reference();
+    test_metal_m5_moe_router_exact();
+    test_metal_m5_moe_down_mxfp4_split_exact();
+    test_metal_m5_wr_read_rms_matches_reference();
+}
+#endif
+
 static void test_metal_kernel_group(void) {
     test_metal_f16_matvec_fast_nr0_4();
     test_metal_f16_prefill_matmul();
@@ -5298,6 +5951,7 @@ static void test_metal_kernel_group(void) {
     test_metal_hc_rms_scale_project_f16_exact();
     test_metal_router_simd_finalize_exact();
     test_metal_router_weights_batch_exact();
+    test_metal_m5_kernels();
 #endif
 }
 
