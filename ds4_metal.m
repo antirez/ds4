@@ -34332,12 +34332,15 @@ static int ds4_gpu_encode_mul_mv_slots6_sum6(
         id<MTLBuffer>               dst,
         NSUInteger                  dst_off,
         NSUInteger                  threadgroup_bytes,
-        NSUInteger                  nsg) {
+        NSUInteger                  nsg,
+        uint32_t                    first,
+        uint32_t                    end) {
     if (!cb || !pipeline || !args || !src0 || !src0_off || !src1 || !dst ||
         args->ne00 <= 0 || args->ne01 <= 0 || args->nei0 != 6 || args->nei1 <= 0) {
         return 0;
     }
-    for (uint32_t i = 0; i < 6; i++) {
+    if (first >= end || end > 6) return 0;
+    for (uint32_t i = first; i < end; i++) {
         if (!src0[i]) return 0;
     }
 
@@ -34348,7 +34351,15 @@ static int ds4_gpu_encode_mul_mv_slots6_sum6(
     [enc setComputePipelineState:pipeline];
     [enc setBytes:args length:sizeof(*args) atIndex:0];
     for (uint32_t i = 0; i < 6; i++) {
-        [enc setBuffer:src0[i] offset:src0_off[i] atIndex:1 + i];
+        const uint32_t j = i >= first && i < end ? i : first;
+        [enc setBuffer:src0[j] offset:src0_off[j] atIndex:1 + i];
+    }
+    if (pipeline == g_moe_mul_mv_slots6_q2_k_sum6_pipeline ||
+        pipeline == g_moe_mul_mv_slots6_mxfp4_sum6_pipeline) {
+        const uint32_t span[2] = {first, end};
+        id<MTLBuffer> carry = first || end < 6 ? g_moe_down_scratch_buffer : dst;
+        [enc setBuffer:carry offset:0 atIndex:9];
+        [enc setBytes:span length:sizeof(span) atIndex:10];
     }
     [enc setBuffer:src1 offset:src1_off atIndex:7];
     [enc setBuffer:dst  offset:dst_off  atIndex:8];
@@ -34371,7 +34382,10 @@ static int ds4_gpu_stream_v41_pairs(
         const ds4_gpu_mul_mv_id_args *args, NSUInteger smem, float clamp,
         ds4_gpu_stream_expert_cache_entry *entries[6],
         const ds4_gpu_tensor *x, const ds4_gpu_tensor *weights,
-        ds4_gpu_tensor *gate, ds4_gpu_tensor *up, ds4_gpu_tensor *mid) {
+        ds4_gpu_tensor *gate, ds4_gpu_tensor *up, ds4_gpu_tensor *mid,
+        id<MTLComputePipelineState> down_pipeline,
+        const ds4_gpu_mul_mv_id_args *down_args, NSUInteger down_smem,
+        ds4_gpu_tensor *out, uint32_t *down_prefix) {
     ds4_gpu_stream_expert_pending_load *p = &g_stream_expert_pending_load;
     __unsafe_unretained id<MTLBuffer> gb[6], ub[6];
     NSUInteger go[6], uo[6];
@@ -34414,6 +34428,25 @@ static int ds4_gpu_stream_v41_pairs(
                 ds4_gpu_tensor_buffer(mid), ds4_gpu_tensor_offset(mid),
                 ds4_gpu_tensor_buffer(weights), ds4_gpu_tensor_offset(weights),
                 smem, 2, false, ready)) return 0;
+        /* Only a contiguous prefix can run down early without reordering
+         * additions. Keep the 32 lane sums per row, not a reduced float.
+         * V4.1 has 5120 rows, a multiple of both kernels' row tiles. */
+        if (remaining == 0x3fu && reading && (resident & 1u)) {
+            const uint32_t prefix = (uint32_t)__builtin_ctz(p->missing_mask);
+            __unsafe_unretained id<MTLBuffer> db[6];
+            NSUInteger offsets[6];
+            for (uint32_t i = 0; i < prefix; i++) {
+                db[i] = entries[i]->down_buffer;
+                offsets[i] = entries[i]->down_inner;
+            }
+            if (!ds4_gpu_ensure_scratch_buffer(&g_moe_down_scratch_buffer, &g_moe_down_scratch_bytes,
+                    down_args->ne0 * 32u * sizeof(float), "ds4_moe_down_scratch") ||
+                !ds4_gpu_encode_mul_mv_slots6_sum6(g_batch_cb, down_pipeline, down_args,
+                    db, offsets, ds4_gpu_tensor_buffer(mid), ds4_gpu_tensor_offset(mid),
+                    ds4_gpu_tensor_buffer(out), ds4_gpu_tensor_offset(out),
+                    down_smem, 2, 0, prefix)) return 0;
+            *down_prefix = prefix;
+        }
         remaining &= ~ready;
         if (reading && !ds4_gpu_flush_commands()) return 0;
     }
@@ -42786,6 +42819,7 @@ int ds4_gpu_routed_moe_one_tensor(
         bool use_stream_expert_split_deferred = false;
         bool stream_expert_split_completed = false;
         bool stream_pairs_encoded = false;
+        uint32_t down_prefix = 0;
         uint32_t stream_expert_resident_mask = 0;
         uint32_t stream_expert_missing_mask = 0;
         __unsafe_unretained id<MTLBuffer> gate_group6_bufs[6] = { nil, nil, nil, nil, nil, nil };
@@ -43396,7 +43430,7 @@ int ds4_gpu_routed_moe_one_tensor(
             getenv("DS4_METAL_DISABLE_IQ2_STREAM_ADDR_TABLE") == NULL;
         const bool stream_v41_pairs =
             (use_iq2_selected_slots || use_mxfp4_selected_slots) &&
-            n_total_expert == 384 && expert_in_dim == 5120 && expert_mid_dim == 2304 &&
+            n_total_expert == 384 && expert_in_dim == 5120 && expert_mid_dim == 2304 && out_dim == 5120 &&
             g_tp_split_world == 1 && g_batch_cb && ds4_gpu_stream_expert_pread_pool_enabled() &&
             ds4_gpu_stream_expert_pread_thread_limit() > 1 &&
             !getenv("DS4_METAL_MOE_ONE_STAGE_PROFILE") &&
@@ -44114,7 +44148,8 @@ int ds4_gpu_routed_moe_one_tensor(
                     if (stream_v41_pairs && p->active && p->missing_mask == stream_expert_missing_mask &&
                         p->n_loads == ds4_gpu_stream_expert_popcount(p->missing_mask)) {
                         if (!ds4_gpu_stream_v41_pairs(slots_pair_swiglu_pipeline, &gate_args,
-                                gate_smem, clamp, stream_slot_entries, x, weights, gate, up, mid)) {
+                                gate_smem, clamp, stream_slot_entries, x, weights, gate, up, mid,
+                                slots_sum6_pipeline, &down_args, down_smem, out, &down_prefix)) {
                             ds4_gpu_stream_expert_pending_load_clear();
                             return 0;
                         }
@@ -45226,7 +45261,7 @@ int ds4_gpu_routed_moe_one_tensor(
                                                     down_smem,
                                                     2);
         } else if (ok && (use_q4_gather_slots || use_selected_slots)) {
-            if (use_stream_expert_addr_table) {
+            if (use_stream_expert_addr_table && !down_prefix) {
                 if (down_type == DS4_METAL_TENSOR_IQ2_XXS) {
                     ok = ds4_gpu_encode_mul_mv_addr_iq2(cb,
                                                         g_moe_mul_mv_addr_iq2_xxs_pipeline,
@@ -45295,7 +45330,7 @@ int ds4_gpu_routed_moe_one_tensor(
                                                        outbuf,
                                                        ds4_gpu_tensor_offset(out),
                                                        down_smem,
-                                                       2);
+                                                       2, down_prefix, 6u);
             }
         } else if (ok && direct_down_sum) {
             ok = ds4_gpu_encode_mul_mv_id_sum6(cb,

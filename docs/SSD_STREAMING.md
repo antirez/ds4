@@ -115,6 +115,10 @@ its activation while we read the output matrix. If several are ready we
 submit them together. Each result goes into its original slot, so the order
 in which the reads finish has no effect on the sum.
 
+If the first few experts in router order are in memory, we start the
+output projection too. We stop at the first missing expert, save each GPU
+lane's running sum and resume there once the remaining weights are ready.
+
 For comparisons, set `DS4_METAL_V41_SSD_LOOKAHEAD=0` to disable prediction
 or `DS4_METAL_V41_SSD_LOOKAHEAD=1` to force it during streamed decode.
 `DS4_METAL_DISABLE_V41_STREAM_PAIRS=1` disables the progressive dispatch.
