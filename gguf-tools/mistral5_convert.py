@@ -297,9 +297,46 @@ class QuantsLib:
             ctypes.c_int,
         ]
         lib.ds4q_quantize_raw_mt.restype = ctypes.c_size_t
+        lib.ds4q_repack_mxfp4_raw_mt.argtypes = [
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int,
+        ]
+        lib.ds4q_repack_mxfp4_raw_mt.restype = ctypes.c_size_t
         lib.ds4q_quantize_init(QTYPE_IQ2_XXS)
         self._lib = lib
         return lib
+
+    def repack_mxfp4_raw_mt(
+        self,
+        codes: bytes,
+        scales: bytes,
+        shape: tuple[int, ...],
+        qtype: int,
+        n_threads: int = 16,
+    ) -> bytes:
+        lib = self._ensure_lib()
+        ncols = shape[0]
+        nrows = prod(shape[1:]) if len(shape) > 1 else 1
+        nbytes = qtype_nbytes(qtype, shape)
+        out = bytearray(nbytes)
+        out_buf = (ctypes.c_char * nbytes).from_buffer(out)
+        written = lib.ds4q_repack_mxfp4_raw_mt(
+            qtype,
+            ctypes.c_char_p(codes),
+            ctypes.c_char_p(scales),
+            ctypes.cast(out_buf, ctypes.c_void_p),
+            nrows,
+            ncols,
+            n_threads,
+        )
+        if written != nbytes:
+            fail(f"ds4q_repack_mxfp4_raw_mt wrote {written} bytes, expected {nbytes}")
+        return bytes(out)
 
     def encode_raw_mt(self, raw: bytes, src_dtype: str, shape: tuple[int, ...], qtype: int, n_threads: int = 16) -> bytes:
         fmt_map = {"F32": 0, "F16": 1, "BF16": 2}
@@ -655,7 +692,7 @@ def parse_checkpoint_config(src_dir: str) -> dict:
         "dim": dim,
         "vocab_size": int(p.get("vocab_size", 262144)),
         "hidden_dim": int(p["hidden_dim"]),
-        "context_length": int(p.get("max_seq_len", 262144)),
+        "context_length": int(p.get("max_seq_len") or p.get("max_position_embeddings") or 262144),
         "hybrid_layer_pattern": p.get("hybrid_layer_pattern", default_pattern),
         "n_heads": int(p["n_heads"]),
         "n_kv_heads": int(p.get("n_kv_heads", 1)),
@@ -961,14 +998,22 @@ def convert_checkpoint(
     # Stream all routed expert stacks at the tail of the GGUF (one expert at a time)
     for exp_idx, (gguf_name, lp, wname, in_d, out_d) in enumerate(deferred_experts):
         stacked_key = f"{lp}.experts.{wname}"
+        packed_mxfp4 = False
         if store.has(stacked_key):
             info = store.info(stacked_key)
             if info["shape"] != [NE, in_d, out_d]:
                 fail(f"{stacked_key}: expected {[NE, in_d, out_d]}, got {info['shape']}")
         else:
-            info = store.info(f"{lp}.experts.0.{wname}.weight")
-            if info["shape"] != [out_d, in_d]:
-                fail(f"{lp}.experts.0.{wname}.weight: expected {[out_d, in_d]}, got {info['shape']}")
+            w0_key = f"{lp}.experts.0.{wname}.weight"
+            s0_key = f"{lp}.experts.0.{wname}.weight_scale"
+            info = store.info(w0_key)
+            if store.has(s0_key) and info["dtype"] in ("U8", "I8") and info["shape"] == [out_d, in_d // 2]:
+                sinfo = store.info(s0_key)
+                if sinfo["dtype"] != "U8" or sinfo["shape"] != [out_d, in_d // 32]:
+                    fail(f"{s0_key}: expected U8 {[out_d, in_d // 32]}, got {sinfo['dtype']} {sinfo['shape']}")
+                packed_mxfp4 = True
+            elif info["shape"] != [out_d, in_d]:
+                fail(f"{w0_key}: expected {[out_d, in_d]} (or packed MXFP4 {[out_d, in_d // 2]}), got {info['dtype']} {info['shape']}")
 
         gguf_shape = (in_d, out_d, NE)
 
@@ -981,6 +1026,7 @@ def convert_checkpoint(
             _out=out_d,
             _idx=exp_idx,
             _tot=len(deferred_experts),
+            _packed=packed_mxfp4,
         ) -> int:
             skey = f"{_lp}.experts.{_wn}"
             if store.has(skey):
@@ -994,19 +1040,39 @@ def convert_checkpoint(
             batch_e = 16
             for e0 in range(0, NE, batch_e):
                 e1 = min(NE, e0 + batch_e)
-                chunks = []
-                dtype0 = None
-                for e in range(e0, e1):
-                    raw, dt, sh = store.read_raw(f"{_lp}.experts.{e}.{_wn}.weight")
-                    if sh != [_out, _in]:
-                        fail(f"{_lp}.experts.{e}.{_wn}.weight: expected {[_out, _in]}, got {sh}")
-                    if dtype0 is None:
-                        dtype0 = dt
-                    elif dt != dtype0:
-                        fail(f"mixed dtypes in {_lp}.experts.*.{_wn}")
-                    chunks.append(raw)
-                joined = b"".join(chunks)
-                payload = ql.encode_raw_mt(joined, dtype0, (_in, _out, e1 - e0), expert_qtype, n_threads=n_threads)
+                if _packed:
+                    code_chunks = []
+                    scale_chunks = []
+                    for e in range(e0, e1):
+                        craw, cdt, csh = store.read_raw(f"{_lp}.experts.{e}.{_wn}.weight")
+                        sraw, sdt, ssh = store.read_raw(f"{_lp}.experts.{e}.{_wn}.weight_scale")
+                        if cdt not in ("U8", "I8") or csh != [_out, _in // 2]:
+                            fail(f"{_lp}.experts.{e}.{_wn}.weight: expected U8/I8 {[_out, _in // 2]}, got {cdt} {csh}")
+                        if sdt != "U8" or ssh != [_out, _in // 32]:
+                            fail(f"{_lp}.experts.{e}.{_wn}.weight_scale: expected U8 {[_out, _in // 32]}, got {sdt} {ssh}")
+                        code_chunks.append(craw)
+                        scale_chunks.append(sraw)
+                    payload = ql.repack_mxfp4_raw_mt(
+                        b"".join(code_chunks),
+                        b"".join(scale_chunks),
+                        (_in, _out, e1 - e0),
+                        expert_qtype,
+                        n_threads=n_threads,
+                    )
+                else:
+                    chunks = []
+                    dtype0 = None
+                    for e in range(e0, e1):
+                        raw, dt, sh = store.read_raw(f"{_lp}.experts.{e}.{_wn}.weight")
+                        if sh != [_out, _in]:
+                            fail(f"{_lp}.experts.{e}.{_wn}.weight: expected {[_out, _in]}, got {sh}")
+                        if dtype0 is None:
+                            dtype0 = dt
+                        elif dt != dtype0:
+                            fail(f"mixed dtypes in {_lp}.experts.*.{_wn}")
+                        chunks.append(raw)
+                    joined = b"".join(chunks)
+                    payload = ql.encode_raw_mt(joined, dtype0, (_in, _out, e1 - e0), expert_qtype, n_threads=n_threads)
                 fp.write(payload)
                 written += len(payload)
             print(f"  [{_idx + 1:2d}/{_tot}] {_gname} ({written / (1 << 20):.1f} MiB)", flush=True)
@@ -1606,22 +1672,24 @@ def convert_vision_checkpoint(
     with open(params_path, "r", encoding="utf-8") as fp:
         p = json.load(fp)
     mm = p.get("multimodal") or {}
-    va = mm.get("vision_encoder_args") or {}
+    va = p.get("vision_encoder") or mm.get("vision_encoder_args") or {}
     if not va:
-        fail(f"No multimodal.vision_encoder_args found in {params_path}")
+        fail(f"No vision_encoder or multimodal.vision_encoder_args found in {params_path}")
 
     V_D = int(va["hidden_size"])
     V_L = int(va["num_hidden_layers"])
     V_H = int(va["num_attention_heads"])
     V_FF = int(va["intermediate_size"])
     P = int(va["patch_size"])
-    S = int(mm.get("spatial_merge_size", 2))
+    S = int(va.get("spatial_merge_size", mm.get("spatial_merge_size", 2)))
     MAX_IMG = int(va.get("image_size") or va.get("max_image_size") or 1540)
     THETA = float(va.get("rope_theta", 10000.0))
     EPS = float(va.get("norm_eps", 1e-5))
     E = int(p["dim"])
-    GELU_TANH = 1 if mm.get("projector_gelu_tanh_approximate", False) else 0
-    USE_IMG_BREAKS = 1 if (int(mm.get("image_newline_id", -1)) >= 0 and int(mm.get("image_end_id", -1)) >= 0) else 0
+    GELU_TANH = 1 if (va.get("projector_gelu_tanh_approximate") or mm.get("projector_gelu_tanh_approximate", False)) else 0
+    img_break = va.get("image_break_token_id", mm.get("image_newline_id", -1))
+    img_end = va.get("image_end_token_id", mm.get("image_end_id", -1))
+    USE_IMG_BREAKS = 1 if (int(img_break) >= 0 and int(img_end) >= 0) else 0
 
     store = SafetensorsStore(src_dir)
     ql = QuantsLib(lib_path)
@@ -1686,15 +1754,27 @@ def convert_vision_checkpoint(
         plan_v(f"v.blk.{il}.ffn_down.weight", f"{lp}.feed_forward.w2.weight", qtype, (V_FF, V_D))
         plan_v(f"v.blk.{il}.ffn_up.weight", f"{lp}.feed_forward.w3.weight", qtype, (V_D, V_FF))
 
+    def pick_vkey(*candidates: str) -> str:
+        for k in candidates:
+            if store.has(k):
+                return k
+        fail(f"None of candidate vision keys found: {candidates}")
+
     if store.has(mkey("pre_mm_projector_norm.weight")):
         plan_v("v.pre_proj_norm.weight", mkey("pre_mm_projector_norm.weight"), QTYPE_F32, (V_D,))
     plan_v("v.patch_merger.weight", mkey("patch_merger.merging_layer.weight"), qtype, (V_D * S * S, V_D))
-    plan_v("v.proj.0.weight", mkey("vision_language_projection.0.weight"), qtype, (V_D, E))
-    if store.has(mkey("vision_language_projection.0.bias")):
-        plan_v("v.proj.0.bias", mkey("vision_language_projection.0.bias"), QTYPE_F32, (E,))
-    plan_v("v.proj.2.weight", mkey("vision_language_projection.2.weight"), qtype, (E, E))
-    if store.has(mkey("vision_language_projection.2.bias")):
-        plan_v("v.proj.2.bias", mkey("vision_language_projection.2.bias"), QTYPE_F32, (E,))
+    p0_w = pick_vkey(mkey("vision_language_adapter.w_in.weight"), mkey("vision_language_projection.0.weight"))
+    p2_w = pick_vkey(mkey("vision_language_adapter.w_out.weight"), mkey("vision_language_projection.2.weight"))
+    plan_v("v.proj.0.weight", p0_w, qtype, (V_D, E))
+    for p0_b in (mkey("vision_language_adapter.w_in.bias"), mkey("vision_language_projection.0.bias")):
+        if store.has(p0_b):
+            plan_v("v.proj.0.bias", p0_b, QTYPE_F32, (E,))
+            break
+    plan_v("v.proj.2.weight", p2_w, qtype, (E, E))
+    for p2_b in (mkey("vision_language_adapter.w_out.bias"), mkey("vision_language_projection.2.bias")):
+        if store.has(p2_b):
+            plan_v("v.proj.2.bias", p2_b, QTYPE_F32, (E,))
+            break
 
     try:
         total_bytes = w.write(out_path)
@@ -1779,7 +1859,7 @@ def main() -> None:
     ap.add_argument("--synthetic-vision", action="store_true", help="Generate synthetic Mistral 5 Vision GGUF")
     ap.add_argument("--vision-only", action="store_true", help="Convert only the vision encoder from --src to --out")
     ap.add_argument("--vision-out", default=None, help="Also emit vision encoder GGUF from --src to this path")
-    ap.add_argument("--out", required=True, help="Output GGUF file path")
+    ap.add_argument("--out", default=None, help="Output GGUF file path")
     ap.add_argument("--quant", default="f32", choices=sorted(QTYPE_BY_NAME.keys()), help="Quantization for dense projections")
     ap.add_argument("--expert-quant", default=None, choices=sorted(QTYPE_BY_NAME.keys()), help="Quantization for routed experts (default: same as --quant)")
     ap.add_argument("--bias-space", default="score", choices=["score", "logit"], help="Router bias space for --synthetic-mini")
@@ -1798,8 +1878,12 @@ def main() -> None:
     expert_qtype = QTYPE_BY_NAME[args.expert_quant] if args.expert_quant else dense_qtype
 
     if args.synthetic_vision:
+        if not args.out:
+            ap.error("--out is required for --synthetic-vision")
         build_synthetic_vision(args.out, proj_dim=128, qtype=dense_qtype, seed=args.seed, lib_path=args.quants_lib)
     elif args.synthetic_mini:
+        if not args.out:
+            ap.error("--out is required for --synthetic-mini")
         build_synthetic_mini(
             args.out,
             dense_qtype,
@@ -1814,19 +1898,26 @@ def main() -> None:
             with_moe_mtp=args.with_moe_mtp,
         )
     elif args.src and args.vision_only:
-        convert_vision_checkpoint(args.src, args.out, dense_qtype, args.quants_lib, n_threads=args.threads)
+        out_path = args.out or args.vision_out
+        if not out_path:
+            ap.error("--out or --vision-out is required for --vision-only")
+        convert_vision_checkpoint(args.src, out_path, dense_qtype, args.quants_lib, n_threads=args.threads)
     elif args.src:
-        convert_checkpoint(
-            args.src,
-            args.out,
-            dense_qtype,
-            expert_qtype,
-            args.quants_lib,
-            tokenizer_path=args.tokenizer,
-            n_threads=args.threads,
-        )
+        if not args.out and not args.vision_out:
+            ap.error("Specify --out and/or --vision-out with --src")
+        if args.out:
+            convert_checkpoint(
+                args.src,
+                args.out,
+                dense_qtype,
+                expert_qtype,
+                args.quants_lib,
+                tokenizer_path=args.tokenizer,
+                n_threads=args.threads,
+            )
         if args.vision_out:
-            convert_vision_checkpoint(args.src, args.vision_out, dense_qtype, args.quants_lib, n_threads=args.threads)
+            vis_qtype = QTYPE_BF16 if (args.quant == "f32" and not args.out) else dense_qtype
+            convert_vision_checkpoint(args.src, args.vision_out, vis_qtype, args.quants_lib, n_threads=args.threads)
     else:
         ap.error("Specify --src <checkpoint_dir>, --synthetic-mini, or --synthetic-vision")
 

@@ -139,9 +139,15 @@ def write_safetensors(path: str, tensors: dict[str, tuple[list[int], array.array
     hdr = {}
     chunks = []
     off = 0
-    for name, (shape, arr) in tensors.items():
-        raw = arr.tobytes()
-        hdr[name] = {"dtype": "F32", "shape": shape, "data_offsets": [off, off + len(raw)]}
+    for name, item in tensors.items():
+        if len(item) == 3:
+            dtype, shape, data = item
+            raw = data if isinstance(data, (bytes, bytearray)) else data.tobytes()
+        else:
+            shape, arr = item
+            dtype = "F32"
+            raw = arr.tobytes()
+        hdr[name] = {"dtype": dtype, "shape": shape, "data_offsets": [off, off + len(raw)]}
         chunks.append(raw)
         off += len(raw)
     hdr_bytes = json.dumps(hdr).encode("utf-8")
@@ -211,6 +217,9 @@ def test_real_checkpoint_converter(tmp: str) -> None:
         {"rank": 2, "token_str": "</s>"},
         {"rank": 3, "token_str": "[INST]"},
         {"rank": 4, "token_str": "[/INST]"},
+        {"rank": 10, "token_str": "[IMG]"},
+        {"rank": 12, "token_str": "[IMG_BREAK]"},
+        {"rank": 13, "token_str": "[IMG_END]"},
         {"rank": 17, "token_str": "[SYSTEM_PROMPT]"},
         {"rank": 18, "token_str": "[/SYSTEM_PROMPT]"},
         {"rank": 34, "token_str": "[THINK]"},
@@ -325,6 +334,129 @@ def test_real_checkpoint_converter(tmp: str) -> None:
         assert max(range(V), key=lambda i: r[i]) == max(range(V), key=lambda i: g[i])
     assert worst_mad < 1e-5, worst_mad
     print(f"[PASS] real_checkpoint_converter (--src safetensors -> GGUF -> ds4): worst_mad={worst_mad:.3e}")
+
+    # Also test packed OCP MXFP4 routed experts (U8 weight + U8 weight_scale) and
+    # real Nano/Flash params.json vision_encoder + vision_language_adapter layout.
+    packed_dir = os.path.join(tmp, "ckpt_packed_mxfp4")
+    os.makedirs(packed_dir, exist_ok=True)
+    params_packed = dict(params)
+    params_packed["vision_encoder"] = {
+        "image_token_id": 10,
+        "image_break_token_id": 12,
+        "image_end_token_id": 13,
+        "intermediate_size": 128,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "spatial_merge_size": 2,
+        "hidden_size": 64,
+        "image_size": 64,
+        "patch_size": 8,
+        "rope_theta": 10000.0,
+        "projector_gelu_tanh_approximate": True,
+    }
+    params_packed["converted"] = {"PackMxfp4RoutedExperts": True}
+    with open(os.path.join(packed_dir, "params.json"), "w", encoding="utf-8") as fp:
+        json.dump(params_packed, fp)
+    with open(os.path.join(packed_dir, "tekken.json"), "w", encoding="utf-8") as fp:
+        json.dump({"config": {"default_num_special_tokens": num_special}, "special_tokens": specials, "vocab": vocab_entries}, fp)
+
+    def pack_ocp_mxfp4(arr: array.array, rows: int, cols: int) -> tuple[bytes, bytes]:
+        ggml = m5c.f32_to_mxfp4_bytes(arr)
+        nb = cols // 32
+        codes = bytearray(rows * nb * 16)
+        scales = bytearray(rows * nb)
+        for r in range(rows):
+            for b in range(nb):
+                gb = ggml[(r * nb + b) * 17 : (r * nb + b + 1) * 17]
+                scales[r * nb + b] = gb[0]
+                vals = [0] * 32
+                for j in range(16):
+                    vals[j] = gb[1 + j] & 0x0F
+                    vals[16 + j] = gb[1 + j] >> 4
+                cb_off = (r * nb + b) * 16
+                for k in range(16):
+                    codes[cb_off + k] = vals[2 * k] | (vals[2 * k + 1] << 4)
+        return bytes(codes), bytes(scales)
+
+    st_packed: dict = {}
+    for k, v in st.items():
+        if ".experts." not in k:
+            st_packed[k] = v
+    for b in blocks:
+        if b["ffn"] != "E":
+            continue
+        il = b["blk"]
+        lp = f"layers.{b['layer_id']}"
+        _, up_arr, _ = syn[f"blk.{il}.ffn_up_exps.weight"]
+        _, dn_arr, _ = syn[f"blk.{il}.ffn_down_exps.weight"]
+        for e in range(NE):
+            uc, us = pack_ocp_mxfp4(up_arr[e * FE * LD : (e + 1) * FE * LD], FE, LD)
+            dc, ds = pack_ocp_mxfp4(dn_arr[e * LD * FE : (e + 1) * LD * FE], LD, FE)
+            st_packed[f"{lp}.experts.{e}.w1.weight"] = ("U8", [FE, LD // 2], uc)
+            st_packed[f"{lp}.experts.{e}.w1.weight_scale"] = ("U8", [FE, LD // 32], us)
+            st_packed[f"{lp}.experts.{e}.w2.weight"] = ("U8", [LD, FE // 2], dc)
+            st_packed[f"{lp}.experts.{e}.w2.weight_scale"] = ("U8", [LD, FE // 32], ds)
+
+    # Add Nano/Flash-style vision_encoder + vision_language_adapter weights
+    VD, VFF, VL, P, S, E = 64, 128, 2, 8, 2, cfg["dim"]
+    ones = lambda n: array.array("f", [1.0] * n)
+    small = lambda n: array.array("f", [0.01 * ((i % 7) - 3) for i in range(n)])
+    st_packed["vision_encoder.patch_conv.weight"] = ([VD, 3, P, P], small(VD * 3 * P * P))
+    st_packed["vision_encoder.ln_pre.weight"] = ([VD], ones(VD))
+    for vl in range(VL):
+        vp = f"vision_encoder.transformer.layers.{vl}"
+        st_packed[f"{vp}.attention_norm.weight"] = ([VD], ones(VD))
+        st_packed[f"{vp}.attention.wq.weight"] = ([VD, VD], small(VD * VD))
+        st_packed[f"{vp}.attention.wk.weight"] = ([VD, VD], small(VD * VD))
+        st_packed[f"{vp}.attention.wv.weight"] = ([VD, VD], small(VD * VD))
+        st_packed[f"{vp}.attention.wo.weight"] = ([VD, VD], small(VD * VD))
+        st_packed[f"{vp}.ffn_norm.weight"] = ([VD], ones(VD))
+        st_packed[f"{vp}.feed_forward.w1.weight"] = ([VFF, VD], small(VFF * VD))
+        st_packed[f"{vp}.feed_forward.w2.weight"] = ([VD, VFF], small(VD * VFF))
+        st_packed[f"{vp}.feed_forward.w3.weight"] = ([VFF, VD], small(VFF * VD))
+    st_packed["pre_mm_projector_norm.weight"] = ([VD], ones(VD))
+    st_packed["patch_merger.merging_layer.weight"] = ([VD, VD * S * S], small(VD * VD * S * S))
+    st_packed["vision_language_adapter.w_in.weight"] = ([E, VD], small(E * VD))
+    st_packed["vision_language_adapter.w_out.weight"] = ([E, E], small(E * E))
+
+    write_safetensors(os.path.join(packed_dir, "consolidated.safetensors"), st_packed)
+
+    out_ref_mxfp4 = os.path.join(tmp, "from_ckpt_ref_mxfp4.gguf")
+    out_packed_mxfp4 = os.path.join(tmp, "from_ckpt_packed_mxfp4.gguf")
+    out_packed_vis = os.path.join(tmp, "from_ckpt_packed_vis.gguf")
+    run([sys.executable, CONVERTER, "--src", src_dir, "--out", out_ref_mxfp4, "--quant", "f32", "--expert-quant", "mxfp4"])
+    run([sys.executable, CONVERTER, "--src", packed_dir, "--out", out_packed_mxfp4, "--quant", "f32", "--expert-quant", "mxfp4"])
+    run([sys.executable, CONVERTER, "--src", packed_dir, "--vision-out", out_packed_vis])
+
+    c_ref_mxfp4 = os.path.join(tmp, "from_ckpt_ref_mxfp4.bin")
+    c_packed_mxfp4 = os.path.join(tmp, "from_ckpt_packed_mxfp4.bin")
+    for gguf_in, bin_out in ((out_ref_mxfp4, c_ref_mxfp4), (out_packed_mxfp4, c_packed_mxfp4)):
+        run(
+            [DS4_BIN, "--cpu", "-m", gguf_in, "--first-token-test", "-p", "Hi"],
+            env={
+                "DS4_M5_FT_TOKENS": ",".join(str(x) for x in seq),
+                "DS4_M5_FT_OUT": bin_out,
+                "DS4_LOCK_FILE": os.path.join(tmp, "ds4.lock"),
+            },
+        )
+    a_ref = load_f32(c_ref_mxfp4)
+    a_got = load_f32(c_packed_mxfp4)
+    packed_mad = max(abs(x - y) for x, y in zip(a_ref, a_got))
+    assert packed_mad == 0.0, f"packed OCP MXFP4 repack mismatch: mad={packed_mad:.3e}"
+
+    img_test = os.path.join(tmp, "packed_vis_48x32.png")
+    _write_rgb_png(img_test, 48, 32, "gradient")
+    p_vtok = run(
+        [DS4_BIN, "--cpu", "-m", out_packed_mxfp4, "--vision", out_packed_vis,
+         "--image", img_test, "--dump-tokens", "-p", "Hi", "--nothink"],
+        env={"DS4_LOCK_FILE": os.path.join(tmp, "ds4.lock")},
+    )
+    mv = re.search(r"\[([0-9,\s]+)\]", p_vtok.stdout)
+    assert mv, f"Missing vision token dump:\n{p_vtok.stdout}"
+    vids = [int(x.strip()) for x in mv.group(1).split(",") if x.strip()]
+    expected_vgrid = [10, 10, 10, 12, 10, 10, 10, 13]
+    assert any(vids[i : i + len(expected_vgrid)] == expected_vgrid for i in range(len(vids))), vids
+    print("[PASS] packed_mxfp4_and_vision_converter: lossless MXFP4 repack (mad=0.0) + vision_encoder/adapter grid=3x2")
 
 
 def test_tokenizer_and_generation(tmp: str) -> None:

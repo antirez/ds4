@@ -1362,3 +1362,100 @@ size_t ds4q_quantize_raw_mt(ds4q_type dst_type, int src_fmt, const void *src, vo
     for (int i = 0; i < n_threads; i++) pthread_join(th[i], NULL);
     return (size_t)nrows * row_bytes;
 }
+
+typedef struct {
+    ds4q_type      dst_type;
+    const uint8_t *codes;
+    const uint8_t *scales;
+    uint8_t       *dst;
+    int64_t        row_start;
+    int64_t        row_end;
+    int64_t        ncols;
+    size_t         dst_row_bytes;
+} ds4q_mxfp4_mt_task;
+
+static void *ds4q_repack_mxfp4_worker(void *arg) {
+    static const float lut[16] = {
+        0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+       -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+    };
+    const ds4q_mxfp4_mt_task *t = (const ds4q_mxfp4_mt_task *)arg;
+    const int64_t ncols = t->ncols;
+    const int64_t nb = ncols / 32;
+    float *row_f32 = NULL;
+    if (t->dst_type != DS4Q_TYPE_MXFP4) {
+        row_f32 = (float *)malloc((size_t)ncols * sizeof(float));
+        if (!row_f32) return NULL;
+    }
+    for (int64_t r = t->row_start; r < t->row_end; r++) {
+        const uint8_t *crow = t->codes  + (size_t)r * (size_t)nb * 16;
+        const uint8_t *srow = t->scales + (size_t)r * (size_t)nb;
+        uint8_t *dst_row    = t->dst    + (size_t)r * t->dst_row_bytes;
+        if (t->dst_type == DS4Q_TYPE_MXFP4) {
+            for (int64_t b = 0; b < nb; b++) {
+                const uint8_t *cb = crow + (size_t)b * 16;
+                uint8_t *ob = dst_row + (size_t)b * 17;
+                ob[0] = srow[b];
+                /* Repack adjacent OCP pairs (2m, 2m+1) into GGML split-half (j, j+16). */
+                for (int m = 0; m < 8; m++) {
+                    const uint8_t lo8 = cb[m];
+                    const uint8_t hi8 = cb[8 + m];
+                    ob[1 + 2 * m]     = (uint8_t)((lo8 & 0x0Fu) | ((hi8 & 0x0Fu) << 4));
+                    ob[1 + 2 * m + 1] = (uint8_t)((lo8 >> 4)    | (hi8 & 0xF0u));
+                }
+            }
+            continue;
+        }
+        for (int64_t b = 0; b < nb; b++) {
+            const uint8_t *cb = crow + (size_t)b * 16;
+            const uint8_t e8 = srow[b];
+            const float d = (e8 == 0u) ? 0x1.0p-127f : ds4q_f32_from_bits((uint32_t)e8 << 23);
+            float *xb = row_f32 + (size_t)b * 32;
+            for (int j = 0; j < 16; j++) {
+                xb[2 * j]     = lut[cb[j] & 0x0Fu] * d;
+                xb[2 * j + 1] = lut[cb[j] >> 4]    * d;
+            }
+        }
+        if (t->dst_type == DS4Q_TYPE_F32) {
+            memcpy(dst_row, row_f32, (size_t)ncols * sizeof(float));
+        } else if (t->dst_type == DS4Q_TYPE_F16) {
+            ds4q_f32_to_f16_row(row_f32, (uint16_t *)dst_row, ncols);
+        } else if (t->dst_type == DS4Q_TYPE_BF16) {
+            ds4q_f32_to_bf16_row(row_f32, (uint16_t *)dst_row, ncols);
+        } else {
+            ds4q_quantize_chunk(t->dst_type, row_f32, dst_row, 0, 1, ncols, NULL);
+        }
+    }
+    free(row_f32);
+    return NULL;
+}
+
+size_t ds4q_repack_mxfp4_raw_mt(ds4q_type dst_type, const uint8_t *codes,
+                                const uint8_t *scales, void *dst,
+                                int64_t nrows, int64_t ncols, int n_threads) {
+    if (nrows <= 0 || ncols <= 0 || (ncols % 32) != 0 || !codes || !scales || !dst) return 0;
+    const size_t row_bytes = ds4q_row_size(dst_type, ncols);
+    if (row_bytes == 0) return 0;
+    if (dst_type == DS4Q_TYPE_IQ2_XXS) ds4q_quantize_init(dst_type);
+    if (n_threads < 1) n_threads = 1;
+    if (n_threads > 64) n_threads = 64;
+    if ((int64_t)n_threads > nrows) n_threads = (int)nrows;
+    if (n_threads == 1 || nrows < 8) {
+        ds4q_mxfp4_mt_task task = { dst_type, codes, scales, (uint8_t *)dst, 0, nrows, ncols, row_bytes };
+        ds4q_repack_mxfp4_worker(&task);
+        return (size_t)nrows * row_bytes;
+    }
+    pthread_t th[64];
+    ds4q_mxfp4_mt_task tasks[64];
+    const int64_t base = nrows / n_threads;
+    const int64_t rem = nrows % n_threads;
+    int64_t cur = 0;
+    for (int i = 0; i < n_threads; i++) {
+        const int64_t cnt = base + (i < rem ? 1 : 0);
+        tasks[i] = (ds4q_mxfp4_mt_task){ dst_type, codes, scales, (uint8_t *)dst, cur, cur + cnt, ncols, row_bytes };
+        cur += cnt;
+        pthread_create(&th[i], NULL, ds4q_repack_mxfp4_worker, &tasks[i]);
+    }
+    for (int i = 0; i < n_threads; i++) pthread_join(th[i], NULL);
+    return (size_t)nrows * row_bytes;
+}

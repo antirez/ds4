@@ -136,6 +136,39 @@ Q2 is the resident target for one Spark:
 Q4 does not fit resident. GLM Spark-to-Spark tensor parallelism is not
 implemented; the two-Mac RDMA instructions do not apply to GLM on CUDA.
 
+## Mistral 5 Nano
+
+Mistral 5 Nano (95B / 7B active, `Q8_0` dense + native `MXFP4` routed experts,
+51.38 GiB) fits fully resident on one DGX Spark alongside the 3.11 GiB BF16
+Pixtral vision encoder:
+
+```sh
+make cuda-spark
+make -C gguf-tools quants-shared
+python3 gguf-tools/mistral5_convert.py \
+  --src /path/to/NemoChonk-Nano-95B-A7B-Preview \
+  --out gguf/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf \
+  --quant q8_0 --expert-quant mxfp4
+python3 gguf-tools/mistral5_convert.py \
+  --src /path/to/NemoChonk-Nano-95B-A7B-Preview \
+  --vision-out gguf/NemoChonk-Nano-95B-A7B-Preview-Vision-BF16.gguf
+
+./ds4 --cuda --mtp -m gguf/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf \
+  --vision gguf/NemoChonk-Nano-95B-A7B-Preview-Vision-BF16.gguf --ctx 8192
+```
+
+Use the same flags with `ds4-server` or `ds4-agent`; `--ssd-streaming` is also
+supported when sharing UMA with other workloads (about 8.5 GiB planned with a
+1,024-slot expert cache). Measured on one GB10 Spark (resident, 4K-8K context,
+temperature 0):
+
+| Mode | Workload | Speed |
+| --- | --- | ---: |
+| Ordinary decode | Short prose, 4K ctx | 34.0 t/s |
+| `--mtp` | Short prose, 4K ctx (64.9% accept) | 41.2 t/s |
+| `--mtp` | C coding, 4K ctx (92.3% accept) | 47.8 t/s |
+| `--mtp` | 3.7K prompt DSA recall (71.2% accept) | 387.6 t/s prefill / 30.9 t/s decode |
+
 ## Vision and speculative decoding
 
 DeepSeek Vision Experimental needs its matching text model and encoder:

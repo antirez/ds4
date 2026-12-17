@@ -8208,15 +8208,26 @@ static bool openai_tool_stream_update(int fd, server *s, const request *r, const
     return true;
 }
 
+static const char *syntax_think_open(server_model_syntax syntax) {
+    return syntax == SERVER_MODEL_SYNTAX_MISTRAL5 ? "[THINK]" : "<think>";
+}
+
+static const char *syntax_think_close(server_model_syntax syntax) {
+    return syntax == SERVER_MODEL_SYNTAX_MISTRAL5 ? "[/THINK]" : "</think>";
+}
+
 static bool openai_sse_stream_update(int fd, server *s, const request *r, const char *id,
                                      openai_stream *st,
                                      const char *raw, size_t raw_len,
                                      bool final) {
     if (!st->active || !raw) return true;
+    const char *think_open = syntax_think_open(r->model_syntax);
+    const char *think_close = syntax_think_close(r->model_syntax);
+    const size_t think_close_len = strlen(think_close);
 
     if (st->mode == OPENAI_STREAM_THINKING) {
         if (!st->checked_think_prefix) {
-            const char *open = "<think>";
+            const char *open = think_open;
             const size_t open_len = strlen(open);
             if (raw_len < open_len && !strncmp(raw, open, raw_len) && !final) {
                 return true;
@@ -8227,7 +8238,7 @@ static bool openai_sse_stream_update(int fd, server *s, const request *r, const 
             st->checked_think_prefix = true;
         }
 
-        const char *close = strstr(raw + st->emit_pos, "</think>");
+        const char *close = strstr(raw + st->emit_pos, think_close);
         const char *tool = r->has_tools ?
             find_any_tool_start(raw + st->emit_pos) : NULL;
         const bool tool_before_close = tool && (!close || tool < close);
@@ -8242,7 +8253,7 @@ static bool openai_sse_stream_update(int fd, server *s, const request *r, const 
         } else if (final) {
             limit = raw_len;
         } else {
-            const size_t hold = strlen("</think>") - 1;
+            const size_t hold = think_close_len - 1;
             limit = raw_len > hold ? raw_len - hold : st->emit_pos;
             limit = utf8_stream_safe_len(raw, st->emit_pos, limit, false);
         }
@@ -8264,7 +8275,7 @@ static bool openai_sse_stream_update(int fd, server *s, const request *r, const 
         }
 
         if (close) {
-            st->emit_pos = (size_t)(close - raw) + strlen("</think>");
+            st->emit_pos = (size_t)(close - raw) + think_close_len;
             st->mode = OPENAI_STREAM_TEXT;
         } else if (final) {
             st->mode = OPENAI_STREAM_SUPPRESS;
@@ -8276,7 +8287,7 @@ static bool openai_sse_stream_update(int fd, server *s, const request *r, const 
 
     if (st->mode == OPENAI_STREAM_TEXT) {
         if (st->guard_second_reasoning) {
-            const char *close = strstr(raw + st->emit_pos, "</think>");
+            const char *close = strstr(raw + st->emit_pos, think_close);
             const char *tool = r->has_tools ?
                 find_any_tool_start(raw + st->emit_pos) : NULL;
             if (close && (!tool || close < tool)) {
@@ -8286,7 +8297,7 @@ static bool openai_sse_stream_update(int fd, server *s, const request *r, const 
                                       raw + st->emit_pos,
                                       limit - st->emit_pos)) return false;
                 if (limit > st->emit_pos) st->sent_reasoning = true;
-                st->emit_pos = limit + strlen("</think>");
+                st->emit_pos = limit + think_close_len;
                 st->guard_second_reasoning = false;
             } else if (!tool && !final) {
                 return true;
@@ -8937,6 +8948,9 @@ static bool responses_sse_stream_update(int fd, const request *r,
      * reasoning.summary. Otherwise we still need to walk past <think>...</think>
      * to find the user-visible text, but we suppress the per-chunk emission. */
     const bool emit_reasoning = r->reasoning_summary_emit;
+    const char *think_open = syntax_think_open(r->model_syntax);
+    const char *think_close = syntax_think_close(r->model_syntax);
+    const size_t think_close_len = strlen(think_close);
 
     if (st->mode == RESP_STREAM_THINKING) {
         if (!st->checked_think_prefix) {
@@ -8949,7 +8963,7 @@ static bool responses_sse_stream_update(int fd, const request *r,
              * regular output_text because the model was already inside the
              * think block when it produced its first token. The actual
              * mode change to TEXT happens only when `</think>` is observed. */
-            const char *open = "<think>";
+            const char *open = think_open;
             const size_t open_len = strlen(open);
             if (raw_len < open_len && !strncmp(raw, open, raw_len) && !final) {
                 return true;
@@ -8960,7 +8974,7 @@ static bool responses_sse_stream_update(int fd, const request *r,
             st->checked_think_prefix = true;
         }
 
-        const char *close = strstr(raw + st->emit_pos, "</think>");
+        const char *close = strstr(raw + st->emit_pos, think_close);
         const char *tool = r->has_tools ?
             find_any_tool_start(raw + st->emit_pos) : NULL;
         const bool tool_before_close = tool && (!close || tool < close);
@@ -8975,7 +8989,7 @@ static bool responses_sse_stream_update(int fd, const request *r,
         } else if (final) {
             limit = raw_len;
         } else {
-            const size_t hold = strlen("</think>") - 1;
+            const size_t hold = think_close_len - 1;
             limit = raw_len > hold ? raw_len - hold : st->emit_pos;
             limit = utf8_stream_safe_len(raw, st->emit_pos, limit, false);
         }
@@ -9009,7 +9023,7 @@ static bool responses_sse_stream_update(int fd, const request *r,
         }
 
         if (close) {
-            st->emit_pos = (size_t)(close - raw) + strlen("</think>");
+            st->emit_pos = (size_t)(close - raw) + think_close_len;
             st->mode = RESP_STREAM_TEXT;
             st->reasoning_closed_naturally = true;
         } else if (final) {
@@ -9840,10 +9854,13 @@ static bool anthropic_sse_stream_update(int fd, server *s, const request *r, con
                                         const char *raw, size_t raw_len,
                                         bool final) {
     if (!st->active || !raw) return true;
+    const char *think_open = syntax_think_open(r->model_syntax);
+    const char *think_close = syntax_think_close(r->model_syntax);
+    const size_t think_close_len = strlen(think_close);
 
     if (st->mode == ANTH_STREAM_THINKING) {
         if (!st->checked_think_prefix) {
-            const char *open = "<think>";
+            const char *open = think_open;
             const size_t open_len = strlen(open);
             if (raw_len < open_len && !strncmp(raw, open, raw_len) && !final) {
                 return true;
@@ -9854,7 +9871,7 @@ static bool anthropic_sse_stream_update(int fd, server *s, const request *r, con
             st->checked_think_prefix = true;
         }
 
-        const char *close = strstr(raw + st->emit_pos, "</think>");
+        const char *close = strstr(raw + st->emit_pos, think_close);
         const char *tool = r->has_tools ?
             find_any_tool_start(raw + st->emit_pos) : NULL;
         const bool tool_before_close = tool && (!close || tool < close);
@@ -9869,7 +9886,7 @@ static bool anthropic_sse_stream_update(int fd, server *s, const request *r, con
         } else if (final) {
             limit = raw_len;
         } else {
-            const size_t hold = strlen("</think>") - 1;
+            const size_t hold = think_close_len - 1;
             limit = raw_len > hold ? raw_len - hold : st->emit_pos;
             limit = utf8_stream_safe_len(raw, st->emit_pos, limit, false);
         }
@@ -9895,7 +9912,7 @@ static bool anthropic_sse_stream_update(int fd, server *s, const request *r, con
         if (close || final) {
             if (!anthropic_sse_close_block_live(fd, id, st)) return false;
             if (close) {
-                st->emit_pos = (size_t)(close - raw) + strlen("</think>");
+                st->emit_pos = (size_t)(close - raw) + think_close_len;
                 st->mode = ANTH_STREAM_TEXT;
             } else {
                 st->mode = ANTH_STREAM_SUPPRESS;
@@ -9908,7 +9925,7 @@ static bool anthropic_sse_stream_update(int fd, server *s, const request *r, con
 
     if (st->mode == ANTH_STREAM_TEXT) {
         if (st->guard_second_reasoning) {
-            const char *close = strstr(raw + st->emit_pos, "</think>");
+            const char *close = strstr(raw + st->emit_pos, think_close);
             const char *tool = r->has_tools ?
                 find_any_tool_start(raw + st->emit_pos) : NULL;
             if (close && (!tool || close < tool)) {
@@ -9921,7 +9938,7 @@ static bool anthropic_sse_stream_update(int fd, server *s, const request *r, con
                     st->sent_thinking = true;
                 }
                 if (!anthropic_sse_close_block_live(fd, id, st)) return false;
-                st->emit_pos = limit + strlen("</think>");
+                st->emit_pos = limit + think_close_len;
                 st->guard_second_reasoning = false;
             } else if (!tool && !final) {
                 return true;
@@ -12371,7 +12388,8 @@ static void log_decode_progress(req_kind kind, int prompt_tokens, int completion
 
 typedef struct {
     bool inside;
-    char tail[8]; /* Long enough for "</think>". */
+    server_model_syntax syntax;
+    char tail[8]; /* Long enough for "</think>" and "[/THINK]". */
     int tail_len;
 } thinking_state;
 
@@ -12382,19 +12400,22 @@ static bool thinking_tail_ends_with(const thinking_state *st, const char *s) {
 
 static void thinking_state_feed(thinking_state *st, const char *p, size_t len) {
     if (!st || !p) return;
+    const char *open = syntax_think_open(st->syntax);
+    const char *close = syntax_think_close(st->syntax);
     for (size_t i = 0; i < len; i++) {
         if (st->tail_len == (int)sizeof(st->tail)) {
             memmove(st->tail, st->tail + 1, sizeof(st->tail) - 1);
             st->tail_len--;
         }
         st->tail[st->tail_len++] = p[i];
-        if (thinking_tail_ends_with(st, "<think>")) st->inside = true;
-        else if (thinking_tail_ends_with(st, "</think>")) st->inside = false;
+        if (thinking_tail_ends_with(st, open)) st->inside = true;
+        else if (thinking_tail_ends_with(st, close)) st->inside = false;
     }
 }
 
 static thinking_state thinking_state_from_prompt(const request *r) {
     thinking_state st = {0};
+    st.syntax = r ? r->model_syntax : SERVER_MODEL_SYNTAX_DEEPSEEK;
     if (r && r->prompt_text) {
         thinking_state_feed(&st, r->prompt_text, strlen(r->prompt_text));
     } else if (r && ds4_think_mode_enabled(r->think_mode)) {
@@ -21687,6 +21708,44 @@ static void test_thinking_state_tracks_prompt_and_generated_tags(void) {
     r.prompt_text = xstrdup("<｜Assistant｜></think>");
     st = thinking_state_from_prompt(&r);
     TEST_ASSERT(st.inside == false);
+    request_free(&r);
+
+    /* Mistral 5 uses [THINK]/[/THINK] delimiters in both thinking_state and SSE streaming. */
+    request_init(&r, REQ_CHAT, 128);
+    r.model_syntax = SERVER_MODEL_SYNTAX_MISTRAL5;
+    r.think_mode = DS4_THINK_HIGH;
+    r.prompt_text = xstrdup("<s>[INST]Hi[/INST][THINK]");
+    st = thinking_state_from_prompt(&r);
+    TEST_ASSERT(st.inside == true);
+    thinking_state_feed(&st, "plan[/THI", strlen("plan[/THI"));
+    TEST_ASSERT(st.inside == true);
+    thinking_state_feed(&st, "NK]Paris", strlen("NK]Paris"));
+    TEST_ASSERT(st.inside == false);
+
+    int fds[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    r.model = xstrdup("mistral-5-nano-reasoner");
+    openai_stream ost;
+    openai_stream_start(&r, &ost);
+    const char *m5_part = "plan[/THI";
+    const char *m5_raw = "plan[/THINK]Paris";
+    TEST_ASSERT(openai_sse_stream_update(fds[1], NULL, &r, "chatcmpl-m5", &ost,
+                                         m5_part, strlen(m5_part), false));
+    TEST_ASSERT(ost.mode == OPENAI_STREAM_THINKING);
+    TEST_ASSERT(openai_sse_stream_update(fds[1], NULL, &r, "chatcmpl-m5", &ost,
+                                         m5_raw, strlen(m5_raw), true));
+    TEST_ASSERT(ost.sent_reasoning && ost.sent_content);
+    shutdown(fds[1], SHUT_WR);
+    close(fds[1]);
+    char sse_buf[2048];
+    ssize_t nread = read(fds[0], sse_buf, sizeof(sse_buf) - 1);
+    close(fds[0]);
+    TEST_ASSERT(nread > 0);
+    sse_buf[nread] = '\0';
+    TEST_ASSERT(strstr(sse_buf, "\"reasoning_content\":\"pl\"") != NULL);
+    TEST_ASSERT(strstr(sse_buf, "\"reasoning_content\":\"an\"") != NULL);
+    TEST_ASSERT(strstr(sse_buf, "\"content\":\"Paris\"") != NULL);
+    TEST_ASSERT(strstr(sse_buf, "[/THINK]") == NULL);
     request_free(&r);
 }
 
