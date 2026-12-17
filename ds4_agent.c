@@ -3644,8 +3644,8 @@ static void renderer_write_char(agent_token_renderer *r, char c) {
  * The function is also responsible for not prematurely emitting a partial
  * control tag split across model tokens. */
 static void renderer_process(agent_token_renderer *r, const char *text, size_t len, bool finish) {
-    const char *think_open = "<think>";
-    const char *think_close = "</think>";
+    static const char *const think_opens[] = {"<think>", "[THINK]"};
+    static const char *const think_closes[] = {"</think>", "[/THINK]"};
     size_t total = r->pending_len + len;
     char *buf = xmalloc(total ? total : 1);
     if (r->pending_len) memcpy(buf, r->pending, r->pending_len);
@@ -3656,26 +3656,31 @@ static void renderer_process(agent_token_renderer *r, const char *text, size_t l
     while (i < total) {
         const char *cur = buf + i;
         size_t rem = total - i;
-        if (bytes_has_prefix(cur, rem, think_open)) {
-            renderer_hint_end(r);
-            r->in_think = true;
-            i += strlen(think_open);
+        size_t tag_len = 0;
+        bool partial = false;
+        for (size_t t = 0; t < 2 && !tag_len; t++) {
+            if (bytes_has_prefix(cur, rem, think_opens[t])) {
+                renderer_hint_end(r);
+                r->in_think = true;
+                tag_len = strlen(think_opens[t]);
+            } else if (bytes_has_prefix(cur, rem, think_closes[t])) {
+                renderer_hint_end(r);
+                r->in_think = false;
+                renderer_reset_color(r);
+                if (!r->last_output_newline) renderer_write(r, "\n", 1);
+                renderer_write(r, "\n", 1);
+                r->last_output_newline = true;
+                tag_len = strlen(think_closes[t]);
+            } else if (bytes_is_partial_prefix(cur, rem, think_opens[t]) ||
+                       bytes_is_partial_prefix(cur, rem, think_closes[t])) {
+                partial = true;
+            }
+        }
+        if (tag_len) {
+            i += tag_len;
             continue;
         }
-        if (bytes_has_prefix(cur, rem, think_close)) {
-            renderer_hint_end(r);
-            r->in_think = false;
-            renderer_reset_color(r);
-            if (!r->last_output_newline) renderer_write(r, "\n", 1);
-            renderer_write(r, "\n", 1);
-            r->last_output_newline = true;
-            i += strlen(think_close);
-            continue;
-        }
-        if (!finish && cur[0] == '<' &&
-            (bytes_is_partial_prefix(cur, rem, think_open) ||
-             bytes_is_partial_prefix(cur, rem, think_close)))
-        {
+        if (!finish && partial) {
             if (rem < sizeof(r->pending)) {
                 memcpy(r->pending, cur, rem);
                 r->pending_len = rem;
@@ -4476,8 +4481,8 @@ static void agent_stream_normal_byte(agent_stream_renderer *sr, char c) {
  * from parser state changes.  The sampled transcript remains unchanged: only
  * the terminal projection is rewritten. */
 static void agent_stream_text(agent_stream_renderer *sr, const char *text, size_t len, bool finish) {
-    const char *think_open = "<think>";
-    const char *think_close = "</think>";
+    static const char *const think_opens[] = {"<think>", "[THINK]"};
+    static const char *const think_closes[] = {"</think>", "[/THINK]"};
     size_t total = sr->pending_len + len;
     char *buf = xmalloc(total ? total : 1);
     if (sr->pending_len) memcpy(buf, sr->pending, sr->pending_len);
@@ -4496,38 +4501,45 @@ static void agent_stream_text(agent_stream_renderer *sr, const char *text, size_
     while (i < total) {
         char *cur = buf + i;
         size_t rem = total - i;
-        if (!sr->dsml_active && bytes_has_prefix(cur, rem, think_open)) {
-            agent_stream_flush_start_tail(sr);
-            renderer_hint_end(sr->renderer);
-            sr->post_think_gap = false;
-            sr->in_think = true;
-            sr->renderer->in_think = true;
-            i += strlen(think_open);
-            continue;
-        }
-        if (!sr->dsml_active && bytes_has_prefix(cur, rem, think_close)) {
-            agent_stream_flush_start_tail(sr);
-            renderer_hint_end(sr->renderer);
-            sr->in_think = false;
-            sr->renderer->in_think = false;
-            renderer_reset_color(sr->renderer);
-            if (!sr->renderer->last_output_newline)
-                renderer_write(sr->renderer, "\n", 1);
-            renderer_write(sr->renderer, "\n", 1);
-            sr->renderer->last_output_newline = true;
-            sr->post_think_gap = true;
-            i += strlen(think_close);
-            continue;
-        }
-        if (!finish && !sr->dsml_active && cur[0] == '<' &&
-            (bytes_is_partial_prefix(cur, rem, think_open) ||
-             bytes_is_partial_prefix(cur, rem, think_close)))
-        {
-            if (rem < sizeof(sr->pending)) {
-                memcpy(sr->pending, cur, rem);
-                sr->pending_len = rem;
+        if (!sr->dsml_active) {
+            size_t tag_len = 0;
+            bool partial = false;
+            for (size_t t = 0; t < 2 && !tag_len; t++) {
+                if (bytes_has_prefix(cur, rem, think_opens[t])) {
+                    agent_stream_flush_start_tail(sr);
+                    renderer_hint_end(sr->renderer);
+                    sr->post_think_gap = false;
+                    sr->in_think = true;
+                    sr->renderer->in_think = true;
+                    tag_len = strlen(think_opens[t]);
+                } else if (bytes_has_prefix(cur, rem, think_closes[t])) {
+                    agent_stream_flush_start_tail(sr);
+                    renderer_hint_end(sr->renderer);
+                    sr->in_think = false;
+                    sr->renderer->in_think = false;
+                    renderer_reset_color(sr->renderer);
+                    if (!sr->renderer->last_output_newline)
+                        renderer_write(sr->renderer, "\n", 1);
+                    renderer_write(sr->renderer, "\n", 1);
+                    sr->renderer->last_output_newline = true;
+                    sr->post_think_gap = true;
+                    tag_len = strlen(think_closes[t]);
+                } else if (bytes_is_partial_prefix(cur, rem, think_opens[t]) ||
+                           bytes_is_partial_prefix(cur, rem, think_closes[t])) {
+                    partial = true;
+                }
             }
-            break;
+            if (tag_len) {
+                i += tag_len;
+                continue;
+            }
+            if (!finish && partial) {
+                if (rem < sizeof(sr->pending)) {
+                    memcpy(sr->pending, cur, rem);
+                    sr->pending_len = rem;
+                }
+                break;
+            }
         }
 
         if (sr->dsml_active) {

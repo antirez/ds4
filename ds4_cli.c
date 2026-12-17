@@ -417,8 +417,9 @@ static void token_printer_write_char(token_printer *p, char c) {
 }
 
 static void token_printer_process(token_printer *p, const char *text, size_t len, bool finish) {
-    const char *think_open = "<think>";
-    const char *think_close = "</think>";
+    /* DeepSeek/GLM/Qwen use <think>...</think>; Mistral 5 uses [THINK]...[/THINK]. */
+    static const char *const think_opens[] = {"<think>", "[THINK]"};
+    static const char *const think_closes[] = {"</think>", "[/THINK]"};
     size_t total = p->pending_len + len;
     char *buf = malloc(total ? total : 1);
     if (!buf) return;
@@ -430,25 +431,30 @@ static void token_printer_process(token_printer *p, const char *text, size_t len
     while (i < total) {
         const char *cur = buf + i;
         const size_t rem = total - i;
-        if (bytes_has_prefix(cur, rem, think_open)) {
-            p->in_think = true;
-            i += strlen(think_open);
-            continue;
-        }
-        if (bytes_has_prefix(cur, rem, think_close)) {
-            p->in_think = false;
-            token_printer_reset_color(p);
-            if (!p->last_output_newline) {
-                fputc('\n', p->fp);
-                p->last_output_newline = true;
+        size_t tag_len = 0;
+        bool partial = false;
+        for (size_t t = 0; t < 2 && !tag_len; t++) {
+            if (bytes_has_prefix(cur, rem, think_opens[t])) {
+                p->in_think = true;
+                tag_len = strlen(think_opens[t]);
+            } else if (bytes_has_prefix(cur, rem, think_closes[t])) {
+                p->in_think = false;
+                token_printer_reset_color(p);
+                if (!p->last_output_newline) {
+                    fputc('\n', p->fp);
+                    p->last_output_newline = true;
+                }
+                tag_len = strlen(think_closes[t]);
+            } else if (bytes_is_partial_prefix(cur, rem, think_opens[t]) ||
+                       bytes_is_partial_prefix(cur, rem, think_closes[t])) {
+                partial = true;
             }
-            i += strlen(think_close);
+        }
+        if (tag_len) {
+            i += tag_len;
             continue;
         }
-        if (!finish && cur[0] == '<' &&
-            (bytes_is_partial_prefix(cur, rem, think_open) ||
-             bytes_is_partial_prefix(cur, rem, think_close)))
-        {
+        if (!finish && partial) {
             if (rem < sizeof(p->pending)) {
                 memcpy(p->pending, cur, rem);
                 p->pending_len = rem;

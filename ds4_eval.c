@@ -2265,8 +2265,8 @@ static void stream_append_visible(eval_ui *ui, const char *p, size_t n) {
 }
 
 static void stream_append_token_text(eval_ui *ui, const char *text, size_t len, bool finish) {
-    const char *open = "<think>";
-    const char *close = "</think>";
+    static const char *const opens[] = {"<think>", "[THINK]"};
+    static const char *const closes[] = {"</think>", "[/THINK]"};
     size_t total = ui->pending_tag_len + len;
     char *tmp = malloc(total ? total : 1);
     if (!tmp) {
@@ -2281,21 +2281,26 @@ static void stream_append_token_text(eval_ui *ui, const char *text, size_t len, 
     while (i < total) {
         const char *cur = tmp + i;
         size_t rem = total - i;
-        if (bytes_has_prefix(cur, rem, open)) {
-            ui->in_think = true;
-            i += strlen(open);
+        size_t tag_len = 0;
+        bool partial = false;
+        for (size_t t = 0; t < 2 && !tag_len; t++) {
+            if (bytes_has_prefix(cur, rem, opens[t])) {
+                ui->in_think = true;
+                tag_len = strlen(opens[t]);
+            } else if (bytes_has_prefix(cur, rem, closes[t])) {
+                ui->in_think = false;
+                stream_append_visible(ui, "\n", 1);
+                tag_len = strlen(closes[t]);
+            } else if (bytes_is_partial_prefix(cur, rem, opens[t]) ||
+                       bytes_is_partial_prefix(cur, rem, closes[t])) {
+                partial = true;
+            }
+        }
+        if (tag_len) {
+            i += tag_len;
             continue;
         }
-        if (bytes_has_prefix(cur, rem, close)) {
-            ui->in_think = false;
-            stream_append_visible(ui, "\n", 1);
-            i += strlen(close);
-            continue;
-        }
-        if (!finish && cur[0] == '<' &&
-            (bytes_is_partial_prefix(cur, rem, open) ||
-             bytes_is_partial_prefix(cur, rem, close)))
-        {
+        if (!finish && partial) {
             if (rem < sizeof(ui->pending_tag)) {
                 memcpy(ui->pending_tag, cur, rem);
                 ui->pending_tag_len = rem;
@@ -2984,10 +2989,15 @@ static bool mc_letter_is_negated(const char *start, const char *letter) {
     return false;
 }
 
+static const char *eval_after_think(const char *generated) {
+    const char *visible = strstr(generated, "</think>");
+    if (!visible) visible = strstr(generated, "[/THINK]");
+    return visible ? visible + 8 : generated;
+}
+
 static char find_answer_letter(const char *generated, int nchoices) {
     if (nchoices <= 0) return '?';
-    const char *visible = strstr(generated, "</think>");
-    visible = visible ? visible + 8 : generated;
+    const char *visible = eval_after_think(generated);
     char max_answer = (char)('A' + nchoices - 1);
 
     char *answer = find_last_answer_marker(visible);
@@ -3060,8 +3070,7 @@ static bool scan_first_integer(const char *start, const char *end,
 static void find_integer_answer(const char *generated, char *dst, size_t dstlen) {
     if (dstlen == 0) return;
     snprintf(dst, dstlen, "?");
-    const char *visible = strstr(generated, "</think>");
-    visible = visible ? visible + 8 : generated;
+    const char *visible = eval_after_think(generated);
 
     char *answer = find_last_answer_marker(visible);
     if (answer) {
@@ -3140,8 +3149,7 @@ static void normalize_compsec_line_spec(const char *p, const char *end,
 static void find_compsec_answer(const char *generated, char *dst, size_t dstlen) {
     if (dstlen == 0) return;
     snprintf(dst, dstlen, "?");
-    const char *visible = strstr(generated, "</think>");
-    visible = visible ? visible + 8 : generated;
+    const char *visible = eval_after_think(generated);
 
     char *answer = find_last_answer_marker(visible);
     if (answer) {
@@ -3290,8 +3298,7 @@ static void find_payload_answer(const eval_case *tc, const char *generated,
                                 char *dst, size_t dstlen) {
     if (dstlen == 0) return;
     snprintf(dst, dstlen, "?");
-    const char *visible = strstr(generated, "</think>");
-    visible = visible ? visible + 8 : generated;
+    const char *visible = eval_after_think(generated);
     const char *payload = answer_payload(visible);
     if (!payload) return;
 
@@ -3838,6 +3845,12 @@ static int regrade_status_self_test_case(void) {
     if (regrade_case_outcome(&integer, "", "</think>Answer: 82",
                              got, sizeof(got)) != REGRADE_PASSED) {
         fprintf(stderr, "ds4-eval: regrade self-test failed: legacy empty status not graded\n");
+        failed++;
+    }
+    /* Mistral 5 [/THINK] closing tag separates thinking scratchpad from final answer. */
+    if (regrade_case_outcome(&integer, "PASSED", "Answer: 99[/THINK]Answer: 82",
+                             got, sizeof(got)) != REGRADE_PASSED) {
+        fprintf(stderr, "ds4-eval: regrade self-test failed: Mistral 5 [/THINK] not stripped\n");
         failed++;
     }
     return failed;
