@@ -795,10 +795,17 @@ static bool responses_live_has_call_id(server *s, const char *id);
 static bool anthropic_live_has_call_id(server *s, const char *id);
 static stop_list live_tool_call_order(server *s, api_style api, const stop_list *ids);
 
+typedef enum {
+    HISTORY_REASONING_UNKNOWN = 0,  /* no earlier assistant turn */
+    HISTORY_REASONING_REPLAYED,     /* some assistant turn carries reasoning */
+    HISTORY_REASONING_OMITTED,      /* assistant turns exist, none carries it */
+} history_reasoning_state;
+
 typedef struct {
     req_kind kind;
     api_style api;
     server_model_syntax model_syntax;
+    bool qwen4_protocol;
     ds4_tokens prompt;
     ds4_vision_span *images;
     char (*image_markers)[SERVER_IMAGE_MARKER_BYTES];
@@ -820,6 +827,10 @@ typedef struct {
     ds4_think_mode think_mode;
     bool has_tools;
     bool prompt_preserves_reasoning;
+    /* Whether earlier assistant turns in this request carried their reasoning
+     * (see chat_history_reasoning_state).  Qwen renders replayed reasoning
+     * verbatim, so it decides which disk key a switch snapshot needs. */
+    history_reasoning_state history_reasoning;
     /* For /v1/responses: emit reasoning_summary_* events / fields only when the
      * client opted in via reasoning.summary. Other APIs leave this false; the
      * field is ignored on those code paths. */
@@ -3203,6 +3214,30 @@ static void append_trimmed_text(buf *out, const char *text) {
     buf_append(out, (const char *)start, (size_t)(end - start));
 }
 
+/* Tell clients that replay hidden reasoning (OpenCode) from clients that drop
+ * it.  A turn whose reasoning was empty looks the same either way; treating an
+ * all-empty history as omitted costs a replaying client at most the turns
+ * before its first non-empty reasoning, and it self-corrects after that. */
+static history_reasoning_state chat_history_reasoning_state(const chat_msgs *msgs) {
+    bool saw_assistant = false;
+    for (int i = 0; msgs && i < msgs->len; i++) {
+        const chat_msg *m = &msgs->v[i];
+        if (strcmp(m->role, "assistant")) continue;
+        saw_assistant = true;
+        if (!text_is_blank(m->reasoning)) return HISTORY_REASONING_REPLAYED;
+        if (m->content && !strncmp(m->content, "<think>", 7)) {
+            const char *close = strstr(m->content + 7, "</think>");
+            if (!close || close > m->content + 7) {
+                const char *p = m->content + 7;
+                const char *end = close ? close : p + strlen(p);
+                for (; p < end; p++)
+                    if (!isspace((unsigned char)*p)) return HISTORY_REASONING_REPLAYED;
+            }
+        }
+    }
+    return saw_assistant ? HISTORY_REASONING_OMITTED : HISTORY_REASONING_UNKNOWN;
+}
+
 static void append_glm_assistant_message_prefix(buf *out,
                                                 const chat_msg *m,
                                                 bool preserve_reasoning) {
@@ -4291,6 +4326,7 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
                                int ctx_size, request *r, char *err, size_t errlen) {
     request_init(r, REQ_CHAT, def_tokens);
     r->model_syntax = server_model_syntax_for_engine(e);
+    r->qwen4_protocol = ds4_engine_is_qwen4_35b(e);
     const char *p = body;
     bool got_messages = false;
     bool tool_choice_none = false;
@@ -4435,6 +4471,7 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
     const char *active_tool_schemas = r->has_tools ? tool_schemas : NULL;
     r->prompt_preserves_reasoning =
         chat_history_uses_tool_context(&msgs, active_tool_schemas);
+    r->history_reasoning = chat_history_reasoning_state(&msgs);
     render_request_chat(e, r, &msgs, active_tool_schemas);
     if (!request_tokenize_multimodal_prompt(e, s, r, &msgs, err, errlen)) {
         chat_msgs_free(&msgs);
@@ -4458,6 +4495,7 @@ static bool parse_anthropic_request(ds4_engine *e, server *s, const char *body, 
     request_init(r, REQ_CHAT, def_tokens);
     r->api = API_ANTHROPIC;
     r->model_syntax = server_model_syntax_for_engine(e);
+    r->qwen4_protocol = ds4_engine_is_qwen4_35b(e);
     const char *p = body;
     bool got_messages = false;
     bool tool_choice_none = false;
@@ -4639,6 +4677,7 @@ static bool parse_anthropic_request(ds4_engine *e, server *s, const char *body, 
     const char *active_tool_schemas = r->has_tools ? tool_schemas : NULL;
     r->prompt_preserves_reasoning =
         chat_history_uses_tool_context(&msgs, active_tool_schemas);
+    r->history_reasoning = chat_history_reasoning_state(&msgs);
     render_request_chat(e, r, &msgs, active_tool_schemas);
     if (!request_tokenize_multimodal_prompt(e, s, r, &msgs, err, errlen)) {
         chat_msgs_free(&msgs);
@@ -5424,6 +5463,7 @@ static bool parse_responses_request(ds4_engine *e, server *s, const char *body, 
     request_init(r, REQ_CHAT, def_tokens);
     r->api = API_RESPONSES;
     r->model_syntax = server_model_syntax_for_engine(e);
+    r->qwen4_protocol = ds4_engine_is_qwen4_35b(e);
     const char *p = body;
     bool got_input = false;
     bool tool_choice_none = false;
@@ -5651,6 +5691,7 @@ static bool parse_responses_request(ds4_engine *e, server *s, const char *body, 
     tool_memory_attach_to_messages(s, &msgs, &r->tool_replay);
     r->prompt_preserves_reasoning =
         chat_history_uses_tool_context(&msgs, active_tool_schemas);
+    r->history_reasoning = chat_history_reasoning_state(&msgs);
     responses_prepare_live_continuation(s, r, &msgs);
     render_request_chat(e, r, &msgs, active_tool_schemas);
     if (!request_tokenize_multimodal_prompt(e, s, r, &msgs, err, errlen)) {
@@ -5712,6 +5753,7 @@ static bool parse_completion_request(ds4_engine *e, const char *body, int def_to
                                      int ctx_size, request *r, char *err, size_t errlen) {
     request_init(r, REQ_COMPLETION, def_tokens);
     r->model_syntax = server_model_syntax_for_engine(e);
+    r->qwen4_protocol = ds4_engine_is_qwen4_35b(e);
     const char *p = body;
     char *prompt = NULL;
     bool got_thinking = false;
@@ -12870,12 +12912,33 @@ static void send_prefill_failure_response(server *s, const job *j,
     http_error(j->fd, s->enable_cors, 500, err);
 }
 
-/* The bytes render_qwen_chat_prompt_text() appends after this turn's
- * generation prompt, so the live checkpoint and the next prompt agree byte for
- * byte. */
+/* The bytes render_qwen_chat_prompt_text() or render_qwen4_protocol() appends
+ * after this turn's generation prompt, so the live checkpoint and the next
+ * prompt agree byte for byte. */
 static char *build_qwen_assistant_suffix(const request *r, const char *content,
                                          const char *reasoning, bool with_reasoning,
                                          const tool_calls *calls) {
+    if (r && r->qwen4_protocol) {
+        qwen4_prompt p = {0};
+        if (ds4_think_mode_enabled(r->think_mode)) {
+            if (with_reasoning) {
+                buf think = {0};
+                append_trimmed_text(&think, reasoning);
+                qwen4_segment(&p, think.ptr, false);
+                buf_free(&think);
+            }
+            qwen4_segment(&p, "</think>", true);
+        }
+        buf body = {0};
+        append_trimmed_text(&body, content);
+        qwen4_segment(&p, body.ptr, false);
+        buf_free(&body);
+        for (int i = 0; calls && i < calls->len; i++) {
+            qwen4_assistant_call(&p, &calls->v[i]);
+        }
+        qwen4_segment(&p, "<|im_end|>", true);
+        return buf_take(&p.text);
+    }
     buf suffix = {0};
     if (r && ds4_think_mode_enabled(r->think_mode)) {
         if (with_reasoning) append_trimmed_text(&suffix, reasoning);
@@ -12965,6 +13028,17 @@ static char *build_thinking_visible_text(const request *r,
 
     size_t pt_len = strlen(r->prompt_text);
     if (r->model_syntax == SERVER_MODEL_SYNTAX_QWEN) {
+        if (r->qwen4_protocol) {
+            const char *gen = "<|im_start|>assistant\n<think>";
+            const size_t gen_len = strlen(gen);
+            if (pt_len < gen_len || memcmp(r->prompt_text + pt_len - gen_len, gen, gen_len) != 0) return NULL;
+            buf visible = {0};
+            buf_append(&visible, r->prompt_text, pt_len);
+            buf_puts(&visible, "</think>");
+            append_trimmed_text(&visible, content ? content : "");
+            buf_puts(&visible, "<|im_end|>\n");
+            return buf_take(&visible);
+        }
         /* the next request renders this turn as an empty think block plus the
          * trimmed content, closed by <|im_end|> */
         const char *gen = "<|im_start|>assistant\n<think>\n";
@@ -12997,6 +13071,19 @@ static char *build_thinking_visible_text(const request *r,
     return buf_take(&visible);
 }
 
+/* Which disk key a switch snapshot of this turn needs.  The exact token-text
+ * key carries the sampled reasoning; the visible key assumes the client drops
+ * it.  Qwen renders replayed reasoning verbatim, so the request history tells
+ * which one the next request will match.  Other syntaxes keep the renderer's
+ * own rule (DeepSeek keeps reasoning only in tool context). */
+static bool request_prefers_token_text_disk_key(const request *r) {
+    if (r->model_syntax == SERVER_MODEL_SYNTAX_QWEN) {
+        if (r->history_reasoning == HISTORY_REASONING_REPLAYED) return true;
+        if (r->history_reasoning == HISTORY_REASONING_OMITTED) return false;
+    }
+    return r->prompt_preserves_reasoning;
+}
+
 static void remember_thinking_checkpoint(server *s, server_slot *slot,
                                          const job *j, const char *ctx,
                                          uint64_t trace_id, const char *content,
@@ -13007,7 +13094,7 @@ static void remember_thinking_checkpoint(server *s, server_slot *slot,
     thinking_live_remember(s, slot, visible, &j->req);
     pthread_mutex_lock(&s->tool_mu);
     slot->thinking_live.token_text_disk_key =
-        j->req.prompt_preserves_reasoning && !visible_continuation;
+        request_prefers_token_text_disk_key(&j->req) && !visible_continuation;
     pthread_mutex_unlock(&s->tool_mu);
     server_log(DS4_LOG_KVCACHE,
                "ds4-server: thinking live checkpoint remembered ctx=%s live=%d visible=%zu",
@@ -13048,11 +13135,16 @@ static bool remember_qwen_tool_turn_visible_checkpoint(server *s, server_slot *s
                                                        const char *finish,
                                                        bool inside_thinking,
                                                        const char *content,
-                                                       const tool_calls *calls) {
+                                                       const tool_calls *calls,
+                                                       bool visible_continuation) {
     char *visible = build_qwen_tool_turn_visible_text(&j->req, finish,
                                                      inside_thinking, content, calls);
     if (!visible) return false;
     thinking_live_remember(s, slot, visible, &j->req);
+    pthread_mutex_lock(&s->tool_mu);
+    slot->thinking_live.token_text_disk_key =
+        request_prefers_token_text_disk_key(&j->req) && !visible_continuation;
+    pthread_mutex_unlock(&s->tool_mu);
     server_log(DS4_LOG_KVCACHE,
                "ds4-server: qwen tool-turn visible checkpoint remembered ctx=%s live=%d visible=%zu",
                ctx, ds4_session_pos(slot->session),
@@ -14685,7 +14777,9 @@ decode_again:
         if (!remember_qwen_tool_turn_visible_checkpoint(
                 s, slot, j, ctx_span, finish, thinking.inside,
                 parsed_content ? parsed_content : "",
-                &parsed_calls))
+                &parsed_calls,
+                thinking_live_continuation ||
+                (disk_cache_ext_flags & KV_EXT_THINKING_VISIBLE)))
         {
             thinking_live_clear(s, slot);
         }
@@ -18663,6 +18757,209 @@ static void test_qwen_tool_visible_checkpoint_boundary(void) {
     }
 }
 
+static void test_qwen4_protocol_visible_checkpoints_match_render(void) {
+    const char *schema =
+        "{\"name\":\"bash\",\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"command\":{\"type\":\"string\"},\"timeout\":{\"type\":\"integer\"}}}}";
+    for (int thinking = 0; thinking < 2; thinking++) {
+        for (int with_content = 0; with_content < 2; with_content++) {
+            chat_msgs msgs = {0};
+            chat_msg user = {0};
+            user.role = xstrdup("user");
+            user.content = xstrdup("run it");
+            chat_msgs_push(&msgs, user);
+
+            request r;
+            request_init(&r, REQ_CHAT, 128);
+            r.model_syntax = SERVER_MODEL_SYNTAX_QWEN;
+            r.qwen4_protocol = true;
+            r.think_mode = thinking ? DS4_THINK_HIGH : DS4_THINK_NONE;
+            r.prompt_text = render_qwen4_protocol(NULL, NULL, &msgs, 0, schema, r.think_mode, false);
+
+            chat_msg assistant = {0};
+            assistant.role = xstrdup("assistant");
+            assistant.content = xstrdup(with_content ? "Running." : "");
+            tool_call call = {0};
+            call.name = xstrdup("bash");
+            call.arguments = xstrdup("{\"command\":\"echo hi\",\"timeout\":10}");
+            tool_calls_push(&assistant.calls, call);
+            assistant.calls.raw_tool_text = xstrdup(
+                "<tool_call>\n<function=bash>\n<parameter=command>\necho hi\n</parameter>\n"
+                "<parameter=timeout>\n10\n</parameter>\n</function>\n</tool_call>");
+
+            char *visible = build_qwen_tool_turn_visible_text(
+                &r, "tool_calls", false, assistant.content, &assistant.calls);
+            TEST_ASSERT(visible != NULL);
+
+            chat_msgs_push(&msgs, assistant);
+            chat_msg tool = {0};
+            tool.role = xstrdup("tool");
+            tool.content = xstrdup("ok");
+            chat_msgs_push(&msgs, tool);
+
+            char *next = render_qwen4_protocol(NULL, NULL, &msgs, 0, schema, r.think_mode, false);
+            TEST_ASSERT(visible && !strncmp(next, visible, strlen(visible)));
+            if (visible && !strncmp(next, visible, strlen(visible))) {
+                const char *tail = next + strlen(visible);
+                const char *boundary = "<|im_end|>\n<|im_start|>tool\n";
+                TEST_ASSERT(!strncmp(tail, boundary, strlen(boundary)));
+            }
+
+            /* Responses visible suffix (without reasoning) and canonical tool
+             * checkpoint suffix (with reasoning) must also match render_qwen4_protocol. */
+            char *resp_suffix = build_responses_visible_assistant_suffix(
+                &r, msgs.v[1].content, "hidden reasoning", &msgs.v[1].calls);
+            buf resp_full = {0};
+            buf_puts(&resp_full, r.prompt_text);
+            buf_puts(&resp_full, resp_suffix ? resp_suffix : "");
+            TEST_ASSERT(!strncmp(next, resp_full.ptr, resp_full.len));
+            buf_free(&resp_full);
+            free(resp_suffix);
+
+            if (thinking) {
+                msgs.v[1].reasoning = xstrdup("hidden reasoning");
+                char *with_reasoning = render_qwen4_protocol(NULL, NULL, &msgs, 0, schema, r.think_mode, false);
+                TEST_ASSERT(visible && strncmp(with_reasoning, visible, strlen(visible)) != 0);
+                char *canon_suffix = build_tool_checkpoint_suffix(
+                    &r, msgs.v[1].content, "hidden reasoning", &msgs.v[1].calls);
+                buf canon_full = {0};
+                buf_puts(&canon_full, r.prompt_text);
+                buf_puts(&canon_full, canon_suffix ? canon_suffix : "");
+                TEST_ASSERT(!strncmp(with_reasoning, canon_full.ptr, canon_full.len));
+                buf_free(&canon_full);
+                free(canon_suffix);
+                free(with_reasoning);
+            }
+
+            free(next);
+            free(visible);
+            request_free(&r);
+            chat_msgs_free(&msgs);
+        }
+    }
+
+    /* Tool-less thinking answer: build_thinking_visible_text must match Qwen4-35B render. */
+    chat_msgs msgs = {0};
+    chat_msg user1 = {.role = xstrdup("user"), .content = xstrdup("What is 2+2?")};
+    chat_msgs_push(&msgs, user1);
+    request r;
+    request_init(&r, REQ_CHAT, 128);
+    r.model_syntax = SERVER_MODEL_SYNTAX_QWEN;
+    r.qwen4_protocol = true;
+    r.think_mode = DS4_THINK_HIGH;
+    r.prompt_text = render_qwen4_protocol(NULL, NULL, &msgs, 0, NULL, DS4_THINK_HIGH, false);
+    char *visible = build_thinking_visible_text(&r, "The answer is 4.\n");
+    TEST_ASSERT(visible != NULL);
+
+    chat_msg asst = {.role = xstrdup("assistant"), .content = xstrdup("The answer is 4.")};
+    chat_msg user2 = {.role = xstrdup("user"), .content = xstrdup("Thanks!")};
+    chat_msgs_push(&msgs, asst);
+    chat_msgs_push(&msgs, user2);
+    char *future = render_qwen4_protocol(NULL, NULL, &msgs, 0, NULL, DS4_THINK_HIGH, false);
+    TEST_ASSERT(visible && strlen(future) > strlen(visible));
+    TEST_ASSERT(visible && !memcmp(future, visible, strlen(visible)));
+    TEST_ASSERT(visible && !strncmp(future + strlen(visible), "<|im_start|>user\n", 17));
+    free(future);
+
+    msgs.v[1].reasoning = xstrdup("2 plus 2 is 4.");
+    future = render_qwen4_protocol(NULL, NULL, &msgs, 0, NULL, DS4_THINK_HIGH, false);
+    TEST_ASSERT(visible && strncmp(future, visible, strlen(visible)) != 0);
+    free(future);
+    free(visible);
+    request_free(&r);
+    chat_msgs_free(&msgs);
+}
+
+static void test_qwen_tool_turn_visible_disk_key_policy(void) {
+    server s = {0};
+    pthread_mutex_init(&s.tool_mu, NULL);
+    server_slot slot = {0};
+    const int ckpt_tok[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    slot.session = ds4_session_new_test_checkpoint(ckpt_tok, 10);
+
+    chat_msgs msgs = {0};
+    chat_msg user = {.role = xstrdup("user"), .content = xstrdup("run it")};
+    chat_msgs_push(&msgs, user);
+
+    job j = {0};
+    request_init(&j.req, REQ_CHAT, 128);
+    j.req.model_syntax = SERVER_MODEL_SYNTAX_QWEN;
+    j.req.qwen4_protocol = true;
+    j.req.think_mode = DS4_THINK_HIGH;
+    j.req.prompt_preserves_reasoning = true;
+    j.req.prompt_text = render_qwen4_protocol(NULL, NULL, &msgs, 0, NULL, DS4_THINK_HIGH, false);
+
+    tool_calls calls = {0};
+    tool_call tc = {.name = xstrdup("bash"), .arguments = xstrdup("{}")};
+    tool_calls_push(&calls, tc);
+    calls.raw_tool_text = xstrdup("<tool_call>\n<function=bash>\n</function>\n</tool_call>");
+
+    /* Reasoning-preserving tool loop: keep token-text disk key until a turn
+     * actually continues via thinking-visible. */
+    TEST_ASSERT(remember_qwen_tool_turn_visible_checkpoint(
+        &s, &slot, &j, "0..10:10", "tool_calls", false, "", &calls, false));
+    TEST_ASSERT(slot.thinking_live.valid);
+    TEST_ASSERT(slot.thinking_live.token_text_disk_key);
+
+    /* Once a request continues via thinking-visible, allow disk eviction to
+     * persist the visible key so reasoning-omitting clients recover too. */
+    TEST_ASSERT(remember_qwen_tool_turn_visible_checkpoint(
+        &s, &slot, &j, "0..10:10", "tool_calls", false, "", &calls, true));
+    TEST_ASSERT(slot.thinking_live.valid);
+    TEST_ASSERT(!slot.thinking_live.token_text_disk_key);
+
+    /* A client that drops reasoning keeps the visible disk key even though the
+     * request has tools, so a switched-out session can still be restored. */
+    j.req.history_reasoning = HISTORY_REASONING_OMITTED;
+    TEST_ASSERT(remember_qwen_tool_turn_visible_checkpoint(
+        &s, &slot, &j, "0..10:10", "tool_calls", false, "", &calls, false));
+    TEST_ASSERT(!slot.thinking_live.token_text_disk_key);
+
+    /* A client that replays reasoning gets the exact token-text key even
+     * without tool context. */
+    j.req.history_reasoning = HISTORY_REASONING_REPLAYED;
+    j.req.prompt_preserves_reasoning = false;
+    TEST_ASSERT(remember_qwen_tool_turn_visible_checkpoint(
+        &s, &slot, &j, "0..10:10", "tool_calls", false, "", &calls, false));
+    TEST_ASSERT(slot.thinking_live.token_text_disk_key);
+
+    visible_live_free(&slot.thinking_live);
+    ds4_session_free_test_checkpoint(slot.session);
+    tool_calls_free(&calls);
+    request_free(&j.req);
+    chat_msgs_free(&msgs);
+    pthread_mutex_destroy(&s.tool_mu);
+}
+
+static void test_chat_history_reasoning_state(void) {
+    chat_msgs msgs = {0};
+    chat_msg user = {.role = xstrdup("user"), .content = xstrdup("run it")};
+    chat_msgs_push(&msgs, user);
+    TEST_ASSERT(chat_history_reasoning_state(&msgs) == HISTORY_REASONING_UNKNOWN);
+
+    chat_msg a1 = {.role = xstrdup("assistant"), .content = xstrdup(""),
+                   .reasoning = xstrdup("  \n ")};
+    chat_msgs_push(&msgs, a1);
+    TEST_ASSERT(chat_history_reasoning_state(&msgs) == HISTORY_REASONING_OMITTED);
+
+    chat_msg a2 = {.role = xstrdup("assistant"), .content = xstrdup("done"),
+                   .reasoning = xstrdup("checked the files")};
+    chat_msgs_push(&msgs, a2);
+    TEST_ASSERT(chat_history_reasoning_state(&msgs) == HISTORY_REASONING_REPLAYED);
+    chat_msgs_free(&msgs);
+
+    /* Reasoning inlined in content as <think>...</think> counts as replayed;
+     * an empty inline block does not. */
+    chat_msgs inl = {0};
+    chat_msg e = {.role = xstrdup("assistant"), .content = xstrdup("<think></think>ok")};
+    chat_msgs_push(&inl, e);
+    TEST_ASSERT(chat_history_reasoning_state(&inl) == HISTORY_REASONING_OMITTED);
+    chat_msg f = {.role = xstrdup("assistant"), .content = xstrdup("<think>plan</think>ok")};
+    chat_msgs_push(&inl, f);
+    TEST_ASSERT(chat_history_reasoning_state(&inl) == HISTORY_REASONING_REPLAYED);
+    chat_msgs_free(&inl);
+}
+
 static void test_render_qwen_tool_round_trip(void) {
     chat_msgs msgs = {0};
     chat_msg user = {0};
@@ -22278,6 +22575,59 @@ static void test_kv_cache_eviction_prefers_superseded_continued_prefix(void) {
     rmdir(dir);
 }
 
+static void test_kv_cache_eviction_visible_key_does_not_supersede_token_text_continued(void) {
+    char tmpl[] = "/tmp/ds4-kv-visible-supersede-test.XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    TEST_ASSERT(dir != NULL);
+    if (!dir) return;
+
+    const char *continued_text = "system: hello world";
+    const char *cold_text = "different stable prefix";
+    const char *incoming_text = "system: hello world\nuser: prompt";
+    test_kv_text_stub_file(dir, continued_text, KV_REASON_CONTINUED, 4096, 2048);
+    test_kv_text_stub_file(dir, cold_text, KV_REASON_COLD, 1024, 2048);
+
+    char continued_sha[41], cold_sha[41];
+    sha1_bytes_hex(continued_text, strlen(continued_text), continued_sha);
+    sha1_bytes_hex(cold_text, strlen(cold_text), cold_sha);
+    char continued_name[44], cold_name[44];
+    snprintf(continued_name, sizeof(continued_name), "%.40s.kv", continued_sha);
+    snprintf(cold_name, sizeof(cold_name), "%.40s.kv", cold_sha);
+    char *continued_path = path_join(dir, continued_name);
+    char *cold_path = path_join(dir, cold_name);
+
+    kv_disk_cache kc = {0};
+    kc.enabled = true;
+    kc.dir = xstrdup(dir);
+    kc.opt = kv_cache_default_options();
+    uint64_t incoming_bytes =
+        KV_CACHE_FIXED_HEADER + 4u + strlen(incoming_text) + 2048u;
+    kc.budget_bytes =
+        incoming_bytes + KV_CACHE_FIXED_HEADER + 4u + strlen(continued_text) + 2048u;
+    ds4_kvstore_eviction_context incoming = {
+        .text = incoming_text,
+        .text_len = strlen(incoming_text),
+        .model_id = 0,
+        .quant_bits = 2,
+        .ext_flags = DS4_KVSTORE_EXT_THINKING_VISIBLE,
+        .ctx_size = 32768,
+        .reject_different_quant = false,
+    };
+    kv_cache_evict(&kc, NULL, incoming_bytes, &incoming);
+
+    /* Incoming thinking-visible store must not downgrade the token-text
+     * continued checkpoint; the lower-density cold entry should be evicted. */
+    TEST_ASSERT(access(continued_path, F_OK) == 0);
+    TEST_ASSERT(access(cold_path, F_OK) != 0);
+
+    kv_cache_close(&kc);
+    unlink(continued_path);
+    unlink(cold_path);
+    free(continued_path);
+    free(cold_path);
+    rmdir(dir);
+}
+
 static void test_kv_cache_eviction_keeps_smaller_context_prefix(void) {
     char tmpl[] = "/tmp/ds4-kv-prefix-ctx-test.XXXXXX";
     char *dir = mkdtemp(tmpl);
@@ -23114,6 +23464,9 @@ static void ds4_server_unit_tests_run(void) {
     test_render_qwen_chat_prompt_text();
     test_render_qwen_tool_round_trip();
     test_qwen_tool_visible_checkpoint_boundary();
+    test_qwen4_protocol_visible_checkpoints_match_render();
+    test_qwen_tool_turn_visible_disk_key_policy();
+    test_chat_history_reasoning_state();
     test_qwen_decode_tracker_markers();
     test_parse_qwen_tool_call_message();
     test_qwen_literal_tool_end_in_argument();
@@ -23248,6 +23601,7 @@ static void ds4_server_unit_tests_run(void) {
     test_kv_cache_eviction_makes_room_before_store();
     test_kv_cache_eviction_ignores_oversize_incoming();
     test_kv_cache_eviction_prefers_superseded_continued_prefix();
+    test_kv_cache_eviction_visible_key_does_not_supersede_token_text_continued();
     test_kv_cache_eviction_keeps_smaller_context_prefix();
     test_kv_cache_eviction_score_decays_stale_hits();
     test_kv_cache_eviction_decayed_hits_tie_break_by_age();
