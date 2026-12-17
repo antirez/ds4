@@ -47637,6 +47637,20 @@ static int sample_top_p_min_p(
     float vals[1024];
     int n = 0;
     for (uint32_t i = 0; i < n_vocab; i++) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        /* Once the top-k list is full its cutoff can only rise. Skip blocks
+         * that cannot enter it, keeping scalar insertion order for ties. */
+        if (n == top_k && i % 16u == 0 && n_vocab - i >= 16u) {
+            const float32x4_t a = vmaxq_f32(vld1q_f32(logits + i), vld1q_f32(logits + i + 4));
+            const float32x4_t b = vmaxq_f32(vld1q_f32(logits + i + 8), vld1q_f32(logits + i + 12));
+            /* An unordered lane must fall back to the scalar finite check. */
+            const uint32x4_t skip = vcleq_f32(vmaxq_f32(a, b), vdupq_n_f32(vals[n - 1]));
+            if (vminvq_u32(skip)) {
+                i += 15;
+                continue;
+            }
+        }
+#endif
         float v = logits[i];
         if (!isfinite(v)) continue;
         if (n == top_k && v <= vals[n - 1]) continue;
