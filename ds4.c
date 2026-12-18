@@ -67888,18 +67888,29 @@ static uint64_t mistral5_payload_tensor_bytes(uint32_t rows) {
     return total;
 }
 
-#ifdef DS4_HAS_MISTRAL5_GPU
-/* Greedy decode reads back only the ID. Verification keeps one or two committed rows. */
+/* Greedy decode reads back only the ID. The committed logits are in row 0
+ * after a single token or rejection, row 1 after accepting a draft. */
 static bool mistral5_read_greedy_logits(ds4_session *s) {
+#ifdef DS4_HAS_MISTRAL5_GPU
     if (!s->m5_argmax_valid) return true;
     ds4_m5_gpu_graph *g = &s->m5_graph;
     const uint64_t bytes = (uint64_t)DS4_N_VOCAB * sizeof(float);
     const uint32_t row = g->mtp_h_rows ? g->mtp_h_rows - 1u : 0u;
     if (!ds4_gpu_tensor_read(g->logits, row * bytes, s->logits, bytes)) return false;
     s->m5_argmax_valid = false;
+#else
+    (void)s;
+#endif
     return true;
 }
-#endif
+
+/* For readers that return a token: callers pass the result to eval without a
+ * range check, and -1 has so far meant an invalid checkpoint. Keep that. */
+static bool mistral5_read_greedy_logits_or_invalidate(ds4_session *s) {
+    if (mistral5_read_greedy_logits(s)) return true;
+    s->checkpoint_valid = false;
+    return false;
+}
 
 static int mistral5_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) {
     if (ds4_session_has_vision_state(s)) {
@@ -67917,12 +67928,15 @@ static int mistral5_session_save_payload(ds4_session *s, FILE *fp, char *err, si
         return 1;
     }
 #ifdef DS4_HAS_MISTRAL5_GPU
-    if (gpu_ok && (s->m5_graph.pos != (uint32_t)s->checkpoint.len ||
-                   !ds4_gpu_synchronize() || !mistral5_read_greedy_logits(s))) {
+    if (gpu_ok && (s->m5_graph.pos != (uint32_t)s->checkpoint.len || !ds4_gpu_synchronize())) {
         payload_set_err(err, errlen, "failed to capture Mistral 5 graph at checkpoint");
         return 1;
     }
 #endif
+    if (!mistral5_read_greedy_logits(s)) {
+        payload_set_err(err, errlen, "failed to read Mistral 5 logits before snapshot");
+        return 1;
+    }
     const uint32_t rows = (uint32_t)s->checkpoint.len;
     const uint32_t kv_dim = DS4_N_HEAD_KV * DS4_N_HEAD_DIM;
     const uint64_t qk_dim = (uint64_t)g_ds4_m5.gdp_qk_head * g_ds4_m5.gdp_qk_head_dim;
@@ -68053,6 +68067,8 @@ static int mistral5_session_load_payload(ds4_session *s, FILE *fp, const uint32_
         token_vec_push(&new_checkpoint, (int)tok);
     }
     s->checkpoint_valid = false;
+    /* The stored logits replace a winner kept from an earlier greedy step. */
+    s->m5_argmax_valid = false;
     if (payload_read_bytes(fp, s->logits, (uint64_t)DS4_N_VOCAB * sizeof(float), remaining, err, errlen) != 0) {
         token_vec_free(&new_checkpoint);
         return 1;
@@ -68142,7 +68158,6 @@ static int mistral5_session_load_payload(ds4_session *s, FILE *fp, const uint32_
 #endif
     st->mtp_pos = 0;
     st->last_h_valid = false;
-    s->m5_argmax_valid = false;
     free(s->checkpoint_images);
     s->checkpoint_images = NULL;
     s->checkpoint_image_count = 0;
@@ -85002,15 +85017,14 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             snprintf(err, errlen, "Mistral 5 GPU graph is not initialized");
             return 1;
         }
+        /* A sync that evaluates nothing keeps the greedy winner: the host
+         * logits are still the old ones. */
         if (!s->checkpoint_valid || s->m5_graph.pos != (uint32_t)s->checkpoint.len ||
             !ds4_tokens_starts_with(prompt, &s->checkpoint)) {
             m5_graph_reset(&s->m5_graph);
             s->checkpoint.len = 0;
             s->checkpoint_valid = false;
             s->m5_argmax_valid = false;
-        } else if (s->checkpoint.len == prompt->len && !mistral5_read_greedy_logits(s)) {
-            snprintf(err, errlen, "failed to read Mistral 5 checkpoint logits");
-            return 1;
         }
         s->m5_graph.vis_spans = s->sync_images;
         s->m5_graph.vis_span_count = s->sync_image_count;
@@ -85023,13 +85037,14 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             }
             /* A resumed prompt must still reach the original checkpoint boundaries. */
             const uint32_t cap = s->m5_graph.cap_tokens;
-            const uint32_t to_boundary = cap - (uint32_t)i % cap;
+            const uint32_t to_boundary = cap ? cap - (uint32_t)i % cap : 0;
             const uint32_t rem = (uint32_t)(prompt->len - i);
             const uint32_t step = rem < to_boundary ? rem : to_boundary;
-            const bool head = step == rem || (!s->sync_image_count && (s->progress || s->cancel));
+            const bool checkpoint = !s->sync_image_count && (s->progress || s->cancel);
+            const bool last = (i + (int)step == prompt->len);
             s->m5_argmax_valid = false;
             if (!m5_graph_forward_tokens(&s->m5_graph, &e->model, &e->weights,
-                                         prompt->v + i, step, false, head ? s->logits : NULL)) {
+                                         prompt->v + i, step, false, last || checkpoint ? s->logits : NULL)) {
                 s->m5_graph.vis_spans = NULL;
                 s->m5_graph.vis_span_count = 0;
                 s->checkpoint_valid = false;
@@ -85039,11 +85054,15 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             for (uint32_t j = 0; j < step; j++) token_vec_push(&s->checkpoint, prompt->v[i + (int)j]);
             i += (int)step;
             /* Image identities commit only after the full sync succeeds. */
-            s->checkpoint_valid = head && !s->sync_image_count;
+            s->checkpoint_valid = checkpoint;
             if (s->progress) s->progress(s->progress_ud, "prefill_chunk", i, prompt->len);
         }
         s->m5_graph.vis_spans = NULL;
         s->m5_graph.vis_span_count = 0;
+        if (!mistral5_read_greedy_logits(s)) {
+            snprintf(err, errlen, "failed to read Mistral 5 checkpoint logits");
+            return 1;
+        }
         s->checkpoint_valid = true;
         return 0;
     }
@@ -86157,6 +86176,7 @@ int ds4_session_sample(ds4_session *s, float temperature, int top_k, float top_p
     if (temperature <= 0.0f && s->presence_penalty == 0.0f && s->m5_argmax_valid) {
         return s->m5_argmax_tok;
     }
+    if (!mistral5_read_greedy_logits_or_invalidate(s)) return -1;
     return sample_top_p_min_p(session_sampling_logits(s, s->logits, NULL, 0),
                               DS4_N_VOCAB, temperature, top_k,
                               top_p, min_p, rng, s->sample_probs);
