@@ -2674,10 +2674,6 @@ static void renderer_write(agent_token_renderer *r, const char *s, size_t n) {
     else agent_publish(r->worker, s, n);
 }
 
-static void renderer_set_grey(agent_token_renderer *r) {
-    if (r->use_color) renderer_write(r, "\x1b[38;5;245m", 11);
-}
-
 static void renderer_reset_color(agent_token_renderer *r) {
     if (r->use_color) renderer_write(r, "\x1b[0m", 4);
     r->color_open = false;
@@ -2699,7 +2695,8 @@ static bool renderer_has_text_attrs(agent_token_renderer *r) {
 static void renderer_set_text_attrs(agent_token_renderer *r) {
     if (!r->use_color) return;
     if (r->in_think) {
-        renderer_set_grey(r);
+        /* Use the reader's foreground and background, even after a redraw. */
+        renderer_write(r, "\x1b[0;3m", 6);
         return;
     }
     if (r->md_code_block) {
@@ -3751,7 +3748,7 @@ static void renderer_write_char(agent_token_renderer *r, char c) {
     renderer_markdown_feed(r, c);
 }
 
-/* Render assistant text while hiding <think> tags and dimming thinking text.
+/* Render assistant text while hiding <think> tags and italicizing thoughts.
  * The function is also responsible for not prematurely emitting a partial
  * control tag split across model tokens. */
 static void renderer_process(agent_token_renderer *r, const char *text, size_t len, bool finish) {
@@ -6276,14 +6273,14 @@ static void agent_history_render_assistant(agent_worker *w, agent_chatlog *log,
                                      AGENT_HISTORY_ASSISTANT_MAX_LINES,
                                      AGENT_HISTORY_ASSISTANT_MAX_BYTES,
                                      &line_truncated);
-        if (use_color) agent_publish(w, "\x1b[90m", 5);
+        if (use_color) agent_publish(w, "\x1b[0;3m", 6);
         agent_publish(w,
                       "\n... earlier assistant history truncated; showing tail ...\n",
                       strlen("\n... earlier assistant history truncated; showing tail ...\n"));
+        if (use_color) agent_publish(w, "\x1b[0m", 4);
         (void)rendered_truncated;
         agent_publish(w, tail_start, (size_t)(tail_text + tail_len - tail_start));
         if (tail_len && tail_text[tail_len - 1] != '\n') agent_publish(w, "\n", 1);
-        if (use_color) agent_publish(w, "\x1b[0m", 4);
         free(tail_text);
     }
 }
@@ -10280,7 +10277,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     const bool interactive = !w->cfg->non_interactive;
     if (!interactive) fprintf(stderr, "ds4-agent: compacting context\n");
     if (interactive) agent_publishf(w,
-        "\n\x1b[1;95mCOMPACTING\x1b[0m %s: summarizing durable task state\n\x1b[38;5;245m",
+        "\n\x1b[1;95mCOMPACTING\x1b[0m %s: summarizing durable task state\n",
         reason && reason[0] ? reason : "context");
 
     char *prompt_text = agent_compact_make_prompt(reason);

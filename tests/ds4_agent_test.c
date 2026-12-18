@@ -564,8 +564,8 @@ static void test_markdown_literals(void) {
     free(out);
 }
 
-static char *test_hint_capture(const char *text, size_t split, bool markdown,
-                               bool color, agent_tool_syntax syntax, int *calls) {
+static char *test_stream_capture(const char *text, size_t split, bool markdown,
+                                 bool color, agent_tool_syntax syntax, int *calls) {
     agent_tail_capture capture = {.cap = 32768};
     agent_token_renderer renderer = {.capture = &capture, .format_thinking = true,
         .format_markdown = markdown, .use_color = color, .last_output_newline = true};
@@ -600,6 +600,19 @@ static char *test_hint_capture(const char *text, size_t split, bool markdown,
     return agent_tail_capture_take(&capture, NULL);
 }
 
+static void test_thinking_style(void) {
+    /* Simulate a prompt redraw after the first two letters of the thought. */
+    const char *sample = "<think>plan</think>answer";
+    char *out = test_stream_capture(sample, 9, true, true, AGENT_TOOL_SYNTAX_DSML, NULL);
+    AGENT_TEST_ASSERT(strstr(out, "\x1b[0;3m" "pl" "\x1b[0m"
+                                  "\x1b[0;3m" "an" "\x1b[0m\n\nanswer"));
+    test_fixture("thinking.ansi", out, strlen(out));
+    free(out);
+    out = test_stream_capture(sample, 9, true, false, AGENT_TOOL_SYNTAX_DSML, NULL);
+    AGENT_TEST_ASSERT(!strchr(out, '\x1b') && strstr(out, "plan\n\nanswer"));
+    free(out);
+}
+
 static void test_hint_rendering(void) {
     const char *badge = "\x1b[1;97;48;5;23m Hint \x1b[0m";
     const char *sample =
@@ -611,7 +624,7 @@ static void test_hint_rendering(void) {
         "```text\n> **Hint:** This is literal code.\n```\n"
         "Another normal line.\n";
     for (size_t split = 0; split <= strlen(sample) + 1; split++) {
-        char *out = test_hint_capture(sample, split, true, true, AGENT_TOOL_SYNTAX_DSML, NULL);
+        char *out = test_stream_capture(sample, split, true, true, AGENT_TOOL_SYNTAX_DSML, NULL);
         const char *label = strstr(out, badge);
         AGENT_TEST_ASSERT(label && !strstr(label + strlen(badge), badge));
         AGENT_TEST_ASSERT(strstr(out, "\x1b[1mcleanup") || split > strlen(sample));
@@ -623,7 +636,7 @@ static void test_hint_rendering(void) {
         "Inline > **Hint:** not an aside", "`> **Hint:** literal`",
         "\\> **Hint:** escaped", "<think>> **Hint:** hidden reasoning</think>Normal."};
     for (size_t i = 0; i < sizeof(literal) / sizeof(literal[0]); i++) {
-        char *out = test_hint_capture(literal[i], strlen(literal[i]), true, true,
+        char *out = test_stream_capture(literal[i], strlen(literal[i]), true, true,
                                       AGENT_TOOL_SYNTAX_DSML, NULL);
         AGENT_TEST_ASSERT(!strstr(out, badge));
         free(out);
@@ -633,14 +646,14 @@ static void test_hint_rendering(void) {
         char partial[sizeof(marker)];
         memcpy(partial, marker, i);
         partial[i] = 0;
-        char *out = test_hint_capture(partial, i, true, true, AGENT_TOOL_SYNTAX_GLM, NULL);
+        char *out = test_stream_capture(partial, i, true, true, AGENT_TOOL_SYNTAX_GLM, NULL);
         AGENT_TEST_ASSERT(!strstr(out, badge) && !strncmp(out, partial, i));
         free(out);
     }
-    char *out = test_hint_capture(sample, strlen(sample), false, false, AGENT_TOOL_SYNTAX_DSML, NULL);
+    char *out = test_stream_capture(sample, strlen(sample), false, false, AGENT_TOOL_SYNTAX_DSML, NULL);
     AGENT_TEST_ASSERT(!strncmp(out, sample, strlen(sample)) && !strchr(out, '\x1b'));
     free(out);
-    out = test_hint_capture("> **Hint:** Check `errno`.\n", 0, true, false, AGENT_TOOL_SYNTAX_DSML, NULL);
+    out = test_stream_capture("> **Hint:** Check `errno`.\n", 0, true, false, AGENT_TOOL_SYNTAX_DSML, NULL);
     AGENT_TEST_ASSERT(!strcmp(out, "> Hint: Check errno.\n\n"));
     free(out);
     const char *tool[] = {
@@ -654,7 +667,7 @@ static void test_hint_rendering(void) {
     for (int glm = 0; glm < 2; glm++) {
         for (size_t split = 0; split <= strlen(tool[glm]); split++) {
             int calls = 0;
-            out = test_hint_capture(tool[glm], split, true, true,
+            out = test_stream_capture(tool[glm], split, true, true,
                 glm ? AGENT_TOOL_SYNTAX_GLM : AGENT_TOOL_SYNTAX_DSML, &calls);
             AGENT_TEST_ASSERT(calls == 1 && strstr(out, badge));
             if (split == strlen(tool[glm]))
@@ -1140,6 +1153,7 @@ int main(int argc, char **argv) {
     test_shell_terminal_controls();
     test_compaction_output();
     test_markdown_literals();
+    test_thinking_style();
     test_hint_rendering();
     test_unicode_output_and_footer();
     test_footer_only_updates();

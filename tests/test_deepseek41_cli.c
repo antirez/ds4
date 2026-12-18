@@ -1,10 +1,32 @@
-/* No generation: exercise the actual CLI transcript updater with the V4.1 fixture. */
+/* Test terminal output and, with a V4.1 fixture, transcript updates. */
 #define main ds4_cli_main
 #include "../ds4_cli.c"
 #undef main
 #include <assert.h>
 
+/* The normal text colors must survive even when bright black is the
+ * background color. Exercise a closing tag split across two tokens. */
+static void test_thinking_output(void) {
+    for (int tty = 0; tty <= 1; tty++) {
+        FILE *fp = tmpfile();
+        assert(fp);
+        token_printer p = {.fp = fp, .format_thinking = true, .in_think = true,
+                           .use_color = tty != 0};
+        token_printer_write_text(&p, "plan</thi", 9);
+        token_printer_write_text(&p, "nk>answer", 9);
+        token_printer_finish(&p);
+        rewind(fp);
+        char out[64] = {0};
+        size_t n = fread(out, 1, sizeof(out), fp);
+        const char *want = tty ? "\x1b[0;3mplan\x1b[0m\nanswer" : "plan\nanswer";
+        assert(n == strlen(want) && !memcmp(out, want, n));
+        fclose(fp);
+    }
+}
+
 int main(int argc, char **argv) {
+    test_thinking_output();
+    if (argc == 1) return 0;
     if (argc != 2) return 2;
     ds4_engine *engine = NULL;
     ds4_engine_options opt = {.model_path = argv[1], .backend = DS4_BACKEND_METAL,

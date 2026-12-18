@@ -396,13 +396,6 @@ static bool bytes_is_partial_prefix(const char *p, size_t n, const char *prefix)
     return n < plen && memcmp(prefix, p, n) == 0;
 }
 
-static void token_printer_set_grey(token_printer *p) {
-    if (p->use_color && !p->color_open) {
-        fputs("\x1b[90m", p->fp);
-        p->color_open = true;
-    }
-}
-
 static void token_printer_reset_color(token_printer *p) {
     if (p->use_color && p->color_open) {
         fputs("\x1b[0m", p->fp);
@@ -411,7 +404,12 @@ static void token_printer_reset_color(token_printer *p) {
 }
 
 static void token_printer_write_char(token_printer *p, char c) {
-    if (p->in_think) token_printer_set_grey(p);
+    if (p->in_think && p->use_color && !p->color_open) {
+        /* Bright black can match the background. Keep the terminal's
+         * normal contrast and distinguish thinking with italics. */
+        fputs("\x1b[0;3m", p->fp);
+        p->color_open = true;
+    }
     fputc((unsigned char)c, p->fp);
     p->last_output_newline = c == '\n';
 }

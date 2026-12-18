@@ -22,6 +22,14 @@ from wcwidth import wcswidth
 
 def check_fixtures(binary, directory):
     subprocess.run([binary, "--terminal-fixtures", str(directory)], check=True)
+    screen = pyte.Screen(80, 8)
+    pyte.Stream(screen).feed((directory / "thinking.ansi").read_text().replace("\n", "\r\n"))
+    for row, word in ((0, "plan"), (2, "answer")):
+        assert screen.display[row].strip() == word
+        for x in range(len(word)):
+            cell = screen.buffer[row][x]
+            assert cell.fg == cell.bg == "default" and cell.italics == (row == 0), cell
+    assert not screen.cursor.attrs.italics
     data = (directory / "status.ansi").read_bytes()
     screen = pyte.Screen(80, 24)
     stream = pyte.Stream(screen)
