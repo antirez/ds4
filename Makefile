@@ -888,6 +888,16 @@ tests/test_qwen4_cuda: tests/test_qwen4_cuda.o ds4_cuda.o ds4_image.o $(MMQ_OBJS
 test-qwen4-cuda: tests/test_qwen4_cuda
 	./tests/test_qwen4_cuda
 
+tests/test_mistral5_vision_attention_cuda.o: tests/test_mistral5_vision_attention.c ds4_gpu.h
+	$(CC) $(QUALITY_CFLAGS) -D_GNU_SOURCE -I. -c -o $@ $<
+
+tests/test_mistral5_vision_attention_cuda: tests/test_mistral5_vision_attention_cuda.o ds4_cuda.o ds4_image.o $(MMQ_OBJS)
+	$(DS4_LINK) -o $@ $^ $(DS4_LINK_LIBS)
+
+.PHONY: test-mistral5-vision-cuda
+test-mistral5-vision-cuda: tests/test_mistral5_vision_attention_cuda
+	./tests/test_mistral5_vision_attention_cuda
+
 tests/test_qwen4_cuda_production.o: tests/test_qwen4_production.c tests/test_qwen4_kernels.c ds4_gpu.h ds4.h
 	$(CC) $(QUALITY_CFLAGS) -D_GNU_SOURCE -Wno-unused-function -I. -c -o $@ $<
 
@@ -1582,6 +1592,7 @@ tests/test_session_state_gpu.o: ds4_tool_text.h
 clean:
 	rm -f tests/test_mmvq_cuda tests/test_mmvq_rocm
 	rm -f tests/test_qwen4_ngrams
+	rm -f tests/test_mistral5_vision_attention_rocm tests/test_mistral5_vision_attention_cuda
 	rm -f tests/test_qwen4_memory tests/test_qwen4_mtp_policy tests/test_qwen4_ssd_experts
 	rm -f tests/test_qwen4_ngram_state
 	rm -f tests/test_qwen4_mtp_prefill
@@ -1680,6 +1691,17 @@ tests/test_qwen4_rocm: tests/test_qwen4_rocm.o ds4_rocm.o ds4_rocm_compat.o ds4_
 .PHONY: test-qwen4-rocm
 test-qwen4-rocm: tests/test_qwen4_rocm
 	./tests/test_qwen4_rocm
+
+# Mistral 5 vision attention against a CPU reference, linked to the HIP backend.
+tests/test_mistral5_vision_attention_rocm.o: tests/test_mistral5_vision_attention.c ds4_gpu.h
+	$(CC) $(QUALITY_CFLAGS) $(ROCM_HOST_CFLAGS) -D_GNU_SOURCE -DDS4_ROCM_BUILD -I. -c -o $@ $<
+
+tests/test_mistral5_vision_attention_rocm: tests/test_mistral5_vision_attention_rocm.o ds4_rocm.o ds4_rocm_compat.o ds4_rocm_unavailable.o tests/qwen4_image_rocm.o $(ROCM_MMQ_OBJS)
+	$(HIPCC) $(ROCM_CFLAGS) -o $@ $^ $(ROCM_LDLIBS)
+
+.PHONY: test-mistral5-vision-rocm
+test-mistral5-vision-rocm: tests/test_mistral5_vision_attention_rocm
+	./tests/test_mistral5_vision_attention_rocm
 
 # Full-output oracle with production dimensions, expert count and GGUF strides.
 tests/test_qwen4_rocm_production.o: tests/test_qwen4_production.c tests/test_qwen4_kernels.c ds4_gpu.h ds4.h
