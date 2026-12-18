@@ -11761,8 +11761,8 @@ static bool slot_base_save(server *s, server_slot *slot) {
     ds4_vision_prefix *vision = NULL;
     pthread_mutex_lock(&s->inference_mu);
     const int rc = ds4_session_save_rewind_point(slot->session, &point);
-    if (rc == 0) vision = ds4_session_save_vision_prefix(slot->session);
     pthread_mutex_unlock(&s->inference_mu);
+    if (rc == 0) vision = ds4_session_save_vision_prefix(slot->session);
     if (rc != 0 || !point || !vision) {
         ds4_rewind_point_free(point);
         ds4_vision_prefix_free(vision);
