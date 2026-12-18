@@ -55265,8 +55265,10 @@ int ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(
         uint32_t n_tokens, uint32_t n_slots, uint32_t top_k,
         uint32_t latent_dim, uint32_t ff_exp, float clamp_scale) {
     const uint64_t row_bytes = qwen4_expert_row_bytes(weight_type, latent_dim);
-    if (row_bytes == 0 || n_tokens == 0 || top_k == 0 || ff_exp == 0 || n_slots == 0) return 0;
-    const uint64_t exp_bytes = (uint64_t)ff_exp * row_bytes;
+    if (row_bytes == 0 || n_tokens == 0 || top_k == 0 || ff_exp == 0 || n_slots == 0 || !w_up_pool) return 0;
+    const uint64_t min_exp_bytes = (uint64_t)ff_exp * row_bytes;
+    const uint64_t exp_bytes = w_up_pool->bytes / n_slots;
+    if (exp_bytes < min_exp_bytes || w_up_pool->bytes != (uint64_t)n_slots * exp_bytes) return 0;
     struct {
         uint32_t n_tokens, top_k, latent_dim, ff_exp, weight_type;
         uint32_t pad0;
@@ -55296,8 +55298,10 @@ int ds4_gpu_m5_moe_experts_down_accum_buf_tensor(
         uint32_t n_tokens, uint32_t n_slots, uint32_t top_k,
         uint32_t ff_exp, uint32_t latent_dim) {
     const uint64_t row_bytes = qwen4_expert_row_bytes(weight_type, ff_exp);
-    if (row_bytes == 0 || n_tokens == 0 || top_k == 0 || latent_dim == 0 || n_slots == 0) return 0;
-    const uint64_t exp_bytes = (uint64_t)latent_dim * row_bytes;
+    if (row_bytes == 0 || n_tokens == 0 || top_k == 0 || latent_dim == 0 || n_slots == 0 || !w_dn_pool) return 0;
+    const uint64_t min_exp_bytes = (uint64_t)latent_dim * row_bytes;
+    const uint64_t exp_bytes = w_dn_pool->bytes / n_slots;
+    if (exp_bytes < min_exp_bytes || w_dn_pool->bytes != (uint64_t)n_slots * exp_bytes) return 0;
     struct {
         uint32_t n_tokens, top_k, ff_exp, latent_dim, weight_type;
         uint32_t pad0;

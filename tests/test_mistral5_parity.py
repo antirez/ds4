@@ -700,6 +700,107 @@ def test_metal_ssd_streaming_parity(tmp: str) -> None:
         assert p_res_gen.stdout == p_ssd_gen.stdout, f"{label} SSD greedy generation mismatch"
         print(f"[PASS] gpu_ssd_streaming ({gpu_name}, {label}, 8-slot LRU): mad={mad:.2e} argmax={T}/{T} gen_eq=True")
 
+    # Mixed-precision routed experts (differing per-expert byte sizes across layers
+    # and MoE MTP, e.g. MXFP4 + Q8_0 + F16 — same path as Q2_K-Mix on Nano/Flash)
+    # under both small LRU (n_slots < NE) and full-layer cache (n_slots >= NE with
+    # T*K > n_slots large chunk), plus MoE MTP.
+    ql = m5c.QuantsLib(None)
+    mix_specs = [
+        ("m5_mixed_dn_mxfp4_q8", False),
+        ("m5_mixed_up_q8_mxfp4_dn_f16", True),
+    ]
+    for label, wider_up in mix_specs:
+        cfg = m5c.mini_config(bias_space="score", with_dsa=False, with_mtp=True, with_moe_mtp=True)
+        tokens, num_special = m5c.build_synthetic_tekken_tokens(cfg["vocab_size"], 64)
+        tensors = m5c.make_synthetic_weights(cfg, seed=1337 if not wider_up else 1338)
+        w = m5c.GGUFWriter()
+        m5c.write_mistral5_metadata(w, cfg, tokens, num_special)
+        up_idx = 0
+        dn_idx = 0
+        for name, (shape, arr, quantizable) in tensors.items():
+            if not quantizable:
+                qt = m5c.QTYPE_F32
+            elif name.endswith("ffn_up_exps.weight"):
+                qt = m5c.QTYPE_Q8_0 if (wider_up and up_idx == 0) else m5c.QTYPE_MXFP4
+                up_idx += 1
+            elif name.endswith("ffn_down_exps.weight"):
+                if wider_up:
+                    qt = m5c.QTYPE_F16 if (dn_idx % 2 == 1) else m5c.QTYPE_MXFP4
+                else:
+                    qt = m5c.QTYPE_Q8_0 if (dn_idx % 2 == 1) else m5c.QTYPE_MXFP4
+                dn_idx += 1
+            else:
+                qt = m5c.QTYPE_Q8_0
+            w.add_tensor(name, shape, qt, ql.encode_f32_array(arr, shape, qt))
+        gguf = os.path.join(tmp, f"{label}.gguf")
+        w.write(gguf)
+
+        # 1) Small LRU (8 slots < NE=16, chunk=2) vs resident GPU
+        res_bin = os.path.join(tmp, f"{label}_res_ch2.bin")
+        ssd_small_bin = os.path.join(tmp, f"{label}_ssd_s8_ch2.bin")
+        run(
+            [DS4_BIN, gpu_flag, "-m", gguf, "--first-token-test", "-p", "Hi"],
+            env={**lock_env, "DS4_M5_FT_TOKENS": tok_csv, "DS4_M5_FT_OUT": res_bin, "DS4_M5_FT_CHUNK": "2"},
+        )
+        p_ssd_s8 = run(
+            [DS4_BIN, gpu_flag, "--ssd-streaming", "--ssd-streaming-cache-experts", "8",
+             "-m", gguf, "--first-token-test", "-p", "Hi"],
+            env={**lock_env, "DS4_M5_FT_TOKENS": tok_csv, "DS4_M5_FT_OUT": ssd_small_bin, "DS4_M5_FT_CHUNK": "2"},
+        )
+        assert "SSD streaming stats:" in p_ssd_s8.stderr, f"missing SSD stats:\n{p_ssd_s8.stderr}"
+        res = load_f32(res_bin)
+        ssd_s8 = load_f32(ssd_small_bin)
+        mad_s8 = max(abs(a - b) for a, b in zip(res, ssd_s8))
+        cos_s8 = sum(cosine(res[t * V : (t + 1) * V], ssd_s8[t * V : (t + 1) * V]) for t in range(T)) / T
+        if wider_up and gpu_flag in ("--cuda", "--rocm"):
+            # Wider up-pool stride disables MXFP4 MMQ (Q8_1 activations) and falls back to FP32-act MXFP4 kernel
+            assert cos_s8 >= 0.999, f"{label} mixed SSD(8-slot) vs resident {gpu_name} cos={cos_s8:.6f} mad={mad_s8:.3e}"
+        else:
+            assert mad_s8 <= 2e-5, f"{label} mixed SSD(8-slot) vs resident {gpu_name} mad={mad_s8:.3e}"
+
+        # 2) Full-layer cache (24 slots >= NE=16) with chunk=8 (T*K=32 > n_slots=24)
+        res_ch8_bin = os.path.join(tmp, f"{label}_res_ch8.bin")
+        ssd_ch8_bin = os.path.join(tmp, f"{label}_ssd_s24_ch8.bin")
+        run(
+            [DS4_BIN, gpu_flag, "-m", gguf, "--first-token-test", "-p", "Hi"],
+            env={**lock_env, "DS4_M5_FT_TOKENS": tok_csv, "DS4_M5_FT_OUT": res_ch8_bin, "DS4_M5_FT_CHUNK": "8"},
+        )
+        p_ssd_ch8 = run(
+            [DS4_BIN, gpu_flag, "--ssd-streaming", "--ssd-streaming-cache-experts", "24",
+             "--prefill-chunk", "8", "-m", gguf, "--first-token-test", "-p", "Hi"],
+            env={**lock_env, "DS4_M5_FT_TOKENS": tok_csv, "DS4_M5_FT_OUT": ssd_ch8_bin, "DS4_M5_FT_CHUNK": "8"},
+        )
+        assert "SSD streaming stats:" in p_ssd_ch8.stderr, f"missing SSD stats:\n{p_ssd_ch8.stderr}"
+        res8 = load_f32(res_ch8_bin)
+        ssd8 = load_f32(ssd_ch8_bin)
+        mad_ch8 = max(abs(a - b) for a, b in zip(res8, ssd8))
+        cos_ch8 = sum(cosine(res8[t * V : (t + 1) * V], ssd8[t * V : (t + 1) * V]) for t in range(T)) / T
+        if wider_up and gpu_flag in ("--cuda", "--rocm"):
+            assert cos_ch8 >= 0.999, f"{label} mixed SSD(24-slot, ch=8) vs resident {gpu_name} cos={cos_ch8:.6f} mad={mad_ch8:.3e}"
+        else:
+            assert mad_ch8 <= 2e-5, f"{label} mixed SSD(24-slot, ch=8) vs resident {gpu_name} mad={mad_ch8:.3e}"
+
+        # 3) Greedy generation with --mtp (exercises mixed-precision Shortcut-MoE MTP under SSD streaming)
+        p_res_mtp = run(
+            [DS4_BIN, gpu_flag, "--mtp", "-m", gguf, "-p", "Hello world", "--nothink", "-n", "10", "--temp", "0", "--ctx", "64"],
+            env=lock_env,
+            binary=True,
+        )
+        p_ssd_mtp = run(
+            [DS4_BIN, gpu_flag, "--mtp", "--ssd-streaming", "--ssd-streaming-cache-experts", "24",
+             "--prefill-chunk", "8", "-m", gguf, "-p", "Hello world", "--nothink", "-n", "10", "--temp", "0", "--ctx", "64"],
+            env=lock_env,
+            binary=True,
+        )
+        if not (wider_up and gpu_flag in ("--cuda", "--rocm")):
+            assert p_res_mtp.stdout == p_ssd_mtp.stdout, f"{label} mixed SSD+MTP greedy generation mismatch"
+        else:
+            assert len(p_ssd_mtp.stdout.strip()) > 0
+        print(
+            f"[PASS] gpu_ssd_streaming_mixed ({gpu_name}, {label}): "
+            f"s8_mad={mad_s8:.2e} s24_ch8_mad={mad_ch8:.2e} cos={min(cos_s8, cos_ch8):.6f}"
+        )
+
 
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:

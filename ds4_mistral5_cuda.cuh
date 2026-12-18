@@ -270,9 +270,17 @@ static float *mmq_down_scratch(size_t need_bytes, cudaStream_t stream) {
     if (m5_stream_capturing(stream)) {
         return NULL;
     }
-    size_t alloc_bytes = 4u * 1024u * 1024u;
+    size_t alloc_bytes = g_cap[dev] ? g_cap[dev] * 2u : (16u * 1024u * 1024u);
     if (alloc_bytes < need_bytes) alloc_bytes = need_bytes;
-    if (g_ptr[dev]) { (void)cudaFree(g_ptr[dev]); g_ptr[dev] = NULL; g_cap[dev] = 0; }
+    if (g_ptr[dev]) {
+        (void)cudaDeviceSynchronize();
+#ifndef __HIP_PLATFORM_AMD__
+        ds4_gpu_decode_graphs_invalidate();
+#endif
+        (void)cudaFree(g_ptr[dev]);
+        g_ptr[dev] = NULL;
+        g_cap[dev] = 0;
+    }
     float *p = NULL;
     if (cudaMalloc(&p, alloc_bytes) != cudaSuccess || !p) { (void)cudaGetLastError(); return NULL; }
     g_ptr[dev] = p;
@@ -676,8 +684,9 @@ __global__ void moe_router_kernel(int32_t *top_idx, float *top_w,
                 const uint32_t oi = sh_i[w];
                 if (ov > bv || (ov == bv && oi < be)) { bv = ov; be = oi; }
             }
+            if (be >= NE) be = 0u;
             picked_idx[k] = be;
-            if (use_sh && be < NE) sh_sc[be] = -3.402823466e+38f;
+            if (use_sh) sh_sc[be] = -3.402823466e+38f;
         }
         __syncthreads();
     }
@@ -1253,10 +1262,11 @@ extern "C" int ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(
         uint32_t n_tokens, uint32_t n_slots, uint32_t top_k,
         uint32_t latent_dim, uint32_t ff_exp, float clamp_scale) {
     const uint64_t row_stride = m5_gpu::row_bytes(weight_type, latent_dim);
-    if (!row_stride || !n_tokens || !n_slots || !top_k || !ff_exp) return 0;
-    const uint64_t exp_stride = (uint64_t)ff_exp * row_stride;
-    if (!m5_gpu::has_bytes(w_up_pool, (uint64_t)n_slots * exp_stride)) return 0;
-    if (weight_type == 39u) {
+    if (!row_stride || !n_tokens || !n_slots || !top_k || !ff_exp || !w_up_pool || !w_up_pool->ptr) return 0;
+    const uint64_t min_exp_stride = (uint64_t)ff_exp * row_stride;
+    const uint64_t exp_stride = w_up_pool->bytes / n_slots;
+    if (exp_stride < min_exp_stride || w_up_pool->bytes != (uint64_t)n_slots * exp_stride) return 0;
+    if (weight_type == 39u && exp_stride == min_exp_stride) {
         const int mmq_rc = m5_try_mxfp4_mmq_up((float *)h_out->ptr, (const float *)latent->ptr,
                 (const int32_t *)slot_idx->ptr, w_up_pool->ptr, n_tokens, n_slots, top_k, latent_dim, ff_exp, clamp_scale);
         if (mmq_rc != 0) return mmq_rc > 0 ? 1 : 0;
@@ -1316,10 +1326,11 @@ extern "C" int ds4_gpu_m5_moe_experts_down_accum_buf_tensor(
         uint32_t n_tokens, uint32_t n_slots, uint32_t top_k,
         uint32_t ff_exp, uint32_t latent_dim) {
     const uint64_t row_stride = m5_gpu::row_bytes(weight_type, ff_exp);
-    if (!row_stride || !n_tokens || !n_slots || !top_k || !latent_dim) return 0;
-    const uint64_t exp_stride = (uint64_t)latent_dim * row_stride;
-    if (!m5_gpu::has_bytes(w_dn_pool, (uint64_t)n_slots * exp_stride)) return 0;
-    if (weight_type == 39u) {
+    if (!row_stride || !n_tokens || !n_slots || !top_k || !latent_dim || !w_dn_pool || !w_dn_pool->ptr) return 0;
+    const uint64_t min_exp_stride = (uint64_t)latent_dim * row_stride;
+    const uint64_t exp_stride = w_dn_pool->bytes / n_slots;
+    if (exp_stride < min_exp_stride || w_dn_pool->bytes != (uint64_t)n_slots * exp_stride) return 0;
+    if (weight_type == 39u && exp_stride == min_exp_stride) {
         const int mmq_rc = m5_try_mxfp4_mmq_down((float *)out->ptr, (const float *)h_in->ptr,
                 (const int32_t *)slot_idx->ptr, (const float *)top_w->ptr, w_dn_pool->ptr,
                 n_tokens, n_slots, top_k, ff_exp, latent_dim);

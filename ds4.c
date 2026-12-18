@@ -5634,6 +5634,31 @@ static bool ds4_streaming_routed_expert_bytes(
     if (per_expert_bytes_out) *per_expert_bytes_out = 0;
     if (!weights || !per_expert_bytes_out) return false;
 
+    if (ds4_model_is_mistral5() && DS4_N_EXPERT > 0) {
+        /* Mistral 5 SSD streaming sizes its shared GPU expert pool by the
+         * largest up/down expert across routed (and MoE MTP) layers so
+         * mixed-precision checkpoints (e.g. MXFP4 + Q2_K) cache every layer. */
+        uint64_t max_up = 0, max_dn = 0;
+        for (uint32_t il = 0; il < g_ds4_m5.n_blocks; il++) {
+            if (!ds4_m5_is_moe(il)) continue;
+            const ds4_layer_weights *l = &weights->layer[il];
+            if (!l->ffn_up_exps || !l->ffn_down_exps) continue;
+            const uint64_t ueb = l->ffn_up_exps->bytes / DS4_N_EXPERT;
+            const uint64_t deb = l->ffn_down_exps->bytes / DS4_N_EXPERT;
+            if (ueb > max_up) max_up = ueb;
+            if (deb > max_dn) max_dn = deb;
+        }
+        if (DS4_N_NEXTN_PREDICT > 0 && weights->m5_mtp_up_exps && weights->m5_mtp_down_exps) {
+            const uint64_t ueb = weights->m5_mtp_up_exps->bytes / DS4_N_EXPERT;
+            const uint64_t deb = weights->m5_mtp_down_exps->bytes / DS4_N_EXPERT;
+            if (ueb > max_up) max_up = ueb;
+            if (deb > max_dn) max_dn = deb;
+        }
+        if (max_up == 0 || max_dn == 0) return false;
+        *per_expert_bytes_out = max_up + max_dn;
+        return true;
+    }
+
     /* Mixed-precision models can put an outlier quant at the first routed
      * layer owned by a distributed slice.  Choosing that first layer as the
      * slab class makes every ordinary layer bypass the cache.  Use the most
@@ -5679,13 +5704,24 @@ static bool ds4_streaming_cacheable_expert_count(
     if (!ds4_streaming_routed_expert_bytes(weights, &slab_bytes)) return false;
 
     uint32_t layers = 0;
-    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
-        uint64_t per_expert_bytes = 0;
-        if (!streaming_layer_routed_expert_bytes(&weights->layer[il],
-                                                 &per_expert_bytes)) {
-            continue;
+    if (ds4_model_is_mistral5()) {
+        for (uint32_t il = 0; il < g_ds4_m5.n_blocks; il++) {
+            if (!ds4_m5_is_moe(il)) continue;
+            const ds4_layer_weights *l = &weights->layer[il];
+            if (l->ffn_up_exps && l->ffn_down_exps) layers++;
         }
-        if (per_expert_bytes == slab_bytes) layers++;
+        if (DS4_N_NEXTN_PREDICT > 0 && weights->m5_mtp_up_exps && weights->m5_mtp_down_exps) {
+            layers++;
+        }
+    } else {
+        for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+            uint64_t per_expert_bytes = 0;
+            if (!streaming_layer_routed_expert_bytes(&weights->layer[il],
+                                                     &per_expert_bytes)) {
+                continue;
+            }
+            if (per_expert_bytes == slab_bytes) layers++;
+        }
     }
 
     if (layers == 0 ||
@@ -74667,6 +74703,8 @@ typedef struct {
     uint64_t         dn_base;
     uint64_t         up_bytes;
     uint64_t         dn_bytes;
+    uint64_t         up_dst_stride;
+    uint64_t         dn_dst_stride;
     uint8_t         *up_pool_ptr;
     uint8_t         *dn_pool_ptr;
     const m5_ssd_miss_job *jobs;
@@ -74683,9 +74721,9 @@ static void *m5_ssd_pread_worker(void *arg) {
     for (uint32_t idx = c->worker_id; idx < c->n_jobs; idx += c->n_workers) {
         const uint32_t e = c->jobs[idx].expert;
         const uint64_t dst_slot = c->use_job_idx ? (uint64_t)idx : (uint64_t)c->jobs[idx].victim;
-        if (!m5_ssd_pread_exact(c->fd, c->up_pool_ptr + dst_slot * c->up_bytes,
+        if (!m5_ssd_pread_exact(c->fd, c->up_pool_ptr + dst_slot * c->up_dst_stride,
                                 c->up_bytes, c->up_base + (uint64_t)e * c->up_bytes) ||
-            !m5_ssd_pread_exact(c->fd, c->dn_pool_ptr + dst_slot * c->dn_bytes,
+            !m5_ssd_pread_exact(c->fd, c->dn_pool_ptr + dst_slot * c->dn_dst_stride,
                                 c->dn_bytes, c->dn_base + (uint64_t)e * c->dn_bytes)) {
             c->failed = 1;
             break;
@@ -74777,10 +74815,13 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
     if (ok && n_miss > 0) {
         const uint64_t up_base = l->ffn_up_exps->abs_offset;
         const uint64_t dn_base = l->ffn_down_exps->abs_offset;
-        const uint64_t up_bytes = g->ssd_up_exp_bytes;
-        const uint64_t dn_bytes = g->ssd_dn_exp_bytes;
-
-        if (g->ssd_direct_ptr) {
+        const uint64_t up_bytes = l->ffn_up_exps->bytes / NE;
+        const uint64_t dn_bytes = l->ffn_down_exps->bytes / NE;
+        const uint64_t up_stride = g->ssd_up_exp_bytes;
+        const uint64_t dn_stride = g->ssd_dn_exp_bytes;
+        if (up_bytes == 0 || dn_bytes == 0 || up_bytes > up_stride || dn_bytes > dn_stride) {
+            ok = false;
+        } else if (g->ssd_direct_ptr) {
             uint8_t *up_ptr = (uint8_t *)ds4_gpu_tensor_contents(g->ssd_up_pool);
             uint8_t *dn_ptr = (uint8_t *)ds4_gpu_tensor_contents(g->ssd_dn_pool);
             if (!up_ptr || !dn_ptr) {
@@ -74788,9 +74829,9 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
             } else if (n_miss == 1u) {
                 const uint32_t e = misses[0].expert;
                 const int32_t v = misses[0].victim;
-                ok = m5_ssd_pread_exact(g->ssd_fd, up_ptr + (uint64_t)v * up_bytes,
+                ok = m5_ssd_pread_exact(g->ssd_fd, up_ptr + (uint64_t)v * up_stride,
                                         up_bytes, up_base + (uint64_t)e * up_bytes) &&
-                     m5_ssd_pread_exact(g->ssd_fd, dn_ptr + (uint64_t)v * dn_bytes,
+                     m5_ssd_pread_exact(g->ssd_fd, dn_ptr + (uint64_t)v * dn_stride,
                                         dn_bytes, dn_base + (uint64_t)e * dn_bytes);
             } else {
 #ifdef __APPLE__
@@ -74802,9 +74843,9 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
                     if (any_err) return;
                     const uint32_t e = misses[idx].expert;
                     const int32_t v = misses[idx].victim;
-                    if (!m5_ssd_pread_exact(fd, up_ptr + (uint64_t)v * up_bytes,
+                    if (!m5_ssd_pread_exact(fd, up_ptr + (uint64_t)v * up_stride,
                                             up_bytes, up_base + (uint64_t)e * up_bytes) ||
-                        !m5_ssd_pread_exact(fd, dn_ptr + (uint64_t)v * dn_bytes,
+                        !m5_ssd_pread_exact(fd, dn_ptr + (uint64_t)v * dn_stride,
                                             dn_bytes, dn_base + (uint64_t)e * dn_bytes)) {
                         any_err = 1;
                     }
@@ -74818,6 +74859,7 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
                     ctx[w].fd = g->ssd_fd;
                     ctx[w].up_base = up_base; ctx[w].dn_base = dn_base;
                     ctx[w].up_bytes = up_bytes; ctx[w].dn_bytes = dn_bytes;
+                    ctx[w].up_dst_stride = up_stride; ctx[w].dn_dst_stride = dn_stride;
                     ctx[w].up_pool_ptr = up_ptr; ctx[w].dn_pool_ptr = dn_ptr;
                     ctx[w].jobs = misses; ctx[w].n_jobs = n_miss;
                     ctx[w].worker_id = w; ctx[w].n_workers = nw; ctx[w].use_job_idx = 0; ctx[w].failed = 0;
@@ -74848,6 +74890,7 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
                     ctx[w].fd = g->ssd_fd;
                     ctx[w].up_base = up_base; ctx[w].dn_base = dn_base;
                     ctx[w].up_bytes = up_bytes; ctx[w].dn_bytes = dn_bytes;
+                    ctx[w].up_dst_stride = up_bytes; ctx[w].dn_dst_stride = dn_bytes;
                     ctx[w].up_pool_ptr = stage_up; ctx[w].dn_pool_ptr = stage_dn;
                     ctx[w].jobs = misses; ctx[w].n_jobs = n_miss;
                     ctx[w].worker_id = w; ctx[w].n_workers = nw; ctx[w].use_job_idx = 1; ctx[w].failed = 0;
@@ -74869,9 +74912,9 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
             }
             for (uint32_t m_i = 0; m_i < n_miss && ok; m_i++) {
                 const int32_t v = misses[m_i].victim;
-                ok = ds4_gpu_tensor_write(g->ssd_up_pool, (uint64_t)v * up_bytes,
+                ok = ds4_gpu_tensor_write(g->ssd_up_pool, (uint64_t)v * up_stride,
                                           stage_up + (uint64_t)m_i * up_bytes, up_bytes) &&
-                     ds4_gpu_tensor_write(g->ssd_dn_pool, (uint64_t)v * dn_bytes,
+                     ds4_gpu_tensor_write(g->ssd_dn_pool, (uint64_t)v * dn_stride,
                                           stage_dn + (uint64_t)m_i * dn_bytes, dn_bytes);
             }
         }
@@ -74945,8 +74988,17 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
             n_moe++;
             const uint64_t ueb = w->layer[il].ffn_up_exps->bytes / NE;
             const uint64_t deb = w->layer[il].ffn_down_exps->bytes / NE;
-            if (up_exp_bytes == 0) { up_exp_bytes = ueb; dn_exp_bytes = deb; }
-            else if (ueb != up_exp_bytes || deb != dn_exp_bytes) return false;
+            if (ueb == 0 || deb == 0) return false;
+            if (ueb > up_exp_bytes) up_exp_bytes = ueb;
+            if (deb > dn_exp_bytes) dn_exp_bytes = deb;
+        }
+        if (DS4_N_NEXTN_PREDICT > 0 && w->m5_mtp_up_exps && w->m5_mtp_down_exps) {
+            n_moe++;
+            const uint64_t ueb = w->m5_mtp_up_exps->bytes / NE;
+            const uint64_t deb = w->m5_mtp_down_exps->bytes / NE;
+            if (ueb == 0 || deb == 0) return false;
+            if (ueb > up_exp_bytes) up_exp_bytes = ueb;
+            if (deb > dn_exp_bytes) dn_exp_bytes = deb;
         }
         if (n_moe > 0) {
             const uint64_t pair_bytes = up_exp_bytes + dn_exp_bytes;
@@ -74963,9 +75015,14 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
             }
             if (n_slots < (uint32_t)K) n_slots = (uint32_t)K;
             if ((uint64_t)n_slots > total_exps) n_slots = (uint32_t)total_exps;
-            /* Ensure one chunk's active routed experts always fit in the LRU cache */
-            const uint32_t max_t_for_slots = n_slots / (uint32_t)K;
-            if (cap_tokens > max_t_for_slots) cap_tokens = max_t_for_slots ? max_t_for_slots : 1u;
+            /* Ensure one chunk's active routed experts always fit in the LRU cache.
+             * Experts are pinned per layer (m5_ssd_prepare_layer_from_host), so the
+             * real bound is the distinct experts of one layer: min(T * K, NE). Once
+             * the cache holds a full layer (n_slots >= NE) any chunk size fits. */
+            if (n_slots < (uint32_t)NE) {
+                const uint32_t max_t_for_slots = n_slots / (uint32_t)K;
+                if (cap_tokens > max_t_for_slots) cap_tokens = max_t_for_slots ? max_t_for_slots : 1u;
+            }
 
             g->ssd_streaming = true;
             g->ssd_fd = m->fd;

@@ -125,6 +125,10 @@ static int    g_aligned_q81_scratch_device = -1;
 static void  *g_dev_q81_scratch[GGML_CUDA_MAX_DEVICES] = {};
 static size_t g_dev_q81_scratch_bytes[GGML_CUDA_MAX_DEVICES] = {};
 
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(_WIN32)
+extern "C" __attribute__((weak)) void ds4_gpu_decode_graphs_invalidate(void);
+#endif
+
 static void *ds4_mmq_get_persistent_q81_scratch(int device, size_t nbytes, cudaStream_t stream) {
     if (g_aligned_q81_scratch_ptr &&
         g_aligned_q81_scratch_device == device &&
@@ -142,9 +146,15 @@ static void *ds4_mmq_get_persistent_q81_scratch(int device, size_t nbytes, cudaS
     if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
         return nullptr;
     }
-    size_t alloc_bytes = 2u * 1024u * 1024u;
+    size_t alloc_bytes = g_dev_q81_scratch_bytes[device]
+        ? g_dev_q81_scratch_bytes[device] * 2u
+        : (2u * 1024u * 1024u);
     if (alloc_bytes < nbytes) alloc_bytes = nbytes;
     if (g_dev_q81_scratch[device]) {
+        (void)cudaDeviceSynchronize();
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(_WIN32)
+        if (ds4_gpu_decode_graphs_invalidate) ds4_gpu_decode_graphs_invalidate();
+#endif
         (void)cudaFree(g_dev_q81_scratch[device]);
         g_dev_q81_scratch[device] = nullptr;
         g_dev_q81_scratch_bytes[device] = 0;
