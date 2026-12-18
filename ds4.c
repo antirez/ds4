@@ -67454,6 +67454,7 @@ static int ds41_load_payload(ds4_session *s, FILE *fp, const uint32_t *h,
 #ifdef DS4_HAS_QWEN4_GPU
 static uint64_t qwen4_payload_tensor_bytes(uint32_t rows, uint32_t mtp_rows, bool tail);
 #endif
+
 static uint64_t mistral5_payload_tensor_bytes(uint32_t rows);
 
 uint64_t ds4_session_payload_bytes(ds4_session *s) {
@@ -67478,9 +67479,13 @@ uint64_t ds4_session_payload_bytes(ds4_session *s) {
     if (!s || !s->checkpoint_valid) return 0;
     if (s->distributed) return 0;
     if (ds4_model_is_mistral5()) {
+        /* Mistral 5 serializes its own layout (mistral5_session_save_payload);
+         * without this the size came from the DeepSeek graph and the
+         * in-memory snapshot buffer was too small. */
         const uint32_t rows = (uint32_t)s->checkpoint.len;
-        return (DS4_SESSION_PAYLOAD_U32_FIELDS + (uint64_t)rows) * sizeof(uint32_t) +
-               (uint64_t)DS4_N_VOCAB * sizeof(float) + mistral5_payload_tensor_bytes(rows);
+        return (uint64_t)DS4_SESSION_PAYLOAD_U32_FIELDS * sizeof(uint32_t) +
+               (uint64_t)rows * sizeof(uint32_t) + (uint64_t)DS4_N_VOCAB * sizeof(float) +
+               mistral5_payload_tensor_bytes(rows);
     }
 #ifdef DS4_HAS_DEEPSEEK41_GPU
     if (ds4_session_is_ds41(s)) {
