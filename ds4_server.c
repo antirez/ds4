@@ -16936,6 +16936,69 @@ static void test_base_vision_marker_prefix_match(void) {
     TEST_ASSERT(base_vision_marker_prefix_match("plain", 5, "pla", 3));
 }
 
+static void test_base_vision_text_probe(void) {
+    server s = {0};
+    server_slot tslot = {0};
+    s.slots = &tslot;
+    s.slot_count = 1;
+    ds4_vision_span img = {0};
+    img.token_start = 1;
+    img.embedding.token_count = 2;
+    img.embedding.fingerprint[0] = 1;
+    int live_toks[4] = {5, 6, 7, 9};
+    int base_toks[2] = {5, 6};
+    tslot.session = ds4_session_new_test_checkpoint(live_toks, 4);
+    ds4_session_set_test_images(tslot.session, &img, 1);
+    ds4_session *base_session =
+        ds4_session_new_test_checkpoint(base_toks, 2);
+    ds4_session_set_test_images(base_session, &img, 1);
+
+    const char *nonce = "\036DS4_IMAGE_0123456789abcdef01234567\037";
+    const char *zero = "\036DS4_IMAGE_000000000000000000000000\037";
+    char base_text[128], req_text[128], live_text[128];
+    snprintf(base_text, sizeof(base_text), "ab%s", zero);
+    snprintf(req_text, sizeof(req_text), "ab%sxyz", nonce);
+    snprintf(live_text, sizeof(live_text), "ab%sBRANCH", nonce);
+    tslot.live_text = xstrdup(live_text);
+    tslot.live_text_len = strlen(live_text);
+    tslot.live_text_pos = 4;
+    int dummy_point = 0;
+    tslot.base_valid = true;
+    tslot.base_pos = 2;
+    tslot.base_point = (ds4_rewind_point *)&dummy_point;
+    tslot.base_vision = ds4_session_save_vision_prefix(base_session);
+    TEST_ASSERT(tslot.base_vision != NULL);
+    tslot.base_text = xstrdup(base_text);
+    tslot.base_text_len = strlen(base_text);
+
+    /* Live is a text-only branch over the vision base: same image, extra
+     * branch text.  Returning to the main conversation must hit the base
+     * text tier across the request marker nonce. */
+    job j = {0};
+    ds4_tokens_push(&j.req.prompt, 5);
+    ds4_tokens_push(&j.req.prompt, 6);
+    ds4_tokens_push(&j.req.prompt, 7);
+    ds4_tokens_push(&j.req.prompt, 8);
+    j.req.prompt_text = xstrdup(req_text);
+    j.req.image_count = 1;
+    j.req.images = calloc(1, sizeof(*j.req.images));
+    j.req.images[0] = img;
+    j.req.image_markers = calloc(1, sizeof(*j.req.image_markers));
+    snprintf(j.req.image_markers[0], sizeof(j.req.image_markers[0]),
+             "%s", nonce);
+    slot_reuse pr = slot_probe_reuse_locked(&s, &tslot, &j.req);
+    TEST_ASSERT(pr.kind == REUSE_BASE_MEMORY_TEXT);
+    TEST_ASSERT(pr.reuse_tokens == 2);
+    TEST_ASSERT(pr.suffix_off == strlen(base_text));
+
+    request_free(&j.req);
+    free(tslot.live_text);
+    free(tslot.base_text);
+    ds4_vision_prefix_free(tslot.base_vision);
+    ds4_session_free_test_checkpoint(base_session);
+    ds4_session_free_test_checkpoint(tslot.session);
+}
+
 static void test_base_tool_output_probe(void) {
     server s = {0};
     server_slot tslot = {0};
@@ -23784,6 +23847,7 @@ static void ds4_server_unit_tests_run(void) {
     test_slot_probe_and_routing_scores();
     test_base_tool_output_probe();
     test_base_vision_marker_prefix_match();
+    test_base_vision_text_probe();
     test_slot_probe_live_state_tiers();
     test_slot_probe_vision_tiers();
     test_slot_routing_staleness_tiers();
