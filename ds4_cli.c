@@ -63,6 +63,8 @@ typedef struct {
     const char *prompt;
     const char *system;
     ds4_prompt_prefix prefix;
+    const char *inject;
+    int steering_fade;
     bool raw_prompt;
     int n_predict;
     int ctx_size;
@@ -486,6 +488,14 @@ static void token_printer_write_text(token_printer *p, const char *text, size_t 
     }
 }
 
+/* An injected opening is already in the KV cache. Echo it once, after
+ * prefill succeeds, with the same thinking display as generated tokens. */
+static void print_injection(token_printer *p, const char *text) {
+    if (!text) return;
+    token_printer_write_text(p, text, strlen(text));
+    fflush(p->fp);
+}
+
 static void print_generated_token(void *ud, int token) {
     token_printer *p = ud;
     size_t len = 0;
@@ -519,6 +529,7 @@ static void build_prompt(ds4_engine *engine, const cli_generation_options *gen, 
     } else {
         build_chat_prompt(engine, gen, out);
     }
+    if (gen->inject) ds4_tokenize_rendered_chat(engine, gen->inject, out);
 }
 
 static void cli_apply_model_sampling_defaults(
@@ -531,6 +542,21 @@ static void cli_apply_model_sampling_defaults(
     if (!gen->sampling.temperature_set) gen->sampling.temperature = 1.0f;
     if (!gen->sampling.top_p_set) gen->sampling.top_p = 0.95f;
     if (!gen->sampling.min_p_set) gen->sampling.min_p = 0.0f;
+}
+
+/* The prompt (including --inject) predicts the first token at full
+ * strength. After N generated tokens the FFN edit is off for this turn. */
+static int eval_generated(ds4_session *s, const cli_config *cfg, int token,
+                          int generated, char *err, size_t errlen) {
+    const int fade = cfg->gen.steering_fade;
+    if (fade > 0 && generated <= fade) {
+        float scale = cfg->engine.directional_steering_ffn * (float)(fade - generated) / (float)fade;
+        if (ds4_session_set_directional_steering_ffn(s, scale) != 0) {
+            snprintf(err, errlen, "cannot change FFN steering during generation");
+            return 1;
+        }
+    }
+    return ds4_session_eval(s, token, err, errlen);
 }
 
 static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, const ds4_tokens *prompt) {
@@ -582,6 +608,7 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
     ds4_session_set_display_progress(session, NULL, NULL);
     const double t_prefill1 = cli_now_sec();
 
+    print_injection(&printer, cfg->gen.inject);
     ds4_session_begin_sampling(session, cfg->gen.sampling.presence_penalty);
     int max_tokens = cfg->gen.n_predict;
     int room = ds4_session_ctx(session) - ds4_session_pos(session);
@@ -613,7 +640,8 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
 
         int toks[17];
         int ntok = 0;
-        if (ds4_engine_mtp_draft_tokens(engine) > 1 &&
+        /* A speculative batch has one strength. Resume it after the fade. */
+        if (generated >= cfg->gen.steering_fade && ds4_engine_mtp_draft_tokens(engine) > 1 &&
             getenv("DS4_MTP_SPEC_DISABLE") == NULL) {
             cli_dist_busy_set(cfg, true);
             ntok = ds4_session_eval_speculative(
@@ -641,7 +669,7 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
             }
 
             cli_dist_busy_set(cfg, true);
-            int eval_rc = ds4_session_eval(session, token, err, sizeof(err));
+            int eval_rc = eval_generated(session, cfg, token, generated, err, sizeof(err));
             cli_dist_busy_set(cfg, false);
             if (eval_rc != 0) {
                 fprintf(stderr, "ds4: decode failed: %s\n", err);
@@ -909,7 +937,7 @@ static int run_logprob_dump(ds4_engine *engine, const cli_config *cfg, const ds4
         fputs("]}", fp);
 
         if (ds4_token_is_stop(engine, token)) break;
-        if (ds4_session_eval(session, token, err, sizeof(err)) != 0) {
+        if (eval_generated(session, cfg, token, generated + 1, err, sizeof(err)) != 0) {
             fprintf(stderr, "ds4: decode failed while dumping logprobs: %s\n", err);
             free(scores);
             fclose(fp);
@@ -1170,7 +1198,7 @@ static int run_perplexity_file(ds4_engine *engine, const cli_config *cfg) {
             fflush(stderr);
         }
 
-        if (j + 1 < scored && ds4_session_eval(session, tokens.v[i], err, sizeof(err)) != 0) {
+        if (j + 1 < scored && eval_generated(session, cfg, tokens.v[i], j + 1, err, sizeof(err)) != 0) {
             fprintf(stderr, "\nds4: perplexity decode failed at token %d: %s\n", i, err);
             ds4_session_free(session);
             ds4_tokens_free(&tokens);
@@ -1245,6 +1273,7 @@ static int run_generation(ds4_engine *engine, const cli_config *cfg) {
     } else {
         if (cfg->engine.distributed.role == DS4_DISTRIBUTED_COORDINATOR ||
             cfg->engine.tp.role == DS4_TP_LEADER ||
+            cfg->gen.inject || cfg->gen.steering_fade ||
             getenv("DS4_CLI_FORCE_SESSION") != NULL ||
             cfg->gen.sampling.temperature > 0.0f || cfg->gen.sampling.presence_penalty != 0.0f ||
             ds4_engine_mtp_draft_tokens(engine) > 1) {
@@ -1517,9 +1546,8 @@ static bool repl_chat_assistant_turn_uses_eos(ds4_engine *engine) {
  * and assistant markers, then ds4_session_sync() decides whether this is a KV
  * continuation.  If prompt processing fails, the transcript rolls back before
  * returning to the prompt. */
-static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
-                         const char *user_text,
-                         ds4_vision_embedding *image) {
+static int chat_generate(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
+                         const char *user_text, ds4_vision_embedding *image) {
     if (!chat->session) {
         fprintf(stderr, "ds4: no active interactive KV cache\n");
         return 1;
@@ -1547,6 +1575,8 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
         ds4_chat_append_message(engine, &chat->transcript, "user", user_text);
     }
     ds4_chat_append_assistant_prefix(engine, &chat->transcript, think_mode);
+    if (cfg->gen.inject)
+        ds4_tokenize_rendered_chat(engine, cfg->gen.inject, &chat->transcript);
 
     const int old_pos = ds4_session_pos(chat->session);
     const int common = ds4_session_common_prefix(chat->session, &chat->transcript);
@@ -1593,6 +1623,7 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
         .last_output_newline = true,
     };
 
+    print_injection(&printer, cfg->gen.inject);
     ds4_session_begin_sampling(chat->session, cfg->gen.sampling.presence_penalty);
     int max_tokens = cfg->gen.n_predict;
     int room = ds4_session_ctx(chat->session) - ds4_session_pos(chat->session);
@@ -1628,7 +1659,8 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
 
         int toks[17];
         int ntok = 0;
-        if (ds4_engine_mtp_draft_tokens(engine) > 1 &&
+        /* A speculative batch has one strength. Resume it after the fade. */
+        if (generated >= cfg->gen.steering_fade && ds4_engine_mtp_draft_tokens(engine) > 1 &&
             getenv("DS4_MTP_SPEC_DISABLE") == NULL) {
             cli_dist_busy_set(cfg, true);
             ntok = ds4_session_eval_speculative(
@@ -1653,7 +1685,7 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
             generated++;
 
             cli_dist_busy_set(cfg, true);
-            int eval_rc = ds4_session_eval(chat->session, token, err, sizeof(err));
+            int eval_rc = eval_generated(chat->session, cfg, token, generated, err, sizeof(err));
             cli_dist_busy_set(cfg, false);
             if (eval_rc != 0) {
                 fprintf(stderr, "ds4: decode failed: %s\n", err);
@@ -1686,7 +1718,7 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
     generation_done(&printer);
 
     const bool interrupted = cli_interrupt_requested();
-    if (interrupted && generated == 0) {
+    if (interrupted && generated == 0 && !cfg->gen.inject) {
         chat->transcript.len = rollback_len;
         repl_chat_trim_images(chat, rollback_images);
         ds4_session_invalidate(chat->session);
@@ -1703,6 +1735,16 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
             prefill_s > 0.0 ? (double)suffix / prefill_s : 0.0,
             decode_s > 0.0 ? (double)generated / decode_s : 0.0);
     return 0;
+}
+
+static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
+                         const char *user_text, ds4_vision_embedding *image) {
+    int rc = chat_generate(engine, cfg, chat, user_text, image);
+    /* Restore the user's /steer level even after an interrupted turn. */
+    if (cfg->gen.steering_fade && chat->session &&
+        ds4_session_set_directional_steering_ffn(chat->session, cfg->engine.directional_steering_ffn))
+        return 1;
+    return rc;
 }
 
 static bool cli_file_has_image_magic(const char *path) {
@@ -2007,6 +2049,11 @@ static cli_config parse_options(int argc, char **argv) {
             }
             c.prompt_owned = read_prompt_file(need_arg(&i, argc, argv, arg), true);
             c.gen.prompt = c.prompt_owned;
+        } else if (!strcmp(arg, "--inject")) {
+            const char *text = need_arg(&i, argc, argv, arg);
+            c.gen.inject = text[0] ? text : NULL;
+        } else if (!strcmp(arg, "--dir-steering-fade")) {
+            c.gen.steering_fade = parse_int(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--prefix-file")) {
             if (c.gen.prefix.count != 0) {
                 fprintf(stderr, "ds4: specify --prefix-file only once\n");
@@ -2233,6 +2280,16 @@ static cli_config parse_options(int argc, char **argv) {
     if (c.engine.directional_steering_file && !directional_steering_scale_set) {
         c.engine.directional_steering_ffn = 1.0f;
     }
+    if (c.gen.steering_fade && (!c.engine.directional_steering_file ||
+                                !c.engine.directional_steering_file[0])) {
+        fprintf(stderr, "ds4: --dir-steering-fade requires --dir-steering-file\n");
+        exit(2);
+    }
+    if (c.gen.inject && (c.gen.perplexity_file_path || c.gen.dump_tokens ||
+                         c.gen.imatrix_dataset_path)) {
+        fprintf(stderr, "ds4: --inject requires a generation prompt\n");
+        exit(2);
+    }
     if (c.gen.imatrix_output_path && !c.gen.imatrix_dataset_path) {
         fprintf(stderr, "ds4: --imatrix-out requires --imatrix-dataset\n");
         exit(2);
@@ -2267,6 +2324,12 @@ static cli_config parse_options(int argc, char **argv) {
     char dist_err[256];
     if (ds4_dist_prepare_engine_options(c.dist, &c.engine, dist_err, sizeof(dist_err)) != 0) {
         fprintf(stderr, "ds4: %s\n", dist_err);
+        exit(2);
+    }
+    if (c.gen.steering_fade && (c.engine.tp.role != DS4_TP_NONE ||
+                               c.engine.distributed.role != DS4_DISTRIBUTED_NONE ||
+                               c.gen.decode_consistency_tokens)) {
+        fprintf(stderr, "ds4: --dir-steering-fade requires local generation or scoring\n");
         exit(2);
     }
     if (!ds4_tp_validate_engine_options(&c.engine, tp_err, sizeof(tp_err))) {

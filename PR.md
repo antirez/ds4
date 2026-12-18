@@ -1,5 +1,7 @@
 # server: keep the KV cache across image turns
 
+Fixes #1424.
+
 After a session reads an image, `cached_tokens` drops to 0 and the next turn
 re-prefills 130k-200k tokens. Two independent causes:
 
@@ -48,6 +50,34 @@ cases (multiple adjacent images, historical image plus new suffix image,
 unknown / out-of-order / malformed markers) are covered by tests. This PR can
 replace #1221.
 
+## Reproducing
+
+Two turns: first with an image, second replaying the assistant message
+verbatim, reasoning included. The assistant message must be last; a trailing
+user message drops the thinking block.
+
+```sh
+API=http://127.0.0.1:8000/v1/chat/completions
+IMG=<base64 of a small png>
+
+curl -s $API -d '{"model":"deepseek-v4.1-flash","max_tokens":256,
+ "messages":[{"role":"user","content":[
+   {"type":"text","text":"describe this image"},
+   {"type":"image_url","image_url":{"url":"data:image/png;base64,'"$IMG"'"}}]}]}' > /tmp/r1.json
+
+R=$(jq -r '.choices[0].message.reasoning_content' /tmp/r1.json)
+C=$(jq -r '.choices[0].message.content' /tmp/r1.json)
+
+curl -s $API -d "$(jq -cn --arg i "$IMG" --arg c "$C" --arg r "$R" '{
+ "model":"deepseek-v4.1-flash","max_tokens":8,
+ "messages":[
+   {role:"user",content:[{type:"text",text:"describe this image"},
+     {type:"image_url",image_url:{url:("data:image/png;base64,"+$i)}}]},
+   {role:"assistant",content:$c,reasoning_content:$r}]}')" > /tmp/r2.json
+
+jq '.usage.prompt_tokens_details.cached_tokens' /tmp/r2.json
+```
+
 ## Tests
 
 `make ds4_test -j8 && ./ds4_test --server` passes, and the server tests pass
@@ -68,5 +98,14 @@ loads 23 records / 103 KB from the side file; following turns log
 
 ## Commits
 
-1. `kvstore: fold vision spans from recorded image spans`
-2. `server: validate suffix image markers in live continuations`
+Original:
+1. `8c84a10` kvstore: render token text without a malloc per token
+2. `4153fc3` session: locate the checkpoint prefix with memcmp
+3. `d363708` kvstore: fold vision spans so image turns keep the KV cache
+4. `bc4c4ee` server: persist exact DSML tool replay across checkpoint eviction
+
+Added:
+5. `80b591c` kvstore: fold vision spans from recorded image spans
+6. `ae97c8b` server: validate suffix image markers in live continuations
+
+The branch also has a merge commit bringing `main` up to date.

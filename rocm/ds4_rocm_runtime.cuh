@@ -253,6 +253,7 @@ struct cuda_stream_cache_stats {
     uint64_t seed_unique;
     uint64_t layer_loads;
     uint64_t layer_load_bytes;
+    uint64_t layer_reused_bytes;
     uint64_t layer_resident_flushes;
     uint64_t allocs;
     uint64_t alloc_bytes;
@@ -306,6 +307,8 @@ static std::unordered_map<cuda_stream_resident_key,
                           cuda_stream_resident_key_hash> g_stream_resident_index;
 static uint64_t g_stream_resident_bytes;
 static uint64_t g_stream_resident_clock;
+/* The last cache touch before the current V4.1 layer sweep. */
+static uint64_t g_stream_sweep_clock;
 static std::vector<cuda_stream_expert_slab> g_stream_expert_slabs;
 static std::vector<char *> g_stream_expert_free_slots;
 static uint64_t g_stream_expert_slot_bytes;
@@ -315,7 +318,6 @@ static cuda_stream_cache_layer_stats
     g_stream_cache_layer_stats[DS4_ROCM_STREAM_CACHE_LAYER_STATS_MAX];
 static int g_stream_cache_stats_enabled = -1;
 static int g_stream_cache_layer_stats_enabled = -1;
-static int g_stream_evict_past_layers_first_enabled = -1;
 static int32_t g_routed_moe_selected_override[DS4_ROCM_N_EXPERT_USED];
 static uint32_t g_routed_moe_selected_override_n;
 static cudaEvent_t g_stream_selected_reuse_event;
@@ -414,13 +416,9 @@ static int cuda_stream_cache_stats_on(void) {
     return g_stream_cache_stats_enabled;
 }
 
-static int cuda_stream_evict_past_layers_first(void) {
-    if (g_stream_evict_past_layers_first_enabled < 0) {
-        const char *env = getenv("DS4_ROCM_STREAM_EVICT_PAST_LAYERS_FIRST");
-        g_stream_evict_past_layers_first_enabled =
-            (env != NULL && env[0] != '\0' && strcmp(env, "0") != 0) ? 1 : 0;
-    }
-    return g_stream_evict_past_layers_first_enabled;
+static bool cuda_stream_evict_past_layers_first(void) {
+    const char *env = getenv("DS4_ROCM_STREAM_EVICT_PAST_LAYERS_FIRST");
+    return env && *env ? strcmp(env, "0") != 0 : g_stream_sweep_clock != 0;
 }
 
 static void cuda_stream_cache_stats_note_resident(void) {
@@ -441,7 +439,7 @@ static void cuda_stream_cache_stats_print(const char *label) {
             "selected calls=%llu slots=%llu hits=%llu misses=%llu; "
             "batch calls=%llu unique=%llu hits=%llu misses=%llu; "
             "seed calls=%llu unique=%llu; "
-            "full-layer loads=%llu bytes=%.2f GiB resident-flushes=%llu; "
+            "full-layer loads=%llu bytes=%.2f GiB reused=%.2f GiB resident-flushes=%llu; "
             "allocs=%llu alloc=%.2f GiB evictions=%llu evicted=%.2f GiB; "
             "resident current=%zu/%.2f GiB max=%llu/%.2f GiB budget=%u\n",
             label ? label : "",
@@ -457,6 +455,7 @@ static void cuda_stream_cache_stats_print(const char *label) {
             (unsigned long long)g_stream_cache_stats.seed_unique,
             (unsigned long long)g_stream_cache_stats.layer_loads,
             (double)g_stream_cache_stats.layer_load_bytes / 1073741824.0,
+            (double)g_stream_cache_stats.layer_reused_bytes / 1073741824.0,
             (unsigned long long)g_stream_cache_stats.layer_resident_flushes,
             (unsigned long long)g_stream_cache_stats.allocs,
             (double)g_stream_cache_stats.alloc_bytes / 1073741824.0,
@@ -671,7 +670,7 @@ static void cuda_stream_resident_cache_release(void) {
     g_stream_resident_experts.clear();
     g_stream_resident_index.clear();
     g_stream_resident_bytes = 0;
-    g_stream_resident_clock = 0;
+    g_stream_resident_clock = g_stream_sweep_clock = 0;
     for (cuda_stream_expert_slab &slab : g_stream_expert_slabs) {
         if (slab.base) (void)cudaFree(slab.base);
     }
@@ -681,7 +680,12 @@ static void cuda_stream_resident_cache_release(void) {
     g_stream_expert_slot_count = 0;
 }
 
-static void cuda_stream_layer_expert_cache_release(void) {
+static int cuda_stream_layer_finish(void);
+
+static int cuda_stream_layer_expert_cache_release(void) {
+    /* A canceled sweep can still have workers uploading into the other slot. */
+    g_stream_sweep_clock = 0;
+    int ok = cuda_stream_layer_finish();
     bool any_active = false;
     for (uint32_t i = 0; i < 2u; i++) {
         if (g_stream_layer_expert_cache[i].base) {
@@ -696,6 +700,7 @@ static void cuda_stream_layer_expert_cache_release(void) {
                     DS4_GPU_LOG_PREFIX "streaming full-layer expert cache "
                     "release sync failed: %s\n",
                     cudaGetErrorString(sync_err));
+            ok = 0;
             (void)cudaGetLastError();
         }
     }
@@ -704,6 +709,7 @@ static void cuda_stream_layer_expert_cache_release(void) {
         if (c.base) (void)cudaFree(c.base);
         memset(&c, 0, sizeof(c));
     }
+    return ok;
 }
 
 static void cuda_stream_read_stage_release(void) {
@@ -1494,17 +1500,21 @@ static int cuda_stream_resident_evict_one(
     size_t victim = (size_t)-1;
     uint64_t oldest = UINT64_MAX;
     if (cuda_stream_evict_past_layers_first()) {
+        /* L+1's hits are already copied. Recycle old entries through
+         * that layer first. If the cache filled below its target, taking
+         * the oldest future entry can cause a miss at every layer. Take
+         * from the far end of the sweep instead. Fresh seeds stay on the
+         * normal LRU below, as does decode. */
+        const uint32_t through = g_stream_sweep_clock ? layer + 1u : layer;
+        uint32_t best = 0;
         for (size_t i = 0; i < g_stream_resident_experts.size(); i++) {
-            const cuda_stream_resident_expert &e =
-                g_stream_resident_experts[i];
-            if (e.layer > layer ||
-                cuda_stream_selected_is_current(e,
-                                                layer,
-                                                selected_ids,
-                                                n_selected)) {
+            const cuda_stream_resident_expert &e = g_stream_resident_experts[i];
+            if (cuda_stream_selected_is_current(e, layer, selected_ids, n_selected)) continue;
+            if (g_stream_sweep_clock ? e.last_used > g_stream_sweep_clock : e.layer > through)
                 continue;
-            }
-            if (e.last_used < oldest) {
+            const uint32_t rank = e.layer <= through ? UINT32_MAX : e.layer;
+            if (rank > best || (rank == best && e.last_used < oldest)) {
+                best = rank;
                 oldest = e.last_used;
                 victim = i;
             }
@@ -1600,8 +1610,10 @@ static int cuda_stream_expert_slab_grow(uint64_t slot_bytes) {
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
             (void)total_b;
             const uint64_t reserve = cuda_stream_resident_free_reserve_bytes();
-            if ((uint64_t)free_b < reserve ||
-                slab_bytes > (uint64_t)free_b - reserve) {
+            /* A full cache can miss on every layer. If even one expert
+             * cannot fit, no smaller slab will help on this attempt. */
+            if (free_b < reserve || slot_bytes > free_b - reserve) return 0;
+            if (slab_bytes > free_b - reserve) {
                 slab_slots >>= 1u;
                 continue;
             }
@@ -2560,16 +2572,34 @@ static int cuda_stream_layer_expert_cache_apply(
     return 0;
 }
 
-static int cuda_stream_layer_expert_cache_load(
-        const void *model_map,
-        uint64_t model_size,
-        uint32_t layer,
-        uint32_t n_total_expert,
-        uint64_t gate_offset,
-        uint64_t up_offset,
-        uint64_t down_offset,
-        uint64_t gate_expert_bytes,
-        uint64_t down_expert_bytes) {
+/* V4.1 pipelines adjacent layers using the two slots already budgeted for
+ * prefill. The graph thread owns both slots and submits at most one read
+ * batch. Workers see only the immutable destination spans. Publish the
+ * layer to the MoE kernels only after every read and upload has finished. */
+static struct {
+    cuda_stream_layer_expert_cache *slot;
+    uint32_t count;
+    cuda_stream_read_job jobs[DS4_ROCM_STREAM_READ_MAX_JOBS];
+} g_stream_layer_pending;
+
+static int cuda_stream_layer_finish(void) {
+    auto &p = g_stream_layer_pending;
+    if (!p.slot) return 1;
+    const int ok = cuda_stream_read_jobs_wait(p.jobs, p.count);
+    cuda_stream_read_jobs_free(p.jobs, p.count);
+    p.slot->active = ok;
+    p.slot = NULL;
+    return ok;
+}
+
+static int cuda_stream_layer_start(const ds4_gpu_stream_expert_table *t, bool reuse) {
+    if (!t || g_stream_layer_pending.slot || g_stream_selected_pending.active ||
+        g_stream_batch_selected_pending.active) return 0;
+    const void *model_map = t->model_map;
+    const uint64_t model_size = t->model_size;
+    const uint32_t layer = t->layer, n_total_expert = t->n_total_expert;
+    const uint64_t gate_offset = t->gate_offset, up_offset = t->up_offset, down_offset = t->down_offset;
+    const uint64_t gate_expert_bytes = t->gate_expert_bytes, down_expert_bytes = t->down_expert_bytes;
     if (!g_ssd_streaming_mode ||
         !model_map ||
         model_size == 0 ||
@@ -2609,19 +2639,27 @@ static int cuda_stream_layer_expert_cache_load(
 
     cuda_stream_layer_expert_cache &slot =
         g_stream_layer_expert_cache[layer & 1u];
+    /* HIP command submission does not imply completion. The previous
+     * consumer of this parity slot ran on the compute stream, whereas
+     * disk workers use nonblocking upload streams. */
+    if (slot.active && !cuda_ok(cudaStreamSynchronize(0), "prefill layer reuse")) return 0;
     slot.active = 0;
     if (slot.capacity < total_bytes) {
         if (slot.base) {
             (void)cudaFree(slot.base);
             memset(&slot, 0, sizeof(slot));
         }
-        if (cuda_stream_cache_stats_on() &&
-            !g_stream_resident_experts.empty()) {
-            g_stream_cache_stats.layer_resident_flushes++;
-        }
-        cuda_stream_resident_cache_release();
+        /* V4.1 budgets for both slots alongside the decode cache. Keep its
+         * experts across sweeps unless a slot really cannot be allocated. */
         void *base = NULL;
-        cudaError_t err = cudaMalloc(&base, (size_t)total_bytes);
+        cudaError_t err = reuse ? cudaMalloc(&base, (size_t)total_bytes) : cudaSuccess;
+        if (!reuse || (err == hipErrorOutOfMemory && !g_stream_resident_experts.empty())) {
+            if (reuse) (void)cudaGetLastError();
+            if (cuda_stream_cache_stats_on() && !g_stream_resident_experts.empty())
+                g_stream_cache_stats.layer_resident_flushes++;
+            cuda_stream_resident_cache_release();
+            err = cudaMalloc(&base, (size_t)total_bytes);
+        }
         if (err != cudaSuccess) {
             fprintf(stderr,
                     DS4_GPU_LOG_PREFIX "streaming full-layer expert cache allocation "
@@ -2641,45 +2679,64 @@ static int cuda_stream_layer_expert_cache_load(
     slot.up = slot.base + gate_bytes;
     slot.down = slot.base + gate_pair_bytes;
 
-    const uint64_t read_chunk = 32ull * 1048576ull;
-    const uint64_t gate_chunks =
-        (gate_bytes + read_chunk - 1u) / read_chunk;
-    const uint64_t down_chunks =
-        (down_bytes + read_chunk - 1u) / read_chunk;
-    const uint64_t read_job_count64 = gate_chunks * 2u + down_chunks;
-    if (read_job_count64 == 0 ||
-        read_job_count64 > DS4_ROCM_STREAM_READ_MAX_JOBS ||
-        read_job_count64 > UINT32_MAX) {
-        return 0;
+    const cuda_stream_resident_expert *hit[DS4_ROCM_MAX_N_EXPERT] = {};
+    uint32_t hits = 0;
+    if (reuse && !g_stream_resident_experts.empty()) {
+        for (uint32_t i = 0; i < n_total_expert; i++) {
+            const int idx = cuda_stream_resident_find(model_map, layer, i, gate_offset, up_offset,
+                    down_offset, gate_expert_bytes, down_expert_bytes);
+            if (idx < 0) continue;
+            hit[i] = &g_stream_resident_experts[idx];
+            hits++;
+        }
     }
-    const uint32_t read_job_count = (uint32_t)read_job_count64;
-    cuda_stream_read_job *jobs =
-        (cuda_stream_read_job *)calloc((size_t)read_job_count, sizeof(jobs[0]));
-    if (!jobs) return 0;
+    if (hits && (!cuda_stream_selected_upload_wait_host("layer cache reuse") ||
+                 !cuda_stream_batch_selected_upload_wait_host("layer cache reuse") ||
+                 !cuda_stream_selected_ensure_stream())) return 0;
 
-    int ok = 1;
-    uint32_t j = 0;
-    for (uint64_t off = 0; off < gate_bytes; off += read_chunk) {
-        const uint64_t n = gate_bytes - off < read_chunk ? gate_bytes - off : read_chunk;
-        jobs[j++] = {slot.gate + off, gate_offset + off, n, NULL, NULL, 0, 0};
+    /* Keep consecutive misses in file order. Even with a fragmented
+     * cache, a V4.1 expert fits in one job per plane. */
+    const uint64_t chunk = 32ull * 1048576ull;
+    const uint64_t offsets[] = {gate_offset, up_offset, down_offset};
+    const uint64_t strides[] = {gate_expert_bytes, gate_expert_bytes, down_expert_bytes};
+    char *dst[] = {slot.gate, slot.up, slot.down};
+    auto &p = g_stream_layer_pending;
+    p.count = 0;
+    for (unsigned plane = 0; plane < 3; plane++) {
+        for (uint32_t i = 0; i < n_total_expert;) {
+            if (hit[i]) { i++; continue; }
+            uint64_t off = i * strides[plane];
+            do { i++; } while (i < n_total_expert && !hit[i]);
+            const uint64_t end = i * strides[plane];
+            while (off < end) {
+                if (p.count == DS4_ROCM_STREAM_READ_MAX_JOBS) return 0;
+                const uint64_t n = end - off < chunk ? end - off : chunk;
+                p.jobs[p.count++] = {dst[plane] + off, offsets[plane] + off, n, NULL, NULL, 0, 0};
+                off += n;
+            }
+        }
     }
-    for (uint64_t off = 0; off < gate_bytes; off += read_chunk) {
-        const uint64_t n = gate_bytes - off < read_chunk ? gate_bytes - off : read_chunk;
-        jobs[j++] = {slot.up + off, up_offset + off, n, NULL, NULL, 0, 0};
+    if (!cuda_stream_read_jobs_start(p.jobs, p.count)) return 0;
+    p.slot = &slot;
+    /* Copies and reads have disjoint destinations. Finish the copies
+     * before seeding L can evict a source expert for L+1. */
+    if (hits) {
+        bool ok = true;
+        for (uint32_t i = 0; ok && i < n_total_expert; i++) {
+            if (!hit[i]) continue;
+            const char *src[] = {hit[i]->gate, hit[i]->up, hit[i]->down};
+            for (unsigned plane = 0; ok && plane < 3; plane++)
+                ok = cuda_ok(cudaMemcpyAsync(dst[plane] + i * strides[plane], src[plane], strides[plane],
+                        cudaMemcpyDeviceToDevice, g_stream_selected_upload_stream), "layer cache copy");
+        }
+        if (!cuda_ok(cudaStreamSynchronize(g_stream_selected_upload_stream), "layer cache copy sync") || !ok) {
+            (void)cuda_stream_layer_finish();
+            slot.active = 0;
+            return 0;
+        }
+        if (cuda_stream_cache_stats_on())
+            g_stream_cache_stats.layer_reused_bytes += hits * (2 * gate_expert_bytes + down_expert_bytes);
     }
-    for (uint64_t off = 0; off < down_bytes; off += read_chunk) {
-        const uint64_t n = down_bytes - off < read_chunk ? down_bytes - off : read_chunk;
-        jobs[j++] = {slot.down + off, down_offset + off, n, NULL, NULL, 0, 0};
-    }
-    if (j != read_job_count ||
-        !cuda_stream_read_jobs_parallel(jobs, read_job_count)) {
-        ok = 0;
-    }
-    cuda_stream_read_jobs_free(jobs, read_job_count);
-    free(jobs);
-    if (!ok) return 0;
-
-    slot.active = 1;
     slot.model_map = model_map;
     slot.layer = layer;
     slot.n_total_expert = n_total_expert;
@@ -2796,7 +2853,16 @@ static int cuda_stream_resident_seed_experts(
         g_stream_cache_stats.seed_unique += chosen_count;
     }
 
-    const int use_fd =
+    const char *gate = (const char *)model_map + gate_offset;
+    const char *up = (const char *)model_map + up_offset;
+    const char *down = (const char *)model_map + down_offset;
+    const int staged = cuda_stream_layer_expert_cache_apply(model_map, layer, n_total_expert,
+            gate_offset, up_offset, down_offset, gate_expert_bytes, down_expert_bytes,
+            &gate, &up, &down);
+    /* While the workers read L+1 we can only seed from L's completed slot. */
+    if (!staged && g_stream_layer_pending.slot) return 1;
+    const auto kind = staged ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice;
+    const int use_fd = !staged &&
         g_model_fd >= 0 &&
         (g_model_fd_host_base == NULL || model_map == g_model_fd_host_base);
     if (!use_fd && !cuda_stream_selected_ensure_stream()) return 1;
@@ -2867,22 +2933,22 @@ static int cuda_stream_resident_seed_experts(
                  NULL, NULL, 0, 0};
         } else {
             cudaError_t err = cudaMemcpyAsync(entry.gate,
-                                              (const char *)model_map + gate_offset + gate_rel,
+                                              gate + gate_rel,
                                               (size_t)gate_expert_bytes,
-                                              cudaMemcpyHostToDevice,
+                                              kind,
                                               g_stream_selected_upload_stream);
             if (err == cudaSuccess) {
                 err = cudaMemcpyAsync(entry.up,
-                                      (const char *)model_map + up_offset + gate_rel,
+                                      up + gate_rel,
                                       (size_t)gate_expert_bytes,
-                                      cudaMemcpyHostToDevice,
+                                      kind,
                                       g_stream_selected_upload_stream);
             }
             if (err == cudaSuccess) {
                 err = cudaMemcpyAsync(entry.down,
-                                      (const char *)model_map + down_offset + down_rel,
+                                      down + down_rel,
                                       (size_t)down_expert_bytes,
-                                      cudaMemcpyHostToDevice,
+                                      kind,
                                       g_stream_selected_upload_stream);
             }
             if (err != cudaSuccess) {
@@ -2901,7 +2967,7 @@ static int cuda_stream_resident_seed_experts(
         ok = cuda_stream_read_jobs_parallel(read_jobs, read_job_count) &&
              cuda_stream_selected_upload_read_jobs(read_jobs, read_job_count);
         cuda_stream_read_jobs_free(read_jobs, read_job_count);
-    } else if (ok && !use_fd) {
+    } else if (!use_fd) {
         cudaError_t err = cudaStreamSynchronize(g_stream_selected_upload_stream);
         if (err != cudaSuccess) {
             fprintf(stderr,

@@ -474,6 +474,27 @@ typedef struct ds4_gpu_stream_expert_table {
     uint64_t    gate_expert_bytes;
     uint64_t    down_expert_bytes;
 } ds4_gpu_stream_expert_table;
+#ifdef __APPLE__
+/* Scalar V4.1 decode may borrow the idle prefill reserve. Return it with
+ * zero bytes before any full layer is mapped or staged. */
+int ds4_gpu_stream_expert_cache_decode_reserve(uint64_t bytes);
+/* Halve route counts after this many decode tokens. Zero restores the default. */
+void ds4_gpu_set_streaming_expert_cache_decay(uint32_t tokens);
+/* Two layers of routed weights share the existing prefill reserve. Open
+ * after mapping the static tensors. Advance only after the previous layer
+ * has drained, and close even on cancellation or a failed read. */
+typedef struct ds4_gpu_stream_layers ds4_gpu_stream_layers;
+ds4_gpu_stream_layers *ds4_gpu_stream_layers_open(
+        const ds4_gpu_stream_expert_table *first,
+        int fd, uint64_t reserve, uint32_t readers, uint32_t lookahead);
+int ds4_gpu_stream_layers_advance(ds4_gpu_stream_layers *layers,
+                                  uint32_t layer, const ds4_gpu_stream_expert_table *next);
+/* With nonzero lookahead, supply the real route for the whole layer before
+ * the first expert kernel. Predictions are optional and only schedule I/O. */
+int ds4_gpu_stream_layers_select(ds4_gpu_stream_layers *layers, uint32_t layer,
+        const int32_t *selected, const int32_t *forecast, uint32_t rows, uint32_t active);
+void ds4_gpu_stream_layers_close(ds4_gpu_stream_layers *layers);
+#endif
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
 /* Optional CUDA look-ahead between completed layers, inside the existing
  * expert cache. The foreground owns slots; the reader cannot publish them
@@ -518,6 +539,11 @@ int ds4_gpu_stream_expert_cache_prepare_selected_batch(
 #ifdef DS4_ROCM_BUILD
 int ds4_gpu_stream_expert_cache_load_layer(
         const ds4_gpu_stream_expert_table *table);
+/* Wait for this layer and submit the next one to the existing disk workers.
+ * Pass NULL for the last layer. Release also drains an interrupted sweep. */
+int ds4_gpu_stream_expert_cache_advance_layer(
+        const ds4_gpu_stream_expert_table *current,
+        const ds4_gpu_stream_expert_table *next);
 int ds4_gpu_stream_expert_cache_seed_from_layer_selected(
         const ds4_gpu_stream_expert_table *table,
         const ds4_gpu_tensor             *selected,

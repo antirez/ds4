@@ -16,7 +16,14 @@ MX_BASE = "DeepSeek-V4.1-Flash-1214-MXFP4-experts"
 MX = MX_BASE + ".gguf"
 MX_SHARDS = [f"{MX_BASE}-{i:05d}-of-00009.gguf" for i in range(1, 10)]
 PART1, PART2 = Q4 + ".part1", Q4 + ".part2"
-VISION = "DeepSeek-V4.1-Flash-Vision.gguf"
+VISION = "DeepSeek-V4.1-Flash-1214-Vision.gguf"
+VISION_1017 = "DeepSeek-V4.1-Flash-1017-Vision.gguf"
+VISION_ORIGINAL = "DeepSeek-V4.1-Flash-Vision.gguf"
+VISION_TARGETS = {
+    "ds41f-vision": VISION,
+    "ds41f-vision-1017": VISION_1017,
+    "ds41f-vision-original": VISION_ORIGINAL,
+}
 QWEN_Q2 = "Qwen3.8-Flash-Next-Q2.gguf"
 QWEN_Q4 = "Qwen3.8-Flash-Next-Q4.gguf"
 QWEN4_35B_Q4 = "Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf"
@@ -46,7 +53,9 @@ ARTIFACTS = {
     Q4: (518596067328, "a5e2e2c3ada4b2e98d9f9e4b50f6d9c2a12c2c96f5da165c07e13aff9264984e"),
     PART1: (480000000000, "6442b1f9224079662c02003c0ef9ef6be6e2aff509510f681dab9e6cc41df246"),
     PART2: (38596067328, "7c3e10646c918eeaffbc39305a75ec96117450262c61454ff194cef00d7617f0"),
-    VISION: (970555552, "cc283f032b3e8b8d78aeb5fccaa14e97b859b0c53aae3cd6bffa690ddf0e9e15"),
+    VISION: (970555552, "3e31d657b6c4a45ecabc46a836abaaa32b8ef0700e6d467f3f5de04ffe968ee8"),
+    VISION_1017: (970555552, "861f1097e8686111fa23dc4a6bf139fd0c4cc114db2f1b4090a267f7683c0dbf"),
+    VISION_ORIGINAL: (970555552, "cc283f032b3e8b8d78aeb5fccaa14e97b859b0c53aae3cd6bffa690ddf0e9e15"),
 }
 
 
@@ -122,10 +131,11 @@ class DownloadTests(unittest.TestCase):
         text = (ROOT / "download_model.sh").read_text()
         for name, (size, sha) in ARTIFACTS.items():
             data = payload(name)
-            self.assertIn("expected_bytes=" + str(size), text)
-            self.assertIn("expected_sha=" + sha, text)
-            text = text.replace("expected_bytes=" + str(size), "expected_bytes=" + str(len(data)))
-            text = text.replace("expected_sha=" + sha, "expected_sha=" + hashlib.sha256(data).hexdigest())
+            # The three vision files have the same size but different contents.
+            identity = f"expected_bytes={size}\n            expected_sha={sha}"
+            fixture = f"expected_bytes={len(data)}\n            expected_sha={hashlib.sha256(data).hexdigest()}"
+            self.assertIn(identity, text)
+            text = text.replace(identity, fixture)
         for name, (size, sha) in QWEN_TEXT.items():
             self.assertIn("text_bytes=" + str(size), text)
             self.assertIn("text_sha=" + sha, text)
@@ -196,13 +206,16 @@ sys.stdout.buffer.write(b'x' * len(encoder) if os.environ.get('BAD_RANGE') else 
         for name in (PART1, PART2, Q4 + ".assembling"):
             self.assertFalse((self.out / name).exists())
         self.assertIn("Already downloaded", self.run_download("ds41f-q4"))
-        self.assertIn("Verifying SHA-256", self.run_download("ds41f-vision"))
-        self.assertEqual(link.resolve(), self.out / Q4)
+        for target, name in VISION_TARGETS.items():
+            with self.subTest(target=target):
+                self.assertIn("Verifying SHA-256", self.run_download(target))
+                self.assertEqual((self.out / name).read_bytes(), payload(name))
+                self.assertEqual(link.resolve(), self.out / Q4)
 
     def test_truncated_and_corrupt_artifacts(self):
         self.out.mkdir()
-        for target, name in (("ds41f-q2", Q2), ("ds41f-q4", Q4), ("ds41f-mxfp4", MX), ("ds41f-vision", VISION),
-                             *QWEN_TARGETS.items()):
+        for target, name in (("ds41f-q2", Q2), ("ds41f-q4", Q4), ("ds41f-mxfp4", MX),
+                             *VISION_TARGETS.items(), *QWEN_TARGETS.items()):
             with self.subTest(target=target):
                 path = self.out / name
                 path.write_bytes(b"short")
@@ -339,7 +352,8 @@ sys.stdout.buffer.write(b'x' * len(encoder) if os.environ.get('BAD_RANGE') else 
         self.assertIn("ds41f-q2", help_text)
         self.assertIn("ds41f-q4", help_text)
         self.assertIn("ds41f-mxfp4", help_text)
-        self.assertIn("ds41f-vision", help_text)
+        for target in VISION_TARGETS:
+            self.assertIn(target, help_text)
         self.assertIn("Unknown model", self.run_download("nonexistent", ok=False))
         self.assertFalse(self.out.exists())
 

@@ -1085,7 +1085,7 @@ tests/test_linux_memory: tests/test_linux_memory.c ds4_linux_memory.h
 	$(CC) $(CFLAGS) -I. -o $@ $<
 
 tests/test_rocm_memory: tests/test_rocm_memory.cu ds4_rocm_memory.h ds4_linux_memory.h
-	$(HIPCC) $(ROCM_CFLAGS) -I. -o $@ $<
+	$(HIPCC) $(ROCM_CFLAGS) -I. -o $@ $< $(ROCM_LDLIBS)
 
 .PHONY: test-linux-memory test-rocm-memory
 test-linux-memory: tests/test_linux_memory
