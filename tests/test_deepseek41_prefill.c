@@ -30,9 +30,11 @@ static int check_dispatch(void) {
         127, 128, 255, 256, 257, 511, 512, 513, 1023, 1024,
         2047, 2048, 2049, 4095, 4096, 4097, 8191, 8192, 8193,
         16383, 16384, 16385, 32767, 32768, 32769, 65536};
+    const bool short_sweep = !ds41_short_sweep_off();
     const uint32_t cold[] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
         1, 1, 1, 256, 257, 511, 512, 513, 1023, 1024,
-        2047, 2048, 2048, 2048, 4096, 4096, 6144, 8192, 8192,
+        2047, 2048, 2048, short_sweep ? 4095 : 2048, 4096, 4096,
+        short_sweep ? 8191 : 6144, 8192, 8192,
         14336, 16384, 16384, 30720, 32768, 32768, 32768};
     _Static_assert(sizeof(remaining) == sizeof(cold), "prefill dispatch table sizes");
     for (uint32_t cache = half - 1; cache <= half; cache++) {
@@ -43,6 +45,7 @@ static int check_dispatch(void) {
                 uint32_t expected = cold[i];
 #ifdef __APPLE__
                 if (warm && cache == half && remaining[i] < 1024) expected = 1;
+                if (remaining[i] == 16383 || remaining[i] == 32767) expected = remaining[i];
 #endif
 #if !defined(DS4_ROCM_BUILD)
                 if (remaining[i] > 2048 && remaining[i] < 8192 && remaining[i] % 2048 >= 256)
@@ -64,14 +67,54 @@ static int check_dispatch(void) {
     }
     g.pos = 0;
 #if !defined(DS4_ROCM_BUILD)
+#ifdef __APPLE__
+    gate.bytes = UINT64_C(1) << 30;
+    down.bytes = UINT64_C(2) << 30;
+    g.prefill_expert_reserve = UINT64_C(8) << 30;
+    CHECK(!ds41_stream_layers_fit(&weights, g.prefill_expert_reserve - 1));
+    CHECK(ds41_prefill_count(&g, 128) == 1);
+    g.can_stage_experts = ds41_stream_layers_fit(&weights, g.prefill_expert_reserve);
+    CHECK(g.can_stage_experts);
+    CHECK(ds41_prefill_count(&g, 63) == 1);
+    CHECK(ds41_prefill_count(&g, 64) == 64);
+    CHECK(ds41_prefill_count(&g, 255) == 255);
+    g.pos = 7;
+    CHECK(ds41_prefill_count(&g, 128) == 1);  /* half the experts fit */
+    g.pos = 0;
+    CHECK(setenv("DS4_METAL_DISABLE_V41_DIRECT_PREFILL", "1", 1) == 0);
+    CHECK(ds41_prefill_count(&g, 128) == 1);
+    CHECK(unsetenv("DS4_METAL_DISABLE_V41_DIRECT_PREFILL") == 0);
+    g.prefill_expert_reserve = 0;
+    g.can_stage_experts = false;
+    CHECK(ds41_prefill_count(&g, 2048 + 31) == 2048);
+    CHECK(ds41_prefill_count(&g, 2048 + 32) == 2080);
+    CHECK(ds41_prefill_count(&g, 2303) == 2303);
+    g.quality = true;
     CHECK(ds41_prefill_count(&g, 2303) == 2048);
+    g.quality = false;
+#else
+    CHECK(ds41_prefill_count(&g, 2303) == 2048);
+#endif
     CHECK(ds41_prefill_count(&g, 2304) == 2304);
     CHECK(ds41_prefill_count(&g, 3241) == 3241);
+#ifdef __APPLE__
+    /* A tail appended after an 8K prefix uses the warm threshold, even
+     * when the whole prompt starts at zero. */
+    CHECK(ds41_prefill_count(&g, 8192 + 1023) == 8192);
+    CHECK(ds41_prefill_count(&g, 8192 + 1024) == 9216);
+    ds4_gpu_set_streaming_expert_cache_budget(half - 1);
+    CHECK(ds41_prefill_count(&g, 8192 + 255) == 8447);
+    CHECK(ds41_prefill_count(&g, 8192 + 256) == 8448);
+    CHECK(ds41_prefill_count(&g, 10000) == 10000);
+    CHECK(ds41_prefill_count(&g, 32768 + 1024) == 32768);
+#endif
     CHECK(setenv(MEDIUM_SWEEP_OFF, "1", 1) == 0);
-    CHECK(ds41_prefill_count(&g, 3241) == 2048);
+    /* Stay below 3072 so the independent short sweep cannot take over. */
+    CHECK(ds41_prefill_count(&g, 2304) == 2048);
+    CHECK(ds41_prefill_count(&g, 10000) == 8192);
     CHECK(unsetenv(MEDIUM_SWEEP_OFF) == 0);
     g.prefill_cap = 1024;
-    CHECK(ds41_prefill_count(&g, 3241) == 1024);
+    CHECK(ds41_prefill_count(&g, 2304) == 1024);
     g.prefill_cap = 8192;
 #endif
     g.tp_world = 2;
@@ -87,6 +130,19 @@ static int check_dispatch(void) {
         CHECK(ds41_prefill_count(&g, remaining[i]) == expected);
         CHECK(ds41_short_prefill_count(&g, &weights, remaining[i]) == small);
     }
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+    g.pos = 255;
+    CHECK(ds41_short_prefill_count(&g, &weights, 128) == 8);
+    g.pos = 256;
+    CHECK(ds41_short_prefill_count(&g, &weights, 15) == 8);
+    for (uint32_t n = 16; n < 256; n++) {
+        CHECK(ds41_short_prefill_count(&g, &weights, n) == 0);
+        CHECK(ds41_prefill_count(&g, n) == n);
+    }
+    g.quality = true;
+    CHECK(ds41_prefill_count(&g, 128) == 1);
+    g.quality = false;
+#endif
     CHECK(setenv("DS4_METAL_DISABLE_V41_TP_SMALL_PREFILL", "1", 1) == 0);
     CHECK(ds41_prefill_count(&g, 255) == 1);
     CHECK(ds41_short_prefill_count(&g, &weights, 255) == 0);
@@ -292,8 +348,12 @@ static int check_mixed(const char *model, const char *prompt_path,
         const char *ablation = tp ? "DS4_METAL_DISABLE_V41_TP_DECODE_QUEUE" :
             "DS4_METAL_DISABLE_V41_DEFER_DECODER";
         CHECK(setenv(ablation, "1", 1) == 0);
-        /* The control session keeps the two-sweep medium append. */
-        if (!cuda && !tp) CHECK(setenv("DS4_METAL_DISABLE_V41_MEDIUM_SWEEP", "1", 1) == 0);
+        /* Compare both the layer source and the partial-tile schedule
+         * against the original mmap passes, including all saved KV rows. */
+        if (!cuda && !tp) {
+            CHECK(setenv("DS4_METAL_DISABLE_V41_MEDIUM_SWEEP", "1", 1) == 0);
+            CHECK(setenv("DS4_METAL_DISABLE_V41_DIRECT_PREFILL", "1", 1) == 0);
+        }
         if (cuda && !tp) {
             CHECK(setenv("DS4_CUDA_SESSION_BATCH_MOE", "0", 1) == 0);
             CHECK(setenv("DS4_CUDA_DISABLE_SSD_PREFETCH", "1", 1) == 0);
@@ -312,7 +372,10 @@ static int check_mixed(const char *model, const char *prompt_path,
             CHECK(unsetenv("DS4_CUDA_DISABLE_SSD_PREFETCH") == 0);
             CHECK(unsetenv("DS4_CUDA_DISABLE_SSD_MEDIUM_SWEEP") == 0);
         }
-        if (!cuda && !tp) CHECK(unsetenv("DS4_METAL_DISABLE_V41_MEDIUM_SWEEP") == 0);
+        if (!cuda && !tp) {
+            CHECK(unsetenv("DS4_METAL_DISABLE_V41_MEDIUM_SWEEP") == 0);
+            CHECK(unsetenv("DS4_METAL_DISABLE_V41_DIRECT_PREFILL") == 0);
+        }
         CHECK(unsetenv(ablation) == 0);
         prefill_progress p = {.session = mixed, .frontier = start,
             .current = start, .target = tokens.len, .begin = now_sec()};
@@ -393,6 +456,8 @@ static int check_mixed(const char *model, const char *prompt_path,
 done:
     if (cuda) unsetenv("DS4_CUDA_SESSION_BATCH_MOE");
     unsetenv("DS4_METAL_DISABLE_V41_DEFER_DECODER");
+    unsetenv("DS4_METAL_DISABLE_V41_MEDIUM_SWEEP");
+    unsetenv("DS4_METAL_DISABLE_V41_DIRECT_PREFILL");
     unsetenv("DS4_METAL_DISABLE_V41_TP_DECODE_QUEUE");
     if (rc) fprintf(stderr, "mixed prefill failure: %s\n", err);
     ds4_session_snapshot_free(&snap);

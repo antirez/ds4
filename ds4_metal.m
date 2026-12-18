@@ -791,6 +791,7 @@ static void ds4_gpu_stream_expert_cache_note_valid(uint32_t layer, uint32_t expe
     if (expert >= g_stream_expert_cache_scan_experts) g_stream_expert_cache_scan_experts = expert + 1u;
 }
 static uint32_t g_stream_expert_cache_budget_override;
+static uint32_t g_stream_expert_cache_decode_extra;
 static uint64_t g_stream_expert_cache_hits;
 static uint64_t g_stream_expert_cache_misses;
 static uint64_t g_stream_expert_cache_evictions;
@@ -1025,6 +1026,8 @@ enum {
     DS4_METAL_STREAM_EXPERT_HOTNESS_DECAY_TOKENS = 16,
     DS4_METAL_STREAM_EXPERT_VALIDATE_WORDS = 16,
 };
+
+static uint32_t g_stream_expert_cache_decay_tokens = DS4_METAL_STREAM_EXPERT_HOTNESS_DECAY_TOKENS;
 
 typedef struct {
     uint32_t layer;
@@ -3983,13 +3986,13 @@ static const ds4_gpu_tensor *g_heads_once_tab;
 static NSUInteger g_heads_once_tab_off;
 static int g_heads_once_used;
 /* The reduce pipeline of one single-row decode call: the transforming reduce when armed and the shape is the V4.1
- * one (64 heads x 512, split 32); the arm is cleared either way. ds4_gpu_heads_once_bind binds the table. */
+ * one (64 heads or a 32-head TP shard, width 512, split 32). The arm is cleared either way. ds4_gpu_heads_once_bind binds the table. */
 static id<MTLComputePipelineState> ds4_gpu_heads_once_reduce(id<MTLComputePipelineState> plain, uint32_t nrows,
                                                              uint32_t head_dim, uint32_t nwg, int *transformed) {
     *transformed = 0;
     if (!g_heads_once_tab) return plain;
     const ds4_gpu_tensor *tab = g_heads_once_tab; g_heads_once_tab = NULL;
-    if (nrows != 64u || head_dim != 512u || nwg != 32u || !ds4_gpu_tensor_buffer(tab)) return plain;
+    if ((nrows != 64u && nrows != 32u) || head_dim != 512u || nwg != 32u || !ds4_gpu_tensor_buffer(tab)) return plain;
     id<MTLComputePipelineState> p = ds4_gpu_get_flash_attn_reduce_pipeline((int32_t)head_dim, (int32_t)nwg, true);
     if (!p) return plain;
     g_heads_once_tab = tab;   /* kept for the bind below, cleared by ds4_gpu_heads_once_bind */
@@ -4776,6 +4779,10 @@ void ds4_gpu_set_streaming_expert_cache_budget(uint32_t experts) {
     }
     g_stream_expert_cache_budget_override = experts;
     ds4_gpu_stream_expert_cache_clear_all(1);
+}
+
+void ds4_gpu_set_streaming_expert_cache_decay(uint32_t tokens) {
+    g_stream_expert_cache_decay_tokens = tokens ? tokens : DS4_METAL_STREAM_EXPERT_HOTNESS_DECAY_TOKENS;
 }
 
 void ds4_gpu_set_streaming_expert_cache_expert_bytes(uint64_t bytes) {
@@ -13473,6 +13480,9 @@ static id<MTLBuffer> ds4_gpu_wrap_model_exact_range_owned(
 
 uint32_t ds4_gpu_stream_expert_cache_configured_count(void) {
     uint32_t budget = ds4_gpu_stream_expert_cache_configured_budget();
+    /* Prefill policy and seeding always see the original admission limit. */
+    if (budget > g_stream_expert_cache_budget_override)
+        budget = g_stream_expert_cache_budget_override;
     if (budget > DS4_METAL_STREAM_EXPERT_CACHE_MAX_ENTRIES) {
         budget = DS4_METAL_STREAM_EXPERT_CACHE_MAX_ENTRIES;
     }
@@ -13520,7 +13530,7 @@ static int ds4_gpu_stream_expert_cache_note_expert_size(
 static uint32_t ds4_gpu_stream_expert_cache_requested_budget(void) {
     if (!g_ssd_streaming_mode) return 0;
     if (g_stream_expert_cache_budget_override != 0) {
-        return g_stream_expert_cache_budget_override;
+        return g_stream_expert_cache_budget_override + g_stream_expert_cache_decode_extra;
     }
     return 0;
 }
@@ -13840,6 +13850,265 @@ static uint32_t ds4_gpu_stream_expert_pread_thread_count(uint32_t n_tasks) {
     uint32_t threads = ds4_gpu_stream_expert_pread_thread_limit();
     if (threads > n_tasks) threads = n_tasks;
     return threads;
+}
+
+static bool ds4_gpu_pread_full(int fd, uint8_t *dst, size_t len, uint64_t offset) {
+    while (len) {
+        ssize_t n = pread(fd, dst, len, (off_t)offset);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        dst += n;
+        len -= (size_t)n;
+        offset += (size_t)n;
+    }
+    return true;
+}
+
+static int ds4_gpu_stream_expert_cache_entry_matches(
+        const ds4_gpu_stream_expert_cache_entry *e,
+        const void *model_map,
+        uint64_t    model_size,
+        uint64_t    gate_abs_offset,
+        uint64_t    up_abs_offset,
+        uint64_t    down_abs_offset,
+        uint64_t    gate_expert_bytes,
+        uint64_t    down_expert_bytes) {
+    return e &&
+           e->valid &&
+           e->model_map == model_map &&
+           e->model_size == model_size &&
+           e->gate_abs_offset == gate_abs_offset &&
+           e->up_abs_offset == up_abs_offset &&
+           e->down_abs_offset == down_abs_offset &&
+           e->gate_expert_bytes == gate_expert_bytes &&
+           e->down_expert_bytes == down_expert_bytes &&
+           e->gate_buffer && e->up_buffer && e->down_buffer;
+}
+
+/* Keep the static weights mapped and alternate two layers of expert views.
+ * The ordinary case reads full matrices. A short prompt can defer part of
+ * the read until the router has selected all the experts it will use. In
+ * both cases kernels and cache blits see the original GGUF offsets. */
+struct ds4_gpu_stream_layers {
+    ds4_gpu_tensor *slot[2][3];
+    dispatch_group_t readers;
+    int fd, failed;
+    uint32_t threads, base;
+    uint32_t hit[DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT];
+    uint32_t miss[DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT];
+    uint32_t cached, lookahead;
+    ds4_gpu_stream_expert_table current, next;
+    bool prefetched[DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT];
+    uint64_t offsets[3], bytes[3];
+    bool bound, profile;
+    double start_ms, read_ms[16];
+};
+
+static bool ds4_gpu_stream_layers_read(ds4_gpu_stream_layers *s,
+                                        const ds4_gpu_stream_expert_table *t,
+                                        const bool *wanted) {
+    if (t->model_map != g_model_map_ptr || t->model_size != g_model_map_size ||
+        t->layer >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER ||
+        t->n_total_expert > DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT ||
+        !t->n_total_expert || t->gate_expert_bytes > t->model_size / t->n_total_expert ||
+        t->down_expert_bytes > t->model_size / t->n_total_expert) return false;
+    s->current = *t;
+    s->offsets[0] = t->gate_offset;
+    s->offsets[1] = t->up_offset;
+    s->offsets[2] = t->down_offset;
+    ds4_gpu_tensor **slot = s->slot[t->layer % 2];
+    for (unsigned j = 0; j < 3; j++) {
+        const uint64_t bytes = (j == 2 ? t->down_expert_bytes : t->gate_expert_bytes) * t->n_total_expert;
+        if (s->bytes[j] != bytes || s->offsets[j] > t->model_size - bytes) return false;
+    }
+
+    /* A follow-up prompt can reuse the decoder's live experts. Check all
+     * three ranges without touching their decode frequency or LRU order. */
+    const uint64_t gate = t->gate_expert_bytes, down = t->down_expert_bytes;
+    const uint32_t total = t->n_total_expert;
+    uint32_t misses = 0;
+    s->cached = 0;
+    for (uint32_t e = 0; e < total; e++) {
+        if (wanted && !wanted[e]) continue;
+        const ds4_gpu_stream_expert_cache_entry *entry = &g_stream_expert_cache[t->layer][e];
+        if (ds4_gpu_stream_expert_cache_entry_matches(entry, t->model_map, t->model_size,
+                t->gate_offset + e * gate, t->up_offset + e * gate, t->down_offset + e * down,
+                gate, down)) s->hit[s->cached++] = e;
+        else s->miss[misses++] = e;
+    }
+
+    /* Stripe a cold layer in 1 MiB reads. For a warm layer, read only the
+     * missing experts, directly into their original positions. */
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    const bool stripe = misses == total;
+    if (s->profile) {
+        memset(s->read_ms, 0, sizeof(s->read_ms));
+        s->start_ms = ds4_gpu_now_ms();
+    }
+    for (uint32_t i = 0; misses && i < s->threads; i++) {
+        dispatch_group_async(s->readers, q, ^{
+            for (unsigned j = 0; j < 3; j++) {
+                uint8_t *dst = ds4_gpu_tensor_contents(slot[j]);
+                const uint64_t chunk = stripe ? 1u << 20 : s->bytes[j] / total;
+                const uint64_t count = stripe ? (s->bytes[j] + chunk - 1) / chunk : misses;
+                for (uint64_t k = i; k < count; k += s->threads) {
+                    const uint64_t off = (stripe ? k : s->miss[k]) * chunk;
+                    const uint64_t left = s->bytes[j] - off;
+                    const size_t n = left < chunk ? (size_t)left : chunk;
+                    if (!ds4_gpu_pread_full(s->fd, dst + off, n, s->offsets[j] + off)) {
+                        __atomic_store_n(&s->failed, 1, __ATOMIC_RELAXED);
+                        return;
+                    }
+                }
+            }
+            if (s->profile) s->read_ms[i] = ds4_gpu_now_ms() - s->start_ms;
+        });
+    }
+    /* Copy in parallel with the SSD. Join these copies here, before the
+     * current layer can evict a source slot while seeding its own cache. */
+    if (s->cached) {
+        uint8_t *g = ds4_gpu_tensor_contents(slot[0]);
+        uint8_t *u = ds4_gpu_tensor_contents(slot[1]);
+        uint8_t *d = ds4_gpu_tensor_contents(slot[2]);
+        dispatch_apply(s->cached, q, ^(size_t k) {
+            @autoreleasepool {
+                const uint32_t e = s->hit[k];
+                const ds4_gpu_stream_expert_cache_entry *entry = &g_stream_expert_cache[s->current.layer][e];
+                memcpy(g + gate * e, (uint8_t *)entry->gate_buffer.contents + entry->gate_inner, gate);
+                memcpy(u + gate * e, (uint8_t *)entry->up_buffer.contents + entry->up_inner, gate);
+                memcpy(d + down * e, (uint8_t *)entry->down_buffer.contents + entry->down_inner, down);
+            }
+        });
+    }
+    return true;
+}
+
+void ds4_gpu_stream_layers_close(ds4_gpu_stream_layers *s) {
+    if (!s) return;
+    if (s->readers) dispatch_group_wait(s->readers, DISPATCH_TIME_FOREVER);
+    s->readers = nil;
+    if (s->bound && g_model_view_count == s->base + 3u) {
+        for (unsigned j = 0; j < 3; j++) g_model_views[s->base + j] = (ds4_gpu_model_view){0};
+        g_model_view_count = s->base;
+    }
+    for (unsigned i = 0; i < 2; i++)
+        for (unsigned j = 0; j < 3; j++) ds4_gpu_tensor_free(s->slot[i][j]);
+    free(s);
+}
+
+ds4_gpu_stream_layers *ds4_gpu_stream_layers_open(
+        const ds4_gpu_stream_expert_table *t,
+        int fd, uint64_t reserve, uint32_t readers, uint32_t lookahead) {
+    /* A reduced cache budget may not include two complete layers. In that
+     * case the caller retains the mmap path, as it does on allocation failure. */
+    if (!t || !g_ssd_streaming_mode || fd < 0 || !readers || readers > 16 ||
+        g_model_view_count > DS4_METAL_MAX_MODEL_VIEWS - 3u ||
+        !t->n_total_expert || !t->gate_expert_bytes || !t->down_expert_bytes) return NULL;
+    const uint64_t limit = reserve / 2u / t->n_total_expert;
+    if (t->down_expert_bytes > limit || t->gate_expert_bytes > (limit - t->down_expert_bytes) / 2u)
+        return NULL;
+    ds4_gpu_stream_layers *s = calloc(1, sizeof(*s));
+    if (!s) return NULL;
+    s->fd = fd;
+    s->threads = readers;
+    s->lookahead = lookahead;
+    s->base = g_model_view_count;
+    s->profile = getenv("DS4_METAL_STREAMING_PREFILL_LAYER_PREAD_PROFILE") != NULL;
+    s->readers = dispatch_group_create();
+    s->bytes[0] = s->bytes[1] = t->gate_expert_bytes * t->n_total_expert;
+    s->bytes[2] = t->down_expert_bytes * t->n_total_expert;
+    for (unsigned i = 0; i < 2; i++) {
+        for (unsigned j = 0; j < 3; j++) {
+            s->slot[i][j] = ds4_gpu_tensor_alloc(s->bytes[j]);
+            if (!s->slot[i][j]) goto fail;
+        }
+    }
+    /* No forecast exists for layer zero. Its empty mask defers all reads. */
+    if (s->readers && ds4_gpu_stream_layers_read(s, t, lookahead ? s->prefetched : NULL)) return s;
+fail:
+    ds4_gpu_stream_layers_close(s);
+    return NULL;
+}
+
+int ds4_gpu_stream_layers_advance(ds4_gpu_stream_layers *s,
+                                  uint32_t layer, const ds4_gpu_stream_expert_table *next) {
+    const double t0 = s->profile ? ds4_gpu_now_ms() : 0;
+    dispatch_group_wait(s->readers, DISPATCH_TIME_FOREVER);
+    if (s->profile) {
+        double ms = 0;
+        for (uint32_t i = 0; i < s->threads; i++) if (s->read_ms[i] > ms) ms = s->read_ms[i];
+        fprintf(stderr, "ds4: Metal streaming prefill direct layer=%u threads=%u layer_size=%.2f GiB "
+                "wait=%.3f ms thread=%.3f ms cached=%u\n", layer, s->threads,
+                ds4_gpu_gib(s->bytes[0] + s->bytes[1] + s->bytes[2]), ds4_gpu_now_ms() - t0, ms, s->cached);
+    }
+    if (__atomic_load_n(&s->failed, __ATOMIC_RELAXED) || layer != s->current.layer ||
+        (next && (next->layer != layer + 1u || next->n_total_expert != s->current.n_total_expert)) ||
+        g_model_view_count != s->base + (s->bound ? 3u : 0u)) {
+        fprintf(stderr, "ds4: Metal failed to load SSD layer %u\n", layer);
+        return 0;
+    }
+    for (unsigned j = 0; j < 3; j++) {
+        g_model_views[s->base + j] = (ds4_gpu_model_view){
+            .buffer = ds4_gpu_tensor_buffer(s->slot[layer % 2][j]),
+            .model_map = g_model_map_ptr, .model_size = g_model_map_size,
+            .model_offset = s->offsets[j], .bytes = s->bytes[j],
+        };
+    }
+    s->bound = true;
+    g_model_view_count = s->base + 3;
+    if (s->lookahead) {
+        s->next = next ? *next : (ds4_gpu_stream_expert_table){0};
+        return 1;
+    }
+    return !next || ds4_gpu_stream_layers_read(s, next, NULL);
+}
+
+int ds4_gpu_stream_layers_select(ds4_gpu_stream_layers *s, uint32_t layer,
+        const int32_t *selected, const int32_t *forecast, uint32_t rows, uint32_t active) {
+    if (!s || !s->lookahead || !s->bound || s->current.layer != layer || !selected ||
+        !rows || !active || active > s->current.n_total_expert) return 0;
+    const uint32_t total = s->current.n_total_expert;
+    bool missing[DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT] = {0};
+    uint32_t useful = 0, needed = 0;
+    for (uint64_t i = 0; i < (uint64_t)rows * active; i++) {
+        const uint32_t e = (uint32_t)selected[i];
+        if (e >= total) return 0;
+        if (!missing[e]) {
+            needed++;
+            if (s->prefetched[e]) useful++;
+            missing[e] = true;
+        }
+    }
+    for (uint32_t e = 0; e < total; e++) missing[e] &= !s->prefetched[e];
+    if (!ds4_gpu_stream_layers_read(s, &s->current, missing)) return 0;
+
+    /* Rank the next layer's candidates during the demand reads. Frequent
+     * predictions near the top of a token's list get first choice. No
+     * predicted ID or weight ever goes into the actual MoE dispatch. */
+    memset(s->prefetched, 0, sizeof(s->prefetched));
+    if (s->next.n_total_expert && forecast) {
+        uint32_t score[DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT] = {0};
+        for (uint32_t t = 0; t < rows; t++) {
+            for (uint32_t i = 0; i < active; i++) {
+                const uint32_t e = (uint32_t)forecast[(uint64_t)t * active + i];
+                if (e < total) score[e] += active - i;
+            }
+        }
+        for (uint32_t n = 0; n < s->lookahead; n++) {
+            uint32_t best = 0;
+            for (uint32_t e = 1; e < total; e++)
+                if (score[e] > score[best]) best = e;
+            if (!score[best]) break;
+            score[best] = 0;
+            s->prefetched[best] = true;
+        }
+    }
+    dispatch_group_wait(s->readers, DISPATCH_TIME_FOREVER);
+    if (__atomic_load_n(&s->failed, __ATOMIC_RELAXED)) return 0;
+    if (s->profile)
+        fprintf(stderr, "ds4: Metal prefill layer=%u selected=%u predicted=%u demand=%.3f ms\n",
+                layer, needed, useful, ds4_gpu_now_ms() - s->start_ms);
+    return !s->next.n_total_expert || ds4_gpu_stream_layers_read(s, &s->next, s->prefetched);
 }
 
 static int ds4_gpu_stream_expert_pread_into(
@@ -14619,6 +14888,12 @@ static int ds4_gpu_stream_expert_alloc_slab_slot(
         if (slots64 == 0) slots64 = 1;
         if (slots64 > UINT32_MAX) slots64 = UINT32_MAX;
         uint32_t slots = (uint32_t)slots64;
+        /* Never mix permanent and borrowed slots in one Metal buffer. */
+        const uint32_t base = g_stream_expert_cache_budget_override;
+        if (g_stream_expert_cache_decode_extra && g_stream_expert_cache_slab_total_slots < base) {
+            const uint32_t room = base - g_stream_expert_cache_slab_total_slots;
+            if (slots > room) slots = room;
+        }
         if (budget != 0) {
             const uint32_t remaining =
                 budget - g_stream_expert_cache_slab_total_slots;
@@ -14787,10 +15062,9 @@ static void ds4_gpu_stream_expert_cache_maybe_decay_route_hotness(void) {
     }
     while (g_stream_expert_cache_decode_tokens -
            g_stream_expert_cache_hotness_decay_token >=
-           DS4_METAL_STREAM_EXPERT_HOTNESS_DECAY_TOKENS) {
+           g_stream_expert_cache_decay_tokens) {
         ds4_gpu_stream_expert_cache_decay_route_hotness();
-        g_stream_expert_cache_hotness_decay_token +=
-            DS4_METAL_STREAM_EXPERT_HOTNESS_DECAY_TOKENS;
+        g_stream_expert_cache_hotness_decay_token += g_stream_expert_cache_decay_tokens;
     }
 }
 
@@ -15651,8 +15925,60 @@ static void ds4_gpu_stream_expert_cache_clear_entry(
                                                      NULL);
 }
 
+/* The full-layer buffers and scalar decode never run together. Allocate
+ * extra slabs lazily, then release only their entries and pages on the next
+ * sweep. The permanent cache survives even a one-token follow-up. */
+int ds4_gpu_stream_expert_cache_decode_reserve(uint64_t bytes) {
+    const uint32_t base = g_stream_expert_cache_budget_override;
+    if (bytes) {
+        if (g_stream_expert_cache_decode_extra || !base || g_stream_expert_cache_mlock_budget_cap ||
+            !ds4_gpu_stream_expert_slab_enabled()) return 1;
+        const uint64_t slot = g_stream_expert_cache_slab_slot_bytes;
+        const uint64_t expert = g_stream_expert_cache_expert_bytes;
+        if (!slot || !expert || slot < expert || base > (UINT64_MAX - bytes) / expert) return 1;
+        /* Include the allocator's page padding, even for the base slots. */
+        uint64_t total = (base * expert + bytes) / slot;
+        if (total > DS4_METAL_STREAM_EXPERT_CACHE_MAX_ENTRIES)
+            total = DS4_METAL_STREAM_EXPERT_CACHE_MAX_ENTRIES;
+        if (total > base) g_stream_expert_cache_decode_extra = (uint32_t)total - base;
+        return 1;
+    }
+    if (!g_stream_expert_cache_decode_extra) return 1;
+    if (!ds4_gpu_synchronize()) return 0;
+    ds4_gpu_stream_expert_pending_load_clear();
+    for (uint32_t layer = 0; layer < DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER; layer++) {
+        for (uint32_t id = 0; id < DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT; id++) {
+            const ds4_gpu_stream_expert_cache_entry *e = &g_stream_expert_cache[layer][id];
+            /* Also discard any standalone fallback from a failed slab allocation. */
+            if (!e->valid || (e->slab_backed && e->slab_slot < base)) continue;
+            ds4_gpu_stream_expert_cache_clear_entry_internal(layer, id, 1, 0, NULL);
+            if (e->valid) return 0;
+        }
+    }
+    /* Each call to -contents can keep its buffer alive until the enclosing
+     * pool drains. The caller is plain C and may have no pool at all. */
+    @autoreleasepool {
+        for (uint32_t i = base; i < g_stream_expert_cache_slab_total_slots; i++)
+            if (!ds4_gpu_stream_expert_slab_unlock_slot(i)) return 0;
+    }
+    uint32_t keep = 0;
+    for (uint32_t i = 0; i < g_stream_expert_cache_free_slot_count; i++) {
+        const uint32_t slot = g_stream_expert_cache_free_slots[i];
+        if (slot < base) g_stream_expert_cache_free_slots[keep++] = slot;
+    }
+    g_stream_expert_cache_free_slot_count = keep;
+    while (g_stream_expert_cache_slab_total_slots > base) {
+        const uint32_t slab = --g_stream_expert_cache_slab_count;
+        g_stream_expert_cache_slab_total_slots = g_stream_expert_cache_slab_start_slot[slab];
+        g_stream_expert_cache_slabs[slab] = nil;
+    }
+    g_stream_expert_cache_decode_extra = 0;
+    return 1;
+}
+
 static void ds4_gpu_stream_expert_cache_clear_all(int reset_stats) {
     ds4_gpu_stream_expert_pending_load_clear();
+    g_stream_expert_cache_decode_extra = 0;
     g_stream_expert_cache_done_seq = g_stream_expert_cache_cb_seq;
     g_stream_expert_cache_batch_seq = 0;
     g_stream_expert_cache_owned_seq = 0;
@@ -16593,27 +16919,6 @@ static void ds4_gpu_stream_expert_cache_prune_global(
     }
 }
 
-static int ds4_gpu_stream_expert_cache_entry_matches(
-        const ds4_gpu_stream_expert_cache_entry *e,
-        const void *model_map,
-        uint64_t    model_size,
-        uint64_t    gate_abs_offset,
-        uint64_t    up_abs_offset,
-        uint64_t    down_abs_offset,
-        uint64_t    gate_expert_bytes,
-        uint64_t    down_expert_bytes) {
-    return e &&
-           e->valid &&
-           e->model_map == model_map &&
-           e->model_size == model_size &&
-           e->gate_abs_offset == gate_abs_offset &&
-           e->up_abs_offset == up_abs_offset &&
-           e->down_abs_offset == down_abs_offset &&
-           e->gate_expert_bytes == gate_expert_bytes &&
-           e->down_expert_bytes == down_expert_bytes &&
-           e->gate_buffer && e->up_buffer && e->down_buffer;
-}
-
 static ds4_gpu_stream_expert_cache_entry *ds4_gpu_stream_expert_cache_peek(
         const void *model_map,
         uint64_t    model_size,
@@ -17079,10 +17384,9 @@ static int ds4_gpu_stream_expert_pending_load_matches(
 }
 
 void ds4_gpu_dsv41_hint_experts(const ds4_gpu_stream_expert_table *table,
-                                 ds4_gpu_tensor *selected, uint64_t ready, uint32_t count) {
+                                 ds4_gpu_tensor *selected, uint32_t count) {
     enum { MAX_HINTS = 48 }; /* eight rows of six */
-    if (!ds4_gpu_stream_expert_readahead_enabled() || !g_selected_readback_event ||
-        g_selected_readback_event.signaledValue < ready || !table || count > MAX_HINTS ||
+    if (!ds4_gpu_stream_expert_readahead_enabled() || !table || count > MAX_HINTS ||
         table->model_map != g_model_map_ptr || table->model_size != g_model_map_size ||
         table->layer >= DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER ||
         table->n_total_expert > DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT) return;
@@ -17928,7 +18232,7 @@ static int ds4_gpu_glm_stream_selected_prefetch_take(
     return 1;
 }
 
-int ds4_gpu_glm_stream_expert_cache_begin_selected_load_tensor(
+static int ds4_gpu_glm_begin_selected_load(
         const ds4_gpu_stream_expert_table *table,
         const ds4_gpu_tensor              *selected,
         uint32_t                           n_selected) {
@@ -17987,6 +18291,17 @@ int ds4_gpu_glm_stream_expert_cache_begin_selected_load_tensor(
     }
     if (had_batch && ds4_gpu_begin_commands() == 0) ok = 0;
     return ok;
+}
+
+int ds4_gpu_glm_stream_expert_cache_begin_selected_load_tensor(
+        const ds4_gpu_stream_expert_table *table,
+        const ds4_gpu_tensor              *selected,
+        uint32_t                           n_selected) {
+    /* The read tasks own strong references while active. Drop temporary
+     * references to their destinations before returning to the C graph. */
+    @autoreleasepool {
+        return ds4_gpu_glm_begin_selected_load(table, selected, n_selected);
+    }
 }
 
 static void ds4_gpu_stream_expert_cache_clear_layer(uint32_t layer) {
@@ -42721,13 +43036,16 @@ int ds4_gpu_routed_moe_one_tensor(
                 g_parallel_ffn_mode == 2 &&
                 gate_type == DS4_METAL_TENSOR_IQ2_XXS &&
                 down_type == DS4_METAL_TENSOR_Q2_K &&
-                n_tokens == 1 && n_expert == 6 && n_total_expert == 256 &&
-                expert_in_dim == 4096 && expert_mid_dim == 2048 &&
-                out_dim == 4096 && gate_row_bytes == 1056 &&
-                gate_expert_bytes == 2162688 && down_row_bytes == 672 &&
-                down_expert_bytes == 2752512 &&
-                first_expert == 0 && n_bind_expert == n_total_expert &&
-                g_tp_split_rank == 0 && g_tp_split_world == 1 &&
+                n_tokens == 1 && n_expert == 6 &&
+                ((n_total_expert == 256 && expert_in_dim == 4096 && expert_mid_dim == 2048 &&
+                  out_dim == 4096 && gate_row_bytes == 1056 &&
+                  gate_expert_bytes == 2162688 && down_row_bytes == 672 &&
+                  down_expert_bytes == 2752512 && first_expert == 0 &&
+                  n_bind_expert == n_total_expert && g_tp_split_rank == 0 && g_tp_split_world == 1) ||
+                 (n_total_expert == 384 && expert_in_dim == 5120 && expert_mid_dim == 2304 &&
+                  out_dim == 5120 && gate_row_bytes == 1320 && gate_expert_bytes == 3041280 &&
+                  down_row_bytes == 756 && down_expert_bytes == 3870720 && g_tp_split_world == 2 &&
+                  n_bind_expert == 192 && first_expert == g_tp_split_rank * 192u)) &&
                 add_in == NULL && (force_resident || !g_ssd_streaming_mode) &&
                 !write_clamped_moe && fuse_pair_swiglu && direct_down_sum;
             const bool parallel_mxfp4_tp_route =
@@ -50744,7 +51062,7 @@ int ds4_gpu_dsv41_flash_attn_reduce_check(ds4_gpu_tensor *heads, const ds4_gpu_t
                                           int transform, const ds4_gpu_tensor *tab, bool compressed) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
     const uint32_t dv = 512u, nwg = 32u;
-    if (!heads || !tmp || !nrows || nrows > 4096u || (transform && (!tab || nrows != 64u)) ||
+    if (!heads || !tmp || !nrows || nrows > 4096u || (transform && (!tab || (nrows != 32u && nrows != 64u))) ||
         ds4_gpu_tensor_bytes(heads) < (uint64_t)nrows * dv * sizeof(float) ||
         ds4_gpu_tensor_bytes(tmp) < (uint64_t)nrows * (dv * nwg + 2u * nwg) * sizeof(float)) return 0;
     @autoreleasepool {

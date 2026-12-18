@@ -787,8 +787,9 @@ static void *q8_weights(uint32_t rows, uint32_t cols, uint64_t *bytes) {
 /* One RoPE table per decode token. From the same attention partials: the reduce that writes the heads inverse-roped
  * and bf16-rounded, then the plain low (literal and generic), gives the plain reduce and inline-rope low's bits; the
  * indexer query's one-dispatch rope + quantize gives rope then quantize. Raw and compressed, up to the 1M limit. */
-static int check_rope_tab(void) {
-    enum { GROUP = 4096, RANK = 1024, GROUPS = 8, NROWS = 64, DV = 512, NWG = 32, QN = 32 * 128 };
+static int check_rope_tab_groups(unsigned groups) {
+    enum { GROUP = 4096, RANK = 1024, DV = 512, NWG = 32, QN = 32 * 128 };
+    const unsigned GROUPS = groups, NROWS = 8 * groups;
     const uint64_t hb = (uint64_t)NROWS * DV * 4, lb = (uint64_t)GROUPS * RANK * 4;
     const uint64_t tn = (uint64_t)NROWS * (DV * NWG + 2u * NWG);
     uint64_t wb = 0;
@@ -833,7 +834,7 @@ static int check_rope_tab(void) {
         CHECK(!memcmp(ds4_gpu_tensor_contents(low[0]), ds4_gpu_tensor_contents(low[1]), lb));
         CHECK(!memcmp(ds4_gpu_tensor_contents(low[0]), ds4_gpu_tensor_contents(low[2]), lb));
         CHECK(ds4_gpu_test_kernel_runs("kernel_dsv41_flash_attn_vec_reduce_heads") == reduce + 1);
-        CHECK(ds4_gpu_test_kernel_runs("kernel_dsv4_attn_out_low_q8_0_f32_static") == literal + 1);
+        CHECK(ds4_gpu_test_kernel_runs("kernel_dsv4_attn_out_low_q8_0_f32_static") == literal + (groups == 8));
     }
     ds4_gpu_tensor *tensors[] = {tmp, plain, once, q, tab, low[0], low[1], low[2]};
     for (size_t i = 0; i < sizeof(tensors) / sizeof(*tensors); i++) ds4_gpu_tensor_free(tensors[i]);
@@ -841,6 +842,10 @@ static int check_rope_tab(void) {
     fprintf(stderr, "V4.1 RoPE table: transformed heads + plain low == inline rope low; indexer query rope + quantize "
             "in one dispatch == two PASS\n");
     return 1;
+}
+
+static int check_rope_tab(void) {
+    return check_rope_tab_groups(8) && check_rope_tab_groups(4);
 }
 
 /* The V4.1 decode calls that take literal-shape kernels give the generic kernels' bits. */
@@ -1349,12 +1354,70 @@ static int check_embedding(void) {
     return 1;
 }
 
+#ifdef DS4_ROCM_BUILD
+/* Sparse Q8 rows give an independent exact reference, including the last
+ * block, both sides of the Q/KV split and the final BF16 rounding. */
+static int check_rocm_query_kv(void) {
+    enum { K = 5120, NQ = 1280, NK = 512, ROWS = 8, STRIDE = K / 32 * 34 };
+    const size_t bytes = (NQ + NK) * STRIDE;
+    void *model = NULL;
+    CHECK(!posix_memalign(&model, getpagesize(), bytes));
+    memset(model, 0, bytes);
+    for (int i = 0; i < NQ + NK; i++) {
+        const int col = i == NQ + NK - 1 ? K - 1 : i * 139 % K;
+        int8_t *block = (int8_t *)model + i * STRIDE + (col / 32) * 34;
+        block[1] = 0x20; /* F16 scale 1/128 */
+        block[2 + col % 32] = (int8_t)(i % 251 - 125);
+    }
+    CHECK(ds4_gpu_set_model_map(model, bytes));
+    ds4_gpu_tensor *x = upload(NULL, K * ROWS * 4), *q = upload(NULL, NQ * ROWS * 4);
+    ds4_gpu_tensor *kv = upload(NULL, NK * ROWS * 4);
+    CHECK(x && q && kv);
+    float *in = ds4_gpu_tensor_contents(x);
+    /* Each input block is losslessly representable in Q8, so the scalar
+     * formula below also checks the scaling of the shared copy. */
+    for (int i = 0; i < K * ROWS; i++) {
+        const int v = i % 32 ? (i * 43 % 253) - 126 : 127;
+        in[i] = v * (1 + (i / 32 % 4)) / 256.0f;
+    }
+    for (int n = 1; n <= ROWS; n++) {
+        CHECK(ds4_gpu_dsv41_q8_attention_pair_bf16(q, kv, model, bytes, 0, NQ * STRIDE, n, x));
+        CHECK(ds4_gpu_synchronize());
+        const float *a = ds4_gpu_tensor_contents(q), *b = ds4_gpu_tensor_contents(kv);
+        for (int t = 0; t < n; t++) for (int i = 0; i < NQ + NK; i++) {
+            const float got = i < NQ ? a[t * NQ + i] : b[t * NK + i - NQ];
+            const int col = i == NQ + NK - 1 ? K - 1 : i * 139 % K;
+            CHECK(got == bf16(in[t * K + col] * (i % 251 - 125) / 128));
+        }
+    }
+    ds4_gpu_set_quality(true);
+    CHECK(!ds4_gpu_dsv41_q8_attention_pair_bf16(q, kv, model, bytes, 0, NQ * STRIDE, 1, x));
+    ds4_gpu_set_quality(false);
+    CHECK(!ds4_gpu_dsv41_q8_attention_pair_bf16(q, kv, model, bytes - 1, 0, NQ * STRIDE, 1, x));
+    CHECK(!ds4_gpu_dsv41_q8_attention_pair_bf16(q, q, model, bytes, 0, NQ * STRIDE, 1, x));
+    CHECK(!ds4_gpu_dsv41_q8_attention_pair_bf16(q, kv, model, bytes, 0, NQ * STRIDE, 9, x));
+    ds4_gpu_tensor_free(x); ds4_gpu_tensor_free(q); ds4_gpu_tensor_free(kv);
+    ds4_gpu_cleanup(); free(model);
+    fprintf(stderr, "V4.1 ROCm query-A and KV, rows 1-8, exact BF16 reference PASS\n");
+    return ds4_gpu_init();
+}
+#endif
+
 static int check_index_projection(void) {
+#ifdef DS4_ROCM_BUILD
+    if (ds4_gpu_dspark_gfx1151_fast_path()) CHECK(check_rocm_query_kv());
+#endif
     enum { MAX_ROWS = 4096 };
-    const uint32_t widths[] = {1280, 5120, 5120, 512}, outputs[] = {4096, 32, 512, 128};
-    const uint32_t counts[] = {1, 31, 64, 65, 513, 2048, MAX_ROWS};
-    for (uint32_t shape = 0; shape < 4; shape++) {
-        const uint32_t width = widths[shape], output = outputs[shape];
+    const struct { uint32_t width, output, max_rows; } shapes[] = {
+        {1280, 4096, MAX_ROWS}, {5120, 32, MAX_ROWS}, {5120, 512, MAX_ROWS}, {512, 128, MAX_ROWS},
+#ifdef DS4_ROCM_BUILD
+        {6144, 25600, 6},
+#endif
+    };
+    const uint32_t counts[] = {1, 2, 3, 4, 5, 6, 31, 32, 33, 64, 65, 513, 2048, MAX_ROWS};
+    for (uint32_t shape = 0; shape < sizeof(shapes) / sizeof(*shapes); shape++) {
+        const uint32_t width = shapes[shape].width, output = shapes[shape].output;
+        const uint32_t max_rows = shapes[shape].max_rows;
         const size_t weight_bytes = (size_t)width * output * sizeof(uint16_t);
         void *model = NULL;
         CHECK(posix_memalign(&model, getpagesize(), weight_bytes) == 0);
@@ -1365,15 +1428,17 @@ static int check_index_projection(void) {
                                     (value < 0 ? 0x8000u : 0));
         }
         CHECK(ds4_gpu_set_model_map(model, weight_bytes));
-        ds4_gpu_tensor *in = upload(NULL, (size_t)MAX_ROWS * width * sizeof(float));
-        ds4_gpu_tensor *out = upload(NULL, ((size_t)MAX_ROWS * output + 1) * sizeof(float));
-        ds4_gpu_tensor *ref = upload(NULL, (size_t)MAX_ROWS * output * sizeof(float));
+        ds4_gpu_tensor *in = upload(NULL, (size_t)max_rows * width * sizeof(float));
+        ds4_gpu_tensor *out = upload(NULL, ((size_t)max_rows * output + 1) * sizeof(float));
+        ds4_gpu_tensor *ref = upload(NULL, (size_t)max_rows * output * sizeof(float));
         CHECK(in && out && ref);
         float *x = ds4_gpu_tensor_contents(in), *y = ds4_gpu_tensor_contents(out);
         const float *expected = ds4_gpu_tensor_contents(ref);
-        for (size_t i = 0; i < (size_t)MAX_ROWS * width; i++) x[i] = bf16(random_value());
+        for (size_t i = 0; i < (size_t)max_rows * width; i++) x[i] = bf16(random_value());
+        if (width == 6144) { x[13] = 70000.0f; x[88] = 1.0001f; }
         for (size_t ci = 0; ci < sizeof(counts) / sizeof(*counts); ci++) {
             const uint32_t rows = counts[ci];
+            if (rows > max_rows) break;
             y[(size_t)rows * output] = 12345;
             CHECK(ds4_gpu_begin_commands());
             for (uint32_t t = 0; t < rows; t++) {
@@ -1412,7 +1477,10 @@ static int check_index_projection(void) {
             }
         }
         CHECK(!ds4_gpu_dsv41_projection_rows(out, model, weight_bytes - 1, 0, width, output, 1, in));
-        CHECK(!ds4_gpu_dsv41_projection_rows(out, model, weight_bytes, 0, width, output, MAX_ROWS + 1, in));
+#ifdef DS4_ROCM_BUILD
+        CHECK(!ds4_gpu_dsv41_projection_rows(out, model, weight_bytes - 1, 0, width, output, max_rows, in));
+#endif
+        CHECK(!ds4_gpu_dsv41_projection_rows(out, model, weight_bytes, 0, width, output, max_rows + 1, in));
         ds4_gpu_tensor_free(ref); ds4_gpu_tensor_free(out); ds4_gpu_tensor_free(in);
         ds4_gpu_cleanup(); free(model);
         CHECK(ds4_gpu_init());
@@ -1567,7 +1635,7 @@ static int check_topk_select(void) {
 
 static int check_causal_topk(void) {
     const uint32_t frontiers[] = {513, 514, 1023, 1024, 1025, 1535, 2047, 2048, 4095, 4096, 8191, 8192,
-                                  16383, 32767, 65535};
+                                  8193, 16383, 32767, 32769, 64000, 65535};
     const uint32_t counts[] = {1, 2, 31, 32, 33, 127, 128, 129};
     for (uint32_t ratio = 1; ratio <= 2; ratio++) {
     for (size_t fi = 0; fi < sizeof(frontiers) / sizeof(*frontiers); fi++) {
@@ -2096,7 +2164,54 @@ static int check_e4m3_copies(void) {
     return 1;
 }
 #else
+#ifdef DS4_ROCM_BUILD
+/* Sparse power-of-two inputs give exact scores, including values too large
+ * for half. Exercise the head tiling, a partial group and both causal masks. */
+static int check_index_score_wide(void) {
+    enum { W = 65536, N = 32, D = 128, H = 32 };
+    ds4_gpu_tensor *q = upload(NULL, N * H * D * 4), *k = upload(NULL, W * D * 4);
+    ds4_gpu_tensor *w = upload(NULL, N * H * 4), *s = upload(NULL, (N * W + 1) * 4);
+    CHECK(q && k && w && s);
+    float *query = ds4_gpu_tensor_contents(q), *keys = ds4_gpu_tensor_contents(k);
+    float *weights = ds4_gpu_tensor_contents(w), *scores = ds4_gpu_tensor_contents(s);
+    CHECK(query && keys && weights && scores);
+    memset(query, 0, N * H * D * 4);
+    for (unsigned t = 0; t < N; t++) {
+        for (unsigned h = 0; h < H; h++) {
+            query[(t * H + h) * D + h] = (t + 1) * 131072.0f;
+            weights[t * H + h] = h + 1;
+        }
+    }
+    for (unsigned i = 0; i < W * D; i++) keys[i] = (int)(i % 7) - 3;
+    const unsigned widths[] = {16384, 33791, W};
+    for (unsigned ratio = 1; ratio <= 2; ratio++) {
+        for (unsigned j = 0; j < 3; j++) {
+            const unsigned width = widths[j], rows = 32 - (j & 1), start = width * ratio - rows;
+            scores[width * rows] = 1234;
+            CHECK(ds4_gpu_dsv41_indexer_scores_batch(s, q, w, k, width, rows, start, ratio));
+            CHECK(ds4_gpu_synchronize() && scores[width * rows] == 1234);
+            for (unsigned t = 0; t < rows; t++) {
+                for (unsigned i = 0; i < width; i++) {
+                    const float got = scores[t * width + i];
+                    if (i >= (start + t + 1) / ratio) { CHECK(got == -INFINITY); continue; }
+                    int sum = 0;
+                    for (int h = 0; h < H; h++) {
+                        const int key = (int)((i * D + h) % 7) - 3;
+                        if (key > 0) sum += key * (h + 1);
+                    }
+                    CHECK(got == sum * (t + 1) * 2048.0f);
+                }
+            }
+        }
+    }
+    ds4_gpu_tensor_free(q); ds4_gpu_tensor_free(k);
+    ds4_gpu_tensor_free(w); ds4_gpu_tensor_free(s);
+    puts("V4.1 ROCm wide scores, causal masks and output bounds: PASS");
+    return 1;
+}
+#else
 static int check_index_score_wide(void) { return 1; }
+#endif
 static int check_index_candidates(void) { return 1; }
 static int check_index_score_bf16(void) { return 1; }
 static int check_e4m3_copies(void) { return 1; }
@@ -2148,6 +2263,30 @@ static int check_compact_carry(void) {
     return 1;
 }
 
+#ifdef DS4_ROCM_BUILD
+static int compare_key_id(const void *a, const void *b) {
+    return *(const int32_t *)a - *(const int32_t *)b;
+}
+
+/* The ROCm WMMA kernel rounds only the numerator's softmax weights to
+ * half, before multiplying by V. Its running maximum starts at the sink
+ * and advances in tiles of 80 keys. Compute the rounded numerator in
+ * double, rescaling each tile to the final maximum for comparison. */
+static double attention_half_numerator(const double *logits, const double *values,
+                                       unsigned count, double maximum) {
+    double local = logits[count - 1], num = 0;
+    for (unsigned first = 0; first < count - 1; first += 80) {
+        const unsigned end = first + 80 < count - 1 ? first + 80 : count - 1;
+        for (unsigned j = first; j < end; j++) local = fmax(local, logits[j]);
+        double tile = 0;
+        for (unsigned j = first; j < end; j++)
+            tile += (double)(_Float16)exp(logits[j] - local) * values[j];
+        num += tile * exp(local - maximum);
+    }
+    return num;
+}
+#endif
+
 /* Exercise the full-head and compact TP layouts with the same causal keys.
  * Selected rows are shuffled; include masked future rows at odd frontiers. */
 static int check_tp_attention(void) {
@@ -2184,6 +2323,12 @@ static int check_tp_attention(void) {
         ds4_gpu_tensor *out = upload(NULL, nq * 4), *qp = upload(NULL, nq * 2);
         ds4_gpu_tensor *op = upload(NULL, nq * 2);
         CHECK(qt && rt && ct && it && out && qp && op);
+#ifdef DS4_ROCM_BUILD
+        /* The GPU receives shuffled IDs and sorts them before tiling.
+         * Sort only the independent CPU copy in the same key order. */
+        if (n > 1) for (uint32_t t = 0; t < n; t++)
+            qsort(ids + t * K, K, sizeof(*ids), compare_key_id);
+#endif
         CHECK(ds4_gpu_attention_indexed_mixed_batch_heads_tensor(out, sinks, getpagesize(),
             0, qt, rt, ct, 0, it, n, start, nr, nr, 0, C, K, 128, ratio, H, D));
         CHECK(ds4_gpu_tensor_read(out, 0, actual, nq * 4));
@@ -2252,7 +2397,14 @@ static int check_tp_attention(void) {
                     }
                     const double err = fabs(got[col] - num / den);
                     max_oracle = fmax(max_oracle, err);
-                    CHECK(err < 3e-5 * (1 + fabs(num / den)));
+                    bool matches = err < 3e-5 * (1 + fabs(num / den));
+#ifdef DS4_ROCM_BUILD
+                    if (!matches && n > 1) {
+                        const double rounded = attention_half_numerator(logits, values, count, max) / den;
+                        matches = fabs(got[col] - rounded) < 1e-6;
+                    }
+#endif
+                    CHECK(matches);
                 }
             }
         }
@@ -2268,7 +2420,243 @@ static int check_tp_attention(void) {
     return 1;
 }
 
+#ifdef __APPLE__
+/* Only the static page is mapped. The nine matrices must come from the
+ * file, even when layer two reuses the storage that held layer zero. */
+static int check_stream_layers(void) {
+    const size_t page = (size_t)getpagesize(), bytes = (1u << 20) + page;
+    const size_t size = page + 9 * bytes;
+    void *map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    FILE *f = tmpfile();
+    CHECK(f && map != MAP_FAILED && ftruncate(fileno(f), (off_t)size) == 0);
+    ds4_gpu_stream_expert_table table[3];
+    enum { WIDTH = 64 };
+    float row[WIDTH], result[WIDTH];
+    for (unsigned i = 0; i < 3; i++) {
+        const uint64_t base = page + 3 * i * bytes;
+        table[i] = (ds4_gpu_stream_expert_table){
+            .model_map = map, .model_size = size, .layer = i, .n_total_expert = 2,
+            .gate_offset = base, .up_offset = base + bytes, .down_offset = base + 2 * bytes,
+            .gate_expert_bytes = bytes / 2, .down_expert_bytes = bytes / 2,
+        };
+        for (unsigned j = 0; j < 3; j++) {
+            const float value = 3 * i + j + 1;
+            const off_t off = (off_t)(base + (j + 1) * bytes - sizeof(value));
+            CHECK(pwrite(fileno(f), &value, sizeof(value), off) == sizeof(value));
+        }
+    }
+    for (unsigned j = 0; j < WIDTH; j++) row[j] = 1;
+    ds4_gpu_tensor *x = upload(row, sizeof(row)), *out = upload(NULL, sizeof(result));
+    ds4_gpu_set_ssd_streaming(true);
+    CHECK(x && out && ds4_gpu_set_model_map_range(map, size, 0, page, page));
+    CHECK(!ds4_gpu_stream_layers_open(table, fileno(f), 6 * bytes - 1, 2, 0));
+    ds4_gpu_stream_layers *s;
+    for (unsigned predict = 0; predict <= 1; predict++) {
+        s = ds4_gpu_stream_layers_open(table, fileno(f), 6 * bytes, 2, predict);
+        CHECK(s);
+        for (unsigned i = 0; i < 3; i++) {
+            CHECK(ds4_gpu_stream_layers_advance(s, i, i < 2 ? &table[i + 1] : NULL));
+            /* Miss the second expert completely on layer one, predict it
+             * correctly on layer two. Both rows always need that expert. */
+            const int32_t ids[] = {1, 1}, forecast[] = {i != 0, i != 0};
+            if (predict) CHECK(ds4_gpu_stream_layers_select(s, i, ids, forecast, 2, 1));
+            for (unsigned j = 0; j < 3; j++) {
+                const uint64_t off = table[i].gate_offset + (j + 1) * bytes - WIDTH * sizeof(row);
+                CHECK(ds4_gpu_matmul_f32_tensor(out, map, size, off, WIDTH, WIDTH, x, 1));
+                CHECK(ds4_gpu_tensor_read(out, 0, result, sizeof(result)));
+                CHECK(result[WIDTH - 1] == (float)(3 * i + j + 1));
+            }
+        }
+        ds4_gpu_stream_layers_close(s);
+    }
+    /* A cancelled sweep must join outstanding reads before freeing storage. */
+    s = ds4_gpu_stream_layers_open(table, fileno(f), 6 * bytes, 2, 0);
+    CHECK(s);
+    ds4_gpu_stream_layers_close(s);
+    /* A failed demand read must never expose an uninitialized expert. */
+    CHECK(ftruncate(fileno(f), page + 3 * bytes - 1) == 0);
+    s = ds4_gpu_stream_layers_open(table, fileno(f), 6 * bytes, 2, 1);
+    CHECK(s && ds4_gpu_stream_layers_advance(s, 0, NULL));
+    const int32_t invalid = 2, missing = 1;
+    CHECK(!ds4_gpu_stream_layers_select(s, 0, &invalid, NULL, 1, 1));
+    CHECK(!ds4_gpu_stream_layers_select(s, 0, &missing, NULL, 1, 1));
+    ds4_gpu_stream_layers_close(s);
+    ds4_gpu_set_ssd_streaming(false);
+    ds4_gpu_tensor_free(x);
+    ds4_gpu_tensor_free(out);
+    fclose(f);
+    munmap(map, size);
+    puts("V4.1 Metal SSD layer reads, slot reuse and cancellation: PASS");
+    return 1;
+}
+#elif defined(DS4_ROCM_BUILD)
+/* Exercise real Flash strides without a model file. Grid zero has eight
+ * copies of 8. With zero signs and subscales the decoded weight is exactly
+ * the block's FP16 scale. One nonzero activation per block makes the
+ * reference independent of the GPU input quantizer. */
+static int check_iq2_gate_up(void) {
+    if (!ds4_gpu_dspark_gfx1151_fast_path()) return 1;
+    enum { ROWS = 131, USED = 6, D = 5120, F = 2304, PAIRS = ROWS * USED };
+    const size_t expert = F * 1320, plane = 384 * expert, down = D * 756;
+    const size_t size = 2 * plane + 384 * down;
+    FILE *f = tmpfile();
+    CHECK(f && ftruncate(fileno(f), size) == 0);
+    uint8_t *map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fileno(f), 0);
+    CHECK(map != MAP_FAILED);
+    const int ids[] = {0, 3, 257, 383, 6, 9, 311, 377};
+    for (unsigned i = 0; i < sizeof(ids) / sizeof(*ids); i++) {
+        for (int p = 0; p < 2; p++) {
+            for (int j = 0; j < F; j++) {
+                const int code = ids[i] * 17 + j + p * 151;
+                uint16_t scale = 0x3c00 + (code % 16) * 64;
+                memcpy(map + p * plane + ids[i] * expert + j * 1320 + (code % 20) * 66, &scale, 2);
+            }
+        }
+    }
+    CHECK(msync(map, 2 * plane, MS_SYNC) == 0);
+    ds4_gpu_set_ssd_streaming(true);
+    CHECK(ds4_gpu_set_model_map(map, size) && ds4_gpu_set_model_fd_for_map(fileno(f), map));
+    const ds4_gpu_stream_expert_table t = {map, size, 0, 384, 0, plane, 2 * plane, expert, down};
+    CHECK(ds4_gpu_stream_expert_cache_advance_layer(&t, NULL));
+
+    float *in = calloc(ROWS * D, sizeof(float));
+    _Float16 *mid = malloc(PAIRS * F * sizeof(*mid));
+    int32_t sel[PAIRS];
+    float weight[PAIRS];
+    CHECK(in && mid);
+    for (int r = 0; r < ROWS; r++) {
+        for (int b = 0; b < 20; b++)
+            in[r * D + b * 256 + (r + 17 * b) % 256] = ((r + b * 3) % 31 - 15) / 16.0f;
+        /* Four experts have two full tiles and a tail. The others have
+         * 65 or 66 assignments, spread across nonconsecutive rows. */
+        for (int j = 0; j < USED; j++) {
+            sel[r * USED + j] = ids[j < 4 ? j : j + 2 * (r % 2)];
+            weight[r * USED + j] = (j + 1) / 32.0f;
+        }
+    }
+    ds4_gpu_tensor *v[] = {upload(in, ROWS * D * 4), upload(sel, sizeof(sel)), upload(weight, sizeof(weight)),
+        upload(NULL, ROWS * D * 4), upload(NULL, PAIRS * F * 4), upload(NULL, PAIRS * F * 4),
+        upload(NULL, PAIRS * F * 4), upload(NULL, PAIRS * D * 4)};
+    for (unsigned i = 0; i < sizeof(v) / sizeof(*v); i++) CHECK(v[i]);
+    bool half = false;
+    CHECK(ds4_gpu_routed_moe_batch_tensor(v[3], v[4], v[5], v[6], v[7], map, size,
+          0, plane, 2 * plane, 16, 10, expert, 1320, down, 756, D, F, D, v[1], v[2],
+          384, USED, 1.5f, v[0], 0, ROWS, &half, true));
+    /* Every expert in this pattern is hot. Its half-precision mid
+     * occupies the gate scratch until the down projection is done. */
+    CHECK(!half && ds4_gpu_tensor_read(v[4], 0, mid, PAIRS * F * sizeof(*mid)));
+    for (int i = 0; i < PAIRS; i++) {
+        const int r = i / USED;
+        for (int j = 0; j < F; j++) {
+            double dot[2];
+            for (int p = 0; p < 2; p++) {
+                const int code = sel[i] * 17 + j + p * 151, b = code % 20;
+                dot[p] = (1 + (code % 16) / 16.0) * (((r + b * 3) % 31 - 15) / 16.0);
+            }
+            const double gate = fmin(1.5, dot[0]), up = fmin(1.5, fmax(-1.5, dot[1]));
+            const double ref = gate / (1.0 + exp(-gate)) * up * weight[i];
+            CHECK(fabs((double)mid[i * F + j] - ref) < 0.00013);
+        }
+    }
+    for (unsigned i = 0; i < sizeof(v) / sizeof(*v); i++) ds4_gpu_tensor_free(v[i]);
+    free(mid);
+    free(in);
+    CHECK(ds4_gpu_stream_expert_cache_release_layer_cache());
+    ds4_gpu_set_ssd_streaming(false);
+    munmap(map, size);
+    fclose(f);
+    puts("V4.1 ROCm SSD IQ2 gate/up and weighted SwiGLU: PASS");
+    return 1;
+}
+
+static int check_stream_layers(void) {
+    enum { EXPERTS = 384, STRIDE = 4096, PLANE = EXPERTS * STRIDE };
+    const size_t size = 12 * PLANE;
+    FILE *f = tmpfile();
+    CHECK(f && ftruncate(fileno(f), size) == 0);
+    void *map = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fileno(f), 0);
+    CHECK(map != MAP_FAILED);
+    ds4_gpu_set_ssd_streaming(true);
+    ds4_gpu_set_streaming_expert_cache_budget(192);
+    CHECK(ds4_gpu_set_model_map(map, size) && ds4_gpu_set_model_fd_for_map(fileno(f), map));
+    ds4_gpu_stream_expert_table t[4];
+    for (unsigned i = 0; i < 4; i++) {
+        const size_t off = 3 * i * PLANE;
+        t[i] = (ds4_gpu_stream_expert_table){
+            .model_map = map, .model_size = size, .layer = i, .n_total_expert = EXPERTS,
+            .gate_offset = off, .up_offset = off + PLANE, .down_offset = off + 2 * PLANE,
+            .gate_expert_bytes = STRIDE, .down_expert_bytes = STRIDE,
+        };
+    }
+    CHECK(!ds4_gpu_stream_expert_cache_advance_layer(t, t + 2));
+    CHECK(ds4_gpu_stream_expert_cache_advance_layer(t, t + 1));
+    CHECK(!ds4_gpu_stream_expert_cache_advance_layer(t, NULL));
+    /* Cancel with the second slot in flight, then reuse both slots. */
+    CHECK(ds4_gpu_stream_expert_cache_release_layer_cache());
+    CHECK(ds4_gpu_stream_expert_cache_advance_layer(t, t + 1));
+    const int32_t ids[] = {7, 5, 7, EXPERTS - 1};
+    CHECK(ds4_gpu_stream_expert_cache_seed_experts(t, ids, NULL, 4));
+    CHECK(ds4_gpu_stream_expert_cache_current_count() == 3);
+    CHECK(ds4_gpu_stream_expert_cache_advance_layer(t + 1, t + 2));
+    CHECK(ds4_gpu_stream_expert_cache_advance_layer(t + 2, NULL));
+    CHECK(ds4_gpu_stream_expert_cache_release_layer_cache());
+    /* Truncate the part holding a cached expert. Only a cache hit
+     * can now assemble this layer. A neighboring miss must still fail. */
+    CHECK(ftruncate(fileno(f), 3 * PLANE - STRIDE) == 0);
+    CHECK(ds4_gpu_stream_expert_cache_advance_layer(t, NULL));
+    CHECK(ds4_gpu_stream_expert_cache_current_count() == 3);
+    CHECK(ftruncate(fileno(f), 3 * PLANE - 2 * STRIDE) == 0);
+    CHECK(!ds4_gpu_stream_expert_cache_advance_layer(t, NULL));
+    CHECK(ds4_gpu_stream_expert_cache_release_layer_cache());
+    /* An async short read must fail at the point of consumption. */
+    CHECK(ftruncate(fileno(f), 9 * PLANE - 1) == 0);
+    CHECK(ds4_gpu_stream_expert_cache_advance_layer(t + 1, t + 2));
+    CHECK(!ds4_gpu_stream_expert_cache_advance_layer(t + 2, NULL));
+    CHECK(ds4_gpu_stream_expert_cache_release_layer_cache());
+    /* Just three slots. Layer 2's last expert is oldest, but its file
+     * bytes vanish before the sweep. No old entries are available in
+     * layers 0 and 1, so a layer 3 entry must make way first. */
+    ds4_gpu_stream_expert_cache_release_resident();
+    ds4_gpu_set_streaming_expert_cache_budget(3);
+    CHECK(ftruncate(fileno(f), size) == 0);
+    CHECK(ds4_gpu_stream_expert_cache_seed_experts(t + 2, ids + 3, NULL, 1));
+    CHECK(ds4_gpu_stream_expert_cache_seed_experts(t + 3, ids, NULL, 2));
+    CHECK(ds4_gpu_stream_expert_cache_current_count() == 3);
+    CHECK(ftruncate(fileno(f), 9 * PLANE - STRIDE) == 0);
+    CHECK(ds4_gpu_stream_expert_cache_advance_layer(t, t + 1));
+    CHECK(ds4_gpu_stream_expert_cache_seed_experts(t, ids + 3, NULL, 1));
+    CHECK(ds4_gpu_stream_expert_cache_advance_layer(t + 1, t + 2));
+    /* Under pressure, keep the fresh layer 0 seed ahead of the old
+     * layer 3 entry. The final sweep needs this seed to succeed. */
+    CHECK(ds4_gpu_stream_expert_cache_seed_experts(t + 1, ids, NULL, 2));
+    CHECK(ds4_gpu_stream_expert_cache_advance_layer(t + 2, NULL));
+    CHECK(ds4_gpu_stream_expert_cache_release_layer_cache());
+    CHECK(ftruncate(fileno(f), 3 * PLANE - STRIDE) == 0);
+    CHECK(ds4_gpu_stream_expert_cache_advance_layer(t, NULL));
+    CHECK(ds4_gpu_stream_expert_cache_release_layer_cache());
+    ds4_gpu_set_ssd_streaming(false);
+    munmap(map, size);
+    fclose(f);
+    puts("V4.1 ROCm SSD layer reads, slot reuse and cancellation: PASS");
+    return 1;
+}
+#endif
+
 int main(int argc, char **argv) {
+#ifdef DS4_ROCM_BUILD
+    if (argc == 2 && !strcmp(argv[1], "--iq2-gate-up")) {
+        const int ok = ds4_gpu_init() && check_iq2_gate_up();
+        ds4_gpu_cleanup();
+        return ok ? 0 : 1;
+    }
+#endif
+#if defined(__APPLE__) || defined(DS4_ROCM_BUILD)
+    if (argc == 2 && !strcmp(argv[1], "--stream-layers")) {
+        const int ok = ds4_gpu_init() && check_stream_layers();
+        ds4_gpu_cleanup();
+        return ok ? 0 : 1;
+    }
+#endif
     if (argc == 2 && !strcmp(argv[1], "--embedding")) {
         const int ok = ds4_gpu_init() && check_embedding();
         ds4_gpu_cleanup();
@@ -2401,6 +2789,9 @@ int main(int argc, char **argv) {
     ok = ok && check_split_collapse();
     ok = ok && check_index_score_bf16();
     ok = ok && check_decode_topk();
+#if defined(__APPLE__) || defined(DS4_ROCM_BUILD)
+    ok = ok && check_stream_layers();
+#endif
     ds4_gpu_cleanup();
     return ok ? 0 : 1;
 }

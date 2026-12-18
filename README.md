@@ -262,14 +262,20 @@ The normal sampling defaults are temperature 1, top-p 1, and min-p 0.05;
 For DeepSeek V4, `--power N` trades throughput for lower sustained GPU load.
 The default is 100. V4.1 and GLM currently require `--power 100`.
 
-DeepSeek V4 Flash and GLM 5.3 Flash also support directional steering. Load a
-vector with `--dir-steering-file FILE`; `/steer F` adjusts its scale for
-subsequent tokens in a local CLI or agent session, without rebuilding the
-existing KV cache. See [steering documentation](dir-steering/README.md).
+You can steer DeepSeek V4 Flash, V4.1 Flash, GLM 5.3 Flash and Qwen3.8
+Flash Next with `--dir-steering-file FILE`. In the CLI and the local agent,
+`/steer F` changes the strength for subsequent tokens without rebuilding
+the KV cache. The CLI can also ease off automatically. For instance,
+`--dir-steering-fade 32` brings FFN steering down to zero over the first
+32 tokens of each reply. The [steering guide](dir-steering/README.md)
+includes a [V4.1 Flash 1214 vector and examples](dir-steering/README.md#deepseek-v41-flash)
+for direct replies and thinking mode.
 
 `--prefix-file FILE` preloads complete `USER:` / `ASSISTANT:` pairs before
 the live conversation. A turn marker must start a line, roles must alternate,
-and the last turn must be `ASSISTANT:`.
+and the last turn must be `ASSISTANT:`. To supply just the first few words
+of each reply, try `./ds4 --nothink --inject "Once upon a time" -p "Tell me a story."`
+With thinking enabled, `--inject` starts the reasoning.
 
 ### Perplexity
 

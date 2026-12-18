@@ -247,16 +247,25 @@ extern "C" int ds4_gpu_stream_expert_cache_prepare_selected_batch(
 
 extern "C" int ds4_gpu_stream_expert_cache_load_layer(
         const ds4_gpu_stream_expert_table *table) {
-    if (!table) return 0;
-    return cuda_stream_layer_expert_cache_load(table->model_map,
-                                               table->model_size,
-                                               table->layer,
-                                               table->n_total_expert,
-                                               table->gate_offset,
-                                               table->up_offset,
-                                               table->down_offset,
-                                               table->gate_expert_bytes,
-                                               table->down_expert_bytes);
+    return cuda_stream_layer_start(table, false) && cuda_stream_layer_finish();
+}
+
+extern "C" int ds4_gpu_stream_expert_cache_advance_layer(
+        const ds4_gpu_stream_expert_table *t, const ds4_gpu_stream_expert_table *next) {
+    if (!t || (next && (next->layer != t->layer + 1u || next->model_map != t->model_map ||
+                        next->model_size != t->model_size))) return 0;
+    if (g_stream_layer_pending.slot && g_stream_layer_pending.slot->layer != t->layer) return 0;
+    if (!g_stream_layer_pending.slot) {
+        if (!cuda_stream_layer_start(t, true)) return 0;
+        g_stream_sweep_clock = g_stream_resident_clock;
+    }
+    if (!cuda_stream_layer_finish()) return 0;
+    const char *gate, *up, *down;
+    if (!cuda_stream_layer_expert_cache_apply(t->model_map, t->layer, t->n_total_expert,
+            t->gate_offset, t->up_offset, t->down_offset, t->gate_expert_bytes,
+            t->down_expert_bytes, &gate, &up, &down)) return 0;
+    if (!next) g_stream_sweep_clock = 0;
+    return !next || cuda_stream_layer_start(next, true);
 }
 
 extern "C" int ds4_gpu_stream_expert_cache_seed_from_layer_selected(
@@ -286,8 +295,7 @@ extern "C" int ds4_gpu_stream_expert_cache_finish_pending_batch(void) {
 }
 
 extern "C" int ds4_gpu_stream_expert_cache_release_layer_cache(void) {
-    cuda_stream_layer_expert_cache_release();
-    return 1;
+    return cuda_stream_layer_expert_cache_release();
 }
 
 extern "C" int ds4_gpu_stream_expert_cache_seed_experts(

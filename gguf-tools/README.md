@@ -252,6 +252,24 @@ Pass `--quant q4` to the audit as well when checking a Q4 file.
 The audit checks the complete layout, all non-expert tensors, sampled experts
 and native Engram rows. It does not replace [inference quality tests](quality-testing/deepseek-v4.1-flash-20260910/README.md).
 
+### Convert V4.1 vision
+
+Use the same snapshot and `--source-revision` as the language GGUF. The
+encoder has the same shapes in each release, so the converter cannot tell
+which one you have from the tensor inventory. For 1214, run
+
+```sh
+python3 gguf-tools/deepseek41_vision.py \
+  --hf models/DeepSeek-V4.1-Flash-1214 \
+  --source-revision 8108c1f477ea07125394e8be834696f6f9b13cfe \
+  --out gguf/DeepSeek-V4.1-Flash-1214-Vision.gguf
+```
+
+Replace `--out FILE` with `--validate FILE --verify-payload` to compare all
+266 BF16 tensors byte for byte with the source. For 1017 the revision is
+`1bae0e1088993b9b82de08f59de5be5a34e42170`. For the original release use
+`df42c109f1defefcbfcedbe7d905718a12266e40`. See the [matching filenames](../docs/MODELS.md#deepseek-v41-flash).
+
 ### Convert V4.1 DSpark
 
 The V4.1 support converter needs NumPy, the official config and tensor index,

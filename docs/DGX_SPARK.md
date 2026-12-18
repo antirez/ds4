@@ -25,7 +25,7 @@ Q2 needs SSD streaming on one 128 GB Spark:
 
 ```sh
 ./download_model.sh ds41f-q2
-./ds4 --cuda -m gguf/DeepSeek-V4.1-Flash-Q2.gguf \
+./ds4 --cuda -m gguf/DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf \
   --ssd-streaming --ctx 32768
 ```
 
@@ -36,9 +36,11 @@ other programs and the context. Use the same options with `ds4-agent` or
 
 Two Sparks can instead keep half the experts each, using
 [network tensor parallelism](DISTRIBUTED.md#tensor-parallelism-between-two-sparks).
-Both need the complete GGUF on their local SSD. Single-host V4.1
-[DSpark](SPECULATIVE_DECODING.md#deepseek-v41-flash-dspark) also works with SSD
-streaming; TP speculation and CUDA vision are not supported for V4.1.
+Both need the complete GGUF on their local SSD. V4.1
+[DSpark](SPECULATIVE_DECODING.md#deepseek-v41-flash-dspark) works with SSD
+streaming on one Spark or with tensor parallelism on two. Start with ordinary
+decoding, which was faster in our [1214 test](DISTRIBUTED.md#deepseek-v41-flash-1214).
+V4.1 vision needs Metal.
 The [model guide](MODELS.md#deepseek-v41-flash) covers
 thinking levels and the separate Metal configurations.
 

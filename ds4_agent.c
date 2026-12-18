@@ -729,7 +729,8 @@ static agent_config parse_options(int argc, char **argv) {
         },
         .gen = {
             .system = "You are a helpful coding assistant running inside ds4-agent.",
-            .n_predict = 50000,
+            /* A single reply can span several context compactions. */
+            .n_predict = 1000000,
             .ctx_size = 100000,
             .sampling.temperature = DS4_DEFAULT_TEMPERATURE,
             .sampling.top_p = DS4_DEFAULT_TOP_P,
@@ -3687,13 +3688,17 @@ static void renderer_process(agent_token_renderer *r, const char *text, size_t l
     free(buf);
 }
 
-static void renderer_finish(agent_token_renderer *r) {
+static void renderer_flush(agent_token_renderer *r) {
     if (r->format_thinking) {
         renderer_process(r, NULL, 0, true);
     }
     renderer_markdown_finish(r);
     renderer_flush_utf8(r);
     renderer_reset_color(r);
+}
+
+static void renderer_finish(agent_token_renderer *r) {
+    renderer_flush(r);
     if (r->wrote_visible_output) {
         if (!r->last_output_newline) renderer_write(r, "\n", 1);
         renderer_write(r, "\n", 1);
@@ -10129,7 +10134,11 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
         return true;
     }
 
-    agent_publishf(w,
+    /* The model may be in the middle of a word. Keep the private summary
+     * and progress display out of redirected assistant output. */
+    const bool interactive = !w->cfg->non_interactive;
+    if (!interactive) fprintf(stderr, "ds4-agent: compacting context\n");
+    if (interactive) agent_publishf(w,
         "\n\x1b[1;95mCOMPACTING\x1b[0m %s: summarizing durable task state\n\x1b[38;5;245m",
         reason && reason[0] ? reason : "context");
 
@@ -10149,7 +10158,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
         snprintf(err, err_len, "context too small to summarize this conversation; use a larger --ctx");
         ds4_tokens_free(&summary_suffix);
         ds4_tokens_free(&sys);
-        agent_publish(w, "\x1b[0m\n", 5);
+        if (interactive) agent_publish(w, "\x1b[0m\n", 5);
         return false;
     }
     /* A full restored session may have no summary room. Summarize a bounded
@@ -10184,7 +10193,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
         snprintf(err, err_len, "not enough context left to request compaction summary");
         ds4_tokens_free(&prompt);
         ds4_tokens_free(&sys);
-        agent_publish(w, "\x1b[0m\n", 5);
+        if (interactive) agent_publish(w, "\x1b[0m\n", 5);
         return false;
     }
     int summary_max = summary_room < summary_budget ? summary_room : summary_budget;
@@ -10210,7 +10219,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
             w, "Compaction interrupted; keeping the previous conversation state.");
         ds4_tokens_free(&prompt);
         ds4_tokens_free(&sys);
-        agent_publish(w, "\x1b[0m\n", 5);
+        if (interactive) agent_publish(w, "\x1b[0m\n", 5);
         worker_clear_interrupt(w);
         return false;
     }
@@ -10218,7 +10227,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
         ds4_session_invalidate(w->session);
         ds4_tokens_free(&prompt);
         ds4_tokens_free(&sys);
-        agent_publish(w, "\x1b[0m\n", 5);
+        if (interactive) agent_publish(w, "\x1b[0m\n", 5);
         return false;
     }
 
@@ -10237,7 +10246,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
             ds4_tokens_free(&prompt);
             ds4_tokens_free(&sys);
             free(summary.ptr);
-            agent_publish(w, "\x1b[0m\n", 5);
+            if (interactive) agent_publish(w, "\x1b[0m\n", 5);
             agent_publish_system_status(
                 w, "Compaction interrupted; keeping the previous conversation state.");
             worker_clear_interrupt(w);
@@ -10260,14 +10269,14 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
             ds4_tokens_free(&prompt);
             ds4_tokens_free(&sys);
             free(summary.ptr);
-            agent_publish(w, "\x1b[0m\n", 5);
+            if (interactive) agent_publish(w, "\x1b[0m\n", 5);
             return false;
         }
 
         size_t text_len = 0;
         char *text = ds4_token_text(w->engine, token, &text_len);
         agent_buf_append(&summary, text, text_len);
-        agent_publish(w, text, text_len);
+        if (interactive) agent_publish(w, text, text_len);
         free(text);
 
         double dt = now_sec() - t0;
@@ -10278,7 +10287,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
         agent_wake_locked(w);
         pthread_mutex_unlock(&w->mu);
     }
-    agent_publish(w, "\x1b[0m\n", 5);
+    if (interactive) agent_publish(w, "\x1b[0m\n", 5);
     ds4_tokens_free(&prompt);
 
     if (!summary.ptr || !summary.ptr[0]) {
@@ -10375,7 +10384,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
         }
     }
 
-    agent_publishf(w,
+    if (interactive) agent_publishf(w,
         "\x1b[1;95mCOMPACTING\x1b[0m rebuilding context: old=%d summary+tail=%d tail=%d\n",
         bottom, compacted.len, bottom - tail_start);
 
@@ -10416,8 +10425,9 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
         ds4_chat_append_message(w->engine, &w->transcript, "tool", bash_update);
         w->session_dirty = true;
         agent_trace_text(w, "tool-after-compaction", bash_update, strlen(bash_update));
-        agent_publish(w, "\x1b[90mCOMPACTING added bash job update after rebuild\x1b[0m\n",
-                      strlen("\x1b[90mCOMPACTING added bash job update after rebuild\x1b[0m\n"));
+        if (interactive)
+            agent_publish(w, "\x1b[90mCOMPACTING added bash job update after rebuild\x1b[0m\n",
+                          strlen("\x1b[90mCOMPACTING added bash job update after rebuild\x1b[0m\n"));
         free(bash_update);
     }
     agent_trace(w, "compacted reason=\"%s\" old=%d new=%d tail_start=%d tail=%d",
@@ -10976,16 +10986,20 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         const bool partial_tool = stream.dsml_active || stream.dsml_start_len > 0 ||
                                   dsml.state != AGENT_DSML_SEARCH;
         agent_stream_text(&stream, NULL, 0, true);
-        renderer_finish(&renderer);
-        /* A context rebuild can resume the same sentence at the next token. */
+        if (!got_tool && dsml.state == AGENT_DSML_DONE && dsml.calls.len > 0)
+            got_tool = true;
+        const bool compact = context_limited && generated == max_tokens && !model_stopped &&
+                             !got_tool && !malformed_tool && !early_tool_error && !interrupted;
+        /* Headless output continues at the next byte after compaction.
+         * Only a completed message needs the renderer's trailing newlines. */
+        if (compact && !partial_tool && cfg->non_interactive) renderer_flush(&renderer);
+        else renderer_finish(&renderer);
         if (fflush(w->chatlog.fp) != 0 || ferror(w->chatlog.fp)) {
             agent_dsml_parser_free(&dsml);
             agent_set_error(w, "failed to flush conversation log");
             return 1;
         }
         worker_set_greedy_sampling(w, false);
-        if (!got_tool && dsml.state == AGENT_DSML_DONE && dsml.calls.len > 0)
-            got_tool = true;
         if (interrupted) {
             chatlog_record(&w->chatlog, "event", "Interrupted", strlen("Interrupted"));
             agent_worker_append_assistant_turn_end(w);
@@ -10995,8 +11009,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             agent_set_status(w, AGENT_WORKER_IDLE);
             return 0;
         }
-        if (context_limited && generated == max_tokens && !model_stopped &&
-            !got_tool && !malformed_tool && !early_tool_error) {
+        if (compact) {
             carried_generation += generated;
             if (partial_tool) {
                 /* No tool from this unfinished round has run. Remove the

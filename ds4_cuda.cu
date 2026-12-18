@@ -5652,9 +5652,10 @@ __device__ __forceinline__ static float block_sum_f32_256(float v, float *partia
     return partial[0];
 }
 
+template<class Weight>
 __global__ static void matmul_f32_kernel(
         float *out,
-        const float *w,
+        const Weight *w,
         const float *x,
         uint64_t in_dim,
         uint64_t out_dim,
@@ -5664,10 +5665,13 @@ __global__ static void matmul_f32_kernel(
     if (row >= out_dim || tok >= n_tok) return;
 
     float sum = 0.0f;
-    const float *wr = w + row * in_dim;
+    const Weight *wr = w + row * in_dim;
     const float *xr = x + tok * in_dim;
     for (uint64_t i = threadIdx.x; i < in_dim; i += blockDim.x) {
-        sum += wr[i] * xr[i];
+        float v;
+        if constexpr (sizeof(Weight) == 2) v = __uint_as_float((uint32_t)wr[i] << 16);
+        else v = wr[i];
+        sum += v * xr[i];
     }
 
     __shared__ float partial[256];
@@ -17953,6 +17957,16 @@ extern "C" int ds4_gpu_matmul_f16_pair_compressor_store_tensor(
     (void)ratio;
     (void)pos;
     return 0;
+}
+
+extern "C" int ds4_gpu_matmul_bf16_weights_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *weights,
+        uint64_t in_dim, uint64_t out_dim, const ds4_gpu_tensor *x) {
+    if (!weights || !out || !x || !in_dim || !out_dim || out_dim > INT_MAX ||
+        in_dim > x->bytes / sizeof(float) || out_dim > out->bytes / sizeof(float) ||
+        in_dim > weights->bytes / sizeof(uint16_t) / out_dim) return 0;
+    matmul_f32_kernel<<<(unsigned)out_dim, 256, 0, cuda_decode_stream()>>>(
+        (float *)out->ptr, (const uint16_t *)weights->ptr, (const float *)x->ptr, in_dim, out_dim, 1);
+    return cuda_ok(cudaGetLastError(), "BF16 router matvec");
 }
 
 extern "C" int ds4_gpu_matmul_f32_tensor(ds4_gpu_tensor *out, const void *model_map, uint64_t model_size, uint64_t weight_offset, uint64_t in_dim, uint64_t out_dim, const ds4_gpu_tensor *x, uint64_t n_tok) {
