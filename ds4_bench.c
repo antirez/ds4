@@ -69,6 +69,7 @@ typedef struct {
     bool ssd_streaming_cold;
     bool ssd_streaming_full_layers_set;
     bool cuda_tensor_parallel;
+    bool qwen4_cuda_decode_cache;
     bool show_output;
     bool teacher_forced_decode;
     bool dspark;
@@ -323,6 +324,8 @@ static bench_config parse_options(int argc, char **argv) {
             c.gpu_vram_arg = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--gpu-devices")) {
             c.gpu_devices_arg = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--cuda-qwen4-cache")) {
+            c.qwen4_cuda_decode_cache = true;
         } else if (!strcmp(arg, "--cuda-tensor-parallel")) {
             c.cuda_tensor_parallel = true;
         } else if (!strcmp(arg, "--cpu")) {
@@ -667,6 +670,7 @@ int main(int argc, char **argv) {
         .dspark_confidence_threshold = cfg.dspark_confidence_threshold,
         .dspark_confidence_threshold_set = cfg.dspark_confidence_threshold_set,
         .cuda_tensor_parallel = cfg.cuda_tensor_parallel,
+        .qwen4_cuda_decode_cache = cfg.qwen4_cuda_decode_cache,
         .ngrams_in_ram = cfg.ngrams_in_ram,
         .ssd_streaming = cfg.ssd_streaming,
         .ssd_streaming_cold = cfg.ssd_streaming_cold,

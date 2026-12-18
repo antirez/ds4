@@ -79231,6 +79231,69 @@ static bool ds41_memory_admit(ds4_engine *e, uint64_t graph_bytes, bool fit_cach
 }
 #endif
 
+#if !defined(__APPLE__) && !defined(DS4_NO_GPU) && !defined(DS4_ROCM_BUILD)
+static void qwen4_cuda_cache_decode_weights(ds4_engine *e, int ctx, uint32_t prefill_chunk,
+                                            bool enabled) {
+    if (!enabled || DS4_MODEL_VARIANT != DS4_VARIANT_QWEN4_35B ||
+        e->backend != DS4_BACKEND_CUDA) return;
+
+    const uint32_t trunk_layers = DS4_N_LAYER - DS4_N_NEXTN_PREDICT;
+    const uint32_t active_layers = e->glm_mtp ? DS4_N_LAYER : trunk_layers;
+    ds4_model_map_span_vec spans = {0};
+    /* The head is read in full for every token. Token embeddings are row
+     * gathers and don't need a full vocabulary-sized copy. */
+    model_map_span_vec_include_output(&spans, &e->weights);
+    for (uint32_t il = 0; il < active_layers; il++) {
+        model_map_span_vec_include_layer_decode_static(&spans, &e->weights.layer[il]);
+    }
+    const uint32_t priority_count = spans.len;
+    ds4_gpu_stream_expert_table routed[DS4_MAX_LAYER];
+    uint32_t routed_count = 0;
+    for (uint32_t il = 0; il < active_layers; il++) {
+        const ds4_layer_weights *l = &e->weights.layer[il];
+        uint64_t gate_bytes = 0, down_bytes = 0;
+        model_map_span_vec_include_one(&spans, l->ffn_gate_exps);
+        model_map_span_vec_include_one(&spans, l->ffn_up_exps);
+        model_map_span_vec_include_one(&spans, l->ffn_down_exps);
+        if (l->ffn_up_exps && streaming_layer_gate_down_expert_bytes(l, &gate_bytes, &down_bytes) &&
+            l->ffn_gate_exps->type == DS4_TENSOR_Q4_K && l->ffn_up_exps->type == DS4_TENSOR_Q4_K &&
+            l->ffn_down_exps->type == DS4_TENSOR_Q4_K && l->ffn_gate_exps->bytes == l->ffn_up_exps->bytes) {
+            routed[routed_count++] = (ds4_gpu_stream_expert_table){
+                .model_map = e->model.map, .model_size = e->model.size,
+                .layer = il, .n_total_expert = DS4_N_EXPERT,
+                .gate_offset = l->ffn_gate_exps->abs_offset, .up_offset = l->ffn_up_exps->abs_offset,
+                .down_offset = l->ffn_down_exps->abs_offset, .gate_expert_bytes = gate_bytes,
+                .down_expert_bytes = down_bytes,
+            };
+        }
+    }
+    if (spans.len != 0) {
+        uint64_t *offsets = xmalloc((size_t)spans.len * sizeof(*offsets));
+        uint64_t *sizes = xmalloc((size_t)spans.len * sizeof(*sizes));
+        for (uint32_t i = 0; i < spans.len; i++) {
+            offsets[i] = spans.v[i].off;
+            sizes[i] = spans.v[i].end - spans.v[i].off;
+        }
+        const ds4_context_memory memory = ds4_context_memory_estimate_with_prefill(
+            e->backend, ctx > 0 ? ctx : 4096, prefill_chunk);
+        const uint64_t reserve = ds4_add_sat_u64(
+            ds4_mul_sat_u64(memory.total_bytes, engine_placement_session_count(e)),
+            UINT64_C(768) << 20);
+        const bool try_reuse = routed_count != 0 && routed_count == active_layers;
+        ds4_gpu_cache_resident_ranges(e->model.map, offsets, sizes,
+            try_reuse ? priority_count : spans.len, priority_count, reserve,
+            true, e->glm_mtp);
+        if (try_reuse && !ds4_gpu_qwen4_cache_routed_experts(routed, routed_count, DS4_N_EXPERT_USED, reserve)) {
+            ds4_gpu_cache_resident_ranges(e->model.map, offsets + priority_count,
+                sizes + priority_count, spans.len - priority_count, 0, reserve, false, false);
+        }
+        free(sizes);
+        free(offsets);
+    }
+    free(spans.v);
+}
+#endif
+
 int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
     return ds4_engine_open_internal(out, opt, NULL);
 }
@@ -79372,6 +79435,21 @@ static int ds4_engine_open_internal(ds4_engine **out,
     if (e->backend == DS4_BACKEND_METAL)
         ds4_gpu_set_model_untracked_default(DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41);
 #endif
+    if (opt->qwen4_cuda_decode_cache && !opt->inspect_only) {
+#if !defined(__APPLE__) && !defined(DS4_NO_GPU) && !defined(DS4_ROCM_BUILD)
+        const bool cache_supported = DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B &&
+            e->backend == DS4_BACKEND_CUDA && (!gpu_cfg || gpu_cfg->n_gpus <= 1) &&
+            engine_placement_session_count(e) == 1;
+#else
+        const bool cache_supported = false;
+#endif
+        if (!cache_supported) {
+            fprintf(stderr, "ds4: --cuda-qwen4-cache requires Qwen4-35B and a single CUDA GPU and session\n");
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+    }
     /* A sampled Qwen4 reply must use the same target distribution with MTP. */
     if (DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B && e->glm_mtp)
         e->dspark_exact_sampling = true;
@@ -79746,6 +79824,12 @@ static int ds4_engine_open_internal(ds4_engine **out,
                     ready = accelerator_cache_model_tensors(e->backend,
                                                              &e->model,
                                                              NULL, NULL, 0);
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+                    if (ready) {
+                        qwen4_cuda_cache_decode_weights(e, opt->context_size, e->prefill_chunk,
+                                                        opt->qwen4_cuda_decode_cache);
+                    }
+#endif
                 }
                 if (!ready) {
                     fprintf(stderr, "ds4: Qwen3.8 test model map setup failed\n");
@@ -80726,6 +80810,10 @@ static int ds4_engine_open_internal(ds4_engine **out,
                 return 1;
             }
         }
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+        qwen4_cuda_cache_decode_weights(e, opt->context_size, e->prefill_chunk,
+                                        opt->qwen4_cuda_decode_cache);
+#endif
         fprintf(stderr, "ds4: %s backend initialized for graph diagnostics\n",
                 ds4_backend_name(e->backend));
     }

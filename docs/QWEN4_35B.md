@@ -33,6 +33,25 @@ both files, use `-m` as shown above to select one. Add `--mtp` to the
 
 Add context buffers and runtime allocations to the mapped weights when sizing memory. The default disk mode lets the OS cache frequently used n-gram rows. `--ngrams-in-ram` allocates an extra 38.15 GiB and reads it before serving the first prompt.
 
+### Discrete CUDA GPUs
+
+For a single session on a discrete CUDA GPU, `--cuda-qwen4-cache` uses free
+VRAM to retain decode weights and recently selected Q4 experts.
+
+```sh
+./ds4 --cuda --cuda-qwen4-cache -m gguf/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf \
+  --ctx 8192 --prefill-chunk 256
+```
+
+The cache prioritizes the output head and non-routed weights. The GPU copies an
+expert over PCIe when it is selected and its weights are absent from the cache.
+Size the context and prefill chunk at startup so the runtime can reserve room
+for those buffers. A smaller chunk leaves more VRAM for experts and can slow
+prefill. The cache uses the available VRAM after accounting for the context and
+scratch buffers, with a host-mapped path for weights that cannot be cached.
+The n-grams keep their default disk placement. `ds4-agent` and `ds4-bench`
+also accept this option.
+
 If you already have a three-part BF16 GGUF with the n-gram table in the last shard, keep the shards together and pass `-m` the `00001-of-00003.gguf` file. The server advertises `qwen4-35b-a3b`, `qwen4-35b-a3b-chat` and `qwen4-35b-a3b-reasoner`.
 
 ## Images
@@ -143,6 +162,11 @@ Chat delimiters don’t count.
 The main model checks every proposal against all 248,320 tokens. When
 you use temperature sampling it accepts a guess only if it would have
 sampled that token. A wrong guess leaves the draw for the next step.
+
+Combining `--cuda-qwen4-cache` with `--mtp` also reuses routed weights in
+verification batches of up to three rows. The device stages experts that
+exceed the space in retained slots. Use `--mtp-timing` to compare generation speed and draft
+acceptance on your workload.
 
 Try this prompt with greedy decoding to see how often the predictor
 guesses right.

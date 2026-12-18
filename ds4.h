@@ -171,6 +171,7 @@ typedef struct {
     bool dspark_exact_sampling;
     bool dspark_confidence_threshold_set;
     bool cuda_tensor_parallel;
+    bool qwen4_cuda_decode_cache;
     bool ngrams_in_ram;  /* Preload the original Qwen BF16 table into host memory. */
     bool ssd_streaming;
     bool ssd_streaming_cold;
