@@ -605,7 +605,7 @@ static void test_thinking_style(void) {
     const char *sample = "<think>plan</think>answer";
     char *out = test_stream_capture(sample, 9, true, true, AGENT_TOOL_SYNTAX_DSML, NULL);
     AGENT_TEST_ASSERT(strstr(out, "\x1b[0;3m" "pl" "\x1b[0m"
-                                  "\x1b[0;3m" "an" "\x1b[0m\n╰─\nanswer"));
+                                  "\x1b[0;3m" "an" "\x1b[0m\n\nanswer"));
     test_fixture("thinking.ansi", out, strlen(out));
     free(out);
     out = test_stream_capture(sample, 9, true, false, AGENT_TOOL_SYNTAX_DSML, NULL);
@@ -615,9 +615,9 @@ static void test_thinking_style(void) {
     sample = "[THINK]\nplan\n再見[/THINK]answer";
     for (size_t split = 0; split <= strlen(sample) + 1; split++) {
         out = test_stream_capture(sample, split, true, true, AGENT_TOOL_SYNTAX_MISTRAL5, NULL);
-        const char *title = strstr(out, "╭─ Thinking");
-        AGENT_TEST_ASSERT(title && !strstr(title + 1, "╭─ Thinking"));
-        AGENT_TEST_ASSERT(strstr(out, "╰─\n") && !strstr(out, "[THINK]"));
+        const char *title = strstr(out, "Thinking");
+        AGENT_TEST_ASSERT(title && !strstr(title + 1, "Thinking"));
+        AGENT_TEST_ASSERT(!strstr(out, "│") && !strstr(out, "╰") && !strstr(out, "[THINK]"));
         if (split > strlen(sample)) test_fixture("thinking-mistral.ansi", out, strlen(out));
         free(out);
     }
@@ -625,8 +625,38 @@ static void test_thinking_style(void) {
     AGENT_TEST_ASSERT(!strstr(out, "Thinking") && !strstr(out, "│") && strstr(out, "answer"));
     free(out);
     out = test_stream_capture("<think>unfinished", 0, true, true, AGENT_TOOL_SYNTAX_DSML, NULL);
-    AGENT_TEST_ASSERT(strstr(out, "╰─\n"));
+    AGENT_TEST_ASSERT(strstr(out, "unfinished") && strstr(out, "\n\n"));
     free(out);
+}
+
+/* Use the live output queue. History captures deliberately skip the
+ * terminal repaint that colors a completed line of code. */
+static void test_thinking_markdown(void) {
+    const char *samples[] = {
+        "<think>Try `x`.\n```c\nreturn 42;\n```</think>**answer**",
+        "[THINK]Try `x`.\n```c\nreturn 42;[/THINK]**answer**",
+    };
+    for (int i = 0; i < 2; i++) {
+        agent_worker w = {.wake_pending = true};
+        pthread_mutex_init(&w.mu, NULL);
+        agent_token_renderer r = {.worker = &w, .format_markdown = true,
+            .use_color = true, .last_output_newline = true};
+        agent_dsml_parser p = {.syntax = i ? AGENT_TOOL_SYNTAX_MISTRAL5 : AGENT_TOOL_SYNTAX_DSML};
+        agent_stream_renderer sr = {.renderer = &r, .parser = &p, .syntax = p.syntax};
+        for (const char *s = samples[i]; *s; s++) agent_stream_text(&sr, s, 1, false);
+        agent_stream_text(&sr, NULL, 0, true);
+        renderer_finish(&r);
+        AGENT_TEST_ASSERT(strstr(w.out, "\x1b[36mx"));
+        if (renderer_terminal_cols() > 10) {
+            AGENT_TEST_ASSERT(strstr(w.out, "\x1b[38;5;214mreturn"));
+            AGENT_TEST_ASSERT(strstr(w.out, "\x1b[38;5;203m42"));
+        }
+        AGENT_TEST_ASSERT(strstr(w.out, "\x1b[1manswer") && !r.in_think && !r.md_code_block);
+        test_fixture(i ? "thought-open.ansi" : "thought-code.ansi", w.out, w.out_len);
+        free(w.out);
+        agent_dsml_parser_free(&p);
+        pthread_mutex_destroy(&w.mu);
+    }
 }
 
 static void test_hint_rendering(void) {
@@ -1170,6 +1200,7 @@ int main(int argc, char **argv) {
     test_compaction_output();
     test_markdown_literals();
     test_thinking_style();
+    test_thinking_markdown();
     test_hint_rendering();
     test_unicode_output_and_footer();
     test_footer_only_updates();

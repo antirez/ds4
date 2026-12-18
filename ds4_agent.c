@@ -2698,12 +2698,11 @@ static void renderer_set_text_attrs(agent_token_renderer *r) {
     if (r->in_think) {
         /* Use the reader's foreground and background, even after a redraw. */
         renderer_write(r, "\x1b[0;3m", 6);
-        return;
-    }
-    if (r->md_code_block) {
+    } else if (r->md_code_block) {
         renderer_write(r, "\x1b[38;5;75m", 10);
         return;
-    } else if (r->md_inline_code) {
+    }
+    if (r->md_inline_code) {
         renderer_write(r, "\x1b[36m", 5);
     }
     if (r->md_bold) renderer_write(r, "\x1b[1m", 4);
@@ -2716,22 +2715,15 @@ static void renderer_restore_text_attrs(agent_token_renderer *r) {
 }
 
 static void renderer_write_complete_char_raw(agent_token_renderer *r, const char *s, size_t n) {
-    /* Italics alone disappear on some terminals. Frame visible thoughts
-     * only, so empty thinking tags don't leave a heading before a tool. */
-    if (r->in_think && r->use_color) {
-        if (!r->think_block_open) {
-            if (n == 1 && isspace((unsigned char)s[0])) return;
-            if (!r->last_output_newline) renderer_write(r, "\n", 1);
-            const char title[] = "\x1b[0;1m╭─ Thinking\x1b[0m\n";
-            renderer_write(r, title, sizeof(title) - 1);
-            r->think_block_open = true;
-            r->last_output_newline = true;
-        }
-        if (r->last_output_newline) {
-            const char bar[] = "\x1b[0m│ ";
-            renderer_write(r, bar, sizeof(bar) - 1);
-            r->color_open = false;
-        }
+    /* Label a visible thought once, even on terminals without italics.
+     * Keep the full row available for code and terminal wrapping. */
+    if (r->in_think && r->use_color && !r->think_block_open) {
+        if (n == 1 && isspace((unsigned char)s[0])) return;
+        if (!r->last_output_newline) renderer_write(r, "\n", 1);
+        const char title[] = "\x1b[0;1mThinking\x1b[0m\n";
+        renderer_write(r, title, sizeof(title) - 1);
+        r->think_block_open = true;
+        r->color_open = false;
     }
     bool styled = r->use_color && renderer_has_text_attrs(r);
     if (styled && !r->color_open) {
@@ -3555,6 +3547,7 @@ static void renderer_markdown_inline_flush(agent_token_renderer *r, bool format)
     size_t n = r->md_inline_len, delimiter = 0;
     if (!n) return;
     bool paired = format && renderer_markdown_inline_pair(r, &delimiter);
+    if (paired && r->color_open) renderer_reset_color(r);
     bool code = r->md_inline[0] == '`' && paired;
     r->md_inline_code = code;
     r->md_bold = paired && !code && delimiter == 2;
@@ -3723,7 +3716,7 @@ static void renderer_markdown_finish(agent_token_renderer *r) {
 static void renderer_write_char(agent_token_renderer *r, char c) {
     if (r->chatlog && !r->in_think) chatlog_byte(r->chatlog, "agent", (unsigned char)c);
     if (r->log_only) return;
-    if (!r->format_markdown || r->in_think) {
+    if (!r->format_markdown || (r->in_think && !r->use_color)) {
         renderer_markdown_emit_pending_literals(r);
         renderer_hint_end(r);
         renderer_write_char_raw(r, c);
@@ -3732,7 +3725,7 @@ static void renderer_write_char(agent_token_renderer *r, char c) {
     /* Recognize only the advertised hint marker at a prose line boundary.
      * Hold at most that short prefix; ordinary text still streams immediately.
      * Explicit quote lines continue the aside. No width-dependent repainting. */
-    if (r->use_color && !r->md_line_started && !r->md_code_block &&
+    if (r->use_color && !r->in_think && !r->md_line_started && !r->md_code_block &&
         !r->md_fence_info && !r->md_inline_len && !r->md_escape &&
         r->md_pending == AGENT_MD_PENDING_NONE) {
         const char *prefix = r->md_hint ? "> " : "> **Hint:**";
@@ -3766,18 +3759,23 @@ static void renderer_write_char(agent_token_renderer *r, char c) {
     renderer_markdown_feed(r, c);
 }
 
+/* Each side of a thinking tag owns its Markdown state. In particular,
+ * an unfinished fence or inline span must never swallow the reply. */
+static void renderer_begin_thinking(agent_token_renderer *r) {
+    renderer_markdown_finish(r);
+    renderer_flush_utf8(r);
+    if (r->color_open) renderer_reset_color(r);
+    r->in_think = true;
+}
+
 static void renderer_end_thinking(agent_token_renderer *r) {
-    renderer_hint_end(r);
+    renderer_markdown_finish(r);
     renderer_flush_utf8(r);
     r->in_think = false;
     renderer_reset_color(r);
     if (!r->last_output_newline) renderer_write(r, "\n", 1);
-    if (r->think_block_open) {
-        renderer_write(r, "╰─\n", sizeof("╰─\n") - 1);
-        r->think_block_open = false;
-    } else if (!r->use_color) {
-        renderer_write(r, "\n", 1);
-    }
+    if (r->think_block_open || !r->use_color) renderer_write(r, "\n", 1);
+    r->think_block_open = false;
     r->last_output_newline = true;
 }
 
@@ -3799,8 +3797,7 @@ static void renderer_process(agent_token_renderer *r, const char *text, size_t l
         const char *cur = buf + i;
         size_t rem = total - i;
         if (bytes_has_prefix(cur, rem, think_open)) {
-            renderer_hint_end(r);
-            r->in_think = true;
+            renderer_begin_thinking(r);
             i += strlen(think_open);
             continue;
         }
@@ -4637,10 +4634,9 @@ static void agent_stream_text(agent_stream_renderer *sr, const char *text, size_
         size_t rem = total - i;
         if (!sr->dsml_active && bytes_has_prefix(cur, rem, think_open)) {
             agent_stream_flush_start_tail(sr);
-            renderer_hint_end(sr->renderer);
+            renderer_begin_thinking(sr->renderer);
             sr->post_think_gap = false;
             sr->in_think = true;
-            sr->renderer->in_think = true;
             i += strlen(think_open);
             continue;
         }

@@ -26,14 +26,24 @@ def check_fixtures(binary, directory):
         screen = pyte.Screen(80, 8)
         text = (directory / (fixture + ".ansi")).read_text()
         pyte.Stream(screen).feed(text.replace("\n", "\r\n"))
-        expected = ["╭─ Thinking", *("│ " + line for line in thoughts), "╰─", "answer"]
+        expected = ["Thinking", *thoughts, "", "answer"]
         for y, line in enumerate(expected):
             assert screen.display[y].rstrip() == line, screen.display
             for x in range(wcswidth(line)):
                 cell = screen.buffer[y][x]
                 assert cell.fg == cell.bg == "default", cell
-                assert cell.italics == (1 <= y <= len(thoughts) and x >= 2), cell
+                assert cell.italics == (1 <= y <= len(thoughts)), cell
+                assert cell.bold == (y == 0), cell
         assert not screen.cursor.attrs.italics
+    for fixture in ("thought-open", "thought-code"):
+        screen = pyte.Screen(80, 10)
+        data = (directory / (fixture + ".ansi")).read_bytes()
+        pyte.Stream(screen).feed(data.decode().replace("\n", "\r\n"))
+        lines = [row.rstrip() for row in screen.display]
+        assert lines[:4] == ["Thinking", "Try x.", "```c", "return 42;"], lines
+        assert screen.buffer[3][0].fg != screen.buffer[3][7].fg != "default"
+        answer = screen.buffer[lines.index("answer")][0]
+        assert answer.bold and not answer.italics and answer.fg == "default", answer
     data = (directory / "status.ansi").read_bytes()
     screen = pyte.Screen(80, 24)
     stream = pyte.Stream(screen)
