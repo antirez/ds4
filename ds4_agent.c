@@ -226,6 +226,7 @@ typedef struct {
     bool format_thinking;
     bool format_markdown;
     bool in_think;
+    bool think_block_open;
     bool color_open;
     bool use_color;
     bool last_output_newline;
@@ -2715,6 +2716,23 @@ static void renderer_restore_text_attrs(agent_token_renderer *r) {
 }
 
 static void renderer_write_complete_char_raw(agent_token_renderer *r, const char *s, size_t n) {
+    /* Italics alone disappear on some terminals. Frame visible thoughts
+     * only, so empty thinking tags don't leave a heading before a tool. */
+    if (r->in_think && r->use_color) {
+        if (!r->think_block_open) {
+            if (n == 1 && isspace((unsigned char)s[0])) return;
+            if (!r->last_output_newline) renderer_write(r, "\n", 1);
+            const char title[] = "\x1b[0;1m╭─ Thinking\x1b[0m\n";
+            renderer_write(r, title, sizeof(title) - 1);
+            r->think_block_open = true;
+            r->last_output_newline = true;
+        }
+        if (r->last_output_newline) {
+            const char bar[] = "\x1b[0m│ ";
+            renderer_write(r, bar, sizeof(bar) - 1);
+            r->color_open = false;
+        }
+    }
     bool styled = r->use_color && renderer_has_text_attrs(r);
     if (styled && !r->color_open) {
         renderer_set_text_attrs(r);
@@ -3748,6 +3766,21 @@ static void renderer_write_char(agent_token_renderer *r, char c) {
     renderer_markdown_feed(r, c);
 }
 
+static void renderer_end_thinking(agent_token_renderer *r) {
+    renderer_hint_end(r);
+    renderer_flush_utf8(r);
+    r->in_think = false;
+    renderer_reset_color(r);
+    if (!r->last_output_newline) renderer_write(r, "\n", 1);
+    if (r->think_block_open) {
+        renderer_write(r, "╰─\n", sizeof("╰─\n") - 1);
+        r->think_block_open = false;
+    } else if (!r->use_color) {
+        renderer_write(r, "\n", 1);
+    }
+    r->last_output_newline = true;
+}
+
 /* Render assistant text while hiding <think> tags and italicizing thoughts.
  * The function is also responsible for not prematurely emitting a partial
  * control tag split across model tokens. */
@@ -3772,12 +3805,7 @@ static void renderer_process(agent_token_renderer *r, const char *text, size_t l
             continue;
         }
         if (bytes_has_prefix(cur, rem, think_close)) {
-            renderer_hint_end(r);
-            r->in_think = false;
-            renderer_reset_color(r);
-            if (!r->last_output_newline) renderer_write(r, "\n", 1);
-            renderer_write(r, "\n", 1);
-            r->last_output_newline = true;
+            renderer_end_thinking(r);
             i += strlen(think_close);
             continue;
         }
@@ -3808,7 +3836,8 @@ static void renderer_flush(agent_token_renderer *r) {
 
 static void renderer_finish(agent_token_renderer *r) {
     renderer_flush(r);
-    if (r->wrote_visible_output) {
+    if (r->think_block_open) renderer_end_thinking(r);
+    else if (r->wrote_visible_output) {
         if (!r->last_output_newline) renderer_write(r, "\n", 1);
         renderer_write(r, "\n", 1);
         r->last_output_newline = true;
@@ -4617,14 +4646,8 @@ static void agent_stream_text(agent_stream_renderer *sr, const char *text, size_
         }
         if (!sr->dsml_active && bytes_has_prefix(cur, rem, think_close)) {
             agent_stream_flush_start_tail(sr);
-            renderer_hint_end(sr->renderer);
             sr->in_think = false;
-            sr->renderer->in_think = false;
-            renderer_reset_color(sr->renderer);
-            if (!sr->renderer->last_output_newline)
-                renderer_write(sr->renderer, "\n", 1);
-            renderer_write(sr->renderer, "\n", 1);
-            sr->renderer->last_output_newline = true;
+            renderer_end_thinking(sr->renderer);
             sr->post_think_gap = true;
             i += strlen(think_close);
             continue;

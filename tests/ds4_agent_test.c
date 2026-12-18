@@ -605,11 +605,27 @@ static void test_thinking_style(void) {
     const char *sample = "<think>plan</think>answer";
     char *out = test_stream_capture(sample, 9, true, true, AGENT_TOOL_SYNTAX_DSML, NULL);
     AGENT_TEST_ASSERT(strstr(out, "\x1b[0;3m" "pl" "\x1b[0m"
-                                  "\x1b[0;3m" "an" "\x1b[0m\n\nanswer"));
+                                  "\x1b[0;3m" "an" "\x1b[0m\n╰─\nanswer"));
     test_fixture("thinking.ansi", out, strlen(out));
     free(out);
     out = test_stream_capture(sample, 9, true, false, AGENT_TOOL_SYNTAX_DSML, NULL);
-    AGENT_TEST_ASSERT(!strchr(out, '\x1b') && strstr(out, "plan\n\nanswer"));
+    AGENT_TEST_ASSERT(!strcmp(out, "plan\n\nanswer\n\n"));
+    free(out);
+
+    sample = "[THINK]\nplan\n再見[/THINK]answer";
+    for (size_t split = 0; split <= strlen(sample) + 1; split++) {
+        out = test_stream_capture(sample, split, true, true, AGENT_TOOL_SYNTAX_MISTRAL5, NULL);
+        const char *title = strstr(out, "╭─ Thinking");
+        AGENT_TEST_ASSERT(title && !strstr(title + 1, "╭─ Thinking"));
+        AGENT_TEST_ASSERT(strstr(out, "╰─\n") && !strstr(out, "[THINK]"));
+        if (split > strlen(sample)) test_fixture("thinking-mistral.ansi", out, strlen(out));
+        free(out);
+    }
+    out = test_stream_capture("<think> \n</think>answer", 8, true, true, AGENT_TOOL_SYNTAX_DSML, NULL);
+    AGENT_TEST_ASSERT(!strstr(out, "Thinking") && !strstr(out, "│") && strstr(out, "answer"));
+    free(out);
+    out = test_stream_capture("<think>unfinished", 0, true, true, AGENT_TOOL_SYNTAX_DSML, NULL);
+    AGENT_TEST_ASSERT(strstr(out, "╰─\n"));
     free(out);
 }
 
