@@ -1284,9 +1284,13 @@ static ds4_context_memory qwen4_graph_memory_estimate(uint32_t ctx, uint32_t pre
     return m;
 }
 
-/* Keep the DSA workspace at 128 MiB or 64 full-context rows, whichever is larger. */
+/* Keep the DSA workspace at 128 MiB (or DS4_M5_DSA_MIB) or 64 full-context rows, whichever is larger. */
 static uint32_t m5_score_rows(uint32_t ctx, uint32_t tokens) {
-    uint32_t rows = (128u << 20) / ((uint64_t)ctx * sizeof(float));
+    uint64_t dsa_mib = 128u;
+    const char *dsa_env = getenv("DS4_M5_DSA_MIB");
+    if (dsa_env && atoi(dsa_env) > 0) dsa_mib = (uint64_t)atoi(dsa_env);
+    uint64_t rows64 = (dsa_mib << 20) / ((uint64_t)ctx * sizeof(float));
+    uint32_t rows = rows64 > UINT32_MAX ? UINT32_MAX : (uint32_t)rows64;
     if (rows < 64u) rows = 64u;
     return tokens < rows ? tokens : rows;
 }
@@ -75543,6 +75547,18 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
     for (uint32_t il = 0; il < g_ds4_m5.n_blocks && ok; il++) {
         const ds4_layer_weights *l = &w->layer[il];
         const bool is_moe = ds4_m5_is_moe(il);
+#ifdef __APPLE__
+        static int overlap_env = -1;
+        if (overlap_env < 0) {
+            const char *v = getenv("DS4_M5_SSD_OVERLAP_ROUTER");
+            overlap_env = (v && v[0] == '0') ? 0 : 1;
+        }
+        const bool overlap_router = overlap_env && is_moe && g->ssd_direct_ptr &&
+                                    !ds4_m5_is_dense_ffn(il);
+#else
+        const bool overlap_router = false;
+#endif
+        bool router_pending = false;
 
         /* Shortcut-MoE reads R_in (the wide residual BEFORE the mixer).
          * Computing rx, router top_idx/top_w, and latent BEFORE the mixer
@@ -75556,7 +75572,15 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                     m->map, m->size, l->ffn_exp_probs_b->abs_offset, T, NE, K,
                     g_ds4_m5.router_bias_logit, g_ds4_m5.routed_scale);
             ok = ok && m5_graph_dense_mm(g->latent, m, l->m5_moe_down_proj, g->rx, T);
-            if (g->ssd_streaming && ok) {
+            if (g->ssd_streaming && ok && overlap_router) {
+#ifdef __APPLE__
+                /* Commit the router batch and keep encoding: the Mixer and
+                 * Shared Expert do not depend on top_idx, so the GPU runs them
+                 * while the CPU waits for the router and prepares the slots. */
+                ok = ds4_gpu_flush_commands_mark() != 0;
+                router_pending = ok;
+#endif
+            } else if (g->ssd_streaming && ok) {
                 const double tw0 = m5_now_ms();
                 ok = ds4_gpu_end_commands() != 0;
                 in_cmd = false;
@@ -75658,6 +75682,17 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                 /* Commit Mixer + Shared Expert command buffer asynchronously so the GPU
                  * executes them concurrently with CPU parallel NVMe expert pread! */
                 ok = ok && ds4_gpu_flush_commands() != 0;
+                if (ok && router_pending) {
+                    const double tw0 = m5_now_ms();
+                    ok = ds4_gpu_wait_mark() != 0;
+                    g->ssd_wait_ms += (m5_now_ms() - tw0);
+                    router_pending = false;
+                    const void *src = ok ? ds4_gpu_tensor_contents(g->top_idx) : NULL;
+                    if (!src) ok = false;
+                    else memcpy(g->ssd_top_idx_host, src, (size_t)T * K * sizeof(int32_t));
+                }
+#else
+                (void)router_pending;
 #endif
                 ok = ok && m5_ssd_prepare_layer_from_host(g, l, il, T);
                 ok = ok && ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(g->moe_h, g->latent,
