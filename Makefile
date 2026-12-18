@@ -1563,9 +1563,13 @@ test-download-model:
 	python3 tests/test_model_download.py
 
 .PHONY: test-mistral5
-test-mistral5: ds4 $(if $(filter Darwin,$(UNAME_S)),ds4_test)
+test-mistral5: ds4
 	$(MAKE) -C gguf-tools quants-shared
 	python3 tests/test_mistral5_parity.py
+
+ifeq ($(UNAME_S),Darwin)
+test-mistral5: ds4_test
+endif
 
 .PHONY: test-quality-api
 # Only the scorer's JSON parser is needed; discard the unused engine entry point.

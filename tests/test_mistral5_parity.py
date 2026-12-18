@@ -670,9 +670,6 @@ def test_metal_vs_cpu_parity(tmp: str) -> None:
         T = len(seq8)
 
         chunks = ("8", "3", "1") if quant == "f32" else ("8", "1")
-        if gpu_flag == "--metal" and quant == "f32" and exp_quant is None:
-            # The DSA mini uses all four keys in the first chunk, then selects four of eight.
-            chunks += ("8-f16", "4-f16", "1-f16")
         # The 256-column MXFP4 up kernel rounds activations to Q8 on CUDA.
         # Test both production MMQ and the unrounded FP32 path against CPU.
         mixed_cuda = gpu_flag == "--cuda" and exp_quant == "mxfp4-q2_k"
@@ -680,6 +677,9 @@ def test_metal_vs_cpu_parity(tmp: str) -> None:
             chunks += ("8-mmq", "1-mmq")
         if gpu_flag == "--cuda" and quant == "q8_0":
             chunks += ("8-quality", "1-quality")
+        if gpu_flag == "--metal" and quant == "f32" and exp_quant is None:
+            # The DSA mini uses all four keys in the first chunk, then selects four of eight.
+            chunks += ("8-f16", "4-f16", "1-f16")
         mads = {}
         for ch in chunks:
             m_bin = os.path.join(tmp, f"{label}_m{ch}.bin")
