@@ -75882,8 +75882,9 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
          * Computing rx, router top_idx/top_w, and latent BEFORE the mixer
          * eliminates the full R_in tensor copy AND allows --ssd-streaming to
          * overlap parallel NVMe expert loads with the entire Mixer + Shared Expert!
-         * At T == 1 independent dispatches share a concurrent encoder. */
-        const bool cc_ok = T == 1u && !use_dpos && !predict && !(calib && *calib);
+         * For decode and the two-row MTP verify step, independent dispatches
+         * share a concurrent encoder. */
+        const bool cc_ok = T <= 2u && !use_dpos && !predict && !(calib && *calib);
         if (is_moe) {
             const int cc_r = cc_ok ? M5_CC_BEGIN() : 0;
             ok = ok && ds4_gpu_m5_wr_read_rms_tensor(g->rx, g->R, m->map, m->size,
