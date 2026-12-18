@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import array
 import base64
+import io
 import json
 import math
 import os
@@ -156,6 +157,66 @@ def write_safetensors(path: str, tensors: dict[str, tuple[list[int], array.array
         fp.write(hdr_bytes)
         for c in chunks:
             fp.write(c)
+
+
+def test_packed_expert_batches(tmp: str) -> None:
+    src = os.path.join(tmp, "packed_shards")
+    os.mkdir(src)
+    shape = (256, 1, 17)
+    codes = bytes((i + i // 128) & 255 for i in range(17 * 128))
+    scales = bytes(118 + i % 10 for i in range(17 * 8))
+    weights, factors = {}, {}
+    for e in range(17):
+        key = f"layers.0.experts.{e}.w1.weight"
+        weights[key] = ("I8" if e % 2 else "U8", [1, 128], codes[e * 128:(e + 1) * 128])
+        factors[key + "_scale"] = ("U8", [1, 8], scales[e * 8:(e + 1) * 8])
+    code_path = os.path.join(src, "codes.safetensors")
+    scale_path = os.path.join(src, "scales.safetensors")
+    write_safetensors(code_path, weights)
+    write_safetensors(scale_path, factors)
+    ql = m5c.QuantsLib()
+    store = m5c.SafetensorsStore(src)
+    try:
+        for qt in (m5c.QTYPE_MXFP4, m5c.QTYPE_Q8_0, m5c.QTYPE_F32, m5c.QTYPE_Q2_K):
+            expected = ql.repack_mxfp4_raw_mt(codes, scales, shape, qt, n_threads=1)
+            out = io.BytesIO()
+            size = m5c._write_packed_experts(out, store, ql, "layers.0", "w1", shape, qt, 2)
+            assert size == len(expected) and out.getvalue() == expected, qt
+
+        # The calibrated path runs one worker per expert. Compare it to a single matrix.
+        qt = m5c.QTYPE_Q2_K
+        pc = array.array("f", [1.0, -0.5, 0.25, 0.0] * 256).tobytes()
+        values = ql.repack_mxfp4_raw_mt(codes, scales, shape, m5c.QTYPE_F32, 1)
+        encoded = ql.encode_raw_mt(values, "F32", shape, qt, 1)
+        expected = ql.refine_expert(values, (256, 17), qt, encoded, pc)
+        assert expected != encoded
+        out = io.BytesIO()
+        m5c._write_packed_experts(out, store, ql, "layers.0", "w1", shape, qt, 2, pc)
+        assert out.getvalue() == expected
+    finally:
+        store.close()
+
+    def reject(key, reason):
+        store = m5c.SafetensorsStore(src)
+        try:
+            m5c._write_packed_experts(io.BytesIO(), store, ql, "layers.0", "w1", shape, m5c.QTYPE_MXFP4, 2)
+        except ValueError as exc:
+            assert key in str(exc) and reason in str(exc), exc
+        else:
+            raise AssertionError(f"accepted invalid {key}")
+        finally:
+            store.close()
+
+    # A short final read must not reuse a scale from the previous batch.
+    os.truncate(scale_path, os.path.getsize(scale_path) - 1)
+    reject("experts.16.w1.weight_scale", "short read")
+    write_safetensors(scale_path, factors)
+
+    # Equal total bytes can hide a bad boundary between individual experts.
+    weights["layers.0.experts.0.w1.weight"] = ("U8", [1, 128], codes[:127])
+    weights["layers.0.experts.1.w1.weight"] = ("I8", [1, 128], codes[127:256])
+    write_safetensors(code_path, weights)
+    reject("experts.0.w1.weight", "invalid data offsets")
 
 
 def test_calibrated_codes() -> None:
@@ -1299,6 +1360,7 @@ def main() -> None:
         run_parity_case(tmp, "bf16_score", "bf16", None, "score", False, seq8, None, 0.995, False)
         run_parity_case(tmp, "q8_0_logit_dsa", "q8_0", None, "logit", True, seq8, None, 0.92, False)
         run_parity_case(tmp, "q8_0_mxfp4_exps", "q8_0", "mxfp4", "score", False, seq8, None, 0.90, False)
+        test_packed_expert_batches(tmp)
         test_calibrated_codes()
         test_real_checkpoint_converter(tmp)
         test_tekken_pieces(tmp)
