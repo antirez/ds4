@@ -668,6 +668,25 @@ def test_metal_vs_cpu_parity(tmp: str) -> None:
         summary = ", ".join(f"ch{k}={v:.2e}" for k, v in mads.items())
         print(f"[PASS] {label} ({gpu_name} vs CPU): {summary} argmax={arg_ok}/{T}")
 
+    if gpu_flag == "--metal":
+        model = os.path.join(tmp, "m5_metal_f32_logit_dsa.gguf")
+        for chunk in (64, 256):
+            dest = os.path.join(tmp, f"prefill-{chunk}.json")
+            result = run(
+                [DS4_BIN, "--metal", "-m", model, "--ctx", "262144", "--prefill-chunk", str(chunk),
+                 "--raw", "-p", "abcdefg" * 48, "--dump-logits", dest],
+                env=lock_env,
+            )
+            assert f"prefill_cap={chunk} " in result.stderr, result.stderr
+            with open(dest) as fp:
+                data = json.load(fp)
+            assert data["prompt_tokens"] > 256
+            if chunk == 64:
+                baseline = data["logits"]
+            else:
+                assert data["logits"] == baseline
+        print("[PASS] Mistral 5 Metal: wider prefill preserves logits with a long context allocation")
+
     # Byte-identical greedy generation (--cpu vs GPU) on F32 (and Q8_0 on Metal where activations stay FP32)
     gen_labels = ("m5_metal_f32_logit_dsa", "m5_metal_q8_mxfp4_exps") if gpu_flag == "--metal" else ("m5_metal_f32_logit_dsa",)
     for label in gen_labels:

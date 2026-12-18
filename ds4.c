@@ -1165,6 +1165,8 @@ typedef struct {
     uint32_t dsa_n_head;
     uint32_t dsa_head_dim;
     uint32_t dsa_top_k;
+    bool mtp_attn;
+    bool mtp_index;
 } ds4_mistral5_cfg;
 
 static ds4_mistral5_cfg g_ds4_m5;
@@ -1282,12 +1284,29 @@ static ds4_context_memory qwen4_graph_memory_estimate(uint32_t ctx, uint32_t pre
     return m;
 }
 
+/* Keep the DSA workspace at 128 MiB or 64 full-context rows, whichever is larger. */
+static uint32_t m5_score_rows(uint32_t ctx, uint32_t tokens) {
+    uint32_t rows = (128u << 20) / ((uint64_t)ctx * sizeof(float));
+    if (rows < 64u) rows = 64u;
+    return tokens < rows ? tokens : rows;
+}
+
+static uint32_t m5_prefill_cap(uint32_t ctx, uint32_t requested) {
+    uint32_t cap = requested ? requested : 512u;
+    if (cap > ctx) cap = ctx;
+    if (!g_ds4_m5.dsa_n_head) return cap;
+    uint32_t rows = m5_score_rows(ctx, cap);
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    /* An explicit Metal batch can use more rows while the live prefix is short. */
+    if (requested && rows < cap && rows < 512u) return cap < 512u ? cap : 512u;
+#endif
+    return rows;
+}
+
 static ds4_context_memory mistral5_context_memory_estimate(uint32_t ctx, uint32_t prefill_chunk) {
     ds4_context_memory m = {0};
     if (ctx == 0) ctx = 1u;
-    uint32_t T = prefill_chunk > 0 ? prefill_chunk : 256u;
-    if (g_ds4_m5.dsa_n_head > 0 && T > 64u) T = 64u;
-    if (T > ctx) T = ctx;
+    const uint32_t T = m5_prefill_cap(ctx, prefill_chunk);
 
     const uint64_t E = DS4_N_EMBD, V = DS4_N_VOCAB;
     const uint64_t WR = g_ds4_m5.wide_residual_count;
@@ -1316,25 +1335,28 @@ static ds4_context_memory mistral5_context_memory_estimate(uint32_t ctx, uint32_
     m.raw_cap = ctx;
     m.comp_cap = ctx;
     /* Attention KV cache (f32 K + V per attention block) */
-    m.raw_bytes = (uint64_t)n_attn * 2u * ctx * KV_DIM * sizeof(float);
+    m.raw_bytes = (uint64_t)(n_attn + g_ds4_m5.mtp_attn) * 2u * ctx * KV_DIM * sizeof(float);
     /* DSA indexer K cache + GDP recurrent state + conv1d histories */
     const uint64_t dsa_cache = g_ds4_m5.dsa_n_head > 0
-        ? (uint64_t)n_attn * ctx * g_ds4_m5.dsa_head_dim * sizeof(float) : 0u;
+        ? (uint64_t)(n_attn + g_ds4_m5.mtp_index) * ctx * g_ds4_m5.dsa_head_dim * sizeof(float) : 0u;
     const uint64_t gdp_state = (uint64_t)n_gdp *
         ((uint64_t)g_ds4_m5.gdp_v_head * g_ds4_m5.gdp_qk_head_dim * g_ds4_m5.gdp_v_head_dim +
          HT * (QK_DIM + NH * QK_DIM + NH * V_DIM)) * sizeof(float);
-    m.compressed_bytes = dsa_cache + gdp_state;
+    const bool mtp = DS4_N_NEXTN_PREDICT > 0;
+    m.compressed_bytes = dsa_cache + gdp_state * (mtp ? 2u : 1u);
 
     uint64_t row_f32 = 1u + 2u * WR * E + 4u * E + MAX_Q + MAX_K + MAX_V +
         QK_DIM + NH * QK_DIM + NH * V_DIM +
         (1u + NH) * g_ds4_m5.gdp_v_head + 2u * V_DIM + MAX_O + MAX_FF +
-        NE + 2u * K + 3u * LD + K * FE;
+        NE + 4u * K + 3u * LD + K * FE;
+    uint64_t fixed = 3u * V + 3u;
+    if (mtp) fixed += 2u * V + 8u * E + FD;
     if (g_ds4_m5.dsa_n_head > 0) {
         row_f32 += E + (uint64_t)g_ds4_m5.dsa_n_head * g_ds4_m5.dsa_head_dim +
-            g_ds4_m5.dsa_head_dim + g_ds4_m5.dsa_n_head + ctx + g_ds4_m5.dsa_top_k;
+            g_ds4_m5.dsa_head_dim + g_ds4_m5.dsa_n_head + g_ds4_m5.dsa_top_k;
+        fixed += (uint64_t)m5_score_rows(ctx, T) * ctx;
     }
-    /* GPU logits + host logits/sample_probs */
-    m.scratch_bytes = ((uint64_t)T * row_f32 + 3u * V) * sizeof(float);
+    m.scratch_bytes = ((uint64_t)T * row_f32 + fixed) * sizeof(float);
     m.total_bytes = m.raw_bytes + m.compressed_bytes + m.scratch_bytes;
     return m;
 }
@@ -8038,6 +8060,8 @@ static void config_validate_mistral5_model(const ds4_model *m) {
     uint32_t nextn = 0;
     (void)model_get_u32(m, "mistral5.nextn_predict_layers", &nextn);
     g_ds4_shape.n_nextn_predict = nextn > 0 ? 1u : 0u;
+    g_ds4_m5.mtp_attn = nextn && model_find_tensor(m, "mtp.attn_q.weight");
+    g_ds4_m5.mtp_index = g_ds4_m5.mtp_attn && model_find_tensor(m, "mtp.idx_wq_b.weight");
 
     ds4_array_ref tokens;
     if (!model_get_array(m, "tokenizer.ggml.tokens", &tokens) || tokens.len != DS4_N_VOCAB) {
@@ -75341,7 +75365,9 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
         g->idx_qi     = m5_alloc_f32(T * IH * ID);
         g->idx_ki_raw = m5_alloc_f32(T * ID);
         g->idx_wi     = m5_alloc_f32(T * IH);
-        g->idx_scores = m5_alloc_f32(T * ctx_cap);
+        uint32_t rows = m5_score_rows(ctx_cap, cap_tokens);
+        if (rows < logit_rows) rows = logit_rows;
+        g->idx_scores = m5_alloc_f32((uint64_t)rows * ctx_cap);
         g->idx_sel    = m5_alloc_i32(T * g_ds4_m5.dsa_top_k);
         ok = ok && g->idx_qin && g->idx_qi && g->idx_ki_raw && g->idx_wi && g->idx_scores && g->idx_sel;
     }
@@ -81740,15 +81766,7 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
     s->ctx_size = ctx_size;
 #ifdef DS4_HAS_MISTRAL5_GPU
     if (ds4_model_is_mistral5()) {
-        uint32_t cap = e->prefill_chunk > 0 ? (uint32_t)e->prefill_chunk : 512u;
-        if (g_ds4_m5.dsa_n_head > 0 && ctx_size > 0) {
-            /* Keep DSA idx_scores[cap * ctx_size] <= 128 MiB while still batching
-             * large prefill chunks (512 tok/chunk up to 64k ctx, 256 at 128k). */
-            uint32_t dsa_cap = (uint32_t)((128u * 1024u * 1024u) / ((uint64_t)ctx_size * sizeof(float)));
-            if (dsa_cap < 64u) dsa_cap = 64u;
-            if (cap > dsa_cap) cap = dsa_cap;
-        }
-        if (cap > (uint32_t)ctx_size) cap = (uint32_t)ctx_size;
+        const uint32_t cap = m5_prefill_cap((uint32_t)ctx_size, e->prefill_chunk);
         if (!m5_graph_alloc(&s->m5_graph, &e->model, &e->weights, (uint32_t)ctx_size, cap, 1u,
                             e->ssd_streaming, e->ssd_streaming_cache_experts,
                             e->ssd_streaming_cache_bytes)) {
@@ -84654,7 +84672,12 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             /* Resume on the cold prompt's boundaries even after an unaligned cache hit. */
             const uint32_t cap = s->m5_graph.cap_tokens;
             const uint32_t to_boundary = cap - (uint32_t)i % cap;
-            const uint32_t step = rem < to_boundary ? rem : to_boundary;
+            uint32_t step = rem < to_boundary ? rem : to_boundary;
+            if (s->m5_graph.idx_scores) {
+                const uint64_t words = ds4_gpu_tensor_bytes(s->m5_graph.idx_scores) / sizeof(float);
+                const uint64_t rows = words / ((uint64_t)i + step);
+                if (step > rows) step = (uint32_t)rows;
+            }
             /* Callbacks can stage a payload or stop here. Both need next-token logits. */
             const bool head = step == rem || (!s->sync_image_count && (s->progress || s->cancel));
             s->m5_argmax_valid = false;
@@ -94153,10 +94176,9 @@ static int ds4_session_m5_spec_cycle(ds4_session *s, int first_token, float temp
         if (ok) draft = (int)draft_i32;
     }
 #endif
-    /* A drafted stop token is never evaluated. Accepted, it would end the
-     * turn with the session one token too far: the caller rewinds to the
-     * token before it, and this session cannot step back; it would be
-     * rebuilt from its first token. */
+    /* A drafted stop token is never evaluated: it ends the turn, the caller
+     * rewinds to the token before it, and this session cannot step back; it
+     * would be rebuilt from its first token. */
     if (!ok || draft < 0 || (uint32_t)draft >= V || ds4_token_is_stop(e, draft)) {
         if (ds4_session_eval(s, first_token, err, errlen) != 0) return -1;
         accepted[0] = first_token;
