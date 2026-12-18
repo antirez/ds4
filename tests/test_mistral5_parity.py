@@ -661,7 +661,8 @@ def test_metal_vs_cpu_parity(tmp: str) -> None:
         run(conv_cmd)
 
         run(
-            [DS4_BIN, "--cpu", "-m", gguf, "--first-token-test", "-p", "Hi"],
+            [DS4_BIN, "--cpu", *(["--quality"] if gpu_flag == "--metal" else []),
+             "-m", gguf, "--first-token-test", "-p", "Hi"],
             env={**lock_env, "DS4_M5_FT_TOKENS": tok_csv, "DS4_M5_FT_OUT": cpu_bin},
         )
         cpu = load_f32(cpu_bin)
@@ -669,6 +670,9 @@ def test_metal_vs_cpu_parity(tmp: str) -> None:
         T = len(seq8)
 
         chunks = ("8", "3", "1") if quant == "f32" else ("8", "1")
+        if gpu_flag == "--metal" and quant == "f32" and exp_quant is None:
+            # The DSA mini uses all four keys in the first chunk, then selects four of eight.
+            chunks += ("8-f16", "4-f16", "1-f16")
         # The 256-column MXFP4 up kernel rounds activations to Q8 on CUDA.
         # Test both production MMQ and the unrounded FP32 path against CPU.
         mixed_cuda = gpu_flag == "--cuda" and exp_quant == "mxfp4-q2_k"
@@ -679,9 +683,11 @@ def test_metal_vs_cpu_parity(tmp: str) -> None:
         mads = {}
         for ch in chunks:
             m_bin = os.path.join(tmp, f"{label}_m{ch}.bin")
+            quality = ((gpu_flag == "--metal" and not ch.endswith("-f16"))
+                       or ch.endswith("-quality") or (mixed_cuda and "-" not in ch))
             run(
                 [DS4_BIN, gpu_flag, "-m", gguf, "--first-token-test", "-p", "Hi",
-                 *(["--quality"] if ch.endswith("-quality") or (mixed_cuda and "-" not in ch) else [])],
+                 *(["--quality"] if quality else [])],
                 env={
                     **lock_env,
                     "DS4_M5_FT_TOKENS": tok_csv,
@@ -699,7 +705,11 @@ def test_metal_vs_cpu_parity(tmp: str) -> None:
                 max(range(V), key=lambda i: cpu[t * V + i]) == max(range(V), key=lambda i: got[t * V + i])
                 for t in range(T)
             )
-            if ch.endswith("-quality"):
+            if ch.endswith("-f16"):
+                # Peak absolute logit error was 0.00207 on the mini. Allow for reduction order.
+                assert all(map(math.isfinite, got)) and mad <= 0.003 and arg_ok == T, (label, ch, mad, arg_ok)
+                mads[ch] = mad
+            elif ch.endswith("-quality"):
                 assert mad <= f32_tol and arg_ok == T, (label, ch, mad, arg_ok)
                 mads[ch] = mad
             elif ch.endswith("-mmq"):
@@ -775,7 +785,8 @@ def test_metal_vs_cpu_parity(tmp: str) -> None:
             binary=True,
         )
         p_gpu = run(
-            [DS4_BIN, gpu_flag, "-m", gguf, "-p", "Hello world", "--nothink", "-n", "10", "--temp", "0", "--ctx", "64"],
+            [DS4_BIN, gpu_flag, *(["--quality"] if gpu_flag == "--metal" else []),
+             "-m", gguf, "-p", "Hello world", "--nothink", "-n", "10", "--temp", "0", "--ctx", "64"],
             env=lock_env,
             binary=True,
         )
@@ -1039,8 +1050,13 @@ def test_mtp_speculative_parity(tmp: str) -> None:
         run(conv)
 
         base_args = ["-m", gguf, "-p", "Hello world", "--nothink", "-n", "12", "--temp", "0", "--ctx", "64"]
-        p_cpu = run([DS4_BIN, "--cpu", *base_args], env=lock_env, binary=True)
-        p_cpu_mtp = run([DS4_BIN, "--cpu", "--mtp-timing", *base_args], env=lock_env, binary=True)
+        cpu = [DS4_BIN, "--cpu"]
+        if gpu_flag == "--metal" and label == "m5_moe_mtp_f32_dsa":
+            cpu.append("--quality")
+            run([os.path.join(REPO_ROOT, "ds4_test"), "--mistral5-snapshot", gguf], env=lock_env)
+            print("[PASS] Mistral 5 Metal F16 continuation, F32 import and CPU snapshot round trip")
+        p_cpu = run([*cpu, *base_args], env=lock_env, binary=True)
+        p_cpu_mtp = run([*cpu, "--mtp-timing", *base_args], env=lock_env, binary=True)
         assert p_cpu.stdout == p_cpu_mtp.stdout, f"{label} CPU MTP mismatch"
         assert b"Mistral 5 MTP stats: cycles=" in p_cpu_mtp.stderr, f"missing CPU MTP stats:\n{p_cpu_mtp.stderr!r}"
 
@@ -1181,9 +1197,12 @@ def test_vision_multimodal_parity(tmp: str) -> None:
         assert p_cpu.stdout != p_cpu_img2.stdout, f"{label}: distinct images produced identical output"
 
         if gpu_flag:
-            p_gpu = run([DS4_BIN, gpu_flag, *base], env=lock_env, binary=True)
+            gpu = [DS4_BIN, gpu_flag]
+            if gpu_flag == "--metal":
+                gpu.append("--quality")
+            p_gpu = run([*gpu, *base], env=lock_env, binary=True)
             p_ssd = run(
-                [DS4_BIN, gpu_flag, "--ssd-streaming", "--ssd-streaming-cache-experts", "8", *base],
+                [*gpu, "--ssd-streaming", "--ssd-streaming-cache-experts", "8", *base],
                 env=lock_env,
                 binary=True,
             )
@@ -1210,8 +1229,8 @@ def test_vision_multimodal_parity(tmp: str) -> None:
         assert run([DS4_BIN, "--cpu", *embedded], env=lock_env, binary=True).stdout == p_cpu.stdout
         assert run([DS4_BIN, "--cpu", *base], env=lock_env, binary=True).stdout == p_cpu.stdout
         if gpu_flag:
-            assert run([DS4_BIN, gpu_flag, *embedded], env=lock_env, binary=True).stdout == p_gpu.stdout
-            streamed = run([DS4_BIN, gpu_flag, "--ssd-streaming", "--ssd-streaming-cache-experts",
+            assert run([*gpu, *embedded], env=lock_env, binary=True).stdout == p_gpu.stdout
+            streamed = run([*gpu, "--ssd-streaming", "--ssd-streaming-cache-experts",
                             "8", *embedded], env=lock_env, binary=True)
             assert streamed.stdout == p_ssd.stdout
         print(f"[PASS] vision_multimodal_parity ({label}): grid=3x2, img1!=img2!=text, built-in == sidecar")

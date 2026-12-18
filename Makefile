@@ -1563,7 +1563,7 @@ test-download-model:
 	python3 tests/test_model_download.py
 
 .PHONY: test-mistral5
-test-mistral5: ds4
+test-mistral5: ds4 $(if $(filter Darwin,$(UNAME_S)),ds4_test)
 	$(MAKE) -C gguf-tools quants-shared
 	python3 tests/test_mistral5_parity.py
 

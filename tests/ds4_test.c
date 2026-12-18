@@ -3043,6 +3043,197 @@ static void test_metal_inplace_rope_pair_exact(void) {
     TEST_ASSERT(total_affine_tail_mismatch == 0);
 }
 
+static void test_metal_m5_cache_f16(void) {
+    /* 32 queries use paired attention and matrix scoring. One uses split
+     * attention and scalar scoring. Keep even the sparse walk above 256. */
+    enum { N = 305, T = 32, H = 2, D = 256, IH = 4, ID = 128, K = 265 };
+    const size_t page = (size_t)getpagesize();
+    void *model = NULL;
+    TEST_ASSERT(posix_memalign(&model, page, page) == 0);
+    if (!model) return;
+    float *gain = model, *bias = gain + ID;
+    for (int d = 0; d < ID; d++) {
+        gain[d] = d < 2 ? 80000.f : 0.3333f;
+        bias[d] = 0;
+    }
+    ds4_gpu_tensor *kin = ds4_gpu_tensor_alloc(N * D * sizeof(float));
+    ds4_gpu_tensor *vin = ds4_gpu_tensor_alloc(N * D * sizeof(float));
+    ds4_gpu_tensor *xin = ds4_gpu_tensor_alloc(N * ID * sizeof(float));
+    ds4_gpu_tensor *kc = ds4_gpu_tensor_alloc(N * D * sizeof(uint16_t));
+    ds4_gpu_tensor *vc = ds4_gpu_tensor_alloc(N * D * sizeof(uint16_t));
+    ds4_gpu_tensor *ic = ds4_gpu_tensor_alloc(N * ID * sizeof(uint16_t));
+    ds4_gpu_tensor *qi = ds4_gpu_tensor_alloc(T * IH * ID * sizeof(float));
+    ds4_gpu_tensor *wi = ds4_gpu_tensor_alloc(T * IH * sizeof(float));
+    ds4_gpu_tensor *scores = ds4_gpu_tensor_alloc(T * N * sizeof(float));
+    ds4_gpu_tensor *sel = ds4_gpu_tensor_alloc(T * K * sizeof(int32_t));
+    ds4_gpu_tensor *q = ds4_gpu_tensor_alloc(T * H * D * sizeof(float));
+    ds4_gpu_tensor *out = ds4_gpu_tensor_alloc(T * H * D * sizeof(float));
+    ds4_gpu_tensor *buffers[] = {kin, vin, xin, kc, vc, ic, qi, wi, scores, sel, q, out};
+    for (size_t i = 0; i < sizeof(buffers) / sizeof(*buffers); i++) {
+        TEST_ASSERT(buffers[i] != NULL);
+        if (!buffers[i]) goto done;
+    }
+
+    float *k = ds4_gpu_tensor_contents(kin), *v = ds4_gpu_tensor_contents(vin);
+    float *x = ds4_gpu_tensor_contents(xin), *query = ds4_gpu_tensor_contents(q);
+    float *iq = ds4_gpu_tensor_contents(qi), *iw = ds4_gpu_tensor_contents(wi);
+    for (int i = 0; i < N * D; i++) {
+        k[i] = (i % 47 - 23) / 37.f;
+        v[i] = (i % 53 - 26) / 29.f;
+    }
+    k[0] = v[1] = 70000.f;
+    k[1] = v[0] = -70000.f;
+    for (int i = 0; i < N * ID; i += 2) {
+        x[i] = i % 34 < 16 ? 1.f : -1.f;
+        x[i + 1] = -x[i];
+    }
+    for (int i = 0; i < T * H * D; i++)
+        query[i] = (i % 17 - 8) / (i % D < 2 ? 65536.f : 13.f);
+    for (int i = 0; i < T * IH * ID; i++)
+        iq[i] = (i % 31 - 15) / (i % ID < 2 ? 65536.f : 19.f);
+    for (int i = 0; i < T * IH; i++) iw[i] = (i % 7 - 2) / 5.f;
+
+    TEST_ASSERT(ds4_gpu_set_model_map(model, page));
+    TEST_ASSERT(ds4_gpu_m5_kv_store_tensor(kc, vc, kin, vin, N, D, 0, true));
+    TEST_ASSERT(ds4_gpu_m5_layernorm_tensor(ic, xin, model, page, 0, ID * sizeof(float), N, ID, 0, 1e-6f, true));
+    const __fp16 *kh = ds4_gpu_tensor_contents(kc), *vh = ds4_gpu_tensor_contents(vc);
+    const __fp16 *ih = ds4_gpu_tensor_contents(ic);
+    int mismatches = 0;
+    for (int i = 0; i < N * D; i++) {
+        k[i] = (__fp16)fminf(65504.f, fmaxf(-65504.f, k[i]));
+        v[i] = (__fp16)fminf(65504.f, fmaxf(-65504.f, v[i]));
+        mismatches += kh[i] != k[i] || vh[i] != v[i];
+    }
+    /* Each adjacent input pair has mean zero and variance one. */
+    for (int i = 0; i < N * ID; i++) {
+        x[i] = (__fp16)(x[i] * fminf(65504.f, gain[i % ID] / sqrtf(1.f + 1e-6f)));
+        mismatches += ih[i] != x[i];
+    }
+    TEST_ASSERT(mismatches == 0);
+
+    const float *score = ds4_gpu_tensor_contents(scores), *got = ds4_gpu_tensor_contents(out);
+    const int32_t *selected = ds4_gpu_tensor_contents(sel);
+    for (int decode = 0; decode < 2; decode++) {
+        const int rows = decode ? 1 : T;
+        const int pos = N - rows;
+        TEST_ASSERT(ds4_gpu_m5_dsa_select_tensor(sel, scores, qi, wi, ic, rows, pos, IH, ID, K, true));
+        for (int t = 0; t < rows; t++) {
+            for (int j = 0; j <= pos + t; j++) {
+                double ref = 0;
+                for (int h = 0; h < IH; h++) {
+                    const int r = t * IH + h;
+                    double dot = 0;
+                    for (int d = 0; d < ID; d++) dot += (double)iq[r * ID + d] * x[j * ID + d];
+                    ref += iw[r] * fmax(dot, 0);
+                }
+                TEST_ASSERT(fabs(score[t * N + j] - ref / sqrt(IH * ID)) < 2e-6);
+            }
+            for (int i = 0; i < K; i++) {
+                int j = selected[t * K + i];
+                TEST_ASSERT(j >= 0 && j <= pos + t);
+                if (j < 0 || j > pos + t) goto done;
+            }
+        }
+        for (int sparse = 0; sparse < 2; sparse++) {
+            const int top = sparse ? K : 0;
+            TEST_ASSERT(ds4_gpu_m5_attn_nope_mqa_tensor(out, scores, q, kc, vc, top ? sel : NULL,
+                                                        rows, pos, H, 1, D, top, true));
+            for (int r = 0; r < rows * H; r++) {
+                double sum[D] = {0}, den = 0;
+                int count = top ? top : pos + r / H + 1;
+                for (int i = 0; i < count; i++) {
+                    int j = top ? selected[r / H * K + i] : i;
+                    double dot = 0;
+                    for (int d = 0; d < D; d++) dot += (double)query[r * D + d] * k[j * D + d];
+                    double weight = exp(dot / sqrt(D));
+                    den += weight;
+                    for (int d = 0; d < D; d++) sum[d] += weight * v[j * D + d];
+                }
+                for (int d = 0; d < D; d++) {
+                    double ref = sum[d] / den;
+                    TEST_ASSERT(fabs(got[r * D + d] - ref) < 3e-6 * (1 + fabs(ref)));
+                }
+            }
+        }
+    }
+done:
+    for (size_t i = 0; i < sizeof(buffers) / sizeof(*buffers); i++) ds4_gpu_tensor_free(buffers[i]);
+    free(model);
+}
+
+static int test_m5_snapshot(const char *path) {
+    enum { CTX = 64, V = 1024 };
+    int ids[] = {1, 65, 66, 67, 68, 69, 70, 71};
+    ds4_tokens prompt = {.v = ids, .len = 8, .cap = 8};
+    ds4_engine_options opt = {.model_path = path, .backend = DS4_BACKEND_METAL, .quality = true};
+    ds4_engine *e = NULL;
+    ds4_session *s = NULL, *fresh = NULL;
+    ds4_session_snapshot full = {0}, half = {0}, cpu = {0};
+    char err[256] = {0};
+
+    TEST_ASSERT(ds4_engine_open(&e, &opt) == 0);
+    if (!e) goto done;
+    const ds4_context_memory f32 = ds4_context_memory_estimate(opt.backend, CTX);
+    TEST_ASSERT(ds4_session_create(&s, e, CTX) == 0);
+    if (!s) goto done;
+    TEST_ASSERT(ds4_session_sync(s, &prompt, err, sizeof(err)) == 0);
+    TEST_ASSERT(ds4_session_save_snapshot(s, &full, err, sizeof(err)) == 0);
+    ds4_session_free(s);
+    s = NULL;
+    ds4_engine_close(e);
+    e = NULL;
+
+    opt.quality = false;
+    TEST_ASSERT(ds4_engine_open(&e, &opt) == 0);
+    if (!e) goto done;
+    const ds4_context_memory f16 = ds4_context_memory_estimate(opt.backend, CTX);
+    /* The MoE mini has one attention block and one MTP attention head. */
+    TEST_ASSERT(f16.raw_bytes == 2 * 2 * CTX * 64 * sizeof(uint16_t));
+    TEST_ASSERT(f32.raw_bytes == 2 * f16.raw_bytes);
+    TEST_ASSERT(f32.compressed_bytes - f16.compressed_bytes == 2 * CTX * 32 * sizeof(uint16_t));
+    TEST_ASSERT(ds4_session_create(&s, e, CTX) == 0);
+    TEST_ASSERT(ds4_session_create(&fresh, e, CTX) == 0);
+    if (!s || !fresh) goto done;
+    TEST_ASSERT(ds4_session_sync(s, &prompt, err, sizeof(err)) == 0);
+    TEST_ASSERT(ds4_session_save_snapshot(s, &half, err, sizeof(err)) == 0);
+    TEST_ASSERT(full.len == half.len);
+    TEST_ASSERT(ds4_session_load_snapshot(fresh, &half, err, sizeof(err)) == 0);
+    for (int tok = 72; tok < 76; tok++) {
+        float a[V], b[V];
+        TEST_ASSERT(ds4_session_eval(s, tok, err, sizeof(err)) == 0);
+        TEST_ASSERT(ds4_session_eval(fresh, tok, err, sizeof(err)) == 0);
+        TEST_ASSERT(ds4_session_copy_logits(s, a, V) == V);
+        TEST_ASSERT(ds4_session_copy_logits(fresh, b, V) == V);
+        TEST_ASSERT(memcmp(a, b, sizeof(a)) == 0);
+    }
+    TEST_ASSERT(ds4_session_load_snapshot(fresh, &full, err, sizeof(err)) == 0);
+    TEST_ASSERT(ds4_session_eval(fresh, 72, err, sizeof(err)) == 0);
+    ds4_session_free(fresh);
+    fresh = NULL;
+    ds4_session_free(s);
+    s = NULL;
+    ds4_engine_close(e);
+    e = NULL;
+
+    opt.backend = DS4_BACKEND_CPU;
+    TEST_ASSERT(ds4_engine_open(&e, &opt) == 0);
+    if (!e) goto done;
+    TEST_ASSERT(ds4_session_create(&s, e, CTX) == 0);
+    if (!s) goto done;
+    TEST_ASSERT(ds4_session_load_snapshot(s, &half, err, sizeof(err)) == 0);
+    TEST_ASSERT(ds4_session_save_snapshot(s, &cpu, err, sizeof(err)) == 0);
+    TEST_ASSERT(cpu.len == half.len && cpu.len > 0 && !memcmp(cpu.ptr, half.ptr, cpu.len));
+done:
+    if (test_failures) fprintf(stderr, "Mistral 5 snapshot: %s\n", err);
+    ds4_session_free(fresh);
+    ds4_session_free(s);
+    ds4_engine_close(e);
+    ds4_session_snapshot_free(&full);
+    ds4_session_snapshot_free(&half);
+    ds4_session_snapshot_free(&cpu);
+    return test_failures != 0;
+}
+
 static void test_metal_contiguous_f32_f16_roundtrip_exact(void) {
     typedef struct {
         uint32_t n;
@@ -5287,6 +5478,7 @@ static void test_metal_kernel_group(void) {
     test_metal_compressor_ratio4_replay_pack_exact();
     test_metal_compressor_ratio4_direct_pool_exact();
     test_metal_inplace_rope_pair_exact();
+    test_metal_m5_cache_f16();
     test_metal_contiguous_f32_f16_roundtrip_exact();
     test_metal_gathered_kv_stage_exact();
     test_metal_contiguous_compressed_f16_attention_exact();
@@ -7447,6 +7639,9 @@ static void test_run_entry(const ds4_test_entry *entry) {
 }
 
 int main(int argc, char **argv) {
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    if (argc == 3 && !strcmp(argv[1], "--mistral5-snapshot")) return test_m5_snapshot(argv[2]);
+#endif
     if (argc == 4 && (!strcmp(argv[1], "--ds41-render") ||
                       !strcmp(argv[1], "--ds41-render-anthropic"))) {
         ds4_think_mode mode;
