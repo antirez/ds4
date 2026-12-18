@@ -677,6 +677,18 @@ bool ds4_kvstore_byte_prefix_match(const char *text, size_t text_len,
            (prefix_len == 0 || memcmp(text, prefix, prefix_len) == 0);
 }
 
+/* Where the text to evaluate starts after a visible-key match. A Mistral 5
+ * visible key that ends with </s> sits over a session that stopped before
+ * evaluating it, so the suffix has to supply it. A kind of key that is built
+ * without the </s> must not be able to end in this text. */
+size_t ds4_kvstore_visible_suffix_offset(const char *text, size_t key_len, bool mistral5) {
+    const size_t n = sizeof("</s>") - 1;
+    if (mistral5 && key_len >= n && !memcmp(text + key_len - n, "</s>", n)) {
+        return key_len - n;
+    }
+    return key_len;
+}
+
 void ds4_kvstore_tokens_copy_prefix(ds4_tokens *dst, const ds4_tokens *src, int n) {
     dst->len = 0;
     if (!src) return;
@@ -1290,9 +1302,15 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
                 /* The cache lookup was by bytes, but the graph state is still
                  * the exact token history stored in the payload.  Build the
                  * prompt from that exact history and tokenize only the text
-                 * suffix after the byte prefix. */
+                 * suffix missing from the payload. */
+                size_t suffix_off = text_bytes;
+                if (hdr.ext_flags & (DS4_KVSTORE_EXT_RESPONSES_VISIBLE |
+                                     DS4_KVSTORE_EXT_THINKING_VISIBLE)) {
+                    suffix_off = ds4_kvstore_visible_suffix_offset(
+                        prompt_text, text_bytes, ds4_engine_is_mistral5(engine));
+                }
                 ds4_kvstore_build_prompt_from_exact_prefix_and_text_suffix(
-                    engine, loaded_tokens, prompt_text + text_bytes,
+                    engine, loaded_tokens, prompt_text + suffix_off,
                     effective_prompt);
             }
             if (hooks && hooks->load && (hdr.ext_flags & hooks->ext_flag)) {

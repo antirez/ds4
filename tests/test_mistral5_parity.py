@@ -1013,6 +1013,95 @@ def test_server_and_snapshot_roundtrip(tmp: str) -> None:
     print(f"[PASS] server_and_snapshot_roundtrip ({backend_flag}): models={ids}, snapshots={len(kv_files)}, exact_restore=True")
 
 
+def test_mistral5_visible_eos(tmp: str) -> None:
+    """Visible checkpoints stop just before </s>, including on disk."""
+    if not os.path.exists(DS4_SERVER_BIN):
+        print("[SKIP] mistral5_visible_eos (ds4-server not built)")
+        return
+
+    # [/INST] -> A -> EOS, [THINK] -> P -> [/THINK] -> A -> EOS.
+    gguf = os.path.join(tmp, "visible.gguf")
+    cfg = m5c.mini_config()
+    tensors = m5c.make_synthetic_weights(cfg)
+    dim = cfg["dim"]
+    for _, arr, _ in tensors.values():
+        arr[:] = array.array("f", [0.0]) * len(arr)
+    tensors["output_norm.weight"][1][:] = array.array("f", [1.0]) * dim
+    for i, (src, dst) in enumerate(((4, 129), (34, 144), (144, 35), (35, 129), (129, 2))):
+        tensors["token_embd.weight"][1][src * dim + i] = 1.0
+        tensors["output.weight"][1][dst * dim + i] = 2.0
+    w = m5c.GGUFWriter()
+    m5c.write_mistral5_metadata(w, cfg, *m5c.build_synthetic_tekken_tokens(cfg["vocab_size"]))
+    for name, (shape, arr, _) in tensors.items():
+        w.add_tensor(name, shape, m5c.QTYPE_F32, arr.tobytes())
+    w.write(gguf)
+
+    port = _free_port()
+    trace = os.path.join(tmp, "visible.trace")
+    base = f"http://127.0.0.1:{port}/v1"
+    cmd = [DS4_SERVER_BIN, "--cpu", "-m", gguf, "--ctx", "256", "--trace", trace,
+           "--host", "127.0.0.1", "--port", str(port), "--kv-disk-dir", os.path.join(tmp, "visible-kv"),
+           "--kv-cache-min-tokens", "1", "--kv-cache-boundary-trim-tokens", "0",
+           "--kv-cache-boundary-align-tokens", "1"]
+    env = dict(os.environ, DS4_LOCK_FILE=os.path.join(tmp, "visible.lock"))
+    with tempfile.TemporaryFile(mode="w+") as log:
+        proc = subprocess.Popen(cmd, stdout=log, stderr=log, env=env)
+        try:
+            for _ in range(100):
+                if proc.poll() is not None:
+                    log.seek(0)
+                    raise RuntimeError(log.read())
+                try:
+                    _http_json(base + "/models")
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            else:
+                raise RuntimeError("ds4-server did not become ready")
+            # Interleave two conversations to force eviction. Each resumes
+            # from disk, then continues on the same live checkpoint.
+            previous = {}
+            history = [
+                {"role": "user", "content": "Q"},
+                {"role": "assistant", "content": "A"},
+                {"role": "user", "content": "Z"},
+                {"role": "assistant", "content": "A"},
+                {"role": "user", "content": "Y"},
+            ]
+            for chat, n in [(False, 1), (True, 1), (False, 3), (False, 5), (True, 3), (True, 5)]:
+                if chat:
+                    r = _http_json(base + "/chat/completions", {
+                        "model": "mistral-5-mini", "messages": history[:n], "think": True,
+                        "reasoning_effort": "low", "temperature": 0.0, "max_tokens": 8})
+                    msg = r["choices"][0]["message"]
+                    assert msg["content"] == "A" and msg["reasoning_content"] == "P", msg
+                else:
+                    r = _http_json(base + "/responses", {
+                        "model": "mistral-5-mini-chat", "input": history[:n],
+                        "reasoning": {"effort": "none"}, "temperature": 0.0, "max_output_tokens": 8})
+                    assert r["output"][0]["content"][0]["text"] == "A", r
+                usage = r["usage"]
+                key = "prompt_tokens" if chat else "input_tokens"
+                if n > 1:
+                    # Reuse the whole sampled turn (including hidden P), then
+                    # append </s>[INST]Z[/INST] (or Y) and, for Chat, [THINK].
+                    cached = usage[key + "_details"]["cached_tokens"]
+                    assert cached == previous[chat], (chat, n, usage)
+                    assert usage[key] - cached == (5 if chat else 4), (chat, n, usage)
+                previous[chat] = usage["total_tokens"]
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+    with open(trace) as fp:
+        sources = re.findall(r"^cache_source: (.+)$", fp.read(), re.MULTILINE)
+    assert sources[2:] == ["disk-text", "responses-visible", "disk-text", "thinking-visible"], sources
+    print("[PASS] mistral5_visible_eos (disk and live)")
+
+
 def test_mtp_speculative_parity(tmp: str) -> None:
     """Verify embedded Mistral 5 MTP speculative decoding (--mtp / --mtp-timing)
     is byte-for-byte identical to plain greedy decoding across CPU, GPU (Metal/CUDA/ROCm),
@@ -1307,6 +1396,7 @@ def main() -> None:
         test_metal_ssd_streaming_parity(tmp)
         test_ssd_read_ahead(tmp)
         test_server_and_snapshot_roundtrip(tmp)
+        test_mistral5_visible_eos(tmp)
         test_mtp_speculative_parity(tmp)
         test_vision_multimodal_parity(tmp)
         test_tensor_parallel_parity(tmp)
