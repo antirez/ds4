@@ -54884,6 +54884,10 @@ enum {
     M5_K_MOE_DOWN_MXFP4_SPLIT,
     M5_K_DENSE_GEMV,
     M5_K_TP_FILTER,
+    M5_K_VIS_ROPE,
+    M5_K_VIS_ATTENTION,
+    M5_K_VIS_MERGE,
+    M5_K_VIS_GELU,
     M5_K_COUNT
 };
 
@@ -54910,6 +54914,10 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_moe_down_accum_mxfp4_split",
     "kernel_m5_dense_gemv",
     "kernel_m5_tp_filter_experts",
+    "kernel_m5_vis_rope",
+    "kernel_m5_vis_attention",
+    "kernel_m5_vis_merge",
+    "kernel_m5_vis_gelu",
 };
 
 static id<MTLComputePipelineState> g_m5_pipelines[M5_K_COUNT];
@@ -54980,6 +54988,45 @@ static int m5_dispatch(int kernel, const void *args, size_t args_len,
         ds4_gpu_end_compute_encoder(cb, enc);
         return ds4_gpu_finish_command_buffer(cb, owned, m5_kernel_names[kernel]);
     }
+}
+
+int ds4_gpu_m5_vis_attention(ds4_gpu_tensor *out, ds4_gpu_tensor *q, ds4_gpu_tensor *k,
+        const ds4_gpu_tensor *v, const ds4_gpu_tensor *rc, const ds4_gpu_tensor *rs,
+        uint32_t rows, uint32_t heads) {
+    const uint32_t args[] = { rows, heads };
+    const uint64_t n = (uint64_t)rows * heads * 128u;
+    qwen4_bind b[4];
+    if (!rows || rows % 4u || !heads || n > UINT32_MAX ||
+        !qwen4_vis_t(&b[0], q, n, "m5 vision q") ||
+        !qwen4_vis_t(&b[1], k, n, "m5 vision k") ||
+        !qwen4_vis_t(&b[2], rc, rows * 64u, "m5 vision cos") ||
+        !qwen4_vis_t(&b[3], rs, rows * 64u, "m5 vision sin") ||
+        !m5_dispatch(M5_K_VIS_ROPE, args, sizeof(args), b, 4,
+                     MTLSizeMake((n / 2u + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1))) return 0;
+    return qwen4_vis_t(&b[2], v, n, "m5 vision v") &&
+           qwen4_vis_t(&b[3], out, n, "m5 vision attention") &&
+           m5_dispatch(M5_K_VIS_ATTENTION, args, sizeof(args), b, 4,
+                       MTLSizeMake(rows / 4u, heads, 1), MTLSizeMake(32, 1, 1));
+}
+
+int ds4_gpu_m5_vis_merge(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+        uint32_t width, uint32_t height, uint32_t dim) {
+    const uint32_t args[] = { width, dim };
+    const uint64_t n = (uint64_t)width * height * dim;
+    qwen4_bind b[2];
+    return width && height && dim && !(width % 2u) && !(height % 2u) && n <= UINT32_MAX &&
+           qwen4_vis_t(&b[0], x, n, "m5 vision patches") &&
+           qwen4_vis_t(&b[1], out, n, "m5 vision merge") &&
+           m5_dispatch(M5_K_VIS_MERGE, args, sizeof(args), b, 2,
+                       MTLSizeMake((dim + 255u) / 256u, width * height / 4u, 1), MTLSizeMake(256, 1, 1));
+}
+
+int ds4_gpu_m5_vis_gelu(ds4_gpu_tensor *x, uint32_t n, bool tanh_approx) {
+    const uint32_t args[] = { n, tanh_approx };
+    qwen4_bind b;
+    return n && qwen4_vis_t(&b, x, n, "m5 vision GELU") &&
+           m5_dispatch(M5_K_VIS_GELU, args, sizeof(args), &b, 1,
+                       MTLSizeMake((n + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
 }
 
 int ds4_gpu_m5_embed_replicate_tensor(
