@@ -561,6 +561,7 @@ def build_synthetic_tekken_tokens(vocab_size: int = 1024, num_special: int = 64)
         13: "[IMG_END]",
         17: "[SYSTEM_PROMPT]",
         18: "[/SYSTEM_PROMPT]",
+        32: "[ARGS]",
         34: "[THINK]",
         35: "[/THINK]",
         36: "[MODEL_SETTINGS]",
