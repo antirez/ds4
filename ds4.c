@@ -70489,7 +70489,7 @@ int ds4_engine_generate_argmax(
                                             e->directional_steering_ffn_scale,
                                             emit, done, emit_ud,
                                             progress, progress_ud);
-#ifdef DS4_HAS_QWEN4_METAL
+#ifdef DS4_HAS_QWEN4_STREAM
         e->qwen4_session_bytes -= qwen4_reserved;
 #endif
         return result;
