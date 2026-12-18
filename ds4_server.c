@@ -11768,9 +11768,12 @@ static bool slot_base_save(server *s, server_slot *slot) {
         ds4_vision_prefix_free(vision);
         return false;
     }
-    char *text = xstrndup(slot->live_text, slot->live_text_len);
+    char *text = slot->live_text;
     const size_t text_len = slot->live_text_len;
     const int pos = slot->live_text_pos;
+    slot->live_text = NULL;
+    slot->live_text_len = 0;
+    slot->live_text_pos = 0;
     slot_base_clear(s, slot);
     slot->base_point = point;
     slot->base_vision = vision;
