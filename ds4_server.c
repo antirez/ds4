@@ -10120,6 +10120,23 @@ struct server_slot {
     char *live_text;
     size_t live_text_len;
     int live_text_pos;              /* checkpoint.len at render time; 0 = stale */
+    /* Parent checkpoint of the current live frontier.  The current live may
+     * be an ephemeral branch (side-channel, recap, suggestion); keeping its
+     * parent lets the next request that returns to the main prefix rewind
+     * without re-prefilling the whole conversation. */
+    bool base_valid;
+    int base_pos;
+    char *base_text;
+    size_t base_text_len;
+    ds4_rewind_point *base_point;
+    /* While true the current live is an unconfirmed branch: normal continued
+     * and cold stores are suppressed.  A following request that continues
+     * the branch confirms it and stores the previous frontier first. */
+    bool branch_uncommitted;
+    bool branch_store_override;
+    live_tool_state base_responses_live;
+    live_tool_state base_anthropic_live;
+    visible_live_state base_thinking_live;
 
     job *assigned;
     job *running;
@@ -10573,6 +10590,29 @@ static void visible_live_free(visible_live_state *st) {
     if (!st) return;
     visible_live_clear_locked(st);
     memset(st, 0, sizeof(*st));
+}
+
+static void live_tool_state_copy(live_tool_state *dst,
+                                 const live_tool_state *src) {
+    memset(dst, 0, sizeof(*dst));
+    dst->valid = src->valid;
+    dst->live_tokens = src->live_tokens;
+    dst->visible_text = src->visible_text ? xstrdup(src->visible_text) : NULL;
+    dst->visible_len = src->visible_len;
+    dst->images = src->images;
+    for (int i = 0; i < src->call_ids.len; i++)
+        id_list_push_unique(&dst->call_ids, src->call_ids.v[i]);
+}
+
+static void visible_live_copy(visible_live_state *dst,
+                              const visible_live_state *src) {
+    memset(dst, 0, sizeof(*dst));
+    dst->valid = src->valid;
+    dst->live_tokens = src->live_tokens;
+    dst->visible_text = src->visible_text ? xstrdup(src->visible_text) : NULL;
+    dst->visible_len = src->visible_len;
+    dst->images = src->images;
+    dst->token_text_disk_key = src->token_text_disk_key;
 }
 
 static void thinking_live_clear(server *s, server_slot *slot) {
@@ -11360,6 +11400,7 @@ static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
                                             uint8_t cache_text_ext,
                                             const char *cache_text_key) {
     if (!s || !slot) return false;
+    if (slot->branch_uncommitted && !slot->branch_store_override) return false;
     char err[160] = {0};
     ds4_kvstore_trailer_hooks hooks = kv_cache_tool_map_hooks(s, NULL);
     pthread_mutex_lock(&s->inference_mu);
@@ -11501,6 +11542,7 @@ static void kv_cache_discard_failed_disk_entry(server *s, server_slot *slot,
 
 static void kv_cache_maybe_store_continued(server *s, server_slot *slot) {
     if (!s || !slot) return;
+    if (slot->branch_uncommitted && !slot->branch_store_override) return;
     kv_disk_cache *kc = &s->kv;
     const ds4_tokens *tokens = ds4_session_tokens(slot->session);
     if (!tokens) return;
@@ -11670,6 +11712,75 @@ static bool build_live_prompt_suffix(server *s, server_slot *slot,
 static int live_prefix_rewind_target(bool backend_can_rewind,
                                      int old_pos, int prompt_len, int common);
 
+static void slot_base_clear(server *s, server_slot *slot) {
+    if (!slot) return;
+    if (s) pthread_mutex_lock(&s->tool_mu);
+    free(slot->base_text);
+    slot->base_text = NULL;
+    slot->base_text_len = 0;
+    slot->base_pos = 0;
+    ds4_rewind_point_free(slot->base_point);
+    slot->base_point = NULL;
+    slot->base_valid = false;
+    slot->branch_uncommitted = false;
+    slot->branch_store_override = false;
+    live_tool_state_free(&slot->base_responses_live);
+    live_tool_state_free(&slot->base_anthropic_live);
+    visible_live_free(&slot->base_thinking_live);
+    if (s) pthread_mutex_unlock(&s->tool_mu);
+}
+
+/* Snapshot the current live frontier as the parent of the next branch.  A
+ * backend without a compact rewind point simply leaves base_valid false and
+ * keeps the old single-frontier behavior. */
+static bool slot_base_save(server *s, server_slot *slot) {
+    slot_base_clear(s, slot);
+    if (!s || !slot || !slot->session || !slot->live_text ||
+        slot->live_text_pos <= 0 ||
+        slot->live_text_pos != ds4_session_pos(slot->session))
+        return false;
+    ds4_rewind_point *point = NULL;
+    pthread_mutex_lock(&s->inference_mu);
+    const int rc = ds4_session_save_rewind_point(slot->session, &point);
+    pthread_mutex_unlock(&s->inference_mu);
+    if (rc != 0 || !point) return false;
+    slot->base_point = point;
+    slot->base_pos = slot->live_text_pos;
+    slot->base_text = xstrndup(slot->live_text, slot->live_text_len);
+    slot->base_text_len = slot->live_text_len;
+    pthread_mutex_lock(&s->tool_mu);
+    live_tool_state_copy(&slot->base_responses_live, &slot->responses_live);
+    live_tool_state_copy(&slot->base_anthropic_live, &slot->anthropic_live);
+    visible_live_copy(&slot->base_thinking_live, &slot->thinking_live);
+    slot->base_valid = true;
+    slot->branch_uncommitted = true;
+    pthread_mutex_unlock(&s->tool_mu);
+    return true;
+}
+
+static bool slot_base_restore(server *s, server_slot *slot) {
+    if (!s || !slot || !slot->base_valid || !slot->base_point) return false;
+    pthread_mutex_lock(&s->inference_mu);
+    const int rc = ds4_session_restore_rewind_point(slot->session,
+                                                    slot->base_point);
+    pthread_mutex_unlock(&s->inference_mu);
+    if (rc != 0) return false;
+    free(slot->live_text);
+    slot->live_text = xstrndup(slot->base_text ? slot->base_text : "",
+                               slot->base_text_len);
+    slot->live_text_len = slot->base_text_len;
+    slot->live_text_pos = slot->base_pos;
+    pthread_mutex_lock(&s->tool_mu);
+    live_tool_state_free(&slot->responses_live);
+    live_tool_state_free(&slot->anthropic_live);
+    visible_live_free(&slot->thinking_live);
+    live_tool_state_copy(&slot->responses_live, &slot->base_responses_live);
+    live_tool_state_copy(&slot->anthropic_live, &slot->base_anthropic_live);
+    visible_live_copy(&slot->thinking_live, &slot->base_thinking_live);
+    pthread_mutex_unlock(&s->tool_mu);
+    return true;
+}
+
 typedef enum {
     REUSE_NONE = 0,
     REUSE_RESPONSES_VISIBLE,
@@ -11679,6 +11790,10 @@ typedef enum {
     REUSE_MEMORY_TOKEN,
     REUSE_THINKING_VISIBLE,
     REUSE_MEMORY_TEXT,
+    REUSE_BASE_MEMORY_TOKEN,
+    REUSE_BASE_MEMORY_TEXT,
+    REUSE_BASE_RESPONSES_VISIBLE,
+    REUSE_BASE_THINKING_VISIBLE,
 } slot_reuse_kind;
 
 typedef struct {
@@ -11819,6 +11934,73 @@ static slot_reuse slot_probe_reuse_locked(server *s, server_slot *slot,
         pr.reuse_tokens = live_pos;
         pr.suffix_off = slot->live_text_len;
         return pr;
+    }
+
+    /* The current live is a branch whose parent is still available.  A
+     * request that shares exactly the parent token prefix (or the parent's
+     * rendered text) is returning to the main conversation; rewind before
+     * materialization so only the new suffix is prefilled. */
+    if (slot->base_valid && slot->base_point &&
+        slot->base_pos > 0 && slot->base_pos < live_pos) {
+        if (req->api == API_RESPONSES && ptext &&
+            slot->base_responses_live.valid &&
+            slot->base_responses_live.live_tokens == slot->base_pos &&
+            slot->base_responses_live.visible_text) {
+            visible_image_key vimages;
+            char *vkey = visible_prompt_key(req, ptext, &vimages);
+            if (vkey) {
+                const size_t vlen = strlen(vkey);
+                const size_t old_len = slot->base_responses_live.visible_len;
+                const bool ok = old_len < vlen &&
+                    visible_image_prefix_matches(&vimages,
+                        &slot->base_responses_live.images, old_len) &&
+                    byte_prefix_match(vkey, vlen,
+                        slot->base_responses_live.visible_text, old_len);
+                free(vkey);
+                if (ok) {
+                    pr.kind = REUSE_BASE_RESPONSES_VISIBLE;
+                    pr.reuse_tokens = slot->base_pos;
+                    pr.suffix_off = old_len;
+                    return pr;
+                }
+            }
+        }
+        if (req->kind == REQ_CHAT && req->api != API_RESPONSES && ptext &&
+            slot->base_thinking_live.valid &&
+            slot->base_thinking_live.live_tokens == slot->base_pos &&
+            slot->base_thinking_live.visible_text) {
+            visible_image_key vimages;
+            char *vkey = visible_prompt_key(req, ptext, &vimages);
+            if (vkey) {
+                const size_t vlen = strlen(vkey);
+                const size_t old_len = slot->base_thinking_live.visible_len;
+                const bool ok = old_len < vlen &&
+                    visible_image_prefix_matches(&vimages,
+                        &slot->base_thinking_live.images, old_len) &&
+                    byte_prefix_match(vkey, vlen,
+                        slot->base_thinking_live.visible_text, old_len);
+                free(vkey);
+                if (ok) {
+                    pr.kind = REUSE_BASE_THINKING_VISIBLE;
+                    pr.reuse_tokens = slot->base_pos;
+                    pr.suffix_off = old_len;
+                    return pr;
+                }
+            }
+        }
+        if (common == slot->base_pos && req->prompt.len >= slot->base_pos) {
+            pr.kind = REUSE_BASE_MEMORY_TOKEN;
+            pr.reuse_tokens = slot->base_pos;
+            return pr;
+        }
+        if (ptext && slot->base_text && slot->base_text_len <= plen &&
+            byte_prefix_match(ptext, plen,
+                              slot->base_text, slot->base_text_len)) {
+            pr.kind = REUSE_BASE_MEMORY_TEXT;
+            pr.reuse_tokens = slot->base_pos;
+            pr.suffix_off = slot->base_text_len;
+            return pr;
+        }
     }
 
     return pr;
@@ -13553,6 +13735,28 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
      * the probe selected. */
     slot_reuse reuse = slot_probe_reuse(s, slot, &j->req);
 
+    /* Keep the current live frontier as the parent before this request
+     * extends it.  If the request later turns out to be an ephemeral branch,
+     * the next request that returns to the parent rewinds here.  Base-tier
+     * reuse already has its parent and restores it below. */
+    const bool reuse_base =
+        reuse.kind == REUSE_BASE_MEMORY_TOKEN ||
+        reuse.kind == REUSE_BASE_MEMORY_TEXT ||
+        reuse.kind == REUSE_BASE_RESPONSES_VISIBLE ||
+        reuse.kind == REUSE_BASE_THINKING_VISIBLE;
+    if (!reuse_base && reuse.kind != REUSE_NONE && slot->branch_uncommitted) {
+        /* The previous branch is confirmed by this continuation.  Persist its
+         * frontier before it is replaced by the next branch. */
+        slot->branch_store_override = true;
+        kv_cache_store_current(s, slot, "confirmed");
+        slot->branch_store_override = false;
+    }
+    if (reuse.kind == REUSE_NONE) {
+        slot_base_clear(s, slot);
+    } else if (!reuse_base) {
+        if (!slot_base_save(s, slot)) slot_base_clear(s, slot);
+    }
+
     if (responses_protocol &&
         j->req.responses_requires_live_tool_state &&
         reuse.kind != REUSE_RESPONSES_VISIBLE &&
@@ -13684,6 +13888,66 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         }
         live_materialized = true;
         cache_source = "memory-text";
+        prompt_for_sync = &effective_prompt;
+        break;
+    case REUSE_BASE_MEMORY_TOKEN:
+        if (!slot_base_restore(s, slot)) {
+            cached = 0;
+            cache_source = "none";
+            slot_base_clear(s, slot);
+            break;
+        }
+        live_materialized = true;
+        cache_source = "base-memory-token";
+        slot->branch_uncommitted = true;
+        break;
+    case REUSE_BASE_MEMORY_TEXT:
+        if (!slot_base_restore(s, slot) ||
+            !build_live_prompt_suffix(s, slot, &j->req,
+                j->req.prompt_text + reuse.suffix_off, &effective_prompt)) {
+            cached = 0;
+            cache_source = "none";
+            slot_base_clear(s, slot);
+            break;
+        }
+        live_materialized = true;
+        cache_source = "base-memory-text";
+        slot->branch_uncommitted = true;
+        prompt_for_sync = &effective_prompt;
+        break;
+    case REUSE_BASE_RESPONSES_VISIBLE:
+        if (!slot_base_restore(s, slot) ||
+            !build_live_prompt_suffix(s, slot, &j->req,
+                j->req.prompt_text + reuse.suffix_off, &effective_prompt)) {
+            cached = 0;
+            cache_source = "none";
+            slot_base_clear(s, slot);
+            break;
+        }
+        live_materialized = true;
+        cache_source = "base-responses-visible";
+        slot->branch_uncommitted = true;
+        responses_live_continuation = true;
+        responses_live_match = "visible-prefix";
+        if (responses_live_matches_request(s, slot,
+                                           &j->req.responses_live_call_ids,
+                                           reuse.reuse_tokens))
+            responses_live_match_ids = j->req.responses_live_call_ids.len;
+        prompt_for_sync = &effective_prompt;
+        break;
+    case REUSE_BASE_THINKING_VISIBLE:
+        if (!slot_base_restore(s, slot) ||
+            !build_live_prompt_suffix(s, slot, &j->req,
+                j->req.prompt_text + reuse.suffix_off, &effective_prompt)) {
+            cached = 0;
+            cache_source = "none";
+            slot_base_clear(s, slot);
+            break;
+        }
+        live_materialized = true;
+        cache_source = "base-thinking-visible";
+        slot->branch_uncommitted = true;
+        thinking_live_continuation = true;
         prompt_for_sync = &effective_prompt;
         break;
     case REUSE_NONE:
@@ -15638,6 +15902,7 @@ static void server_close_resources(server *s) {
         live_tool_state_free(&slot->responses_live);
         live_tool_state_free(&slot->anthropic_live);
         visible_live_free(&slot->thinking_live);
+        slot_base_clear(s, slot);
         free(slot->live_text);
         if (slot->session) ds4_session_free(slot->session);
     }
@@ -16253,7 +16518,9 @@ int main(int argc, char **argv) {
         server_log(DS4_LOG_KVCACHE,
                    "ds4-server: persisting resident KV cache before shutdown slot=%d tokens=%d",
                    i, tokens->len);
+        slot->branch_store_override = true;
         kv_cache_store_current(&s, slot, "shutdown");
+        slot->branch_store_override = false;
     }
     server_close_resources(&s);
     return 0;
@@ -16400,6 +16667,40 @@ static void test_slot_probe_and_routing_scores(void) {
     tslot.live_text_pos = 2;
     TEST_ASSERT(slot_probe_reuse_locked(&s, &tslot, &txt.req).kind ==
                 REUSE_NONE);
+
+    /* 5. Base/branch probe: the current live is a branch whose parent is
+     *    still available.  A request returning to the parent token prefix or
+     *    rendered text selects the base tier instead of missing. */
+    tslot.live_text_pos = 3;
+    int dummy_point = 0;
+    tslot.base_valid = true;
+    tslot.base_pos = 2;
+    tslot.base_text = (char *)"hel";
+    tslot.base_text_len = 3;
+    tslot.base_point = (ds4_rewind_point *)&dummy_point;
+    job base_tok = {0};
+    ds4_tokens_push(&base_tok.req.prompt, 5);
+    ds4_tokens_push(&base_tok.req.prompt, 6);
+    ds4_tokens_push(&base_tok.req.prompt, 999);
+    base_tok.req.prompt_text = (char *)"helXYZ";
+    pr = slot_probe_reuse_locked(&s, &tslot, &base_tok.req);
+    TEST_ASSERT(pr.kind == REUSE_BASE_MEMORY_TOKEN);
+    TEST_ASSERT(pr.reuse_tokens == 2);
+    job base_txt = {0};
+    ds4_tokens_push(&base_txt.req.prompt, 99);
+    ds4_tokens_push(&base_txt.req.prompt, 98);
+    ds4_tokens_push(&base_txt.req.prompt, 97);
+    base_txt.req.prompt_text = (char *)"helXYZ";
+    pr = slot_probe_reuse_locked(&s, &tslot, &base_txt.req);
+    TEST_ASSERT(pr.kind == REUSE_BASE_MEMORY_TEXT);
+    TEST_ASSERT(pr.reuse_tokens == 2);
+    TEST_ASSERT(pr.suffix_off == 3);
+    tslot.base_valid = false;
+    tslot.base_point = NULL;
+    tslot.base_text = NULL;
+    tslot.base_text_len = 0;
+    ds4_tokens_free(&base_tok.req.prompt);
+    ds4_tokens_free(&base_txt.req.prompt);
 
     ds4_session_free_test_checkpoint(tslot.session);
     ds4_session_free_test_checkpoint(slots[0].session);
