@@ -362,10 +362,10 @@ typedef struct {
     int pos;
     bool captured;
     bool cancel;
-} test_qwen_prefill_checkpoint;
+} test_prefill_checkpoint;
 
-static void test_qwen_capture_prefill(void *ud, const char *event, int current, int total) {
-    test_qwen_prefill_checkpoint *p = ud;
+static void test_capture_prefill(void *ud, const char *event, int current, int total) {
+    test_prefill_checkpoint *p = ud;
     if (strcmp(event, "prefill_chunk") || current <= 0 || current >= total || p->captured) return;
     p->captured = true;
     p->pos = current;
@@ -375,12 +375,12 @@ static void test_qwen_capture_prefill(void *ud, const char *event, int current, 
     TEST_ASSERT(rc == 0);
 }
 
-static bool test_qwen_cancel_after_checkpoint(void *ud) {
-    test_qwen_prefill_checkpoint *p = ud;
+static bool test_cancel_after_checkpoint(void *ud) {
+    test_prefill_checkpoint *p = ud;
     return p->cancel && p->captured;
 }
 
-static void test_qwen_prefill_scores_equal(ds4_session *a, ds4_session *b) {
+static void test_prefill_scores_equal(ds4_session *a, ds4_session *b) {
     ds4_token_score got[8], want[8];
     TEST_ASSERT(ds4_session_top_logprobs(a, got, 8) == 8);
     TEST_ASSERT(ds4_session_top_logprobs(b, want, 8) == 8);
@@ -390,14 +390,9 @@ static void test_qwen_prefill_scores_equal(ds4_session *a, ds4_session *b) {
     }
 }
 
-static void test_qwen_prefill_checkpoints(void) {
-    ds4_engine *engine = test_get_engine(false);
-    if (!engine || !ds4_engine_is_qwen4(engine)) {
-        puts("prefill-checkpoints: Qwen3.8 model required, skipped");
-        return;
-    }
-    char *saved_chunk = test_save_env("DS4_QWEN4_PREFILL_CHUNK");
-    setenv("DS4_QWEN4_PREFILL_CHUNK", "128", 1);
+static void test_prefill_checkpoints(ds4_engine *engine) {
+    const bool m5 = ds4_engine_is_mistral5(engine);
+    const int ctx = m5 ? 4096 : 1024;
     ds4_session *live = NULL, *reference = NULL, *restored = NULL;
     ds4_tokens prompt = {0};
     buf text = {0};
@@ -405,25 +400,31 @@ static void test_qwen_prefill_checkpoints(void) {
     for (int i = 0; i < 200; i++) buf_puts(&text, "The harbor records the weather and shipping schedules. ");
     ds4_encode_chat_prompt(engine, NULL, text.ptr, DS4_THINK_NONE, &prompt);
     buf_free(&text);
-    TEST_ASSERT(prompt.len > 512);
-    TEST_ASSERT(ds4_session_create(&live, engine, 1024) == 0);
-    TEST_ASSERT(ds4_session_create(&reference, engine, 1024) == 0);
-    TEST_ASSERT(ds4_session_create(&restored, engine, 1024) == 0);
-    if (!live || !reference || !restored || prompt.len <= 512) goto cleanup;
+    TEST_ASSERT(ds4_session_create(&live, engine, ctx) == 0);
+    TEST_ASSERT(ds4_session_create(&reference, engine, ctx) == 0);
+    TEST_ASSERT(ds4_session_create(&restored, engine, ctx) == 0);
+    if (!live || !reference || !restored) goto cleanup;
+    int step = 128;
+    if (m5) step = test_model_backend() == DS4_BACKEND_CPU ? 1 : ds4_session_prefill_cap(live);
+    const int block = step == 1 ? 128 : step;
+    TEST_ASSERT(prompt.len > 0 && ctx > 4 * block);
+    if (prompt.len <= 0 || ctx <= 4 * block) goto cleanup;
+    const int period = prompt.len;
+    while (prompt.len < 4 * block) ds4_tokens_push(&prompt, prompt.v[prompt.len % period]);
 
     for (int round = 0; round < 3; round++) {
-        test_qwen_prefill_checkpoint capture = {.session = live, .cancel = round == 2};
+        test_prefill_checkpoint capture = {.session = live, .cancel = round == 2};
         if (round == 2) ds4_session_invalidate(live);
         ds4_tokens target = prompt;
-        target.len = round == 1 ? 512 : 256;
-        ds4_session_set_progress(live, test_qwen_capture_prefill, &capture);
-        ds4_session_set_cancel(live, test_qwen_cancel_after_checkpoint, &capture);
+        target.len = (round == 1 ? 4 : 2) * block;
+        ds4_session_set_progress(live, test_capture_prefill, &capture);
+        ds4_session_set_cancel(live, test_cancel_after_checkpoint, &capture);
         int rc = ds4_session_sync(live, &target, err, sizeof(err));
         ds4_session_set_progress(live, NULL, NULL);
         ds4_session_set_cancel(live, NULL, NULL);
         TEST_ASSERT(rc == (capture.cancel ? DS4_SESSION_SYNC_INTERRUPTED : 0));
         TEST_ASSERT(capture.captured && capture.payload.path);
-        TEST_ASSERT(capture.pos == (round == 1 ? 384 : 128));
+        TEST_ASSERT(capture.pos == (round == 1 ? 2 * block : 0) + step);
         if (!capture.payload.path) continue;
 
         ds4_session_invalidate(reference);
@@ -436,17 +437,30 @@ static void test_qwen_prefill_checkpoints(void) {
             TEST_ASSERT(ds4_session_load_payload(restored, fp, capture.payload.bytes, err, sizeof(err)) == 0);
             fclose(fp);
             TEST_ASSERT(ds4_session_pos(restored) == capture.pos);
+            TEST_ASSERT(ds4_session_common_prefix(restored, &prefix) == prefix.len);
+            TEST_ASSERT(ds4_session_argmax(restored) == ds4_session_argmax(reference));
             /* Compare against an independent prefill, not the source's possibly
              * stale logits. Also verify the serialized recurrent state by
              * continuing both sessions to the same full prefix. */
-            test_qwen_prefill_scores_equal(restored, reference);
-            if (capture.cancel) test_qwen_prefill_scores_equal(live, reference);
+            test_prefill_scores_equal(restored, reference);
+            if (capture.cancel) test_prefill_scores_equal(live, reference);
             TEST_ASSERT(ds4_session_sync(restored, &target, err, sizeof(err)) == 0);
             if (capture.cancel) TEST_ASSERT(ds4_session_sync(live, &target, err, sizeof(err)) == 0);
-            test_qwen_prefill_scores_equal(restored, live);
+            test_prefill_scores_equal(restored, live);
+            if (m5) {
+                /* A greedy row must survive an exact sync, then yield to the next load. */
+                const int token = ds4_session_argmax(live);
+                TEST_ASSERT(ds4_session_eval_argmax(restored, token, err, sizeof(err)) >= 0);
+                TEST_ASSERT(ds4_session_sync(restored, ds4_session_tokens(restored),
+                                             err, sizeof(err)) == 0);
+                TEST_ASSERT(ds4_session_sync(reference, &target, err, sizeof(err)) == 0);
+                TEST_ASSERT(ds4_session_eval(reference, token, err, sizeof(err)) == 0);
+                test_prefill_scores_equal(restored, reference);
+            }
         }
         ds4_session_payload_file_free(&capture.payload);
     }
+    if (m5) goto cleanup;
     /* Rewind outside a speculative snapshot resets the recurrent graph but
      * retains the transcript. A subsequent sync must replay that prefix,
      * whether it appends new tokens or requests the retained prefix itself. */
@@ -459,18 +473,38 @@ static void test_qwen_prefill_checkpoints(void) {
         TEST_ASSERT(ds4_session_sync(live, &target, err, sizeof(err)) == 0);
         ds4_session_invalidate(reference);
         TEST_ASSERT(ds4_session_sync(reference, &target, err, sizeof(err)) == 0);
-        test_qwen_prefill_scores_equal(live, reference);
+        test_prefill_scores_equal(live, reference);
         const int token = ds4_session_argmax(reference);
         TEST_ASSERT(ds4_session_eval(live, token, err, sizeof(err)) == 0);
         TEST_ASSERT(ds4_session_eval(reference, token, err, sizeof(err)) == 0);
-        test_qwen_prefill_scores_equal(live, reference);
+        test_prefill_scores_equal(live, reference);
     }
 cleanup:
     ds4_session_free(restored);
     ds4_session_free(reference);
     ds4_session_free(live);
     ds4_tokens_free(&prompt);
+}
+
+static void test_qwen_prefill_checkpoints(void) {
+    ds4_engine *engine = test_get_engine(false);
+    if (!engine || !ds4_engine_is_qwen4(engine)) {
+        puts("prefill-checkpoints: Qwen3.8 model required, skipped");
+        return;
+    }
+    char *saved_chunk = test_save_env("DS4_QWEN4_PREFILL_CHUNK");
+    setenv("DS4_QWEN4_PREFILL_CHUNK", "128", 1);
+    test_prefill_checkpoints(engine);
     test_restore_env("DS4_QWEN4_PREFILL_CHUNK", saved_chunk);
+}
+
+static void test_mistral5_prefill_checkpoints(void) {
+    ds4_engine *engine = test_get_engine(false);
+    if (!engine || !ds4_engine_is_mistral5(engine)) {
+        puts("prefill-checkpoints: Mistral 5 model required, skipped");
+        return;
+    }
+    test_prefill_checkpoints(engine);
 }
 
 static void test_qwen_restore_reused_session(void) {
@@ -513,7 +547,7 @@ static void test_qwen_restore_reused_session(void) {
     ds4_session_invalidate(reference);
     TEST_ASSERT(ds4_session_sync(reference, &prefix, err, sizeof(err)) == 0);
     TEST_ASSERT(ds4_session_eval(reference, other.v[other.len - 1], err, sizeof(err)) == 0);
-    test_qwen_prefill_scores_equal(live, reference);
+    test_prefill_scores_equal(live, reference);
 
     /* A truncated logits read must not leave a sampleable checkpoint. */
     FILE *fp = tmpfile();
@@ -8011,6 +8045,7 @@ typedef struct {
 static const ds4_test_entry test_entries[] = {
 #ifndef DS4_NO_GPU
     {"--qwen4-prefill-checkpoints", "qwen4-prefill-checkpoints", "Qwen chunk checkpoints restore matching logits and state", test_qwen_prefill_checkpoints},
+    {"--mistral5-prefill-checkpoints", "mistral5-prefill-checkpoints", "Mistral 5 chunk checkpoints restore matching logits and state", test_mistral5_prefill_checkpoints},
     {"--qwen4-restore-reuse", "qwen4-restore-reuse", "Qwen restore discards old verifier state and rejects truncated payloads", test_qwen_restore_reused_session},
     {"--session-snapshot", "session-snapshot", "session snapshot and recurrent-state round trip", test_session_snapshot_roundtrip},
     {"--session-rewind", "session-rewind", "Qwen3.8 rewind by snapshot restore and by replay", test_session_rewind_replay},

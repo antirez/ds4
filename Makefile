@@ -1557,7 +1557,7 @@ test-download-model:
 	python3 tests/test_model_download.py
 
 .PHONY: test-mistral5
-test-mistral5: ds4 ds4-bench
+test-mistral5: ds4 ds4-bench ds4-server
 	$(MAKE) -C gguf-tools quants-shared
 	python3 tests/test_mistral5_parity.py
 
