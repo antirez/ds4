@@ -63230,6 +63230,12 @@ static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
     /* Start the GPU while the host encodes the rest of the trunk. The
      * command queue preserves layer order; zero restores one submission. */
     uint32_t flush_layer = timing != 2 && n_trunk > 2u ? 2u : 0u;
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+    /* CUDA starts kernels at launch, and ds4_gpu_flush_commands() is a
+     * device-wide synchronization there: with SSD streaming an early flush
+     * only stalls the host mid-token.  DS4_QWEN4_FLUSH_LAYER=N still forces one. */
+    if (g->ssd_streaming) flush_layer = 0u;
+#endif
     const char *flush_env = getenv("DS4_QWEN4_FLUSH_LAYER");
     if (timing != 2 && flush_env && flush_env[0]) {
         char *end = NULL;
