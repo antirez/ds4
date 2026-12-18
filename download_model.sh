@@ -8,6 +8,8 @@ GLM53_FULL_REPO="antirez/glm-5.3-gguf"
 QWEN38_REPO="antirez/qwen3.8-flash-next-gguf"
 QWEN38_MMPROJ_REPO="ggml-org/Qwen3.8-Flash-Next-GGUF"
 QWEN4_35B_REPO="antirez/qwen4-35b-a3b-gguf"
+M5_NANO_REPO="antirez/mistral-5-nano-gguf"
+M5_FLASH_REPO="antirez/mistral-5-flash-gguf"
 REPO="antirez/deepseek-v4-gguf"
 DS41_REPO="antirez/deepseek-v4.1-flash-gguf"
 DS41_Q2_FILE="DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf"
@@ -46,6 +48,14 @@ QWEN38_VISION_FILE="mmproj-Qwen3.8-Flash-Next-Q8_0.gguf"
 QWEN4_35B_Q4_FILE="Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf"
 QWEN4_35B_BF16_FILE="Qwen4-35B-A3B-BF16.gguf"
 
+M5_NANO_BEST_FILE="NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf"
+M5_NANO_BALANCED_FILE="NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-Q2_K.gguf"
+M5_NANO_COMPACT_FILE="NemoChonk-Nano-95B-A7B-Preview-Q8_0-Q2_K.gguf"
+M5_NANO_SMALLEST_FILE="NemoChonk-Nano-95B-A7B-Preview-Q8_0-IQ2_XXS-Q2_K.gguf"
+M5_FLASH_BEST_FILE="NemoChonk-Flash-422B-A24B-Preview-Q8_0-MXFP4.gguf"
+M5_FLASH_BALANCED_FILE="NemoChonk-Flash-422B-A24B-Preview-Q8_0-Q2_K.gguf"
+M5_FLASH_SMALLEST_FILE="NemoChonk-Flash-422B-A24B-Preview-Q8_0-IQ2_XXS-Q2_K.gguf"
+
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 OUT_DIR=${DS4_GGUF_DIR:-"$ROOT/gguf"}
 case "$OUT_DIR" in
@@ -53,6 +63,81 @@ case "$OUT_DIR" in
     *) OUT_DIR="$ROOT/$OUT_DIR" ;;
 esac
 TOKEN=${HF_TOKEN:-}
+
+# Use the same advice in the guide and when selecting a file.
+mistral5_choice() {
+    case "$1" in
+        mistral5-nano-best)
+            MODEL_FILE=$M5_NANO_BEST_FILE
+            size=54.49
+            advice="Start here with 128 GB of RAM. Keeping both expert
+       matrices in Mistral's MXFP4 format gave the best Nano results."
+            ;;
+        mistral5-nano-balanced)
+            MODEL_FILE=$M5_NANO_BALANCED_FILE
+            size=45.66
+            advice="My pick for a 64 GB Mac. Keeping MXFP4 for the up
+       projection and using Q2_K for down saves almost 9 GiB with little
+       loss in quality."
+            ;;
+        mistral5-nano-compact)
+            MODEL_FILE=$M5_NANO_COMPACT_FILE
+            size=36.82
+            advice="If balanced leaves too little room for context, Q2_K
+       on both matrices saves another 9 GiB. We saw a bigger loss on code."
+            ;;
+        mistral5-nano-smallest)
+            MODEL_FILE=$M5_NANO_SMALLEST_FILE
+            size=33.76
+            advice="Use this if the last 3 GiB matter. IQ2_XXS up and
+       Q2_K down scored slightly worse than compact."
+            ;;
+        mistral5-flash-best)
+            MODEL_FILE=$M5_FLASH_BEST_FILE
+            size=226.32
+            advice="Keep both expert matrices in MXFP4 for the best
+       Flash quality if you can afford the disk space and extra SSD reads."
+            ;;
+        mistral5-flash-balanced)
+            MODEL_FILE=$M5_FLASH_BALANCED_FILE
+            size=147.41
+            advice="Start here for SSD streaming with 128 GB of RAM.
+       Calibrated Q2_K saves 79 GiB over best, at some cost to quality,
+       especially on code."
+            ;;
+        mistral5-flash-smallest)
+            MODEL_FILE=$M5_FLASH_SMALLEST_FILE
+            size=133.75
+            advice="Fit more experts in the same RAM. IQ2_XXS up and
+       Q2_K down save 14 GiB over balanced with a small further loss in quality."
+            ;;
+        *) return 1 ;;
+    esac
+    printf '  ./download_model.sh %s\n       %s GiB. %s\n' "$1" "$size" "$advice"
+}
+
+mistral5_guide() {
+    cat <<'EOF'
+Mistral 5
+
+  Pick one file. Each includes Q8_0 dense weights, BF16 vision and MTP.
+  Only the routed experts change. These are file sizes. Leave some RAM
+  for the OS, context and working buffers.
+
+  Nano 95B (7B active)
+EOF
+    for tier in best balanced compact smallest; do
+        mistral5_choice "mistral5-nano-$tier"
+    done
+    echo
+    echo "  Flash 422B (24B active)"
+    echo "  Even the smallest Flash needs --ssd-streaming on a 128 GB machine."
+    for tier in best balanced smallest; do
+        mistral5_choice "mistral5-flash-$tier"
+    done
+    echo
+    echo "  See docs/MISTRAL5.md for the quality and speed measurements."
+}
 
 usage() {
     cat <<EOF
@@ -93,6 +178,7 @@ Usage:
   ./download_model.sh qwen38-vision [--token TOKEN]
   ./download_model.sh qwen4-35b-q4k [--token TOKEN]
   ./download_model.sh qwen4-35b-bf16 [--token TOKEN]
+  ./download_model.sh mistral5           (show the choices without downloading)
 
 Targets:
 
@@ -248,6 +334,8 @@ Targets:
        Unquantized Qwen4-35B-A3B, 105.91 GiB. Includes the same BF16 vision
        encoder, MTP and the 38.15 GiB n-gram table, which can stay on SSD.
 
+$(mistral5_guide)
+
 Options:
   --token TOKEN  Hugging Face token. Otherwise HF_TOKEN or the local HF token
                  cache is used if present.
@@ -269,9 +357,8 @@ Qwen3.8 and Qwen4 include n-grams and MTP. Add --mtp to enable speculation.
 After downloading DSpark support, enable it explicitly:
   ./ds4 --dspark --mtp-model <download directory>/$DS4F_DSPARK_FILE
 
-PRO, V4.1, GLM and Qwen files use the official Hugging Face downloader
-because they are too large, sharded, or nested for the curl path used by the
-smaller DeepSeek Flash GGUF files.
+PRO, V4.1, GLM, Qwen and Mistral files use the official Hugging Face CLI.
+You can pass --token TOKEN after any download target.
 EOF
 }
 
@@ -431,6 +518,22 @@ case "$MODEL" in
         MODEL_FILE=$QWEN4_35B_BF16_FILE
         FORCE_HF_DOWNLOAD=1
         ;;
+    mistral5)
+        mistral5_guide
+        exit 0
+        ;;
+    mistral5-*)
+        if ! mistral5_choice "$MODEL"; then
+            echo "Unknown model: $MODEL" >&2
+            mistral5_guide >&2
+            exit 1
+        fi
+        case "$MODEL" in
+            mistral5-nano-*)  REPO=$M5_NANO_REPO ;;
+            mistral5-flash-*) REPO=$M5_FLASH_REPO ;;
+        esac
+        FORCE_HF_DOWNLOAD=1
+        ;;
     -h|--help|help)
         usage
         exit 0
@@ -522,6 +625,34 @@ artifact_identity() {
             expected_sha=deff0ff86733e9eb9e30b289eb2a499733318d1aed88dd5a696f495584d7ded6
             text_bytes=112813490176
             text_sha=7a56f6d18788f3a02e300ad8ab256e0f3823c139ce8b9acffb407cfdef0fcac7
+            ;;
+        "$M5_NANO_BEST_FILE")
+            expected_bytes=58510837120
+            expected_sha=e48b54426894d4eb86e13927a19609d6bfef94aacf197681c86a90a049e66d6b
+            ;;
+        "$M5_NANO_BALANCED_FILE")
+            expected_bytes=49023321472
+            expected_sha=e935991be58f1984d767266063a83bf953249ddfc07d1a5d473ca23afb7dd42a
+            ;;
+        "$M5_NANO_COMPACT_FILE")
+            expected_bytes=39535805824
+            expected_sha=24db6b0a66070b27be69cdd73a6a8604e86de53a7bc2af3f26129d45223ba2b2
+            ;;
+        "$M5_NANO_SMALLEST_FILE")
+            expected_bytes=36251665792
+            expected_sha=9c5a7cecf1d1e9fa289a086d7d9408991cb4bfe457b981a2d6983582dfe2d6cb
+            ;;
+        "$M5_FLASH_BEST_FILE")
+            expected_bytes=243008308608
+            expected_sha=2014790432c82d61df1ee5089be0dfc91ac8685097d6c4e8cdfa54726241b519
+            ;;
+        "$M5_FLASH_BALANCED_FILE")
+            expected_bytes=158274979200
+            expected_sha=83381daff64de58265787abe2f41cb5ce6aac0e5bd5daba342931fcb008ea470
+            ;;
+        "$M5_FLASH_SMALLEST_FILE")
+            expected_bytes=143609595264
+            expected_sha=82751e3a9b1fb5b5f7520e633ebb6ec414adb2e40539d7017aecdfc0e2b7e5f6
             ;;
         "$DS41_Q2_FILE")
             expected_bytes=365713686528
@@ -962,3 +1093,12 @@ if [ "$MODEL" = qwen38-vision ]; then
     echo "Qwen3.8 vision encoder downloaded. Pass it with --vision, for example:"
     printf '  ./ds4 --vision "%s/%s"\n' "$OUT_DIR" "$QWEN38_VISION_FILE"
 fi
+case "$MODEL" in
+    mistral5-nano-*)
+        echo "Run ./ds4 --ctx 8192 to start. Add --mtp to try speculative decoding."
+        ;;
+    mistral5-flash-*)
+        echo "On a 128 GB machine, start with SSD streaming and an 8K context."
+        echo "  ./ds4 --ssd-streaming --ssd-streaming-cache-experts 60GB --ctx 8192"
+        ;;
+esac

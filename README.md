@@ -189,6 +189,11 @@ and setup.
 With the matching encoder passed as `--vision FILE`, use `/read image.png`
 in the CLI or `view_image` in the native agent.
 
+For [Mistral 5](docs/MODELS.md#mistral-5), run `./download_model.sh mistral5`
+to compare the files before downloading anything. On a 128 GB machine
+I'd start with `./download_model.sh mistral5-nano-best`. On a 64 GB Mac
+I'd use `mistral5-nano-balanced`. Both have the image encoder built in.
+
 Qwen3.8's smaller Q2 release has **41.73 GiB** of main/MTP weights,
 with imatrix IQ2_XXS gate/up experts and padded Q2_K down projections.
 It is the starting option for 64 GB Macs.

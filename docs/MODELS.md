@@ -253,20 +253,34 @@ by converting just the down projections to Q2_K. This makes a surprisingly
 small difference to the model. Quantizing the up projections as well is
 quite a different story. See [the measurements](MISTRAL5.md).
 
-Pick one file from [Nano](https://huggingface.co/antirez/mistral-5-nano-gguf)
-or [Flash](https://huggingface.co/antirez/mistral-5-flash-gguf).
-The sizes below include the Q8_0 dense projections, the MTP predictor
-and the model's own BF16 image encoder.
+Run `./download_model.sh mistral5` to see the choices without downloading
+anything. For instance, on a 64 GB Mac I would run
 
-| `--expert-quant` | Up | Down | Nano | Flash |
-| --- | --- | --- | ---: | ---: |
-| `mxfp4` | MXFP4 | MXFP4 | 54.49 GiB | 226.32 GiB |
-| `mxfp4-q2_k` | MXFP4 | Q2_K | 45.66 GiB | — |
-| `q2_k` | Q2_K | Q2_K | 36.82 GiB | 147.41 GiB |
-| `iq2_xxs` | IQ2_XXS | Q2_K | 33.76 GiB | 133.75 GiB |
+```sh
+./download_model.sh mistral5-nano-balanced
+./ds4 --ctx 8192
+```
 
-Allow extra space for the context and working buffers. Even the
-smallest Flash here needs SSD streaming on a single 128 GB machine.
+Pick one GGUF from [Nano](https://huggingface.co/antirez/mistral-5-nano-gguf)
+or [Flash](https://huggingface.co/antirez/mistral-5-flash-gguf). All seven
+include Q8_0 dense projections, MTP and the model's BF16 image encoder.
+Even `best` uses Q8_0 for the dense weights. It keeps both routed expert
+matrices in Mistral's original MXFP4.
+
+| Download target | Size | Expert up | Expert down |
+| --- | ---: | --- | --- |
+| `mistral5-nano-best` | 54.49 GiB | MXFP4 | MXFP4 |
+| `mistral5-nano-balanced` | 45.66 GiB | MXFP4 | Q2_K |
+| `mistral5-nano-compact` | 36.82 GiB | Q2_K | Q2_K |
+| `mistral5-nano-smallest` | 33.76 GiB | IQ2_XXS | Q2_K |
+| `mistral5-flash-best` | 226.32 GiB | MXFP4 | MXFP4 |
+| `mistral5-flash-balanced` | 147.41 GiB | Q2_K | Q2_K |
+| `mistral5-flash-smallest` | 133.75 GiB | IQ2_XXS | Q2_K |
+
+Allow extra space for the context and working buffers. Even the smallest
+Flash needs SSD streaming on a single 128 GB machine. I would start with
+`mistral5-flash-balanced` there. It saves 79 GiB over `best`. If you want
+to keep more experts in RAM, `smallest` saves another 14 GiB.
 
 On Nano I would try `--mtp` first. The predictor is in the same file.
 On the [short code test](MISTRAL5.md#generating-text-with-nano) we got
@@ -297,10 +311,12 @@ The default without calibration is useful for comparisons but loses quality.
 
 ```sh
 # Nano on a Mac, with a picture.
+./download_model.sh mistral5-nano-best
 ./ds4 --metal -m gguf/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf \
     --ctx 32768 --image photo.jpg -p 'What can you see?'
 
 # Flash on a DGX Spark with a calibrated file.
+./download_model.sh mistral5-flash-balanced
 ./ds4 --cuda --ssd-streaming --ssd-streaming-cache-experts 8000 \
     -m gguf/NemoChonk-Flash-422B-A24B-Preview-Q8_0-Q2_K.gguf --ctx 8192
 ```
