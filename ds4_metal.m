@@ -49141,7 +49141,7 @@ int ds4_gpu_glm53_matmul_bf16(
                     offset:ds4_gpu_tensor_offset(x) atIndex:2];
             [enc setBuffer:ds4_gpu_tensor_buffer(out)
                     offset:ds4_gpu_tensor_offset(out) atIndex:3];
-            [enc setThreadgroupMemoryLength:(bc_out ? 8192u : 6144u) atIndex:0];
+            [enc setThreadgroupMemoryLength:12288u atIndex:0];
             [enc dispatchThreadgroups:MTLSizeMake((n_rows + 31u) / 32u,
                                                   (out_dim + 63u) / 64u, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
