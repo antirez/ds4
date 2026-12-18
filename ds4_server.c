@@ -11934,8 +11934,9 @@ static const char *trace_cache_miss_reason(const trace_cache_diag *d) {
     if (!d || !d->valid) return "unknown";
     if (d->old_pos == 0) return "no-live-checkpoint";
     if (d->rewind_to >= 0) return "live-prefix-rewind";
+    if (d->prompt_len < d->old_pos && d->common == d->prompt_len)
+        return "incoming-prompt-shorter-than-live-checkpoint";
     if (d->common != d->old_pos) return "token-mismatch";
-    if (d->prompt_len < d->old_pos) return "incoming-prompt-shorter-than-live-checkpoint";
     return "live-prefix-match";
 }
 
