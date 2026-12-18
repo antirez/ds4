@@ -76014,6 +76014,28 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
             ok = ok && m5_graph_dense_mm(g->u, m, l->ffn_down, g->ffn_h, T);
             ok = ok && ds4_gpu_m5_wr_write_tensor(g->R, g->u, NULL, m->map, m->size,
                     l->m5_ffn_write->abs_offset, l->m5_ffn_retain->abs_offset, T, E, WR, max_forget);
+        } else if (is_moe && cc_ok && !g->ssd_streaming && g->tp_world <= 1u && M5_CC_BEGIN()) {
+            /* The shared and routed experts are independent until the write. */
+            ok = ok && ds4_gpu_m5_wr_read_rms_tensor(g->normed, g->R, m->map, m->size,
+                    l->m5_ffn_read->abs_offset, l->ffn_norm->abs_offset, T, E, WR, DS4_RMS_EPS);
+            ok = ok && ds4_gpu_m5_moe_experts_up_sqrelu_tensor(g->moe_h, g->latent, g->top_idx,
+                    m->map, m->size, l->ffn_up_exps->abs_offset, l->ffn_up_exps->type,
+                    T, NE, K, LD, FE, g_ds4_m5.sqrelu_clamp);
+            M5_CC_BARRIER();
+            ok = ok && m5_graph_dense_mm(g->ffn_h, m, l->ffn_up_shexp, g->normed, T);
+            ok = ok && ds4_gpu_m5_moe_experts_down_accum_tensor(g->routed_acc, g->moe_h, g->top_idx, g->top_w,
+                    m->map, m->size, l->ffn_down_exps->abs_offset, l->ffn_down_exps->type,
+                    T, NE, K, FE, LD);
+            M5_CC_BARRIER();
+            ok = ok && ds4_gpu_m5_sqrelu_tensor(g->ffn_h, T * FE, g_ds4_m5.sqrelu_clamp);
+            ok = ok && ds4_gpu_m5_rmsnorm_tensor(g->routed_norm, g->routed_acc, m->map, m->size,
+                    l->m5_moe_up_norm->abs_offset, T, LD, 0, DS4_RMS_EPS);
+            M5_CC_BARRIER();
+            ok = ok && m5_graph_dense_mm(g->u_sh, m, l->ffn_down_shexp, g->ffn_h, T);
+            ok = ok && m5_graph_dense_mm(g->u, m, l->m5_moe_up_proj, g->routed_norm, T);
+            M5_CC_END();
+            ok = ok && ds4_gpu_m5_wr_write_tensor(g->R, g->u, g->u_sh, m->map, m->size,
+                    l->m5_ffn_write->abs_offset, l->m5_ffn_retain->abs_offset, T, E, WR, max_forget);
         } else if (is_moe) {
             bool up_done = false;
             /* Shared expert runs before routed experts so that in --ssd-streaming
