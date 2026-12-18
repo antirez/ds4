@@ -68062,6 +68062,8 @@ static int mistral5_session_load_payload(ds4_session *s, FILE *fp, const uint32_
         token_vec_push(&new_checkpoint, (int)tok);
     }
     s->checkpoint_valid = false;
+    /* The stored logits replace a winner kept from an earlier greedy step. */
+    s->m5_argmax_valid = false;
     if (payload_read_bytes(fp, s->logits, (uint64_t)DS4_N_VOCAB * sizeof(float), remaining, err, errlen) != 0) {
         token_vec_free(&new_checkpoint);
         return 1;
@@ -68146,12 +68148,11 @@ static int mistral5_session_load_payload(ds4_session *s, FILE *fp, const uint32_
         return 1;
     }
 #ifdef DS4_HAS_MISTRAL5_GPU
+    /* The payload omits predictor history. Rebuild it on the next decode. */
     if (gpu_ok) {
         g->pos = rows;
-        /* M5S1 stores only target state. Discard drafts from a previous frontier. */
         g->mtp_pos = 0;
         g->mtp_h_rows = 0;
-        s->m5_argmax_valid = false;
     }
 #endif
     token_vec_free(&s->checkpoint);
