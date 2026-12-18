@@ -89000,8 +89000,14 @@ static int ds41_session_speculate(ds4_session *s, int first_token, int cap, int 
         const uint32_t row = count - 1u;
         float confidence;
         if (!ds41_dspark_markov(d, &e->mtp_model, row, tokens[row], &confidence)) goto fail;
-        if (e->dspark_confidence_threshold > 0 &&
-            sigmoid_stable(confidence) < e->dspark_confidence_threshold) break;
+        /* With streamed experts a cycle that drafts nothing costs more than
+         * verifying two rows (60.5 ms against 46.3 + 15 per row on an M5
+         * Max), so the first drafted row is always verified and later rows
+         * pay off from about 0.68. --dspark-confidence still sets those. */
+        const float cut = !e->ssd_streaming ? e->dspark_confidence_threshold :
+            row == 0 ? 0.0f :
+            e->dspark_confidence_threshold_set ? e->dspark_confidence_threshold : 0.68f;
+        if (e->dspark_confidence_threshold > 0 && sigmoid_stable(confidence) < cut) break;
         const float *qlogits = d->host_logits + (uint64_t)row * DS4_N_VOCAB;
         if (exact) {
             float *q = d->draft_probs + (uint64_t)row * DS4_N_VOCAB;
