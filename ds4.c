@@ -75841,6 +75841,20 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
         if (ahead) while (next < g_ds4_m5.n_blocks && !ds4_m5_is_moe(next)) next++;
         const bool predict = ahead && next < g_ds4_m5.n_blocks;
         const bool is_moe = ds4_m5_is_moe(il);
+#ifdef __APPLE__
+        static int overlap_env = -1;
+        if (overlap_env < 0) {
+            const char *v = getenv("DS4_M5_SSD_OVERLAP_ROUTER");
+            overlap_env = (v && v[0] == '0') ? 0 : 1;
+        }
+        /* The lookahead router writes its ids into the shared expert's
+         * scratch, so it keeps the synchronous wait. */
+        const bool overlap_router = overlap_env && is_moe && g->ssd_direct_ptr &&
+                                    !ds4_m5_is_dense_ffn(il) && !predict && !(calib && *calib);
+#else
+        const bool overlap_router = false;
+#endif
+        bool router_pending = false;
 
         /* Shortcut-MoE reads R_in (the wide residual BEFORE the mixer).
          * Computing rx, router top_idx/top_w, and latent BEFORE the mixer
@@ -75871,7 +75885,15 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                         m->map, m->size, q->ffn_exp_probs_b->abs_offset, sample, NE, K,
                         g_ds4_m5.router_bias_logit, g_ds4_m5.routed_scale);
             }
-            if (g->ssd_streaming && ok) {
+            if (g->ssd_streaming && ok && overlap_router) {
+#ifdef __APPLE__
+                /* Commit the router batch and keep encoding: the mixer and
+                 * shared expert do not depend on top_idx, so the GPU runs them
+                 * while the CPU waits for the router and prepares the slots. */
+                ok = ds4_gpu_flush_commands_mark() != 0;
+                router_pending = ok;
+#endif
+            } else if (g->ssd_streaming && ok) {
                 const double tw0 = m5_now_ms();
                 ok = ds4_gpu_end_commands() != 0;
                 in_cmd = false;
@@ -75967,6 +75989,17 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                 /* Commit Mixer + Shared Expert command buffer asynchronously so the GPU
                  * executes them concurrently with CPU parallel NVMe expert pread! */
                 ok = ok && ds4_gpu_flush_commands() != 0;
+                if (ok && router_pending) {
+                    const double tw0 = m5_now_ms();
+                    ok = ds4_gpu_wait_mark() != 0;
+                    g->ssd_wait_ms += (m5_now_ms() - tw0);
+                    router_pending = false;
+                    const void *src = ok ? ds4_gpu_tensor_contents(g->top_idx) : NULL;
+                    if (!src) ok = false;
+                    else memcpy(g->ssd_top_idx_host, src, (size_t)T * K * sizeof(int32_t));
+                }
+#else
+                (void)router_pending;
 #endif
                 m5_ssd_ahead_finish(g, ahead, ok ? T * K : 0);
                 ok = ok && m5_ssd_prepare_layer_from_host(g, l, il, T, ahead, &up_done);
