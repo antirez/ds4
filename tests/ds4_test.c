@@ -7430,6 +7430,8 @@ typedef struct {
 } ds4_test_entry;
 
 static const ds4_test_entry test_entries[] = {
+    /* Server fixtures need the default model shape before an engine selects another family. */
+    {"--server", "server", "server parser/rendering/cache unit tests", test_server_unit_group},
 #ifndef DS4_NO_GPU
     {"--qwen4-prefill-checkpoints", "qwen4-prefill-checkpoints", "Qwen chunk checkpoints restore matching logits and state", test_qwen_prefill_checkpoints},
     {"--mistral5-prefill-checkpoints", "mistral5-prefill-checkpoints", "Mistral 5 chunk checkpoints restore matching logits and state", test_mistral5_prefill_checkpoints},
@@ -7452,7 +7454,6 @@ static const ds4_test_entry test_entries[] = {
     {"--mtp-verify-depth", "mtp-verify-depth", "MTP speculative verify commits autoregressive-identical tokens at draft depth > 2", test_mtp_verify_depth},
     {"--dspark-verify-depth", "dspark-verify-depth", "DSpark speculative verify commits autoregressive-identical tokens at draft depth > 2", test_dspark_verify_depth},
 #endif
-    {"--server", "server", "server parser/rendering/cache unit tests", test_server_unit_group},
 };
 
 static void test_print_help(const char *prog) {
