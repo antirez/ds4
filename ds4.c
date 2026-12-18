@@ -3269,6 +3269,14 @@ static bool model_take_mistral5_vision(ds4_model *vision, ds4_model *m) {
  * a complete vision GGUF. Keeping separate directories lets llama-imatrix
  * load the text model unchanged. model_unmap_qwen_ngrams dropped the whole
  * tail, so map back only the encoder, using the same open file. */
+/* DS4_QWEN4_NO_VISION=1 leaves the built-in encoder unmapped for text-only
+ * use.  On CUDA it would hold 0.84 GiB of VRAM that SSD streaming gives to
+ * the routed-expert cache instead. */
+static bool qwen4_no_vision(void) {
+    const char *v = getenv("DS4_QWEN4_NO_VISION");
+    return v && v[0] == '1';
+}
+
 static bool model_open_qwen_vision(ds4_model *vision, const ds4_model *m) {
     if (m->fd < 0 || !m->ngram_tensor) return false;
     const uint64_t end = m->ngram_file_offset + m->ngram_tensor->bytes;
@@ -79498,7 +79506,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
             embedded_vision = false;
         }
     } else if (!external_vision && graph_backend && !opt->inspect_only &&
-               DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B) {
+               DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B && !qwen4_no_vision()) {
         embedded_vision = model_open_qwen_vision(&e->vision_model, &e->model);
     }
     if (engine_warm_full_model(opt) && DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK41)
