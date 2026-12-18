@@ -855,6 +855,37 @@ def _http_json(url: str, body: dict | None = None) -> dict:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
+def test_bench_snapshot(tmp: str) -> None:
+    import csv
+
+    bench = os.path.join(REPO_ROOT, "ds4-bench")
+    if not os.path.exists(bench):
+        print("[SKIP] bench_snapshot (ds4-bench not built)")
+        return
+    prompt = os.path.join(tmp, "bench.txt")
+    with open(prompt, "w") as fp:
+        fp.write("Mistral 5 benchmark " * 8)
+    for backend in ("--cpu", detect_gpu_flag()):
+        if not backend:
+            continue
+        for label in ("f32_score_dense", "f32_logit_dsa"):
+            model = os.path.join(tmp, label + ".gguf")
+            cmd = [bench, backend, "-m", model, "--prompt-file", prompt,
+                   "--ctx-max", "32", "--ctx-alloc", "64", "--gen-tokens", "2", "--prefill-chunk", "16",
+                   "--dump-frontier-logits-dir", tmp]
+            env = {"DS4_LOCK_FILE": os.path.join(tmp, "ds4.lock")}
+            sweep = run(cmd + ["--ctx-start", "16", "--step-incr", "16"], env=env)
+            first, second = csv.DictReader(sweep.stdout.splitlines())
+            assert int(first["kvcache_bytes"]) > 0 and int(second["ctx_tokens"]) == 32
+            path = os.path.join(tmp, "frontier_000032.logits.json")
+            with open(path) as fp:
+                restored = json.load(fp)["logits"]
+            run(cmd + ["--ctx-start", "32"], env=env)
+            with open(path) as fp:
+                assert restored == json.load(fp)["logits"], (backend, label)
+            print(f"[PASS] {label} ({backend}): restored and cold prefill logits match")
+
+
 def test_server_and_snapshot_roundtrip(tmp: str) -> None:
     """Verify ds4-server /v1/models, /v1/chat/completions, and KV snapshot save/restore
     across server restarts for Mistral 5 Mini."""
@@ -1205,6 +1236,7 @@ def main() -> None:
         test_tokenizer_and_generation(tmp)
         test_metal_vs_cpu_parity(tmp)
         test_metal_ssd_streaming_parity(tmp)
+        test_bench_snapshot(tmp)
         test_server_and_snapshot_roundtrip(tmp)
         test_mtp_speculative_parity(tmp)
         test_vision_multimodal_parity(tmp)
