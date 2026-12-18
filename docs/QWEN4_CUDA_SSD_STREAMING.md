@@ -93,6 +93,22 @@ generation is identical to upstream `main` with zero-copy on, with
 `DS4_QWEN4_NO_VISION=1`, `/read` of an image fails with
 `vision encoder is not loaded`; without it the image is read.
 
+`ds4-bench` on the same machine, `--prompt-file speed-bench/promessi_sposi.txt
+--ctx-start 2048 --ctx-max 14336 --step-incr 4096 --gen-tokens 128
+--prefill-chunk 1024`; this branch with the environment variables of the
+first row above, upstream `main` resident:
+
+| Frontier | Prefill t/s: this branch / `DS4_QWEN4_ZC=0` / upstream | Generation t/s: this branch / `DS4_QWEN4_ZC=0` / upstream |
+| ---: | ---: | ---: |
+| 2048 | 670 / 683 / 110 | 64.3 / 63.8 / 2.23 |
+| 6144 | 1307 / 1418 / 110 | 64.2 / 62.4 / 2.23 |
+| 10240 | 1552 / 1641 / 111 | 70.6 / 61.2 / 2.23 |
+| 14336 | 1576 / 1642 / 112 | 71.5 / 61.3 / 2.24 |
+
+With `--dump-frontier-logits-dir`, the full logits (248,320 values) at every
+frontier are bit-identical to upstream `main`, with zero-copy on and off.
+`make cpu` still builds without warnings.
+
 ## Options
 
 | Variable | Default | Effect |
