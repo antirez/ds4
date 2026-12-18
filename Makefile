@@ -1169,6 +1169,16 @@ tests/test_deepseek41_gguf: tests/test_deepseek41_gguf.o ds4_engram.c $(filter-o
 test-deepseek41-gguf: tests/test_deepseek41_gguf
 	./tests/test_deepseek41_gguf
 
+tests/test_deepseek41_tokens.o: tests/test_deepseek41_tokens.c ds4.c ds4.h
+	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -Wno-unused-function -DDS4_NO_GPU -I. -c -o $@ $<
+
+tests/test_deepseek41_tokens: tests/test_deepseek41_tokens.o ds4_engram.c $(filter-out ds4_cpu.o,$(CPU_CORE_OBJS))
+	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -I. -o $@ $^ $(LDLIBS)
+
+.PHONY: test-deepseek41-tokens
+test-deepseek41-tokens: tests/test_deepseek41_tokens
+	./tests/test_deepseek41_tokens
+
 tests/test_qwen4_ngrams.o: tests/test_qwen4_ngrams.c ds4.c ds4.h
 	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -Wno-unused-function -I. -c -o $@ $<
 
@@ -1625,7 +1635,7 @@ clean:
 	rm -f tests/test_cuda_grouped_q8
 	rm -f tests/test_cuda_v41_fusion
 	rm -f tests/test_cuda_ssd_repack
-	rm -f tests/test_deepseek41_gguf
+	rm -f tests/test_deepseek41_gguf tests/test_deepseek41_tokens
 	rm -f tests/test_deepseek41_graph tests/test_deepseek41_cli
 	rm -f tests/test_deepseek41_dspark
 	rm -f tests/test_deepseek41_rocm gguf-tools/quality-testing/score_official_verify gguf-tools/quality-testing/score_official_verify.o
