@@ -13786,7 +13786,9 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         kv_cache_store_current(s, slot, "confirmed");
         slot->branch_store_override = false;
     }
-    if (reuse.kind == REUSE_NONE) {
+    const bool branch_rewrites_base =
+        reuse.kind == REUSE_MEMORY_REWIND && reuse.reuse_tokens < old_pos;
+    if (reuse.kind == REUSE_NONE || branch_rewrites_base) {
         slot_base_clear(s, slot);
     } else if (!reuse_base) {
         if (!slot_base_save(s, slot)) slot_base_clear(s, slot);
