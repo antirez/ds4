@@ -18,13 +18,16 @@ import argparse
 import array
 import base64
 import ctypes
+from concurrent.futures import ThreadPoolExecutor
 import glob
 import json
 import math
 import os
 import random
+import shutil
 import struct
 import sys
+import tempfile
 
 GGUF_MAGIC = b"GGUF"
 GGUF_VERSION = 3
@@ -307,9 +310,35 @@ class QuantsLib:
             ctypes.c_int,
         ]
         lib.ds4q_repack_mxfp4_raw_mt.restype = ctypes.c_size_t
+        lib.ds4q_iq2_expert.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64]
+        lib.ds4q_iq2_expert.restype = ctypes.c_size_t
+        lib.ds4q_mistral5_refine.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+                                            ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        lib.ds4q_mistral5_refine.restype = ctypes.c_bool
         lib.ds4q_quantize_init(QTYPE_IQ2_XXS)
         self._lib = lib
         return lib
+
+    def iq2_expert(self, values: bytes, shape: tuple[int, ...]) -> bytes:
+        ncols, nrows = shape
+        if len(values) != nrows * ncols * 4:
+            fail("Incorrect FP32 expert size")
+        nbytes = qtype_nbytes(QTYPE_IQ2_XXS, shape)
+        out = ctypes.create_string_buffer(nbytes)
+        if self._ensure_lib().ds4q_iq2_expert(values, out, nrows, ncols) != nbytes:
+            fail("IQ2 expert quantization failed")
+        return out.raw
+
+    def refine_expert(self, values: bytes, shape: tuple[int, int], qtype: int,
+                      encoded: bytes, pc: bytes) -> bytes:
+        cols, rows = shape
+        if (len(pc) != 4 * cols * 4 or len(values) != rows * cols * 4 or
+                len(encoded) != qtype_nbytes(qtype, shape)):
+            fail("Invalid calibration input dimensions")
+        out = ctypes.create_string_buffer(encoded, len(encoded))
+        if not self._ensure_lib().ds4q_mistral5_refine(qtype, values, out, rows, cols, pc):
+            fail("Mistral 5 expert calibration failed")
+        return out.raw
 
     def repack_mxfp4_raw_mt(
         self,
@@ -322,6 +351,8 @@ class QuantsLib:
         lib = self._ensure_lib()
         ncols = shape[0]
         nrows = prod(shape[1:]) if len(shape) > 1 else 1
+        if len(codes) != ncols * nrows // 2 or len(scales) != ncols * nrows // 32:
+            fail("Incorrect packed MXFP4 payload size")
         nbytes = qtype_nbytes(qtype, shape)
         out = bytearray(nbytes)
         out_buf = (ctypes.c_char * nbytes).from_buffer(out)
@@ -343,6 +374,8 @@ class QuantsLib:
         if src_dtype not in fmt_map:
             fail(f"Unsupported safetensors dtype {src_dtype}")
         src_fmt = fmt_map[src_dtype]
+        if len(raw) != prod(shape) * (4 if src_fmt == 0 else 2):
+            fail("Incorrect dense tensor payload size")
         if (src_fmt == 0 and qtype == QTYPE_F32) or (src_fmt == 1 and qtype == QTYPE_F16) or (src_fmt == 2 and qtype == QTYPE_BF16):
             return raw
         lib = self._ensure_lib()
@@ -373,6 +406,10 @@ class QuantsLib:
             return f32_to_f16_bytes(arr)
         if qtype == QTYPE_MXFP4:
             return f32_to_mxfp4_bytes(arr)
+        if qtype == QTYPE_IQ2_XXS:
+            stride = shape[0] * shape[1]
+            return b"".join(self.iq2_expert(arr[i:i+stride].tobytes(), shape[:2])
+                            for i in range(0, len(arr), stride))
         lib = self._ensure_lib()
         n_per_row = shape[0]
         nrows = prod(shape[1:]) if len(shape) > 1 else 1
@@ -486,7 +523,10 @@ class SafetensorsStore:
         start, end = info["data_offsets"]
         fp = self._fps[path]
         fp.seek(base + start)
-        return fp.read(end - start), dtype, shape
+        raw = fp.read(end - start)
+        if len(raw) != end - start:
+            fail(f"{key}: short read from {path}")
+        return raw, dtype, shape
 
     def read_f32(self, key: str) -> tuple[array.array, list[int]]:
         raw, dtype, shape = self.read_raw(key)
@@ -561,8 +601,11 @@ def build_synthetic_tekken_tokens(vocab_size: int = 1024, num_special: int = 64)
         13: "[IMG_END]",
         17: "[SYSTEM_PROMPT]",
         18: "[/SYSTEM_PROMPT]",
+        32: "[ARGS]",
         34: "[THINK]",
         35: "[/THINK]",
+        36: "[MODEL_SETTINGS]",
+        37: "[/MODEL_SETTINGS]",
     }
     for idx, tok in specials.items():
         if idx < num_special:
@@ -689,6 +732,7 @@ def parse_checkpoint_config(src_dir: str) -> dict:
     return {
         "name": name,
         "variant": variant,
+        "mtp": p.get("mtp") or {},
         "dim": dim,
         "vocab_size": int(p.get("vocab_size", 262144)),
         "hidden_dim": int(p["hidden_dim"]),
@@ -800,6 +844,32 @@ class StreamingGGUFWriter:
         return total_bytes
 
 
+def latent_components(path: str, width: int) -> bytes:
+    """Approximate the second moment by four directions and a spherical remainder."""
+    import numpy as np
+    raw = np.fromfile(path, dtype="<f4")
+    if (os.path.getsize(path) != raw.nbytes or len(raw) % width or
+            len(raw) < 5 * width or not np.isfinite(raw).all()):
+        fail(f"{path}: expected at least five complete, finite latent rows")
+    x = raw.reshape(-1, width).astype("float64")
+    h = x.T @ x / len(x)
+    s, v = np.linalg.eigh(h)
+    # A small isotropic penalty protects directions missing from a short trace.
+    noise = s[:-4].sum() + 0.06 * h.trace()
+    if not noise > 0:
+        fail(f"{path}: empty calibration signal")
+    gain = np.sqrt(np.maximum(s[-4:], 0) * width / noise)
+    return (v[:, -4:] * gain).T.astype("float32").tobytes()
+
+
+def expert_format(up: int, down: int | None, is_down: bool) -> int:
+    if not is_down:
+        return up
+    if down is not None:
+        return down
+    return QTYPE_Q2_K if up == QTYPE_IQ2_XXS else up
+
+
 def convert_checkpoint(
     src_dir: str,
     out_path: str,
@@ -808,6 +878,8 @@ def convert_checkpoint(
     lib_path: str | None,
     tokenizer_path: str | None = None,
     n_threads: int = 16,
+    down_qtype: int | None = None,
+    calibration_dir: str | None = None,
 ) -> None:
     cfg = parse_checkpoint_config(src_dir)
     store = SafetensorsStore(src_dir)
@@ -819,12 +891,36 @@ def convert_checkpoint(
     tokens, num_special = load_tekken_tokens(tekken_path, cfg["vocab_size"])
 
     blocks = parse_hybrid_pattern(cfg["hybrid_layer_pattern"])
+    # A missing shard must not silently turn a release with a predictor
+    # into a valid-looking GGUF without it. Older exports may have the
+    # tensors but no MTP entry in params.json, so keep detecting them.
+    mtp = cfg["mtp"]
+    layers = int(mtp.get("n_layers", 0))
+    if layers not in (0, 1):
+        fail(f"Unsupported Mistral MTP layer count {layers}")
     has_real_mtp = store.has("mtp_linear.weight") and store.has("mtp_layers.0.ffn_norm.weight")
+    if layers and not has_real_mtp:
+        fail("params.json declares MTP but the predictor weights are missing or incomplete")
     has_synth_mtp = store.has("mtp.eh_proj.weight")
     if has_real_mtp or has_synth_mtp:
         cfg["n_nextn_predict"] = 1
     w = StreamingGGUFWriter()
     write_mistral5_metadata(w, cfg, tokens, num_special)
+
+    pcs = {}
+    if calibration_dir:
+        if expert_qtype not in (QTYPE_IQ2_XXS, QTYPE_Q2_K):
+            fail("Calibration needs an IQ2_XXS or Q2_K up projection")
+        # Validate all traces before starting a large conversion. The MTP
+        # predictor is absent from ordinary prefill and has no trace.
+        for b in blocks:
+            if b["ffn"] == "E":
+                idx = b["blk"]
+                path = os.path.join(calibration_dir, f"{idx}.act")
+                pcs[f"blk.{idx}.ffn_up_exps.weight"] = latent_components(path, cfg["expert_latent_dim"])
+        w.add_str("mistral5.calibration", "four latent principal components")
+    elif expert_qtype == QTYPE_IQ2_XXS:
+        w.add_str("mistral5.calibration", "per-expert weight energy")
 
     def pick_key(*candidates: str) -> str:
         for k in candidates:
@@ -952,13 +1048,13 @@ def convert_checkpoint(
         plan_dense("mtp.hnorm.weight", "mtp_norm_h.weight", QTYPE_F32, (E,))
         plan_dense("mtp.eh_proj.weight", "mtp_linear.weight", dense_qtype, (2 * E, E))
         plan_dense("mtp.shared_head_norm.weight", "mtp_norm.weight", QTYPE_F32, (E,))
-        if store.has(f"{mlp}.attention.wq.weight"):
+        if mtp.get("dsa") or store.has(f"{mlp}.attention.wq.weight"):
             plan_dense("mtp.attn_norm.weight", f"{mlp}.attention_norm.weight", QTYPE_F32, (E,))
             plan_dense("mtp.attn_q.weight", f"{mlp}.attention.wq.weight", dense_qtype, (E, H * HD))
             plan_dense("mtp.attn_k.weight", f"{mlp}.attention.wk.weight", dense_qtype, (E, cfg["n_kv_heads"] * HD))
             plan_dense("mtp.attn_v.weight", f"{mlp}.attention.wv.weight", dense_qtype, (E, cfg["n_kv_heads"] * HD))
             plan_dense("mtp.attn_output.weight", f"{mlp}.attention.wo.weight", dense_qtype, (H * HD, E))
-            if cfg["dsa_n_heads"] > 0 and store.has(f"{mlp}.attention.indexer.wq_b.weight"):
+            if cfg["dsa_n_heads"] > 0 and (mtp.get("dsa") or store.has(f"{mlp}.attention.indexer.wq_b.weight")):
                 ih = cfg["dsa_n_heads"]
                 idim = cfg["dsa_head_dim"]
                 plan_dense("mtp.idx_q_norm.weight", f"{mlp}.attention.indexer.q_input_norm.weight", QTYPE_F32, (E,))
@@ -969,9 +1065,9 @@ def convert_checkpoint(
                 plan_dense("mtp.idx_k_norm.bias", f"{mlp}.attention.indexer.k_norm.bias", QTYPE_F32, (idim,))
                 plan_dense("mtp.idx_weights.weight", f"{mlp}.attention.indexer.weights_proj.weight", dense_qtype, (E, ih))
         plan_dense("mtp.ffn_norm.weight", f"{mlp}.ffn_norm.weight", QTYPE_F32, (E,))
-        if store.has(f"{mlp}.shortcut_moe_pre_norm.weight"):
+        if mtp.get("shortcut_moe") or store.has(f"{mlp}.shortcut_moe_pre_norm.weight"):
             plan_dense("mtp.moe_sc_norm.weight", f"{mlp}.shortcut_moe_pre_norm.weight", QTYPE_F32, (E,))
-        if store.has(f"{mlp}.gate.weight"):
+        if mtp.get("is_moe") or store.has(f"{mlp}.gate.weight"):
             plan_dense("mtp.ffn_gate_inp.weight", f"{mlp}.gate.weight", QTYPE_F32, (E, NE))
             plan_dense("mtp.ffn_exp_probs_b", f"{mlp}.router_biases", QTYPE_F32, (NE,))
             plan_dense("mtp.moe_down_proj.weight", f"{mlp}.routed_expert_down_proj.weight", dense_qtype, (E, LD))
@@ -1016,7 +1112,12 @@ def convert_checkpoint(
                 fail(f"{w0_key}: expected {[out_d, in_d]} (or packed MXFP4 {[out_d, in_d // 2]}), got {info['dtype']} {info['shape']}")
 
         gguf_shape = (in_d, out_d, NE)
+        # Match the DeepSeek two-bit recipe, including the embedded MTP layer.
+        # Squared ReLU experts have just two matrices, up (w1) and down (w2).
+        qt = expert_format(expert_qtype, down_qtype, wname == "w2")
 
+        if gguf_name in pcs and not packed_mxfp4:
+            fail(f"{gguf_name}: calibration expects the packed MXFP4 checkpoint")
         def _write_exps(
             fp,
             _gname=gguf_name,
@@ -1027,17 +1128,32 @@ def convert_checkpoint(
             _idx=exp_idx,
             _tot=len(deferred_experts),
             _packed=packed_mxfp4,
+            _qt=qt,
         ) -> int:
             skey = f"{_lp}.experts.{_wn}"
             if store.has(skey):
                 arr, _ = store.read_f32(skey)
                 arr = transpose_3d_in_out(arr, NE, _in, _out)
-                payload = ql.encode_f32_array(arr, (_in, _out, NE), expert_qtype)
+                payload = ql.encode_f32_array(arr, (_in, _out, NE), _qt)
                 fp.write(payload)
                 return len(payload)
             written = 0
-            # Batch 16 experts per C multithreaded call for maximal throughput & tiny RAM (~100 MB)
-            batch_e = 16
+            # The input stream is ordered. Queue at most one batch at a time
+            # so peak RAM scales with the worker count, not the layer size.
+            pc = pcs.get(_gname)
+            per_expert = _qt == QTYPE_IQ2_XXS or pc is not None
+            batch_e = min(n_threads, 64) if per_expert else 16
+
+            def encode_packed(pair):
+                codes, scales = pair
+                shape = (_in, _out)
+                values = ql.repack_mxfp4_raw_mt(codes, scales, shape, QTYPE_F32, 1)
+                encoded = (ql.iq2_expert(values, shape) if _qt == QTYPE_IQ2_XXS else
+                           ql.encode_raw_mt(values, "F32", shape, _qt, 1))
+                if pc is not None:
+                    encoded = ql.refine_expert(values, shape, _qt, encoded, pc)
+                return encoded
+
             for e0 in range(0, NE, batch_e):
                 e1 = min(NE, e0 + batch_e)
                 if _packed:
@@ -1052,11 +1168,16 @@ def convert_checkpoint(
                             fail(f"{_lp}.experts.{e}.{_wn}.weight_scale: expected U8 {[_out, _in // 32]}, got {sdt} {ssh}")
                         code_chunks.append(craw)
                         scale_chunks.append(sraw)
+                    if per_expert:
+                        with ThreadPoolExecutor(max_workers=batch_e) as pool:
+                            for encoded in pool.map(encode_packed, zip(code_chunks, scale_chunks)):
+                                written += fp.write(encoded)
+                        continue
                     payload = ql.repack_mxfp4_raw_mt(
                         b"".join(code_chunks),
                         b"".join(scale_chunks),
                         (_in, _out, e1 - e0),
-                        expert_qtype,
+                        _qt,
                         n_threads=n_threads,
                     )
                 else:
@@ -1071,14 +1192,20 @@ def convert_checkpoint(
                         elif dt != dtype0:
                             fail(f"mixed dtypes in {_lp}.experts.*.{_wn}")
                         chunks.append(raw)
-                    joined = b"".join(chunks)
-                    payload = ql.encode_raw_mt(joined, dtype0, (_in, _out, e1 - e0), expert_qtype, n_threads=n_threads)
+                    if _qt == QTYPE_IQ2_XXS:
+                        def iq2_raw(chunk):
+                            values = ql.encode_raw_mt(chunk, dtype0, (_in, _out), QTYPE_F32, 1)
+                            return ql.iq2_expert(values, (_in, _out))
+                        with ThreadPoolExecutor(max_workers=batch_e) as pool:
+                            payload = b"".join(pool.map(iq2_raw, chunks))
+                    else:
+                        payload = ql.encode_raw_mt(b"".join(chunks), dtype0, (_in, _out, e1 - e0), _qt, n_threads=n_threads)
                 fp.write(payload)
                 written += len(payload)
             print(f"  [{_idx + 1:2d}/{_tot}] {_gname} ({written / (1 << 20):.1f} MiB)", flush=True)
             return written
 
-        w.plan_tensor(gguf_name, gguf_shape, expert_qtype, _write_exps)
+        w.plan_tensor(gguf_name, gguf_shape, qt, _write_exps)
 
     try:
         total_bytes = w.write(out_path)
@@ -1625,8 +1752,22 @@ def build_synthetic_mini(
     tokens_csv: str | None,
     lib_path: str | None,
     with_moe_mtp: bool = False,
+    down_qtype: int | None = None,
 ) -> None:
     cfg = mini_config(bias_space=bias_space, with_dsa=with_dsa, with_mtp=with_mtp, with_moe_mtp=with_moe_mtp)
+    if expert_qtype in (QTYPE_IQ2_XXS, QTYPE_Q2_K) or down_qtype == QTYPE_Q2_K:
+        cfg.update(head_dim=256, expert_latent_dim=256, expert_hidden_dim=256)
+        # Keep the original MXFP4 up / Q2_K down fixture for the CUDA
+        # activation rounding test. Exercise both production head shapes
+        # in the IQ2 and Q2_K fixtures.
+        if expert_qtype in (QTYPE_IQ2_XXS, QTYPE_Q2_K):
+            cfg.update(gdp_qk_heads=2, gdp_v_heads=2, gdp_qk_head_dim=128, gdp_v_head_dim=64)
+            if with_dsa:
+                cfg.update(dsa_n_heads=4 if bias_space == "score" else 8, dsa_head_dim=128)
+                # The 97-row test also crosses the GPU radix selector boundary.
+                if expert_qtype == QTYPE_IQ2_XXS:
+                    # The MTP test crosses both 256 keys and the DSA cutoff.
+                    cfg.update(dsa_top_k=265 if with_moe_mtp else 65)
     tokens, num_special = build_synthetic_tekken_tokens(cfg["vocab_size"], 64)
     tensors = make_synthetic_weights(cfg, seed=seed)
     ql = QuantsLib(lib_path)
@@ -1637,7 +1778,7 @@ def build_synthetic_mini(
         if not quantizable:
             qt = QTYPE_F32
         elif name.endswith("_exps.weight"):
-            qt = expert_qtype
+            qt = expert_format(expert_qtype, down_qtype, name.endswith("down_exps.weight"))
         else:
             qt = dense_qtype
         payload = ql.encode_f32_array(arr, shape, qt)
@@ -1655,6 +1796,22 @@ def build_synthetic_mini(
             fp.write(flat.tobytes())
         top = [max(range(len(r)), key=lambda i: r[i]) for r in logits]
         print(f"Wrote reference logits: {ref_out} (tokens={seq}, argmax={top})")
+
+
+def append_vision(model_path: str, vision_path: str) -> None:
+    """Append the encoder to a freshly written language GGUF, without requantizing it."""
+    with open(vision_path, "rb") as src, open(model_path, "ab") as dst:
+        if os.path.samestat(os.fstat(src.fileno()), os.fstat(dst.fileno())):
+            fail("language and vision files must be different")
+        start = dst.tell()
+        try:
+            # Keep the second GGUF independently mappable on 4, 16 and 64 KiB hosts.
+            dst.write(bytes(align_up(start, 65536) - start))
+            shutil.copyfileobj(src, dst, 16 << 20)
+            dst.flush()
+        except BaseException:
+            dst.truncate(start)
+            raise
 
 
 def convert_vision_checkpoint(
@@ -1797,6 +1954,9 @@ def build_synthetic_vision(
     """Build a small synthetic mistral5-vision GGUF matching MISTRAL5_MINI (dim=128)."""
     rng = random.Random(seed)
     V_D, V_FF, V_L, V_H, P, S, MAX_IMG = 64, 128, 2, 4, 8, 2, 64
+    # Exercise the production GPU attention shape in the BF16 fixture.
+    if qtype == QTYPE_BF16:
+        V_D, V_FF, V_H = 128, 256, 1
     E = proj_dim
 
     def rarr(n: int, scale: float) -> array.array:
@@ -1859,9 +2019,12 @@ def main() -> None:
     ap.add_argument("--synthetic-vision", action="store_true", help="Generate synthetic Mistral 5 Vision GGUF")
     ap.add_argument("--vision-only", action="store_true", help="Convert only the vision encoder from --src to --out")
     ap.add_argument("--vision-out", default=None, help="Also emit vision encoder GGUF from --src to this path")
+    ap.add_argument("--embed-vision", action="store_true", help="Include the BF16 image encoder in the language GGUF")
     ap.add_argument("--out", default=None, help="Output GGUF file path")
     ap.add_argument("--quant", default="f32", choices=sorted(QTYPE_BY_NAME.keys()), help="Quantization for dense projections")
-    ap.add_argument("--expert-quant", default=None, choices=sorted(QTYPE_BY_NAME.keys()), help="Quantization for routed experts (default: same as --quant)")
+    ap.add_argument("--expert-quant", choices=sorted([*QTYPE_BY_NAME, "mxfp4-q2_k"]),
+                    help="Routed experts. iq2_xxs and mxfp4-q2_k use Q2_K down. Defaults to --quant.")
+    ap.add_argument("--calibration-dir", help="Latent traces from DS4_M5_CALIBRATE_DIR for the two-bit up projection")
     ap.add_argument("--bias-space", default="score", choices=["score", "logit"], help="Router bias space for --synthetic-mini")
     ap.add_argument("--with-dsa", action="store_true", help="Include DSA indexer tensors in --synthetic-mini")
     ap.add_argument("--with-mtp", action="store_true", help="Include embedded dense-FFN MTP predictor tensors in --synthetic-mini")
@@ -1874,9 +2037,25 @@ def main() -> None:
     ap.add_argument("--threads", type=int, default=min(32, os.cpu_count() or 8), help="Quantization worker threads")
     args = ap.parse_args()
 
+    if args.embed_vision and (not args.src or not args.out or args.vision_only or args.vision_out
+                              or args.synthetic_mini or args.synthetic_vision):
+        ap.error("--embed-vision requires --src and --out without a separate vision output")
+    if args.threads < 1:
+        ap.error("--threads must be positive")
+    if args.quant in ("iq2_xxs", "q2_k"):
+        ap.error("Two-bit quantization is supported for --expert-quant only")
     dense_qtype = QTYPE_BY_NAME[args.quant]
-    expert_qtype = QTYPE_BY_NAME[args.expert_quant] if args.expert_quant else dense_qtype
+    # The up projection feeds squared ReLU and is more sensitive to error.
+    # Keep it in the source format in the intermediate-size recipe.
+    down_qtype = None
+    if args.expert_quant == "mxfp4-q2_k":
+        expert_qtype, down_qtype = QTYPE_MXFP4, QTYPE_Q2_K
+    else:
+        expert_qtype = QTYPE_BY_NAME[args.expert_quant] if args.expert_quant else dense_qtype
 
+    if args.calibration_dir and (not args.src or not args.out or args.vision_only or
+                                 expert_qtype not in (QTYPE_IQ2_XXS, QTYPE_Q2_K)):
+        ap.error("--calibration-dir requires --src, --out and --expert-quant iq2_xxs or q2_k")
     if args.synthetic_vision:
         if not args.out:
             ap.error("--out is required for --synthetic-vision")
@@ -1896,6 +2075,7 @@ def main() -> None:
             args.tokens,
             args.quants_lib,
             with_moe_mtp=args.with_moe_mtp,
+            down_qtype=down_qtype,
         )
     elif args.src and args.vision_only:
         out_path = args.out or args.vision_out
@@ -1913,11 +2093,17 @@ def main() -> None:
                 expert_qtype,
                 args.quants_lib,
                 tokenizer_path=args.tokenizer,
+                down_qtype=down_qtype,
+                calibration_dir=args.calibration_dir,
                 n_threads=args.threads,
             )
-        if args.vision_out:
-            vis_qtype = QTYPE_BF16 if (args.quant == "f32" and not args.out) else dense_qtype
-            convert_vision_checkpoint(args.src, args.vision_out, vis_qtype, args.quants_lib, n_threads=args.threads)
+        if args.embed_vision:
+            with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(args.out))) as tmp:
+                encoder = os.path.join(tmp, "vision.gguf")
+                convert_vision_checkpoint(args.src, encoder, QTYPE_BF16, args.quants_lib, n_threads=args.threads)
+                append_vision(args.out, encoder)
+        elif args.vision_out:
+            convert_vision_checkpoint(args.src, args.vision_out, QTYPE_BF16, args.quants_lib, n_threads=args.threads)
     else:
         ap.error("Specify --src <checkpoint_dir>, --synthetic-mini, or --synthetic-vision")
 

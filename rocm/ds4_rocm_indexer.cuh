@@ -1027,10 +1027,14 @@ extern "C" int ds4_gpu_indexer_topk_tensor(
         return 0;
     }
     if (top_k == 1u) {
-        indexer_top1_rows_kernel<256u><<<n_tokens, 256u>>>(
-                (uint32_t *)selected->ptr,
-                (const float *)scores->ptr,
-                n_comp, n_tokens);
+        /* At decode time this is also the vocabulary argmax. Give a
+         * full 262K row more lanes while keeping the same tie rule. */
+        uint32_t *ids = (uint32_t *)selected->ptr;
+        const float *row = (const float *)scores->ptr;
+        if (n_tokens <= 2 && n_comp >= 65536)
+            indexer_top1_rows_kernel<1024><<<n_tokens, 1024>>>(ids, row, n_comp, n_tokens);
+        else
+            indexer_top1_rows_kernel<256><<<n_tokens, 256>>>(ids, row, n_comp, n_tokens);
         return cuda_ok(cudaGetLastError(), "indexer top1 rows launch");
     }
     if (top_k == 512u && n_comp <= 1024u) {

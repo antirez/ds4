@@ -240,50 +240,87 @@ GLM uses graph-selected prefill chunks and does not accept `--prefill-chunk`
 or an external `--mtp-model`. It currently requires `--power 100`.
 Directional steering is supported for GLM 5.3, not GLM 5.2.
 
-## Mistral 5 (NemoChonk Nano & Flash)
+## Mistral 5
 
-DwarfStar supports **Mistral 5 Nano (95B / 7B active)** and **Mistral 5 Flash
-(422B / 24B active)** on Metal and CUDA, including hybrid Gated DeltaProduct +
-NoPE MQA with DSA sparse indexing, Wide Residual (3 streams), Latent Shortcut
-MoE with native MXFP4 routed experts, Multi-Token Prediction (`--mtp`),
-Pixtral vision (`--vision`), SSD expert streaming (`--ssd-streaming`), and
-2-rank tensor parallelism (`--tensor-parallel`).
+The two NemoChonk previews are [Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
+(95B, 7B active) and [Flash](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview)
+(422B, 24B active). Both use the same code on Metal, CUDA and ROCm.
+The agent and the HTTP server speak Mistral's native tool syntax.
 
-Official Hugging Face checkpoints:
+If you have 128 GB, I would start with Nano and leave the experts in
+MXFP4, the format Mistral ships. On a 64 GB Mac you can save almost 9 GiB
+by converting just the down projections to Q2_K. This makes a surprisingly
+small difference to the model. Quantizing the up projections as well is
+quite a different story. See [the measurements](MISTRAL5.md).
 
-| Model | Hugging Face repo |
-| --- | --- |
-| Mistral 5 Nano (95B-A7B) | https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview |
-| Mistral 5 Flash (422B-A24B) | https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview |
+Pick one file from [Nano](https://huggingface.co/antirez/mistral-5-nano-gguf)
+or [Flash](https://huggingface.co/antirez/mistral-5-flash-gguf).
+The sizes below include the Q8_0 dense projections, the MTP predictor
+and the model's own BF16 image encoder.
 
-Convert a downloaded checkpoint to a `ds4` GGUF (`Q8_0` dense + `MXFP4` routed
-experts, plus optional BF16 vision encoder):
+| `--expert-quant` | Up | Down | Nano | Flash |
+| --- | --- | --- | ---: | ---: |
+| `mxfp4` | MXFP4 | MXFP4 | 54.49 GiB | 226.32 GiB |
+| `mxfp4-q2_k` | MXFP4 | Q2_K | 45.66 GiB | — |
+| `q2_k` | Q2_K | Q2_K | 36.82 GiB | 147.41 GiB |
+| `iq2_xxs` | IQ2_XXS | Q2_K | 33.76 GiB | 133.75 GiB |
+
+Allow extra space for the context and working buffers. Even the
+smallest Flash here needs SSD streaming on a single 128 GB machine.
+
+On Nano I would try `--mtp` first. The predictor is in the same file.
+On the [short code test](MISTRAL5.md#generating-text-with-nano) we got
+about 83 tokens/s on the M5 Max, 43 on DGX Spark and 40 on Strix Halo.
+How much it helps depends on what you are generating.
+
+### Converting the weights
+
+Build DwarfStar for your machine first. To convert Nano, run the following
+from the project directory with the Hugging Face CLI installed.
 
 ```sh
-hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir ./NemoChonk-Nano-95B-A7B-Preview
-
-# Language + MTP GGUF (~52 GiB for Nano, ~224 GiB for Flash)
-python3 gguf-tools/mistral5_convert.py \
-  --src ./NemoChonk-Nano-95B-A7B-Preview \
-  --out gguf/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf \
-  --quant q8_0 --expert-quant mxfp4
-
-# Matching Pixtral vision encoder (~3.2 GiB)
-python3 gguf-tools/mistral5_convert.py \
-  --src ./NemoChonk-Nano-95B-A7B-Preview \
-  --vision-out gguf/NemoChonk-Nano-95B-A7B-Preview-Vision-BF16.gguf
+name=NemoChonk-Nano-95B-A7B-Preview
+mkdir -p gguf
+hf download "mistralai/$name" --local-dir "$name"
+make -C gguf-tools quants-shared
+python3 gguf-tools/mistral5_convert.py --src "$name" --quant q8_0 \
+    --expert-quant mxfp4 --embed-vision --out "gguf/$name-Q8_0-MXFP4.gguf"
 ```
 
-Run with CUDA or Metal (add `--mtp` for speculative decoding, `--vision` for
-images, and `--ssd-streaming` on lower-RAM systems). Mistral 5 automatically
-defaults to `min_p = 0.005` across `ds4`, `ds4-server`, `ds4-agent`, and
-`ds4-eval` (override with `--min-p` or `"min_p"` in API requests):
+For Flash set `name=NemoChonk-Flash-422B-A24B-Preview` before downloading
+and converting. For the smaller Nano change `--expert-quant` to
+`mxfp4-q2_k` and use a different output name. For either two-bit recipe,
+[calibrate the up projections](MISTRAL5.md#calibrating-the-two-bit-files).
+The default without calibration is useful for comparisons but loses quality.
+
+### Running it
 
 ```sh
-./ds4 --cuda --mtp \
-  -m gguf/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf \
-  --vision gguf/NemoChonk-Nano-95B-A7B-Preview-Vision-BF16.gguf
+# Nano on a Mac, with a picture.
+./ds4 --metal -m gguf/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf \
+    --ctx 32768 --image photo.jpg -p 'What can you see?'
+
+# Flash on a DGX Spark with a calibrated file.
+./ds4 --cuda --ssd-streaming --ssd-streaming-cache-experts 8000 \
+    -m gguf/NemoChonk-Flash-422B-A24B-Preview-Q8_0-Q2_K.gguf --ctx 8192
 ```
+
+Use `--rocm` on a Strix Halo. The same model files work with `ds4-agent`
+and `ds4-server`. The CLI, agent and server all find the image encoder
+automatically. If you have an older text-only GGUF, use `--vision FILE`
+with the matching encoder. An explicit `--vision` also overrides the
+built-in one. Two-rank `--tensor-parallel` is available on Metal and CUDA.
+
+For prefill the default batch is 2,048 tokens in memory and 4,096
+with SSD streaming. On a single GPU we try smaller batches when
+memory is tight. You can set the batch size with `--prefill-chunk`.
+Smaller batches can involve a lot more disk reads. See the
+[prefill measurements](MISTRAL5.md#prompt-processing).
+
+The default reasoning effort is high. Use `--think-low` or `--think-max`
+to change it. With `--nothink` we omit the reasoning request, but the
+model can still decide to reason. Sampling defaults are temperature 1,
+top-p 1 and min-p 0.005. Use `--temp 0` for greedy decoding.
 
 ## Vision
 

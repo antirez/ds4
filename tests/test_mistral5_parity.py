@@ -158,6 +158,37 @@ def write_safetensors(path: str, tensors: dict[str, tuple[list[int], array.array
             fp.write(c)
 
 
+def test_calibrated_codes() -> None:
+    # Each group is already rounded to its nearest representable value.
+    # A correlated input across two blocks makes rounding one group up
+    # better than rounding both down. Check the actual GGML bit positions.
+    lib = m5c.QuantsLib()
+    for qt in (m5c.QTYPE_IQ2_XXS, m5c.QTYPE_Q2_K):
+        iq = qt == m5c.QTYPE_IQ2_XXS
+        if iq:
+            # Grid 0 is all eights, no sign bits. With d=1/2, each 32
+            # weights decode to 0.5 + the high nibble of the last byte.
+            block = struct.pack("<e", 0.5) + bytes(64)
+            group, base, mask = 32, 0.5, 0x10
+            offsets = (9, len(block) + 65)
+        else:
+            # Scale one, minimum zero. The last code uses bits 6 and 7.
+            block = bytes([1] * 16) + bytes(64) + struct.pack("<ee", 1, 0)
+            group, base, mask = 1, 0.0, 0x40
+            offsets = (16, len(block) + 79)
+        row = block * 2
+        x = array.array("f", [base] * 512)
+        pc = array.array("f", [0.0] * (4 * 512))
+        for i in range(group):
+            x[i] = x[511 - i] = base + 0.4
+            pc[i] = pc[511 - i] = 2.0
+        fit = lib.refine_expert(x.tobytes(), (512, 1), qt, row, pc.tobytes())
+        changed = [(i, a ^ b) for i, (a, b) in enumerate(zip(row, fit)) if a != b]
+        assert changed in ([(offsets[0], 0x10 if iq else 1)], [(offsets[1], mask)]), changed
+        assert lib.refine_expert(x.tobytes(), (512, 1), qt, row, bytes(len(pc) * 4)) == row
+    print("[PASS] calibration corrects correlated rounding across GGML blocks")
+
+
 def test_real_checkpoint_converter(tmp: str) -> None:
     """Build a Mistral consolidated checkpoint (params.json + safetensors + tekken.json),
     convert it via --src, and verify F32 exact parity against Python reference."""
@@ -165,6 +196,8 @@ def test_real_checkpoint_converter(tmp: str) -> None:
     os.makedirs(src_dir, exist_ok=True)
 
     cfg = m5c.mini_config(bias_space="logit", with_dsa=True)
+    # Use one complete GGML superblock in both routed directions.
+    cfg.update(expert_latent_dim=256, expert_hidden_dim=256)
     syn = m5c.make_synthetic_weights(cfg, seed=77)
     blocks = m5c.parse_hybrid_pattern(cfg["hybrid_layer_pattern"])
 
@@ -312,6 +345,17 @@ def test_real_checkpoint_converter(tmp: str) -> None:
     write_safetensors(os.path.join(src_dir, "consolidated.safetensors"), st)
 
     out_gguf = os.path.join(tmp, "from_ckpt.gguf")
+    # The released Nano checkpoint announces MTP in params.json. Forgetting
+    # the predictor shard must fail before the first byte of GGUF is written.
+    params_path = os.path.join(src_dir, "params.json")
+    with open(params_path, "w", encoding="utf-8") as fp:
+        json.dump(dict(params, mtp={"n_layers": 1, "is_moe": True}), fp)
+    missing = subprocess.run([sys.executable, CONVERTER, "--src", src_dir, "--out", out_gguf,
+                              "--quant", "f32"], capture_output=True, text=True)
+    assert missing.returncode and "predictor weights are missing" in missing.stderr, missing.stderr
+    assert not os.path.exists(out_gguf)
+    with open(params_path, "w", encoding="utf-8") as fp:
+        json.dump(params, fp)
     run([sys.executable, CONVERTER, "--src", src_dir, "--out", out_gguf, "--quant", "f32"])
 
     seq = [1, 70, 71, 72, 73, 74, 75]
@@ -444,6 +488,33 @@ def test_real_checkpoint_converter(tmp: str) -> None:
     packed_mad = max(abs(x - y) for x, y in zip(a_ref, a_got))
     assert packed_mad == 0.0, f"packed OCP MXFP4 repack mismatch: mad={packed_mad:.3e}"
 
+    # No external checkpoint or network needed for the calibration round trip.
+    gpu = detect_gpu_flag()
+    if gpu:
+        trace = os.path.join(tmp, "latent")
+        os.mkdir(trace)
+        env = {"DS4_LOCK_FILE": os.path.join(tmp, "ds4.lock"),
+               "DS4_M5_CALIBRATE_DIR": trace, "DS4_M5_FT_CHUNK": "4",
+               "DS4_M5_FT_TOKENS": "1,67,81,69,101,80,73,71"}
+        for _ in range(2):
+            run([DS4_BIN, gpu, "-m", out_packed_mxfp4, "--first-token-test", "-p", "Hi"], env=env)
+            for block in blocks:
+                if block["ffn"] == "E":
+                    path = os.path.join(trace, f"{block['blk']}.act")
+                    assert os.path.getsize(path) == 8 * LD * 4
+        try:
+            import numpy  # noqa: F401
+        except ImportError:
+            print("[SKIP] fitting calibration traces requires NumPy")
+        else:
+            for quant in ("iq2_xxs", "q2_k"):
+                calibrated = os.path.join(tmp, f"fit-{quant}.gguf")
+                run([sys.executable, CONVERTER, "--src", packed_dir, "--out", calibrated,
+                     "--quant", "f32", "--expert-quant", quant, "--calibration-dir", trace])
+                run([DS4_BIN, gpu, "-m", calibrated, "--first-token-test", "-p", "Hi"],
+                    env={"DS4_LOCK_FILE": os.path.join(tmp, "ds4.lock")})
+            print("[PASS] capture, reset, calibrate and reload IQ2_XXS and Q2_K")
+
     img_test = os.path.join(tmp, "packed_vis_48x32.png")
     _write_rgb_png(img_test, 48, 32, "gradient")
     p_vtok = run(
@@ -456,7 +527,44 @@ def test_real_checkpoint_converter(tmp: str) -> None:
     vids = [int(x.strip()) for x in mv.group(1).split(",") if x.strip()]
     expected_vgrid = [10, 10, 10, 12, 10, 10, 10, 13]
     assert any(vids[i : i + len(expected_vgrid)] == expected_vgrid for i in range(len(vids))), vids
+    # The language quantization must not leak into the built-in encoder.
+    # Compare against a separately converted BF16 GGUF, including its directory.
+    combined = os.path.join(tmp, "packed-with-vision.gguf")
+    run([sys.executable, CONVERTER, "--src", packed_dir, "--out", combined,
+         "--quant", "q8_0", "--expert-quant", "mxfp4", "--embed-vision"])
+    with open(combined, "rb") as file, open(out_packed_vis, "rb") as encoder:
+        offset = os.path.getsize(combined) - os.path.getsize(out_packed_vis)
+        assert offset > 0 and offset % 65536 == 0
+        file.seek(offset)
+        assert file.read() == encoder.read()
+    built_in = run(
+        [DS4_BIN, "--cpu", "-m", combined, "--image", img_test,
+         "--dump-tokens", "-p", "Hi", "--nothink"],
+        env={"DS4_LOCK_FILE": os.path.join(tmp, "ds4.lock")},
+    )
+    assert built_in.stdout == p_vtok.stdout
+    print("[PASS] built-in BF16 encoder with Q8_0 language projections")
     print("[PASS] packed_mxfp4_and_vision_converter: lossless MXFP4 repack (mad=0.0) + vision_encoder/adapter grid=3x2")
+
+
+def test_tekken_pieces(tmp: str) -> None:
+    # Offer BPE whole words spanning the boundaries too. Correct splitting
+    # must keep those larger tokens out of the result.
+    vocab, special = m5c.build_synthetic_tekken_tokens()
+    pieces = ["Hello", "World", "HelloWorld", "234", "567", "1234567",
+              "π", "Γεια", "πΓεια", "Ａbc", "ＡbcWorld"]
+    for i, piece in enumerate(pieces):
+        vocab[600+i] = m5c.gpt2_encode_bytes(piece.encode())
+    w = m5c.GGUFWriter()
+    m5c.write_mistral5_metadata(w, m5c.mini_config(), vocab, special)
+    w.add_tensor("dummy", (1,), m5c.QTYPE_F32, bytes(4))
+    path = os.path.join(tmp, "tekken.gguf")
+    w.write(path)
+    p = run([DS4_BIN, "--cpu", "-m", path, "--raw", "--dump-tokens",
+             "-p", "HelloWorld1234567πΓειαＡbcWorld"])
+    ids = json.loads(re.search(r"\[[0-9,\s]+\]", p.stdout).group(0))
+    assert ids == [600, 601, special + ord("1"), 603, 604, 606, 607, 609, 601], ids
+    print("[PASS] Tekken case transitions and right-aligned number groups")
 
 
 def test_tokenizer_and_generation(tmp: str) -> None:
@@ -486,7 +594,9 @@ def test_tokenizer_and_generation(tmp: str) -> None:
     assert m2
     ids_nothink = [int(x.strip()) for x in m2.group(1).split(",") if x.strip()]
     assert ids_nothink[-1] == 4, f"Expected trailing [/INST]=4 for --nothink, got {ids_nothink}"
-    assert ids_nothink == ids_think[:-1], (ids_nothink, ids_think)
+    start, end = ids_think.index(36), ids_think.index(37)
+    assert ids_think[start - 1] == 18 and ids_think[end + 1] == 3
+    assert ids_nothink == ids_think[:start] + ids_think[end+1:-1], (ids_nothink, ids_think)
     print(f"[PASS] tekken_chat_template: think_len={len(ids_think)} nothink_len={len(ids_nothink)}")
 
     # 3. Live --cpu autoregressive generation via ds4_session (greedy --temp 0)
@@ -502,8 +612,10 @@ def test_tokenizer_and_generation(tmp: str) -> None:
 def detect_gpu_flag() -> str | None:
     if sys.platform == "darwin":
         return "--metal"
-    if os.environ.get("DS4_TEST_CUDA") == "1" or os.path.exists("/dev/nvidia0") or os.path.exists("/dev/kfd"):
+    if os.environ.get("DS4_TEST_CUDA") == "1" or os.path.exists("/dev/nvidia0"):
         return "--cuda"
+    if os.path.exists("/dev/kfd"):
+        return "--rocm"
     return None
 
 
@@ -525,6 +637,9 @@ def test_metal_vs_cpu_parity(tmp: str) -> None:
     cases = [
         ("m5_metal_f32_score_dense", "f32", None, "score", False, f32_tol, f32_tol),
         ("m5_metal_f32_logit_dsa", "f32", None, "logit", True, f32_tol, f32_tol),
+        ("m5_f32_mixed_exps", "f32", "mxfp4-q2_k", "score", True, f32_tol, f32_tol),
+        ("m5_f32_q2k_exps", "f32", "q2_k", "score", True, f32_tol, f32_tol),
+        ("m5_f32_iq2_exps", "f32", "iq2_xxs", "logit", True, f32_tol, f32_tol),
         ("m5_metal_f32_mxfp4_exps", "f32", "mxfp4", "score", False, f32_tol, f32_tol),
         ("m5_metal_bf16_score", "bf16", None, "score", False, f32_tol, f32_tol),
         ("m5_metal_q8_logit_dsa", "q8_0", None, "logit", True, f32_tol, 1e-2),
@@ -554,16 +669,24 @@ def test_metal_vs_cpu_parity(tmp: str) -> None:
         T = len(seq8)
 
         chunks = ("8", "3", "1") if quant == "f32" else ("8", "1")
+        # The 256-column MXFP4 up kernel rounds activations to Q8 on CUDA.
+        # Test both production MMQ and the unrounded FP32 path against CPU.
+        mixed_cuda = gpu_flag == "--cuda" and exp_quant == "mxfp4-q2_k"
+        if mixed_cuda:
+            chunks += ("8-mmq", "1-mmq")
+        if gpu_flag == "--cuda" and quant == "q8_0":
+            chunks += ("8-quality", "1-quality")
         mads = {}
         for ch in chunks:
             m_bin = os.path.join(tmp, f"{label}_m{ch}.bin")
             run(
-                [DS4_BIN, gpu_flag, "-m", gguf, "--first-token-test", "-p", "Hi"],
+                [DS4_BIN, gpu_flag, "-m", gguf, "--first-token-test", "-p", "Hi",
+                 *(["--quality"] if ch.endswith("-quality") or (mixed_cuda and "-" not in ch) else [])],
                 env={
                     **lock_env,
                     "DS4_M5_FT_TOKENS": tok_csv,
                     "DS4_M5_FT_OUT": m_bin,
-                    "DS4_M5_FT_CHUNK": ch,
+                    "DS4_M5_FT_CHUNK": ch.split("-")[0],
                     **({"NVIDIA_TF32_OVERRIDE": "0"} if gpu_flag == "--cuda" else {}),
                 },
             )
@@ -576,7 +699,14 @@ def test_metal_vs_cpu_parity(tmp: str) -> None:
                 max(range(V), key=lambda i: cpu[t * V + i]) == max(range(V), key=lambda i: got[t * V + i])
                 for t in range(T)
             )
-            if gpu_flag == "--cuda" and quant == "q8_0":
+            if ch.endswith("-quality"):
+                assert mad <= f32_tol and arg_ok == T, (label, ch, mad, arg_ok)
+                mads[ch] = mad
+            elif ch.endswith("-mmq"):
+                assert min(coses) > 0.999, (label, ch, min(coses))
+                assert arg_ok == T, (label, ch, arg_ok)
+                mads[ch] = mad
+            elif gpu_flag == "--cuda" and quant == "q8_0":
                 # CUDA ds4_gpu_matmul_q8_0_tensor uses fast dp4a/MMQ with Q8_1 activation quantization
                 # (vs FP32 activations on CPU); MXFP4 exactness is verified separately by m5_metal_f32_mxfp4_exps.
                 assert mean_cos >= 0.95, f"{label} chunk={ch}: mean_cos={mean_cos:.6f} < 0.95 (mad={mad:.3e})"
@@ -588,6 +718,52 @@ def test_metal_vs_cpu_parity(tmp: str) -> None:
                 mads[ch] = mad
         summary = ", ".join(f"ch{k}={v:.2e}" for k, v in mads.items())
         print(f"[PASS] {label} ({gpu_name} vs CPU): {summary} argmax={arg_ok}/{T}")
+
+    # A full expert tile, partial tiles, and a final decode-sized tail.
+    # The cache holds only one layer plus three experts. Physical slots can
+    # differ from the router IDs on every pass through the same layer.
+    for label in ("m5_f32_iq2_exps", "m5_f32_q2k_exps", "m5_f32_mixed_exps"):
+        gguf = os.path.join(tmp, label + ".gguf")
+        ids = [1] + [65 + i % 23 for i in range(195)]
+
+        def rows(backend, *opts, chunk=97):
+            out = os.path.join(tmp, "expert-rows.bin")
+            run([DS4_BIN, backend, "-m", gguf, "--first-token-test", "-p", "Hi", *opts],
+                env={**lock_env, "DS4_M5_FT_TOKENS": ",".join(map(str, ids)),
+                     "DS4_M5_FT_OUT": out, "DS4_M5_FT_CHUNK": str(chunk), "NVIDIA_TF32_OVERRIDE": "0"})
+            return load_f32(out)
+
+        ssd = ["--ssd-streaming", "--ssd-streaming-cache-experts", "19"]
+        cpu = rows("--cpu", "--quality")
+        resident = rows(gpu_flag, "--quality")
+        streamed = rows(gpu_flag, "--quality", *ssd)
+        assert len(cpu) == len(resident) == 1024 * len(ids)
+        assert len(streamed) == len(cpu)
+        error = max(abs(a - b) for a, b in zip(cpu, resident))
+        ssd_error = max(abs(a - b) for a, b in zip(cpu, streamed))
+        delta = max(abs(a - b) for a, b in zip(resident, streamed))
+        assert max(error, ssd_error) <= f32_tol, (label, error, ssd_error)
+        # HIP may fuse products differently across lanes in a route tile.
+        assert delta <= (1e-5 if gpu_flag == "--rocm" else 0), (label, delta)
+        if gpu_flag == "--rocm" and label == "m5_f32_mixed_exps":
+            # The fast MXFP4 product splits activations into three BF16
+            # terms. Compare it to the same full-precision CPU reference.
+            fast = rows(gpu_flag)
+            assert len(fast) == len(cpu)
+            assert max(abs(a - b) for a, b in zip(cpu, fast)) <= f32_tol
+        if gpu_flag == "--cuda" and label == "m5_f32_mixed_exps":
+            # The packed up product takes physical slot IDs, while the
+            # grouped down product uses the original expert lists.
+            fast = rows(gpu_flag)
+            assert len(fast) == len(cpu)
+            assert fast == rows(gpu_flag, *ssd)
+            # Compare with the ungrouped path using the same Q8 activation
+            # rounding. A different chunk size also moves the short tail.
+            ungrouped = rows(gpu_flag, chunk=95)
+            assert len(ungrouped) == len(cpu)
+            for i in range(0, len(cpu), 1024):
+                assert cosine(ungrouped[i:i+1024], fast[i:i+1024]) > 0.99999, (label, i // 1024)
+        print(f"[PASS] grouped experts {label}: CPU max errors {error:.2e}/{ssd_error:.2e}, SSD delta {delta:.2e}")
 
     # Byte-identical greedy generation (--cpu vs GPU) on F32 (and Q8_0 on Metal where activations stay FP32)
     gen_labels = ("m5_metal_f32_logit_dsa", "m5_metal_q8_mxfp4_exps") if gpu_flag == "--metal" else ("m5_metal_f32_logit_dsa",)
@@ -622,7 +798,7 @@ def test_metal_ssd_streaming_parity(tmp: str) -> None:
     V = 1024
     T = len(seq8)
 
-    for label in ("m5_metal_f32_logit_dsa", "m5_metal_q8_mxfp4_exps"):
+    for label in ("m5_metal_f32_logit_dsa", "m5_metal_q8_mxfp4_exps", "m5_f32_iq2_exps", "m5_f32_mixed_exps"):
         gguf = os.path.join(tmp, f"{label}.gguf")
         res_bin = os.path.join(tmp, f"{label}_res_ch2.bin")
         ssd_bin = os.path.join(tmp, f"{label}_ssd_ch2.bin")
@@ -646,8 +822,39 @@ def test_metal_ssd_streaming_parity(tmp: str) -> None:
         assert mad <= 1e-6, f"{label} SSD vs resident {gpu_name} mad={mad:.3e}"
         assert arg_ok == T, f"{label} SSD argmax {arg_ok}/{T}"
 
+        # Sixteen slots hold a whole layer. The same expert can serve many
+        # tokens, so eight tokens selecting four experts each still fit.
+        if label == "m5_f32_iq2_exps":
+            outputs = []
+            for flags in ([], ["--ssd-streaming", "--ssd-streaming-cache-experts", "16"]):
+                trial = run(
+                    [DS4_BIN, gpu_flag, *flags, "-m", gguf, "--first-token-test", "-p", "Hi"],
+                    env={**lock_env, "DS4_M5_FT_TOKENS": tok_csv, "DS4_M5_FT_OUT": ssd_bin,
+                         "DS4_M5_FT_CHUNK": "8"},
+                )
+                if flags:
+                    assert "chunk=8" in trial.stderr, trial.stderr
+                outputs.append(load_f32(ssd_bin))
+            assert max(abs(a - b) for a, b in zip(*outputs)) <= 1e-6
+
+        if label == "m5_f32_mixed_exps" and gpu_flag == "--cuda":
+            # Cross the >8 token MMQ dispatch threshold. The resident and
+            # SSD schedules use different bounds for the same routed rows.
+            ids = ",".join(str(65 + i % 23) for i in range(96))
+            outputs = []
+            for flags in ([], ["--ssd-streaming", "--ssd-streaming-cache-experts", "27"]):
+                run([DS4_BIN, gpu_flag, *flags, "-m", gguf, "--first-token-test", "-p", "Hi"],
+                    env={**lock_env, "DS4_M5_FT_TOKENS": ids, "DS4_M5_FT_OUT": ssd_bin})
+                outputs.append(load_f32(ssd_bin))
+            assert max(abs(a - b) for a, b in zip(*outputs)) <= 1e-6
+
+        # Eight slots force a two-token prefill. For MXFP4 on CUDA this
+        # selects the vector kernel instead of the matrix kernel. Compare
+        # like batch sizes to isolate the cache, then check the other path.
+        mixed_cuda = label == "m5_f32_mixed_exps" and gpu_flag == "--cuda"
         p_res_gen = run(
-            [DS4_BIN, gpu_flag, "-m", gguf, "-p", "Hello world", "--nothink", "-n", "10", "--temp", "0", "--ctx", "64"],
+            [DS4_BIN, gpu_flag, *(["--prefill-chunk", "2"] if mixed_cuda else []),
+             "-m", gguf, "-p", "Hello world", "--nothink", "-n", "10", "--temp", "0", "--ctx", "64"],
             env=lock_env,
             binary=True,
         )
@@ -658,7 +865,55 @@ def test_metal_ssd_streaming_parity(tmp: str) -> None:
             binary=True,
         )
         assert p_res_gen.stdout == p_ssd_gen.stdout, f"{label} SSD greedy generation mismatch"
+        if mixed_cuda:
+            args = ["-m", gguf, "-p", "Hello world", "--nothink", "-n", "10",
+                    "--temp", "0", "--ctx", "64"]
+            resident = run([DS4_BIN, gpu_flag, *args], env=lock_env, binary=True)
+            streamed = run([DS4_BIN, gpu_flag, "--ssd-streaming",
+                            "--ssd-streaming-cache-experts", "27", *args], env=lock_env, binary=True)
+            assert resident.stdout == streamed.stdout
         print(f"[PASS] gpu_ssd_streaming ({gpu_name}, {label}, 8-slot LRU): mad={mad:.2e} argmax={T}/{T} gen_eq=True")
+
+
+def test_ssd_read_ahead(tmp: str) -> None:
+    gpu = detect_gpu_flag()
+    if not gpu:
+        return
+
+    # Four MoE layers, including a gap between them. The 33-slot cache
+    # fits two layers, so predictions must reuse victims by the third.
+    cfg = m5c.mini_config()
+    cfg["hybrid_layer_pattern"] = "ME-ME*EMEM-"
+    w = m5c.GGUFWriter()
+    m5c.write_mistral5_metadata(w, cfg, *m5c.build_synthetic_tekken_tokens())
+    for name, (shape, data, _) in m5c.make_synthetic_weights(cfg).items():
+        w.add_tensor(name, shape, m5c.QTYPE_F32, data.tobytes())
+    path = os.path.join(tmp, "ssd-ahead.gguf")
+    w.write(path)
+
+    # Revisit the same layers with a full cache, then finish with a
+    # single token. Check every logit against the same resident batches.
+    ids = [1] + [65 + (i * 13 + i // 7) % 97 for i in range(3 * 97)]
+    out = os.path.join(tmp, "ahead.bin")
+    env = {"DS4_LOCK_FILE": os.path.join(tmp, "ds4.lock"),
+           "DS4_M5_PROFILE": "1", "DS4_M5_FT_TOKENS": ",".join(map(str, ids)),
+           "DS4_M5_FT_OUT": out, "DS4_M5_FT_CHUNK": "97"}
+    args = [DS4_BIN, gpu, "-m", path, "--first-token-test", "-p", "Hi"]
+    run(args, env=env)
+    resident = load_f32(out)
+    assert len(resident) == len(ids) * cfg["vocab_size"]
+    for slots in (32, 33):
+        p = run([*args, "--ssd-streaming", "--ssd-streaming-cache-experts", str(slots)], env=env)
+        assert "chunk=97" in p.stderr, p.stderr
+        profile = re.search(r"hits=(\d+) misses=(\d+).*prefetched=(\d+) useful=(\d+)", p.stderr)
+        assert profile, p.stderr
+        hits, misses, issued, useful = map(int, profile.groups())
+        assert hits + misses == len(ids) * 4 * cfg["top_k"]
+        assert useful <= min(issued, hits)
+        streamed = load_f32(out)
+        assert len(streamed) == len(resident)
+        assert max(abs(a - b) for a, b in zip(resident, streamed)) <= 1e-6
+    print(f"[PASS] SSD read-ahead ({gpu}, 4 MoE layers, 32/33 slots, decode tail)")
 
 
 def _free_port() -> int:
@@ -769,6 +1024,7 @@ def test_mtp_speculative_parity(tmp: str) -> None:
         ("m5_mtp_f32_dsa", "f32", None, "--with-mtp"),
         ("m5_mtp_q8_mxfp4", "q8_0", "mxfp4", "--with-mtp"),
         ("m5_moe_mtp_f32_dsa", "f32", None, "--with-moe-mtp"),
+        ("m5_moe_mtp_iq2", "q8_0", "iq2_xxs", "--with-moe-mtp"),
         ("m5_moe_mtp_q8_mxfp4", "q8_0", "mxfp4", "--with-moe-mtp"),
     ):
         gguf = os.path.join(tmp, f"{label}.gguf")
@@ -808,6 +1064,16 @@ def test_mtp_speculative_parity(tmp: str) -> None:
                 assert p_cpu.stdout == p_gpu.stdout == p_ssd.stdout, f"{label} F32 cross-backend mismatch"
             assert b"Mistral 5 MTP stats: cycles=" in p_gpu_mtp.stderr
             assert b"Mistral 5 MTP stats: cycles=" in p_ssd_mtp.stderr
+            if exp_quant == "iq2_xxs":
+                # Single-byte tokens in this fixture. Cross 256 keys, then
+                # switch from dense attention to 265 selected keys. Both
+                # rows of an MTP verification need the right history.
+                args = [DS4_BIN, gpu_flag, "-m", gguf, "--raw", "-p", "a" * 253,
+                        "--ctx", "512", "--temp", "0", "-n", "32"]
+                plain = run(args, env=lock_env, binary=True)
+                mtp = run([*args, "--mtp-timing"], env=lock_env, binary=True)
+                assert plain.stdout == mtp.stdout, f"{label} split attention MTP mismatch"
+                assert b"Mistral 5 MTP stats: cycles=" in mtp.stderr
         print(f"[PASS] mtp_speculative_parity ({label}): CPU==CPU+MTP, GPU==GPU+MTP, SSD==SSD+MTP ({len(p_cpu.stdout.strip())} bytes)")
 
 
@@ -889,8 +1155,15 @@ def test_vision_multimodal_parity(tmp: str) -> None:
         assert found_grid, f"Expected Pixtral grid {expected_grid} in tokens {ids}"
 
         # 2. Verify multimodal generation CPU vs GPU vs GPU SSD streaming
-        base = ["-m", llm_gguf, "--vision", vis_gguf, "--image", img1,
-                "-p", "Describe", "--nothink", "-n", "10", "--temp", "0", "--ctx", "64"]
+        prompt = ["--image", img1, "-p", "Describe", "--nothink", "-n", "10",
+                  "--temp", "0", "--ctx", "64"]
+        base = ["-m", llm_gguf, "--vision", vis_gguf, *prompt]
+        # The F32 oracle compares exact greedy tokens. Use full-precision
+        # cuBLAS on both paths, as in the logit comparison above.
+        if gpu_flag == "--cuda" and llm_quant == "f32":
+            lock_env["NVIDIA_TF32_OVERRIDE"] = "0"
+        else:
+            lock_env.pop("NVIDIA_TF32_OVERRIDE", None)
         p_cpu = run([DS4_BIN, "--cpu", *base], env=lock_env, binary=True)
         p_cpu_img2 = run(
             [DS4_BIN, "--cpu", "-m", llm_gguf, "--vision", vis_gguf, "--image", img2,
@@ -930,7 +1203,18 @@ def test_vision_multimodal_parity(tmp: str) -> None:
                 assert p_gpu.stdout != p_gpu_text.stdout, f"{label}: CUDA GPU image had no effect"
                 assert p_ssd.stdout != p_gpu_text.stdout, f"{label}: CUDA SSD image had no effect"
 
-        print(f"[PASS] vision_multimodal_parity ({label}): grid=3x2, img1!=img2!=text, CPU==GPU==SSD")
+        # Embed the same encoder. Compare like-for-like on each backend
+        # and batch size, including a separate --vision override.
+        m5c.append_vision(llm_gguf, vis_gguf)
+        embedded = ["-m", llm_gguf, *prompt]
+        assert run([DS4_BIN, "--cpu", *embedded], env=lock_env, binary=True).stdout == p_cpu.stdout
+        assert run([DS4_BIN, "--cpu", *base], env=lock_env, binary=True).stdout == p_cpu.stdout
+        if gpu_flag:
+            assert run([DS4_BIN, gpu_flag, *embedded], env=lock_env, binary=True).stdout == p_gpu.stdout
+            streamed = run([DS4_BIN, gpu_flag, "--ssd-streaming", "--ssd-streaming-cache-experts",
+                            "8", *embedded], env=lock_env, binary=True)
+            assert streamed.stdout == p_ssd.stdout
+        print(f"[PASS] vision_multimodal_parity ({label}): grid=3x2, img1!=img2!=text, built-in == sidecar")
 
 
 def test_tensor_parallel_parity(tmp: str) -> None:
@@ -940,6 +1224,10 @@ def test_tensor_parallel_parity(tmp: str) -> None:
     gpu_flag = detect_gpu_flag()
     if not gpu_flag:
         print("[SKIP] tensor_parallel_parity: no GPU backend available")
+        return
+
+    if gpu_flag == "--rocm":
+        print("[SKIP] network tensor parallelism is unavailable on ROCm")
         return
 
     for label, quant, exp_quant in (
@@ -1011,10 +1299,13 @@ def main() -> None:
         run_parity_case(tmp, "bf16_score", "bf16", None, "score", False, seq8, None, 0.995, False)
         run_parity_case(tmp, "q8_0_logit_dsa", "q8_0", None, "logit", True, seq8, None, 0.92, False)
         run_parity_case(tmp, "q8_0_mxfp4_exps", "q8_0", "mxfp4", "score", False, seq8, None, 0.90, False)
+        test_calibrated_codes()
         test_real_checkpoint_converter(tmp)
+        test_tekken_pieces(tmp)
         test_tokenizer_and_generation(tmp)
         test_metal_vs_cpu_parity(tmp)
         test_metal_ssd_streaming_parity(tmp)
+        test_ssd_read_ahead(tmp)
         test_server_and_snapshot_roundtrip(tmp)
         test_mtp_speculative_parity(tmp)
         test_vision_multimodal_parity(tmp)

@@ -169,6 +169,13 @@ temperature 0):
 | `--mtp` | C coding, 4K ctx (92.3% accept) | 47.8 t/s |
 | `--mtp` | 3.7K prompt DSA recall (71.2% accept) | 387.6 t/s prefill / 30.9 t/s decode |
 
+## Mistral 5 Flash
+
+Even the calibrated IQ2 file takes 130.58 GiB. On one Spark, use
+`--ssd-streaming`. The [model guide](MODELS.md#mistral-5) has a working
+example, and the [conversion notes](MISTRAL5.md) compare the two-bit
+recipes with Mistral's original MXFP4 experts.
+
 ## Vision and speculative decoding
 
 DeepSeek Vision Experimental needs its matching text model and encoder:

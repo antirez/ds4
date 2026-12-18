@@ -7,6 +7,7 @@ namespace m5_gpu {
 
 #ifdef __HIP_PLATFORM_AMD__
 using qwen4_rocm::dot;
+using qwen4_rocm::value4;
 using qwen4_rocm::scalar;
 using qwen4_rocm::row_bytes;
 using qwen4_rocm::sum;
@@ -18,6 +19,7 @@ static const char *weight_ptr(const void *map, uint64_t size, uint64_t off, uint
 }
 #else
 using qwen4_cuda::dot;
+using qwen4_cuda::value4;
 using qwen4_cuda::scalar;
 using qwen4_cuda::row_bytes;
 using qwen4_cuda::sum;
@@ -244,6 +246,7 @@ __global__ void moe_down_weighted_sum_kernel(float *out, const float *down_slots
     out[(uint64_t)t * LD + d] = sum;
 }
 
+#ifndef __HIP_PLATFORM_AMD__
 static float *mmq_down_scratch(size_t need_bytes, cudaStream_t stream) {
     static float *g_ptr[16] = {};
     static size_t g_cap[16] = {};
@@ -263,6 +266,7 @@ static float *mmq_down_scratch(size_t need_bytes, cudaStream_t stream) {
     g_cap[dev] = alloc_bytes;
     return p;
 }
+#endif
 
 /* 7. Causal depthwise conv1d + SiLU with rolling history */
 __global__ void conv1d_silu_kernel(float *out, float *hist, float *hist_snap_t0, const float *x,
@@ -270,6 +274,24 @@ __global__ void conv1d_silu_kernel(float *out, float *hist, float *hist_snap_t0,
     const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     const uint32_t ht = K > 1u ? K - 1u : 0u;
+    // Only the first tile reads the incoming history. Each later tile
+    // gets its three preceding values directly from the input.
+    if (gridDim.y > 1) {
+        const uint32_t first = blockIdx.y * 8u;
+        const float *prev = first ? x + (first - 3) * C : hist;
+        float a = prev[c], b = prev[C + c], d = prev[2 * C + c];
+        const float *w = cw + c * 4;
+        for (uint32_t t = first; t < T && t < first + 8; t++) {
+            const float v = x[t * C + c];
+            const float y = a * w[0] + b * w[1] + d * w[2] + v * w[3];
+            out[t * C + c] = siluf(y);
+            a = b; b = d; d = v;
+        }
+        if (!first) {
+            for (uint32_t j = 0; j < 3; j++) hist[j * C + c] = x[(T - 3 + j) * C + c];
+        }
+        return;
+    }
     float hbuf[8];
     for (uint32_t j = 0; j < ht; j++) hbuf[j] = hist[(uint64_t)j * C + c];
     const float *wc = cw + (uint64_t)c * K;
@@ -286,6 +308,49 @@ __global__ void conv1d_silu_kernel(float *out, float *hist, float *hist_snap_t0,
         }
     }
     for (uint32_t j = 0; j < ht; j++) hist[(uint64_t)j * C + c] = hbuf[j];
+}
+
+/* A value column has no dependencies on its neighbours. Split each
+ * 128-element column across a warp and keep four state values per lane.
+ * The three Householder updates still run in order, in float. */
+__global__ void gdp_scan_warp_kernel(float *out, float *state, float *snap,
+        const float4 *q, const float4 *k, const float *v,
+        const float *dec, const float *beta, const float *a_log, const float *dt_bias,
+        uint32_t T, uint32_t H, float decay_lb) {
+    const uint32_t lane = threadIdx.x % 32, h = blockIdx.y;
+    const uint32_t col = blockIdx.x * 4 + threadIdx.x / 32;
+    float *base = state + (h * 128u + 4u * lane) * 64u + col;
+    float sx = base[0], sy = base[64], sz = base[128], sw = base[192];
+    const float a = -expf(a_log[h]), b = dt_bias[h];
+    for (uint32_t t = 0; t < T; t++) {
+        const uint32_t row = t * H + h;
+        const float ld = a * softplusf(dec[row] + b);
+        const float decay = expf(decay_lb < 0 ? fmaxf(ld, decay_lb) : ld);
+        sx *= decay; sy *= decay; sz *= decay; sw *= decay;
+#pragma unroll
+        for (int u = 0; u < 3; u++) {
+            const uint32_t step = 3u * row + u;
+            float4 key = k[step * 32u + lane];
+            const float norm = rsqrtf(sum(key.x*key.x + key.y*key.y + key.z*key.z + key.w*key.w) + 1e-6f);
+            key.x *= norm; key.y *= norm; key.z *= norm; key.w *= norm;
+            const float pred = sum(sx*key.x + sy*key.y + sz*key.z + sw*key.w);
+            const float delta = sigmoidf(beta[step]) * (v[step * 64u + col] - pred);
+            sx += key.x * delta; sy += key.y * delta;
+            sz += key.z * delta; sw += key.w * delta;
+        }
+        /* A rejected MTP draft needs the state just after token zero. */
+        if (snap && !t) {
+            float *saved = snap + (base - state);
+            saved[0] = sx; saved[64] = sy; saved[128] = sz; saved[192] = sw;
+        }
+        float4 query = q[row * 32u + lane];
+        const float norm = rsqrtf(sum(query.x*query.x + query.y*query.y +
+                                      query.z*query.z + query.w*query.w) + 1e-6f) * rsqrtf(128.0f);
+        query.x *= norm; query.y *= norm; query.z *= norm; query.w *= norm;
+        const float value = sum(sx*query.x + sy*query.y + sz*query.z + sw*query.w);
+        if (!lane) out[row * 64u + col] = value;
+    }
+    base[0] = sx; base[64] = sy; base[128] = sz; base[192] = sw;
 }
 
 /* 8. Generalized Delta Product (GDP, n_h Householder steps) recurrent scan.
@@ -412,6 +477,60 @@ __global__ void kv_store_kernel(float *kv_k, float *kv_v,
     kv_v[dst] = v_in[src];
 }
 
+/* Transpose 32 index keys in shared memory. Each warp reuses
+ * them across R queries and all heads. Vectorize the query loads but
+ * retain the original accumulation order for all 128 components. */
+template<int NH, int R>
+__global__ void dsa_scores_prefill(float *scores, const float *qi, const float *wi,
+        const float *keys, uint32_t T, uint32_t pos0, uint32_t top_k, uint32_t stride) {
+    const uint32_t first = blockIdx.x * 32u;
+    const uint32_t end = pos0 + min(T, blockIdx.y * (8*R) + 8*R);
+    if (end <= top_k || first >= end) return;
+    const uint32_t lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    __shared__ float key[32][129];
+#pragma unroll
+    for (uint32_t r = warp; r < 32; r += 8) {
+        if (first + r < end) {
+            const float4 v = ((const float4 *)keys)[(first + r) * 32u + lane];
+            key[r][4*lane] = v.x; key[r][4*lane+1] = v.y;
+            key[r][4*lane+2] = v.z; key[r][4*lane+3] = v.w;
+        }
+    }
+    __syncthreads();
+    const uint32_t t = blockIdx.y * (8*R) + warp;
+    const uint32_t j = first + lane;
+    if (t >= T || j >= end) return;
+    float prod[R][NH] = {};
+#pragma unroll 4
+    for (int d = 0; d < 128; d += 4) {
+        const float k0 = key[lane][d], k1 = key[lane][d+1];
+        const float k2 = key[lane][d+2], k3 = key[lane][d+3];
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            const unsigned q = min(t + 8*r, T - 1);
+#pragma unroll
+            for (int h = 0; h < NH; h++) {
+                const float4 v = *(const float4 *)(qi + (q * NH + h) * 128u + d);
+                prod[r][h] += v.x * k0;
+                prod[r][h] += v.y * k1;
+                prod[r][h] += v.z * k2;
+                prod[r][h] += v.w * k3;
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+        const unsigned q = t + 8*r;
+        if (q >= T || pos0 + q < top_k || j > pos0 + q) continue;
+        float s = 0;
+#pragma unroll
+        for (int h = 0; h < NH; h++) {
+            if (prod[r][h] > 0) s += wi[q * NH + h] * prod[r][h];
+        }
+        scores[(uint64_t)q * stride + j] = s;
+    }
+}
+
 /* 11a. DSA indexer score pass (stride-looped for static CUDA Graph launch grid) */
 __global__ void dsa_scores_kernel(float *scores, const float *qi, const float *wi,
         const float *idx_k, uint32_t T, uint32_t pos0_arg, const uint32_t *d_pos0,
@@ -440,9 +559,18 @@ __global__ void dsa_scores_kernel(float *scores, const float *qi, const float *w
 /* Order-preserving IEEE-754 float -> uint32 key (NaN mapped to -FLT_MAX). */
 __device__ __forceinline__ uint32_t f32_to_ord(float f) {
     if (!(f == f)) f = -3.402823466e+38f;
-    const uint32_t u = __float_as_uint(f);
+    const uint32_t u = f == 0 ? 0u : __float_as_uint(f);
     const uint32_t mask = (u & 0x80000000u) ? 0xffffffffu : 0x80000000u;
     return u ^ mask;
+}
+
+/* Use the same 32-lane subgroups on wave32, wave64 and CUDA. */
+__device__ __forceinline__ unsigned m5_vote(bool take) {
+#ifdef __HIP_PLATFORM_AMD__
+    return (unsigned)(__ballot(take) >> (threadIdx.x % warpSize & 32u));
+#else
+    return __ballot_sync(0xffffffffu, take);
+#endif
 }
 
 /* 11b. DSA top-k selection (256-thread parallel; 4-pass IEEE-754 radix-select for
@@ -463,8 +591,7 @@ __global__ void dsa_topk_kernel(int32_t *sel, float *scores,
         __shared__ uint32_t hist[256];
         __shared__ uint32_t sh_prefix;
         __shared__ uint32_t sh_need;
-        __shared__ uint32_t sh_out_cnt;
-        if (tid == 0) { sh_prefix = 0u; sh_need = top_k; sh_out_cnt = 0u; }
+        if (tid == 0) { sh_prefix = 0u; sh_need = top_k; }
         __syncthreads();
 
         for (int shift = 24; shift >= 0; shift -= 8) {
@@ -496,22 +623,34 @@ __global__ void dsa_topk_kernel(int32_t *sel, float *scores,
         }
 
         const uint32_t thresh = sh_prefix;
-        /* Pass 1: emit all indices strictly greater than threshold */
-        for (uint32_t j = tid; j < seq_len; j += blockDim.x) {
-            if (f32_to_ord(sc[j]) > thresh) {
-                const uint32_t pos = atomicAdd(&sh_out_cnt, 1u);
-                if (pos < top_k) dst[pos] = (int32_t)j;
-            }
+        /* Give each warp a consecutive range of keys. Count the winners
+         * in each range, then use those counts to write them in position
+         * order. The last sh_need slots go to the lowest-index ties. */
+        const unsigned warp = tid / 32, lane = tid % 32;
+        const unsigned span = ((seq_len + 255) / 256) * 32;
+        const unsigned begin = warp * span, end = min(begin + span, seq_len);
+        unsigned wins = 0, ties = 0;
+        for (unsigned j = begin; j < end; j += 32) {
+            const unsigned p = j + lane;
+            const unsigned key = p < end ? f32_to_ord(sc[p]) : 0;
+            wins += __popc(m5_vote(p < end && key > thresh));
+            ties += __popc(m5_vote(p < end && key == thresh));
         }
+        if (!lane) { hist[warp] = wins; hist[warp+8] = ties; }
         __syncthreads();
-        /* Pass 2: fill remaining slots with lowest-index ties == threshold */
-        if (tid == 0) {
-            uint32_t cnt = sh_out_cnt;
-            for (uint32_t j = 0; j < seq_len && cnt < top_k; j++) {
-                if (f32_to_ord(sc[j]) == thresh) {
-                    dst[cnt++] = (int32_t)j;
-                }
-            }
+        unsigned win = 0, tie = top_k - sh_need;
+        for (unsigned w = 0; w < warp; w++) { win += hist[w]; tie += hist[w+8]; }
+        const unsigned before = (1u << lane) - 1u;
+        for (unsigned j = begin; j < end; j += 32) {
+            const unsigned p = j + lane;
+            const unsigned key = p < end ? f32_to_ord(sc[p]) : 0;
+            const unsigned above = m5_vote(p < end && key > thresh);
+            const unsigned equal = m5_vote(p < end && key == thresh);
+            if (p < end && key > thresh) dst[win + __popc(above & before)] = p;
+            const unsigned rank = tie + __popc(equal & before);
+            if (p < end && key == thresh && rank < top_k) dst[rank] = p;
+            win += __popc(above);
+            tie += __popc(equal);
         }
         return;
     }
@@ -548,12 +687,13 @@ __global__ void dsa_topk_kernel(int32_t *sel, float *scores,
 }
 
 /* 12. Online-softmax NoPE MQA (dense or DSA sparse) */
+template<int H>
 __global__ void attn_nope_mqa_kernel(float *out, const float *q,
         const float *kv_k, const float *kv_v, const int32_t *sel,
         uint32_t T, uint32_t pos0_arg, const uint32_t *d_pos0,
         uint32_t n_heads, uint32_t n_kv_heads,
         uint32_t head_dim, uint32_t dsa_top_k) {
-    const uint32_t h = blockIdx.x;
+    const uint32_t h = blockIdx.x * H;
     const uint32_t t = blockIdx.y;
     const uint32_t d = threadIdx.x;
     if (t >= T || h >= n_heads || d >= head_dim) return;
@@ -565,6 +705,78 @@ __global__ void attn_nope_mqa_kernel(float *out, const float *q,
     const bool sparse = sel != NULL && seq_len > dsa_top_k;
     const uint32_t n_iter = sparse ? dsa_top_k : seq_len;
     const float scale = rsqrtf((float)head_dim);
+
+    /* For the full-size heads, each warp owns a disjoint subsequence of
+     * keys. Only the final softmax merge needs a block-wide barrier. */
+    if (head_dim == 256u) {
+        const uint32_t lane = d % 32, warp = d / 32;
+        const uint64_t row = ((uint64_t)t * n_heads + h) * 256u;
+        // With a single KV head, neighbouring queries share every
+        // key and value load. Their two online softmaxes are independent.
+        float query[H][8], accum[H][8] = {}, peak[H], den[H] = {};
+#pragma unroll
+        for (int u = 0; u < H; u++) {
+            peak[u] = -FLT_MAX;
+#pragma unroll
+            for (int i = 0; i < 8; i++) query[u][i] = q[row + 256*u + 32*i + lane] * scale;
+        }
+        /* At most 32 keys per warp need no extra partitioning. Keep the
+         * same short-history reduction for decode and either row of MTP.
+         * The length is dynamic even inside a captured CUDA graph. */
+        const unsigned parts = n_iter <= 256 ? 1 : gridDim.z;
+        const unsigned first = blockIdx.z < parts ? blockIdx.z * 8 + warp : n_iter;
+        for (uint32_t it = first; it < n_iter; it += parts * 8) {
+            const uint32_t pos = sparse ? (uint32_t)sel[(uint64_t)t * dsa_top_k + it] : it;
+            if (pos >= seq_len) continue;
+            const uint64_t base = (uint64_t)pos * kv_dim + kh * 256u + lane;
+            float dotp[H] = {};
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+                const float key = kv_k[base + 32*i];
+#pragma unroll
+                for (int u = 0; u < H; u++) dotp[u] += query[u][i] * key;
+            }
+#pragma unroll
+            for (int u = 0; u < H; u++) {
+                const float score = sum(dotp[u]);
+                const float next = fmaxf(peak[u], score);
+                const float a = expf(peak[u] - next), b = expf(score - next);
+#pragma unroll
+                for (int i = 0; i < 8; i++) accum[u][i] = accum[u][i] * a + b * kv_v[base + 32*i];
+                den[u] = den[u] * a + b;
+                peak[u] = next;
+            }
+        }
+        __shared__ float part[H][8][256], high[H][8], weight[H][8];
+#pragma unroll
+        for (int u = 0; u < H; u++) {
+            if (!lane) { high[u][warp] = peak[u]; weight[u][warp] = den[u]; }
+#pragma unroll
+            for (int i = 0; i < 8; i++) part[u][warp][32*i + lane] = accum[u][i];
+        }
+        __syncthreads();
+#pragma unroll
+        for (int u = 0; u < H; u++) {
+            float m = high[u][0];
+#pragma unroll
+            for (int i = 1; i < 8; i++) m = fmaxf(m, high[u][i]);
+            float total = 0, val = 0;
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+                const float a = expf(high[u][i] - m);
+                total += a * weight[u][i];
+                val += a * part[u][i][d];
+            }
+            if (gridDim.z == 1) {
+                out[row + 256*u + d] = total > 0 ? val / total : 0;
+            } else {
+                float *p = out + (((t * n_heads + h) * gridDim.z + blockIdx.z) * 258u);
+                p[d] = val;
+                if (d == 0) { p[256] = m; p[257] = total; }
+            }
+        }
+        return;
+    }
 
     const float qd = q[((uint64_t)t * n_heads + h) * head_dim + d];
     const int32_t *sel_t = sel ? (sel + (uint64_t)t * dsa_top_k) : NULL;
@@ -591,7 +803,24 @@ __global__ void attn_nope_mqa_kernel(float *out, const float *q,
     out[((uint64_t)t * n_heads + h) * head_dim + d] = l_run > 0.0f ? (acc / l_run) : 0.0f;
 }
 
-/* 13. MoE Router (score or logit bias space, logsigmoid-normalized softmax * routed_scale) */
+/* A decode batch only supplies 16 heads on Nano. Split the KV walk
+ * between several blocks per head, then merge the unnormalized vectors
+ * using the maximum and denominator from each partition. */
+__global__ void attn_merge_kernel(float *out, const float *parts) {
+    constexpr unsigned count = 8;
+    const unsigned d = threadIdx.x, row = blockIdx.x;
+    const float *p = parts + row * count * 258;
+    float peak = -FLT_MAX;
+    for (unsigned i = 0; i < count; i++) peak = fmaxf(peak, p[i*258 + 256]);
+    float den = 0, val = 0;
+    for (unsigned i = 0; i < count; i++, p += 258) {
+        const float a = expf(p[256] - peak);
+        val += a * p[d];
+        den += a * p[257];
+    }
+    out[row * 256 + d] = den > 0 ? val / den : 0;
+}
+
 /* 13. Parallel MoE router: 256 threads/token, exact tie-breaking (e < best_e) */
 __global__ void moe_router_kernel(int32_t *top_idx, float *top_w,
         const float *logits, const float *bias,
@@ -639,10 +868,15 @@ __global__ void moe_router_kernel(int32_t *top_idx, float *top_w,
                 if (s > best || (s == best && e < best_e)) { best = s; best_e = e; }
             }
         }
-        /* Intra-warp top-1 reduction via warp shuffle (zero barriers) */
+        /* HIP takes a 64-bit lane mask even for wave32. */
+#ifdef __HIP_PLATFORM_AMD__
+        const unsigned long long mask = ~0ULL;
+#else
+        const unsigned mask = ~0u;
+#endif
         for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_down_sync(0xffffffffu, best, off);
-            const uint32_t oi = __shfl_down_sync(0xffffffffu, best_e, off);
+            const float ov = __shfl_down_sync(mask, best, off);
+            const uint32_t oi = __shfl_down_sync(mask, best_e, off);
             if (ov > best || (ov == best && oi < best_e)) { best = ov; best_e = oi; }
         }
         if (lane == 0) { sh_v[warp] = best; sh_i[warp] = best_e; }
@@ -692,6 +926,182 @@ __global__ void dense_gemv_kernel(float *out, const char *W, const float *x,
     if ((threadIdx.x & 31u) == 0u) out[(uint64_t)t * out_dim + row] = v;
 }
 
+#ifdef __HIP_PLATFORM_AMD__
+/* MXFP4 weights are exact BF16 numbers. Split a float activation into
+ * three BF16 terms so the matrix instructions see its low bits as well.
+ * Accumulate the three products separately in FP32 before adding them. */
+__global__ __launch_bounds__(128) void expert_mx_wmma(float *out, const float *x,
+        const int *lists, const int *counts, const int *slots, const char *weights,
+        unsigned T, unsigned top_k, unsigned cols, unsigned rows, uint64_t stride, bool up, float clamp) {
+    using b16 = __bf16 __attribute__((ext_vector_type(16)));
+    using qwen4_rocm::float8;
+    const unsigned e = blockIdx.y, count = counts[e];
+    if (blockIdx.z * 16 >= count) return;
+    const int *list = lists + e * T;
+    const unsigned slot = slots ? slots[list[0]] : e;
+    const unsigned tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
+    const unsigned r0 = blockIdx.x * 64;
+    const char *base = weights + ((uint64_t)slot * rows + r0) * stride;
+    __shared__ __bf16 w[64][40], a[3][16][40];
+    for (unsigned first = blockIdx.z * 16; first < count; first += 16 * gridDim.z) {
+        const unsigned item = first + tid / 8;
+        const unsigned p = item < count ? list[item] : 0;
+        const unsigned src = (up ? p / top_k : p) * cols;
+        float8 acc[3] = {};
+        for (unsigned k = 0; k < cols; k += 32) {
+            const unsigned col = (tid % 8) * 4;
+            const float4 v = *(const float4 *)(x + src + k + col);
+#pragma unroll
+            for (unsigned i = 0; i < 4; i++) {
+                float f = ((const float *)&v)[i];
+#pragma unroll
+                for (int j = 0; j < 3; j++) {
+                    const __bf16 part = (__bf16)f;
+                    a[j][tid / 8][col + i] = part;
+                    f -= (float)part;
+                }
+            }
+#pragma unroll
+            for (unsigned r = tid / 8; r < 64; r += 16) {
+                const float4 b = value4<39>(base + r * stride, k + col, nullptr, nullptr);
+#pragma unroll
+                for (unsigned i = 0; i < 4; i++) w[r][col+i] = (__bf16)((const float *)&b)[i];
+            }
+            __syncthreads();
+#pragma unroll
+            for (unsigned i = 0; i < 32; i += 16) {
+                b16 wr;
+                __builtin_memcpy(&wr, &w[wave * 16 + lane % 16][i], sizeof(wr));
+#pragma unroll
+                for (unsigned j = 0; j < 3; j++) {
+                    b16 xr;
+                    __builtin_memcpy(&xr, &a[j][lane % 16][i], sizeof(xr));
+                    acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(xr, wr, acc[j]);
+                }
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (unsigned i = 0; i < 8; i++) {
+            const unsigned at = first + i*2 + lane/16;
+            if (at >= count) continue;
+            const float y = acc[0][i] + (acc[1][i] + acc[2][i]);
+            out[(uint64_t)list[at] * rows + r0 + wave*16 + lane%16] =
+                up ? clamp_sqreluf(y, clamp) : y;
+        }
+    }
+}
+#endif
+
+/* Read a weight row once for several tokens routed to the same expert.
+ * The list entries retain original route order for the final reduction. */
+template<unsigned TYPE>
+__global__ void expert_mm_small(float *out, const float *x, const int *lists,
+        const int *counts, const int *slots, const char *weights, uint32_t T,
+        uint32_t top_k, uint32_t cols, uint32_t rows, uint64_t stride, bool up, float clamp) {
+    constexpr unsigned B = 4;
+    const unsigned e = blockIdx.y, count = counts[e];
+    const unsigned row = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (blockIdx.z * B >= count) return;
+    const int *list = lists + e * T;
+    const unsigned slot = slots ? slots[list[0]] : e;
+    const char *w = weights + ((uint64_t)slot * rows + row) * stride;
+    __shared__ uint64_t grid[256];
+    __shared__ uint8_t signs[128];
+    if (TYPE == 16) {
+        grid[threadIdx.x] = cuda_iq2xxs_grid[threadIdx.x];
+        grid[threadIdx.x+128] = cuda_iq2xxs_grid[threadIdx.x+128];
+        signs[threadIdx.x] = cuda_ksigns_iq2xs[threadIdx.x];
+        __syncthreads();
+    }
+    for (unsigned first = blockIdx.z * B; first < count; first += B * gridDim.z) {
+        unsigned pair[B], src[B];
+        float acc[B] = {};
+#pragma unroll
+        for (int j = 0; j < B; j++) {
+            pair[j] = list[first+j < count ? first+j : first];
+            src[j] = (up ? pair[j] / top_k : pair[j]) * cols;
+        }
+        for (unsigned k = lane * 4; k < cols; k += 128) {
+            const float4 v = value4<TYPE>(w, k, grid, signs);
+#pragma unroll
+            for (int j = 0; j < B; j++) {
+                const float4 a = *(const float4 *)(x + src[j] + k);
+                acc[j] += v.x*a.x + v.y*a.y + v.z*a.z + v.w*a.w;
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < B; j++) {
+            const float value = sum(acc[j]);
+            if (lane == 0 && first+j < count)
+                out[(uint64_t)pair[j] * rows + row] = up ? clamp_sqreluf(value, clamp) : value;
+        }
+    }
+}
+
+/* Multiply a 64-row tile by 16 routed activations. Unpack each set
+ * of weights once, use float throughout, and scatter by original route. */
+template<unsigned TYPE>
+__global__ __launch_bounds__(128) void expert_mm_kernel(float *out, const float *x,
+        const int *lists, const int *counts, const int *slots, const char *weights,
+        unsigned T, unsigned top_k, unsigned cols, unsigned rows, uint64_t stride, bool up, float clamp) {
+    const unsigned e = blockIdx.y, count = counts[e];
+    if (blockIdx.z * 16 >= count) return;
+    const int *list = lists + e * T;
+    const unsigned slot = slots ? slots[list[0]] : e;
+    const unsigned tid = threadIdx.x, row = blockIdx.x * 64;
+    const char *base = weights + ((uint64_t)slot * rows + row) * stride;
+    __shared__ float w[64][33], a[16][33];
+    __shared__ uint64_t grid[TYPE == 16 ? 256 : 1];
+    __shared__ uint8_t signs[TYPE == 16 ? 128 : 1];
+    if (TYPE == 16) {
+        grid[tid] = cuda_iq2xxs_grid[tid];
+        grid[tid+128] = cuda_iq2xxs_grid[tid+128];
+        signs[tid] = cuda_ksigns_iq2xs[tid];
+        __syncthreads();
+    }
+    for (unsigned first = blockIdx.z * 16; first < count; first += 16 * gridDim.z) {
+        const unsigned item = first + tid / 8;
+        const unsigned p = item < count ? list[item] : 0;
+        const unsigned src = (up ? p / top_k : p) * cols;
+        float acc[2][4] = {};
+        for (unsigned k = 0; k < cols; k += 32) {
+            const unsigned col = (tid % 8) * 4;
+            const float4 v = *(const float4 *)(x + src + k + col);
+#pragma unroll
+            for (unsigned i = 0; i < 4; i++) a[tid / 8][col + i] = ((const float *)&v)[i];
+#pragma unroll
+            for (unsigned r = tid / 8; r < 64; r += 16) {
+                const float4 b = value4<TYPE>(base + r * stride, k + col, grid, signs);
+#pragma unroll
+                for (unsigned i = 0; i < 4; i++) w[r][col+i] = ((const float *)&b)[i];
+            }
+            __syncthreads();
+#pragma unroll
+            for (unsigned i = 0; i < 32; i++) {
+#pragma unroll
+                for (unsigned r = 0; r < 4; r++) {
+#pragma unroll
+                    for (unsigned t = 0; t < 2; t++)
+                        acc[t][r] += w[tid % 16 + 16*r][i] * a[tid / 16 + 8*t][i];
+                }
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (unsigned t = 0; t < 2; t++) {
+            const unsigned at = first + tid / 16 + 8*t;
+            if (at >= count) continue;
+#pragma unroll
+            for (unsigned r = 0; r < 4; r++) {
+                const float y = acc[t][r];
+                out[(uint64_t)list[at] * rows + row + tid % 16 + 16*r] =
+                    up ? clamp_sqreluf(y, clamp) : y;
+            }
+        }
+    }
+}
+
 /* 15. Multi-quant MoE experts up + clamped SqReLU */
 template<unsigned TYPE>
 __global__ void moe_up_sqrelu_kernel(float *h_out, const float *latent,
@@ -712,9 +1122,35 @@ __global__ void moe_up_sqrelu_kernel(float *h_out, const float *latent,
     }
 }
 
-/* 15b. Vectorized MXFP4 (type 39) 2-row-per-warp block dot product.
- * 4 lanes per 17-byte block (8 blocks/warp/iter); loads aligned float4 xlo/xhi
- * ONCE and dots against 2 rows simultaneously using constant-cache FP4 LUT. */
+/* The two nibbles in each byte multiply activations 16 positions apart.
+ * On AMD two byte permutes supply all eight magnitudes without loads
+ * from a table indexed by a different code in each lane. */
+__device__ __forceinline__ float mxfp4_dot8(const uint8_t *q, float4 lo, float4 hi) {
+    float2 w[4];
+#if defined(__HIP_PLATFORM_AMD__)
+    // All eight E2M1 magnitudes have a zero low byte in binary16.
+    const uint32_t v = (uint32_t)q[0] | (uint32_t)q[1] << 8 |
+                       (uint32_t)q[2] << 16 | (uint32_t)q[3] << 24;
+    const uint32_t l = __builtin_amdgcn_perm(0x46444240u, 0x3e3c3800u, v & 0x07070707u) |
+                       ((v & 0x08080808u) << 4);
+    const uint32_t h = __builtin_amdgcn_perm(0x46444240u, 0x3e3c3800u, (v >> 4) & 0x07070707u) |
+                       (v & 0x80808080u);
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        w[i].x = __half2float(__ushort_as_half(((l >> (i*8)) & 255) << 8));
+        w[i].y = __half2float(__ushort_as_half(((h >> (i*8)) & 255) << 8));
+    }
+#else
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        w[i] = make_float2(m5_mxfp4_lut[q[i] & 15u], m5_mxfp4_lut[q[i] >> 4]);
+    }
+#endif
+    return fmaf(lo.x, w[0].x, fmaf(lo.y, w[1].x, fmaf(lo.z, w[2].x, fmaf(lo.w, w[3].x,
+           fmaf(hi.x, w[0].y, fmaf(hi.y, w[1].y, fmaf(hi.z, w[2].y, hi.w * w[3].y)))))));
+}
+
+/* 15b. Four lanes per 17-byte block. Reuse each activation across two rows. */
 __device__ __forceinline__ float2 mxfp4_dot2(const char *row0, const char *row1,
         bool has1, const float *x, uint32_t in_dim) {
     const uint32_t lane = threadIdx.x & 31u;
@@ -732,16 +1168,7 @@ __device__ __forceinline__ float2 mxfp4_dot2(const char *row0, const char *row1,
             const uint32_t e8 = (uint32_t)b[0];
             const float d = e8 == 0u ? 0x1p-127f : __uint_as_float(e8 << 23);
             const uint8_t *qp = b + 1u + (it << 2);
-            const uint32_t q0 = qp[0], q1 = qp[1], q2 = qp[2], q3 = qp[3];
-            const float s =
-                fmaf(xlo.x, m5_mxfp4_lut[q0 & 15u],
-                fmaf(xlo.y, m5_mxfp4_lut[q1 & 15u],
-                fmaf(xlo.z, m5_mxfp4_lut[q2 & 15u],
-                fmaf(xlo.w, m5_mxfp4_lut[q3 & 15u],
-                fmaf(xhi.x, m5_mxfp4_lut[q0 >> 4],
-                fmaf(xhi.y, m5_mxfp4_lut[q1 >> 4],
-                fmaf(xhi.z, m5_mxfp4_lut[q2 >> 4],
-                     xhi.w * m5_mxfp4_lut[q3 >> 4])))))));
+            const float s = mxfp4_dot8(qp, xlo, xhi);
             a0 = fmaf(d, s, a0);
         }
         if (has1) {
@@ -749,16 +1176,7 @@ __device__ __forceinline__ float2 mxfp4_dot2(const char *row0, const char *row1,
             const uint32_t e8 = (uint32_t)b[0];
             const float d = e8 == 0u ? 0x1p-127f : __uint_as_float(e8 << 23);
             const uint8_t *qp = b + 1u + (it << 2);
-            const uint32_t q0 = qp[0], q1 = qp[1], q2 = qp[2], q3 = qp[3];
-            const float s =
-                fmaf(xlo.x, m5_mxfp4_lut[q0 & 15u],
-                fmaf(xlo.y, m5_mxfp4_lut[q1 & 15u],
-                fmaf(xlo.z, m5_mxfp4_lut[q2 & 15u],
-                fmaf(xlo.w, m5_mxfp4_lut[q3 & 15u],
-                fmaf(xhi.x, m5_mxfp4_lut[q0 >> 4],
-                fmaf(xhi.y, m5_mxfp4_lut[q1 >> 4],
-                fmaf(xhi.z, m5_mxfp4_lut[q2 >> 4],
-                     xhi.w * m5_mxfp4_lut[q3 >> 4])))))));
+            const float s = mxfp4_dot8(qp, xlo, xhi);
             a1 = fmaf(d, s, a1);
         }
     }
@@ -1022,7 +1440,8 @@ extern "C" int ds4_gpu_m5_conv1d_silu_tensor(
         (hist_snap_t0 && !m5_gpu::has_bytes(hist_snap_t0, (uint64_t)ht * channels * sizeof(float)))) return 0;
     const float *cw = (const float *)m5_gpu::weight_ptr(model_map, model_size, cw_offset, (uint64_t)channels * conv_k * sizeof(float));
     if (!cw) return 0;
-    m5_gpu::conv1d_silu_kernel<<<(channels + 255u) / 256u, 256, 0, cuda_decode_stream()>>>(
+    const uint32_t tiles = conv_k == 4 && n_tokens >= 16 && !hist_snap_t0 ? (n_tokens + 7) / 8 : 1;
+    m5_gpu::conv1d_silu_kernel<<<dim3((channels + 255u) / 256u, tiles), 256, 0, cuda_decode_stream()>>>(
         (float *)out->ptr, (float *)hist->ptr,
         hist_snap_t0 ? (float *)hist_snap_t0->ptr : NULL,
         (const float *)x->ptr, cw, n_tokens, channels, conv_k);
@@ -1044,6 +1463,21 @@ extern "C" int ds4_gpu_m5_gdp_scan_tensor(
     if (!m5_gpu::has_bytes(o_out, (uint64_t)n_tokens * v_heads * v_head_dim * sizeof(float)) ||
         !m5_gpu::has_bytes(S_buf, (uint64_t)v_heads * qk_head_dim * v_head_dim * sizeof(float)) ||
         (S_snap_t0 && !m5_gpu::has_bytes(S_snap_t0, (uint64_t)v_heads * qk_head_dim * v_head_dim * sizeof(float)))) return 0;
+    /* On CUDA the per-head kernel is already as fast for one or two
+     * tokens. Keep its reduction order for those short calls. */
+    if (
+#ifndef __HIP_PLATFORM_AMD__
+        n_tokens > 2 &&
+#endif
+        qk_heads == v_heads &&
+        qk_head_dim == 128 && v_head_dim == 64 && num_householder == 3) {
+        m5_gpu::gdp_scan_warp_kernel<<<dim3(16, v_heads), 128, 0, cuda_decode_stream()>>>(
+            (float *)o_out->ptr, (float *)S_buf->ptr, S_snap_t0 ? (float *)S_snap_t0->ptr : NULL,
+            (const float4 *)q->ptr, (const float4 *)k->ptr, (const float *)v->ptr,
+            (const float *)dec_raw->ptr, (const float *)beta_raw->ptr, al, db,
+            n_tokens, v_heads, decay_lower_bound);
+        return m5_gpu::ok_launch("Mistral 5 gdp_scan_warp");
+    }
     m5_gpu::gdp_scan_kernel<<<v_heads, v_head_dim, 0, cuda_decode_stream()>>>(
         (float *)o_out->ptr, (float *)S_buf->ptr,
         S_snap_t0 ? (float *)S_snap_t0->ptr : NULL,
@@ -1099,12 +1533,35 @@ extern "C" int ds4_gpu_m5_dsa_select_tensor(
         !m5_gpu::has_bytes(qi, (uint64_t)n_tokens * idx_heads * idx_head_dim * sizeof(float)) ||
         !m5_gpu::has_bytes(wi, (uint64_t)n_tokens * idx_heads * sizeof(float)) ||
         !m5_gpu::has_bytes(idx_k, (uint64_t)max_seq * idx_head_dim * sizeof(float))) return 0;
-    const uint32_t span = m5_gpu::g_m5_d_pos0 ? stride : max_seq;
-    const uint32_t bx = ((span + 255u) / 256u) < 64u ? ((span + 255u) / 256u) : 64u;
-    const dim3 grid(bx ? bx : 1u, n_tokens);
-    m5_gpu::dsa_scores_kernel<<<grid, 256, 0, cuda_decode_stream()>>>(
-        (float *)scores->ptr, (const float *)qi->ptr, (const float *)wi->ptr, (const float *)idx_k->ptr,
-        n_tokens, pos0, m5_gpu::g_m5_d_pos0, idx_heads, idx_head_dim, top_k, stride);
+    if (!m5_gpu::g_m5_d_pos0 && max_seq <= top_k) return 1;
+    if (!m5_gpu::g_m5_d_pos0 && n_tokens >= 8 && idx_head_dim == 128 && (idx_heads == 4 || idx_heads == 8)) {
+        const uint32_t cols = (max_seq + 31u) / 32u;
+        if (idx_heads == 4) {
+            const dim3 tiles(cols, (n_tokens + 31u) / 32u);
+            m5_gpu::dsa_scores_prefill<4, 4><<<tiles, 256, 0, cuda_decode_stream()>>>(
+                (float *)scores->ptr, (const float *)qi->ptr, (const float *)wi->ptr,
+                (const float *)idx_k->ptr, n_tokens, pos0, top_k, stride);
+        } else {
+            /* On CUDA the eight-head product uses fewer registers and
+             * runs faster with just one query per warp. */
+#ifdef __HIP_PLATFORM_AMD__
+            constexpr unsigned R = 4;
+#else
+            constexpr unsigned R = 1;
+#endif
+            const dim3 tiles(cols, (n_tokens + 8*R - 1) / (8*R));
+            m5_gpu::dsa_scores_prefill<8, R><<<tiles, 256, 0, cuda_decode_stream()>>>(
+                (float *)scores->ptr, (const float *)qi->ptr, (const float *)wi->ptr,
+                (const float *)idx_k->ptr, n_tokens, pos0, top_k, stride);
+        }
+    } else {
+        const uint32_t span = m5_gpu::g_m5_d_pos0 ? stride : max_seq;
+        const uint32_t bx = ((span + 255u) / 256u) < 64u ? ((span + 255u) / 256u) : 64u;
+        const dim3 grid(bx ? bx : 1u, n_tokens);
+        m5_gpu::dsa_scores_kernel<<<grid, 256, 0, cuda_decode_stream()>>>(
+            (float *)scores->ptr, (const float *)qi->ptr, (const float *)wi->ptr, (const float *)idx_k->ptr,
+            n_tokens, pos0, m5_gpu::g_m5_d_pos0, idx_heads, idx_head_dim, top_k, stride);
+    }
     if (!m5_gpu::ok_launch("Mistral 5 dsa_scores")) return 0;
     m5_gpu::dsa_topk_kernel<<<n_tokens, 256, 0, cuda_decode_stream()>>>(
         (int32_t *)sel->ptr, (float *)scores->ptr, n_tokens, pos0, m5_gpu::g_m5_d_pos0, top_k, stride);
@@ -1112,18 +1569,30 @@ extern "C" int ds4_gpu_m5_dsa_select_tensor(
 }
 
 extern "C" int ds4_gpu_m5_attn_nope_mqa_tensor(
-        ds4_gpu_tensor *out, const ds4_gpu_tensor *q,
+        ds4_gpu_tensor *out, ds4_gpu_tensor *scratch, const ds4_gpu_tensor *q,
         const ds4_gpu_tensor *kv_k, const ds4_gpu_tensor *kv_v, const ds4_gpu_tensor *sel,
         uint32_t n_tokens, uint32_t pos0, uint32_t n_heads, uint32_t n_kv_heads,
         uint32_t head_dim, uint32_t dsa_top_k) {
     if (!n_tokens || !n_heads || !n_kv_heads || !head_dim || head_dim > 256u) return 0;
     if (!m5_gpu::has_bytes(out, (uint64_t)n_tokens * n_heads * head_dim * sizeof(float)) ||
         !m5_gpu::has_bytes(q, (uint64_t)n_tokens * n_heads * head_dim * sizeof(float))) return 0;
-    const dim3 grid(n_heads, n_tokens);
-    m5_gpu::attn_nope_mqa_kernel<<<grid, head_dim, 0, cuda_decode_stream()>>>(
-        (float *)out->ptr, (const float *)q->ptr, (const float *)kv_k->ptr, (const float *)kv_v->ptr,
-        sel ? (const int32_t *)sel->ptr : NULL,
-        n_tokens, pos0, m5_gpu::g_m5_d_pos0, n_heads, n_kv_heads, head_dim, dsa_top_k);
+    const bool paired = head_dim == 256 && n_kv_heads == 1 && n_heads % 2 == 0 && n_tokens >= 32;
+    const unsigned parts = 8;
+    const bool split = head_dim == 256 && n_tokens <= 2 &&
+        m5_gpu::has_bytes(scratch, (uint64_t)n_tokens * n_heads * parts * 258 * sizeof(float));
+    const dim3 grid(paired ? n_heads / 2 : n_heads, n_tokens, split ? parts : 1);
+#define M5_ATTN(H) m5_gpu::attn_nope_mqa_kernel<H><<<grid, head_dim, 0, cuda_decode_stream()>>>( \
+        (float *)(split ? scratch : out)->ptr, (const float *)q->ptr, (const float *)kv_k->ptr, (const float *)kv_v->ptr, \
+        sel ? (const int32_t *)sel->ptr : NULL, \
+        n_tokens, pos0, m5_gpu::g_m5_d_pos0, n_heads, n_kv_heads, head_dim, dsa_top_k)
+    if (paired) M5_ATTN(2);
+    else M5_ATTN(1);
+#undef M5_ATTN
+    if (split) {
+        if (!m5_gpu::ok_launch("Mistral 5 attn partitions")) return 0;
+        m5_gpu::attn_merge_kernel<<<n_heads*n_tokens, 256, 0, cuda_decode_stream()>>>(
+            (float *)out->ptr, (const float *)scratch->ptr);
+    }
     return m5_gpu::ok_launch("Mistral 5 attn_nope_mqa");
 }
 
@@ -1144,19 +1613,23 @@ extern "C" int ds4_gpu_m5_moe_router_tensor(
     return m5_gpu::ok_launch("Mistral 5 moe_router");
 }
 
+/* The packed MMQ entry points belong to the NVIDIA backend. HIP uses
+ * the vectorized MXFP4 kernels below for both resident and streamed rows. */
+#ifndef __HIP_PLATFORM_AMD__
 static int m5_try_mxfp4_mmq_up(
         float *h_out, const float *latent, const int32_t *ids, const void *W,
         uint32_t n_tokens, uint32_t n_experts, uint32_t top_k,
-        uint32_t latent_dim, uint32_t ff_exp, float clamp_scale) {
-    if ((latent_dim % 256u) != 0u || !cuda_use_mxfp4_mmq()) return 0;
+        uint32_t latent_dim, uint32_t ff_exp, float clamp_scale, uint32_t max_rows = 0) {
+    if (g_quality_mode || (latent_dim % 256u) != 0u || !cuda_use_mxfp4_mmq()) return 0;
     const cudaStream_t stream = cuda_decode_stream();
     int rc = -1;
     if (n_tokens <= 8u) {
         rc = ds4_mmq_mxfp4_moe_vec(W, latent, ids, h_out,
                 (int)ff_exp, (int)latent_dim, (int)n_tokens, (int)n_experts, (int)top_k, stream);
     } else if (g_network_tp_rank < 0) {
-        rc = ds4_mmq_mxfp4_moe(W, latent, ids, h_out,
-                (int)ff_exp, (int)latent_dim, (int)n_tokens, (int)n_experts, (int)top_k, stream);
+        rc = ds4_mmq_mxfp4_moe_bounded(W, latent, ids, h_out,
+                (int)ff_exp, (int)latent_dim, (int)n_tokens, (int)n_experts, (int)top_k,
+                (int)(max_rows ? max_rows : n_tokens), stream);
     }
     if (rc != 0) return 0;
     const uint32_t cnt = n_tokens * top_k * ff_exp;
@@ -1167,8 +1640,8 @@ static int m5_try_mxfp4_mmq_up(
 static int m5_try_mxfp4_mmq_down(
         float *out, const float *h_in, const int32_t *ids, const float *top_w, const void *W,
         uint32_t n_tokens, uint32_t n_experts, uint32_t top_k,
-        uint32_t ff_exp, uint32_t latent_dim) {
-    if ((ff_exp % 256u) != 0u || !cuda_use_mxfp4_mmq()) return 0;
+        uint32_t ff_exp, uint32_t latent_dim, uint32_t max_rows = 0) {
+    if (g_quality_mode || (ff_exp % 256u) != 0u || !cuda_use_mxfp4_mmq()) return 0;
     const cudaStream_t stream = cuda_decode_stream();
     const size_t need = (size_t)n_tokens * top_k * latent_dim * sizeof(float);
     float *scratch = m5_gpu::mmq_down_scratch(need, stream);
@@ -1187,14 +1660,76 @@ static int m5_try_mxfp4_mmq_down(
         return 0;
     }
     if (g_network_tp_rank < 0) {
-        if (scratch && ds4_mmq_mxfp4_moe(W, h_in, ids, scratch,
-                (int)latent_dim, (int)ff_exp, (int)(n_tokens * top_k), (int)n_experts, 1, stream) == 0) {
+        if (scratch && ds4_mmq_mxfp4_moe_bounded(W, h_in, ids, scratch,
+                (int)latent_dim, (int)ff_exp, (int)(n_tokens * top_k), (int)n_experts, 1,
+                (int)(max_rows ? max_rows : n_tokens), stream) == 0) {
             m5_gpu::moe_down_weighted_sum_kernel<<<dim3((latent_dim + 255u) / 256u, n_tokens), 256, 0, stream>>>(
                 out, scratch, ids, top_w, n_tokens, top_k, latent_dim);
             return m5_gpu::ok_launch("Mistral 5 moe_down_mmq_sum") ? 1 : -1;
         }
     }
     return 0;
+}
+#endif
+
+extern "C" int ds4_gpu_m5_expert_mm_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts,
+        const ds4_gpu_tensor *ids, const ds4_gpu_tensor *pool,
+        const void *map, uint64_t size, uint64_t offset, uint32_t type,
+        uint32_t n_weights, uint32_t ne, uint32_t tokens, uint32_t top_k,
+        uint32_t cols, uint32_t rows, bool up, float clamp) {
+    const uint64_t stride = m5_gpu::row_bytes(type, cols);
+    const uint64_t bytes = (uint64_t)n_weights * rows * stride;
+    const uint64_t pairs = (uint64_t)tokens * top_k;
+    if (!stride || !tokens || !top_k || !ne || cols % 128 || rows % 64 ||
+        !m5_gpu::has_bytes(x, (up ? tokens : pairs) * cols * 4) ||
+        !m5_gpu::has_bytes(lists, (uint64_t)ne * tokens * 4) ||
+        !m5_gpu::has_bytes(counts, (uint64_t)ne * 4) ||
+        !m5_gpu::has_bytes(ids, pairs * 4) || (pool && !m5_gpu::has_bytes(pool, bytes)) ||
+        !m5_gpu::has_bytes(out, pairs * rows * 4)) return 0;
+    const char *w = pool ? (const char *)pool->ptr : m5_gpu::weight_ptr(map, size, offset, bytes);
+    if (!w) return 0;
+#ifdef __HIP_PLATFORM_AMD__
+    if (type == 39 && ds4_rocm_is_gfx1151() && !g_quality_mode) {
+        const dim3 tiles(rows / 64, ne, tokens >= 2048 ? 4 : tokens >= 512 ? 2 : 1);
+        m5_gpu::expert_mx_wmma<<<tiles, 128, 0, cuda_decode_stream()>>>(
+            (float *)out->ptr, (const float *)x->ptr, (const int *)lists->ptr, (const int *)counts->ptr,
+            pool ? (const int *)ids->ptr : NULL, w, tokens, top_k, cols, rows, stride, up, clamp);
+        return m5_gpu::ok_launch("Mistral 5 expert MXFP4 WMMA");
+    }
+#else
+    /* For mixed MXFP4/Q2_K use the usual CUDA MXFP4 product for up.
+     * The grouped float product handles down and --quality. */
+    if (type == 39 && up) {
+        const int rc = m5_try_mxfp4_mmq_up((float *)out->ptr, (const float *)x->ptr,
+                (const int32_t *)ids->ptr, w, tokens, n_weights, top_k, cols, rows, clamp);
+        if (rc) return rc > 0;
+    }
+#endif
+    /* The 16-route tile amortizes unpacking over more tokens, but
+     * spends most of its time on padding when the lists are short. */
+#ifdef __HIP_PLATFORM_AMD__
+    const bool small = pairs < 16u * ne;
+#else
+    const bool small = pairs < 6u * ne;
+#endif
+    const dim3 grid = small ? dim3(rows / 4, ne, tokens >= 512 ? 3 : 1)
+                            : dim3(rows / 64, ne, tokens >= 2048 ? 4 : tokens >= 512 ? 2 : 1);
+#define M5_PRODUCT(kernel, Q) m5_gpu::kernel<Q><<<grid, 128, 0, cuda_decode_stream()>>>( \
+        (float *)out->ptr, (const float *)x->ptr, (const int *)lists->ptr, (const int *)counts->ptr, \
+        pool ? (const int *)ids->ptr : NULL, w, tokens, top_k, cols, rows, stride, up, clamp)
+#define M5_MM(Q) do { \
+        if (small) M5_PRODUCT(expert_mm_small, Q); \
+        else M5_PRODUCT(expert_mm_kernel, Q); \
+    } while (0)
+    if (type == 10) M5_MM(10);
+    else if (type == 16) M5_MM(16);
+    else if (type == 39) M5_MM(39);
+    else return 0;
+#undef M5_MM
+#undef M5_PRODUCT
+    return m5_gpu::ok_launch("Mistral 5 expert_mm");
 }
 
 extern "C" int ds4_gpu_m5_moe_experts_up_sqrelu_tensor(
@@ -1207,11 +1742,13 @@ extern "C" int ds4_gpu_m5_moe_experts_up_sqrelu_tensor(
     const uint64_t exp_stride = (uint64_t)ff_exp * row_stride;
     const char *W = m5_gpu::weight_ptr(model_map, model_size, w_up_offset, (uint64_t)n_experts * exp_stride);
     if (!W) return 0;
+#ifndef __HIP_PLATFORM_AMD__
     if (weight_type == 39u) {
         const int mmq_rc = m5_try_mxfp4_mmq_up((float *)h_out->ptr, (const float *)latent->ptr,
                 (const int32_t *)top_idx->ptr, W, n_tokens, n_experts, top_k, latent_dim, ff_exp, clamp_scale);
         if (mmq_rc != 0) return mmq_rc > 0 ? 1 : 0;
     }
+#endif
     if (weight_type == 39u && (latent_dim & 31u) == 0u) {
         m5_gpu::moe_up_sqrelu_mxfp4_kernel<<<dim3((ff_exp + 7u) / 8u, n_tokens * top_k), 128, 0, cuda_decode_stream()>>>(
             (float *)h_out->ptr, (const float *)latent->ptr, (const int32_t *)top_idx->ptr, W,
@@ -1229,17 +1766,19 @@ extern "C" int ds4_gpu_m5_moe_experts_up_sqrelu_tensor(
 extern "C" int ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(
         ds4_gpu_tensor *h_out, const ds4_gpu_tensor *latent, const ds4_gpu_tensor *slot_idx,
         const ds4_gpu_tensor *w_up_pool, uint32_t weight_type,
-        uint32_t n_tokens, uint32_t n_slots, uint32_t top_k,
+        uint32_t n_tokens, uint32_t n_slots, uint32_t top_k, uint32_t max_rows,
         uint32_t latent_dim, uint32_t ff_exp, float clamp_scale) {
     const uint64_t row_stride = m5_gpu::row_bytes(weight_type, latent_dim);
     if (!row_stride || !n_tokens || !n_slots || !top_k || !ff_exp) return 0;
     const uint64_t exp_stride = (uint64_t)ff_exp * row_stride;
     if (!m5_gpu::has_bytes(w_up_pool, (uint64_t)n_slots * exp_stride)) return 0;
+#ifndef __HIP_PLATFORM_AMD__
     if (weight_type == 39u) {
         const int mmq_rc = m5_try_mxfp4_mmq_up((float *)h_out->ptr, (const float *)latent->ptr,
-                (const int32_t *)slot_idx->ptr, w_up_pool->ptr, n_tokens, n_slots, top_k, latent_dim, ff_exp, clamp_scale);
+                (const int32_t *)slot_idx->ptr, w_up_pool->ptr, n_tokens, n_slots, top_k, latent_dim, ff_exp, clamp_scale, max_rows);
         if (mmq_rc != 0) return mmq_rc > 0 ? 1 : 0;
     }
+#endif
     if (weight_type == 39u && (latent_dim & 31u) == 0u) {
         m5_gpu::moe_up_sqrelu_mxfp4_kernel<<<dim3((ff_exp + 7u) / 8u, n_tokens * top_k), 128, 0, cuda_decode_stream()>>>(
             (float *)h_out->ptr, (const float *)latent->ptr, (const int32_t *)slot_idx->ptr,
@@ -1267,12 +1806,14 @@ extern "C" int ds4_gpu_m5_moe_experts_down_accum_tensor(
     const uint64_t exp_stride = (uint64_t)latent_dim * row_stride;
     const char *W = m5_gpu::weight_ptr(model_map, model_size, w_dn_offset, (uint64_t)n_experts * exp_stride);
     if (!W) return 0;
+#ifndef __HIP_PLATFORM_AMD__
     if (weight_type == 39u) {
         const int mmq_rc = m5_try_mxfp4_mmq_down((float *)out->ptr, (const float *)h_in->ptr,
                 (const int32_t *)top_idx->ptr, (const float *)top_w->ptr, W,
                 n_tokens, n_experts, top_k, ff_exp, latent_dim);
         if (mmq_rc != 0) return mmq_rc > 0 ? 1 : 0;
     }
+#endif
     if (weight_type == 39u && (ff_exp & 31u) == 0u) {
         m5_gpu::moe_down_accum_mxfp4_kernel<<<dim3((latent_dim + 1u) / 2u, n_tokens), 128, 0, cuda_decode_stream()>>>(
             (float *)out->ptr, (const float *)h_in->ptr, (const int32_t *)top_idx->ptr,
@@ -1292,18 +1833,20 @@ extern "C" int ds4_gpu_m5_moe_experts_down_accum_buf_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *h_in,
         const ds4_gpu_tensor *slot_idx, const ds4_gpu_tensor *top_w,
         const ds4_gpu_tensor *w_dn_pool, uint32_t weight_type,
-        uint32_t n_tokens, uint32_t n_slots, uint32_t top_k,
+        uint32_t n_tokens, uint32_t n_slots, uint32_t top_k, uint32_t max_rows,
         uint32_t ff_exp, uint32_t latent_dim) {
     const uint64_t row_stride = m5_gpu::row_bytes(weight_type, ff_exp);
     if (!row_stride || !n_tokens || !n_slots || !top_k || !latent_dim) return 0;
     const uint64_t exp_stride = (uint64_t)latent_dim * row_stride;
     if (!m5_gpu::has_bytes(w_dn_pool, (uint64_t)n_slots * exp_stride)) return 0;
+#ifndef __HIP_PLATFORM_AMD__
     if (weight_type == 39u) {
         const int mmq_rc = m5_try_mxfp4_mmq_down((float *)out->ptr, (const float *)h_in->ptr,
                 (const int32_t *)slot_idx->ptr, (const float *)top_w->ptr, w_dn_pool->ptr,
-                n_tokens, n_slots, top_k, ff_exp, latent_dim);
+                n_tokens, n_slots, top_k, ff_exp, latent_dim, max_rows);
         if (mmq_rc != 0) return mmq_rc > 0 ? 1 : 0;
     }
+#endif
     if (weight_type == 39u && (ff_exp & 31u) == 0u) {
         m5_gpu::moe_down_accum_mxfp4_kernel<<<dim3((latent_dim + 1u) / 2u, n_tokens), 128, 0, cuda_decode_stream()>>>(
             (float *)out->ptr, (const float *)h_in->ptr, (const int32_t *)slot_idx->ptr,
@@ -1320,10 +1863,39 @@ extern "C" int ds4_gpu_m5_moe_experts_down_accum_buf_tensor(
     return m5_gpu::dispatch_quant(weight_type, fn) && m5_gpu::ok_launch("Mistral 5 moe_down_buf");
 }
 
+#ifndef __HIP_PLATFORM_AMD__
+extern "C" int ds4_gpu_m5_project_q8_tensor(
+        ds4_gpu_tensor *const *out, const ds4_gpu_tensor *x,
+        const void *map, uint64_t size, const uint64_t *offsets, const uint32_t *rows,
+        uint32_t count, uint32_t tokens, uint32_t cols) {
+    if (g_quality_mode || g_q8_dequant_gemm_enabled || tokens > 2 ||
+        cols % 256 || !cuda_use_mxfp4_mmq()) return 0;
+    if (count > 6 || !count || !cols || !tokens ||
+        !m5_gpu::has_bytes(x, (uint64_t)tokens * cols * sizeof(float))) return -1;
+    ds4_mmq_projection proj[6];
+    for (unsigned i = 0; i < count; i++) {
+        if (!m5_gpu::has_bytes(out[i], (uint64_t)tokens * rows[i] * sizeof(float))) return -1;
+        proj[i].w = m5_gpu::weight_ptr(map, size, offsets[i], (uint64_t)rows[i] * (cols/32) * 34);
+        if (!proj[i].w || !rows[i]) return -1;
+        proj[i].out = (float *)out[i]->ptr;
+        proj[i].rows = rows[i];
+    }
+    return ds4_mmq_q8_0_project(proj, count, (const float *)x->ptr, tokens, cols, cuda_decode_stream()) == 0 ? 1 : -1;
+}
+#endif
+
 extern "C" int ds4_gpu_m5_dense_gemv_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         const void *model_map, uint64_t model_size, uint64_t w_offset, uint32_t weight_type,
         uint32_t n_tokens, uint32_t in_dim, uint32_t out_dim) {
+#ifndef __HIP_PLATFORM_AMD__
+    /* Fast Q8 products also quantize the input. For --quality keep it in
+     * FP32 for every batch size, including one-token decode and MTP. */
+    if (weight_type == 8 && !g_quality_mode && (in_dim & 31u) == 0u) {
+        return ds4_gpu_matmul_q8_0_tensor(out, model_map, model_size, w_offset,
+                                          in_dim, out_dim, x, n_tokens);
+    }
+#endif
     const uint64_t stride = m5_gpu::row_bytes(weight_type, in_dim);
     if (!stride || !n_tokens || !in_dim || !out_dim) return 0;
     if (!m5_gpu::has_bytes(out, (uint64_t)n_tokens * out_dim * sizeof(float)) ||
@@ -1351,4 +1923,57 @@ extern "C" int ds4_gpu_m5_tp_filter_experts_tensor(
         (const int32_t *)idx_in->ptr, (const float *)w_in->ptr,
         count, exp_first, exp_count);
     return m5_gpu::ok_launch("Mistral 5 tp_filter_experts");
+}
+
+/* One warp owns a patch/head. Rotate Q and K once, then accumulate the
+ * bidirectional softmax without materializing a patches-by-patches matrix. */
+namespace m5_gpu {
+__global__ void vis_rotate(float2 *q, float2 *k, const float *cs, const float *sn, unsigned heads) {
+    unsigned pair = threadIdx.x;
+    unsigned pos = blockIdx.x / heads * 64 + pair;
+    unsigned i = blockIdx.x * 64 + pair;
+    float c = cs[pos], s = sn[pos];
+    float2 a = q[i], b = k[i];
+    q[i] = make_float2(a.x*c - a.y*s, a.x*s + a.y*c);
+    k[i] = make_float2(b.x*c - b.y*s, b.x*s + b.y*c);
+}
+
+__global__ void vis_attend(float4 *out, const float4 *q, const float4 *k, const float4 *v,
+                            unsigned rows, unsigned heads) {
+    unsigned i = blockIdx.x * 32 + threadIdx.x;
+    unsigned h = blockIdx.x % heads;
+    float4 a = q[i], acc = make_float4(0,0,0,0);
+    float mx = -INFINITY, den = 0;
+    for (unsigned j = 0; j < rows; j++) {
+        unsigned b = (j * heads + h) * 32 + threadIdx.x;
+        float4 t = k[b], u = v[b];
+        float score = sum(a.x*t.x + a.y*t.y + a.z*t.z + a.w*t.w) * rsqrtf(128.0f);
+        float next = fmaxf(mx, score), old = expf(mx-next), prob = expf(score-next);
+        acc.x = acc.x*old + prob*u.x;
+        acc.y = acc.y*old + prob*u.y;
+        acc.z = acc.z*old + prob*u.z;
+        acc.w = acc.w*old + prob*u.w;
+        den = den*old + prob;
+        mx = next;
+    }
+    out[i] = make_float4(acc.x/den, acc.y/den, acc.z/den, acc.w/den);
+}
+}
+
+extern "C" int ds4_gpu_m5_vision_attention_tensor(
+        ds4_gpu_tensor *out, ds4_gpu_tensor *q, ds4_gpu_tensor *k, const ds4_gpu_tensor *v,
+        const ds4_gpu_tensor *cosine, const ds4_gpu_tensor *sine,
+        uint32_t rows, uint32_t heads) {
+    const uint64_t n = (uint64_t)rows * heads * 128u * sizeof(float);
+    const uint64_t r = (uint64_t)rows * 64u * sizeof(float);
+    if (!rows || !heads || !m5_gpu::has_bytes(out,n) || !m5_gpu::has_bytes(q,n) ||
+        !m5_gpu::has_bytes(k,n) || !m5_gpu::has_bytes(v,n) ||
+        !m5_gpu::has_bytes(cosine,r) || !m5_gpu::has_bytes(sine,r)) return 0;
+    m5_gpu::vis_rotate<<<rows*heads,64,0,cuda_decode_stream()>>>(
+        (float2 *)q->ptr, (float2 *)k->ptr, (const float *)cosine->ptr, (const float *)sine->ptr, heads);
+    if (!m5_gpu::ok_launch("Mistral vision RoPE")) return 0;
+    m5_gpu::vis_attend<<<rows*heads,32,0,cuda_decode_stream()>>>(
+        (float4 *)out->ptr, (const float4 *)q->ptr, (const float4 *)k->ptr, (const float4 *)v->ptr,
+        rows, heads);
+    return m5_gpu::ok_launch("Mistral vision attention");
 }

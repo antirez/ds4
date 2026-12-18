@@ -417,8 +417,9 @@ static void token_printer_write_char(token_printer *p, char c) {
 }
 
 static void token_printer_process(token_printer *p, const char *text, size_t len, bool finish) {
-    const char *think_open = "<think>";
-    const char *think_close = "</think>";
+    const bool mistral = ds4_engine_is_mistral5(p->engine);
+    const char *think_open = mistral ? "[THINK]" : "<think>";
+    const char *think_close = mistral ? "[/THINK]" : "</think>";
     size_t total = p->pending_len + len;
     char *buf = malloc(total ? total : 1);
     if (!buf) return;
@@ -445,7 +446,7 @@ static void token_printer_process(token_printer *p, const char *text, size_t len
             i += strlen(think_close);
             continue;
         }
-        if (!finish && cur[0] == '<' &&
+        if (!finish && cur[0] == think_open[0] &&
             (bytes_is_partial_prefix(cur, rem, think_open) ||
              bytes_is_partial_prefix(cur, rem, think_close)))
         {
@@ -506,15 +507,24 @@ static void print_generated_token(void *ud, int token) {
     free(text);
 }
 
+static void build_chat_prefix(ds4_engine *engine,
+                              const cli_generation_options *gen,
+                              ds4_tokens *out) {
+    const ds4_think_mode mode = cli_effective_think_mode(gen);
+    const bool mistral = ds4_engine_is_mistral5(engine);
+    ds4_chat_begin(engine, out);
+    if (!mistral) ds4_chat_append_think_prefix(engine, out, mode);
+    if (gen->system && gen->system[0])
+        ds4_chat_append_message(engine, out, "system", gen->system);
+    if (mistral) ds4_chat_append_think_prefix(engine, out, mode);
+    ds4_prompt_prefix_append(engine, out, &gen->prefix);
+}
+
 static void build_chat_prompt(ds4_engine *engine,
                               const cli_generation_options *gen,
                               ds4_tokens *out) {
     const ds4_think_mode think_mode = cli_effective_think_mode(gen);
-    ds4_chat_begin(engine, out);
-    ds4_chat_append_think_prefix(engine, out, think_mode);
-    if (gen->system && gen->system[0])
-        ds4_chat_append_message(engine, out, "system", gen->system);
-    ds4_prompt_prefix_append(engine, out, &gen->prefix);
+    build_chat_prefix(engine, gen, out);
     ds4_chat_append_message(engine, out, "user", gen->prompt ? gen->prompt : "");
     ds4_chat_append_assistant_prefix(engine, out, think_mode);
 }
@@ -1246,11 +1256,7 @@ static int run_generation(ds4_engine *engine, const cli_config *cfg) {
             return 1;
         }
         const ds4_think_mode think_mode = cli_effective_think_mode(&cfg->gen);
-        ds4_chat_begin(engine, &prompt);
-        ds4_chat_append_think_prefix(engine, &prompt, think_mode);
-        if (cfg->gen.system && cfg->gen.system[0])
-            ds4_chat_append_message(engine, &prompt, "system", cfg->gen.system);
-        ds4_prompt_prefix_append(engine, &prompt, &cfg->gen.prefix);
+        build_chat_prefix(engine, &cfg->gen, &prompt);
         const char *text_parts[] = {"", cfg->gen.prompt ? cfg->gen.prompt : ""};
         if (!ds4_chat_append_multimodal_message(engine, &prompt, "user", text_parts,
                                                 &emb, 1, &image_span,
@@ -1484,8 +1490,8 @@ static void repl_chat_build_think_prefix(ds4_engine *engine,
 }
 
 /* Insert/replace the model-family thinking prefix inside the existing
- * transcript.  It lives immediately after the BOS sequence and before any
- * user/system text, matching the GGUF chat templates. */
+ * transcript.  Tekken places it after the system message. Other models
+ * put it immediately after the BOS sequence. */
 static bool repl_chat_apply_think_prefix(ds4_engine *engine,
                                          repl_chat *chat,
                                          ds4_think_mode mode) {
@@ -1538,9 +1544,12 @@ static int repl_chat_init(ds4_engine *engine, repl_chat *chat, const cli_config 
     memset(chat, 0, sizeof(*chat));
     chat->initial_system_text = cfg->gen.system && cfg->gen.system[0];
     ds4_chat_begin(engine, &chat->transcript);
+    const bool mistral = ds4_engine_is_mistral5(engine);
+    if (mistral && chat->initial_system_text)
+        ds4_chat_append_message(engine, &chat->transcript, "system", cfg->gen.system);
     chat->think_prefix_pos = chat->transcript.len;
     repl_chat_apply_think_prefix(engine, chat, cli_effective_think_mode(&cfg->gen));
-    if (cfg->gen.system && cfg->gen.system[0]) {
+    if (!mistral && chat->initial_system_text) {
         ds4_chat_append_message(engine, &chat->transcript, "system", cfg->gen.system);
     }
     ds4_prompt_prefix_append(engine, &chat->transcript, &cfg->gen.prefix);
@@ -2299,6 +2308,8 @@ static cli_config parse_options(int argc, char **argv) {
             }
         } else if (!strcmp(arg, "--think")) {
             c.gen.think_mode = DS4_THINK_HIGH;
+        } else if (!strcmp(arg, "--think-low")) {
+            c.gen.think_mode = DS4_THINK_LOW;
         } else if (!strcmp(arg, "--think-max")) {
             c.gen.think_mode = DS4_THINK_MAX;
         } else if (!strcmp(arg, "--nothink")) {

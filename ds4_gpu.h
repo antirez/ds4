@@ -3904,7 +3904,12 @@ int ds4_gpu_qwen4_mtp_project_tensor(
 int ds4_gpu_qwen4_mtp_combine_tensor(
         ds4_gpu_tensor *R_out, const ds4_gpu_tensor *proj, uint32_t n_embd, uint32_t n_hc);
 
-/* Mistral 5 (Nano / Flash / Mini) Metal kernels (metal/mistral5.metal). */
+/* Mistral 5. The Pixtral encoder has 128-wide heads, interleaved 2D
+ * rotary pairs and unrestricted attention across all patches. */
+int ds4_gpu_m5_vision_attention_tensor(
+        ds4_gpu_tensor *out, ds4_gpu_tensor *q, ds4_gpu_tensor *k, const ds4_gpu_tensor *v,
+        const ds4_gpu_tensor *cosine, const ds4_gpu_tensor *sine,
+        uint32_t rows, uint32_t heads);
 int ds4_gpu_m5_embed_replicate_tensor(
         ds4_gpu_tensor *R_out, const ds4_gpu_tensor *token_ids,
         const void *model_map, uint64_t model_size, uint64_t embd_offset, uint32_t weight_type,
@@ -3951,8 +3956,10 @@ int ds4_gpu_m5_dsa_select_tensor(
         ds4_gpu_tensor *sel, ds4_gpu_tensor *scores,
         const ds4_gpu_tensor *qi, const ds4_gpu_tensor *wi, const ds4_gpu_tensor *idx_k,
         uint32_t n_tokens, uint32_t pos0, uint32_t idx_heads, uint32_t idx_head_dim, uint32_t top_k);
+/* During decode the DSA scores are dead after top-k. Reuse that space
+ * for partial softmaxes when available. */
 int ds4_gpu_m5_attn_nope_mqa_tensor(
-        ds4_gpu_tensor *out, const ds4_gpu_tensor *q,
+        ds4_gpu_tensor *out, ds4_gpu_tensor *scratch, const ds4_gpu_tensor *q,
         const ds4_gpu_tensor *kv_k, const ds4_gpu_tensor *kv_v, const ds4_gpu_tensor *sel,
         uint32_t n_tokens, uint32_t pos0, uint32_t n_heads, uint32_t n_kv_heads,
         uint32_t head_dim, uint32_t dsa_top_k);
@@ -3961,6 +3968,16 @@ int ds4_gpu_m5_moe_router_tensor(
         const void *model_map, uint64_t model_size, uint64_t bias_offset,
         uint32_t n_tokens, uint32_t n_experts, uint32_t top_k,
         bool bias_logit, float routed_scale);
+/* Indexed expert product with a [token, route] output. The up projection
+ * broadcasts one latent per token and applies squared ReLU. Each id
+ * indexes a weight in the model or a physical slot in the SSD pool. */
+int ds4_gpu_m5_expert_mm_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts,
+        const ds4_gpu_tensor *ids, const ds4_gpu_tensor *pool,
+        const void *map, uint64_t size, uint64_t offset, uint32_t type,
+        uint32_t n_weights, uint32_t ne, uint32_t tokens, uint32_t top_k,
+        uint32_t cols, uint32_t rows, bool up, float clamp);
 int ds4_gpu_m5_moe_experts_up_sqrelu_tensor(
         ds4_gpu_tensor *h_out, const ds4_gpu_tensor *latent, const ds4_gpu_tensor *top_idx,
         const void *model_map, uint64_t model_size, uint64_t w_up_offset, uint32_t weight_type,
@@ -3975,14 +3992,21 @@ int ds4_gpu_m5_moe_experts_down_accum_tensor(
 int ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(
         ds4_gpu_tensor *h_out, const ds4_gpu_tensor *latent, const ds4_gpu_tensor *slot_idx,
         const ds4_gpu_tensor *w_up_pool, uint32_t weight_type,
-        uint32_t n_tokens, uint32_t n_slots, uint32_t top_k,
+        uint32_t n_tokens, uint32_t n_slots, uint32_t top_k, uint32_t max_rows,
         uint32_t latent_dim, uint32_t ff_exp, float clamp_scale);
 int ds4_gpu_m5_moe_experts_down_accum_buf_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *h_in,
         const ds4_gpu_tensor *slot_idx, const ds4_gpu_tensor *top_w,
         const ds4_gpu_tensor *w_dn_pool, uint32_t weight_type,
-        uint32_t n_tokens, uint32_t n_slots, uint32_t top_k,
+        uint32_t n_tokens, uint32_t n_slots, uint32_t top_k, uint32_t max_rows,
         uint32_t ff_exp, uint32_t latent_dim);
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
+/* 1 for success, 0 to use individual products, -1 for a launch or shape error. */
+int ds4_gpu_m5_project_q8_tensor(
+        ds4_gpu_tensor *const *out, const ds4_gpu_tensor *x,
+        const void *map, uint64_t size, const uint64_t *offsets, const uint32_t *rows,
+        uint32_t count, uint32_t tokens, uint32_t cols);
+#endif
 int ds4_gpu_m5_dense_gemv_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         const void *model_map, uint64_t model_size, uint64_t w_offset, uint32_t weight_type,

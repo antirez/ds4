@@ -1481,6 +1481,100 @@ extern "C" int ds4_mmq_mxfp4_dense(
 
 namespace {
 
+#ifndef GGML_USE_HIP
+// The regular MMQ mapper scans every assignment once per expert. With
+// thousands of SSD slots most of those scans discover no matches. Count
+// and scatter the routed pairs in one block, preserving each pair's
+// original destination. The source of a down product is already a pair.
+static __global__ void m5_mmq_routes(const int *ids, int *src, int *dst, int *bounds,
+                                     unsigned ne, unsigned count, unsigned k) {
+    extern __shared__ int cursor[];
+    const unsigned tid = threadIdx.x;
+    for (unsigned e = tid; e < ne; e += blockDim.x) cursor[e] = 0;
+    __syncthreads();
+    for (unsigned i = tid; i < count; i += blockDim.x) {
+        const unsigned e = ids[i];
+        if (e < ne) atomicAdd(cursor + e, 1);
+    }
+    __syncthreads();
+    if (tid < 32) {
+        int base = 0;
+        for (unsigned first = 0; first < ne; first += 32) {
+            const unsigned e = first + tid;
+            const int n = e < ne ? cursor[e] : 0;
+            int prefix = n;
+#pragma unroll
+            for (unsigned d = 1; d < 32; d *= 2) {
+                const int v = __shfl_up_sync(0xffffffffu, prefix, d);
+                if (tid >= d) prefix += v;
+            }
+            if (e < ne) bounds[e] = cursor[e] = base + prefix - n;
+            base += __shfl_sync(0xffffffffu, prefix, 31);
+        }
+        if (!tid) bounds[ne] = base;
+    }
+    __syncthreads();
+    for (unsigned i = tid; i < count; i += blockDim.x) {
+        const unsigned e = ids[i];
+        if (e >= ne) continue;
+        const int j = atomicAdd(cursor + e, 1);
+        src[j] = i / k;
+        dst[j] = i;
+    }
+}
+
+// Mistral routes a few dozen tokens to a typical expert. A rectangular
+// grid sized for the busiest one launches thousands of empty blocks,
+// especially when the expert IDs are physical SSD cache slots.
+template<int N>
+static __global__ void m5_build_mmq_jobs(int2 *jobs, const int *bounds, int ne) {
+    const unsigned e = blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= ne) return;
+    const int count = bounds[e+1] - bounds[e];
+    if (!count) return;
+    const int n = (count + N - 1) / N;
+    const int first = atomicAdd(&jobs[0].x, n);
+    for (int i = 0; i < n; i++) jobs[1 + first + i] = make_int2(e, i * N);
+}
+
+template<int N>
+static __global__ void m5_mmq_tiles(const int2 *jobs, const mmq_args a) {
+    if (blockIdx.y >= jobs[0].x) return;
+    const int2 job = jobs[blockIdx.y + 1];
+    const int col = a.expert_bounds[job.x] + job.y;
+    const int left = a.expert_bounds[job.x + 1] - col;
+    const int row = blockIdx.x * get_mmq_y_device();
+    extern __shared__ int ids[];
+    const unsigned tid = threadIdx.y * blockDim.x + threadIdx.x;
+    if (tid < N) ids[tid] = tid < left ? a.ids_dst[col + tid] : 0;
+    __syncthreads();
+
+    // Same Q8 activation buffer, MXFP4 product and scatter as regular
+    // MMQ. The weight offset can exceed INT_MAX on a large SSD cache.
+    const int64_t x0 = (int64_t)job.x * a.stride_channel_x + row * a.stride_row_x;
+    const int *y = a.y + (uint64_t)col * (sizeof(block_q8_1_mmq) / sizeof(int));
+    mul_mat_q_process_tile<GGML_TYPE_MXFP4, N, false, false>(
+        a.x, x0, y, ids, a.dst + row, nullptr, a.stride_row_x, a.ncols_y, a.nrows_dst,
+        a.nrows_x - row - 1, left - 1, 0, a.stride_row_x, nullptr, 0);
+}
+
+template<int N>
+static void m5_launch_mmq(ggml_backend_cuda_context &ctx, const mmq_args &a,
+                          int cc, cudaStream_t stream) {
+    const int nw = mmq_get_nwarps_host(cc, 32);
+    const int height = get_mmq_y_host(cc);
+    const int bytes = mmq_get_nbytes_shared<GGML_TYPE_MXFP4>(N, height, cc, 32, nw);
+    CUDA_SET_SHARED_MEMORY_LIMIT((m5_mmq_tiles<N>), bytes);
+    // Each expert contributes at most one partially filled tile.
+    const int cap = a.ncols_dst / N + a.nchannels_x;
+    ggml_cuda_pool_alloc<int2> jobs(ctx.pool(), cap + 1);
+    cudaMemsetAsync(jobs.get(), 0, sizeof(int2), stream);
+    m5_build_mmq_jobs<N><<<(a.nchannels_x + 255)/256, 256, 0, stream>>>(
+        jobs.get(), a.expert_bounds, a.nchannels_x);
+    m5_mmq_tiles<N><<<dim3(a.nrows_x / height, cap), dim3(32, nw), bytes, stream>>>(jobs.get(), a);
+}
+#endif
+
 template <ggml_type type>
 int ds4_mmq_moe_impl(
         const char    * tag,
@@ -1501,7 +1595,8 @@ int ds4_mmq_moe_impl(
         /* ds4 (P3): false skips the whole-buffer nonfinite pass; only valid
          * when every consumer sanitizes at read (the routed-MoE swiglu/sum
          * kernels do). */
-        bool            sanitize_out = true) {
+        bool            sanitize_out = true,
+        int             rows_per_expert = 0) {
 
     if (!W || !X_f32 || !ids || !out_f32) {
         fprintf(stderr, "%s: null pointer\n", tag);
@@ -1581,9 +1676,19 @@ int ds4_mmq_moe_impl(
         return -1;
     }
 
-    ggml_cuda_launch_mm_ids_helper(
-        ids, ids_src1.get(), ids_dst.get(), expert_bounds.get(),
-        n_experts, n_tokens, n_expert_used, /*nchannels_y=*/(int)ne11, si1, sis1, stream);
+#ifndef GGML_USE_HIP
+    if (type == GGML_TYPE_MXFP4 && rows_per_expert > 0 && n_experts <= 8192 &&
+        ne_get_rows <= INT_MAX) {
+        m5_mmq_routes<<<1, 256, n_experts * sizeof(int), stream>>>(
+            ids, ids_src1.get(), ids_dst.get(), expert_bounds.get(),
+            n_experts, ne_get_rows, n_expert_used);
+    } else
+#endif
+    {
+        ggml_cuda_launch_mm_ids_helper(
+            ids, ids_src1.get(), ids_dst.get(), expert_bounds.get(),
+            n_experts, n_tokens, n_expert_used, /*nchannels_y=*/(int)ne11, si1, sis1, stream);
+    }
 
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
@@ -1712,12 +1817,22 @@ int ds4_mmq_moe_impl(
         /*stride_sample_y=*/s13_mmq,
         /*stride_sample_dst=*/0,
         /*use_stream_k=*/use_stream_k,
-        /*ncols_max=*/ne_get_rows,
+        /*ncols_max=*/rows_per_expert > 0 ? rows_per_expert : ne_get_rows,
         /*x_soa=*/x_soa,
         /*soa_blocks=*/soa_blocks,
     };
 
-    mul_mat_q_case<type>(*ctx, args, stream);
+#ifndef GGML_USE_HIP
+    // Only the bounded Mistral entry point supplies rows_per_expert.
+    if (type == GGML_TYPE_MXFP4 && rows_per_expert > 0 && turing_mma_available(cc) &&
+        M % get_mmq_y_host(cc) == 0 && ne_get_rows / 16 + n_experts <= 65535) {
+        if (ne_get_rows <= 8192) m5_launch_mmq<16>(*ctx, args, cc, stream);
+        else m5_launch_mmq<32>(*ctx, args, cc, stream);
+    } else
+#endif
+    {
+        mul_mat_q_case<type>(*ctx, args, stream);
+    }
 
     err = cudaGetLastError();
     if (err != cudaSuccess) {
@@ -2507,6 +2622,15 @@ extern "C" int ds4_mmq_mxfp4_moe(
         cudaStream_t stream) {
     return ds4_mmq_moe_impl<GGML_TYPE_MXFP4>("ds4_mmq_mxfp4_moe", W, X, ids, out, M, K,
                                              n_tokens, n_experts, n_expert_used, stream);
+}
+
+extern "C" int ds4_mmq_mxfp4_moe_bounded(
+        const void * W, const float * X, const int32_t * ids, float * out,
+        int M, int K, int n_tokens, int n_experts, int n_expert_used,
+        int rows_per_expert, cudaStream_t stream) {
+    return ds4_mmq_moe_impl<GGML_TYPE_MXFP4>("ds4_mmq_mxfp4_moe", W, X, ids, out, M, K,
+                                             n_tokens, n_experts, n_expert_used, stream,
+                                             nullptr, 0, true, rows_per_expert);
 }
 
 extern "C" int ds4_mmq_iq2_xxs_moe_pair(
@@ -3619,7 +3743,7 @@ int ds4_mmq_dense_vec_impl(
         int           M,
         int           N,
         int           K,
-        cudaStream_t  stream) {
+        cudaStream_t  stream, const ds4_mmq_projection *proj = nullptr, int count = 1) {
 
     if (!W || !X_f32 || !out_f32) {
         fprintf(stderr, "%s: null pointer\n", tag);
@@ -3686,41 +3810,50 @@ int ds4_mmq_dense_vec_impl(
     const int64_t s01_row   = (int64_t)K / blck;
     const int64_t s11_y     = ne10_padded / QK8_1;
     const int64_t s12_y     = (int64_t)N * s11_y;
-    const int64_t s1_dst    = (int64_t)M;
+    // Several projections may share a single Q8_1 activation. Leave each
+    // individual product and its reduction tree exactly as in the one-output call.
+    for (int i = 0; i < count; i++) {
+        if (proj) {
+            W = proj[i].w;
+            out_f32 = proj[i].out;
+            M = proj[i].rows;
+        }
+        const int64_t s1_dst    = (int64_t)M;
 
-    ggml_cuda_mm_fusion_args_device fusion = {};
+        ggml_cuda_mm_fusion_args_device fusion = {};
 
-    if (out_memset_enabled()) {
-        (void)cudaMemsetAsync(out_f32, 0, (size_t)M * (size_t)N * sizeof(float), stream);
-    }
+        if (out_memset_enabled()) {
+            (void)cudaMemsetAsync(out_f32, 0, (size_t)M * (size_t)N * sizeof(float), stream);
+        }
 
-    mul_mat_vec_q_switch_type(
-        /*vx=*/W, /*type_x=*/type,
-        /*vy=*/(const void *)src1_q8_1_ptr,
-        /*ids=*/nullptr, /*fusion=*/fusion,
-        /*dst=*/out_f32,
-        /*ncols_x=*/K, /*nrows_x=*/M, /*ncols_dst=*/N,
-        /*stride_row_x=*/(int)s01_row,
-        /*stride_col_y=*/(int)s11_y,
-        /*stride_col_dst=*/(int)s1_dst,
-        /*nchannels_x=*/1,
-        /*nchannels_y=*/1,
-        /*nchannels_dst=*/1,
-        /*stride_channel_x=*/0,
-        /*stride_channel_y=*/(int)s12_y,
-        /*stride_channel_dst=*/0,
-        /*nsamples_x=*/1, /*nsamples_dst=*/1,
-        /*stride_sample_x=*/0, /*stride_sample_y=*/0, /*stride_sample_dst=*/0,
-        /*ids_stride=*/0, stream);
+        mul_mat_vec_q_switch_type(
+            /*vx=*/W, /*type_x=*/type,
+            /*vy=*/(const void *)src1_q8_1_ptr,
+            /*ids=*/nullptr, /*fusion=*/fusion,
+            /*dst=*/out_f32,
+            /*ncols_x=*/K, /*nrows_x=*/M, /*ncols_dst=*/N,
+            /*stride_row_x=*/(int)s01_row,
+            /*stride_col_y=*/(int)s11_y,
+            /*stride_col_dst=*/(int)s1_dst,
+            /*nchannels_x=*/1,
+            /*nchannels_y=*/1,
+            /*nchannels_dst=*/1,
+            /*stride_channel_x=*/0,
+            /*stride_channel_y=*/(int)s12_y,
+            /*stride_channel_dst=*/0,
+            /*nsamples_x=*/1, /*nsamples_dst=*/1,
+            /*stride_sample_x=*/0, /*stride_sample_y=*/0, /*stride_sample_dst=*/0,
+            /*ids_stride=*/0, stream);
 
-    err = cudaGetLastError();
-    if (err != cudaSuccess) {
-        fprintf(stderr, "%s: mul_mat_vec_q_switch_type (dense) launch failed: %s\n",
-                tag, cudaGetErrorString(err));
-        return -3;
-    }
-    if constexpr (type != GGML_TYPE_Q8_0) {
-        ds4_mmq_sanitize_f32(out_f32, (uint64_t)M * (uint64_t)N, stream);
+        err = cudaGetLastError();
+        if (err != cudaSuccess) {
+            fprintf(stderr, "%s: mul_mat_vec_q_switch_type (dense) launch failed: %s\n",
+                    tag, cudaGetErrorString(err));
+            return -3;
+        }
+        if constexpr (type != GGML_TYPE_Q8_0) {
+            ds4_mmq_sanitize_f32(out_f32, (uint64_t)M * (uint64_t)N, stream);
+        }
     }
     return 0;
 }
@@ -4295,11 +4428,18 @@ static __global__ void ds4_mmq_moe_down_sum_weighted_q8_1_qwarp32_kernel(
             const bool invalid_id = id_raw < 0 || (uint32_t)id_raw >= n_experts;
             const uint32_t expert = invalid_id ? 0u : (uint32_t)id_raw;
             const block_q8_1 * xq = X_q8 + (uint64_t)assignment * stride_col_y;
-            const int kbx_base = (int)(expert * stride_channel_x + row * stride_row_x);
+            // Match the large-cache addressing of the unfused MMVQ path.
+            const void *weights_base = W;
+            int kbx_base = row * stride_row_x;
+            if constexpr (type == GGML_TYPE_MXFP4) {
+                weights_base = (const block_mxfp4 *)W + (uint64_t)expert * stride_channel_x;
+            } else {
+                kbx_base += expert * stride_channel_x;
+            }
             float acc = 0.0f;
             for (uint32_t b = kbx0; !invalid_id && b < blocks_per_row_x; b += blocks_per_iter) {
                 acc += ds4_mmq_vec_dot_q8_1<type>(
-                    W, xq + (uint64_t)b * q8_per_k, kbx_base + (int)b, kqs);
+                    weights_base, xq + (uint64_t)b * q8_per_k, kbx_base + (int)b, kqs);
             }
             acc = ds4_mmq_half_warp_sum_f32(acc);
             if (lane == 0) {
@@ -5907,6 +6047,13 @@ extern "C" int ds4_mmq_q4_K_moe_pair_raw_vec(
     return ds4_mmq_moe_pair_raw_vec_impl<GGML_TYPE_Q4_K>(
         "ds4_mmq_q4_K_moe_pair_raw_vec", W_a, W_b, X, ids, out_a, out_b,
         M, K, n_tokens, n_experts, n_expert_used, stream);
+}
+
+extern "C" int ds4_mmq_q8_0_project(const ds4_mmq_projection *proj, int count,
+                         const float *x, int n, int k, cudaStream_t stream) {
+    if (!proj || count < 1) return -1;
+    return ds4_mmq_dense_vec_impl<GGML_TYPE_Q8_0>(
+        "ds4_mmq_q8_0_project", proj->w, x, proj->out, proj->rows, n, k, stream, proj, count);
 }
 
 extern "C" int ds4_mmq_q8_0_dense_vec(

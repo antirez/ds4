@@ -1334,12 +1334,161 @@ static void *ds4q_mt_worker(void *arg) {
     return NULL;
 }
 
+/* IQ2 needs an importance vector. Keep it local to one expert: experts
+ * in the same layer have different input-channel distributions. */
+size_t ds4q_iq2_expert(const float *src, void *dst, int64_t nrows, int64_t ncols) {
+    if (!src || !dst || nrows <= 0 || !ds4q_row_size(DS4Q_TYPE_IQ2_XXS, ncols)) return 0;
+    float *energy = calloc((size_t)ncols, sizeof(*energy));
+    if (!energy) return 0;
+    for (int64_t r = 0; r < nrows; r++) {
+        const float *x = src + r * ncols;
+        for (int64_t c = 0; c < ncols; c++) energy[c] += x[c] * x[c];
+    }
+    const size_t n = ds4q_quantize_iq2_xxs(src, dst, 0, nrows, ncols, energy);
+    free(energy);
+    return n;
+}
+
+/* Mistral 5 projects the residual stream down to a small latent before
+ * the routed experts. A few correlated input directions account for much
+ * of its energy. For the quantization error r of one row, minimize
+ *
+ *     dot(r,r) + sum_k dot(r,pc[k])^2
+ *
+ * where pc holds four scaled eigenvectors from a calibration prefill.
+ * Coordinate descent changes only codes representable by the original
+ * GGUF type. The residual projections are updated after each change. */
+enum { M5_PC = 4, M5_MAX_LATENT = 1536 };
+
+static void m5_refine_iq2(const float *x, uint8_t *row, int w, const float *pc) {
+    const int groups = w / 32;
+    float proj[M5_PC] = {0}, basis[M5_MAX_LATENT/32][M5_PC];
+    float grad[M5_MAX_LATENT/32], norm[M5_MAX_LATENT/32], curvature[M5_MAX_LATENT/32];
+    for (int j = 0; j < groups; j++) {
+        const uint8_t *block = row + 66 * (j / 8);
+        const uint8_t *q = block + 2 + 8 * (j % 8);
+        uint16_t hd;
+        uint32_t bits;
+        memcpy(&hd, block, sizeof(hd));
+        memcpy(&bits, q + 4, sizeof(bits));
+        const float unit = ds4q_f16_to_f32(hd) * 0.25f;
+        const float scale = 0.5f + (bits >> 28);
+        float y[32], r[32], g = 0, n = 0;
+        for (int i = 0; i < 32; i++) {
+            const uint64_t grid = ds4q_iq2_xxs_data.grid[q[i/8]];
+            const int v = (grid >> (8 * (i % 8))) & 255;
+            /* The search grid uses 1,3,5. The GGML decoder uses 8,25,43. */
+            const int mag = v == 1 ? 8 : v == 3 ? 25 : 43;
+            unsigned signs = (bits >> (7 * (i/8))) & 127;
+            signs |= (unsigned)__builtin_parity(signs) << 7;
+            y[i] = unit * ((signs >> (i % 8)) & 1 ? -mag : mag);
+            r[i] = scale * y[i] - x[j*32 + i];
+            g += r[i] * y[i];
+            n += y[i] * y[i];
+        }
+        grad[j] = g;
+        norm[j] = n;
+        for (int k = 0; k < M5_PC; k++) {
+            const float *v = pc + k*w + j*32;
+            float dot = 0, err = 0;
+            for (int i = 0; i < 32; i++) {
+                dot += v[i] * y[i];
+                err += v[i] * r[i];
+            }
+            proj[k] += err;
+            basis[j][k] = dot;
+            n += dot * dot;
+        }
+        curvature[j] = n;
+    }
+
+    /* The high nibble scales all 32 weights in the group. */
+    for (int pass = 0; pass < 4; pass++) {
+        bool changed = false;
+        for (int j = 0; j < groups; j++) {
+            float g = grad[j];
+            for (int k = 0; k < M5_PC; k++) g += basis[j][k] * proj[k];
+            if (curvature[j] <= 0 || 2 * fabsf(g) <= curvature[j]) continue;
+            uint8_t *p = row + 66 * (j/8) + 2 + 8 * (j%8) + 7;
+            const int old = *p >> 4;
+            const int step = ds4q_nearest_int(fminf(15-old, fmaxf(-old, -g / curvature[j])));
+            if (!step) continue;
+            *p = (*p & 15) | ((old + step) << 4);
+            grad[j] += step * norm[j];
+            for (int k = 0; k < M5_PC; k++) proj[k] += step * basis[j][k];
+            changed = true;
+        }
+        if (!changed) break;
+    }
+}
+
+static void m5_refine_q2(const float *x, uint8_t *row, int w, const float *pc) {
+    float proj[M5_PC] = {0}, r[M5_MAX_LATENT], scale[M5_MAX_LATENT/16];
+    for (int j = 0; j < w/16; j++) {
+        const uint8_t *b = row + 84 * (j/16);
+        uint16_t d, m;
+        memcpy(&d, b + 80, 2);
+        memcpy(&m, b + 82, 2);
+        scale[j] = ds4q_f16_to_f32(d) * (b[j%16] & 15);
+        const float bias = ds4q_f16_to_f32(m) * (b[j%16] >> 4);
+        for (int i = j*16; i < (j+1)*16; i++) {
+            const uint8_t q = b[16 + (i%256)/128*32 + i%32];
+            const int code = (q >> (2 * (i%128/32))) & 3;
+            r[i] = scale[j] * code - bias - x[i];
+            for (int k = 0; k < M5_PC; k++) proj[k] += r[i] * pc[k*w+i];
+        }
+    }
+
+    /* Here each weight has its own two-bit code. Sweep in both directions. */
+    for (int pass = 0; pass < 3; pass++) {
+        bool changed = false;
+        for (int j = 0; j < w; j++) {
+            const int i = pass % 2 ? w - 1 - j : j;
+            const float d = scale[i/16];
+            if (d <= 0) continue;
+            float g = r[i], h = 1;
+            for (int k = 0; k < M5_PC; k++) {
+                const float v = pc[k*w+i];
+                g += v * proj[k];
+                h += v * v;
+            }
+            if (2 * fabsf(g) <= d * h) continue;
+            uint8_t *q = row + 84 * (i/256) + 16 + (i%256)/128*32 + i%32;
+            const int shift = 2 * (i%128/32);
+            const int old = (*q >> shift) & 3;
+            const int step = ds4q_nearest_int(fminf(3-old, fmaxf(-old, -g / (h*d))));
+            if (!step) continue;
+            *q ^= (old ^ (old + step)) << shift;
+            r[i] += step*d;
+            for (int k = 0; k < M5_PC; k++) proj[k] += step*d * pc[k*w+i];
+            changed = true;
+        }
+        if (!changed) break;
+    }
+}
+
+bool ds4q_mistral5_refine(ds4q_type type, const float *src, void *dst,
+                          int rows, int cols, const float *pc) {
+    if (!src || !dst || !pc || rows <= 0 || cols <= 0 || cols > M5_MAX_LATENT || cols % 256 ||
+        (type != DS4Q_TYPE_Q2_K && type != DS4Q_TYPE_IQ2_XXS)) return false;
+    if (type == DS4Q_TYPE_IQ2_XXS) ds4q_iq2_xxs_init();
+    const size_t stride = ds4q_row_size(type, cols);
+    for (int i = 0; i < rows; i++) {
+        uint8_t *row = (uint8_t *)dst + (size_t)i * stride;
+        const float *x = src + (size_t)i * cols;
+        if (type == DS4Q_TYPE_IQ2_XXS) m5_refine_iq2(x, row, cols, pc);
+        else m5_refine_q2(x, row, cols, pc);
+    }
+    return true;
+}
+
+
 size_t ds4q_quantize_raw_mt(ds4q_type dst_type, int src_fmt, const void *src, void *dst,
                             int64_t nrows, int64_t ncols, int n_threads) {
     if (nrows <= 0 || ncols <= 0) return 0;
     const size_t row_bytes = ds4q_row_size(dst_type, ncols);
     if (row_bytes == 0) return 0;
-    if (dst_type == DS4Q_TYPE_IQ2_XXS) ds4q_quantize_init(dst_type);
+    if (ds4q_requires_imatrix(dst_type)) return 0;
     if (n_threads < 1) n_threads = 1;
     if (n_threads > 64) n_threads = 64;
     if ((int64_t)n_threads > nrows) n_threads = (int)nrows;
@@ -1436,7 +1585,7 @@ size_t ds4q_repack_mxfp4_raw_mt(ds4q_type dst_type, const uint8_t *codes,
     if (nrows <= 0 || ncols <= 0 || (ncols % 32) != 0 || !codes || !scales || !dst) return 0;
     const size_t row_bytes = ds4q_row_size(dst_type, ncols);
     if (row_bytes == 0) return 0;
-    if (dst_type == DS4Q_TYPE_IQ2_XXS) ds4q_quantize_init(dst_type);
+    if (ds4q_requires_imatrix(dst_type)) return 0;
     if (n_threads < 1) n_threads = 1;
     if (n_threads > 64) n_threads = 64;
     if ((int64_t)n_threads > nrows) n_threads = (int)nrows;

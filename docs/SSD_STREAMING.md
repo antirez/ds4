@@ -15,6 +15,11 @@ CUDA has streaming paths too, and ROCm supports GLM 5.2/5.3 streaming.
 Do not infer support for every model
 and tensor layout from the existence of the flag.
 
+[Mistral 5 Nano and Flash](MISTRAL5.md#ssd-streaming-on-nano-and-flash)
+support streaming on Metal, CUDA and ROCm. Use a local SSD. On Linux
+the expert reader tries direct I/O automatically and falls back to
+buffered reads if necessary.
+
 ## Start with the automatic budget
 
 ```sh
