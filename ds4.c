@@ -84607,6 +84607,10 @@ bool ds4_vision_prefix_matches(const ds4_vision_prefix *prefix,
     return true;
 }
 
+size_t ds4_vision_prefix_image_count(const ds4_vision_prefix *prefix) {
+    return prefix ? prefix->count : 0;
+}
+
 void ds4_vision_prefix_free(ds4_vision_prefix *prefix) {
     if (!prefix) return;
     free(prefix->images);

@@ -645,6 +645,7 @@ ds4_vision_prefix *ds4_session_save_vision_prefix(const ds4_session *s);
 bool ds4_vision_prefix_matches(const ds4_vision_prefix *prefix,
                                const ds4_vision_span *images,
                                size_t image_count);
+size_t ds4_vision_prefix_image_count(const ds4_vision_prefix *prefix);
 void ds4_vision_prefix_free(ds4_vision_prefix *prefix);
 int ds4_session_pos(ds4_session *s);
 int ds4_session_ctx(ds4_session *s);

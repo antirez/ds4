@@ -11813,6 +11813,72 @@ static bool slot_base_restore(server *s, server_slot *slot) {
     return true;
 }
 
+#define BASE_VISION_MARKER_LEN 36
+
+static bool base_vision_marker_at(const char *p, size_t avail) {
+    if (avail < BASE_VISION_MARKER_LEN) return false;
+    if (memcmp(p, "\036" "DS4_IMAGE_", 11) != 0) return false;
+    for (size_t i = 11; i < 35; i++)
+        if (!isxdigit((unsigned char)p[i])) return false;
+    return p[35] == '\x1f';
+}
+
+/* The PR #1416 renderer folds checkpoint image spans to the same 36-byte
+ * marker with a zero nonce.  Request text keeps a per-request nonce, so a
+ * plain byte compare would reject every image-bearing base prefix. */
+static bool base_vision_marker_prefix_match(const char *text, size_t text_len,
+                                            const char *prefix,
+                                            size_t prefix_len) {
+    if (prefix_len > text_len) return false;
+    size_t i = 0;
+    while (i < prefix_len) {
+        const char *marker = memchr(prefix + i, '\036', prefix_len - i);
+        size_t run = marker ? (size_t)(marker - (prefix + i)) : prefix_len - i;
+        if (run > 0) {
+            if (memcmp(text + i, prefix + i, run) != 0) return false;
+            i += run;
+        }
+        if (i >= prefix_len) break;
+        if (i + BASE_VISION_MARKER_LEN > prefix_len) return false;
+        if (memcmp(prefix + i,
+                   "\036" "DS4_IMAGE_000000000000000000000000\x1f",
+                   BASE_VISION_MARKER_LEN) != 0)
+            return false;
+        if (i + BASE_VISION_MARKER_LEN > text_len ||
+            !base_vision_marker_at(text + i, text_len - i))
+            return false;
+        i += BASE_VISION_MARKER_LEN;
+    }
+    return true;
+}
+
+static bool base_vision_suffix_resolvable(const request *req,
+                                          const char *suffix,
+                                          size_t prefix_images) {
+    if (!suffix || !req || prefix_images > req->image_count) return false;
+    size_t next = prefix_images;
+    const char *p = suffix;
+    for (;;) {
+        const char *hit = strchr(p, '\036');
+        if (!hit) break;
+        p = hit;
+        if (strncmp(p, "\036" "DS4_IMAGE_", 11) != 0) {
+            p++;
+            continue;
+        }
+        if (!base_vision_marker_at(p, strnlen(p, BASE_VISION_MARKER_LEN)))
+            return false;
+        if (next >= req->image_count || !req->image_markers) return false;
+        const char *expected = req->image_markers[next];
+        if (!expected || strlen(expected) != BASE_VISION_MARKER_LEN ||
+            memcmp(p, expected, BASE_VISION_MARKER_LEN) != 0)
+            return false;
+        next++;
+        p += BASE_VISION_MARKER_LEN;
+    }
+    return next == req->image_count;
+}
+
 typedef enum {
     REUSE_NONE = 0,
     REUSE_RESPONSES_VISIBLE,
@@ -12061,8 +12127,11 @@ static slot_reuse slot_probe_reuse_locked(server *s, server_slot *slot,
             return pr;
         }
         if (ptext && slot->base_text && slot->base_text_len <= plen &&
-            byte_prefix_match(ptext, plen,
-                              slot->base_text, slot->base_text_len)) {
+            base_vision_marker_prefix_match(ptext, plen, slot->base_text,
+                                            slot->base_text_len) &&
+            base_vision_suffix_resolvable(
+                req, ptext + slot->base_text_len,
+                ds4_vision_prefix_image_count(slot->base_vision))) {
             pr.kind = REUSE_BASE_MEMORY_TEXT;
             pr.reuse_tokens = slot->base_pos;
             pr.suffix_off = slot->base_text_len;
@@ -16854,6 +16923,17 @@ static void test_slot_probe_and_routing_scores(void) {
     ds4_tokens_free(&sub.req.prompt);
     ds4_tokens_free(&ext.req.prompt);
     ds4_tokens_free(&txt.req.prompt);
+}
+
+static void test_base_vision_marker_prefix_match(void) {
+    const char *req = "abc\036DS4_IMAGE_0123456789abcdef01234567\037xyz";
+    const char *base = "abc\036DS4_IMAGE_000000000000000000000000\037";
+    TEST_ASSERT(base_vision_marker_prefix_match(req, strlen(req), base,
+                                                 strlen(base)));
+    const char *bad = "abd\036DS4_IMAGE_0123456789abcdef01234567\037xyz";
+    TEST_ASSERT(!base_vision_marker_prefix_match(bad, strlen(bad),
+                                                 base, strlen(base)));
+    TEST_ASSERT(base_vision_marker_prefix_match("plain", 5, "pla", 3));
 }
 
 static void test_base_tool_output_probe(void) {
@@ -23703,6 +23783,7 @@ static void ds4_server_unit_tests_run(void) {
     test_live_continuation_contract();
     test_slot_probe_and_routing_scores();
     test_base_tool_output_probe();
+    test_base_vision_marker_prefix_match();
     test_slot_probe_live_state_tiers();
     test_slot_probe_vision_tiers();
     test_slot_routing_staleness_tiers();
