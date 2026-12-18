@@ -11714,27 +11714,39 @@ static int live_prefix_rewind_target(bool backend_can_rewind,
 
 static void slot_base_clear(server *s, server_slot *slot) {
     if (!slot) return;
+    ds4_rewind_point *point = NULL;
+    char *text = NULL;
+    live_tool_state responses = {0};
+    live_tool_state anthropic = {0};
+    visible_live_state thinking = {0};
     if (s) pthread_mutex_lock(&s->tool_mu);
-    free(slot->base_text);
+    text = slot->base_text;
     slot->base_text = NULL;
     slot->base_text_len = 0;
     slot->base_pos = 0;
-    ds4_rewind_point_free(slot->base_point);
+    point = slot->base_point;
     slot->base_point = NULL;
     slot->base_valid = false;
     slot->branch_uncommitted = false;
     slot->branch_store_override = false;
-    live_tool_state_free(&slot->base_responses_live);
-    live_tool_state_free(&slot->base_anthropic_live);
-    visible_live_free(&slot->base_thinking_live);
+    responses = slot->base_responses_live;
+    memset(&slot->base_responses_live, 0, sizeof(slot->base_responses_live));
+    anthropic = slot->base_anthropic_live;
+    memset(&slot->base_anthropic_live, 0, sizeof(slot->base_anthropic_live));
+    thinking = slot->base_thinking_live;
+    memset(&slot->base_thinking_live, 0, sizeof(slot->base_thinking_live));
     if (s) pthread_mutex_unlock(&s->tool_mu);
+    free(text);
+    ds4_rewind_point_free(point);
+    live_tool_state_free(&responses);
+    live_tool_state_free(&anthropic);
+    visible_live_free(&thinking);
 }
 
 /* Snapshot the current live frontier as the parent of the next branch.  A
  * backend without a compact rewind point simply leaves base_valid false and
  * keeps the old single-frontier behavior. */
 static bool slot_base_save(server *s, server_slot *slot) {
-    slot_base_clear(s, slot);
     if (!s || !slot || !slot->session || !slot->live_text ||
         slot->live_text_pos <= 0 ||
         slot->live_text_pos != ds4_session_pos(slot->session))
@@ -11744,10 +11756,14 @@ static bool slot_base_save(server *s, server_slot *slot) {
     const int rc = ds4_session_save_rewind_point(slot->session, &point);
     pthread_mutex_unlock(&s->inference_mu);
     if (rc != 0 || !point) return false;
+    char *text = xstrndup(slot->live_text, slot->live_text_len);
+    const size_t text_len = slot->live_text_len;
+    const int pos = slot->live_text_pos;
+    slot_base_clear(s, slot);
     slot->base_point = point;
-    slot->base_pos = slot->live_text_pos;
-    slot->base_text = xstrndup(slot->live_text, slot->live_text_len);
-    slot->base_text_len = slot->live_text_len;
+    slot->base_pos = pos;
+    slot->base_text = text;
+    slot->base_text_len = text_len;
     pthread_mutex_lock(&s->tool_mu);
     live_tool_state_copy(&slot->base_responses_live, &slot->responses_live);
     live_tool_state_copy(&slot->base_anthropic_live, &slot->anthropic_live);
