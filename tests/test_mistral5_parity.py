@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import array
 import base64
-import csv
 import json
 import math
 import os
@@ -717,6 +716,8 @@ def _http_json(url: str, body: dict | None = None) -> dict:
 
 
 def test_bench_snapshot(tmp: str) -> None:
+    import csv
+
     bench = os.path.join(REPO_ROOT, "ds4-bench")
     if not os.path.exists(bench):
         print("[SKIP] bench_snapshot (ds4-bench not built)")
