@@ -1326,6 +1326,26 @@ kernel void kernel_m5_tp_filter_experts(
     }
 }
 
+/* The projector expects channel-major [D,2,2] rows, not four consecutive patch vectors. */
+kernel void kernel_m5_vis_merge(
+        constant uint2 &shape, device const float *x, device float4 *out,
+        uint2 gid [[thread_position_in_grid]]) {
+    const uint width = shape.x, dim = shape.y;
+    if (gid.x >= dim) return;
+    const uint patch = (gid.y / (width / 2u)) * 2u * width + (gid.y % (width / 2u)) * 2u;
+    device const float *p = x + patch * dim + gid.x;
+    out[gid.y * dim + gid.x] = float4(p[0], p[dim], p[width * dim], p[(width + 1u) * dim]);
+}
+
+kernel void kernel_m5_vis_gelu(
+        constant uint2 &args, device float *x, uint i [[thread_position_in_grid]]) {
+    if (i >= args.x) return;
+    const float a = x[i];
+    const float t = args.y ? tanh(clamp(0.7978845608f * (a + 0.044715f * a * a * a), -30.0f, 30.0f))
+                           : qwen4_vis_erf(a * 0.70710678f);
+    x[i] = 0.5f * a * (1.0f + t);
+}
+
 /* Pixtral has 64 complex pairs per head. The image grid shares a single
  * rotary table across all heads and transformer layers. */
 kernel void kernel_m5_vis_rotate(
