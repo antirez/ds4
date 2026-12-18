@@ -7934,8 +7934,9 @@ static inline short2 dsv41_mma_coord(ushort lane) {
  * every head and reads the Q fragments and head weights straight from device
  * memory, so the head loop runs without barriers. The products, their order
  * over the 16 dim blocks and the head sum order match
- * kernel_glm_indexer_scores_tiled_f32. Threadgroup: 8 tokens x 32 rows. */
-kernel void kernel_dsv41_indexer_scores_mma(
+ * kernel_glm_indexer_scores_tiled_f32. The longer tile reuses K across two groups of eight queries. */
+template<uint TOKEN_TILES>
+kernel void dsv41_indexer_scores_mma(
         constant ds4_metal_args_glm_indexer_scores_batch & args,
         device const char *q,
         device const char *weights,
@@ -7944,19 +7945,16 @@ kernel void kernel_dsv41_indexer_scores_mma(
         uint2  tgpig [[threadgroup_position_in_grid]],
         ushort lane  [[thread_index_in_simdgroup]],
         ushort sg    [[simdgroup_index_in_threadgroup]]) {
-    const uint token_base = tgpig.y * 8u;
+    const uint first_token = tgpig.y * (8u * TOKEN_TILES);
     const uint row_base = tgpig.x * 32u + (uint)sg * 8u;
     const short2 xy = dsv41_mma_coord(lane);
-    const uint token = token_base + (uint)xy.y;
     const uint row = row_base + (uint)xy.x;
-    const bool live = token < args.n_tokens;
-    const uint visible = live ? glm_indexer_batch_visible_rows(args, token) : 0u;
-    const uint last_token = min(token_base + 8u, args.n_tokens);
+    const uint last_token = min(first_token + 8u * TOKEN_TILES, args.n_tokens);
     const uint max_visible = glm_indexer_batch_visible_rows(args, last_token - 1u);
+    simdgroup_float8x8 kt[16];
 
     if (row_base < max_visible) {
         /* K^T fragment db: element (dim, key) = cache[row_base + key][db * 8 + dim] */
-        simdgroup_float8x8 kt[16];
         for (uint db = 0; db < 16u; db++) {
             float k0 = 0.0f, k1 = 0.0f;
             const uint d = db * 8u + (uint)xy.y;
@@ -7968,6 +7966,25 @@ kernel void kernel_dsv41_indexer_scores_mma(
                     (uint64_t)(row_base + (uint)xy.x + 1u) * 128u + d, args.cache_f16);
             kt[db].thread_elements()[0] = k0;
             kt[db].thread_elements()[1] = k1;
+        }
+    }
+
+    #pragma clang loop unroll(disable)
+    for (uint tile = 0; tile < TOKEN_TILES; ++tile) {
+        const uint token_base = first_token + tile * 8u;
+        if (token_base >= last_token) break;
+        const uint token = token_base + (uint)xy.y;
+        const bool live = token < args.n_tokens;
+        const uint visible = live ? glm_indexer_batch_visible_rows(args, token) : 0u;
+        const uint tile_end = min(token_base + 8u, last_token);
+        const uint tile_visible = glm_indexer_batch_visible_rows(args, tile_end - 1u);
+        if (row_base >= tile_visible) {
+            if (live) {
+                device float *dst = (device float *)(scores + (uint64_t)token * args.score_token_stride);
+                if (row < args.n_rows) dst[row] = -INFINITY;
+                if (row + 1u < args.n_rows) dst[row + 1u] = -INFINITY;
+            }
+            continue;
         }
         device const float *qrow = (device const float *)(q + (uint64_t)min(token, args.n_tokens - 1u) *
                                                           args.q_token_stride);
@@ -7993,9 +8010,11 @@ kernel void kernel_dsv41_indexer_scores_mma(
             if (row < args.n_rows) dst[row] = row < visible ? acc0 : -INFINITY;
             if (row + 1u < args.n_rows) dst[row + 1u] = row + 1u < visible ? acc1 : -INFINITY;
         }
-    } else if (live) {
-        device float *dst = (device float *)(scores + (uint64_t)token * args.score_token_stride);
-        if (row < args.n_rows) dst[row] = -INFINITY;
-        if (row + 1u < args.n_rows) dst[row + 1u] = -INFINITY;
     }
 }
+
+typedef decltype(dsv41_indexer_scores_mma<1>) dsv41_indexer_scores_mma_t;
+template [[host_name("kernel_dsv41_indexer_scores_mma")]]
+kernel dsv41_indexer_scores_mma_t dsv41_indexer_scores_mma<1>;
+template [[host_name("kernel_dsv41_indexer_scores_mma_reuse_k")]]
+kernel dsv41_indexer_scores_mma_t dsv41_indexer_scores_mma<2>;
