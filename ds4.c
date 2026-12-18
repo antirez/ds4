@@ -47737,6 +47737,13 @@ static bool special_token_at(const ds4_vocab *vocab, const char *p, int *token, 
     return false;
 }
 
+int ds4_mistral5_control_at(ds4_engine *e, const char *text) {
+    int token;
+    size_t len;
+    return e && ds4_model_is_mistral5() && special_token_at(&e->vocab, text, &token, &len) ?
+           token : -1;
+}
+
 static void tokenize_span(const ds4_vocab *vocab, const char *p, size_t n, token_vec *out) {
     if (!n) return;
     char *tmp = xmalloc(n + 1);
