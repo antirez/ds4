@@ -65057,6 +65057,11 @@ static bool m5_graph_mtp_predict_ex(ds4_m5_gpu_graph *g, const ds4_model *m, con
                                     uint32_t h_row, int tok, float *logits_out, int32_t *argmax_out);
 static void m5_graph_snap_restore(ds4_m5_gpu_graph *g);
 #endif
+struct ds4_vision_prefix {
+    uint32_t pos;
+    size_t count;
+    ds4_vision_identity *images;
+};
 
 struct ds4_session {
     ds4_engine *engine;
@@ -67449,6 +67454,7 @@ static int ds41_load_payload(ds4_session *s, FILE *fp, const uint32_t *h,
 struct ds4_rewind_point {
     uint32_t pos;
     size_t image_count;
+    ds4_vision_identity *images;
     int32_t history[DS4_ENGRAM_NGRAM - 1];
     ds4_gpu_tensor *window[40];
     ds4_gpu_tensor *previous_kv[4];
@@ -67463,6 +67469,7 @@ void ds4_rewind_point_free(ds4_rewind_point *p) {
         ds4_gpu_tensor_free(p->previous_kv[i]);
         ds4_gpu_tensor_free(p->previous_score[i]);
     }
+    free(p->images);
     free(p->logits);
     free(p);
 }
@@ -67478,6 +67485,11 @@ int ds4_session_save_rewind_point(ds4_session *s, ds4_rewind_point **out) {
     ds4_rewind_point *p = xcalloc(1, sizeof(*p));
     p->pos = g->pos;
     p->image_count = s->checkpoint_image_count;
+    if (p->image_count) {
+        p->images = xmalloc(p->image_count * sizeof(*p->images));
+        memcpy(p->images, s->checkpoint_images,
+               p->image_count * sizeof(*p->images));
+    }
     memcpy(p->history, g->history.tail, sizeof(p->history));
     if (s->logits) {
         p->logits = xmalloc((size_t)DS4_N_VOCAB * sizeof(float));
@@ -67520,7 +67532,7 @@ int ds4_session_restore_rewind_point(ds4_session *s,
     ds41_gpu_graph *g = &s->ds41_graph;
     if (!s->ds41_graph_ready || !g->valid || p->pos == 0 ||
         p->pos > (uint32_t)s->checkpoint.len || p->pos >= g->ctx ||
-        !ds4_gpu_synchronize())
+        (p->image_count && !p->images) || !ds4_gpu_synchronize())
         return 1;
     ds4_gpu_copy_span spans[48];
     uint32_t n = 0;
@@ -67549,7 +67561,14 @@ int ds4_session_restore_rewind_point(ds4_session *s,
     ds41_dspark_reset(g->dspark);
     s->checkpoint.len = p->pos;
     s->checkpoint_valid = true;
+    free(s->checkpoint_images);
+    s->checkpoint_images = NULL;
     s->checkpoint_image_count = p->image_count;
+    if (p->image_count) {
+        s->checkpoint_images = xmalloc(p->image_count * sizeof(*s->checkpoint_images));
+        memcpy(s->checkpoint_images, p->images,
+               p->image_count * sizeof(*s->checkpoint_images));
+    }
     s->sync_image_count = 0;
     s->sync_images = NULL;
     s->mtp_draft_valid = false;
@@ -84554,6 +84573,42 @@ bool ds4_session_has_vision_state(const ds4_session *s) {
 
 size_t ds4_session_checkpoint_image_count(const ds4_session *s) {
     return s ? s->checkpoint_image_count : 0;
+}
+
+ds4_vision_prefix *ds4_session_save_vision_prefix(const ds4_session *s) {
+    if (!s || !s->checkpoint_valid) return NULL;
+    ds4_vision_prefix *p = xcalloc(1, sizeof(*p));
+    p->pos = (uint32_t)s->checkpoint.len;
+    p->count = s->checkpoint_image_count;
+    if (p->count) {
+        p->images = xmalloc(p->count * sizeof(*p->images));
+        memcpy(p->images, s->checkpoint_images,
+               p->count * sizeof(*p->images));
+    }
+    return p;
+}
+
+bool ds4_vision_prefix_matches(const ds4_vision_prefix *prefix,
+                               const ds4_vision_span *images,
+                               size_t image_count) {
+    if (!prefix || (image_count && !images)) return false;
+    if (prefix->count > image_count) return false;
+    for (size_t i = 0; i < prefix->count; i++) {
+        const ds4_vision_identity *old = &prefix->images[i];
+        const ds4_vision_span *current = &images[i];
+        if (old->token_count != current->embedding.token_count ||
+            memcmp(old->fingerprint, current->embedding.fingerprint,
+                   sizeof(old->fingerprint)) != 0) return false;
+    }
+    if (prefix->count < image_count &&
+        images[prefix->count].token_start < prefix->pos) return false;
+    return true;
+}
+
+void ds4_vision_prefix_free(ds4_vision_prefix *prefix) {
+    if (!prefix) return;
+    free(prefix->images);
+    free(prefix);
 }
 
 static bool ds4_session_vision_range_overlaps(

@@ -230,6 +230,7 @@ typedef struct {
 } ds4_session_snapshot;
 
 typedef struct ds4_rewind_point ds4_rewind_point;
+typedef struct ds4_vision_prefix ds4_vision_prefix;
 
 typedef struct {
     char *path;
@@ -639,6 +640,12 @@ int ds4_session_restore_rewind_point(ds4_session *s,
                                      const ds4_rewind_point *point);
 void ds4_rewind_point_free(ds4_rewind_point *point);
 size_t ds4_session_checkpoint_image_count(const ds4_session *s);
+/* Snapshot of the checkpoint's image identities for branch/base matching. */
+ds4_vision_prefix *ds4_session_save_vision_prefix(const ds4_session *s);
+bool ds4_vision_prefix_matches(const ds4_vision_prefix *prefix,
+                               const ds4_vision_span *images,
+                               size_t image_count);
+void ds4_vision_prefix_free(ds4_vision_prefix *prefix);
 int ds4_session_pos(ds4_session *s);
 int ds4_session_ctx(ds4_session *s);
 int ds4_session_prefill_cap(ds4_session *s);

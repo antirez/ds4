@@ -10129,6 +10129,7 @@ struct server_slot {
     char *base_text;
     size_t base_text_len;
     ds4_rewind_point *base_point;
+    ds4_vision_prefix *base_vision;
     /* While true the current live is an unconfirmed branch: normal continued
      * and cold stores are suppressed.  A following request that continues
      * the branch confirms it and stores the previous frontier first. */
@@ -11715,6 +11716,7 @@ static int live_prefix_rewind_target(bool backend_can_rewind,
 static void slot_base_clear(server *s, server_slot *slot) {
     if (!slot) return;
     ds4_rewind_point *point = NULL;
+    ds4_vision_prefix *vision = NULL;
     char *text = NULL;
     live_tool_state responses = {0};
     live_tool_state anthropic = {0};
@@ -11726,6 +11728,8 @@ static void slot_base_clear(server *s, server_slot *slot) {
     slot->base_pos = 0;
     point = slot->base_point;
     slot->base_point = NULL;
+    vision = slot->base_vision;
+    slot->base_vision = NULL;
     slot->base_valid = false;
     slot->branch_uncommitted = false;
     slot->branch_store_override = false;
@@ -11738,6 +11742,7 @@ static void slot_base_clear(server *s, server_slot *slot) {
     if (s) pthread_mutex_unlock(&s->tool_mu);
     free(text);
     ds4_rewind_point_free(point);
+    ds4_vision_prefix_free(vision);
     live_tool_state_free(&responses);
     live_tool_state_free(&anthropic);
     visible_live_free(&thinking);
@@ -11752,15 +11757,22 @@ static bool slot_base_save(server *s, server_slot *slot) {
         slot->live_text_pos != ds4_session_pos(slot->session))
         return false;
     ds4_rewind_point *point = NULL;
+    ds4_vision_prefix *vision = NULL;
     pthread_mutex_lock(&s->inference_mu);
     const int rc = ds4_session_save_rewind_point(slot->session, &point);
+    if (rc == 0) vision = ds4_session_save_vision_prefix(slot->session);
     pthread_mutex_unlock(&s->inference_mu);
-    if (rc != 0 || !point) return false;
+    if (rc != 0 || !point || !vision) {
+        ds4_rewind_point_free(point);
+        ds4_vision_prefix_free(vision);
+        return false;
+    }
     char *text = xstrndup(slot->live_text, slot->live_text_len);
     const size_t text_len = slot->live_text_len;
     const int pos = slot->live_text_pos;
     slot_base_clear(s, slot);
     slot->base_point = point;
+    slot->base_vision = vision;
     slot->base_pos = pos;
     slot->base_text = text;
     slot->base_text_len = text_len;
@@ -11836,13 +11848,20 @@ static slot_reuse slot_probe_reuse_locked(server *s, server_slot *slot,
      * and re-validates at materialization, turning mismatches into a safe
      * miss. Baking the check into the probe keeps routing and execution in
      * agreement and stops image-mismatched requests from evicting good
-     * checkpoints. */
-    if (!ds4_session_vision_fingerprint_prefix_matches(slot->session,
-                                                       req->images,
-                                                       req->image_count))
-        return pr;
+     * checkpoints.  A branch may carry extra images that the parent does
+     * not have, so the base tiers check the saved parent prefix instead. */
+    const bool live_vision_ok =
+        ds4_session_vision_fingerprint_prefix_matches(slot->session,
+                                                      req->images,
+                                                      req->image_count);
+    const bool base_vision_ok =
+        slot->base_valid && slot->base_vision &&
+        ds4_vision_prefix_matches(slot->base_vision,
+                                  req->images, req->image_count);
     const char *ptext = req->prompt_text;
     const size_t plen = ptext ? strlen(ptext) : 0;
+    const int common = ds4_session_common_prefix(slot->session, &req->prompt);
+    if (live_vision_ok) {
 
     /* Visible tiers use upstream 81a7658 normalization: image markers carry
      * request-local nonces, so the remembered visible transcript is stored
@@ -11900,7 +11919,6 @@ static slot_reuse slot_probe_reuse_locked(server *s, server_slot *slot,
         return pr;
     }
 
-    const int common = ds4_session_common_prefix(slot->session, &req->prompt);
     const bool token_image_prefix = ds4_session_vision_prefix_matches(
         slot->session, req->images, req->image_count);
     const int rewind_to = live_prefix_rewind_target(
@@ -11951,12 +11969,13 @@ static slot_reuse slot_probe_reuse_locked(server *s, server_slot *slot,
         pr.suffix_off = slot->live_text_len;
         return pr;
     }
+    }
 
     /* The current live is a branch whose parent is still available.  A
      * request that shares exactly the parent token prefix (or the parent's
      * rendered text) is returning to the main conversation; rewind before
      * materialization so only the new suffix is prefilled. */
-    if (slot->base_valid && slot->base_point &&
+    if (slot->base_valid && slot->base_point && base_vision_ok &&
         slot->base_pos > 0 && slot->base_pos < live_pos) {
         if (req->api == API_RESPONSES && ptext &&
             slot->base_responses_live.valid &&
@@ -16694,6 +16713,9 @@ static void test_slot_probe_and_routing_scores(void) {
     tslot.base_text = (char *)"hel";
     tslot.base_text_len = 3;
     tslot.base_point = (ds4_rewind_point *)&dummy_point;
+    ds4_vision_prefix *base_vision = ds4_session_save_vision_prefix(tslot.session);
+    TEST_ASSERT(base_vision != NULL);
+    tslot.base_vision = base_vision;
     job base_tok = {0};
     ds4_tokens_push(&base_tok.req.prompt, 5);
     ds4_tokens_push(&base_tok.req.prompt, 6);
@@ -16711,6 +16733,37 @@ static void test_slot_probe_and_routing_scores(void) {
     TEST_ASSERT(pr.kind == REUSE_BASE_MEMORY_TEXT);
     TEST_ASSERT(pr.reuse_tokens == 2);
     TEST_ASSERT(pr.suffix_off == 3);
+
+    /* 6. A branch may add images; returning to the parent must still use the
+     *    parent's vision prefix instead of being blocked by the branch images. */
+    ds4_vision_span base_img = {0}, live_imgs[2] = {0};
+    base_img.token_start = 1;
+    base_img.embedding.token_count = 2;
+    base_img.embedding.fingerprint[0] = 1;
+    live_imgs[0] = base_img;
+    live_imgs[1].token_start = 4;
+    live_imgs[1].embedding.token_count = 2;
+    live_imgs[1].embedding.fingerprint[0] = 2;
+    ds4_session_set_test_images(tslot.session, live_imgs, 2);
+    int base_toks[2] = {5, 6};
+    ds4_session *base_session = ds4_session_new_test_checkpoint(base_toks, 2);
+    ds4_session_set_test_images(base_session, &base_img, 1);
+    ds4_vision_prefix_free(tslot.base_vision);
+    tslot.base_vision = ds4_session_save_vision_prefix(base_session);
+    TEST_ASSERT(tslot.base_vision != NULL);
+    base_tok.req.image_count = 1;
+    base_tok.req.images = &base_img;
+    pr = slot_probe_reuse_locked(&s, &tslot, &base_tok.req);
+    TEST_ASSERT(pr.kind == REUSE_BASE_MEMORY_TOKEN);
+    TEST_ASSERT(pr.reuse_tokens == 2);
+    ds4_vision_span wrong_img = base_img;
+    wrong_img.embedding.fingerprint[0] = 9;
+    base_tok.req.images = &wrong_img;
+    TEST_ASSERT(slot_probe_reuse_locked(&s, &tslot, &base_tok.req).kind ==
+                REUSE_NONE);
+    ds4_vision_prefix_free(tslot.base_vision);
+    tslot.base_vision = NULL;
+    ds4_session_free_test_checkpoint(base_session);
     tslot.base_valid = false;
     tslot.base_point = NULL;
     tslot.base_text = NULL;
