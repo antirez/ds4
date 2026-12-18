@@ -44,6 +44,13 @@ def check_fixtures(binary, directory):
         assert screen.buffer[3][0].fg != screen.buffer[3][7].fg != "default"
         answer = screen.buffer[lines.index("answer")][0]
         assert answer.bold and not answer.italics and answer.fg == "default", answer
+    screen = pyte.Screen(80, 14)
+    data = (directory / "mistral-writing.ansi").read_bytes()
+    pyte.Stream(screen).feed(data.decode().replace("\n", "\r\n"))
+    lines = [row.rstrip() for row in screen.display if row.strip()]
+    assert lines[:3] == ["Thinking", "Plan", "Writing zone.c"], lines
+    assert "write" in lines[3] and "zone.c" in lines[3], lines
+    assert lines[4:] == ["int port = 1053;", '// "café" 🐋 \\u001b[2J', "// still writing"], lines
     data = (directory / "status.ansi").read_bytes()
     screen = pyte.Screen(80, 24)
     stream = pyte.Stream(screen)

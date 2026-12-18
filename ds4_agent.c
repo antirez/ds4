@@ -365,6 +365,11 @@ typedef struct {
     char read_whole[8];
     char tool_path[512];
     bool code_param_active;
+    enum {
+        M5_VIZ_CALL, M5_VIZ_KEY, M5_VIZ_VALUE, M5_VIZ_STRING,
+        M5_VIZ_AFTER_VALUE, M5_VIZ_STOP
+    } mistral_state;
+    size_t mistral_pos;
 } agent_tool_visualizer;
 
 typedef struct {
@@ -3918,22 +3923,14 @@ static void agent_tool_viz_puts(agent_stream_renderer *sr, const char *s) {
 
 static void agent_tool_viz_start(agent_stream_renderer *sr) {
     agent_tool_visualizer *v = &sr->viz;
-    bool line_open = !sr->renderer->last_output_newline;
+    /* The marker was withheld by the detector. Everything on the current
+     * row belongs to the reply, including any pending inline Markdown. */
+    renderer_flush(sr->renderer);
     memset(v, 0, sizeof(*v));
     v->active = true;
     v->at_line_start = true;
     v->last_output_newline = true;
-    if (sr->replay) {
-        if (line_open) agent_tool_viz_puts(sr, "\n");
-    } else if (sr->renderer->use_color) {
-        /* The raw DSML start marker may arrive after ordinary text on the
-         * current row.  Clear that row only for the live terminal UI; plain
-         * stdout mode must never leak cursor-control escapes into pipes. */
-        agent_tool_viz_puts(sr, "\r\x1b[2K");
-    } else if (line_open) {
-        agent_tool_viz_puts(sr, "\n");
-    }
-    v->last_output_newline = true;
+    if (!sr->renderer->last_output_newline) agent_tool_viz_puts(sr, "\n");
 }
 
 static void agent_tool_viz_line_prefix(agent_stream_renderer *sr) {
@@ -4208,7 +4205,7 @@ static void agent_tool_viz_param_raw_byte(agent_stream_renderer *sr, char c) {
 
 static void agent_tool_viz_restore_param_color(agent_stream_renderer *sr) {
     agent_tool_visualizer *v = &sr->viz;
-    if (!v->active || !v->param_active || v->read_style) return;
+    if (!v->active || !v->param_active || v->read_style || v->code_param_active) return;
     renderer_color(sr->renderer, agent_tool_param_color(v->param_kind));
 }
 
@@ -4261,6 +4258,127 @@ static void agent_tool_viz_finish(agent_stream_renderer *sr, const char *status)
     }
     if (!v->last_output_newline) agent_tool_viz_puts(sr, "\n");
     v->active = false;
+}
+
+/* Do not interleave terminal attributes with a partial UTF-8 character.
+ * An unmatched high surrogate may need a look ahead into the next escape,
+ * so advance only by the bytes the shared JSON decoder consumed. */
+static void agent_mistral_preview_string(agent_stream_renderer *sr) {
+    agent_tool_visualizer *v = &sr->viz;
+    const agent_dsml_parser *p = sr->parser;
+    while (v->mistral_pos < p->raw_len) {
+        const char *s = p->raw + v->mistral_pos;
+        size_t left = p->raw_len - v->mistral_pos;
+        if (*s == '"') {
+            agent_tool_viz_param_end(sr);
+            v->mistral_pos++;
+            v->mistral_state = M5_VIZ_AFTER_VALUE;
+            return;
+        }
+        char bytes[4]; /* One Unicode scalar, at most four UTF-8 bytes. */
+        size_t len = renderer_utf8_need((unsigned char)*s);
+        if (*s == '\\') {
+            json_bytes b = {.data = bytes, .cap = sizeof(bytes)};
+            const char *end = s;
+            if (!json_string_escape(&end, &b)) {
+                if (left >= 12) v->mistral_state = M5_VIZ_STOP;
+                return;
+            }
+            len = (size_t)(end - s);
+            v->mistral_pos += len;
+            /* Leave terminal controls escaped, even if written as Unicode. */
+            if (!iscntrl((unsigned char)*bytes) || *bytes == '\n' || *bytes == '\t') {
+                s = bytes;
+                len = b.len;
+            }
+        } else {
+            if (left < len) return;
+            for (size_t i = 0; i < len; i++) {
+                if (iscntrl((unsigned char)s[i])) {
+                    v->mistral_state = M5_VIZ_STOP;
+                    return;
+                }
+            }
+            v->mistral_pos += len;
+        }
+        for (size_t i = 0; i < len; i++) agent_tool_viz_param_raw_byte(sr, s[i]);
+    }
+}
+
+/* Mistral commits all calls at EOS. Show the flat arguments in our tool
+ * schemas as they arrive, without touching the execution parser. Keep offsets
+ * into its growing buffer so even a long write is displayed in linear time. */
+static void agent_mistral_preview(agent_stream_renderer *sr, char c) {
+    agent_tool_visualizer *v = &sr->viz;
+    const agent_dsml_parser *p = sr->parser;
+    const char *s = p->raw + v->mistral_pos;
+
+    switch (v->mistral_state) {
+    case M5_VIZ_CALL: {
+        if (c != '{') return;
+        const char *name;
+        size_t len;
+        if (!json_mistral_header(&s, &name, &len) || len >= sizeof(v->tool_name)) goto stop;
+        for (size_t i = 0; i < len; i++) if (iscntrl((unsigned char)name[i])) goto stop;
+        if (v->tool_announced) {
+            agent_tool_viz_finish(sr, NULL);
+            agent_tool_viz_start(sr);
+        }
+        char tool[sizeof(v->tool_name)];
+        memcpy(tool, name, len);
+        tool[len] = '\0';
+        agent_tool_viz_tool(sr, tool);
+        v->mistral_state = M5_VIZ_KEY;
+        break;
+    }
+    case M5_VIZ_KEY: {
+        if (c == '}') {
+            v->mistral_state = M5_VIZ_CALL;
+            break;
+        }
+        if (c != ':') return;
+        char *key;
+        if (!json_string(&s, &key)) goto stop;
+        json_ws(&s);
+        bool valid = *s == ':' && *key && strlen(key) < sizeof(v->param_name);
+        for (char *k = key; *k; k++) if (iscntrl((unsigned char)*k)) valid = false;
+        if (valid) agent_tool_viz_param_begin(sr, key);
+        free(key);
+        if (!valid) goto stop;
+        v->mistral_state = M5_VIZ_VALUE;
+        break;
+    }
+    case M5_VIZ_VALUE: {
+        if (c == '"') {
+            v->mistral_state = M5_VIZ_STRING;
+            break;
+        }
+        /* The remaining tool parameters are numbers or booleans. */
+        if (c == '[' || c == '{') goto stop;
+        if (c != ',' && c != '}') return;
+        json_ws(&s);
+        const char *start = s;
+        if (!json_skip_value(&s)) goto stop;
+        while (start < s) agent_tool_viz_param_raw_byte(sr, *start++);
+        agent_tool_viz_param_end(sr);
+    }
+        /* fall through */
+    case M5_VIZ_AFTER_VALUE:
+        if (isspace((unsigned char)c)) return;
+        if (c != ',' && c != '}') goto stop;
+        v->mistral_state = c == ',' ? M5_VIZ_KEY : M5_VIZ_CALL;
+        break;
+    case M5_VIZ_STRING:
+        agent_mistral_preview_string(sr);
+        return;
+    case M5_VIZ_STOP:
+        return;
+    }
+    v->mistral_pos = p->raw_len;
+    return;
+stop:
+    /* Let the full parser report any error at the end of the turn. */
+    v->mistral_state = M5_VIZ_STOP;
 }
 
 static void agent_tool_viz_dump_invalid_dsml(agent_stream_renderer *sr) {
@@ -4370,7 +4488,9 @@ static void agent_stream_preflight_closed_param(agent_stream_renderer *sr) {
 static void agent_stream_feed_dsml_byte(agent_stream_renderer *sr, char c) {
     bool was_param = !sr->dsml_ignored && sr->viz.param_active;
     agent_dsml_feed(sr->parser, &c, 1);
-    if (!sr->dsml_ignored) {
+    if (!sr->dsml_ignored && sr->syntax == AGENT_TOOL_SYNTAX_MISTRAL5) {
+        if (sr->renderer->use_color) agent_mistral_preview(sr, c);
+    } else if (!sr->dsml_ignored) {
         agent_stream_tool_events(sr);
         if (was_param) agent_tool_viz_param_value_byte(sr, c);
         if (was_param && sr->parser->state != AGENT_DSML_PARAM_VALUE &&

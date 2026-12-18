@@ -659,6 +659,56 @@ static void test_thinking_markdown(void) {
     }
 }
 
+static void test_mistral_preview(void) {
+    const char *head = "[THINK]Plan[/THINK]Writing `zone.c`"
+        "[TOOL_CALLS]write[ARGS]{\"path\": \"zone.c\", \"content\":\"int port = 1053;\\n"
+        "// \\\"café\\\" \\ud83d\\udc0b \\u001b[2J\\n// still writing";
+    const char *tail = " [TOOL_CALLS] [/THINK]\\n\"} "
+        "[TOOL_CALLS] write [ARGS] {\"path\":\"two.c\",\"content\":\"second\"}"
+        "[TOOL_CALLS]read[ARGS]{\"path\":\"two.c\",\"start_line\": 3, \"whole\":true}";
+    for (int bad = 0; bad < 2; bad++) {
+        agent_worker w = {.wake_pending = true};
+        pthread_mutex_init(&w.mu, NULL);
+        agent_token_renderer r = {.worker = &w, .format_markdown = true,
+            .use_color = true, .last_output_newline = true};
+        agent_dsml_parser p = {.syntax = AGENT_TOOL_SYNTAX_MISTRAL5};
+        agent_stream_renderer sr = {.renderer = &r, .parser = &p, .syntax = p.syntax};
+        for (const char *s = head; *s; s++) agent_stream_text(&sr, s, 1, false);
+        /* The body must be visible before the closing quote, much less EOS. */
+        AGENT_TEST_ASSERT(p.calls.len == 0 && !p.current.name);
+        AGENT_TEST_ASSERT(strstr(w.out, "// still writing") && strstr(w.out, "\"café\" 🐋"));
+        AGENT_TEST_ASSERT(!strstr(w.out, "\x1b[2K") && !strstr(w.out, "\x1b[2J"));
+        AGENT_TEST_ASSERT(!strstr(w.out, "[ARGS]") && !strstr(w.out, "[TOOL_CALLS]"));
+        if (!bad) test_fixture("mistral-writing.ansi", w.out, w.out_len);
+        /* Grow the backing buffer repeatedly inside a single argument. */
+        const char *line = "\\n// one more line of source code";
+        for (int i = 0; i < 750; i++) agent_stream_text(&sr, line, strlen(line), false);
+        agent_stream_text(&sr, tail, strlen(tail), false);
+        AGENT_TEST_ASSERT(!p.calls.len && strstr(w.out, "second") && strstr(w.out, "Reading "));
+        if (bad) {
+            const char *broken = "[TOOL_CALLS]edit[ARGS]{\"old\":\"unfinished";
+            agent_stream_text(&sr, broken, strlen(broken), false);
+        }
+        agent_stream_text(&sr, NULL, 0, true);
+        renderer_finish(&r);
+        AGENT_TEST_ASSERT(strstr(w.out, "3:EOF"));
+        if (bad) {
+            AGENT_TEST_ASSERT(p.state == AGENT_DSML_ERROR && !p.calls.len);
+        } else {
+            AGENT_TEST_ASSERT(p.state == AGENT_DSML_DONE && p.calls.len == 3);
+            if (p.calls.len == 3) {
+                const char *content = agent_tool_arg_value(&p.calls.v[0], "content");
+                AGENT_TEST_ASSERT(content && strlen(content) > 22000);
+                AGENT_TEST_ASSERT(content && strstr(content, "🐋 \x1b[2J\n"));
+                AGENT_TEST_ASSERT(content && strstr(content, "[TOOL_CALLS] [/THINK]\n"));
+            }
+        }
+        free(w.out);
+        agent_dsml_parser_free(&p);
+        pthread_mutex_destroy(&w.mu);
+    }
+}
+
 static void test_hint_rendering(void) {
     const char *badge = "\x1b[1;97;48;5;23m Hint \x1b[0m";
     const char *sample =
@@ -1201,6 +1251,7 @@ int main(int argc, char **argv) {
     test_markdown_literals();
     test_thinking_style();
     test_thinking_markdown();
+    test_mistral_preview();
     test_hint_rendering();
     test_unicode_output_and_footer();
     test_footer_only_updates();
