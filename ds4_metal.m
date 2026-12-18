@@ -55410,13 +55410,20 @@ int ds4_gpu_m5_attn_nope_mqa_tensor(
 /* F32 weights times n_tok activation rows, bit-identical per row to the
  * plain vectorized matvec (kernel_mul_mv_f32_f32_4, nr0 = 2) that
  * ds4_gpu_matmul_f32_tensor uses for n_tok > 8, but reading each weight block
- * once per 8 rows. Returns 0 without encoding when the shape does not fit. */
+ * once per 8 rows. Returns 0 without encoding when the shape does not fit,
+ * including inputs wider than one block per lane. */
 int ds4_gpu_m5_matmul_f32_tok_tensor(
         ds4_gpu_tensor *out, const void *model_map, uint64_t model_size, uint64_t weight_offset,
         uint64_t in_dim, uint64_t out_dim, const ds4_gpu_tensor *x, uint64_t n_tok) {
     if (n_tok <= 8u || n_tok > UINT32_MAX || in_dim < 32u || (in_dim % 4u) != 0 ||
         (out_dim % 2u) != 0 || in_dim > UINT32_MAX || out_dim > UINT32_MAX) return 0;
     const uint32_t nsg = (uint32_t)((in_dim + 127u) / 128u > 8u ? 8u : (in_dim + 127u) / 128u);
+    /* Exact only while each lane walks at most one 32-value block (one
+     * partial per lane, no cross-block sum): Metal compiles with fast math,
+     * so a second block's add may be associated differently than in
+     * kernel_mul_mv_f32_f32_4. Nano's 3072-wide gate fits; Flash's 5632 does
+     * not and keeps the per-row matvec. */
+    if (in_dim > 512u * nsg) return 0;
     struct { uint32_t ne00, ne01, n_tok, nsg; uint64_t nb01; } args = {
         (uint32_t)in_dim, (uint32_t)out_dim, (uint32_t)n_tok, nsg, in_dim * sizeof(float)
     };
