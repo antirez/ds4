@@ -10112,7 +10112,8 @@ struct server_slot {
      * the memory-text question with a memcmp instead of a detokenization. */
     char *live_text;
     size_t live_text_len;
-    int live_text_pos; /* checkpoint.len at render time; 0 = stale */
+    int live_text_pos;              /* checkpoint.len at render time; 0 = stale */
+    size_t live_text_image_count;   /* images folded into live_text */
 
     job *assigned;
     job *running;
@@ -11518,6 +11519,21 @@ static bool byte_prefix_match(const char *text, size_t text_len,
 #define VISION_MARKER_LEN 36
 #define VISION_MARKER_PREFIX "\036" "DS4_IMAGE_"
 
+/* A request image marker is exactly 36 bytes:
+ *   \036 DS4_IMAGE_ <24 hex> \037
+ * Check the complete structure without reading past len. */
+static bool vision_marker_at(const char *p, size_t len) {
+    if (!p || len < VISION_MARKER_LEN) return false;
+    if (memcmp(p, VISION_MARKER_PREFIX, 11) != 0) return false;
+    for (size_t i = 11; i < 35; i++) {
+        char c = p[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+              (c >= 'A' && c <= 'F')))
+            return false;
+    }
+    return p[35] == '\x1f';
+}
+
 static bool vision_marker_prefix_match(const char *text, size_t text_len,
                                        const char *prefix, size_t prefix_len) {
     if (prefix_len > text_len) return false;
@@ -11538,12 +11554,48 @@ static bool vision_marker_prefix_match(const char *text, size_t text_len,
             prefix[i + 35] != '\x1f')
             return false;
         if (i + VISION_MARKER_LEN > text_len) return false;
-        if (memcmp(text + i, VISION_MARKER_PREFIX, 11) != 0 ||
-            text[i + 35] != '\x1f')
-            return false;
+        if (!vision_marker_at(text + i, text_len - i)) return false;
         i += VISION_MARKER_LEN;
     }
     return true;
+}
+
+/* The suffix of a live continuation is materialized by
+ * build_live_prompt_suffix(), which splices each image marker from the
+ * request's already-built vision token block.  That is only sound when every
+ * marker in the suffix is exactly the next request image after the images
+ * already folded into the live prefix: an unknown marker, a historical marker,
+ * a duplicate or an out-of-order marker would otherwise be tokenized as
+ * literal text.  Walk every marker occurrence in suffix order, not just the
+ * ones we expect to find. */
+static bool suffix_vision_markers_resolvable(const request *req,
+                                             const char *suffix,
+                                             size_t prefix_images) {
+    if (!suffix || !req) return false;
+    if (prefix_images > req->image_count) return false;
+    size_t next = prefix_images;
+    /* One forward pass: find each marker introducer with strchr, check the
+     * 11-byte prefix, then validate the fixed 36-byte marker.  No whole-suffix
+     * strlen and no rescanning from the start per expected image. */
+    const char *p = suffix;
+    for (;;) {
+        const char *hit = strchr(p, '\036');
+        if (!hit) break;
+        p = hit;
+        if (strncmp(p, VISION_MARKER_PREFIX, 11) != 0) {
+            p++;
+            continue;
+        }
+        if (!vision_marker_at(p, strnlen(p, VISION_MARKER_LEN))) return false;
+        if (next >= req->image_count || !req->image_markers) return false;
+        const char *expected = req->image_markers[next];
+        if (!expected || strlen(expected) != VISION_MARKER_LEN ||
+            memcmp(p, expected, VISION_MARKER_LEN) != 0)
+            return false;
+        next++;
+        p += VISION_MARKER_LEN;
+    }
+    return next == req->image_count;
 }
 
 static void tokens_copy_prefix(ds4_tokens *dst, const ds4_tokens *src, int n) {
@@ -11843,20 +11895,25 @@ static bool build_live_prompt_suffix(server *s, server_slot *slot,
                                       ds4_tokens *out) {
     const ds4_tokens *live = ds4_session_tokens(slot->session);
     if (!live || !suffix || req->image_count > SERVER_MAX_IMAGES) return false;
+    if (req->image_count && !req->images) return false;
+    /* The live checkpoint already owns prefix_images images; the request's
+     * first prefix_images entries are those historical images, and the
+     * remaining entries must appear, in order, as the suffix's markers. */
+    const size_t prefix_images = ds4_session_checkpoint_image_spans(
+        slot->session, NULL, 0);
+    if (!suffix_vision_markers_resolvable(req, suffix, prefix_images))
+        return false;
+    if (req->image_count > prefix_images && !req->image_markers) return false;
     ds4_vision_span spans[SERVER_MAX_IMAGES];
-    size_t old_count = req->image_count;
-    for (size_t i = 0; i < req->image_count; i++) {
-        if (!req->image_markers) return false;
+    for (size_t i = 0; i < req->image_count; i++)
         spans[i] = req->images[i];
-        if (old_count == req->image_count &&
-            strstr(suffix, req->image_markers[i])) old_count = i;
-    }
-    if (!ds4_session_rebase_vision_state(slot->session, spans, old_count)) return false;
+    if (!ds4_session_rebase_vision_state(slot->session, spans, prefix_images))
+        return false;
     ds4_tokens prompt = {0};
     ds4_tokens_copy(&prompt, live);
     const char *cursor = suffix;
     const int wrapper = ds4_engine_is_glm_dsa(s->engine) ? 1 : 0;
-    for (size_t i = old_count; i < req->image_count; i++) {
+    for (size_t i = prefix_images; i < req->image_count; i++) {
         const char *marker = strstr(cursor, req->image_markers[i]);
         int64_t start = (int64_t)req->images[i].token_start - wrapper;
         uint64_t end = (uint64_t)req->images[i].token_start +
@@ -12133,7 +12190,9 @@ static slot_reuse slot_probe_reuse_locked(server *s, server_slot *slot,
      * resolve to request images in order. */
     if (ptext && slot->live_text && slot->live_text_pos == live_pos &&
         slot->live_text_len <= plen &&
-        vision_marker_prefix_match(ptext, plen, slot->live_text, slot->live_text_len))
+        vision_marker_prefix_match(ptext, plen, slot->live_text, slot->live_text_len) &&
+        suffix_vision_markers_resolvable(req, ptext + slot->live_text_len,
+                                         slot->live_text_image_count))
     {
         pr.kind = REUSE_MEMORY_TEXT;
         pr.reuse_tokens = live_pos;
@@ -12175,6 +12234,7 @@ static void slot_refresh_live_text(server *s, server_slot *slot) {
     slot->live_text = NULL;
     slot->live_text_len = 0;
     slot->live_text_pos = 0;
+    slot->live_text_image_count = 0;
     if (!s || !slot->session ||
         !ds4_session_checkpoint_valid(slot->session))
     {
@@ -12185,6 +12245,7 @@ static void slot_refresh_live_text(server *s, server_slot *slot) {
     ds4_image_token_span spans[SERVER_MAX_IMAGES];
     size_t span_count = ds4_session_checkpoint_image_spans(
         slot->session, spans, SERVER_MAX_IMAGES);
+    slot->live_text_image_count = span_count;
     if (span_count > SERVER_MAX_IMAGES) {
         /* Cannot fold every image without dropping spans; plain rendering
          * keeps the memory-text tier from matching a partially folded text. */
@@ -17010,6 +17071,7 @@ static void test_slot_probe_vision_tiers(void) {
         slots[0].live_text = xstrdup("hello world");
         slots[0].live_text_len = 11;
         slots[0].live_text_pos = 10;
+        slots[0].live_text_image_count = 0;
         slots[1].session = ds4_session_new_test_checkpoint(NULL, 0);
         job j = {0};
         ds4_tokens_push(&j.req.prompt, 999);  /* force text tier */
@@ -17033,6 +17095,84 @@ static void test_slot_probe_vision_tiers(void) {
         ds4_session_free_test_checkpoint(slots[0].session);
         ds4_session_free_test_checkpoint(slots[1].session);
         free(slots[0].live_text);
+        request_free(&j.req);
+    }
+
+    /* 1b. Real DS4_IMAGE marker in the suffix: the request appends a new
+     *     image after the live text.  memory-text must select and let
+     *     build_live_prompt_suffix() splice the image span, not decline. */
+    {
+        server_slot slot = {0};
+        slot.session = ds4_session_new_test_checkpoint(ckpt_tok, 10);
+        slot.live_text = xstrdup("hello world");
+        slot.live_text_len = 11;
+        slot.live_text_pos = 10;
+        job j = {0};
+        ds4_tokens_push(&j.req.prompt, 999);  /* force text tier */
+        j.req.prompt_text = xstrdup(
+            "hello world \036DS4_IMAGE_0123456789abcdef01234567\037");
+        j.req.image_markers = xmalloc(sizeof(*j.req.image_markers));
+        snprintf(j.req.image_markers[0], sizeof(j.req.image_markers[0]),
+                 "\036DS4_IMAGE_0123456789abcdef01234567\037");
+        j.req.images = calloc(1, sizeof(*j.req.images));
+        j.req.images[0].token_start = 10;
+        j.req.images[0].embedding.token_count = 16;
+        j.req.images[0].embedding.fingerprint[0] = 7;
+        j.req.image_count = 1;
+        slot_reuse pr = slot_probe_reuse_locked(&s, &slot, &j.req);
+        TEST_ASSERT(pr.kind == REUSE_MEMORY_TEXT);
+        TEST_ASSERT(pr.reuse_tokens == 10);
+        TEST_ASSERT(pr.suffix_off == 11);
+        /* A suffix marker that belongs to no request image must not bind. */
+        free(j.req.prompt_text);
+        j.req.prompt_text = xstrdup(
+            "hello world \036DS4_IMAGE_fedcba9876543210fedcba98\037");
+        TEST_ASSERT(slot_probe_reuse_locked(&s, &slot, &j.req).kind ==
+                    REUSE_NONE);
+        ds4_session_free_test_checkpoint(slot.session);
+        free(slot.live_text);
+        request_free(&j.req);
+    }
+
+    /* 1c. Live checkpoint already holds a folded historical image; the
+     *     request replays it with a fresh nonce and appends a second image. */
+    {
+        server_slot slot = {0};
+        slot.session = ds4_session_new_test_checkpoint(ckpt_tok, 10);
+        ds4_vision_span live_img = {0};
+        live_img.token_start = 4;
+        live_img.embedding.token_count = 16;
+        live_img.embedding.fingerprint[0] = 7;
+        ds4_session_set_test_images(slot.session, &live_img, 1);
+        slot.live_text = xstrdup(
+            "see \036DS4_IMAGE_000000000000000000000000\037 now");
+        slot.live_text_len = strlen(slot.live_text);
+        slot.live_text_pos = 10;
+        slot.live_text_image_count = 1;
+        job j = {0};
+        ds4_tokens_push(&j.req.prompt, 999);  /* force text tier */
+        j.req.prompt_text = xstrdup(
+            "see \036DS4_IMAGE_aaaaaaaaaaaaaaaaaaaaaaaa\037 now and "
+            "\036DS4_IMAGE_bbbbbbbbbbbbbbbbbbbbbbbb\037");
+        j.req.image_markers = xmalloc(2 * sizeof(*j.req.image_markers));
+        snprintf(j.req.image_markers[0], sizeof(j.req.image_markers[0]),
+                 "\036DS4_IMAGE_aaaaaaaaaaaaaaaaaaaaaaaa\037");
+        snprintf(j.req.image_markers[1], sizeof(j.req.image_markers[1]),
+                 "\036DS4_IMAGE_bbbbbbbbbbbbbbbbbbbbbbbb\037");
+        j.req.images = calloc(2, sizeof(*j.req.images));
+        j.req.images[0].token_start = 4;
+        j.req.images[0].embedding.token_count = 16;
+        j.req.images[0].embedding.fingerprint[0] = 7;
+        j.req.images[1].token_start = 20;
+        j.req.images[1].embedding.token_count = 16;
+        j.req.images[1].embedding.fingerprint[0] = 8;
+        j.req.image_count = 2;
+        slot_reuse pr = slot_probe_reuse_locked(&s, &slot, &j.req);
+        TEST_ASSERT(pr.kind == REUSE_MEMORY_TEXT);
+        TEST_ASSERT(pr.reuse_tokens == 10);
+        TEST_ASSERT(pr.suffix_off == slot.live_text_len);
+        ds4_session_free_test_checkpoint(slot.session);
+        free(slot.live_text);
         request_free(&j.req);
     }
 
@@ -17086,6 +17226,7 @@ static void test_slot_probe_vision_tiers(void) {
         memcpy(slot.live_text + folded_len, tail, sizeof(tail));
         slot.live_text_len = folded_len + sizeof(tail) - 1;
         slot.live_text_pos = 24;
+        slot.live_text_image_count = 7;
         free(folded);
 
         job j = {0};
@@ -17123,6 +17264,40 @@ static void test_slot_probe_vision_tiers(void) {
         request_free(&j.req);
     }
 
+    /* 1e. Suffix image markers must map, in order, to exactly the request
+     *     images after the live prefix: unknown, historical, duplicate,
+     *     out-of-order, malformed and missing markers all decline. */
+    {
+        char markers[2][SERVER_IMAGE_MARKER_BYTES];
+        snprintf(markers[0], sizeof(markers[0]),
+                 "\036DS4_IMAGE_111111111111111111111111\037");
+        snprintf(markers[1], sizeof(markers[1]),
+                 "\036DS4_IMAGE_222222222222222222222222\037");
+        request req = {0};
+        req.image_markers = markers;
+        req.image_count = 2;
+        TEST_ASSERT(suffix_vision_markers_resolvable(&req,
+            "x \036DS4_IMAGE_111111111111111111111111\037 "
+            "\036DS4_IMAGE_222222222222222222222222\037", 0));
+        TEST_ASSERT(suffix_vision_markers_resolvable(&req,
+            " \036DS4_IMAGE_222222222222222222222222\037", 1));
+        TEST_ASSERT(!suffix_vision_markers_resolvable(&req,
+            " \036DS4_IMAGE_222222222222222222222222\037 "
+            "\036DS4_IMAGE_111111111111111111111111\037", 0));
+        TEST_ASSERT(!suffix_vision_markers_resolvable(&req,
+            " \036DS4_IMAGE_111111111111111111111111\037 "
+            "\036DS4_IMAGE_111111111111111111111111\037", 0));
+        TEST_ASSERT(!suffix_vision_markers_resolvable(&req,
+            " \036DS4_IMAGE_111111111111111111111111\037", 1));
+        TEST_ASSERT(!suffix_vision_markers_resolvable(&req,
+            " \036DS4_IMAGE_333333333333333333333333\037", 0));
+        TEST_ASSERT(!suffix_vision_markers_resolvable(&req, " no markers", 0));
+        TEST_ASSERT(!suffix_vision_markers_resolvable(&req,
+            " \036DS4_IMAGE_111111111111111111111111", 0));
+        TEST_ASSERT(!suffix_vision_markers_resolvable(&req,
+            " \036DS4_IMAGE_11111111111111111111111g\037", 0));
+    }
+
     /* 2. Pixel mismatch binds nowhere: same text, different fingerprint.
      *    Materialization would fail rebase, so the probe must already say
      *    NONE -- otherwise routing evicts a good checkpoint for a cold
@@ -17139,6 +17314,7 @@ static void test_slot_probe_vision_tiers(void) {
         slots[0].live_text = xstrdup("hello world");
         slots[0].live_text_len = 11;
         slots[0].live_text_pos = 10;
+        slots[0].live_text_image_count = 1;
         slots[1].session = ds4_session_new_test_checkpoint(NULL, 0);
         job j = {0};
         ds4_tokens_push(&j.req.prompt, 999);
