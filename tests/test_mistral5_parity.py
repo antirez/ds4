@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import array
 import base64
+import io
 import json
 import math
 import os
@@ -156,6 +157,44 @@ def write_safetensors(path: str, tensors: dict[str, tuple[list[int], array.array
         fp.write(hdr_bytes)
         for c in chunks:
             fp.write(c)
+
+
+def test_packed_expert_batches(tmp: str) -> None:
+    src = os.path.join(tmp, "packed_shards")
+    os.makedirs(src)
+    shape = (64, 1, 17)
+    codes = bytes((i + i // 32) & 255 for i in range(17 * 32))
+    scales = bytes(range(111, 145))
+    weights, factors = {}, {}
+    for e in range(17):
+        key = f"layers.0.experts.{e}.w1.weight"
+        weights[key] = ("I8" if e % 2 else "U8", [1, 32], codes[e * 32:(e + 1) * 32])
+        factors[key + "_scale"] = ("U8", [1, 2], scales[e * 2:(e + 1) * 2])
+    scale_path = os.path.join(src, "scales.safetensors")
+    write_safetensors(os.path.join(src, "codes.safetensors"), weights)
+    write_safetensors(scale_path, factors)
+    ql = m5c.QuantsLib()
+    store = m5c.SafetensorsStore(src)
+    try:
+        for qt in (m5c.QTYPE_MXFP4, m5c.QTYPE_Q8_0, m5c.QTYPE_F32):
+            expected = ql.repack_mxfp4_raw_mt(codes, scales, shape, qt, n_threads=1)
+            out = io.BytesIO()
+            size = m5c._write_packed_experts(out, store, ql, "layers.0", "w1", shape, qt, 2)
+            assert size == len(expected) and out.getvalue() == expected, qt
+    finally:
+        store.close()
+
+    # A short final read must not reuse a scale from the previous batch.
+    os.truncate(scale_path, os.path.getsize(scale_path) - 1)
+    store = m5c.SafetensorsStore(src)
+    try:
+        m5c._write_packed_experts(io.BytesIO(), store, ql, "layers.0", "w1", shape, m5c.QTYPE_MXFP4, 2)
+    except ValueError as exc:
+        assert "experts.16.w1.weight_scale" in str(exc), exc
+    else:
+        raise AssertionError("accepted truncated expert scales")
+    finally:
+        store.close()
 
 
 def test_real_checkpoint_converter(tmp: str) -> None:
@@ -1161,6 +1200,7 @@ def main() -> None:
         run_parity_case(tmp, "bf16_score", "bf16", None, "score", False, seq8, None, 0.995, False)
         run_parity_case(tmp, "q8_0_logit_dsa", "q8_0", None, "logit", True, seq8, None, 0.92, False)
         run_parity_case(tmp, "q8_0_mxfp4_exps", "q8_0", "mxfp4", "score", False, seq8, None, 0.90, False)
+        test_packed_expert_batches(tmp)
         test_real_checkpoint_converter(tmp)
         test_tokenizer_and_generation(tmp)
         test_metal_vs_cpu_parity(tmp)
