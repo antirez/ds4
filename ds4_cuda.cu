@@ -29039,6 +29039,26 @@ struct cuda_stream_upload_batch {
     ~cuda_stream_upload_batch() { (void)finish(); }
 };
 
+/* Scale headroom on smaller discrete cards while keeping the maximum
+ * cache budget continuous up to the normal 8 GiB reserve. */
+static constexpr uint64_t cuda_ssd_expert_cache_reserve(uint64_t total, bool discrete) {
+    constexpr uint64_t reserve = UINT64_C(8) << 30;
+    if (!discrete || total >= 2 * reserve) return reserve;
+    const uint64_t over_reserve = total > reserve ? total - reserve : 0;
+    return total / 4 > over_reserve ? total / 4 : over_reserve;
+}
+
+static_assert(cuda_ssd_expert_cache_reserve(UINT64_C(8) << 30, true) == (UINT64_C(2) << 30),
+              "8 GiB discrete card reserves 2 GiB");
+static_assert(cuda_ssd_expert_cache_reserve(UINT64_C(10) << 30, true) == (UINT64_C(5) << 29),
+              "10 GiB discrete card reserves 2.5 GiB");
+static_assert(cuda_ssd_expert_cache_reserve(UINT64_C(12) << 30, true) == (UINT64_C(4) << 30),
+              "12 GiB discrete card reserves 4 GiB");
+static_assert(cuda_ssd_expert_cache_reserve(UINT64_C(16) << 30, true) == (UINT64_C(8) << 30),
+              "16 GiB discrete card reserves 8 GiB");
+static_assert(cuda_ssd_expert_cache_reserve(UINT64_C(8) << 30, false) == (UINT64_C(8) << 30),
+              "integrated or unknown devices keep the default reserve");
+
 static int cuda_stream_selected_cache_begin_load(
         const ds4_gpu_stream_expert_table *table,
         const int32_t *selected_ids,
@@ -29088,11 +29108,12 @@ static int cuda_stream_selected_cache_begin_load(
             if (!cuda_ok(cudaMemGetInfo(&free_bytes, &total_bytes), "stream expert memory budget"))
                 return 0;
             int integrated = 0;
+            const bool device_known = cudaDeviceGetAttribute(&integrated,
+                    cudaDevAttrIntegrated, g_gpu[0].device_id) == cudaSuccess;
             uint64_t host_available = 0;
-            if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, g_gpu[0].device_id) == cudaSuccess &&
-                integrated && ds4_linux_nonmovable_memory(&host_available))
+            if (device_known && integrated && ds4_linux_nonmovable_memory(&host_available))
                 free_bytes = (size_t)std::min(host_available, (uint64_t)total_bytes);
-            const uint64_t reserve = UINT64_C(8) << 30;
+            const uint64_t reserve = cuda_ssd_expert_cache_reserve(total_bytes, device_known && !integrated);
             const uint64_t available = free_bytes > reserve ? free_bytes - reserve : 0;
             capacity = std::min(capacity, available / expert_bytes);
             if (capacity < unique.size()) {
