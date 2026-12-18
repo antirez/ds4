@@ -47729,11 +47729,50 @@ void ds4_tokenize_text(ds4_engine *e, const char *text, ds4_tokens *out) {
     bpe_tokenize_text(&e->vocab, text ? text : "", out);
 }
 
+typedef struct {
+    const char *text;
+    int token;
+} chat_special;
+
+static bool match_chat_special(const chat_special *specials, size_t count,
+                               const char *p, int *token, size_t *len) {
+    for (size_t i = 0; i < count; i++) {
+        if (specials[i].token < 0) continue;
+        size_t n = strlen(specials[i].text);
+        if (!strncmp(p, specials[i].text, n)) {
+            *token = specials[i].token;
+            *len = n;
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool special_token_at(const ds4_vocab *vocab, const char *p, int *token, size_t *len) {
-    struct special {
-        const char *text;
-        int token;
-    } specials[] = {
+    if (ds4_model_is_mistral5()) {
+        if (*p != '[' && *p != '<') return false;
+        const chat_special specials[] = {
+            {"<s>",                 vocab->bos_id},
+            {"</s>",                vocab->eos_id},
+            {"[INST]",              vocab->inst_start_id},
+            {"[/INST]",             vocab->inst_end_id},
+            {"[SYSTEM_PROMPT]",     vocab->sys_start_id},
+            {"[/SYSTEM_PROMPT]",    vocab->sys_end_id},
+            {"[MODEL_SETTINGS]",    vocab->settings_start_id},
+            {"[/MODEL_SETTINGS]",   vocab->settings_end_id},
+            {"[THINK]",             vocab->think_start_id},
+            {"[/THINK]",            vocab->think_end_id},
+            {"[AVAILABLE_TOOLS]",    vocab->available_tools_start_id},
+            {"[/AVAILABLE_TOOLS]",   vocab->available_tools_end_id},
+            {"[ARGS]",              vocab->tool_args_id},
+            {"[TOOL_CALLS]",        vocab->tool_call_start_id},
+            {"[TOOL_RESULTS]",      vocab->tool_response_start_id},
+            {"[/TOOL_RESULTS]",     vocab->tool_response_end_id},
+        };
+        return match_chat_special(specials, sizeof(specials) / sizeof(specials[0]), p, token, len);
+    }
+
+    const chat_special specials[] = {
         {"<｜begin▁of▁sentence｜>", vocab->bos_id},
         {"<｜end▁of▁sentence｜>",   vocab->eos_id},
         {"[gMASK]",                vocab->bos_id},
@@ -47759,34 +47798,8 @@ static bool special_token_at(const ds4_vocab *vocab, const char *p, int *token, 
         {"<|im_start|>",           vocab->im_start_id},
         {"<|im_end|>",             vocab->im_end_id},
         {"<|endoftext|>",          vocab->endoftext_id},
-        {"<s>",                    ds4_model_is_mistral5() ? vocab->bos_id : -1},
-        {"</s>",                   ds4_model_is_mistral5() ? vocab->eos_id : -1},
-        {"[INST]",                 vocab->inst_start_id},
-        {"[/INST]",                vocab->inst_end_id},
-        {"[SYSTEM_PROMPT]",        vocab->sys_start_id},
-        {"[/SYSTEM_PROMPT]",       vocab->sys_end_id},
-        {"[MODEL_SETTINGS]",       vocab->settings_start_id},
-        {"[/MODEL_SETTINGS]",      vocab->settings_end_id},
-        {"[THINK]",                ds4_model_is_mistral5() ? vocab->think_start_id : -1},
-        {"[/THINK]",               ds4_model_is_mistral5() ? vocab->think_end_id : -1},
-        {"[AVAILABLE_TOOLS]",      ds4_model_is_mistral5() ? vocab->available_tools_start_id : -1},
-        {"[/AVAILABLE_TOOLS]",     ds4_model_is_mistral5() ? vocab->available_tools_end_id : -1},
-        {"[ARGS]",                 ds4_model_is_mistral5() ? vocab->tool_args_id : -1},
-        {"[TOOL_CALLS]",           ds4_model_is_mistral5() ? vocab->tool_call_start_id : -1},
-        {"[TOOL_RESULTS]",         ds4_model_is_mistral5() ? vocab->tool_response_start_id : -1},
-        {"[/TOOL_RESULTS]",        ds4_model_is_mistral5() ? vocab->tool_response_end_id : -1},
     };
-
-    for (size_t i = 0; i < sizeof(specials) / sizeof(specials[0]); i++) {
-        if (specials[i].token < 0) continue;
-        size_t n = strlen(specials[i].text);
-        if (!strncmp(p, specials[i].text, n)) {
-            *token = specials[i].token;
-            *len = n;
-            return true;
-        }
-    }
-    return false;
+    return match_chat_special(specials, sizeof(specials) / sizeof(specials[0]), p, token, len);
 }
 
 static void tokenize_span(const ds4_vocab *vocab, const char *p, size_t n, token_vec *out) {

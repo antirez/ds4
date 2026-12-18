@@ -226,7 +226,7 @@ static bool json_u16(const char **p, uint32_t *out) {
     return true;
 }
 
-static bool json_string(const char **p, char **out) {
+static bool json_string_len(const char **p, char **out, size_t *len) {
     /* Always define *out. Every failure path below returns false without
      * producing a string, and several callers reparse in place with
      * `free(x); json_string(&p, &x)` (e.g. duplicate JSON keys, the "model"
@@ -276,11 +276,16 @@ static bool json_string(const char **p, char **out) {
     }
     if (**p != '"') goto fail;
     (*p)++;
+    if (len) *len = b.len;
     *out = buf_take(&b);
     return true;
 fail:
     buf_free(&b);
     return false;
+}
+
+static bool json_string(const char **p, char **out) {
+    return json_string_len(p, out, NULL);
 }
 
 static bool json_number(const char **p, double *out) {
@@ -2687,7 +2692,7 @@ static int json_args_find_unused(json_args *args, const char *key) {
     return -1;
 }
 
-static bool json_args_parse(const char *json, json_args *args) {
+static bool json_args_parse_ex(const char *json, json_args *args, bool keep_raw) {
     const char *p = json ? json : "";
     json_ws(&p);
     if (*p != '{') return false;
@@ -2702,7 +2707,9 @@ static bool json_args_parse(const char *json, json_args *args) {
         if (*p != ':') goto bad;
         p++;
         json_ws(&p);
-        if (*p == '"') {
+        if (keep_raw) {
+            if (!json_raw_value(&p, &value)) goto bad;
+        } else if (*p == '"') {
             is_string = true;
             if (!json_string(&p, &value)) goto bad;
         } else {
@@ -2732,11 +2739,63 @@ bad:
     return true;
 }
 
+static bool json_args_parse(const char *json, json_args *args) {
+    return json_args_parse_ex(json, args, false);
+}
+
+/* v15 uses json.dumps(..., ensure_ascii=False), including short escapes and embedded NULs. */
+static void mistral5_quote(buf *b, const char *s, size_t len) {
+    buf_putc(b, '"');
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        switch (c) {
+        case '"':  buf_puts(b, "\\\""); break;
+        case '\\': buf_puts(b, "\\\\"); break;
+        case '\b': buf_puts(b, "\\b"); break;
+        case '\f': buf_puts(b, "\\f"); break;
+        case '\n': buf_puts(b, "\\n"); break;
+        case '\r': buf_puts(b, "\\r"); break;
+        case '\t': buf_puts(b, "\\t"); break;
+        default:
+            if (c < 32) buf_printf(b, "\\u%04x", (unsigned)c);
+            else buf_putc(b, (char)c);
+        }
+    }
+    buf_putc(b, '"');
+}
+
+/* The request parser has already validated the JSON value. */
+static void append_mistral5_json(buf *b, const char *p) {
+    while (*p) {
+        if (*p == '"') {
+            char *s = NULL;
+            size_t len;
+            if (!json_string_len(&p, &s, &len)) return;
+            mistral5_quote(b, s, len);
+            free(s);
+        } else {
+            char c = *p++;
+            if (!isspace((unsigned char)c)) buf_putc(b, c);
+            if (c == ':' || c == ',') buf_putc(b, ' ');
+        }
+    }
+}
+
+static void append_mistral5_arguments(buf *b, const char *args) {
+    if (!args || !*args) args = "{}";
+    const char *end = args;
+    bool valid = json_skip_value(&end);
+    if (valid) json_ws(&end);
+    if (valid && !*end) append_mistral5_json(b, args);
+    else mistral5_quote(b, args, strlen(args));
+}
+
 static bool append_tool_schema_json(buf *b, const char *json,
                                     server_model_syntax syntax, bool *emitted) {
     json_args args = {0};
     *emitted = false;
-    if (!json_args_parse(json, &args)) return false;
+    const bool mistral5 = syntax == SERVER_MODEL_SYNTAX_MISTRAL5;
+    if (!json_args_parse_ex(json, &args, mistral5)) return false;
 
     for (int i = 0; i < args.len; i++) {
         const json_arg *arg = &args.v[i];
@@ -2747,19 +2806,33 @@ static bool append_tool_schema_json(buf *b, const char *json,
         }
     }
 
+    if (mistral5) {
+        int name = json_args_find_unused(&args, "name");
+        int desc = json_args_find_unused(&args, "description");
+        int params = json_args_find_unused(&args, "parameters");
+        if (params < 0) params = json_args_find_unused(&args, "input_schema");
+        if (name >= 0) {
+            buf_puts(b, "{\"name\": ");
+            append_mistral5_json(b, args.v[name].value);
+            buf_puts(b, ", \"description\": ");
+            append_mistral5_json(b, desc >= 0 ? args.v[desc].value : "\"\"");
+            buf_puts(b, ", \"parameters\": ");
+            append_mistral5_json(b, params >= 0 ? args.v[params].value : "{}");
+            buf_putc(b, '}');
+            *emitted = true;
+        }
+        json_args_free(&args);
+        return true;
+    }
+
     buf_putc(b, '{');
     bool wrote = false;
     for (int i = 0; i < args.len; i++) {
         const json_arg *arg = &args.v[i];
         if (!strcmp(arg->key, "defer_loading") ||
             !strcmp(arg->key, "strict")) continue;
-        const char *key = arg->key;
-        if (syntax == SERVER_MODEL_SYNTAX_MISTRAL5) {
-            if (!strcmp(key, "input_schema")) key = "parameters";
-            if (strcmp(key, "name") && strcmp(key, "description") && strcmp(key, "parameters")) continue;
-        }
         if (wrote) buf_puts(b, ", ");
-        json_escape(b, key);
+        json_escape(b, arg->key);
         buf_puts(b, ": ");
         if (arg->is_string) json_escape(b, arg->value);
         else buf_puts(b, arg->value);
@@ -3120,7 +3193,7 @@ static void append_tool_calls_text_for_syntax(buf *b,
             buf_puts(b, M5_TOOL_CALLS);
             buf_puts(b, tc->name);
             buf_puts(b, M5_TOOL_ARGS);
-            append_json_object_or_empty(b, tc->arguments);
+            append_mistral5_arguments(b, tc->arguments);
         }
     } else if (syntax == SERVER_MODEL_SYNTAX_GLM) {
         append_glm_tool_calls_text(b, calls, tool_orders);
@@ -3838,24 +3911,17 @@ static char *render_mistral5_chat_prompt_text(const chat_msgs *msgs, int start,
                                               const stop_list *initial_order) {
     buf out = {0};
     buf_puts(&out, live_tail ? "</s>" : "<s>");
-    if (!live_tail) {
-        bool has_sys = false;
-        for (int i = 0; i < msgs->len; i++) {
-            const chat_msg *m = &msgs->v[i];
-            if (!role_is_system(m->role)) continue;
-            buf_puts(&out, has_sys ? "\n\n" : "[SYSTEM_PROMPT]");
-            has_sys = true;
-            if (m->content) buf_puts(&out, m->content);
-        }
-        if (has_sys) buf_puts(&out, "[/SYSTEM_PROMPT]");
-    }
     chat_msgs fragments = {0};
     chat_msgs views = tool_result_message_views(msgs, &fragments, &start);
     const chat_msg **ordered = order_tool_result_messages(&views, initial_order);
     bool first_user = !live_tail;
     for (int i = start; i < views.len; i++) {
         const chat_msg *m = ordered[i];
-        if (!strcmp(m->role, "user")) {
+        if (role_is_system(m->role)) {
+            buf_puts(&out, "[SYSTEM_PROMPT]");
+            if (m->content) buf_puts(&out, m->content);
+            buf_puts(&out, "[/SYSTEM_PROMPT]");
+        } else if (!strcmp(m->role, "user")) {
             if (first_user) {
                 first_user = false;
                 append_mistral5_tools(&out, tool_schemas);
@@ -19023,10 +19089,10 @@ static void test_mistral5_tool_history(void) {
         "{\"name\":\"bash\",\"input_schema\":{\"type\":\"object\"}}\n{\"name\":\"inspect\"}",
         NULL, DS4_THINK_HIGH);
     TEST_ASSERT(strstr(prompt, "[/SYSTEM_PROMPT][AVAILABLE_TOOLS][{\"type\": \"function\"") != NULL);
-    TEST_ASSERT(strstr(prompt, "\"parameters\": {\"type\":\"object\"}") != NULL);
+    TEST_ASSERT(strstr(prompt, "\"name\": \"bash\", \"description\": \"\", \"parameters\": {\"type\": \"object\"}") != NULL);
     TEST_ASSERT(strstr(prompt, "][/AVAILABLE_TOOLS][MODEL_SETTINGS]") != NULL);
     TEST_ASSERT(strstr(prompt, "[/MODEL_SETTINGS][INST]list[/INST][THINK]plan[/THINK]Checking."
-                       "[TOOL_CALLS]bash[ARGS]{\"command\":\"ls -la\"}[TOOL_CALLS]inspect[ARGS]") != NULL);
+                       "[TOOL_CALLS]bash[ARGS]{\"command\": \"ls -la\"}[TOOL_CALLS]inspect[ARGS]") != NULL);
     char *tail = render_live_tool_tail_for_syntax(syntax, &msgs, 3, NULL, DS4_THINK_HIGH);
     TEST_ASSERT(!strcmp(tail, "</s>[TOOL_RESULTS]first[/TOOL_RESULTS]"
                               "[TOOL_RESULTS]second[/TOOL_RESULTS][THINK]"));
