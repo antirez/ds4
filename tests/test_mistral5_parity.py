@@ -839,7 +839,9 @@ def test_server_and_snapshot_roundtrip(tmp: str) -> None:
             "--host", "127.0.0.1", "--port", str(port),
             "--ctx", "128", "--kv-disk-dir", kv_dir,
             "--kv-cache-min-tokens", "1",
-            "--kv-cache-continued-interval-tokens", "1",
+            "--prefill-chunk", "8",
+            "--kv-cache-cold-max-tokens", "32",
+            "--kv-cache-continued-interval-tokens", "8",
             "--kv-cache-boundary-trim-tokens", "0",
             "--kv-cache-boundary-align-tokens", "1",
             *extra_flags,
@@ -877,6 +879,22 @@ def test_server_and_snapshot_roundtrip(tmp: str) -> None:
                 "temperature": 0.0,
             })
             c2 = r2["choices"][0]["message"]["content"]
+
+            # Only continued snapshots cover this prompt. The live state also
+            # contains the reply, so a replay must restore the last full chunk.
+            body = {
+                "model": "mistral-5-mini-chat",
+                "messages": [{"role": "user", "content": "x" * 40}],
+                "max_tokens": 6,
+                "temperature": 0.0,
+            }
+            url = f"{base}/v1/chat/completions"
+            first = _http_json(url, body)
+            replay = _http_json(url, body)
+            usage = replay["usage"]
+            assert usage["prompt_tokens_details"]["cached_tokens"] == 40, usage
+            assert usage["prompt_tokens"] == first["usage"]["prompt_tokens"] > 40, usage
+            assert replay["choices"] == first["choices"], (first, replay)
             return models, c1, c2
         finally:
             proc.terminate()
