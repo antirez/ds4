@@ -210,6 +210,13 @@ typedef struct {
     ds4_vision_embedding embedding;
 } ds4_vision_span;
 
+/* Token range of one image in a live checkpoint (its pads only, or the whole
+ * delimited block on models that wrap pads with start/end tokens). */
+typedef struct {
+    uint32_t token_start;
+    uint32_t token_count;
+} ds4_image_token_span;
+
 typedef void (*ds4_token_emit_fn)(void *ud, int token);
 typedef void (*ds4_generation_done_fn)(void *ud);
 
@@ -497,6 +504,11 @@ ds4_session_rewrite_result ds4_session_rewrite_from_common(
         char *err, size_t errlen);
 int ds4_session_common_prefix(ds4_session *s, const ds4_tokens *prompt);
 bool ds4_session_checkpoint_valid(const ds4_session *s);
+/* Copy the live checkpoint's image spans in order. Returns the total span
+ * count; writes at most cap entries when out is non-NULL. */
+size_t ds4_session_checkpoint_image_spans(const ds4_session *s,
+                                          ds4_image_token_span *out,
+                                          size_t cap);
 /* Test helpers (ds4-test): allocate a session shell holding only the given
  * checkpoint tokens, for server-side routing/probe unit tests.  Not usable
  * for inference; free with ds4_session_free_test_checkpoint(). */

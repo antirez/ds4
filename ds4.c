@@ -90331,6 +90331,24 @@ bool ds4_session_checkpoint_valid(const ds4_session *s) {
     return s && s->checkpoint_valid;
 }
 
+/* Copy up to cap recorded image spans into out, in token order.  Returns the
+ * total number of images in the checkpoint, even when it exceeds cap, so the
+ * caller can detect an incomplete copy instead of silently folding a prefix. */
+size_t ds4_session_checkpoint_image_spans(const ds4_session *s,
+                                          ds4_image_token_span *out,
+                                          size_t cap) {
+    if (!s || !s->checkpoint_valid) return 0;
+    const size_t count = s->checkpoint_image_count;
+    if (out && cap > 0) {
+        const size_t write = count < cap ? count : cap;
+        for (size_t i = 0; i < write; i++) {
+            out[i].token_start = s->checkpoint_images[i].token_start;
+            out[i].token_count = s->checkpoint_images[i].token_count;
+        }
+    }
+    return count;
+}
+
 ds4_session *ds4_session_new_test_checkpoint(const int *tokens, int n) {
     ds4_session *s = xcalloc(1, sizeof(*s));
     for (int i = 0; i < n; i++) token_vec_push(&s->checkpoint, tokens[i]);

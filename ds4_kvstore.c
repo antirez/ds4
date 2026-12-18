@@ -691,22 +691,54 @@ char *ds4_kvstore_render_tokens_text(ds4_engine *engine,
 #define DS4_KVSTORE_VISION_MARKER "\036" "DS4_IMAGE_000000000000000000000000" "\x1f"
 #define DS4_KVSTORE_VISION_MARKER_LEN 36
 
-char *ds4_kvstore_render_tokens_text_vision_folded(ds4_engine *engine,
-                                                   const ds4_tokens *tokens,
-                                                   size_t *out_len) {
+char *ds4_kvstore_render_tokens_text_vision_folded(
+        ds4_engine *engine,
+        const ds4_tokens *tokens,
+        const ds4_image_token_span *spans,
+        size_t span_count,
+        size_t *out_len) {
     int start = -1, image = -1, end = -1;
     ds4_engine_vision_token_ids(engine, &start, &image, &end);
     /* An engine without a vision model leaves the ids at their calloc'd 0,
-     * not -1, so 0 means "no image token" as well. */
-    if (!tokens || image <= 0)
+     * not -1, so 0 means "no image token" as well.  Recorded spans still fold
+     * without ids (unit tests); otherwise fall back to the plain renderer. */
+    if (!tokens || (image <= 0 && (!spans || span_count == 0)))
         return ds4_kvstore_render_tokens_text(engine, tokens, out_len);
+    const bool has_ids = image > 0;
+    const bool start_is_pad = has_ids && start == image;
+    const bool end_is_pad = !has_ids || end == image;
     kv_buf b = {0};
+    size_t next_span = 0;
     for (int i = 0; i < tokens->len; i++) {
-        int t = tokens->v[i];
-        if (t == image || (start >= 0 && t == start)) {
+        while (next_span < span_count &&
+               (uint64_t)spans[next_span].token_start +
+                       spans[next_span].token_count <= (uint64_t)i)
+            next_span++;
+        bool span_here = false;
+        if (next_span < span_count && spans[next_span].token_count > 0) {
+            const uint32_t span_start = spans[next_span].token_start;
+            span_here = (uint32_t)i == span_start ||
+                        (has_ids && !start_is_pad && start >= 0 &&
+                         i + 1 == (int)span_start &&
+                         tokens->v[i] == start);
+        }
+        if (span_here) {
             kv_buf_append(&b, DS4_KVSTORE_VISION_MARKER,
                           DS4_KVSTORE_VISION_MARKER_LEN);
-            if (start >= 0 && end >= 0 && start != end) {
+            const uint64_t after = (uint64_t)spans[next_span].token_start +
+                                   spans[next_span].token_count;
+            next_span++;
+            if (after >= (uint64_t)tokens->len) break;
+            i = (int)after - 1;
+            if (!end_is_pad && end >= 0 && tokens->v[after] == end) i++;
+            continue;
+        }
+        int t = tokens->v[i];
+        if (has_ids && (t == image || (start >= 0 && t == start))) {
+            /* Fallback for images without a recorded span. */
+            kv_buf_append(&b, DS4_KVSTORE_VISION_MARKER,
+                          DS4_KVSTORE_VISION_MARKER_LEN);
+            if (start >= 0 && end >= 0 && start != end && !start_is_pad) {
                 /* vision_start ... vision_end: consume the whole span. */
                 while (i + 1 < tokens->len) {
                     int next = tokens->v[++i];
