@@ -400,6 +400,98 @@ __global__ void gdp_scan_kernel(float *o_out, float *S_buf, float *S_snap_t0,
     }
 }
 
+#ifndef __HIP_PLATFORM_AMD__
+/* V-column tiles keep GDP state in registers and increase block parallelism. */
+template<int BV_PER_WARP>
+__global__ void gdp_scan_tiled_kernel(float * __restrict__ o_out,
+        float * __restrict__ S_buf, float * __restrict__ S_snap_t0,
+        const float * __restrict__ q, const float * __restrict__ k, const float * __restrict__ v,
+        const float * __restrict__ dec_raw, const float * __restrict__ beta_raw,
+        const float * __restrict__ a_log, const float * __restrict__ dt_bias,
+        uint32_t T, uint32_t qk_heads, uint32_t v_heads, uint32_t v_d, uint32_t nh, float decay_lb) {
+    const uint32_t hv = blockIdx.x;
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t dv0 = (blockIdx.y * (blockDim.x >> 5) + warp) * BV_PER_WARP;
+    if (hv >= v_heads || dv0 >= v_d) return;
+
+    const uint32_t hqk = hv / (v_heads / qk_heads);
+    const uint32_t qk_dim = qk_heads * 128u;
+    const uint32_t v_dim = v_heads * v_d;
+    const float q_scale = rsqrtf(128.0f);
+    const float a_exp = expf(a_log[hv]);
+    const float dt_b = dt_bias[hv];
+    const uint32_t dk0 = lane << 2;
+
+    float *Sh = S_buf + (uint64_t)hv * 128u * v_d + (uint64_t)dk0 * v_d + dv0;
+    float s_reg[4][BV_PER_WARP];
+    #pragma unroll
+    for (int r = 0; r < 4; r++) {
+        #pragma unroll
+        for (int c = 0; c < BV_PER_WARP; c++) {
+            s_reg[r][c] = Sh[(uint64_t)r * v_d + c];
+        }
+    }
+
+    for (uint32_t t = 0; t < T; t++) {
+        float ld = -a_exp * softplusf(dec_raw[(uint64_t)t * v_heads + hv] + dt_b);
+        if (decay_lb < 0.0f && ld < decay_lb) ld = decay_lb;
+        const float alpha = expf(ld);
+        #pragma unroll
+        for (int r = 0; r < 4; r++)
+            #pragma unroll
+            for (int c = 0; c < BV_PER_WARP; c++) s_reg[r][c] *= alpha;
+
+        for (uint32_t step = 0; step < nh; step++) {
+            const float4 k4 = *(const float4 *)(k + (uint64_t)t * nh * qk_dim + (uint64_t)(hqk * nh + step) * 128u + dk0);
+            const float kn2 = sum(k4.x * k4.x + k4.y * k4.y + k4.z * k4.z + k4.w * k4.w);
+            const float kinv = rsqrtf(kn2 + 1e-6f);
+            const float kx = k4.x * kinv, ky = k4.y * kinv, kz = k4.z * kinv, kw = k4.w * kinv;
+            const float beta = sigmoidf(beta_raw[(uint64_t)t * nh * v_heads + (uint64_t)hv * nh + step]);
+
+            #pragma unroll
+            for (int c = 0; c < BV_PER_WARP; c++) {
+                const float vt = v[(uint64_t)t * nh * v_dim + (uint64_t)(hv * nh + step) * v_d + dv0 + c];
+                const float part = s_reg[0][c] * kx + s_reg[1][c] * ky + s_reg[2][c] * kz + s_reg[3][c] * kw;
+                const float sk = sum(part);
+                const float delta = beta * (vt - sk);
+                s_reg[0][c] += kx * delta;
+                s_reg[1][c] += ky * delta;
+                s_reg[2][c] += kz * delta;
+                s_reg[3][c] += kw * delta;
+            }
+        }
+
+        const float4 q4 = *(const float4 *)(q + (uint64_t)t * qk_dim + (uint64_t)hqk * 128u + dk0);
+        const float qn2 = sum(q4.x * q4.x + q4.y * q4.y + q4.z * q4.z + q4.w * q4.w);
+        const float qinv = rsqrtf(qn2 + 1e-6f) * q_scale;
+        const float qx = q4.x * qinv, qy = q4.y * qinv, qz = q4.z * qinv, qw = q4.w * qinv;
+
+        #pragma unroll
+        for (int c = 0; c < BV_PER_WARP; c++) {
+            const float part = s_reg[0][c] * qx + s_reg[1][c] * qy + s_reg[2][c] * qz + s_reg[3][c] * qw;
+            const float acc = sum(part);
+            if (lane == 0u) {
+                o_out[((uint64_t)t * v_dim) + (uint64_t)hv * v_d + dv0 + c] = acc;
+            }
+        }
+
+        if (t == 0u && S_snap_t0) {
+            float *Ssnap = S_snap_t0 + (uint64_t)hv * 128u * v_d + (uint64_t)dk0 * v_d + dv0;
+            #pragma unroll
+            for (int r = 0; r < 4; r++)
+                #pragma unroll
+                for (int c = 0; c < BV_PER_WARP; c++) Ssnap[(uint64_t)r * v_d + c] = s_reg[r][c];
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < 4; r++)
+        #pragma unroll
+        for (int c = 0; c < BV_PER_WARP; c++) Sh[(uint64_t)r * v_d + c] = s_reg[r][c];
+}
+#endif
+
 /* 9. Mamba2 grouped gated RMSNorm: rmsnorm_group(o * silu(gate)) * w */
 __global__ void gdp_gated_rms_kernel(float *out, const float *o, const float *gate,
         const float *w, uint32_t T, uint32_t n_groups, uint32_t group_size, float eps) {
@@ -460,6 +552,47 @@ __global__ void dsa_scores_kernel(float *scores, const float *qi, const float *w
         scores[(uint64_t)t * stride + j] = s;
     }
 }
+
+#ifndef __HIP_PLATFORM_AMD__
+/* One warp per key makes the 128-float K row contiguous across lanes. */
+__global__ void dsa_scores_warp_kernel(float * __restrict__ scores,
+        const float * __restrict__ qi, const float * __restrict__ wi,
+        const float * __restrict__ idx_k, uint32_t T, uint32_t pos0_arg, const uint32_t *d_pos0,
+        uint32_t IH, uint32_t top_k, uint32_t stride) {
+    const uint32_t t = blockIdx.y;
+    if (t >= T) return;
+    const uint32_t pos0 = d_pos0 ? *d_pos0 : pos0_arg;
+    const uint32_t seq_len = pos0 + t + 1u;
+    if (seq_len <= top_k) return;
+
+    __shared__ float qt_sh[8 * 128];
+    __shared__ float wt_sh[8];
+    const float *qt = qi + (uint64_t)t * IH * 128u;
+    const float *wt = wi + (uint64_t)t * IH;
+    const uint32_t tid = threadIdx.x;
+    for (uint32_t i = tid; i < IH * 32u; i += blockDim.x) {
+        ((float4 *)qt_sh)[i] = ((const float4 *)qt)[i];
+    }
+    if (tid < IH) wt_sh[tid] = wt[tid];
+    __syncthreads();
+
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warps_per_block = blockDim.x >> 5;
+    const uint32_t j_step = gridDim.x * warps_per_block;
+
+    for (uint32_t j = blockIdx.x * warps_per_block + warp; j < seq_len; j += j_step) {
+        const float4 k4 = ((const float4 *)idx_k)[(uint64_t)j * 32u + lane];
+        float s = 0.0f;
+        for (uint32_t ih = 0; ih < IH; ih++) {
+            const float4 q4 = ((const float4 *)(qt_sh + ih * 128u))[lane];
+            const float dotp = sum(q4.x * k4.x + q4.y * k4.y + q4.z * k4.z + q4.w * k4.w);
+            if (dotp > 0.0f) s += wt_sh[ih] * dotp;
+        }
+        if (lane == 0u) scores[(uint64_t)t * stride + j] = s;
+    }
+}
+#endif
 
 /* Order-preserving IEEE-754 float -> uint32 key (NaN mapped to -FLT_MAX). */
 __device__ __forceinline__ uint32_t f32_to_ord(float f) {
@@ -614,6 +747,180 @@ __global__ void attn_nope_mqa_kernel(float *out, const float *q,
 
     out[((uint64_t)t * n_heads + h) * head_dim + d] = l_run > 0.0f ? (acc / l_run) : 0.0f;
 }
+
+#ifndef __HIP_PLATFORM_AMD__
+/* All 16 Nano query heads share each staged KV row; splits reduce online softmax partials. */
+__global__ void attn_nope_mqa_grouped_kernel(
+        float * __restrict__ tmp_buf,
+        float * __restrict__ out_direct,
+        const float * __restrict__ q,
+        const float * __restrict__ kv_k,
+        const float * __restrict__ kv_v,
+        const int32_t * __restrict__ sel,
+        uint32_t T, uint32_t pos0_arg, const uint32_t *d_pos0,
+        uint32_t n_heads, uint32_t dsa_top_k, uint32_t n_splits) {
+    const uint32_t split_id = blockIdx.x;
+    const uint32_t t = blockIdx.y;
+    if (t >= T) return;
+
+    const uint32_t pos0 = d_pos0 ? *d_pos0 : pos0_arg;
+    const uint32_t seq_len = pos0 + t + 1u;
+    const bool sparse = (sel != NULL) && (seq_len > dsa_top_k);
+    const uint32_t n_iter = sparse ? dsa_top_k : seq_len;
+    const int32_t *sel_t = sel ? (sel + (uint64_t)t * dsa_top_k) : NULL;
+    const float scale = rsqrtf(256.0f);
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t h0 = warp;
+    const uint32_t h1 = warp + 8u;
+    const bool has_h0 = h0 < n_heads;
+    const bool has_h1 = h1 < n_heads;
+    const float4 *q_base = (const float4 *)(q + (uint64_t)t * n_heads * 256u);
+    float4 q0_a = make_float4(0, 0, 0, 0), q0_b = make_float4(0, 0, 0, 0);
+    float4 q1_a = make_float4(0, 0, 0, 0), q1_b = make_float4(0, 0, 0, 0);
+    if (has_h0) {
+        q0_a = q_base[h0 * 64u + lane * 2u + 0u];
+        q0_b = q_base[h0 * 64u + lane * 2u + 1u];
+    }
+    if (has_h1) {
+        q1_a = q_base[h1 * 64u + lane * 2u + 0u];
+        q1_b = q_base[h1 * 64u + lane * 2u + 1u];
+    }
+
+    const uint32_t per_split = (n_iter + n_splits - 1u) / n_splits;
+    const uint32_t it_start = split_id * per_split;
+    const uint32_t it_end = min(it_start + per_split, n_iter);
+
+    constexpr uint32_t TK = 4;
+    __shared__ float4 k_sh[TK][64];
+    __shared__ float4 v_sh[TK][64];
+
+    float m0 = -3.4e38f, l0 = 0.0f;
+    float m1 = -3.4e38f, l1 = 0.0f;
+    float4 acc0_a = make_float4(0, 0, 0, 0), acc0_b = make_float4(0, 0, 0, 0);
+    float4 acc1_a = make_float4(0, 0, 0, 0), acc1_b = make_float4(0, 0, 0, 0);
+
+    for (uint32_t base = it_start; base < it_end; base += TK) {
+        const uint32_t cnt = min(TK, it_end - base);
+        const uint32_t sub = tid >> 6;
+        const uint32_t c_idx = tid & 63u;
+        if (sub < cnt) {
+            const int32_t pos = sparse ? sel_t[base + sub] : (int32_t)(base + sub);
+            if (pos >= 0 && (uint32_t)pos < seq_len) {
+                k_sh[sub][c_idx] = ((const float4 *)kv_k)[(uint64_t)pos * 64u + c_idx];
+                v_sh[sub][c_idx] = ((const float4 *)kv_v)[(uint64_t)pos * 64u + c_idx];
+            } else {
+                k_sh[sub][c_idx] = make_float4(0, 0, 0, 0);
+                v_sh[sub][c_idx] = make_float4(0, 0, 0, 0);
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (uint32_t u = 0; u < TK; u++) {
+            if (u >= cnt) break;
+            const int32_t pos = sparse ? sel_t[base + u] : (int32_t)(base + u);
+            if (pos < 0 || (uint32_t)pos >= seq_len) continue;
+            const float4 ka = k_sh[u][lane * 2u + 0u];
+            const float4 kb = k_sh[u][lane * 2u + 1u];
+            const float4 va = v_sh[u][lane * 2u + 0u];
+            const float4 vb = v_sh[u][lane * 2u + 1u];
+
+            if (has_h0) {
+                const float p0 = q0_a.x*ka.x + q0_a.y*ka.y + q0_a.z*ka.z + q0_a.w*ka.w
+                               + q0_b.x*kb.x + q0_b.y*kb.y + q0_b.z*kb.z + q0_b.w*kb.w;
+                const float sc = sum(p0) * scale;
+                const float mn = fmaxf(m0, sc);
+                const float eo = expf(m0 - mn);
+                const float en = expf(sc - mn);
+                acc0_a.x = acc0_a.x * eo + en * va.x; acc0_a.y = acc0_a.y * eo + en * va.y;
+                acc0_a.z = acc0_a.z * eo + en * va.z; acc0_a.w = acc0_a.w * eo + en * va.w;
+                acc0_b.x = acc0_b.x * eo + en * vb.x; acc0_b.y = acc0_b.y * eo + en * vb.y;
+                acc0_b.z = acc0_b.z * eo + en * vb.z; acc0_b.w = acc0_b.w * eo + en * vb.w;
+                l0 = l0 * eo + en;
+                m0 = mn;
+            }
+            if (has_h1) {
+                const float p1 = q1_a.x*ka.x + q1_a.y*ka.y + q1_a.z*ka.z + q1_a.w*ka.w
+                               + q1_b.x*kb.x + q1_b.y*kb.y + q1_b.z*kb.z + q1_b.w*kb.w;
+                const float sc = sum(p1) * scale;
+                const float mn = fmaxf(m1, sc);
+                const float eo = expf(m1 - mn);
+                const float en = expf(sc - mn);
+                acc1_a.x = acc1_a.x * eo + en * va.x; acc1_a.y = acc1_a.y * eo + en * va.y;
+                acc1_a.z = acc1_a.z * eo + en * va.z; acc1_a.w = acc1_a.w * eo + en * va.w;
+                acc1_b.x = acc1_b.x * eo + en * vb.x; acc1_b.y = acc1_b.y * eo + en * vb.y;
+                acc1_b.z = acc1_b.z * eo + en * vb.z; acc1_b.w = acc1_b.w * eo + en * vb.w;
+                l1 = l1 * eo + en;
+                m1 = mn;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (n_splits == 1u) {
+        float4 *ob = (float4 *)(out_direct + (uint64_t)t * n_heads * 256u);
+        if (has_h0) {
+            const float inv = l0 > 0.0f ? (1.0f / l0) : 0.0f;
+            ob[h0 * 64u + lane * 2u + 0u] = make_float4(acc0_a.x*inv, acc0_a.y*inv, acc0_a.z*inv, acc0_a.w*inv);
+            ob[h0 * 64u + lane * 2u + 1u] = make_float4(acc0_b.x*inv, acc0_b.y*inv, acc0_b.z*inv, acc0_b.w*inv);
+        }
+        if (has_h1) {
+            const float inv = l1 > 0.0f ? (1.0f / l1) : 0.0f;
+            ob[h1 * 64u + lane * 2u + 0u] = make_float4(acc1_a.x*inv, acc1_a.y*inv, acc1_a.z*inv, acc1_a.w*inv);
+            ob[h1 * 64u + lane * 2u + 1u] = make_float4(acc1_b.x*inv, acc1_b.y*inv, acc1_b.z*inv, acc1_b.w*inv);
+        }
+        return;
+    }
+    const uint64_t slot0 = ((uint64_t)t * n_splits + split_id) * n_heads + h0;
+    const uint64_t slot1 = ((uint64_t)t * n_splits + split_id) * n_heads + h1;
+    if (has_h0) {
+        float *p0 = tmp_buf + slot0 * 260u;
+        if (lane == 0u) { p0[0] = m0; p0[1] = l0; }
+        float4 *pa = (float4 *)(p0 + 4u);
+        pa[lane * 2u + 0u] = acc0_a;
+        pa[lane * 2u + 1u] = acc0_b;
+    }
+    if (has_h1) {
+        float *p1 = tmp_buf + slot1 * 260u;
+        if (lane == 0u) { p1[0] = m1; p1[1] = l1; }
+        float4 *pa = (float4 *)(p1 + 4u);
+        pa[lane * 2u + 0u] = acc1_a;
+        pa[lane * 2u + 1u] = acc1_b;
+    }
+}
+
+__global__ void attn_nope_mqa_merge_kernel(
+        float * __restrict__ out,
+        const float * __restrict__ tmp_buf,
+        uint32_t T, uint32_t n_heads, uint32_t n_splits) {
+    const uint32_t h = blockIdx.x;
+    const uint32_t t = blockIdx.y;
+    const uint32_t d = threadIdx.x;
+    if (h >= n_heads || t >= T || d >= 256u) return;
+
+    float m_run = -3.4e38f;
+    float l_run = 0.0f;
+    float acc = 0.0f;
+    for (uint32_t s = 0; s < n_splits; s++) {
+        const uint64_t slot = ((uint64_t)t * n_splits + s) * n_heads + h;
+        const float *p = tmp_buf + slot * 260u;
+        const float ls = p[1];
+        if (ls <= 0.0f) continue;
+        const float ms = p[0];
+        const float vs = p[4u + d];
+        const float m_new = fmaxf(m_run, ms);
+        const float eo = expf(m_run - m_new);
+        const float en = expf(ms - m_new);
+        acc = acc * eo + en * vs;
+        l_run = l_run * eo + en * ls;
+        m_run = m_new;
+    }
+    out[((uint64_t)t * n_heads + h) * 256u + d] = l_run > 0.0f ? (acc / l_run) : 0.0f;
+}
+#endif
 
 /* 13. MoE Router (score or logit bias space, logsigmoid-normalized softmax * routed_scale) */
 /* 13. Parallel MoE router: 256 threads/token, exact tie-breaking (e < best_e) */
@@ -1074,6 +1381,20 @@ extern "C" int ds4_gpu_m5_gdp_scan_tensor(
     if (!m5_gpu::has_bytes(o_out, (uint64_t)n_tokens * v_heads * v_head_dim * sizeof(float)) ||
         !m5_gpu::has_bytes(S_buf, (uint64_t)v_heads * qk_head_dim * v_head_dim * sizeof(float)) ||
         (S_snap_t0 && !m5_gpu::has_bytes(S_snap_t0, (uint64_t)v_heads * qk_head_dim * v_head_dim * sizeof(float)))) return 0;
+#ifndef __HIP_PLATFORM_AMD__
+    if (n_tokens >= 32u && qk_head_dim == 128u && (v_head_dim & 7u) == 0u &&
+        (v_heads % qk_heads) == 0u &&
+        (((uintptr_t)q->ptr | (uintptr_t)k->ptr) & 15u) == 0u) {
+        dim3 grid(v_heads, v_head_dim / 8u);
+        m5_gpu::gdp_scan_tiled_kernel<2><<<grid, 128, 0, m5_gpu::m5_stream()>>>(
+            (float *)o_out->ptr, (float *)S_buf->ptr,
+            S_snap_t0 ? (float *)S_snap_t0->ptr : NULL,
+            (const float *)q->ptr, (const float *)k->ptr, (const float *)v->ptr,
+            (const float *)dec_raw->ptr, (const float *)beta_raw->ptr, al, db,
+            n_tokens, qk_heads, v_heads, v_head_dim, num_householder, decay_lower_bound);
+        return m5_gpu::ok_launch("Mistral 5 gdp_scan tiled");
+    }
+#endif
     m5_gpu::gdp_scan_kernel<<<v_heads, v_head_dim, 0, m5_gpu::m5_stream()>>>(
         (float *)o_out->ptr, (float *)S_buf->ptr,
         S_snap_t0 ? (float *)S_snap_t0->ptr : NULL,
@@ -1130,12 +1451,25 @@ extern "C" int ds4_gpu_m5_dsa_select_tensor(
         !m5_gpu::has_bytes(wi, (uint64_t)n_tokens * idx_heads * sizeof(float)) ||
         !m5_gpu::has_bytes(idx_k, (uint64_t)max_seq * idx_head_dim * sizeof(float))) return 0;
     const uint32_t span = m5_gpu::g_m5_d_pos0 ? stride : max_seq;
-    const uint32_t bx = ((span + 255u) / 256u) < 64u ? ((span + 255u) / 256u) : 64u;
-    const dim3 grid(bx ? bx : 1u, n_tokens);
-    m5_gpu::dsa_scores_kernel<<<grid, 256, 0, m5_gpu::m5_stream()>>>(
-        (float *)scores->ptr, (const float *)qi->ptr, (const float *)wi->ptr, (const float *)idx_k->ptr,
-        n_tokens, pos0, m5_gpu::g_m5_d_pos0, idx_heads, idx_head_dim, top_k, stride);
-    if (!m5_gpu::ok_launch("Mistral 5 dsa_scores")) return 0;
+#ifndef __HIP_PLATFORM_AMD__
+    if (idx_head_dim == 128u && idx_heads <= 8u &&
+        (((uintptr_t)qi->ptr | (uintptr_t)idx_k->ptr) & 15u) == 0u) {
+        const uint32_t bx = ((span + 7u) / 8u) < 512u ? ((span + 7u) / 8u) : 512u;
+        const dim3 grid(bx ? bx : 1u, n_tokens);
+        m5_gpu::dsa_scores_warp_kernel<<<grid, 256, 0, m5_gpu::m5_stream()>>>(
+            (float *)scores->ptr, (const float *)qi->ptr, (const float *)wi->ptr, (const float *)idx_k->ptr,
+            n_tokens, pos0, m5_gpu::g_m5_d_pos0, idx_heads, top_k, stride);
+        if (!m5_gpu::ok_launch("Mistral 5 dsa_scores warp")) return 0;
+    } else
+#endif
+    {
+        const uint32_t bx = ((span + 255u) / 256u) < 64u ? ((span + 255u) / 256u) : 64u;
+        const dim3 grid(bx ? bx : 1u, n_tokens);
+        m5_gpu::dsa_scores_kernel<<<grid, 256, 0, m5_gpu::m5_stream()>>>(
+            (float *)scores->ptr, (const float *)qi->ptr, (const float *)wi->ptr, (const float *)idx_k->ptr,
+            n_tokens, pos0, m5_gpu::g_m5_d_pos0, idx_heads, idx_head_dim, top_k, stride);
+        if (!m5_gpu::ok_launch("Mistral 5 dsa_scores")) return 0;
+    }
     m5_gpu::dsa_topk_kernel<<<n_tokens, 256, 0, m5_gpu::m5_stream()>>>(
         (int32_t *)sel->ptr, (float *)scores->ptr, n_tokens, pos0, m5_gpu::g_m5_d_pos0, top_k, stride);
     return m5_gpu::ok_launch("Mistral 5 dsa_topk");
@@ -1149,6 +1483,39 @@ extern "C" int ds4_gpu_m5_attn_nope_mqa_tensor(
     if (!n_tokens || !n_heads || !n_kv_heads || !head_dim || head_dim > 256u) return 0;
     if (!m5_gpu::has_bytes(out, (uint64_t)n_tokens * n_heads * head_dim * sizeof(float)) ||
         !m5_gpu::has_bytes(q, (uint64_t)n_tokens * n_heads * head_dim * sizeof(float))) return 0;
+#ifndef __HIP_PLATFORM_AMD__
+    const uint64_t kv_row = (uint64_t)n_kv_heads * head_dim * sizeof(float);
+    const uint64_t host_seq = (uint64_t)pos0 + n_tokens;
+    const uint64_t capacity_seq = kv_k && kv_row ? kv_k->bytes / kv_row : 0;
+    const uint64_t dispatch_seq = m5_gpu::g_m5_d_pos0 ? capacity_seq : host_seq;
+    const uint64_t max_iter = sel && dispatch_seq > dsa_top_k ? dsa_top_k : dispatch_seq;
+    const bool split = n_tokens <= 4u && max_iter >= 513u;
+    const bool grouped = n_tokens > 4u && max_iter >= 2048u;
+    if (kv_k && kv_v && n_heads == 16u && n_kv_heads == 1u && head_dim == 256u && (split || grouped) &&
+        (((uintptr_t)q->ptr | (uintptr_t)kv_k->ptr | (uintptr_t)kv_v->ptr) & 15u) == 0u &&
+        host_seq <= capacity_seq && m5_gpu::has_bytes(kv_k, host_seq * kv_row) &&
+        m5_gpu::has_bytes(kv_v, host_seq * kv_row) &&
+        (!sel || m5_gpu::has_bytes(sel, (uint64_t)n_tokens * dsa_top_k * sizeof(int32_t)))) {
+        const uint32_t n_splits = split ? 24u : 1u;
+        const uint64_t need = (uint64_t)n_tokens * n_splits * n_heads * 260u * sizeof(float);
+        cudaStream_t stream = m5_gpu::m5_stream();
+        float *scratch = split ? m5_gpu::mmq_down_scratch((size_t)need, stream) : NULL;
+        if (!split || scratch) {
+            const dim3 grid(n_splits, n_tokens);
+            m5_gpu::attn_nope_mqa_grouped_kernel<<<grid, 256, 0, stream>>>(
+                scratch, (float *)out->ptr, (const float *)q->ptr,
+                (const float *)kv_k->ptr, (const float *)kv_v->ptr,
+                sel ? (const int32_t *)sel->ptr : NULL,
+                n_tokens, pos0, m5_gpu::g_m5_d_pos0, n_heads, dsa_top_k, n_splits);
+            if (!m5_gpu::ok_launch("Mistral 5 attn_nope_mqa grouped")) return 0;
+            if (!split) return 1;
+            const dim3 merge_grid(n_heads, n_tokens);
+            m5_gpu::attn_nope_mqa_merge_kernel<<<merge_grid, 256, 0, stream>>>(
+                (float *)out->ptr, scratch, n_tokens, n_heads, n_splits);
+            return m5_gpu::ok_launch("Mistral 5 attn_nope_mqa merge");
+        }
+    }
+#endif
     const dim3 grid(n_heads, n_tokens);
     m5_gpu::attn_nope_mqa_kernel<<<grid, head_dim, 0, m5_gpu::m5_stream()>>>(
         (float *)out->ptr, (const float *)q->ptr, (const float *)kv_k->ptr, (const float *)kv_v->ptr,
