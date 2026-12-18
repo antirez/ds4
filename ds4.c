@@ -43595,7 +43595,9 @@ static bool ds41_moe_batch(ds41_gpu_graph *g, const ds4_model *m,
             gate_row * DS4_N_FF_EXP, gate_row, down_row * DS4_N_EMBD, down_row,
             DS4_N_EMBD, DS4_N_FF_EXP, DS4_N_EMBD, b->selected, b->route_weights,
             DS4_N_EXPERT, DS4_N_EXPERT_USED, DS4_SWIGLU_CLAMP_EXP, b->norm,
-            il, count, &mid_f16, !g->verify_prefix)) &&
+            il, count, &mid_f16,
+            /* a few streamed rows always go through the expert cache */
+            !(g->verify_prefix || (g->streaming && count <= DS4_TP_BATCH_MAX_ROWS)))) &&
         (!shared_owner || (!balance_shared && g->tp_rank != (il & 1u)) ||
             ds4_gpu_add_tensor(b->routed, b->routed, b->shared, count * DS4_N_EMBD)) &&
         ds41_sum_partial_batch(g, b->routed, il, DS4_TP_GATE_FFN, count);
@@ -43816,6 +43818,25 @@ static bool ds41_tp_batch_enabled(const ds41_gpu_graph *g) {
         !getenv("DS4_METAL_DISABLE_V41_BATCH_HC"));
 }
 
+/* A short streamed append takes the eight-row batches that verify drafts
+ * (about 20 ms a token, against 55 one at a time). A layer sweep costs about
+ * 13 s whatever its length and wins from roughly 640 tokens. */
+#define DS41_ROW_PREFILL_LIMIT 640u
+static bool ds41_metal_row_prefill_supported(const ds41_gpu_graph *g, const ds4_weights *w,
+                                            uint32_t remaining) {
+#ifdef __APPLE__
+    if (!g->streaming || g->tp_world != 1 || g->quality || g->imatrix || g->image_count ||
+        !g->pos || remaining >= DS41_ROW_PREFILL_LIMIT) return false;
+    if (!w) return true;
+    const ds4_layer_weights *l = &w->layer[DS4_N_LEADING_DENSE];
+    return l->ffn_gate_exps->type == DS4_TENSOR_IQ2_XXS &&
+        l->ffn_up_exps->type == DS4_TENSOR_IQ2_XXS && l->ffn_down_exps->type == DS4_TENSOR_Q2_K;
+#else
+    (void)g; (void)w; (void)remaining;
+    return false;
+#endif
+}
+
 static uint32_t ds41_prefill_count(const ds41_gpu_graph *g, uint32_t remaining) {
     /* TP batches use the bulk protocol; row-gate ablations stay token-major. */
     if (!ds41_tp_batch_enabled(g) || g->imatrix ||
@@ -43833,7 +43854,7 @@ static uint32_t ds41_prefill_count(const ds41_gpu_graph *g, uint32_t remaining) 
      * disk sweep. Leave a token-major tail to warm the following decode too. */
     if (g->streaming && g->pos &&
         ds4_gpu_stream_expert_cache_configured_count() >= DS4_N_LAYER * DS4_N_EXPERT / 2u)
-        minimum = 1024u;
+        minimum = ds41_metal_row_prefill_supported(g, NULL, 2u) ? DS41_ROW_PREFILL_LIMIT : 1024u;
 #endif
     if (remaining < minimum) return 1;
 #if !defined(DS4_ROCM_BUILD)
@@ -44546,6 +44567,9 @@ static bool ds41_cuda_row_batch_supported(const ds41_gpu_graph *g, const ds4_wei
 
 static uint32_t ds41_short_prefill_count(const ds41_gpu_graph *g, const ds4_weights *w,
                                         uint32_t remaining) {
+    if (remaining >= 2u && !getenv("DS4_METAL_DISABLE_V41_LAYER_PREFILL") &&
+        ds41_metal_row_prefill_supported(g, w, remaining))
+        return remaining < DS4_TP_BATCH_MAX_ROWS ? remaining : DS4_TP_BATCH_MAX_ROWS;
     if (remaining < 2u || remaining >= 256u ||
         getenv("DS4_METAL_DISABLE_V41_LAYER_PREFILL") || !ds41_cuda_row_batch_supported(g, w))
         return 0;
