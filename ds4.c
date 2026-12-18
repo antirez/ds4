@@ -62,6 +62,16 @@
 #define DS4_HAS_QWEN4_METAL 1
 #endif
 #endif
+/* Qwen routed-expert SSD streaming: Metal, and CUDA (not ROCm). */
+#if defined(DS4_HAS_QWEN4_METAL) || (defined(DS4_HAS_QWEN4_GPU) && !defined(__APPLE__) && !defined(DS4_ROCM_BUILD))
+#define DS4_HAS_QWEN4_STREAM 1
+#endif
+#if defined(DS4_HAS_QWEN4_STREAM) && !defined(__APPLE__)
+#define DS4_QWEN4_STREAM_BACKEND_OK(b) ((b) == DS4_BACKEND_METAL || (b) == DS4_BACKEND_CUDA)
+int ds4_gpu_qwen4_cuda_vram_info(uint64_t *free_bytes, uint64_t *total_bytes);
+#else
+#define DS4_QWEN4_STREAM_BACKEND_OK(b) ((b) == DS4_BACKEND_METAL)
+#endif
 #if defined(DS4_ROCM_BUILD) || (!defined(__APPLE__) && !defined(DS4_NO_GPU))
 #include "ds4_linux_memory.h"
 #endif
@@ -62875,8 +62885,11 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
 #else
     const bool shared_dense = false;
 #endif
-#ifdef DS4_HAS_QWEN4_METAL
+#ifdef DS4_HAS_QWEN4_STREAM
     if (g->ssd_streaming) {
+        /* CUDA computes the shared expert as a slot only without the expert-list
+         * matrices; with them it runs dense, as on Metal (where mm implies it). */
+        const bool stream_shared_dense = shared_dense || mm;
         uint64_t gate_bytes = 0, down_bytes = 0;
         if (!streaming_layer_gate_down_expert_bytes(l, &gate_bytes, &down_bytes) ||
             l->ffn_gate_exps->type != l->ffn_up_exps->type ||
@@ -62905,15 +62918,15 @@ static bool qwen4_graph_moe_impl(ds4_qwen4_gpu_graph *g, const ds4_model *m, con
             DS4_N_EMBD, DS4_N_FF_EXP, g->cap_tokens,
             l->ffn_gate_shexp->abs_offset, l->ffn_up_shexp->abs_offset,
             l->ffn_down_shexp->abs_offset,
-            shared_dense ? UINT32_MAX : l->ffn_gate_shexp->type,
-            shared_dense ? UINT32_MAX : l->ffn_down_shexp->type) != 0;
-        if (ok && shared_dense) ok = qwen4_gemv(g->sh_gate, m, l->ffn_gate_shexp, g->mixed, T) &&
+            stream_shared_dense ? UINT32_MAX : l->ffn_gate_shexp->type,
+            stream_shared_dense ? UINT32_MAX : l->ffn_down_shexp->type) != 0;
+        if (ok && stream_shared_dense) ok = qwen4_gemv(g->sh_gate, m, l->ffn_gate_shexp, g->mixed, T) &&
             qwen4_gemv(g->sh_up, m, l->ffn_up_shexp, g->mixed, T) &&
             ds4_gpu_swiglu_tensor(g->sh_mid, g->sh_gate, g->sh_up, T * DS4_N_FF_EXP, 0.0f, 1.0f) &&
             qwen4_gemv(g->sh_out, m, l->ffn_down_shexp, g->sh_mid, T);
         ok = ok && ds4_gpu_qwen4_moe_reduce_tensor(
-            g->blk, g->part, g->weights, g->sh_gate_logit, shared_dense ? g->sh_out : NULL,
-            g->R, g->inj, T, DS4_N_EXPERT_USED, DS4_N_EXPERT_USED + (shared_dense ? 0u : 1u),
+            g->blk, g->part, g->weights, g->sh_gate_logit, stream_shared_dense ? g->sh_out : NULL,
+            g->R, g->inj, T, DS4_N_EXPERT_USED, DS4_N_EXPERT_USED + (stream_shared_dense ? 0u : 1u),
             DS4_N_EMBD, DS4_N_HC) != 0;
         goto done;
     }
@@ -70352,7 +70365,7 @@ static int ds4_session_eval_splitkv_spec_after_first(
  * 4. fall back to ordinary one-token decode if the fast verifier cannot prove
  *    the target stream. */
 
-#ifdef DS4_HAS_QWEN4_METAL
+#ifdef DS4_HAS_QWEN4_STREAM
 static bool qwen4_streaming_memory_admit(ds4_engine *e, uint64_t graph_bytes, bool fit_cache);
 #endif
 
@@ -70433,7 +70446,7 @@ int ds4_engine_generate_argmax(
             ds4_session_free(s);
             return rc;
         }
-#ifdef DS4_HAS_QWEN4_METAL
+#ifdef DS4_HAS_QWEN4_STREAM
         uint64_t qwen4_reserved = 0;
         if (ds4_model_is_qwen4() && e->ssd_streaming) {
             if (ctx_size <= 0) return 1;
@@ -79090,26 +79103,43 @@ static DS4_MAYBE_UNUSED uint64_t qwen4_streaming_memory_budget(
     return host_budget < recommended ? host_budget : recommended;
 }
 
-#ifdef DS4_HAS_QWEN4_METAL
+#ifdef DS4_HAS_QWEN4_STREAM
 /* Dense/GDN/HC weights stay mapped; bound routed staging before assigning the
  * remaining working set to the persistent expert cache. */
 static bool qwen4_streaming_memory_admit(ds4_engine *e, uint64_t graph_bytes, bool fit_cache) {
     if (!e->ssd_streaming) return true;
     const uint64_t gib = UINT64_C(1073741824);
+    uint64_t budget = 0, runtime_reserve = 2u * gib;
+#if !defined(__APPLE__)
+    if (e->backend == DS4_BACKEND_CUDA) {
+        /* CUDA: everything below lives in VRAM.  Measure free VRAM once,
+         * before static weights and the cache are allocated, and keep
+         * using it so later session checks do not count them twice. */
+        static uint64_t cuda_free_at_start = 0;
+        if (!cuda_free_at_start && !ds4_gpu_qwen4_cuda_vram_info(&cuda_free_at_start, NULL)) {
+            fprintf(stderr, "ds4: cannot determine Qwen CUDA VRAM budget\n");
+            return false;
+        }
+        budget = cuda_free_at_start;
+        runtime_reserve = gib;
+    } else
+#endif
+    {
     const uint64_t host = glm_graph_host_memory_bytes();
     const uint64_t recommended = ds4_gpu_recommended_working_set_size();
     if (!host || !recommended) {
         fprintf(stderr, "ds4: cannot determine Qwen SSD memory budget\n");
         return false;
     }
-    const uint64_t budget = qwen4_streaming_memory_budget(host, recommended);
+    budget = qwen4_streaming_memory_budget(host, recommended);
+    }
     uint64_t statics = 0, expert_bytes = 0, max_experts = 0, staging = 0;
     if (!weights_streaming_non_routed_bytes(&e->weights, &statics) ||
         !ds4_streaming_routed_expert_bytes(&e->weights, &expert_bytes) ||
         !ds4_streaming_cacheable_expert_count(&e->weights, &max_experts, NULL) ||
         !qwen4_streaming_staging_bytes(&e->weights, e->glm_mtp, &staging)) return false;
     const uint64_t fixed = ds4_add_sat_u64(ds4_add_sat_u64(statics, e->vision_model.size),
-        ds4_add_sat_u64(graph_bytes, ds4_add_sat_u64(staging, 2u * gib)));
+        ds4_add_sat_u64(graph_bytes, ds4_add_sat_u64(staging, runtime_reserve)));
     if (fixed >= budget || budget - fixed < expert_bytes) {
         fprintf(stderr, "ds4: Qwen SSD needs %.2f GiB before the expert cache; safe budget %.2f GiB. "
                         "Reduce context or prefill chunk.\n",
@@ -79412,10 +79442,10 @@ static int ds4_engine_open_internal(ds4_engine **out,
         if (!backend_ok || opt->tp.role != DS4_TP_NONE || opt->cuda_tensor_parallel ||
             (gpu_cfg && gpu_cfg->n_gpus > 1) ||
             opt->distributed.role != DS4_DISTRIBUTED_NONE || load_slice ||
-            (e->ssd_streaming && (opt->first_token_test || e->backend != DS4_BACKEND_METAL)) || opt->dspark || e->power_percent != 100 ||
+            (e->ssd_streaming && (opt->first_token_test || !DS4_QWEN4_STREAM_BACKEND_OK(e->backend))) || opt->dspark || e->power_percent != 100 ||
             (opt->mtp_path && opt->mtp_path[0])) {
             fprintf(stderr, "ds4: Qwen requires Metal or single-GPU CUDA/ROCm (or --cpu --first-token-test); "
-                            "tensor parallelism, pipeline execution, SSD first-token tests/CUDA/ROCm streaming, DSpark, "
+                            "tensor parallelism, pipeline execution, SSD first-token tests, ROCm streaming, DSpark, "
                             "external MTP models and power throttling are not supported\n");
             ds4_engine_close(e);
             *out = NULL;
@@ -79891,9 +79921,9 @@ static int ds4_engine_open_internal(ds4_engine **out,
         *out = NULL;
         return 1;
     }
-#ifdef DS4_HAS_QWEN4_METAL
+#ifdef DS4_HAS_QWEN4_STREAM
     const bool qwen4_ssd = e->ssd_streaming &&
-        e->backend == DS4_BACKEND_METAL && ds4_model_is_qwen4();
+        DS4_QWEN4_STREAM_BACKEND_OK(e->backend) && ds4_model_is_qwen4();
 #else
     const bool qwen4_ssd = false;
 #endif
@@ -80206,7 +80236,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
                 e->dspark_confidence_threshold = 0.4f;
         }
 #endif
-#ifdef DS4_HAS_QWEN4_METAL
+#ifdef DS4_HAS_QWEN4_STREAM
         if (qwen4_ssd) {
             const ds4_context_memory memory = ds4_context_memory_estimate_with_prefill_mode(
                 e->backend, opt->context_size > 0 ? opt->context_size : 4096, e->prefill_chunk, true);
@@ -82188,7 +82218,7 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
         const uint32_t cap_tokens = qwen4_prefill_chunk_resolve((uint32_t)ctx_size, e->prefill_chunk);
         const ds4_context_memory memory = ds4_context_memory_estimate_with_prefill_mode(
             e->backend, ctx_size, cap_tokens, e->ssd_streaming);
-#ifdef DS4_HAS_QWEN4_METAL
+#ifdef DS4_HAS_QWEN4_STREAM
         if (!qwen4_streaming_memory_admit(e,
                 ds4_add_sat_u64(e->qwen4_session_bytes, memory.total_bytes), false)) {
             free(s);
