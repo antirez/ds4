@@ -67565,7 +67565,8 @@ int ds4_session_restore_rewind_point(ds4_session *s,
     s->checkpoint_images = NULL;
     s->checkpoint_image_count = p->image_count;
     if (p->image_count) {
-        s->checkpoint_images = xmalloc(p->image_count * sizeof(*s->checkpoint_images));
+        s->checkpoint_images =
+            xmalloc(p->image_count * sizeof(*s->checkpoint_images));
         memcpy(s->checkpoint_images, p->images,
                p->image_count * sizeof(*s->checkpoint_images));
     }
@@ -84591,7 +84592,8 @@ ds4_vision_prefix *ds4_session_save_vision_prefix(const ds4_session *s) {
 bool ds4_vision_prefix_matches(const ds4_vision_prefix *prefix,
                                const ds4_vision_span *images,
                                size_t image_count) {
-    if (!prefix || (image_count && !images)) return false;
+    if (!prefix || (prefix->count && !prefix->images) ||
+        (image_count && !images)) return false;
     if (prefix->count > image_count) return false;
     for (size_t i = 0; i < prefix->count; i++) {
         const ds4_vision_identity *old = &prefix->images[i];
