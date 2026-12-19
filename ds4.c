@@ -73859,6 +73859,13 @@ static void mistral5_ref_moe(const ds4_model *m, const ds4_layer_weights *l,
     free(latent); free(logits);
 }
 
+/* Some hosts build with fast-math, which can fold isfinite() to true. */
+static bool m5_finite(const float *p) {
+    uint32_t bits;
+    memcpy(&bits, p, sizeof(bits));
+    return (bits & 0x7f800000u) != 0x7f800000u;
+}
+
 static const float *m5_vision_row_at(const ds4_vision_span *spans, size_t n_spans, uint32_t pos) {
     if (!spans || n_spans == 0) return NULL;
     for (size_t i = 0; i < n_spans; i++) {
@@ -74360,6 +74367,16 @@ static int mistral5_vision_encode_image(
         for (uint32_t i = 0; i < Nm; i++) {
             float *row = p2 + (size_t)i * E;
             for (uint32_t d = 0; d < E; d++) row[d] += b2[d];
+        }
+    }
+
+    /* A single NaN can spoil the attention state of every later token.
+     * Reject it before the server caches or injects this image. */
+    for (size_t i = 0; i < (size_t)Nm * E; i++) {
+        if (!m5_finite(p2 + i)) {
+            free(p2);
+            if (err && err_cap) snprintf(err, err_cap, "Mistral 5 vision encoder produced a non-finite value");
+            return 0;
         }
     }
 
@@ -84519,6 +84536,19 @@ static int ds4_session_sync_lockstep(ds4_session *s, const ds4_tokens *prompt,
     return rc;
 }
 
+/* With no finite score, argmax falls back to token zero (<unk>) forever.
+ * Stop before sampling and discard the bad state. In normal use the first
+ * score is finite. Under TP only the leader has the complete vocabulary. */
+static int m5_check_logits(ds4_session *s, char *err, size_t errlen) {
+    if (s->m5_argmax_valid || (s->engine->tp.active && s->engine->tp.rank != 0)) return 0;
+    for (uint32_t i = 0; i < DS4_N_VOCAB; i++) {
+        if (m5_finite(s->logits + i)) return 0;
+    }
+    snprintf(err, errlen, "Mistral 5 produced no finite logits at position %d", s->checkpoint.len);
+    ds4_session_invalidate(s);
+    return 1;
+}
+
 /* Under tensor parallelism the leader mirrors every public sync/eval to the
  * worker before doing the work itself, so both engines execute the same
  * graph sequence and the per-layer gates pair up.  The worker acks a sync
@@ -84607,6 +84637,7 @@ int ds4_session_sync(ds4_session *s, const ds4_tokens *prompt, char *err, size_t
             return rc != 0 ? rc : 1;
         }
     }
+    if (rc == 0 && ds4_model_is_mistral5()) rc = m5_check_logits(s, err, errlen);
     if (rc == 0 && !ds4_session_store_vision_identities(s)) {
         ds4_session_invalidate(s);
         snprintf(err, errlen, "unable to retain image prompt identity");
@@ -87347,6 +87378,7 @@ static int ds4_session_eval_probe_tp(ds4_session *s, int token, bool probe_mtp,
             }
         }
     }
+    if (rc == 0 && ds4_model_is_mistral5()) rc = m5_check_logits(s, err, errlen);
     return rc;
 }
 

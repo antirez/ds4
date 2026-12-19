@@ -1217,6 +1217,39 @@ def test_vision_multimodal_parity(tmp: str) -> None:
         print(f"[PASS] vision_multimodal_parity ({label}): grid=3x2, img1!=img2!=text, built-in == sidecar")
 
 
+def test_invalid_vision_outputs(tmp: str) -> None:
+    """A bad image or an unusable output head must fail before sampling."""
+    img = os.path.join(tmp, "bad-vision-input.png")
+    _write_rgb_png(img, 48, 32, "gradient")
+    vis = os.path.join(tmp, "bad-vision.gguf")
+    llm = os.path.join(tmp, "bad-head.gguf")
+    m5c.build_synthetic_vision(vis)
+    cfg = m5c.mini_config()
+    w = m5c.GGUFWriter()
+    m5c.write_mistral5_metadata(w, cfg, *m5c.build_synthetic_tekken_tokens())
+    for name, (shape, data, _) in m5c.make_synthetic_weights(cfg).items():
+        if name == "output.weight":
+            data = array.array("f", [math.nan]) * len(data)
+        w.add_tensor(name, shape, m5c.QTYPE_F32, data.tobytes())
+    w.write(llm)
+
+    def rejected(expected: bytes) -> None:
+        cmd = [DS4_BIN, "--cpu", "-m", llm, "--vision", vis, "--image", img,
+               "-p", "Describe", "--nothink", "-n", "8", "--temp", "0", "--ctx", "64"]
+        p = subprocess.run(cmd, capture_output=True,
+                           env={**os.environ, "DS4_LOCK_FILE": os.path.join(tmp, "ds4.lock")})
+        assert p.returncode > 0 and expected in p.stderr, p.stderr
+        assert b"<unk>" not in p.stdout, p.stdout
+
+    rejected(b"no finite logits")
+    # The synthetic encoder ends with the F32 projection into the language model.
+    with open(vis, "r+b") as fp:
+        fp.seek(-4, os.SEEK_END)
+        fp.write(struct.pack("<f", math.nan))
+    rejected(b"vision encoder produced a non-finite value")
+    print("[PASS] invalid Mistral image embeddings and logits stop generation")
+
+
 def test_tensor_parallel_parity(tmp: str) -> None:
     """Verify 2-rank Tensor Parallel (--tensor-parallel --role coordinator/worker)
     over loopback TCP produces byte-for-byte identical output to single-GPU on
@@ -1309,6 +1342,7 @@ def main() -> None:
         test_server_and_snapshot_roundtrip(tmp)
         test_mtp_speculative_parity(tmp)
         test_vision_multimodal_parity(tmp)
+        test_invalid_vision_outputs(tmp)
         test_tensor_parallel_parity(tmp)
     print("ALL MISTRAL 5 PARITY TESTS PASSED!")
 
