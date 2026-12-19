@@ -564,6 +564,8 @@ typedef struct {
     tool_calls calls;
     tool_result_span *tool_results;
     int tool_results_len;
+    mistral_offsets think_chunks;  /* (start, end, closed) for explicit v15 thinking chunks */
+    bool prefix;
 } chat_msg;
 
 typedef struct {
@@ -710,6 +712,7 @@ static void chat_msg_free(chat_msg *m) {
         free(m->tool_results[i].content);
     }
     free(m->tool_results);
+    free(m->think_chunks.v);
     memset(m, 0, sizeof(*m));
 }
 
@@ -1819,12 +1822,14 @@ static bool parse_image_url_value(const char **p, char **url) {
     return *url != NULL;
 }
 
-static bool parse_openai_content_object(const char **p, chat_msg *msg) {
+static bool parse_openai_content_object(const char **p, chat_msg *msg, bool mistral) {
     if (**p != '{') return false;
     (*p)++;
     char *type = NULL;
     char *text = NULL;
     char *image_url = NULL;
+    char *thinking = NULL;
+    bool closed = true;
     json_ws(p);
     while (**p && **p != '}') {
         char *key = NULL;
@@ -1840,6 +1845,10 @@ static bool parse_openai_content_object(const char **p, chat_msg *msg) {
             ok = json_string_replace(p, &type);
         else if (!strcmp(key, "text"))
             ok = json_content_replace(p, &text);
+        else if (mistral && !strcmp(key, "thinking"))
+            ok = json_string_replace(p, &thinking);
+        else if (mistral && !strcmp(key, "closed"))
+            ok = json_bool(p, &closed);
         else if (!strcmp(key, "image_url")) {
             free(image_url);
             image_url = NULL;
@@ -1860,21 +1869,30 @@ static bool parse_openai_content_object(const char **p, chat_msg *msg) {
         if (!server_image_inputs_push_data_uri(&msg->images, image_url, marker))
             goto bad;
         append_owned_text(&msg->content, marker);
+    } else if (mistral && type && !strcmp(type, "thinking")) {
+        if (!thinking) goto bad;
+        const size_t at = msg->content ? strlen(msg->content) : 0;
+        mistral_mark(&msg->think_chunks, at);
+        mistral_mark(&msg->think_chunks, at + strlen(thinking));
+        mistral_mark(&msg->think_chunks, closed);
+        append_owned_text(&msg->content, thinking);
     } else if (text) {
         append_owned_text(&msg->content, text);
     }
+    free(thinking);
     free(type);
     free(text);
     free(image_url);
     return true;
 bad:
+    free(thinking);
     free(type);
     free(text);
     free(image_url);
     return false;
 }
 
-static bool parse_openai_content(const char **p, chat_msg *msg) {
+static bool parse_openai_content(const char **p, chat_msg *msg, bool mistral) {
     json_ws(p);
     if (**p == '"') {
         char *text = NULL;
@@ -1894,7 +1912,7 @@ static bool parse_openai_content(const char **p, chat_msg *msg) {
             append_owned_text(&msg->content, text);
             free(text);
         } else if (**p == '{') {
-            if (!parse_openai_content_object(p, msg)) return false;
+            if (!parse_openai_content_object(p, msg, mistral)) return false;
         } else if (!json_skip_value(p)) {
             return false;
         }
@@ -1919,7 +1937,7 @@ static bool text_is_blank(const char *s) {
     return true;
 }
 
-static bool parse_messages(const char **p, chat_msgs *msgs) {
+static bool parse_chat_messages(const char **p, chat_msgs *msgs, bool mistral) {
     json_ws(p);
     if (**p != '[') return false;
     (*p)++;
@@ -1948,7 +1966,13 @@ static bool parse_messages(const char **p, chat_msgs *msgs) {
                 free(msg.content);
                 msg.content = NULL;
                 server_image_inputs_free(&msg.images);
-                if (!parse_openai_content(p, &msg)) {
+                msg.think_chunks.len = 0;
+                if (!parse_openai_content(p, &msg, mistral)) {
+                    free(key);
+                    goto fail;
+                }
+            } else if (mistral && !strcmp(key, "prefix")) {
+                if (!json_bool(p, &msg.prefix)) {
                     free(key);
                     goto fail;
                 }
@@ -1989,6 +2013,15 @@ static bool parse_messages(const char **p, chat_msgs *msgs) {
         if (!msg.role) msg.role = xstrdup("user");
         if (!msg.content) msg.content = xstrdup("");
         if (msg.images.len && strcmp(msg.role, "user")) goto fail;
+        if ((msg.think_chunks.len || msg.prefix) && strcmp(msg.role, "assistant")) goto fail;
+        if (msg.think_chunks.len && msg.reasoning) goto fail;
+        if (msg.prefix) {
+            if (msg.calls.len || (!msg.think_chunks.len && text_is_blank(msg.content))) goto fail;
+            for (int i = msgs->len - 1; i >= 0 && !strcmp(msgs->v[i].role, "assistant"); i--) {
+                if (msgs->v[i].calls.len) goto fail;
+            }
+        }
+        if (msgs->len && msgs->v[msgs->len - 1].prefix) goto fail;
         chat_msgs_push(msgs, msg);
         memset(&msg, 0, sizeof(msg));
         json_ws(p);
@@ -2003,6 +2036,12 @@ fail:
     (*p)++;
     return true;
 }
+
+#ifdef DS4_SERVER_TEST
+static bool parse_messages(const char **p, chat_msgs *msgs) {
+    return parse_chat_messages(p, msgs, false);
+}
+#endif
 
 static void append_tool_result_text(buf *b, const char *s);
 
@@ -3807,6 +3846,7 @@ static char *render_mistral5_chat(const chat_msgs *msgs, int start, const char *
     chat_msgs fragments = {0};
     chat_msgs views = ds41_message_views(msgs, &fragments, &start);
     const chat_msg **ordered = ds41_order_messages(&views, initial_order);
+    const bool prefix = views.len > start && ordered[views.len - 1]->prefix;
     bool first_user = !live_tail;
     for (int i = start; i < views.len; i++) {
         const chat_msg *m = ordered[i];
@@ -3842,7 +3882,8 @@ static char *render_mistral5_chat(const chat_msgs *msgs, int start, const char *
         } else if (!strcmp(m->role, "assistant")) {
             const int first = i;
             while (i + 1 < views.len && !strcmp(ordered[i + 1]->role, "assistant")) i++;
-            size_t text = out.len;
+            const size_t turn_start = out.len;
+            size_t text = turn_start;
             for (int j = first; j <= i; j++) {
                 const chat_msg *part = ordered[j];
                 if (part->reasoning && *part->reasoning) {
@@ -3852,17 +3893,36 @@ static char *render_mistral5_chat(const chat_msgs *msgs, int start, const char *
                     buf_puts(&out, "[/THINK]");
                     text = out.len;
                 }
-                if (part->content && *part->content) {
-                    if (out.len > text) buf_puts(&out, "\n\n");
-                    buf_puts(&out, part->content);
+                const mistral_offsets *chunks = &part->think_chunks;
+                if (out.len > text && part->content && *part->content &&
+                    (!chunks->len || chunks->v[0])) buf_puts(&out, "\n\n");
+                size_t at = 0;
+                for (size_t n = 0; n < chunks->len; n += 3) {
+                    const size_t *span = chunks->v + n;
+                    buf_append(&out, part->content + at, span[0] - at);
+                    mistral_literal(data, &out, text);
+                    buf_puts(&out, "[THINK]");
+                    text = out.len;
+                    buf_append(&out, part->content + span[0], span[1] - span[0]);
+                    if (span[2]) {
+                        mistral_literal(data, &out, text);
+                        buf_puts(&out, "[/THINK]");
+                        text = out.len;
+                    }
+                    at = span[1];
                 }
+                if (part->content) buf_puts(&out, part->content + at);
+            }
+            const bool continuing = prefix && i == views.len - 1;
+            if (continuing && text == turn_start) {
+                while (out.len > text && out.ptr[out.len - 1] == ' ') out.ptr[--out.len] = 0;
             }
             mistral_literal(data, &out, text);
             for (int j = first; j <= i; j++) append_mistral_calls(&out, &ordered[j]->calls, data);
-            buf_puts(&out, "</s>");
+            if (!continuing) buf_puts(&out, "</s>");
         }
     }
-    if (ds4_think_mode_enabled(mode)) buf_puts(&out, "[THINK]");
+    if (!prefix && ds4_think_mode_enabled(mode)) buf_puts(&out, "[THINK]");
     free(ordered);
     free(views.v);
     chat_msgs_free(&fragments);
@@ -4487,7 +4547,7 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
         p++;
         if (!strcmp(key, "messages")) {
             chat_msgs_free(&msgs);
-            if (!parse_messages(&p, &msgs)) {
+            if (!parse_chat_messages(&p, &msgs, r->model_syntax == SERVER_MODEL_SYNTAX_MISTRAL5)) {
                 free(key);
                 goto bad;
             }
@@ -4612,6 +4672,21 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
     r->prompt_preserves_reasoning =
         chat_history_uses_tool_context(&msgs, active_tool_schemas);
     render_request_chat(e, r, &msgs, active_tool_schemas);
+    if (msgs.len && msgs.v[msgs.len - 1].prefix) {
+        /* The settings are already in the prompt. Start the reply in the
+         * last structured chunk's state, ignoring literal marker spellings. */
+        bool open = false;
+        for (int i = msgs.len - 1; i >= 0 && !strcmp(msgs.v[i].role, "assistant"); i--) {
+            const mistral_offsets *chunks = &msgs.v[i].think_chunks;
+            if (chunks->len) {
+                open = !chunks->v[chunks->len - 1];
+                break;
+            }
+            if (msgs.v[i].reasoning) break;
+        }
+        if (!open) r->think_mode = DS4_THINK_NONE;
+        else if (!ds4_think_mode_enabled(r->think_mode)) r->think_mode = DS4_THINK_HIGH;
+    }
     if (!request_tokenize_multimodal_prompt(e, s, r, &msgs, err, errlen)) {
         chat_msgs_free(&msgs);
         free(tool_schemas);

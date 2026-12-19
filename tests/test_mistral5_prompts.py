@@ -58,6 +58,13 @@ def cases():
     result = dict(role="tool", tool_call_id=first["id"], content="sunny")
     other = dict(result, tool_call_id=second["id"], content="rainy")
     yield "parallel calls in reverse result order", dict(messages=[user, calls, other, result], tools=[tool])
+    thought = dict(type="thinking", thinking=quote)
+    phrase = dict(type="text", text="Answer:  ")
+    yield "thinking before tools", dict(messages=[user, dict(calls, content=[thought, phrase]), result, other], tools=[tool])
+    yield "thinking between texts", dict(messages=[user, dict(role="assistant", content=[a, thought, b]), user])
+    for label, content in [("plain prefix", "Answer:  "), ("quoted prefix", quote),
+                           ("closed prefix", [thought, phrase]), ("open prefix", [dict(thought, closed=False)])]:
+        yield label, dict(messages=[user, dict(role="assistant", content=content, prefix=True)])
     one = dict(calls, content=quote, tool_calls=[first])
     two = dict(calls, content="Next", tool_calls=[second])
     yield "split assistant calls", dict(messages=[user, one, two, other, result], tools=[tool])
@@ -155,7 +162,7 @@ def main(tekken):
                     start = ids.index(codec.get_special_token("[MODEL_SETTINGS]"))
                     end = ids.index(codec.get_special_token("[/MODEL_SETTINGS]"))
                     del ids[start:end + 1]
-                else:
+                elif not body["messages"][-1].get("prefix"):
                     ids.append(codec.get_special_token("[THINK]"))
                 expected = codec.decode(ids, special_token_policy=SpecialTokenPolicy.KEEP).encode()
                 request = dict(body, model=model_id, max_tokens=1, temperature=0)
@@ -218,6 +225,20 @@ def main(tekken):
                 else:
                     raise AssertionError(f"accepted invalid schema {invalid!r}")
             print("[PASS] malformed schema envelopes")
+
+            user = dict(role="user", content="Hello")
+            thought = dict(type="thinking", thinking="plan")
+            prefix = dict(role="assistant", content="Answer:", prefix=True)
+            for history in ([user, prefix, user], [user, dict(prefix, content="   ")],
+                            [dict(user, content=[thought])],
+                            [user, dict(prefix, content=[thought], reasoning_content="other")]):
+                try:
+                    _http_json(base + "/chat/completions", dict(model="mistral-5-mini", messages=history, max_tokens=1))
+                except HTTPError as err:
+                    assert err.code == 400, err
+                else:
+                    raise AssertionError("accepted invalid assistant prefix or thinking chunks")
+            print("[PASS] invalid assistant prefixes and thinking chunks")
 
 
 if __name__ == "__main__":
