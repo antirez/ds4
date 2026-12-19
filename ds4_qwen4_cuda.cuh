@@ -3114,6 +3114,23 @@ __global__ void zc_resolve(const int *sel, int n, int layer_key, const ZEnt *tab
 }
 
 static bool zc_flush(std::vector<ZUpd> &q, cudaStream_t st) {
+    /* A prefill call may load an expert into a slot and evict it again, so
+     * one batch can hold several writes for the same key.  zc_scatter writes
+     * in parallel: keep only the last write of each key. */
+    if (q.size() > 1) {
+        static std::vector<uint32_t> seen;
+        static uint32_t gen = 0;
+        if (seen.size() != (size_t)TBL) seen.assign(TBL, 0);
+        if (++gen == 0) { std::fill(seen.begin(), seen.end(), 0u); gen = 1; }
+        size_t w = q.size();
+        for (size_t i = q.size(); i-- > 0;) {
+            const uint32_t k = (uint32_t)q[i].key;
+            if (seen[k] == gen) continue;
+            seen[k] = gen;
+            q[--w] = q[i];
+        }
+        q.erase(q.begin(), q.begin() + (std::ptrdiff_t)w);
+    }
     size_t off = 0;
     while (off < q.size()) {
         const int r = g_upd_ring;
