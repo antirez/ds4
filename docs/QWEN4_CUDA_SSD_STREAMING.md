@@ -34,23 +34,22 @@ The host needs enough RAM to keep the routed experts in the page cache
 
 - **Cache.** Three VRAM arenas (gate, up, down) hold one expert per slot.
   Eviction is approximate LFU: the least used of a few randomly sampled
-  slots, with recency as a tie breaker (`DS4_QWEN4_CACHE_POLICY=lru` for
-  plain LRU).
+  slots, with recency as a tie breaker.
 - **Direct DMA.** The routed expert tensors of each layer are page-locked in
   place with `cudaHostRegister` on first use, so a miss is one DMA from the
   model mapping. If registration fails, misses go through pinned staging
-  buffers filled by a small thread pool (`DS4_QWEN4_COPY_THREADS`).
+  buffers.
 - **Decode, zero-copy** (default). A VRAM table holds, for every
   (layer, expert), the address of its weights: a cache slot when the
   expert is resident, otherwise the device-mapped model, read by the kernel
   over PCIe. One kernel resolves the router's choice through the table and
   counts uses, so a layer needs no host work and no synchronization. Once per
   token, after the last layer is queued, the host reads the counters and
-  promotes up to 48 hot experts into slots on a side stream
-  (`DS4_QWEN4_ZC_PROMOTE`).
-- **Decode, host path** (`DS4_QWEN4_ZC=0`). The host reads the router
-  selection by polling mapped memory, copies the misses into slots and runs
-  the unchanged resident kernels with the arenas as expert tensors.
+  promotes up to 48 hot experts into slots on a side stream.
+- **Decode, host path** (`DS4_QWEN4_ZC=0`, and the MTP verification steps).
+  The host reads the router selection with one stream synchronization,
+  copies the misses into slots and runs the unchanged resident kernels with
+  the arenas as expert tensors.
 - **Prefill** copies the distinct experts of each chunk into a compact
   buffer and uses the resident batched kernels.
 - **No mid-token flush.** `ds4_gpu_flush_commands()` is a device-wide
@@ -115,15 +114,8 @@ frontier are bit-identical to upstream `main`, with zero-copy on and off.
 | --- | --- | --- |
 | `DS4_QWEN4_NO_VISION=1` | off | do not load the vision encoder (more expert cache) |
 | `DS4_QWEN4_ZC=0` | on | use the host decode path instead of zero-copy |
-| `DS4_QWEN4_ZC_PROMOTE=N` | 48 | experts promoted per token in zero-copy decode |
-| `DS4_QWEN4_ZC_LATE=0` | on | promote at the start of the next token instead of after the last layer |
-| `DS4_QWEN4_CACHE_POLICY=lru` | sampled LFU | plain LRU eviction |
-| `DS4_QWEN4_REGISTER=0` | on | do not page-lock the model; misses use staging buffers |
-| `DS4_QWEN4_COPY_THREADS=N` | 4 | threads filling the staging buffers |
-| `DS4_QWEN4_POLL=0` | on | read the router selection with a stream synchronization |
 | `DS4_QWEN4_CUDA_CACHE_GB=X` | auto | cap the expert cache |
 | `DS4_QWEN4_CUDA_RESERVE_GB=X` | 0.75 | VRAM kept outside the cache |
-| `DS4_QWEN4_STREAM_STATS=1` | off | print hit rate and timing every 4000 calls |
 
 `DS4_CUDA_END_STREAM_SYNC=1` is an upstream option, used in the
 measurements above.

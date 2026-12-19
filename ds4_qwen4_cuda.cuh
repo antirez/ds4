@@ -2562,9 +2562,11 @@ extern "C" int ds4_gpu_qwen4_attn_decode_tensor(ds4_gpu_tensor *out, const ds4_g
  * Once per token, after the last layer is queued, the host reads the counters
  * and promotes the hottest non-resident experts into slots on a side stream.
  *
- * Decode, host path: the router selection is read back by polling mapped
- * memory, misses are copied into slots (frequency + LRU eviction), and the
- * unchanged resident moe_mv kernels run with the arenas as expert tensors.
+ * Decode, host path (DS4_QWEN4_ZC=0, and the few-row calls of MTP
+ * verification): the router selection is read back with one stream
+ * synchronization, misses are copied into slots (frequency + LRU eviction),
+ * and the unchanged resident moe_mv kernels run with the arenas as expert
+ * tensors.
  * Prefill keeps a compact copy of the distinct experts of each call, since its
  * expert lists are bounded to 512 entries.
  *
@@ -2574,13 +2576,8 @@ extern "C" int ds4_gpu_qwen4_attn_decode_tensor(ds4_gpu_tensor *out, const ds4_g
 #if !defined(DS4_ROCM_BUILD)
 #include <unordered_map>
 #include <vector>
-#include <atomic>
-#include <thread>
-#include <mutex>
-#include <condition_variable>
 #include <climits>
 #include <unistd.h>
-#include <sys/mman.h>
 #include <cstdio>
 
 namespace qwen4_stream_cuda {
@@ -2603,33 +2600,19 @@ static uint32_t g_ccap = 0;
 static int *g_dsel = NULL; static uint64_t g_dsel_n = 0;
 static int *g_dlists = NULL; static uint64_t g_dlists_n = 0;
 static int *g_dcounts = NULL; static uint64_t g_dcounts_n = 0;
-static uint64_t g_hits = 0, g_misses = 0, g_direct = 0, g_calls = 0;
-static int g_stats = -1;
 /* Frequency-aware eviction.  g_freq counts accesses per expert key
  * (cached or not), halved every g_n * 8 accesses so old popularity fades.
- * The victim is the unprotected slot with the lowest count, oldest first.
- * DS4_QWEN4_CACHE_POLICY=lru restores plain LRU. */
+ * The victim is the unprotected slot with the lowest count, oldest first. */
 static std::vector<uint32_t> g_freq;
 static uint64_t g_since_age = 0;
-static int g_lfu = -1;
 /* Pinned host buffers for the selection read-back and the remapped upload. */
 static int *g_hsel = NULL; static uint64_t g_hsel_n = 0;
 static int *g_hsel2 = NULL; static uint64_t g_hsel2_n = 0;
-/* Host-side timing (microseconds), printed with the stats. */
-static double g_t_sync = 0, g_t_load = 0, g_t_total = 0;
 /* Flat key -> slot table for keys below TBL (layer * 512 + expert), so
  * the hot path does no hashing; the hash map keeps any larger key. */
 enum { TBL = 128 * 512, MAXIDS = 64, SAMPLE = 96 };
 static std::vector<int32_t> g_flat;
-/* The host path reads the router selection through mapped memory: a one-block
- * kernel copies it there and raises a sequence number, and the host spins on
- * it.  This avoids the wake-up latency of cudaStreamSynchronize. */
-struct alignas(64) Pub { volatile uint32_t seq; uint32_t pad[15]; int ids[MAXIDS]; };
-static Pub *g_pub = NULL, *g_dpub = NULL;
-static uint32_t g_pub_seq = 0;
-static int g_pub_ok = -1;
 static uint64_t g_rng = 0x9E3779B97F4A7C15ull;
-static uint64_t g_flushes = 0;
 static cudaStream_t g_ps = NULL;       /* side stream for promotions */
 /* Zero-copy decode state (see the header). */
 struct ZEnt { const char *p[3]; };
@@ -2652,16 +2635,9 @@ static int g_upd_ring = 0;
 static cudaEvent_t g_cnt_ev = NULL, g_zv_ev = NULL, g_zd_ev = NULL;
 static bool g_cnt_pending = false, g_zd_pending = false;
 static uint32_t g_last_layer = UINT32_MAX;
-static int g_zlate = -1;            /* maintenance right after the last layer is queued */
-static bool g_zlate_on = false;
+static bool g_zlate_on = false;     /* maintenance runs right after the last layer is queued */
 static uint32_t g_zmaxl = 0;
-static int g_zpromote = 48;
-static uint64_t g_ztokens = 0, g_zprom = 0, g_zhit = 0, g_zmiss = 0, g_zcalls = 0;
-static inline double now_us(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1e6 + ts.tv_nsec / 1e3;
-}
+static const int ZPROMOTE = 48;     /* experts promoted per token */
 
 static bool grow_pinned(int **p, uint64_t *have, uint64_t n) {
     if (*have >= n) return true;
@@ -2755,157 +2731,36 @@ static void init(uint64_t gb, uint64_t db) {
             g_ring_ok ? "pinned" : "pageable");
 }
 
-/* Staged miss copy, used when a range cannot be page-locked: parallel and pipelined.  An expert is cut into pieces of at
- * most PIECE bytes; the calling thread and DS4_QWEN4_COPY_THREADS - 1
- * helpers (default 4 in total) copy pieces from the model mapping into
- * pinned staging, and the calling thread queues each piece's H2D copy as
- * soon as it is ready, so the DMA overlaps the remaining host copies.
- * Only the calling thread uses CUDA.  Helpers spin briefly between jobs,
- * then sleep. */
-namespace pool {
-enum { MAXP = 64 };
-static const uint64_t PIECE = 256 * 1024;
-struct Piece { char *pin; const char *src; char *dst; uint64_t n; };
-static Piece g_p[MAXP];
-static std::atomic<int> g_np{0};
-static std::atomic<int> g_next{INT_MAX / 2};
-static std::atomic<int> g_done[MAXP];
-static std::atomic<uint64_t> g_gen{0};
-static std::atomic<int> g_sleepers{0};
-/* Never destroyed: detached helpers may still wait on them at exit. */
-static std::mutex &g_mu = *new std::mutex;
-static std::condition_variable &g_cv = *new std::condition_variable;
-static int g_nth = -1;   /* total copying threads, caller included */
-
-static inline void cpu_relax(void) {
-#if defined(__x86_64__) || defined(__i386__)
-    __builtin_ia32_pause();
-#endif
-}
-
-static void run_pieces(void) {
-    for (;;) {
-        const int i = g_next.fetch_add(1);
-        if (i >= g_np.load()) return;
-        memcpy(g_p[i].pin, g_p[i].src, g_p[i].n);
-        g_done[i].store(1);
-    }
-}
-
-static void worker(void) {
-    uint64_t seen = 0;
-    for (;;) {
-        const double start = now_us();
-        unsigned spins = 0;
-        while (g_gen.load() == seen) {
-            cpu_relax();
-            if ((++spins & 255) == 0 && now_us() - start > 300.0) {
-                std::unique_lock<std::mutex> lk(g_mu);
-                g_sleepers.fetch_add(1);
-                g_cv.wait(lk, [&] { return g_gen.load() != seen; });
-                g_sleepers.fetch_sub(1);
-                break;
-            }
-        }
-        seen = g_gen.load();
-        run_pieces();
-    }
-}
-
-static int threads(void) {
-    if (g_nth < 0) {
-        const char *e = getenv("DS4_QWEN4_COPY_THREADS");
-        int n = e && e[0] ? atoi(e) : 4;
-        if (n < 1) n = 1;
-        if (n > 16) n = 16;
-        int started = 1;
-        for (int k = 1; k < n; k++) {
-            try { std::thread(worker).detach(); started++; } catch (...) { break; }
-        }
-        g_nth = started;
-        fprintf(stderr, "ds4: Qwen CUDA streaming: %d copy threads for staged misses\n", g_nth);
-    }
-    return g_nth;
-}
-
-/* Publish the pieces already stored in g_p[0..np) and wake the helpers. */
-static void start(int np) {
-    for (int i = 0; i < np; i++) g_done[i].store(0);
-    g_np.store(np);
-    g_next.store(0);
-    g_gen.fetch_add(1);
-    if (g_sleepers.load() > 0) {
-        { std::lock_guard<std::mutex> lk(g_mu); }
-        g_cv.notify_all();
-    }
-}
-
-/* Wait for piece i, copying pending pieces meanwhile. */
-static void wait_piece(int i) {
-    while (!g_done[i].load()) {
-        const int k = g_next.fetch_add(1);
-        if (k < g_np.load()) {
-            memcpy(g_p[k].pin, g_p[k].src, g_p[k].n);
-            g_done[k].store(1);
-        } else {
-            cpu_relax();
-        }
-    }
-}
-
-/* Close the job: every piece done, stragglers locked out. */
-static void finish(int np) {
-    for (int i = 0; i < np; i++) wait_piece(i);
-    g_next.store(INT_MAX / 2);
-}
-} // namespace pool
-
 /* The routed expert tensors of each layer (gate, up, down) are page-locked
  * in place with cudaHostRegister on first use, so a miss is one DMA straight
  * from the model mapping, with no host copy.  Only whole pages inside each
  * tensor are registered; an expert touching an unregistered edge, or a layer
- * whose registration failed, uses the staged copy.  DS4_QWEN4_REGISTER=0
- * disables it. */
+ * whose registration failed, uses the staged copy. */
 struct LReg { const char *b[3]; const char *e[3]; bool tried; const char *d[3]; };   /* d: device address */
 static std::vector<LReg> g_reg;
-static int g_reg_on = -1;
 static uint32_t g_cur_layer = 0;
-static double g_reg_us = 0;
-static uint64_t g_reg_bytes = 0, g_dma = 0;
-static uint32_t g_reg_fail = 0;
 
 static void ensure_reg(uint32_t layer, const char *const base[3], const uint64_t len[3]) {
-    if (g_reg_on < 0) {
-        const char *e = getenv("DS4_QWEN4_REGISTER");
-        g_reg_on = (e && !strcmp(e, "0")) ? 0 : 1;
-        fprintf(stderr, "ds4: Qwen CUDA streaming: direct DMA from the page-locked model %s\n",
-                g_reg_on ? "enabled" : "disabled");
-    }
     if (layer >= g_reg.size()) g_reg.resize(layer + 1, LReg{ { NULL, NULL, NULL }, { NULL, NULL, NULL }, false, { NULL, NULL, NULL } });
     LReg &r = g_reg[layer];
     if (r.tried) return;
     r.tried = true;
-    if (!g_reg_on) return;
     long ps = sysconf(_SC_PAGESIZE);
     const uintptr_t pg = ps > 0 ? (uintptr_t)ps : 4096;
-    const double t0 = now_us();
     for (int m = 0; m < 3; m++) {
         const uintptr_t a = ((uintptr_t)base[m] + pg - 1) & ~(pg - 1);
         const uintptr_t z = ((uintptr_t)base[m] + len[m]) & ~(pg - 1);
         if (z <= a) continue;
         if (cudaHostRegister((void *)a, (size_t)(z - a), cudaHostRegisterReadOnly | cudaHostRegisterMapped) == cudaSuccess) {
             r.b[m] = (const char *)a; r.e[m] = (const char *)z;
-            g_reg_bytes += z - a;
             /* Device address of the same pages, for zero-copy reads. */
             void *dp = NULL;
             if (cudaHostGetDevicePointer(&dp, (void *)a, 0) == cudaSuccess) r.d[m] = (const char *)dp;
             else (void)cudaGetLastError();
         } else {
             (void)cudaGetLastError();
-            g_reg_fail++;
         }
     }
-    g_reg_us += now_us() - t0;
 }
 
 static inline bool covered(int m, const char *p, uint64_t n) {
@@ -2920,7 +2775,6 @@ static bool load(char *dg, char *du, char *dd, const char *sg, const char *su, c
         if (cudaMemcpyAsync(dg, sg, g_gb, cudaMemcpyHostToDevice, s) != cudaSuccess ||
             cudaMemcpyAsync(du, su, g_gb, cudaMemcpyHostToDevice, s) != cudaSuccess ||
             cudaMemcpyAsync(dd, sd, g_db, cudaMemcpyHostToDevice, s) != cudaSuccess) { (void)cudaGetLastError(); return false; }
-        g_dma++;
         return true;
     }
     if (g_ring_ok) {
@@ -2928,32 +2782,6 @@ static bool load(char *dg, char *du, char *dd, const char *sg, const char *su, c
         g_ring = (g_ring + 1) % RING;
         if (g_ev_used[r] && cudaEventSynchronize(g_ev[r]) != cudaSuccess) { (void)cudaGetLastError(); return false; }
         char *p = g_pin[r];
-        if (pool::threads() > 1) {
-            const char *src[3] = { sg, su, sd };
-            char *dst[3] = { dg, du, dd };
-            const uint64_t len[3] = { g_gb, g_gb, g_db };
-            const uint64_t poff[3] = { 0, g_gb, 2 * g_gb };
-            uint64_t piece = pool::PIECE;
-            while ((g_sb + piece - 1) / piece + 3 > pool::MAXP) piece *= 2;
-            int np = 0;
-            for (int m = 0; m < 3; m++) {
-                for (uint64_t off = 0; off < len[m]; off += piece) {
-                    const uint64_t n = len[m] - off < piece ? len[m] - off : piece;
-                    pool::g_p[np++] = { p + poff[m] + off, src[m] + off, dst[m] + off, n };
-                }
-            }
-            pool::start(np);
-            bool good = true;
-            for (int i = 0; i < np; i++) {
-                pool::wait_piece(i);
-                if (good && cudaMemcpyAsync(pool::g_p[i].dst, pool::g_p[i].pin, pool::g_p[i].n,
-                                            cudaMemcpyHostToDevice, s) != cudaSuccess) good = false;
-            }
-            pool::finish(np);
-            if (!good || cudaEventRecord(g_ev[r], s) != cudaSuccess) { (void)cudaGetLastError(); return false; }
-            g_ev_used[r] = true;
-            return true;
-        }
         memcpy(p, sg, g_gb);
         memcpy(p + g_gb, su, g_gb);
         memcpy(p + 2 * g_gb, sd, g_db);
@@ -2970,8 +2798,7 @@ static bool load(char *dg, char *du, char *dd, const char *sg, const char *su, c
     return true;
 }
 
-/* Slot of `key`, loading it on a miss.  With `protect`, slots used since
- * `call_start` (this call) are never evicted.  UINT32_MAX: no slot. */
+/* Slot holding `key`, or -1. */
 static inline int64_t find_slot(int64_t key) {
     if (key >= 0 && key < TBL) return g_flat.empty() ? -1 : g_flat[key];
     auto it = g_map.find(key);
@@ -2992,19 +2819,21 @@ static inline void set_slot(int64_t key, int32_t v) {
     }
 }
 
+/* Slot of `key`, loading it on a miss.  With `protect`, slots used since
+ * `call_start` (this call) are never evicted.  UINT32_MAX: no slot. */
 static uint32_t slot_for(int64_t key, const char *sg, const char *su, const char *sd,
                          cudaStream_t s, uint64_t call_start, bool protect, bool *ok) {
-    if (g_lfu) touch_freq(key);
+    touch_freq(key);
     {
         const int64_t f = find_slot(key);
         if (f >= 0) {
-            g_tick[f] = ++g_clock; g_hits++;
+            g_tick[f] = ++g_clock;
             return (uint32_t)f;
         }
     }
     if (!g_n) return UINT32_MAX;
     uint32_t v = UINT32_MAX;
-    if (g_lfu && protect && g_n > 4u * SAMPLE) {
+    if (protect && g_n > 4u * SAMPLE) {
         /* Approximate LFU: best of SAMPLE random unprotected slots
          * (empty slots first); a full scan only if the sample finds none. */
         uint32_t bf = UINT32_MAX;
@@ -3019,9 +2848,7 @@ static uint32_t slot_for(int64_t key, const char *sg, const char *su, const char
             if (f < bf || (f == bf && g_tick[i] < bt)) { bf = f; bt = g_tick[i]; v = i; }
         }
     }
-    if (v != UINT32_MAX) {
-        /* found by sampling */
-    } else if (g_lfu) {
+    if (v == UINT32_MAX) {
         /* Lowest frequency first, then least recently used.  Empty slots win. */
         uint32_t bf = UINT32_MAX;
         uint64_t bt = UINT64_MAX;
@@ -3032,32 +2859,16 @@ static uint32_t slot_for(int64_t key, const char *sg, const char *su, const char
             const uint32_t f = (uint64_t)k < g_freq.size() ? g_freq[k] : 0;
             if (f < bf || (f == bf && g_tick[i] < bt)) { bf = f; bt = g_tick[i]; v = i; }
         }
-    } else {
-        uint64_t best = UINT64_MAX;
-        for (uint32_t i = 0; i < g_n; i++) {
-            if ((protect && g_tick[i] >= call_start) || zc_pinned(i)) continue;
-            if (g_tick[i] < best) { best = g_tick[i]; v = i; if (!best) break; }
-        }
     }
     if (v == UINT32_MAX) return UINT32_MAX;
     if (g_key[v] >= 0) set_slot(g_key[v], -1);
     g_key[v] = -1;
-    const double t0 = g_stats ? now_us() : 0;
-    const bool loaded = load(g_ag + (uint64_t)v * g_gb, g_au + (uint64_t)v * g_gb, g_ad + (uint64_t)v * g_db, sg, su, sd, s);
-    if (g_stats) g_t_load += now_us() - t0;
-    if (!loaded) {
+    if (!load(g_ag + (uint64_t)v * g_gb, g_au + (uint64_t)v * g_gb, g_ad + (uint64_t)v * g_db, sg, su, sd, s)) {
         *ok = false;
         return UINT32_MAX;
     }
-    g_key[v] = key; g_tick[v] = ++g_clock; set_slot(key, (int32_t)v); g_misses++;
+    g_key[v] = key; g_tick[v] = ++g_clock; set_slot(key, (int32_t)v);
     return v;
-}
-__global__ void publish_sel(const int *selected, int n, Pub *pub, uint32_t seq) {
-    const int i = threadIdx.x;
-    if (i < n) pub->ids[i] = selected[i];
-    __threadfence_system();
-    __syncthreads();
-    if (i == 0) pub->seq = seq;
 }
 
 /* Victim for a promotion: same policy as slot_for, never a slot used since `thr`. */
@@ -3152,8 +2963,6 @@ static bool zc_init(void) {
     if (g_zc >= 0) return g_zc == 1;
     const char *e = getenv("DS4_QWEN4_ZC");
     g_zc = (e && e[0] == '0') ? 0 : 1;   /* DS4_QWEN4_ZC=0 disables */
-    const char *p = getenv("DS4_QWEN4_ZC_PROMOTE");
-    if (p && p[0]) g_zpromote = atoi(p);
     if (g_zc) {
         bool ok = cudaMalloc((void **)&g_dtab, (size_t)TBL * sizeof(ZEnt)) == cudaSuccess &&
                   cudaMalloc((void **)&g_dcnt, (size_t)TBL * sizeof(uint32_t)) == cudaSuccess &&
@@ -3172,19 +2981,17 @@ static bool zc_init(void) {
         if (!ok) { (void)cudaGetLastError(); g_zc = 0; }
         g_prevcnt.assign(TBL, 0);
     }
-    fprintf(stderr, "ds4: Qwen CUDA streaming: zero-copy decode %s (promote up to %d experts per token)\n",
-            g_zc ? "on" : "off", g_zpromote);
     return g_zc == 1;
 }
 
-/* Fill the table for one layer: slot address if resident, else the mapped model. */
-static bool zc_layer(uint32_t layer, uint64_t NE, cudaStream_t st) {
+/* Can layer use zero-copy?  Marks it; zc_layer_fill writes its table entries
+ * (slot address if resident, else the mapped model). */
+static bool zc_layer(uint32_t layer) {
     if (layer < g_zlayer.size() && g_zlayer[layer]) return true;
     if (layer >= g_reg.size()) return false;
     const LReg &r = g_reg[layer];
     if (!r.d[0] || !r.d[1] || !r.d[2] || (uint64_t)(layer + 1) * 512 > TBL) return false;
     if (g_zlayer.size() <= layer) { g_zlayer.resize(layer + 1, 0); g_zhost.resize(layer + 1); }
-    (void)NE;
     g_zlayer[layer] = 1;
     return true;
 }
@@ -3230,11 +3037,10 @@ static bool zc_maintain(cudaStream_t s) {
             g_prevcnt[k] = g_hcnt[k];
             for (uint32_t j = 0; j < d; j++) touch_freq((int64_t)k);
             const int64_t v = find_slot((int64_t)k);
-            if (v >= 0) { g_tick[v] = ++g_clock; g_zhit += d; }
-            else { g_zmiss += d; cand.push_back((int64_t)k); }
+            if (v >= 0) g_tick[v] = ++g_clock;
+            else cand.push_back((int64_t)k);
         }
-        g_ztokens++;
-        if (!cand.empty() && g_zpromote > 0 && (!g_zd_pending || cudaEventQuery(g_zd_ev) == cudaSuccess)) {
+        if (!cand.empty() && (!g_zd_pending || cudaEventQuery(g_zd_ev) == cudaSuccess)) {
             g_zd_pending = false;
             std::sort(cand.begin(), cand.end(), [](int64_t a, int64_t b) {
                 const uint32_t fa = (uint64_t)a < g_freq.size() ? g_freq[a] : 0, fb = (uint64_t)b < g_freq.size() ? g_freq[b] : 0;
@@ -3245,7 +3051,7 @@ static bool zc_maintain(cudaStream_t s) {
             static std::vector<Cp> cps;
             cps.clear();
             g_zc_side = true;
-            for (size_t i = 0; i < cand.size() && (int)cps.size() < g_zpromote; i++) {
+            for (size_t i = 0; i < cand.size() && (int)cps.size() < ZPROMOTE; i++) {
                 const int64_t key = cand[i];
                 const uint32_t fk = (uint64_t)key < g_freq.size() ? g_freq[key] : 0;
                 const uint32_t v = sampled_victim(thr);
@@ -3285,7 +3091,6 @@ static bool zc_maintain(cudaStream_t s) {
                 if (!zc_flush(g_upd_p, g_ps) || cudaEventRecord(g_zd_ev, g_ps) != cudaSuccess) { (void)cudaGetLastError(); return false; }
                 (void)cudaStreamQuery(g_ps);
                 g_zd_pending = true;
-                g_zprom += cps.size();
             }
         }
     }
@@ -3298,22 +3103,6 @@ static bool zc_maintain(cudaStream_t s) {
     return true;
 }
 
-static bool pub_init(void) {
-    if (g_pub_ok >= 0) return g_pub_ok == 1;
-    g_pub_ok = 0;
-    const char *e = getenv("DS4_QWEN4_POLL");
-    if (e && e[0] == '0') { fprintf(stderr, "ds4: Qwen CUDA streaming: selection polling disabled\n"); return false; }
-    if (cudaHostAlloc((void **)&g_pub, sizeof(Pub), cudaHostAllocMapped) != cudaSuccess ||
-        cudaHostGetDevicePointer((void **)&g_dpub, g_pub, 0) != cudaSuccess) {
-        (void)cudaGetLastError();
-        fprintf(stderr, "ds4: Qwen CUDA streaming: no mapped memory, using stream synchronization\n");
-        return false;
-    }
-    memset((void *)g_pub, 0, sizeof(Pub));
-    g_pub_ok = 1;
-    fprintf(stderr, "ds4: Qwen CUDA streaming: the host path reads the router selection by polling mapped memory\n");
-    return true;
-}
 } // namespace qwen4_stream_cuda
 
 namespace qwen4_cuda {
@@ -3436,12 +3225,6 @@ extern "C" int ds4_gpu_qwen4_moe_stream_tensor(
     if (table->gate_offset > msize || gb * NE > msize - table->gate_offset ||
         table->up_offset > msize || gb * NE > msize - table->up_offset ||
         table->down_offset > msize || db * NE > msize - table->down_offset) return 0;
-    if (qs::g_stats < 0) qs::g_stats = getenv("DS4_QWEN4_STREAM_STATS") ? 1 : 0;
-    if (qs::g_lfu < 0) {
-        const char *p = getenv("DS4_QWEN4_CACHE_POLICY");
-        qs::g_lfu = (p && !strcmp(p, "lru")) ? 0 : 1;
-    }
-    const double t_enter = qs::g_stats ? qs::now_us() : 0;
 
     cudaStream_t s = cuda_decode_stream();
     if (!qs::g_init || qs::g_gb != gb || qs::g_db != db) {
@@ -3449,7 +3232,15 @@ extern "C" int ds4_gpu_qwen4_moe_stream_tensor(
         if (!cuda_ok(cudaStreamSynchronize(s), "Qwen stream init sync")) return 0;
         if (qs::g_init) qs::release_all();
         qs::init(gb, db);
-        fprintf(stderr, "ds4: Qwen CUDA streaming: cache policy %s\n", qs::g_lfu ? "frequency + LRU (sampled)" : "LRU");
+    }
+    /* Shared expert weights, resident like the other non-routed tensors
+     * (only decode passes them). */
+    const char *sg = NULL, *su = NULL, *sw = NULL;
+    if (shared) {
+        sg = weight(table->model_map, msize, shared_gate_offset, row_bytes(shared_type, K) * M);
+        su = weight(table->model_map, msize, shared_up_offset, row_bytes(shared_type, K) * M);
+        sw = weight(table->model_map, msize, shared_down_offset, row_bytes(shared_down_type, M) * K);
+        if (!sg || !su || !sw) return 0;
     }
     const uint64_t n_ids = (uint64_t)T * NS;
     if (T == 1 && !mm && n_ids <= qs::MAXIDS && qs::g_n > 0 && qs::zc_init()) {
@@ -3458,26 +3249,15 @@ extern "C" int ds4_gpu_qwen4_moe_stream_tensor(
         const uint64_t zlen[3] = { gb * NE, gb * NE, db * NE };
         qs::ensure_reg(table->layer, zbase, zlen);
         const bool fresh = !(table->layer < qs::g_zlayer.size() && qs::g_zlayer[table->layer]);
-        if (qs::zc_layer(table->layer, NE, s) && (!fresh || qs::zc_layer_fill(table->layer, zbase, NE, s))) {
-            /* New token: maintenance for the previous one, off the critical path. */
-            if (qs::g_zlate < 0) {
-                const char *zl = getenv("DS4_QWEN4_ZC_LATE");
-                qs::g_zlate = (zl && zl[0] == '0') ? 0 : 1;
-                fprintf(stderr, "ds4: Qwen CUDA streaming: zero-copy maintenance after the last layer %s\n", qs::g_zlate ? "on" : "off");
-            }
+        if (qs::zc_layer(table->layer) && (!fresh || qs::zc_layer_fill(table->layer, zbase, NE, s))) {
+            /* First token: maintenance at the start of the next one, until the
+             * last layer is known; from then on right after it is queued. */
             if (table->layer <= qs::g_last_layer) {
                 const bool was = qs::g_zlate_on;
-                if (!was && qs::g_zlate && qs::g_last_layer != UINT32_MAX) { qs::g_zmaxl = qs::g_last_layer; qs::g_zlate_on = true; }
+                if (!was && qs::g_last_layer != UINT32_MAX) { qs::g_zmaxl = qs::g_last_layer; qs::g_zlate_on = true; }
                 if (!was && !qs::zc_maintain(s)) return 0;
             }
             qs::g_last_layer = table->layer;
-            const char *sg = NULL, *su = NULL, *sw = NULL;
-            if (shared) {
-                sg = weight(table->model_map, msize, shared_gate_offset, row_bytes(shared_type, K) * M);
-                su = weight(table->model_map, msize, shared_up_offset, row_bytes(shared_type, K) * M);
-                sw = weight(table->model_map, msize, shared_down_offset, row_bytes(shared_down_type, M) * K);
-                if (!sg || !su || !sw) return 0;
-            }
             qs::zc_resolve<<<1, qs::MAXIDS, 0, s>>>((const int *)selected->ptr, (int)n_ids, (int)(table->layer * 512),
                                                     qs::g_dtab, qs::g_dcnt, qs::g_dA, qs::g_dB);
             if (!launched()) return 0;
@@ -3488,17 +3268,6 @@ extern "C" int ds4_gpu_qwen4_moe_stream_tensor(
             /* Last layer queued: counters -> frequencies -> promotions now, while
              * the GPU still has this layer and the output head to run. */
             if (zret && qs::g_zlate_on && table->layer == qs::g_zmaxl && !qs::zc_maintain(s)) return 0;
-            qs::g_zcalls++;
-            qs::g_calls++;
-            if (qs::g_stats) qs::g_t_total += qs::now_us() - t_enter;
-            if (qs::g_stats && qs::g_zcalls % 4000 == 0) {
-                const uint64_t zt = qs::g_zhit + qs::g_zmiss;
-                fprintf(stderr, "\nds4: Qwen CUDA streaming (zero-copy): %u experts in VRAM, hit %.1f%% (%llu hit, %llu read over PCIe)"
-                                " | host per layer %.1f us | promoted %llu over %llu tokens\n",
-                        qs::g_n, zt ? 100.0 * qs::g_zhit / zt : 0.0, (unsigned long long)qs::g_zhit,
-                        (unsigned long long)qs::g_zmiss, qs::g_t_total / (double)qs::g_calls,
-                        (unsigned long long)qs::g_zprom, (unsigned long long)qs::g_ztokens);
-            }
             return zret;
         }
     }
@@ -3511,50 +3280,15 @@ extern "C" int ds4_gpu_qwen4_moe_stream_tensor(
                         qs::grow_pinned(&qs::g_hsel2, &qs::g_hsel2_n, n_ids);
     std::vector<int> ids_v;
     int *ids;
-    if (pin_ok && n_ids <= qs::MAXIDS && qs::pub_init()) {
-        /* Everything queued before (router included) has run once the
-         * kernel raised seq, so this is the same point a stream sync gives. */
-        const uint32_t seq = ++qs::g_pub_seq;
-        qs::publish_sel<<<1, qs::MAXIDS, 0, s>>>((const int *)selected->ptr, (int)n_ids, qs::g_dpub, seq);
-        if (!launched()) return 0;
-        const double t0 = qs::g_stats ? qs::now_us() : 0;
-        double flush_at = 0;
-        unsigned spins = 0;
-        while (qs::g_pub->seq != seq) {
-            qs::pool::cpu_relax();
-            if ((++spins & 1023) == 0) {
-                /* Make sure the launch was submitted, then fall back to a sync. */
-                const double now = qs::now_us();
-                if (!flush_at) flush_at = now;
-                if (now - flush_at > 20000.0) {
-                    qs::g_flushes++;
-                    if (!cuda_ok(cudaStreamSynchronize(s), "Qwen stream router sync")) return 0;
-                    break;
-                }
-                (void)cudaStreamQuery(s);
-            }
-        }
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        if (qs::g_stats) qs::g_t_sync += qs::now_us() - t0;
-        if (qs::g_pub->seq != seq) {
-            fprintf(stderr, "ds4: Qwen CUDA streaming: selection publish lost\n");
-            return 0;
-        }
-        ids = qs::g_hsel;
-        for (uint64_t i = 0; i < n_ids; i++) ids[i] = qs::g_pub->ids[i];
-    } else if (pin_ok) {
+    if (pin_ok) {
         ids = qs::g_hsel;
         if (!cuda_ok(cudaMemcpyAsync(ids, selected->ptr, n_ids * sizeof(int), cudaMemcpyDeviceToHost, s),
                      "Qwen stream read selection")) return 0;
-        const double t0 = qs::g_stats ? qs::now_us() : 0;
         if (!cuda_ok(cudaStreamSynchronize(s), "Qwen stream router sync")) return 0;
-        if (qs::g_stats) qs::g_t_sync += qs::now_us() - t0;
     } else {
         ids_v.resize(n_ids);
         ids = ids_v.data();
-        const double t0 = qs::g_stats ? qs::now_us() : 0;
         if (!cuda_ok(cudaStreamSynchronize(s), "Qwen stream router sync")) return 0;
-        if (qs::g_stats) qs::g_t_sync += qs::now_us() - t0;
         if (!cuda_ok(cudaMemcpy(ids, selected->ptr, n_ids * sizeof(int), cudaMemcpyDeviceToHost),
                      "Qwen stream read selection")) return 0;
     }
@@ -3606,13 +3340,6 @@ extern "C" int ds4_gpu_qwen4_moe_stream_tensor(
             if (!qs::grow_buf((void **)&qs::g_dsel, &qs::g_dsel_n, n_ids * sizeof(int)) ||
                 !cuda_ok(cudaMemcpyAsync(qs::g_dsel, sel2, n_ids * sizeof(int), cudaMemcpyHostToDevice, s),
                          "Qwen stream remapped selection")) return 0;
-            const char *sg = NULL, *su = NULL, *sw = NULL;
-            if (shared) {
-                sg = weight(table->model_map, msize, shared_gate_offset, row_bytes(shared_type, K) * M);
-                su = weight(table->model_map, msize, shared_up_offset, row_bytes(shared_type, K) * M);
-                sw = weight(table->model_map, msize, shared_down_offset, row_bytes(shared_down_type, M) * K);
-                if (!sg || !su || !sw) return 0;
-            }
             ret = moe_mv_dispatch((float *)mid->ptr, (const float *)x->ptr, qs::g_dsel, qs::g_ag, qs::g_au,
                                   sg, su, gate_type, shared ? shared_type : UINT_MAX, qs::g_n, T, NS, K, M, false) &&
                   moe_mv_dispatch((float *)part->ptr, (const float *)mid->ptr, qs::g_dsel, qs::g_ad, NULL,
@@ -3650,7 +3377,6 @@ extern "C" int ds4_gpu_qwen4_moe_stream_tensor(
                 if (err == cudaSuccess) err = cudaMemcpyAsync(qs::g_cu + k * gb, qs::g_au + (uint64_t)v * gb, gb, cudaMemcpyDeviceToDevice, s);
                 if (err == cudaSuccess) err = cudaMemcpyAsync(qs::g_cd + k * db, qs::g_ad + (uint64_t)v * db, db, cudaMemcpyDeviceToDevice, s);
             } else {
-                qs::g_direct++;
                 err = qs::load(qs::g_cg + k * gb, qs::g_cu + k * gb, qs::g_cd + k * db, src_g, src_u, src_d, s)
                       ? cudaSuccess : cudaErrorUnknown;
             }
@@ -3671,13 +3397,6 @@ extern "C" int ds4_gpu_qwen4_moe_stream_tensor(
                   matrix_dispatch((float *)part->ptr, (const float *)mid->ptr, qs::g_cd, NULL,
                                   qs::g_dlists, qs::g_dcounts, down_type, U, T, NS, NS, M, K, list_cap, true);
         } else {
-            const char *sg = NULL, *su = NULL, *sw = NULL;
-            if (shared) {
-                sg = weight(table->model_map, msize, shared_gate_offset, row_bytes(shared_type, K) * M);
-                su = weight(table->model_map, msize, shared_up_offset, row_bytes(shared_type, K) * M);
-                sw = weight(table->model_map, msize, shared_down_offset, row_bytes(shared_down_type, M) * K);
-                if (!sg || !su || !sw) return 0;
-            }
             ret = moe_mv_dispatch((float *)mid->ptr, (const float *)x->ptr, qs::g_dsel, qs::g_cg, qs::g_cu,
                                   sg, su, gate_type, shared ? shared_type : UINT_MAX, U, T, NS, K, M, false) &&
                   moe_mv_dispatch((float *)part->ptr, (const float *)mid->ptr, qs::g_dsel, qs::g_cd, NULL,
@@ -3686,21 +3405,6 @@ extern "C" int ds4_gpu_qwen4_moe_stream_tensor(
     }
 done:
     if (qs::g_zc == 1 && !qs::g_upd_s.empty() && !qs::zc_flush(qs::g_upd_s, s)) return 0;
-    qs::g_calls++;
-    if (qs::g_stats) qs::g_t_total += qs::now_us() - t_enter;
-    if (qs::g_stats && qs::g_calls % 4000 == 0) {
-        const uint64_t tot = qs::g_hits + qs::g_misses;
-        const double c = (double)qs::g_calls;
-        fprintf(stderr, "\nds4: Qwen CUDA stream: %u experts in VRAM, hit %.1f%% (%llu hit, %llu miss, %llu direct)"
-                        " | per layer: total %.0f us, GPU wait %.0f us, miss copy %.0f us"
-                        " | DMA %llu, locked %.2f GiB in %.1f s, %u failed, %llu poll fallbacks\n",
-                qs::g_n, tot ? 100.0 * qs::g_hits / tot : 0.0,
-                (unsigned long long)qs::g_hits, (unsigned long long)qs::g_misses,
-                (unsigned long long)qs::g_direct,
-                qs::g_t_total / c, qs::g_t_sync / c, qs::g_t_load / c,
-                (unsigned long long)qs::g_dma, (double)qs::g_reg_bytes / 1073741824.0,
-                qs::g_reg_us / 1e6, qs::g_reg_fail, (unsigned long long)qs::g_flushes);
-    }
     return ret;
 }
 #endif /* !DS4_ROCM_BUILD */
