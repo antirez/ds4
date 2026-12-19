@@ -20,6 +20,10 @@ The file shape depends on the model:
 - Qwen3.8 Flash Next: `48 x 2560`. FFN steering is applied to each
   hyper-connection branch of the residual; dumps average those branches
   at the last prompt token.
+- Mistral 5 Nano: `44 x 3072`. FFN steering projects each wide-residual
+  stream separately, at the end of each trunk block. Capture uses the mean
+  of those streams at the final prompt token. The separate MTP predictor is
+  not included.
 
 GLM 5.2 steering is not implemented.
 
@@ -34,6 +38,31 @@ GLM 5.2 steering is not implemented.
 The FFN output is usually the best first target because it is late enough in
 each layer to represent behavior, style, and topic signals. Attention steering
 is available for experiments, but it can be more fragile.
+
+## Mistral 5 Nano on Metal
+
+Use the `mistral-5-nano` profile with short paired prompts that fit in one
+prefill batch. Use the same Nano checkpoint for capture and inference:
+
+```sh
+python3 dir-steering/tools/build_direction.py --profile mistral-5-nano \
+    --model nano.gguf --good-file concise.txt --bad-file detailed.txt \
+    --out dir-steering/out/nano-style.json
+./ds4 -m nano.gguf --nothink --temp 0 \
+    --dir-steering-file dir-steering/out/nano-style.f32 --dir-steering-ffn -0.05 \
+    -p "Why are assertions useful?"
+```
+
+Nano support is limited to one-shot Metal CLI runs without SSD streaming,
+drafting, or live scale changes. Attention steering, the interactive agent,
+and the server are not supported for Nano. The GGUF is not modified.
+Use a small scale first; large activation edits can degrade generation.
+
+To verify zero-scale parity and that a nonzero vector changes logits:
+
+```sh
+python3 tests/test_mistral5_steering.py nano.gguf dir-steering/out/nano-style.f32
+```
 
 ## DeepSeek V4.1 Flash
 
