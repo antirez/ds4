@@ -3978,6 +3978,16 @@ int ds4_gpu_m5_expert_mm_tensor(
         const void *map, uint64_t size, uint64_t offset, uint32_t type,
         uint32_t n_weights, uint32_t ne, uint32_t tokens, uint32_t top_k,
         uint32_t cols, uint32_t rows, bool up, float clamp);
+#ifdef __APPLE__
+ds4_gpu_tensor *ds4_gpu_m5_up_order(
+        const void *model_map, uint64_t model_size, uint64_t down_offset,
+        uint32_t n_experts, uint32_t latent_dim, uint32_t ff_exp);
+int ds4_gpu_m5_moe_up_ordered_tensor(
+        ds4_gpu_tensor *h_out, const ds4_gpu_tensor *latent, const ds4_gpu_tensor *top_idx,
+        const void *model_map, uint64_t model_size, uint64_t w_up_offset, uint32_t weight_type,
+        uint32_t n_tokens, uint32_t n_experts, uint32_t top_k,
+        uint32_t latent_dim, uint32_t ff_exp, float clamp_scale, const ds4_gpu_tensor *order);
+#endif
 int ds4_gpu_m5_moe_experts_up_sqrelu_tensor(
         ds4_gpu_tensor *h_out, const ds4_gpu_tensor *latent, const ds4_gpu_tensor *top_idx,
         const void *model_map, uint64_t model_size, uint64_t w_up_offset, uint32_t weight_type,

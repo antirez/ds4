@@ -490,6 +490,51 @@ static void test_glm_mtp_boundary(void) {
 }
 
 #ifdef __APPLE__
+static void test_m5_sparse_up(void) {
+    enum { LD = 32, FE = 2048, K = 2, T = 2, BYTES = K * LD * FE / 32 * 17 };
+    uint8_t *model = mmap(NULL, 2 * BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(model != MAP_FAILED);
+    for (size_t i = 0; i < BYTES; i += 17) {
+        model[i] = model[BYTES + i] = 122;
+        memset(model + i + 1, 0x12, 16);
+        memset(model + BYTES + i + 1, 0x88, 16);
+    }
+    /* Expert zero has three live channels, all in the last down row. Expert one is all signed zeros. */
+    uint8_t *last = model + BYTES + (LD - 1) * (FE / 32) * 17;
+    last[1] = 0x81;
+    last[32 * 17 + 1] = 0x28;
+    last[FE / 32 * 17 - 1] = 0x38;
+    assert(ds4_gpu_init() && ds4_gpu_set_model_map(model, 2 * BYTES));
+    assert(!ds4_gpu_m5_up_order(model, 2 * BYTES, 0, K, LD, FE));
+    ds4_gpu_tensor *order = ds4_gpu_m5_up_order(model, 2 * BYTES, BYTES, K, LD, FE);
+    ds4_gpu_tensor *ids = ds4_gpu_tensor_alloc(T * K * sizeof(int32_t));
+    ds4_gpu_tensor *x = m5_alloc_f32(T * LD);
+    ds4_gpu_tensor *ref = m5_alloc_f32(T * K * FE);
+    ds4_gpu_tensor *out = m5_alloc_f32(T * K * FE);
+    assert(order && ids && x && ref && out);
+    assert(ds4_gpu_tensor_write(ids, 0, (int32_t[]){0, 1, 1, 0}, T * K * sizeof(int32_t)));
+    assert(ds4_gpu_tensor_fill_f32(x, 1, T * LD));
+    assert(ds4_gpu_tensor_fill_f32(out, -1, T * K * FE));
+    assert(ds4_gpu_m5_moe_experts_up_sqrelu_tensor(ref, x, ids, model, 2 * BYTES, 0,
+                                                   DS4_TENSOR_MXFP4, T, K, K, LD, FE, 16));
+    assert(ds4_gpu_m5_moe_up_ordered_tensor(out, x, ids, model, 2 * BYTES, 0,
+                                           DS4_TENSOR_MXFP4, T, K, K, LD, FE, 16, order));
+    assert(ds4_gpu_synchronize());
+    const float *got = ds4_gpu_tensor_contents(out), *want = ds4_gpu_tensor_contents(ref);
+    for (int i = 0; i < T * K * FE; i++) {
+        int c = i % FE;
+        bool live = (i / FE == 0 || i / FE == 3) && (c == 0 || c == 1040 || c == FE - 1);
+        assert(want[i] > 0 && got[i] == (live ? want[i] : 0));
+    }
+    ds4_gpu_tensor_free(out);
+    ds4_gpu_tensor_free(ref);
+    ds4_gpu_tensor_free(x);
+    ds4_gpu_tensor_free(ids);
+    ds4_gpu_tensor_free(order);
+    ds4_gpu_cleanup();
+    munmap(model, 2 * BYTES);
+}
+
 static void test_glm_mixed_ssd_prefill(void) {
     const char *flag = "DS4_METAL_DISABLE_GLM_MIXED_PREFILL";
     const char *previous = getenv(flag);
@@ -889,6 +934,7 @@ int main(void) {
     test_glm_attention_budget();
     test_glm_mtp_boundary();
 #ifdef __APPLE__
+    test_m5_sparse_up();
     test_glm_mixed_ssd_prefill();
 #endif
     test_glm_spec_rollback();
