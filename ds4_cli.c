@@ -2414,6 +2414,8 @@ static cli_config parse_options(int argc, char **argv) {
         exit(2);
     }
 
+    c.engine.mistral5_cli_steering = c.gen.prompt && !c.gen.steering_fade &&
+        !c.gen.decode_consistency_tokens && !c.gen.perplexity_file_path;
     return c;
 }
 
