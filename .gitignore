@@ -106,6 +106,7 @@
 /tests/test_cuda_ssd_batch
 /tests/test_cuda_ssd_repack
 /tests/test_deepseek41_gguf
+/tests/test_deepseek41_tokens
 /tests/test_qwen4_ngrams
 /tests/test_qwen4_ngram_state
 /tests/test_qwen4_mtp_prefill
