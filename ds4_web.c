@@ -1291,11 +1291,21 @@ static const char *web_extract_search_js =
 "const bad=h=>(/(^|\\.)google\\./.test(h)||/(^|\\.)gstatic\\./.test(h)||/(^|\\.)googleusercontent\\./.test(h));"
 "const lines=['# Google search results','',`URL: ${location.href}`,'','## Visible links'];"
 "const seen=new Set();"
+"let redirects=false;"
 "for(const a of document.querySelectorAll('a[href]')){if(!visible(a))continue;let href=a.href||'';"
-"try{const u=new URL(href);if(u.pathname==='/url'&&u.searchParams.get('q'))href=u.searchParams.get('q');}catch{}"
-"let u;try{u=new URL(href);}catch{continue;}if(!/^https?:$/.test(u.protocol))continue;if(bad(u.hostname))continue;"
-"const text=esc(a.innerText||a.textContent);if(text.length<3)continue;if(seen.has(u.href))continue;seen.add(u.href);"
-"lines.push(`- [${text.slice(0,180)}](${u.href})`);if(seen.size>=20)break;}"
+"try{const u=new URL(href);if(u.pathname==='/url'){const t=u.searchParams.get('q')||u.searchParams.get('url');if(t)href=t;}}catch{}"
+"let u;try{u=new URL(href);}catch{continue;}if(!/^https?:$/.test(u.protocol))continue;"
+/* Organic results now link to an opaque /goto?url= token that only Google
+ * can resolve.  Keep those absolute links (visit_page follows the redirect)
+ * and add the displayed site so the model knows where each one leads. */
+"const h3=a.querySelector('h3');const redirect=bad(u.hostname)&&u.pathname==='/goto'&&!!h3;"
+"if(bad(u.hostname)&&!redirect)continue;"
+"const text=esc(h3?(h3.innerText||h3.textContent):(a.innerText||a.textContent));if(text.length<3)continue;if(seen.has(u.href))continue;seen.add(u.href);"
+"const cite=redirect?[...a.querySelectorAll('cite')].find(c=>/^https?:\\/\\/|\u203a/.test(clean(c.innerText||c.textContent))):null;"
+"const site=cite?esc(cite.innerText||cite.textContent).slice(0,120):'';"
+"if(redirect)redirects=true;"
+"lines.push(`- [${text.slice(0,180)}](${u.href})`+(site?` - ${site}`:''));if(seen.size>=20)break;}"
+"if(redirects)lines.push('','Links to google.com/goto redirect to the result page; open them with visit_page.');"
 "lines.push('','## Text snapshot',clean(document.body.innerText).slice(0,1200));"
 "return lines.join('\\n');"
 "})()";
