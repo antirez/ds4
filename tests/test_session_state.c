@@ -525,6 +525,23 @@ static void test_glm_mixed_ssd_prefill(void) {
 }
 #endif
 
+static void test_m5_lookup_draft(void) {
+    int ids[] = {9, 1,2,3,4,5,6,7,8, 12,
+                 0, 1,2,3,4,5,6,7,8, 13,
+                 9, 1,2,3,4,5,6,7};
+    ds4_tokens h = {.v = ids, .len = sizeof(ids) / sizeof(ids[0])};
+    assert(m5_lookup_draft(&h, 8) == 12);
+    ids[20] = 11;
+    assert(m5_lookup_draft(&h, 8) == 13);
+    ids[21] = 0;
+    assert(m5_lookup_draft(&h, 8) == -1);
+    h.len = 0;
+    assert(m5_lookup_draft(&h, 8) == -1);
+    int period[] = {1,2,1,2,1,2,1,2,1};
+    h = (ds4_tokens){.v = period, .len = 9};
+    assert(m5_lookup_draft(&h, 2) == 1);
+}
+
 static void test_glm_spec_rollback(void) {
     const ds4_shape saved_shape = g_ds4_shape;
     g_ds4_shape = DS4_SHAPE_GLM53;
@@ -891,6 +908,7 @@ int main(void) {
 #ifdef __APPLE__
     test_glm_mixed_ssd_prefill();
 #endif
+    test_m5_lookup_draft();
     test_glm_spec_rollback();
 #endif
 #if !defined(DS4_NO_GPU) && !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
