@@ -669,6 +669,149 @@ static inline uint m5_score_key(float x) {
     return bits ^ ((bits >> 31) ? ~0u : 0x80000000u);
 }
 
+// Nano decode: reuse each key across four heads and, for MTP, across
+// both queries. Keep the four-term dot and the head accumulation order.
+kernel void kernel_m5_dsa_scores_nano(
+        constant ds4_metal_args_m5_dsa_select &a,
+        device const float *qi, device const float *wi,
+        device const float *keys, device float *scores,
+        uint group [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint j = group * 8u + sg;
+    const uint width = a.pos0 + a.n_tokens;
+    if (j >= width) return;
+    float key[4];
+    FOR_UNROLL (uint i = 0; i < 4; i++) key[i] = keys[(uint64_t)j * 128 + i * 32 + lane];
+    for (uint t = 0; t < a.n_tokens; t++) {
+        if (j > a.pos0 + t) continue;
+        float score = 0.0f;
+        FOR_UNROLL (uint h = 0; h < 4; h++) {
+            const uint qh = t * 4 + h;
+            float dot = 0.0f;
+            FOR_UNROLL (uint i = 0; i < 4; i++) dot += qi[qh * 128 + i * 32 + lane] * key[i];
+            score += wi[qh] * max(0.0f, simd_sum(dot));
+        }
+        if (!lane) scores[(uint64_t)t * width + j] = score * rsqrt((float)(a.idx_heads * a.idx_head_dim));
+    }
+}
+
+// Split very long decode rows over independent blocks. Each radix pass
+// writes a private histogram. Its reduction advances the same threshold
+// as kernel_m5_dsa_select. The last reduction assigns disjoint output
+// runs in block order, keeping equal scores in ascending position order.
+struct m5_dsa_blocks {
+    uint tokens, pos, k, blocks, shift;
+};
+
+kernel void kernel_m5_dsa_hist(
+        constant m5_dsa_blocks &a, device const float *scores, device uint *work,
+        uint2 group [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    const uint t = group.y, n = a.pos + t + 1;
+    const uint span = (n + a.blocks - 1) / a.blocks;
+    const uint begin = group.x * span, end = min(begin + span, n);
+    device const float *row = scores + (uint64_t)t * (a.pos + a.tokens);
+    device uint *state = work + t * (2u + 257u * a.blocks);
+    device uint *dst = state + 2 + group.x * 257u;
+    const uint prefix = a.shift == 24 ? 0u : state[0];
+    const uint mask = a.shift == 24 ? 0u : (~0u << (a.shift + 8));
+    threadgroup atomic_uint bins[257];
+    atomic_store_explicit(&bins[tid], 0u, memory_order_relaxed);
+    if (tid == 0) atomic_store_explicit(&bins[256], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint above = 0;
+    for (uint j = begin + tid; j < end; j += 256) {
+        const uint key = m5_score_key(row[j]);
+        if (a.shift == 0 && (key & mask) > prefix) above++;
+        if ((key & mask) == prefix)
+            atomic_fetch_add_explicit(&bins[(key >> a.shift) & 255u], 1u, memory_order_relaxed);
+    }
+    if (a.shift == 0) {
+        const uint total = simd_sum(above);
+        if (!lane) atomic_fetch_add_explicit(&bins[256], total, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    dst[tid] = atomic_load_explicit(&bins[tid], memory_order_relaxed);
+    if (a.shift == 0 && tid == 0) dst[256] = atomic_load_explicit(&bins[256], memory_order_relaxed);
+}
+
+kernel void kernel_m5_dsa_cut(
+        constant m5_dsa_blocks &a, device uint *work,
+        uint t [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    device uint *state = work + t * (2u + 257u * a.blocks);
+    const uint prefix = a.shift == 24 ? 0u : state[0];
+    const uint left = a.shift == 24 ? a.k : state[1];
+    const uint bin = 255u - tid;
+    uint value = 0;
+    #pragma clang loop unroll_count(8)
+    for (uint b = 0; b < 32; b++) value += state[2 + 257*b + bin];
+    threadgroup uint sums[8], cut, need;
+    uint prior = simd_prefix_exclusive_sum(value);
+    if (lane == 31) sums[sg] = prior + value;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint g = 0; g < sg; g++) prior += sums[g];
+    if (prior < left && prior + value >= left) {
+        cut = prefix | (bin << a.shift);
+        need = left - prior;
+    }
+    // All reads of the old state and histograms must finish before reuse.
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    if (tid == 0) { state[0] = cut; state[1] = need; }
+    if (a.shift != 0) return;
+
+    // Each of the eight SIMD groups reduces four blocks. The last byte
+    // can be zero for many tied scores, so parallelize the tail as well.
+    threadgroup uint2 counts[32];
+    const uint last = cut & 255u;
+    for (uint block = sg; block < 32; block += 8) {
+        device const uint *h = state + 2 + 257u * block;
+        uint above = 0;
+        for (uint b = last + 1 + lane; b < 256; b += 32) above += h[b];
+        const uint sum = simd_sum(above);
+        if (!lane) counts[block] = uint2(h[256] + sum, h[last]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    if (sg == 0) {
+        const uint2 pos = simd_prefix_exclusive_sum(counts[lane]);
+        state[2 + 257u * lane] = pos.x;
+        state[3 + 257u * lane] = a.k - need + pos.y;
+    }
+}
+
+kernel void kernel_m5_dsa_emit(
+        constant m5_dsa_blocks &a, device const float *scores,
+        device const uint *work, device int *sel,
+        uint2 group [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint t = group.y, n = a.pos + t + 1;
+    const uint span = (n + a.blocks - 1) / a.blocks;
+    const uint begin = group.x * span, end = min(begin + span, n);
+    device const float *row = scores + (uint64_t)t * (a.pos + a.tokens);
+    device int *dst = sel + (uint64_t)t * a.k;
+    device const uint *state = work + t * (2u + 257u * a.blocks);
+    const uint cut = state[0];
+    uint2 base = uint2(state[2 + 257u * group.x], state[3 + 257u * group.x]);
+    threadgroup uint2 counts[8];
+    for (uint start = begin; start < end; start += 256) {
+        const uint j = start + tid;
+        const uint key = j < end ? m5_score_key(row[j]) : 0;
+        const uint2 take = uint2(key > cut, key == cut && j < end);
+        const uint2 rank = simd_prefix_exclusive_sum(take);
+        if (lane == 31) counts[sg] = rank + take;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint2 pos = base + rank;
+        for (uint i = 0; i < 8; i++) {
+            if (i < sg) pos += counts[i];
+            base += counts[i];
+        }
+        if (take.x) dst[pos.x] = (int)j;
+        if (take.y && pos.y < a.k) dst[pos.y] = (int)j;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 kernel void kernel_m5_dsa_select(
         constant ds4_metal_args_m5_dsa_select & args,
         device const float *scores, device int32_t *sel,

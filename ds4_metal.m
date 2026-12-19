@@ -55026,6 +55026,10 @@ enum {
     M5_K_KV_STORE,
     M5_K_DSA_SCORES,
     M5_K_DSA_SCORES_MM,
+    M5_K_DSA_SCORES_NANO,
+    M5_K_DSA_HIST,
+    M5_K_DSA_CUT,
+    M5_K_DSA_EMIT,
     M5_K_DSA_SELECT,
     M5_K_ATTN_NOPE_MQA,
     M5_K_ATTN_PAIR,
@@ -55060,6 +55064,10 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_kv_store",
     "kernel_m5_dsa_scores",
     "kernel_m5_dsa_scores_mm",
+    "kernel_m5_dsa_scores_nano",
+    "kernel_m5_dsa_hist",
+    "kernel_m5_dsa_cut",
+    "kernel_m5_dsa_emit",
     "kernel_m5_dsa_select",
     "kernel_m5_attn_nope_mqa",
     "kernel_m5_attn_pair",
@@ -55352,13 +55360,42 @@ int ds4_gpu_m5_dsa_select_tensor(
     }
     const uint32_t width = pos0 + n_tokens;
     if (width <= top_k) return 1; /* dense causal attention ignores sel */
-    if (width >= 32 && n_tokens >= 8 && idx_head_dim == 128 && (idx_heads == 4 || idx_heads == 8)) {
+    const bool nano_decode = n_tokens <= 2u && idx_heads == 4u && idx_head_dim == 128u &&
+                             top_k == 2048u && pos0 >= top_k && !g_ssd_streaming_mode &&
+                             ds4_gpu_device_name_contains("M1 Max");
+    if (nano_decode) {
+        if (!m5_dispatch(M5_K_DSA_SCORES_NANO, &args, sizeof(args), b, 4,
+                         MTLSizeMake((width + 7u) / 8u, 1, 1), MTLSizeMake(256, 1, 1))) return 0;
+    } else if (width >= 32 && n_tokens >= 8 && idx_head_dim == 128 && (idx_heads == 4 || idx_heads == 8)) {
         const uint32_t nq = 32 / idx_heads;
         if (!m5_dispatch(M5_K_DSA_SCORES_MM, &args, sizeof(args), b, 4,
                          MTLSizeMake((width + 31) / 32, (n_tokens + nq - 1) / nq, 1),
                          MTLSizeMake(128, 1, 1))) return 0;
     } else if (!m5_dispatch(M5_K_DSA_SCORES, &args, sizeof(args), b, 4,
                      MTLSizeMake((width + 7u) / 8u, n_tokens, 1), MTLSizeMake(256, 1, 1))) return 0;
+    // The usual prefill workspace has room after one or two decode rows.
+    // Leave short prompts, concurrent encoders and tight buffers on the
+    // original path. No new allocation or CPU readback is needed.
+    if (nano_decode && width >= 16384u && g_batch_cb && !g_batch_encoder_concurrent) {
+        const uint32_t blocks = 32u;
+        const uint64_t off = (uint64_t)n_tokens * width * sizeof(float);
+        const uint64_t bytes = (uint64_t)n_tokens * (2u + 257u * blocks) * sizeof(uint32_t);
+        if (ds4_gpu_tensor_bytes(scores) >= off + bytes) {
+            qwen4_bind split[3] = {b[3], b[3], b[4]};
+            split[1].off += off;
+            struct { uint32_t tokens, pos, k, blocks, shift; } step =
+                {n_tokens, pos0, top_k, blocks, 24u};
+            const MTLSize grid = MTLSizeMake(blocks, n_tokens, 1);
+            const MTLSize tg = MTLSizeMake(256, 1, 1);
+            for (int shift = 24; shift >= 0; shift -= 8) {
+                step.shift = (uint32_t)shift;
+                if (!m5_dispatch(M5_K_DSA_HIST, &step, sizeof(step), split, 2, grid, tg) ||
+                    !m5_dispatch(M5_K_DSA_CUT, &step, sizeof(step), split + 1, 1,
+                                 MTLSizeMake(n_tokens, 1, 1), tg)) return 0;
+            }
+            return m5_dispatch(M5_K_DSA_EMIT, &step, sizeof(step), split, 3, grid, tg);
+        }
+    }
     return m5_dispatch(M5_K_DSA_SELECT, &args, sizeof(args), b + 3, 2,
                        MTLSizeMake(n_tokens, 1, 1), MTLSizeMake(256, 1, 1));
 }
