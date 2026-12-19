@@ -55029,6 +55029,7 @@ enum {
     M5_K_DSA_SELECT,
     M5_K_ATTN_NOPE_MQA,
     M5_K_ATTN_PAIR,
+    M5_K_ATTN_FOUR,
     M5_K_ATTN_MERGE,
     M5_K_MOE_ROUTER,
     M5_K_EXPERT_MM,
@@ -55060,6 +55061,7 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_dsa_select",
     "kernel_m5_attn_nope_mqa",
     "kernel_m5_attn_pair",
+    "kernel_m5_attn_four",
     "kernel_m5_attn_merge",
     "kernel_m5_moe_router",
     "kernel_m5_expert_mm",
@@ -55389,9 +55391,11 @@ int ds4_gpu_m5_attn_nope_mqa_tensor(
                m5_dispatch(M5_K_ATTN_MERGE, &parts, sizeof(parts), merge, 2,
                            MTLSizeMake(n_heads * n_tokens, 1, 1), MTLSizeMake(256, 1, 1));
     }
-    if (head_dim == 256 && n_kv_heads == 1 && n_heads % 2 == 0 && n_tokens >= 32)
-        return m5_dispatch(M5_K_ATTN_PAIR, &args, sizeof(args), b, 5,
-                           MTLSizeMake(n_heads / 2, n_tokens, 1), MTLSizeMake(256, 1, 1));
+    if (head_dim == 256 && n_kv_heads == 1 && n_heads % 2 == 0 && n_tokens >= 32) {
+        const bool four = n_heads % 4 == 0 && n_tokens >= 256 && pos0 + n_tokens >= 1024;
+        return m5_dispatch(four ? M5_K_ATTN_FOUR : M5_K_ATTN_PAIR, &args, sizeof(args), b, 5,
+                           MTLSizeMake(n_heads / (four ? 4 : 2), n_tokens, 1), MTLSizeMake(256, 1, 1));
+    }
     const NSUInteger tg = head_dim == 256u ? 256u : (head_dim >= 128u ? 128u : 64u);
     return m5_dispatch(M5_K_ATTN_NOPE_MQA, &args, sizeof(args), b, 5,
                        MTLSizeMake(n_heads, n_tokens, 1), MTLSizeMake(tg, 1, 1));
