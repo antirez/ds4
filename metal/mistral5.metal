@@ -1003,71 +1003,112 @@ struct m5_mm_args {
     float clamp_scale;
 };
 
+/* The four lanes that own a row supply two adjacent columns apiece.
+ * Read the FP32 fragments directly in the same lane layout as the
+ * V4.1 indexer. Keep qwen4_mm_stage8's scales and product order. */
+template<uint Q>
+static inline float2 m5_expert_pair(device const char *row, uint b, uint col) {
+    if constexpr (Q == 39) {
+        device const uchar *blk = (device const uchar *)row + 17u * b;
+        const float d = ds4_metal_e8m0_to_f32(blk[0]);
+        device const uchar *q = blk + 1u + (col & 15u);
+        const uint shift = (col >> 4) * 4u;
+        return d * float2(ds4_metal_mxfp4_values[(q[0] >> shift) & 15u],
+                          ds4_metal_mxfp4_values[(q[1] >> shift) & 15u]);
+    } else {
+        device const uchar *blk = (device const uchar *)row + 84u * (b >> 3);
+        const float d = (float)(*(device const half *)(blk + 80));
+        const float dmin = (float)(*(device const half *)(blk + 82));
+        const uint scale = blk[2u * (b & 7u) + (col >> 4)];
+        const float ds = d * (float)(scale & 15u), dm = dmin * (float)(scale >> 4);
+        device const uchar *q = blk + 16u + 32u * ((b >> 2) & 1u) + col;
+        const uint shift = (b & 3u) * 2u;
+        return ds * float2((q[0] >> shift) & 3u, (q[1] >> shift) & 3u) - dm;
+    }
+}
+
 /* Multiply 32 expert rows by N routes in float. Scatter by the
  * original token and route so the reduction retains router order. */
-template<uint N>
+template<uint N, uint Q>
 static inline void m5_expert_tile(
         constant m5_mm_args &a, device const float *x, device const char *w,
         device const int *list, device float *out, uint n, uint row,
-        uint3 group, ushort tid, ushort sg, threadgroup float *A,
-        threadgroup float *B, threadgroup float *C) {
+        uint first, ushort tid, ushort sg, threadgroup float *A,
+        threadgroup float *B) {
+    const short2 xy = dsv41_mma_coord(tid & 31u);
     constexpr uint elements = N / 4;  // 128 threads load N rows of 32 floats
     constexpr uint threads = 128 / N;
-    for (uint first = group.z * N; first < n; first += N * a.tiles) {
-        const uint item = first + tid / threads;
-        const uint pair = item < n ? uint(list[item]) : 0;
-        const uint src = a.up ? pair / a.top_k : pair;
-        simdgroup_float8x8 acc[N / 8];
-        for (uint j = 0; j < N / 8; j++) acc[j] = make_filled_simdgroup_matrix<float, 8, 8>(0);
-        for (uint b = 0; b < a.cols / 32u; b++) {
-            qwen4_mm_stage8(w, b, tid % 4, a.type, A + tid * 8);
-            for (uint j = 0; j < elements; j += 2)
-                *(threadgroup float2 *)(B + elements * tid + j) = *(device const float2 *)
-                    (x + (uint64_t)src * a.cols + 32u * b + elements * (tid % threads) + j);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint k = 0; k < 32; k += 8) {
-                simdgroup_float8x8 l, r;
-                simdgroup_load(l, A + sg * 256u + k, 32, 0, false);
-                for (uint j = 0; j < N / 8; j++) {
-                    simdgroup_load(r, B + 256 * j + k, 32, 0, true);
-                    simdgroup_multiply_accumulate(acc[j], l, r, acc[j]);
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        for (uint j = 0; j < N / 8; j++) simdgroup_store(acc[j], C + 256 * j + sg * 8, 32, 0, true);
+    const uint item = first + tid / threads;
+    const uint pair = item < n ? uint(list[item]) : 0;
+    const uint src = a.up ? pair / a.top_k : pair;
+    simdgroup_float8x8 acc[N / 8];
+    for (uint j = 0; j < N / 8; j++) acc[j] = make_filled_simdgroup_matrix<float, 8, 8>(0);
+    for (uint b = 0; b < a.cols / 32u; b++) {
+        if constexpr (!Q) qwen4_mm_stage8(w, b, tid % 4, a.type, A + tid * 8);
+        for (uint j = 0; j < elements; j += 2)
+            *(threadgroup float2 *)(B + elements * tid + j) = *(device const float2 *)
+                (x + (uint64_t)src * a.cols + 32u * b + elements * (tid % threads) + j);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (item < n) {
-            for (uint i = 0; i < elements; i++) {
-                float y = C[elements * tid + i];
-                out[(uint64_t)pair * a.rows + row + elements * (tid % threads) + i] =
-                    a.up ? m5_sqrelu_val(y, a.clamp_scale) : y;
+        #pragma clang loop unroll(full)
+        for (uint k = 0; k < 32; k += 8) {
+            simdgroup_float8x8 l, r;
+            if constexpr (Q) {
+                const float2 pair_w = m5_expert_pair<Q>(w, b, k + (uint)xy.x);
+                l.thread_elements()[0] = pair_w.x;
+                l.thread_elements()[1] = pair_w.y;
+            } else {
+                simdgroup_load(l, A + sg * 256u + k, 32, 0, false);
+            }
+            for (uint j = 0; j < N / 8; j++) {
+                simdgroup_load(r, B + 256 * j + k, 32, 0, true);
+                simdgroup_multiply_accumulate(acc[j], l, r, acc[j]);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    // The last K barrier retires B. Reuse its space for the scatter.
+    for (uint j = 0; j < N / 8; j++) simdgroup_store(acc[j], B + 256 * j + sg * 8, 32, 0, true);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (item < n) {
+        for (uint i = 0; i < elements; i++) {
+            float y = B[elements * tid + i];
+            out[(uint64_t)pair * a.rows + row + elements * (tid % threads) + i] =
+                a.up ? m5_sqrelu_val(y, a.clamp_scale) : y;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-kernel void kernel_m5_expert_mm(
+template<uint Q>
+kernel void kernel_m5_expert_mm_t(
         constant m5_mm_args &a,
         device const float *x, device const int *lists, device const int *counts,
         device const int *slots, device const char *weights, device float *out,
         uint3 group [[threadgroup_position_in_grid]],
         ushort tid [[thread_index_in_threadgroup]],
         ushort sg [[simdgroup_index_in_threadgroup]]) {
-    const uint e = group.y, row = group.x * 32u;
+    const uint e = group.z, row = group.x * 32u;
     const uint n = counts[e];
-    if (!n) return;
+    if (group.y * 32u >= n) return;
     device const int *list = lists + e * a.tokens;
     const uint slot = a.streamed ? uint(slots[list[0]]) : e;
-    device const char *w = weights + ((uint64_t)slot * a.rows + row + tid / 4) * a.stride;
-    threadgroup float A[32 * 32], B[32 * 32], C[32 * 32];
-    // Small groups would waste most of a 32-route product. Use the
-    // narrower variants for lightly used experts even in large batches.
-    if (n <= 8) m5_expert_tile<8>(a, x, w, list, out, n, row, group, tid, sg, A, B, C);
-    else if (n <= 16) m5_expert_tile<16>(a, x, w, list, out, n, row, group, tid, sg, A, B, C);
-    else m5_expert_tile<32>(a, x, w, list, out, n, row, group, tid, sg, A, B, C);
+    const uint wr = Q ? 8u * sg + (uint)dsv41_mma_coord(tid & 31u).y : tid / 4u;
+    device const char *w = weights + ((uint64_t)slot * a.rows + row + wr) * a.stride;
+    threadgroup float A[Q ? 1 : 32 * 32], B[32 * 32];
+    // Keep a fixed 32-route stride across the grid, but size the last
+    // product for its live routes, including tails of popular experts.
+    for (uint first = group.y * 32u; first < n; first += 32u * a.tiles) {
+        const uint remaining = n - first;
+        if (remaining <= 8) m5_expert_tile<8, Q>(a, x, w, list, out, n, row, first, tid, sg, A, B);
+        else if (remaining <= 16) m5_expert_tile<16, Q>(a, x, w, list, out, n, row, first, tid, sg, A, B);
+        else m5_expert_tile<32, Q>(a, x, w, list, out, n, row, first, tid, sg, A, B);
+    }
 }
+
+typedef decltype(kernel_m5_expert_mm_t<0>) m5_expert_mm_fn;
+template [[host_name("kernel_m5_expert_mm")]] kernel m5_expert_mm_fn kernel_m5_expert_mm_t<0>;
+template [[host_name("kernel_m5_expert_mm_mxfp4")]] kernel m5_expert_mm_fn kernel_m5_expert_mm_t<39>;
+template [[host_name("kernel_m5_expert_mm_q2k")]] kernel m5_expert_mm_fn kernel_m5_expert_mm_t<10>;
 
 struct ds4_metal_args_m5_moe_up {
     uint32_t n_tokens;
