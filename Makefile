@@ -213,6 +213,16 @@ check-mxfp4-half-lut:
 test-mxfp4-metal: check-mxfp4-half-lut tests/test_mxfp4_metal
 	./tests/test_mxfp4_metal
 
+tests/test_mistral5_vision_attention_metal.o: tests/test_mistral5_vision_attention.c ds4_gpu.h
+	$(CC) $(QUALITY_CFLAGS) -I. -c -o $@ $<
+
+tests/test_mistral5_vision_attention_metal: tests/test_mistral5_vision_attention_metal.o $(CORE_OBJS)
+	$(CC) $(QUALITY_CFLAGS) -o $@ $^ $(METAL_LDLIBS)
+
+.PHONY: test-mistral5-vision-metal
+test-mistral5-vision-metal: tests/test_mistral5_vision_attention_metal
+	./tests/test_mistral5_vision_attention_metal
+
 tests/test_metal_moe_prefill.o: tests/test_metal_moe_prefill.c ds4_gpu.h
 	$(CC) $(CFLAGS) -fno-fast-math -I. -c -o $@ $<
 
@@ -1593,6 +1603,7 @@ clean:
 	rm -f tests/test_mmvq_cuda tests/test_mmvq_rocm
 	rm -f tests/test_qwen4_ngrams
 	rm -f tests/test_mistral5_vision_attention_rocm tests/test_mistral5_vision_attention_cuda
+	rm -f tests/test_mistral5_vision_attention_metal
 	rm -f tests/test_qwen4_memory tests/test_qwen4_mtp_policy tests/test_qwen4_ssd_experts
 	rm -f tests/test_qwen4_ngram_state
 	rm -f tests/test_qwen4_mtp_prefill
