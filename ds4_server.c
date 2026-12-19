@@ -10341,6 +10341,7 @@ typedef struct {
      * result for these ids is a direct protocol continuation and should not
      * trigger prompt-prefix matching or checkpoint canonicalization. */
     stop_list call_ids;
+    char *mistral_schema;
 } live_tool_state;
 
 typedef struct {
@@ -10798,6 +10799,8 @@ static void tool_memory_free(tool_memory *m) {
 static void live_tool_state_clear_locked(live_tool_state *st) {
     if (!st) return;
     stop_list_clear(&st->call_ids);
+    free(st->mistral_schema);
+    st->mistral_schema = NULL;
     free(st->visible_text);
     st->visible_text = NULL;
     st->visible_len = 0;
@@ -10863,6 +10866,7 @@ static void responses_live_remember(server *s, server_slot *slot,
     slot->responses_live.visible_text = key;
     slot->responses_live.visible_len = key ? strlen(key) : 0;
     slot->responses_live.images = images;
+    if (req && req->mistral_schema) slot->responses_live.mistral_schema = xstrdup(req->mistral_schema);
     if (calls) {
         for (int i = 0; i < calls->len; i++) {
             id_list_push_unique(&slot->responses_live.call_ids, calls->v[i].id);
@@ -10874,10 +10878,11 @@ static void responses_live_remember(server *s, server_slot *slot,
 }
 
 static void anthropic_live_remember(server *s, server_slot *slot,
-                                    const tool_calls *calls) {
+                                    const tool_calls *calls, const request *req) {
     if (!s || !slot || !calls || calls->len == 0) return;
     pthread_mutex_lock(&s->tool_mu);
     live_tool_state_clear_locked(&slot->anthropic_live);
+    if (req->mistral_schema) slot->anthropic_live.mistral_schema = xstrdup(req->mistral_schema);
     for (int i = 0; i < calls->len; i++) {
         id_list_push_unique(&slot->anthropic_live.call_ids, calls->v[i].id);
     }
@@ -11954,6 +11959,12 @@ static slot_reuse slot_probe_reuse_locked(server *s, server_slot *slot,
     const ds4_tokens *live = ds4_session_tokens(slot->session);
     if (!live || live->len <= 0) return pr;
     const int live_pos = live->len;
+    /* An ID-only continuation cannot replace settings before the first user token. */
+    const live_tool_state *binding = req->api == API_RESPONSES ? &slot->responses_live :
+                                     req->api == API_ANTHROPIC ? &slot->anthropic_live : NULL;
+    if (binding && binding->valid && (req->mistral_schema || binding->mistral_schema) &&
+        (!req->mistral_schema || !binding->mistral_schema ||
+         strcmp(req->mistral_schema, binding->mistral_schema))) return pr;
     /* Vision gate: live KV rows may be conditioned on images whose
      * fingerprints are invisible to text/token prefixes, so no live tier
      * may be selected when the request's images do not extend the slot's.
@@ -14965,7 +14976,7 @@ decode_again:
         if (parsed_calls.len && strcmp(final_finish, "error") &&
             strcmp(final_finish, "length"))
         {
-            anthropic_live_remember(s, slot, &parsed_calls);
+            anthropic_live_remember(s, slot, &parsed_calls, &j->req);
         } else {
             anthropic_live_clear(s, slot);
         }
@@ -16773,6 +16784,54 @@ static void test_slot_routing_staleness_tiers(void) {
     ds4_session_free_test_checkpoint(slots[3].session);
     ds4_tokens_free(&sub.req.prompt);
     ds4_tokens_free(&cont.req.prompt);
+}
+
+static void test_mistral_live_schema(void) {
+    server s = {0};
+    server_slot slot;
+    test_server_bind_slot(&s, &slot);
+    pthread_mutex_init(&s.tool_mu, NULL);
+    slot.session = ds4_session_new_test_checkpoint((int[]){1, 2, 3}, 3);
+    tool_call call = {.id = "call"};
+    tool_calls calls = {.v = &call, .len = 1};
+    const char *schemas[] = {NULL, "{\"type\":\"object\"}", "{\"type\":\"array\"}"};
+    for (int anthropic = 0; anthropic < 2; anthropic++) {
+        live_tool_state *live = anthropic ? &slot.anthropic_live : &slot.responses_live;
+        for (int i = 0; i < 3; i++) {
+            request origin = {.mistral_schema = schemas[i] ? xstrdup(schemas[i]) : NULL};
+            if (anthropic) anthropic_live_remember(&s, &slot, &calls, &origin);
+            else responses_live_remember(&s, &slot, "prior", &calls, &origin);
+            request_free(&origin);
+            for (int j = 0; j < 3; j++) {
+                request r = {.api = anthropic ? API_ANTHROPIC : API_RESPONSES,
+                             .model_syntax = SERVER_MODEL_SYNTAX_MISTRAL5,
+                             .mistral_schema = schemas[j] ? xstrdup(schemas[j]) : NULL};
+                if (anthropic) {
+                    id_list_push_unique(&r.anthropic_live_call_ids, "call");
+                    r.anthropic_live_suffix_text = xstrdup("result");
+                } else {
+                    id_list_push_unique(&r.responses_live_call_ids, "call");
+                    r.responses_live_suffix_text = xstrdup("result");
+                }
+                ds4_tokens_push(&r.prompt, 99);
+                r.prompt_text = xstrdup("full replay");
+                const slot_reuse_kind hit = anthropic ? REUSE_ANTHROPIC_TOOL_OUTPUT : REUSE_RESPONSES_TOOL_OUTPUT;
+                TEST_ASSERT(slot_probe_reuse(&s, &slot, &r).kind == (i == j ? hit : REUSE_NONE));
+                TEST_ASSERT(!live_continuation_unavailable(&r, false));
+                r.anthropic_requires_live_tool_state = anthropic;
+                r.responses_requires_live_tool_state = !anthropic;
+                free(r.prompt_text);
+                r.prompt_text = xstrdup("result");
+                const slot_reuse probe = slot_probe_reuse(&s, &slot, &r);
+                TEST_ASSERT(probe.kind == (i == j ? hit : REUSE_NONE));
+                TEST_ASSERT(live_continuation_unavailable(&r, probe.kind == hit) == (i != j));
+                request_free(&r);
+            }
+        }
+        live_tool_state_free(live);
+    }
+    ds4_session_free_test_checkpoint(slot.session);
+    pthread_mutex_destroy(&s.tool_mu);
 }
 
 static void test_slot_probe_live_state_tiers(void) {
@@ -23618,6 +23677,7 @@ static void ds4_server_unit_tests_run(void) {
     test_multimodal_prefill_resume_frontier();
     test_batched_live_continuation_slot_binding();
     test_live_continuation_contract();
+    test_mistral_live_schema();
     test_slot_probe_and_routing_scores();
     test_slot_probe_live_state_tiers();
     test_slot_probe_vision_tiers();
