@@ -4735,6 +4735,10 @@ void ds4_gpu_set_quality(bool quality) {
     g_quality_mode = quality ? 1 : 0;
 }
 
+bool ds4_gpu_quality_enabled(void) {
+    return g_quality_mode != 0;
+}
+
 void ds4_gpu_set_glm_model(bool enabled) {
     g_glm_model_mode = enabled ? 1 : 0;
 }

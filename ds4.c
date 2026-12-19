@@ -74622,6 +74622,22 @@ static bool m5_graph_dense_mm(ds4_gpu_tensor *out, const ds4_model *m, const ds4
                               const ds4_gpu_tensor *x, uint32_t T) {
     const uint64_t in_dim = w->dim[0];
     const uint64_t out_dim = w->ndim >= 2 ? w->dim[1] : 1u;
+#ifdef __APPLE__
+    /* Both the Q8 projections and F32 router must reduce in decode order
+     * for the saved first row to match a single step on draft rejection. */
+    if (T == 2 && ds4_gpu_quality_enabled()) {
+        if (w->type == DS4_TENSOR_Q8_0) {
+            if (out_dim % 4 != 0)
+                return ds4_gpu_matmul_q8_0_rows_scalar_tensor(out, m->map, m->size,
+                        w->abs_offset, in_dim, out_dim, x, T) != 0;
+            return ds4_gpu_matmul_q8_0_decode_rows_exact_tensor(out, m->map, m->size,
+                    w->abs_offset, in_dim, out_dim, x, T) != 0;
+        }
+        if (w->type == DS4_TENSOR_F32)
+            return ds4_gpu_dsv41_matmul_f32_rows(out, m->map, m->size,
+                    w->abs_offset, in_dim, out_dim, x, T) != 0;
+    }
+#endif
     int rc = 0;
     switch (w->type) {
 #if defined(__APPLE__) || defined(DS4_ROCM_BUILD)
