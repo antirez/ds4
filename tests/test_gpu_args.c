@@ -155,6 +155,17 @@ int main(void) {
                   strstr(out, "auto=true") != NULL);
     }
 
+    /* A repeated CUDA device would count its available VRAM twice. */
+    {
+        ds4_gpu_config cfg = {0};
+        bool skip = false;
+        int rc = parse_gpu_vram_arg("16,16,16", "0,1,0", &cfg, &skip, err, sizeof(err));
+        PASS_FAIL("reject nonadjacent duplicate device", rc != 0 && strstr(err, "duplicate"));
+
+        rc = parse_gpu_vram_arg("auto", "2,2", &cfg, &skip, err, sizeof(err));
+        PASS_FAIL("reject duplicate before CUDA probe", rc != 0 && strstr(err, "duplicate"));
+    }
+
     if (failed > 0) {
         fprintf(stderr, "test_gpu_args: %d test(s) FAILED\n", failed);
         return 1;
