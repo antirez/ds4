@@ -280,6 +280,7 @@ class QuantsLib:
             )
         lib = ctypes.CDLL(self.lib_path)
         lib.ds4q_quantize_init.argtypes = [ctypes.c_int]
+        lib.ds4q_quantize_init.restype = None
         lib.ds4q_quantize_chunk.argtypes = [
             ctypes.c_int,
             ctypes.POINTER(ctypes.c_float),
@@ -315,7 +316,6 @@ class QuantsLib:
         lib.ds4q_mistral5_refine.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
                                             ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
         lib.ds4q_mistral5_refine.restype = ctypes.c_bool
-        lib.ds4q_quantize_init(QTYPE_IQ2_XXS)
         self._lib = lib
         return lib
 
@@ -348,26 +348,26 @@ class QuantsLib:
         qtype: int,
         n_threads: int = 16,
     ) -> bytes:
-        lib = self._ensure_lib()
-        ncols = shape[0]
-        nrows = prod(shape[1:]) if len(shape) > 1 else 1
-        if len(codes) != ncols * nrows // 2 or len(scales) != ncols * nrows // 32:
+        size = prod(shape)
+        if len(codes) != size // 2 or len(scales) != size // 32:
             fail("Incorrect packed MXFP4 payload size")
+        out = ctypes.create_string_buffer(qtype_nbytes(qtype, shape))
+        self._repack_mxfp4_into(codes, scales, out, shape, qtype, n_threads)
+        return out.raw
+
+    def _repack_mxfp4_into(self, codes, scales, out, shape, qtype, n_threads) -> int:
+        ncols, nrows = shape[0], prod(shape[1:])
         nbytes = qtype_nbytes(qtype, shape)
-        out = bytearray(nbytes)
-        out_buf = (ctypes.c_char * nbytes).from_buffer(out)
-        written = lib.ds4q_repack_mxfp4_raw_mt(
-            qtype,
-            ctypes.c_char_p(codes),
-            ctypes.c_char_p(scales),
-            ctypes.cast(out_buf, ctypes.c_void_p),
-            nrows,
-            ncols,
-            n_threads,
+        blocks = nrows * (ncols // 32)
+        if (ncols % 32 or memoryview(codes).nbytes < blocks * 16 or
+                memoryview(scales).nbytes < blocks or len(out) < nbytes):
+            fail(f"Invalid MXFP4 buffers for shape {shape}")
+        written = self._ensure_lib().ds4q_repack_mxfp4_raw_mt(
+            qtype, codes, scales, out, nrows, ncols, n_threads,
         )
         if written != nbytes:
             fail(f"ds4q_repack_mxfp4_raw_mt wrote {written} bytes, expected {nbytes}")
-        return bytes(out)
+        return written
 
     def encode_raw_mt(self, raw: bytes, src_dtype: str, shape: tuple[int, ...], qtype: int, n_threads: int = 16) -> bytes:
         fmt_map = {"F32": 0, "F16": 1, "BF16": 2}
@@ -527,6 +527,19 @@ class SafetensorsStore:
         if len(raw) != end - start:
             fail(f"{key}: short read from {path}")
         return raw, dtype, shape
+
+    def read_packed_into(self, key: str, shape: list[int], dtypes: tuple[str, ...], dst) -> None:
+        info = self.info(key)
+        if info["dtype"] not in dtypes or info["shape"] != shape:
+            fail(f"{key}: expected {'/'.join(dtypes)} {shape}, got {info['dtype']} {info['shape']}")
+        path, _, base = self.index[key]
+        start, end = info["data_offsets"]
+        if start < 0 or end - start != len(dst):
+            fail(f"{key}: invalid data offsets {start}:{end} for {len(dst)} bytes")
+        fp = self._fps[path]
+        fp.seek(base + start)
+        if fp.readinto(dst) != len(dst):
+            fail(f"{key}: short read from {path}")
 
     def read_f32(self, key: str) -> tuple[array.array, list[int]]:
         raw, dtype, shape = self.read_raw(key)
@@ -870,6 +883,44 @@ def expert_format(up: int, down: int | None, is_down: bool) -> int:
     return QTYPE_Q2_K if up == QTYPE_IQ2_XXS else up
 
 
+def _write_packed_experts(fp, store, ql, lp, wname, shape, qtype, n_threads, pc=None) -> int:
+    cols, rows, experts = shape
+    per_expert = qtype == QTYPE_IQ2_XXS or pc is not None
+    # Eight Flash experts use about 45 MiB each for packed input and MXFP4 output.
+    batch = min(experts, min(n_threads, 64) if per_expert else 8)
+    code_shape = [rows, cols // 2]
+    scale_shape = [rows, cols // 32]
+    codes = (ctypes.c_uint8 * prod(code_shape) * batch)()
+    scales = (ctypes.c_uint8 * prod(scale_shape) * batch)()
+    if not per_expert:
+        out = ctypes.create_string_buffer(qtype_nbytes(qtype, (cols, rows, batch)))
+
+    def encode_packed(i):
+        dims = (cols, rows)
+        values = ql.repack_mxfp4_raw_mt(codes[i], scales[i], dims, QTYPE_F32, 1)
+        encoded = (ql.iq2_expert(values, dims) if qtype == QTYPE_IQ2_XXS else
+                   ql.encode_raw_mt(values, "F32", dims, qtype, 1))
+        if pc is not None:
+            encoded = ql.refine_expert(values, dims, qtype, encoded, pc)
+        return encoded
+
+    written = 0
+    for start in range(0, experts, batch):
+        count = min(batch, experts - start)
+        for i in range(count):
+            key = f"{lp}.experts.{start + i}.{wname}.weight"
+            store.read_packed_into(key, code_shape, ("U8", "I8"), codes[i])
+            store.read_packed_into(key + "_scale", scale_shape, ("U8",), scales[i])
+        if per_expert:
+            with ThreadPoolExecutor(max_workers=batch) as pool:
+                for encoded in pool.map(encode_packed, range(count)):
+                    written += fp.write(encoded)
+        else:
+            size = ql._repack_mxfp4_into(codes, scales, out, (cols, rows, count), qtype, n_threads)
+            written += fp.write(memoryview(out)[:size])
+    return written
+
+
 def convert_checkpoint(
     src_dir: str,
     out_path: str,
@@ -1091,7 +1142,7 @@ def convert_checkpoint(
         plan_dense("mtp.ffn_down.weight", "mtp.ffn_down.weight", dense_qtype, (FD, E))
         plan_dense("mtp.shared_head_norm.weight", "mtp.shared_head_norm.weight", QTYPE_F32, (E,))
 
-    # Stream all routed expert stacks at the tail of the GGUF (one expert at a time)
+    # Stream all routed expert stacks at the tail of the GGUF.
     for exp_idx, (gguf_name, lp, wname, in_d, out_d) in enumerate(deferred_experts):
         stacked_key = f"{lp}.experts.{wname}"
         packed_mxfp4 = False
@@ -1137,50 +1188,17 @@ def convert_checkpoint(
                 payload = ql.encode_f32_array(arr, (_in, _out, NE), _qt)
                 fp.write(payload)
                 return len(payload)
-            written = 0
-            # The input stream is ordered. Queue at most one batch at a time
-            # so peak RAM scales with the worker count, not the layer size.
-            pc = pcs.get(_gname)
-            per_expert = _qt == QTYPE_IQ2_XXS or pc is not None
-            batch_e = min(n_threads, 64) if per_expert else 16
-
-            def encode_packed(pair):
-                codes, scales = pair
-                shape = (_in, _out)
-                values = ql.repack_mxfp4_raw_mt(codes, scales, shape, QTYPE_F32, 1)
-                encoded = (ql.iq2_expert(values, shape) if _qt == QTYPE_IQ2_XXS else
-                           ql.encode_raw_mt(values, "F32", shape, _qt, 1))
-                if pc is not None:
-                    encoded = ql.refine_expert(values, shape, _qt, encoded, pc)
-                return encoded
-
-            for e0 in range(0, NE, batch_e):
-                e1 = min(NE, e0 + batch_e)
-                if _packed:
-                    code_chunks = []
-                    scale_chunks = []
-                    for e in range(e0, e1):
-                        craw, cdt, csh = store.read_raw(f"{_lp}.experts.{e}.{_wn}.weight")
-                        sraw, sdt, ssh = store.read_raw(f"{_lp}.experts.{e}.{_wn}.weight_scale")
-                        if cdt not in ("U8", "I8") or csh != [_out, _in // 2]:
-                            fail(f"{_lp}.experts.{e}.{_wn}.weight: expected U8/I8 {[_out, _in // 2]}, got {cdt} {csh}")
-                        if sdt != "U8" or ssh != [_out, _in // 32]:
-                            fail(f"{_lp}.experts.{e}.{_wn}.weight_scale: expected U8 {[_out, _in // 32]}, got {sdt} {ssh}")
-                        code_chunks.append(craw)
-                        scale_chunks.append(sraw)
-                    if per_expert:
-                        with ThreadPoolExecutor(max_workers=batch_e) as pool:
-                            for encoded in pool.map(encode_packed, zip(code_chunks, scale_chunks)):
-                                written += fp.write(encoded)
-                        continue
-                    payload = ql.repack_mxfp4_raw_mt(
-                        b"".join(code_chunks),
-                        b"".join(scale_chunks),
-                        (_in, _out, e1 - e0),
-                        _qt,
-                        n_threads=n_threads,
-                    )
-                else:
+            if _qt == QTYPE_IQ2_XXS:
+                # Build the shared lookup table before starting the expert workers.
+                ql._ensure_lib().ds4q_quantize_init(_qt)
+            if _packed:
+                written = _write_packed_experts(fp, store, ql, _lp, _wn, (_in, _out, NE),
+                                                _qt, n_threads, pcs.get(_gname))
+            else:
+                written = 0
+                batch_e = min(n_threads, 64) if _qt == QTYPE_IQ2_XXS else 16
+                for e0 in range(0, NE, batch_e):
+                    e1 = min(NE, e0 + batch_e)
                     chunks = []
                     dtype0 = None
                     for e in range(e0, e1):
@@ -1200,8 +1218,8 @@ def convert_checkpoint(
                             payload = b"".join(pool.map(iq2_raw, chunks))
                     else:
                         payload = ql.encode_raw_mt(b"".join(chunks), dtype0, (_in, _out, e1 - e0), _qt, n_threads=n_threads)
-                fp.write(payload)
-                written += len(payload)
+                    fp.write(payload)
+                    written += len(payload)
             print(f"  [{_idx + 1:2d}/{_tot}] {_gname} ({written / (1 << 20):.1f} MiB)", flush=True)
             return written
 
