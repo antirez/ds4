@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Live vision-server checks for live-state slot routing and the tool-output
-continuation contract.
+"""Live vision-server checks for decoding, slot routing and tool continuation.
 
 Requires an idle, image-capable server: a vision model plus its encoder, with
 at least four resident sessions for the eviction section:
@@ -13,6 +12,9 @@ at least four resident sessions for the eviction section:
         --model deepseek-v4-flash --section eviction --log /tmp/ds4-live-state.log
 
 Sections:
+  growing-images  Run first on a freshly started resident Nano MXFP4 CUDA
+            server with default graph reuse. Grow the expert workspace after
+            capturing a short decode, then change the image order.
   eviction  Conversations that own a checkpoint keep their slots: a request
             that reuses nothing takes an empty slot while one exists, and once
             every slot is occupied the shortest fresh checkpoint is evicted
@@ -23,8 +25,7 @@ Sections:
             its live frontier cannot be rebuilt the server must answer 409
             instead of generating from a context-free prompt.
 
-Both sections are real-model checks; they assert on usage counters (cached
-tokens), the server log, and HTTP status, not on generated text quality.
+These checks exercise server state with real weights. They do not grade OCR.
 """
 
 import argparse
@@ -79,11 +80,31 @@ def chat(args, messages, label, max_tokens=16):
         "model": args.model, "messages": messages, "temperature": 0,
         "reasoning_effort": "none", "max_tokens": max_tokens})
     assert status == 200, (label, status, reply)
+    # Decode errors can arrive in an otherwise successful HTTP response.
+    assert reply["choices"][0]["finish_reason"] != "error", (label, reply)
     usage = reply["usage"]
     cached = usage["prompt_tokens_details"]["cached_tokens"]
     print("  %-24s prompt=%-6d cached=%-6d" % (
         label, usage["prompt_tokens"], cached), flush=True)
     return reply["choices"][0]["message"], cached, usage
+
+
+def growing_images_section(args):
+    # The first decode captures pointers into scratch storage. A larger
+    # prefill can replace that storage before the next decode.
+    fixtures = FIXTURES.parent / "qwen38"
+    one = image_part(fixtures / "maple.png", "chat")
+    two = image_part(fixtures / "orbit.png", "chat")
+    prompt = {"type": "text", "text": "Read the words and numbers in order."}
+    for label, content in [("warmup", "Count from one to ten."),
+                           ("grow past 136 tokens", "cat " * 140 + "Count the words."),
+                           ("one image", [one, prompt]),
+                           ("two images", [one, two, prompt]),
+                           ("reversed", [two, one, prompt])]:
+        answer, _, usage = chat(args, [{"role": "user", "content": content}], label)
+        assert usage["completion_tokens"] > 0, (label, usage)
+        assert "<unk>" not in json.dumps(answer), (label, answer)
+    print("PASS: decoding survived increasing image counts and reordering")
 
 
 def continue_chat(args, messages, answer, label, prompt, frontier):
@@ -248,11 +269,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:8080")
     parser.add_argument("--model", default="deepseek-v4-flash")
-    parser.add_argument("--section", choices=["eviction", "tool-409"], required=True)
+    parser.add_argument("--section", choices=["growing-images", "eviction", "tool-409"], required=True)
     parser.add_argument("--log", type=Path,
                         help="server stderr log, for the eviction assertions")
     args = parser.parse_args()
-    if args.section == "eviction":
+    if args.section == "growing-images":
+        growing_images_section(args)
+    elif args.section == "eviction":
         eviction_section(args)
     else:
         tool_409_section(args)

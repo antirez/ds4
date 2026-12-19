@@ -259,7 +259,14 @@ static float *mmq_down_scratch(size_t need_bytes, cudaStream_t stream) {
     }
     size_t alloc_bytes = 4u * 1024u * 1024u;
     if (alloc_bytes < need_bytes) alloc_bytes = need_bytes;
-    if (g_ptr[dev]) { (void)cudaFree(g_ptr[dev]); g_ptr[dev] = NULL; g_cap[dev] = 0; }
+    if (g_ptr[dev]) {
+        /* Decode graphs capture the expert output pointer. A larger prefill
+         * can move it between requests, even in the same session. */
+        ds4_gpu_decode_graphs_invalidate();
+        (void)cudaFree(g_ptr[dev]);
+        g_ptr[dev] = NULL;
+        g_cap[dev] = 0;
+    }
     float *p = NULL;
     if (cudaMalloc(&p, alloc_bytes) != cudaSuccess || !p) { (void)cudaGetLastError(); return NULL; }
     g_ptr[dev] = p;
