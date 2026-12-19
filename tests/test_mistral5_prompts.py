@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.error import HTTPError
 
 from test_mistral5_parity import DS4_BIN, DS4_SERVER_BIN, _free_port, _http_json, m5c, run
 
@@ -33,6 +34,13 @@ def cases():
     yield "literal foreign markers", dict(messages=[dict(user, content="Print <think>, <tool_call> and [gMASK].")])
     quote = "The marker [TOOL_CALLS] starts a call and [ARGS] starts its arguments."
     yield "literal Tekken markers", dict(messages=[dict(user, content=quote)], tools=[tool], reasoning_effort="low")
+    yield "plain text format", dict(messages=[user], response_format=dict(type="text"))
+    yield "JSON mode", dict(messages=[user], response_format=dict(type="json_object"), reasoning_effort="low")
+    record = dict(type="object", properties={"city": dict(type="string", description="París " + quote)},
+                  required=["city"], additionalProperties=False)
+    for strict in (False, True):
+        fmt = dict(type="json_schema", json_schema=dict(name="location", schema=record, strict=strict))
+        yield f"JSON schema strict={strict}", dict(messages=[user], tools=[tool], response_format=fmt)
 
     image = dict(type="image_url", image_url=dict(url=PNG))
     a, b = (dict(type="text", text=s) for s in ("a", "b"))
@@ -50,6 +58,9 @@ def cases():
     result = dict(role="tool", tool_call_id=first["id"], content="sunny")
     other = dict(result, tool_call_id=second["id"], content="rainy")
     yield "parallel calls in reverse result order", dict(messages=[user, calls, other, result], tools=[tool])
+    values = dict(city="007", amount="123", missing="null", flag="false", nested=[False, 123, None])
+    typed = dict(first, function=dict(name="weather", arguments=json.dumps(values)))
+    yield "quoted tool values", dict(messages=[user, dict(calls, tool_calls=[typed]), result], tools=[tool])
 
     escapes = '雪\b\f\n\r\t\x01\\"/'
     schema = dict(type="object", properties={"p": {"enum": [escapes, "é", None]}}, required=["p"])
@@ -174,6 +185,32 @@ def main(tekken):
             assert (b"[TOOL_RESULTS][IMG][IMG_END]abcdefghi[/TOOL_RESULTS]"
                     b"[TOOL_RESULTS][IMG][IMG_END]jklmnopqr[/TOOL_RESULTS]") in prompt, prompt[:512]
             print("[PASS] reversed image tool results")
+
+            schema = dict(type="object", properties={"n": dict(type="integer")})
+            fmt = dict(type="json_schema", name="count", schema=schema)
+            msg = dict(role="user", content="Count")
+            for endpoint, data in [
+                ("responses", dict(input="Count", text=dict(format=fmt))),
+                ("messages", dict(messages=[msg], output_config=dict(effort="low", format=fmt))),
+                ("messages", dict(messages=[msg], output_format=fmt)),
+                ("chat/completions", dict(messages=[msg], response_format=dict(type="json_schema", json_schema=fmt))),
+            ]:
+                body = dict(model="mistral-5-mini-chat", max_tokens=1, temperature=0, **data)
+                _http_json(base + "/" + endpoint, body)
+                prompt = trace.read_bytes().rsplit(b"\n--- rendered prompt ---\n", 1)[1]
+                want = json.dumps(dict(json_schema=schema)).encode()
+                assert b"[MODEL_SETTINGS]" + want + b"[/MODEL_SETTINGS]" in prompt, (endpoint, prompt[:480])
+                print(f"[PASS] {endpoint} schema without thinking")
+            for invalid in [None, 3, "{}", []]:
+                bad = dict(type="json_schema", json_schema=dict(name="bad", schema=invalid))
+                try:
+                    _http_json(base + "/chat/completions", dict(model="mistral-5-mini", messages=[msg],
+                                                               max_tokens=1, response_format=bad))
+                except HTTPError as err:
+                    assert err.code == 400, err
+                else:
+                    raise AssertionError(f"accepted invalid schema {invalid!r}")
+            print("[PASS] malformed schema envelopes")
 
 
 if __name__ == "__main__":
