@@ -609,6 +609,100 @@ def test_tokenizer_and_generation(tmp: str) -> None:
     print(f"[PASS] live_cpu_generation: produced {len(p_gen.stdout.strip())} bytes cleanly")
 
 
+def test_mistral5_stream_tool_retry(tmp: str) -> None:
+    """A streamed chat request retries an invalid tool call like a plain one."""
+    if not os.path.exists(DS4_SERVER_BIN):
+        print("[SKIP] mistral5_stream_tool_retry (ds4-server not built)")
+        return
+
+    # [THINK] -> P -> [/THINK] -> [TOOL_CALLS] -> A -> [ARGS] -> { -> } -> EOS,
+    # and with the same weight { -> EOS, which leaves the JSON open.
+    gguf = os.path.join(tmp, "retry.gguf")
+    cfg = m5c.mini_config()
+    tensors = m5c.make_synthetic_weights(cfg)
+    dim = cfg["dim"]
+    for _, arr, _ in tensors.values():
+        arr[:] = array.array("f", [0.0]) * len(arr)
+    tensors["output_norm.weight"][1][:] = array.array("f", [1.0]) * dim
+    chain = ((34, 144), (144, 35), (35, 9), (9, 129), (129, 32), (32, 187), (187, 189), (187, 2), (189, 2))
+    for i, src in enumerate(sorted({a for a, _ in chain})):
+        tensors["token_embd.weight"][1][src * dim + i] = 1.0
+        for a, dst in chain:
+            if a == src:
+                tensors["output.weight"][1][dst * dim + i] = 2.0
+    w = m5c.GGUFWriter()
+    m5c.write_mistral5_metadata(w, cfg, *m5c.build_synthetic_tekken_tokens(cfg["vocab_size"]))
+    for name, (shape, arr, _) in tensors.items():
+        w.add_tensor(name, shape, m5c.QTYPE_F32, arr.tobytes())
+    w.write(gguf)
+
+    port = _free_port()
+    base = f"http://127.0.0.1:{port}/v1"
+    cmd = [DS4_SERVER_BIN, "--cpu", "-m", gguf, "--ctx", "2048", "--host", "127.0.0.1", "--port", str(port)]
+    env = dict(os.environ, DS4_LOCK_FILE=os.path.join(tmp, "retry.lock"))
+    body = {"model": "mistral-5-mini", "messages": [{"role": "user", "content": "Q"}], "think": True,
+            "reasoning_effort": "low", "temperature": 1.0, "max_tokens": 64,
+            "tools": [{"type": "function", "function": {"name": "A", "parameters": {"type": "object"}}}]}
+
+    def streamed(seed: int) -> tuple[str, str, str, list]:
+        data = json.dumps(dict(body, seed=seed, stream=True)).encode("utf-8")
+        req = urllib.request.Request(base + "/chat/completions", data=data,
+                                     headers={"Content-Type": "application/json"})
+        finish, reasoning, content, calls = "", "", "", []
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            for raw in resp:
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data: ") or line == "data: [DONE]":
+                    continue
+                for choice in json.loads(line[6:]).get("choices", []):
+                    delta = choice.get("delta", {})
+                    reasoning += delta.get("reasoning_content") or ""
+                    content += delta.get("content") or ""
+                    calls += [(c["function"].get("name"), c["function"].get("arguments"))
+                              for c in delta.get("tool_calls") or []]
+                    finish = choice.get("finish_reason") or finish
+        return finish, reasoning, content, calls
+
+    retried = 0
+    with tempfile.TemporaryFile(mode="w+") as log:
+        proc = subprocess.Popen(cmd, stdout=log, stderr=log, env=env)
+        try:
+            for _ in range(100):
+                if proc.poll() is not None:
+                    log.seek(0)
+                    raise RuntimeError(log.read())
+                try:
+                    _http_json(base + "/models")
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            else:
+                raise RuntimeError("ds4-server did not become ready")
+            # The seed decides whether { is closed. Each seed runs plain and
+            # streamed; both sample the same tokens and must end the same way.
+            for seed in range(1, 33):
+                r = _http_json(base + "/chat/completions", dict(body, seed=seed))
+                plain = r["choices"][0]
+                want = [(c["function"]["name"], c["function"]["arguments"])
+                        for c in plain["message"].get("tool_calls") or []]
+                finish, reasoning, content, calls = streamed(seed)
+                assert (finish, calls) == (plain["finish_reason"], want), (seed, finish, calls, plain)
+                assert content == "" and "[" not in reasoning, (seed, content, reasoning)
+                if finish == "tool_calls":
+                    assert calls == [("A", "{}")], (seed, calls)
+                    # Two think blocks reached the client: the first answer was withheld.
+                    retried += reasoning == "PP"
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+    assert retried, "no seed closed the JSON only on the second answer"
+    print(f"[PASS] mistral5_stream_tool_retry ({retried} of 32 seeds retried)")
+
+
 def detect_gpu_flag() -> str | None:
     if sys.platform == "darwin":
         return "--metal"
@@ -1336,6 +1430,7 @@ def main() -> None:
         test_real_checkpoint_converter(tmp)
         test_tekken_pieces(tmp)
         test_tokenizer_and_generation(tmp)
+        test_mistral5_stream_tool_retry(tmp)
         test_metal_vs_cpu_parity(tmp)
         test_metal_ssd_streaming_parity(tmp)
         test_ssd_read_ahead(tmp)
