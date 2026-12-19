@@ -74836,16 +74836,20 @@ static void m5_ssd_lru_demote(ds4_m5_gpu_graph *g, int32_t s) {
  * away layer 0 just as the next chunk gets there. Give the least used
  * experts back to the next layer first. This only changes eviction order.
  * All the experts in this chunk still run, including the ones at the tail. */
-static void m5_ssd_retain_hot(ds4_m5_gpu_graph *g, const int32_t *map,
-                              const uint32_t *counts, uint32_t ne) {
+static void m5_ssd_retain_hot(ds4_m5_gpu_graph *g, const int32_t *map, uint32_t *counts,
+                              const uint32_t *first_counts, uint32_t ne) {
     const uint32_t keep = g->ssd_keep_per_layer;
     if (!keep || keep >= ne) return;
-    uint32_t used = 0;
-    for (uint32_t e = 0; e < ne; e++) used += counts[e] != 0;
+    uint32_t used = 0, hi = 0;
+    for (uint32_t e = 0; e < ne; e++) {
+        if (first_counts) counts[e] += first_counts[e];
+        used += counts[e] != 0;
+        if (counts[e] > hi) hi = counts[e];
+    }
     if (used <= keep) return;
 
     /* Find the cutoff frequency without sorting. On a tie keep lower IDs. */
-    uint32_t lo = 1, hi = g->ssd_max_rows;
+    uint32_t lo = 1;
     while (lo < hi) {
         const uint32_t mid = (lo + hi) / 2;
         uint32_t above = 0;
@@ -75251,7 +75255,7 @@ static bool m5_ssd_decode(ds4_m5_gpu_graph *g, const ds4_layer_weights *l,
  * `top_idx` must already be populated in `g->ssd_top_idx_host` before calling. */
 static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_weights *l,
                                            uint32_t il, uint32_t T, const m5_ssd_ahead *ahead,
-                                           bool *up_done) {
+                                           bool *up_done, uint32_t *pair_counts, bool first) {
 #ifdef __APPLE__
     (void)ahead;
 #endif
@@ -75271,7 +75275,9 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
     int32_t *layer_map = g->ssd_layer_slot + (size_t)il * NE;
     /* The CUDA grid has one channel per cache slot. Bound its width by
      * the busiest actual expert, rather than all tokens times top-k. */
-    uint32_t counts[DS4_MAX_EXPERT] = {0};
+    uint32_t scratch[DS4_MAX_EXPERT];
+    uint32_t *counts = first ? pair_counts : scratch;
+    memset(counts, 0, NE * sizeof(*counts));
     g->ssd_max_rows = 1;
     for (uint32_t i = 0; i < total; i++) {
         const uint32_t e = (uint32_t)top_idx[i];
@@ -75337,7 +75343,9 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
         n_miss++;
     }
 
-    if (ok && T >= 64) m5_ssd_retain_hot(g, layer_map, counts, NE);
+    /* A pair fits all experts of this layer. Apply its retention budget once,
+     * after both chunks, without changing the per-chunk execution grid. */
+    if (ok && T >= 64 && !first) m5_ssd_retain_hot(g, layer_map, counts, pair_counts, NE);
     if (ok && n_miss && T == 1 && up_done && g->tp_world <= 1 && K <= DS4_MAX_EXPERT_USED) {
         ok = m5_ssd_decode(g, l, misses, n_miss);
         *up_done = ok;
@@ -75864,6 +75872,7 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
      * Only the last chunk can let read-ahead evict this layer's experts. */
     ds4_gpu_tensor *last_R = g->R;
     const uint32_t chunks = paired ? 2u : 1u;
+    uint32_t pair_counts[DS4_MAX_EXPERT];
     for (uint32_t pass = 0; pass < chunks * g_ds4_m5.n_blocks && ok; pass++) {
         const uint32_t il = paired ? pass / 2u : pass;
         const bool first = paired && pass % 2u == 0;
@@ -76006,7 +76015,8 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                 ok = ok && ds4_gpu_flush_commands() != 0;
 #endif
                 m5_ssd_ahead_finish(g, ahead, ok ? T * K : 0);
-                ok = ok && m5_ssd_prepare_layer_from_host(g, l, il, T, ahead, &up_done);
+                ok = ok && m5_ssd_prepare_layer_from_host(g, l, il, T, ahead, &up_done,
+                                                          paired ? pair_counts : NULL, first);
                 if (ok && predict) m5_ssd_ahead_start(g, ahead, &w->layer[next], next, sample * K);
             }
             const uint32_t up = l->ffn_up_exps->type, down = l->ffn_down_exps->type;
@@ -76311,7 +76321,8 @@ static bool m5_graph_mtp_predict_ex(ds4_m5_gpu_graph *g, const ds4_model *m, con
                 memset(&mtp_l, 0, sizeof(mtp_l));
                 mtp_l.ffn_up_exps = w->m5_mtp_up_exps;
                 mtp_l.ffn_down_exps = w->m5_mtp_down_exps;
-                ok = ok && m5_ssd_prepare_layer_from_host(g, &mtp_l, g_ds4_m5.n_blocks, 1, NULL, NULL);
+                ok = ok && m5_ssd_prepare_layer_from_host(g, &mtp_l, g_ds4_m5.n_blocks, 1,
+                                                          NULL, NULL, NULL, false);
                 ok = ok && ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(g->moe_h, g->latent,
                               g->ssd_slots_gpu, g->ssd_up_pool, w->m5_mtp_up_exps->type,
                               1, g->ssd_n_slots, K, g->ssd_max_rows, LD, FE, g_ds4_m5.sqrelu_clamp);

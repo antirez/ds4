@@ -918,7 +918,10 @@ def test_ssd_read_ahead(tmp: str) -> None:
     if gpu == "--metal":
         # Two full pairs plus a decode tail, with and without room for read-ahead.
         full = "ABCDEFGH" * 8 + "IJKLMNOP" * 8 + "QRSTUVWX" * 8 + "YXWVUTSR" * 8 + "Z"
-        cases = [(64, 16, full), (64, 32, full), (97, 16, "ABCDEFGH" * 12 + "I" + "YXWVUTSR" * 9)]
+        unequal = "ABCDEFGH" * 12 + "I" + "YXWVUTSR" * 9
+        # At 24 slots the unequal pair revisits experts retained by the first pair.
+        cases = [(64, 16, full), (64, 32, full), (97, 16, unequal),
+                 (97, 24, "QRSTUVWX" * 24 + "YZ" + unequal)]
         for chunk, slots, prompt in cases:
             args = [DS4_BIN, gpu, "-m", path, "--ssd-streaming", "--ssd-streaming-cache-experts", str(slots),
                     "--raw", "-p", prompt, "--prefill-chunk", str(chunk), "--ctx", "512", "--temp", "0", "-n", "8"]
@@ -932,7 +935,7 @@ def test_ssd_read_ahead(tmp: str) -> None:
                 assert profile, p.stderr
                 reads.append(sum(map(int, profile.groups())))
             assert results[0] == results[1], results
-            if slots == 16:
+            if slots < 32:
                 assert reads[1] < reads[0], reads
             print(f"[PASS] Metal SSD paired prefill: chunk {chunk}, {slots} slots, same generation with "
                   f"{reads[1]} vs {reads[0]} expert reads")
