@@ -232,6 +232,7 @@ static char *json_minify_raw_value(const char *json) {
 }
 
 #define SERVER_IMAGE_MARKER_BYTES 64
+#define SERVER_IMAGE_MARKER_PREFIX "\036" "DS4_IMAGE_"
 
 typedef struct {
     char marker[SERVER_IMAGE_MARKER_BYTES];
@@ -315,8 +316,7 @@ static bool server_image_inputs_push_base64(server_image_inputs *images,
         memset(nonce + sizeof(fallback), 0, sizeof(nonce) - sizeof(fallback));
     }
     static const char hex[] = "0123456789abcdef";
-    size_t pos = (size_t)snprintf(image.marker, sizeof(image.marker),
-                                  "\036" "DS4_IMAGE_");
+    size_t pos = (size_t)snprintf(image.marker, sizeof(image.marker), SERVER_IMAGE_MARKER_PREFIX);
     for (size_t i = 0; i < sizeof(nonce) && pos + 2 < sizeof(image.marker); i++) {
         image.marker[pos++] = hex[nonce[i] >> 4];
         image.marker[pos++] = hex[nonce[i] & 15];
@@ -3206,6 +3206,7 @@ static chat_msgs ds41_message_views(const chat_msgs *msgs, chat_msgs *fragments,
             chat_msgs_push(&views, *m);
             continue;
         }
+        const int first_view = views.len;
         size_t begin = 0, length = strlen(m->content);
         for (int j = 0; j <= m->tool_results_len; j++) {
             const tool_result_span *span = j < m->tool_results_len ? &m->tool_results[j] : NULL;
@@ -3223,6 +3224,17 @@ static chat_msgs ds41_message_views(const chat_msgs *msgs, chat_msgs *fragments,
                 chat_msgs_push(fragments, result);
                 chat_msgs_push(&views, result);
                 begin = span->end;
+            }
+        }
+        /* Only the views borrow images. The owned fragments free just their strings. */
+        size_t image = 0;
+        for (int j = first_view; j < views.len && image < m->images.len; j++) {
+            chat_msg *view = &views.v[j];
+            view->images.v = m->images.v + image;
+            const char *p = view->content;
+            while (image < m->images.len && (p = strstr(p, m->images.v[image].marker))) {
+                p += strlen(m->images.v[image++].marker);
+                view->images.len++;
             }
         }
     }
@@ -3697,6 +3709,42 @@ static void append_mistral_tools(buf *out, const char *schemas, mistral_literals
     }
 }
 
+/* v15 joins adjacent user texts before moving a single trailing image to the front. */
+static void mistral_turn(buf *out, mistral_literals *data, const chat_msg **turn, int count) {
+    if (count == 1 && !turn[0]->images.len) {
+        mistral_text(out, data, turn[0]->content);
+        return;
+    }
+    const size_t start = out->len;
+    size_t images = 0;
+    const char *trailing = NULL;
+    for (int i = 0; i < count; i++) {
+        const chat_msg *m = turn[i];
+        const char *text = m->content;
+        if (!text || !*text) continue;
+        const server_image_inputs *in = &m->images;
+        if (out->len > start && !trailing &&
+            (!in->len || strncmp(text, in->v[0].marker, strlen(in->v[0].marker))))
+            buf_puts(out, "\n\n");
+        const size_t len = strlen(text);
+        buf_append(out, text, len);
+        trailing = NULL;
+        if (in->len) {
+            images += in->len;
+            const char *last = in->v[in->len - 1].marker;
+            const size_t n = strlen(last);
+            if (len >= n && !memcmp(text + len - n, last, n)) trailing = last;
+        }
+    }
+    if (images == 1 && trailing) {
+        const size_t n = strlen(trailing);
+        char *p = out->ptr + start;
+        memmove(p + n, p, out->len - start - n);
+        memcpy(p, trailing, n);
+    }
+    mistral_literal(data, out, start);
+}
+
 static char *render_mistral5_chat(const chat_msgs *msgs, int start, const char *schemas,
                                   ds4_think_mode mode, bool live_tail,
                                   const stop_list *initial_order, mistral_literals *data) {
@@ -3720,11 +3768,13 @@ static char *render_mistral5_chat(const chat_msgs *msgs, int start, const char *
                 if (settings) buf_printf(&out, "[MODEL_SETTINGS]%s[/MODEL_SETTINGS]", settings);
             }
             buf_puts(&out, "[INST]");
-            mistral_text(&out, data, m->content);
+            const int first = i;
+            while (i + 1 < views.len && !strcmp(ordered[i + 1]->role, "user")) i++;
+            mistral_turn(&out, data, ordered + first, i - first + 1);
             buf_puts(&out, "[/INST]");
         } else if (!strcmp(m->role, "tool") || !strcmp(m->role, "function")) {
             buf_puts(&out, "[TOOL_RESULTS]");
-            mistral_text(&out, data, m->content);
+            mistral_turn(&out, data, ordered + i, 1);
             buf_puts(&out, "[/TOOL_RESULTS]");
         } else if (!strcmp(m->role, "assistant")) {
             if (m->reasoning && *m->reasoning) {
@@ -3843,6 +3893,22 @@ static bool request_tokenize_multimodal_prompt(ds4_engine *e, server *s,
     for (int i = 0; i < msgs->len; i++) {
         for (size_t j = 0; j < msgs->v[i].images.len; j++)
             inputs[next++] = &msgs->v[i].images.v[j];
+    }
+
+    /* Parallel tool results may render in call order rather than arrival order. */
+    if (r->model_syntax == SERVER_MODEL_SYNTAX_MISTRAL5 && count > 1) {
+        const char *p = r->prompt_text;
+        next = 0;
+        while (next + 1 < count && (p = strstr(p, SERVER_IMAGE_MARKER_PREFIX))) {
+            for (size_t j = next; j < count; j++) {
+                if (strncmp(p, inputs[j]->marker, strlen(inputs[j]->marker))) continue;
+                server_image_input *found = inputs[j];
+                inputs[j] = inputs[next];
+                inputs[next++] = found;
+                break;
+            }
+            p += sizeof(SERVER_IMAGE_MARKER_PREFIX) - 1;
+        }
     }
 
     bool ok = true;
@@ -23123,6 +23189,13 @@ static void test_anthropic_tool_image_output(void) {
     TEST_ASSERT(msgs.len == 1 && msgs.v[0].images.len == 1);
     TEST_ASSERT(strstr(msgs.v[0].content, "<tool_result>read image") != NULL);
     TEST_ASSERT(strstr(msgs.v[0].content, msgs.v[0].images.v[0].marker) != NULL);
+    char *tail = render_live_tool_tail_for_syntax(SERVER_MODEL_SYNTAX_MISTRAL5, &msgs, 0,
+                                                  NULL, DS4_THINK_NONE);
+    buf expected = {0};
+    buf_printf(&expected, "</s>[TOOL_RESULTS]%sread image[/TOOL_RESULTS]", msgs.v[0].images.v[0].marker);
+    TEST_ASSERT(!strcmp(tail, expected.ptr));
+    buf_free(&expected);
+    free(tail);
     chat_msgs_free(&msgs);
     buf_free(&json);
     const char *invalid[] = {

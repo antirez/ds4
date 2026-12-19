@@ -9,12 +9,18 @@ from itertools import groupby
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 import time
 
 from test_mistral5_parity import DS4_BIN, DS4_SERVER_BIN, _free_port, _http_json, m5c, run
+
+
+# One merged patch and one end marker in both encoders.
+PNG = ("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1Pe"
+       "AAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC")
 
 
 def cases():
@@ -27,6 +33,16 @@ def cases():
     yield "literal foreign markers", dict(messages=[dict(user, content="Print <think>, <tool_call> and [gMASK].")])
     quote = "The marker [TOOL_CALLS] starts a call and [ARGS] starts its arguments."
     yield "literal Tekken markers", dict(messages=[dict(user, content=quote)], tools=[tool], reasoning_effort="low")
+
+    image = dict(type="image_url", image_url=dict(url=PNG))
+    a, b = (dict(type="text", text=s) for s in ("a", "b"))
+    for label, parts in [("trailing image", [a, image]), ("leading image", [image, a]),
+                         ("interleaved image", [a, image, b]), ("two images", [a, image, image]),
+                         ("literal before image", [dict(a, text=quote), image])]:
+        yield label, dict(messages=[dict(user, content=parts)])
+    yield "joined user turns", dict(messages=[user, dict(user, content="Next")])
+    yield "joined text then image", dict(messages=[user, dict(user, content=[a, b, image])])
+    yield "joined image then text", dict(messages=[user, dict(user, content=[image, b])])
 
     first = dict(id="abcdefghi", type="function", function=dict(name="weather", arguments='{"city":"París"}'))
     second = dict(first, id="jklmnopqr", function=dict(name="weather", arguments='{"city":"東京"}'))
@@ -64,9 +80,11 @@ def chat_server(tmp, trace):
     for name, (shape, data, _) in m5c.make_synthetic_weights(cfg).items():
         writer.add_tensor(name, shape, m5c.QTYPE_F32, data.tobytes())
     writer.write(str(model))
+    vision = tmp / "vision.gguf"
+    m5c.build_synthetic_vision(str(vision))
     port = _free_port()
     base = f"http://127.0.0.1:{port}/v1"
-    cmd = [DS4_SERVER_BIN, "--cpu", "-m", model, "--ctx", "2048", "--trace", trace,
+    cmd = [DS4_SERVER_BIN, "--cpu", "-m", model, "--vision", vision, "--ctx", "2048", "--trace", trace,
            "--host", "127.0.0.1", "--port", str(port)]
     env = dict(os.environ, DS4_LOCK_FILE=str(tmp / "chat.lock"))
     with tempfile.TemporaryFile() as log, subprocess.Popen(cmd, env=env, stderr=log) as proc:
@@ -127,6 +145,7 @@ def main(tekken):
                 prompts = trace.read_bytes().split(b"\n--- rendered prompt ---\n")
                 assert len(prompts) == n + 1, label
                 actual = prompts[-1].split(b"\n\n--- generated text ---\n", 1)[0]
+                actual = re.sub(rb"\x1eDS4_IMAGE_[0-9a-f]{24}\x1f", b"[IMG][IMG_END]", actual)
                 assert actual == expected, (label, actual, expected)
                 count = len(expected) - sum(len(tokens[i]) - 1 for i in ids if i < special)
                 assert reply["usage"]["prompt_tokens"] == count, (label, reply["usage"], count)
@@ -141,6 +160,20 @@ def main(tekken):
                     got = dump_ids(tmp, vocab, actual.decode(), True)
                 assert got == ids, (label, got, ids)
                 print(f"[PASS] {label}: {len(ids)} tokens")
+
+            # Responses accepts image tool results. Render them in call order even when they arrive reversed.
+            calls = [dict(type="function_call", name="read", arguments="{}", call_id=key)
+                     for key in ("abcdefghi", "jklmnopqr")]
+            results = [dict(type="function_call_output", call_id=call["call_id"],
+                            output=[dict(type="input_text", text=call["call_id"]),
+                                    dict(type="input_image", image_url=PNG)]) for call in reversed(calls)]
+            _http_json(base + "/responses", dict(model="mistral-5-mini", max_output_tokens=1, temperature=0,
+                       input=[dict(role="user", content="Read both"), *calls, *results]))
+            prompt = trace.read_bytes().rsplit(b"\n--- rendered prompt ---\n", 1)[1]
+            prompt = re.sub(rb"\x1eDS4_IMAGE_[0-9a-f]{24}\x1f", b"[IMG][IMG_END]", prompt)
+            assert (b"[TOOL_RESULTS][IMG][IMG_END]abcdefghi[/TOOL_RESULTS]"
+                    b"[TOOL_RESULTS][IMG][IMG_END]jklmnopqr[/TOOL_RESULTS]") in prompt, prompt[:512]
+            print("[PASS] reversed image tool results")
 
 
 if __name__ == "__main__":
