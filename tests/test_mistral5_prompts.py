@@ -58,6 +58,13 @@ def cases():
     result = dict(role="tool", tool_call_id=first["id"], content="sunny")
     other = dict(result, tool_call_id=second["id"], content="rainy")
     yield "parallel calls in reverse result order", dict(messages=[user, calls, other, result], tools=[tool])
+    one = dict(calls, content=quote, tool_calls=[first])
+    two = dict(calls, content="Next", tool_calls=[second])
+    yield "split assistant calls", dict(messages=[user, one, two, other, result], tools=[tool])
+    yield "call after assistant text", dict(messages=[user, dict(role="assistant", content=quote),
+                                                       calls, other, result], tools=[tool])
+    yield "consecutive assistant text", dict(messages=[user, dict(role="assistant", content="First"),
+                                                       dict(role="assistant", content=quote), user])
     values = dict(city="007", amount="123", missing="null", flag="false", nested=[False, 123, None])
     typed = dict(first, function=dict(name="weather", arguments=json.dumps(values)))
     yield "quoted tool values", dict(messages=[user, dict(calls, tool_calls=[typed]), result], tools=[tool])

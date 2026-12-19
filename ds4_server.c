@@ -3746,6 +3746,23 @@ static void append_mistral_tools(buf *out, const char *schemas, mistral_literals
     }
 }
 
+static void prepare_tool_replay(server *s, request *r, chat_msgs *msgs) {
+    if (r->model_syntax == SERVER_MODEL_SYNTAX_MISTRAL5) {
+        /* A v15 assistant turn has one call list. Join it before lookup so
+         * two IDs from the same sampled block cannot replay that block twice. */
+        for (int i = 0; i + 1 < msgs->len; i++) {
+            chat_msg *a = &msgs->v[i], *b = &msgs->v[i + 1];
+            if (!a->calls.len || strcmp(a->role, "assistant") || strcmp(b->role, "assistant")) continue;
+            for (int j = 0; j < b->calls.len; j++) tool_calls_push(&a->calls, b->calls.v[j]);
+            free(b->calls.v);
+            b->calls = a->calls;
+            a->calls = (tool_calls){0};
+        }
+    }
+    kv_cache_restore_tool_memory_for_messages(s, msgs);
+    tool_memory_attach_to_messages(s, msgs, &r->tool_replay);
+}
+
 /* v15 joins adjacent user texts before moving a single trailing image to the front. */
 static void mistral_turn(buf *out, mistral_literals *data, const chat_msg **turn, int count) {
     if (count == 1 && !turn[0]->images.len) {
@@ -3823,13 +3840,25 @@ static char *render_mistral5_chat(const chat_msgs *msgs, int start, const char *
             mistral_turn(&out, data, ordered + i, 1);
             buf_puts(&out, "[/TOOL_RESULTS]");
         } else if (!strcmp(m->role, "assistant")) {
-            if (m->reasoning && *m->reasoning) {
-                buf_puts(&out, "[THINK]");
-                mistral_text(&out, data, m->reasoning);
-                buf_puts(&out, "[/THINK]");
+            const int first = i;
+            while (i + 1 < views.len && !strcmp(ordered[i + 1]->role, "assistant")) i++;
+            size_t text = out.len;
+            for (int j = first; j <= i; j++) {
+                const chat_msg *part = ordered[j];
+                if (part->reasoning && *part->reasoning) {
+                    mistral_literal(data, &out, text);
+                    buf_puts(&out, "[THINK]");
+                    mistral_text(&out, data, part->reasoning);
+                    buf_puts(&out, "[/THINK]");
+                    text = out.len;
+                }
+                if (part->content && *part->content) {
+                    if (out.len > text) buf_puts(&out, "\n\n");
+                    buf_puts(&out, part->content);
+                }
             }
-            mistral_text(&out, data, m->content);
-            append_mistral_calls(&out, &m->calls, data);
+            mistral_literal(data, &out, text);
+            for (int j = first; j <= i; j++) append_mistral_calls(&out, &ordered[j]->calls, data);
             buf_puts(&out, "</s>");
         }
     }
@@ -4578,8 +4607,7 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
     r->think_mode = ds4_think_mode_for_context(
         think_mode_from_enabled(thinking_enabled, reasoning_effort), ctx_size);
     ds4_apply_qwen4_sampling_defaults(e, r->think_mode, &r->sampling);
-    kv_cache_restore_tool_memory_for_messages(s, &msgs);
-    tool_memory_attach_to_messages(s, &msgs, &r->tool_replay);
+    prepare_tool_replay(s, r, &msgs);
     const char *active_tool_schemas = r->has_tools ? tool_schemas : NULL;
     r->prompt_preserves_reasoning =
         chat_history_uses_tool_context(&msgs, active_tool_schemas);
@@ -4787,8 +4815,7 @@ static bool parse_anthropic_request(ds4_engine *e, server *s, const char *body, 
         request_free(r);
         return false;
     }
-    kv_cache_restore_tool_memory_for_messages(s, &msgs);
-    tool_memory_attach_to_messages(s, &msgs, &r->tool_replay);
+    prepare_tool_replay(s, r, &msgs);
     r->tail_literals.engine = e;
     anthropic_prepare_live_continuation(s, r, &msgs);
     const char *active_tool_schemas = r->has_tools ? tool_schemas : NULL;
@@ -5807,8 +5834,7 @@ static bool parse_responses_request(ds4_engine *e, server *s, const char *body, 
         request_free(r);
         return false;
     }
-    kv_cache_restore_tool_memory_for_messages(s, &msgs);
-    tool_memory_attach_to_messages(s, &msgs, &r->tool_replay);
+    prepare_tool_replay(s, r, &msgs);
     r->prompt_preserves_reasoning =
         chat_history_uses_tool_context(&msgs, active_tool_schemas);
     r->tail_literals.engine = e;
@@ -18978,6 +19004,33 @@ static void test_mistral5_literal_controls(void) {
     request_free(&r);
 }
 
+static void test_mistral5_split_calls(void) {
+    server s = {0};
+    pthread_mutex_init(&s.tool_mu, NULL);
+    const char *block = "[TOOL_CALLS]a[ARGS]{ \"x\":1 }[TOOL_CALLS]b[ARGS]{}";
+    tool_memory_put(&s, "first", block);
+    tool_memory_put(&s, "second", block);
+    const char *json = "[{\"role\":\"user\",\"content\":\"read\"},"
+        "{\"role\":\"assistant\",\"content\":\"one\",\"tool_calls\":[{\"id\":\"first\","
+        "\"function\":{\"name\":\"a\",\"arguments\":\"{\\\"x\\\":1}\"}}]},"
+        "{\"role\":\"assistant\",\"content\":\"two\",\"tool_calls\":[{\"id\":\"second\","
+        "\"function\":{\"name\":\"b\",\"arguments\":\"{}\"}}]},"
+        "{\"role\":\"tool\",\"tool_call_id\":\"second\",\"content\":\"B\"},"
+        "{\"role\":\"tool\",\"tool_call_id\":\"first\",\"content\":\"A\"}]";
+    chat_msgs msgs = {0};
+    TEST_ASSERT(parse_messages(&json, &msgs));
+    request r = {.model_syntax = SERVER_MODEL_SYNTAX_MISTRAL5};
+    prepare_tool_replay(&s, &r, &msgs);
+    char *prompt = render_mistral5_chat(&msgs, 0, NULL, NULL, DS4_THINK_NONE, false, NULL, NULL);
+    TEST_ASSERT(!strcmp(prompt, "<s>[INST]read[/INST]one\n\ntwo[TOOL_CALLS]a[ARGS]{ \"x\":1 }"
+                        "[TOOL_CALLS]b[ARGS]{}</s>[TOOL_RESULTS]A[/TOOL_RESULTS]"
+                        "[TOOL_RESULTS]B[/TOOL_RESULTS]"));
+    free(prompt);
+    chat_msgs_free(&msgs);
+    tool_memory_free(&s.tool_mem);
+    pthread_mutex_destroy(&s.tool_mu);
+}
+
 static void test_mistral5_tool_round_trip(void) {
     const char *calls = "[TOOL_CALLS]read[ARGS]{\"path\":\"[TOOL_CALLS]\"}"
                         "[TOOL_CALLS]list[ARGS]{}";
@@ -23721,6 +23774,7 @@ static void ds4_server_unit_tests_run(void) {
     test_render_glm_chat_prompt_text();
     test_mistral5_literal_controls();
     test_mistral5_tool_round_trip();
+    test_mistral5_split_calls();
     test_render_qwen_chat_prompt_text();
     test_render_qwen_tool_round_trip();
     test_qwen_tool_visible_checkpoint_boundary();
