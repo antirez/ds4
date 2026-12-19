@@ -703,11 +703,10 @@ kernel void kernel_m5_dsa_scores_rows(
 template [[host_name("kernel_m5_dsa_scores_rows4")]] kernel decltype(kernel_m5_dsa_scores_rows<4>) kernel_m5_dsa_scores_rows<4>;
 template [[host_name("kernel_m5_dsa_scores_rows8")]] kernel decltype(kernel_m5_dsa_scores_rows<8>) kernel_m5_dsa_scores_rows<8>;
 
-/* ReLU produces many exactly equal zero scores. Preserve the CPU router's
- * lower-position tie break, including +/-0. Determine the Kth score by
- * four radix passes, then collect winners in position order. */
+/* Fast math can drop a floating-point zero check. Both signs must tie. */
 static inline uint m5_score_key(float x) {
-    const uint bits = as_type<uint>(x == 0.0f ? 0.0f : x);
+    const uint raw = as_type<uint>(x);
+    const uint bits = raw == 0x80000000u ? 0u : raw;
     return bits ^ ((bits >> 31) ? ~0u : 0x80000000u);
 }
 
@@ -723,28 +722,51 @@ kernel void kernel_m5_dsa_select(
     if (n <= k) return;
     device const float *row = scores + (uint64_t)t * (args.pos0 + args.n_tokens);
     device int32_t *dst = sel + (uint64_t)t * k;
-    threadgroup atomic_uint bins[256];
-    threadgroup uint threshold, need;
-    if (tid == 0) { threshold = 0; need = k; }
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        if (tid < 256) atomic_store_explicit(&bins[tid], 0u, memory_order_relaxed);
+    /* Long rows use 12/10/10 bits. Save the first cutoff bin during the
+     * second pass so the last pass can skip the full row when it fits. */
+    constexpr bool wide = Threads == 1024;
+    constexpr uint rounds = wide ? 3 : 4;
+    constexpr uint step_bits = wide ? 10 : 8;
+    constexpr uint first_bins = wide ? 4096 : 256;
+    constexpr uint capacity = wide ? 3072 : 1;
+    threadgroup atomic_uint bins[first_bins], cursor;
+    threadgroup uint keys[capacity];
+    threadgroup uint threshold, need, cutoff_count;
+    if (tid == 0) {
+        threshold = 0;
+        need = k;
+        cutoff_count = 0;
+        atomic_store_explicit(&cursor, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (uint pass = 0; pass < rounds; pass++) {
+        const uint nb = pass ? (1u << step_bits) : first_bins;
+        const uint shift = (rounds - 1 - pass) * step_bits;
+        const uint mask = pass ? (~0u << (shift + step_bits)) : 0u;
+        for (uint b = tid; b < nb; b += Threads)
+            atomic_store_explicit(&bins[b], 0u, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint mask = shift == 24 ? 0u : (~0u << (shift + 8));
-        for (uint j = tid; j < n; j += Threads) {
-            uint key = m5_score_key(row[j]);
-            if ((key & mask) == threshold)
-                atomic_fetch_add_explicit(&bins[(key >> shift) & 255], 1u, memory_order_relaxed);
+        const bool compact = wide && cutoff_count <= capacity;
+        const bool local = compact && pass == 2;
+        const uint len = local ? cutoff_count : n;
+        for (uint j = tid; j < len; j += Threads) {
+            const uint key = local ? keys[j] : m5_score_key(row[j]);
+            if ((key & mask) != threshold) continue;
+            atomic_fetch_add_explicit(&bins[(key >> shift) & (nb - 1)], 1u, memory_order_relaxed);
+            if (compact && pass == 1)
+                keys[atomic_fetch_add_explicit(&cursor, 1u, memory_order_relaxed)] = key;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        // A single SIMD group scans the 256 bins from high to low.
         if (sg == 0) {
             uint left = need;
-            for (int b = 255; b >= 0; b -= 32) {
+            for (int b = int(nb) - 1; b >= 0; b -= 32) {
                 const uint value = atomic_load_explicit(&bins[b - lane], memory_order_relaxed);
                 const uint prior = simd_prefix_exclusive_sum(value);
                 if (prior < left && prior + value >= left) {
                     threshold |= uint(b - lane) << shift;
                     need = left - prior;
+                    if (wide && pass == 0) cutoff_count = value;
                 }
                 const uint step = simd_sum(value);
                 if (step >= left) break;

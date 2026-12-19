@@ -5359,6 +5359,44 @@ static void test_metal_m5_dsa_exact(void) {
         ds4_gpu_tensor_free(qi);
     }
 }
+
+static void test_metal_m5_dsa_cutoff(void) {
+    /* The causal prefixes put 3071, 3072 and 3073 keys in one cutoff bin.
+     * Only the low ten bits of their scores differ. */
+    enum { T = 3, WIDTH = 131072, IH = 8, ID = 128, K = 2048, START = WIDTH - 3073 };
+    ds4_gpu_tensor *qi = ds4_gpu_tensor_alloc(T * IH * ID * sizeof(float));
+    ds4_gpu_tensor *wi = ds4_gpu_tensor_alloc(T * IH * sizeof(float));
+    ds4_gpu_tensor *keys = ds4_gpu_tensor_alloc(WIDTH * ID * sizeof(float));
+    ds4_gpu_tensor *scores = ds4_gpu_tensor_alloc(T * WIDTH * sizeof(float));
+    ds4_gpu_tensor *sel = ds4_gpu_tensor_alloc(T * K * sizeof(int32_t));
+    TEST_ASSERT(qi && wi && keys && scores && sel);
+    if (qi && wi && keys && scores && sel) {
+        float *q = ds4_gpu_tensor_contents(qi), *w = ds4_gpu_tensor_contents(wi);
+        float *k = ds4_gpu_tensor_contents(keys);
+        memset(q, 0, T * IH * ID * sizeof(float));
+        memset(w, 0, T * IH * sizeof(float));
+        memset(k, 0, WIDTH * ID * sizeof(float));
+        for (uint32_t t = 0; t < T; t++) q[t * IH * ID] = w[t * IH] = 1.0f;
+        for (uint32_t j = START; j < WIDTH; j++) k[j * ID] = 0x1p23f + (float)((j - START) / 4);
+        TEST_ASSERT(ds4_gpu_m5_dsa_select_tensor(sel, scores, qi, wi, keys, T, WIDTH - T, IH, ID, K));
+        TEST_ASSERT(ds4_gpu_synchronize());
+        const int32_t *got = ds4_gpu_tensor_contents(sel);
+        for (uint32_t t = 0; t < T; t++) {
+            const uint32_t end = WIDTH - T + t + 1;
+            const uint32_t tie = START + (end - K - START) / 4 * 4;
+            int32_t want[K];
+            uint32_t i = 0;
+            for (uint32_t j = tie + 4; j < end; j++) want[i++] = (int32_t)j;
+            for (uint32_t j = tie; i < K; j++) want[i++] = (int32_t)j;
+            TEST_ASSERT(memcmp(got + t * K, want, sizeof(want)) == 0);
+        }
+    }
+    ds4_gpu_tensor_free(sel);
+    ds4_gpu_tensor_free(scores);
+    ds4_gpu_tensor_free(keys);
+    ds4_gpu_tensor_free(wi);
+    ds4_gpu_tensor_free(qi);
+}
 #endif
 
 static void test_metal_kernel_group(void) {
@@ -5371,6 +5409,7 @@ static void test_metal_kernel_group(void) {
     test_metal_q8_0_decode_pair_exact();
 #if defined(__APPLE__)
     test_metal_m5_dsa_exact();
+    test_metal_m5_dsa_cutoff();
     test_metal_f16_compressor_pair_state_store_exact();
     test_metal_compressor_ape_add_exact();
     test_metal_compressor_ratio4_pack_exact();
