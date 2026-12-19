@@ -336,7 +336,10 @@ Smaller batches can involve a lot more disk reads. See the
 The default reasoning effort is high. Use `--think-low` or `--think-max`
 to change it. With `--nothink` we omit the reasoning request, but the
 model can still decide to reason. Sampling defaults are temperature 1,
-top-p 1 and min-p 0.005. Use `--temp 0` for greedy decoding.
+top-p 1 and min-p 0.05 on Nano and Flash. We found that this cuts down on
+stray words in other languages, especially in long replies. You can try
+Mistral's recommended setting with `--min-p 0.005`. Use `--temp 0` for
+greedy decoding.
 
 ## Vision
 

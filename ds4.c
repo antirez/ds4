@@ -80862,7 +80862,10 @@ void ds4_apply_qwen4_sampling_defaults(ds4_engine *e, ds4_think_mode mode,
                                        ds4_sampling_options *options) {
     if (!options) return;
     if (ds4_engine_is_mistral5(e)) {
-        if (!options->min_p_set) options->min_p = 0.005f;
+        /* On Nano and Flash the wider tail often mixes languages mid-sentence. */
+        if (!options->min_p_set)
+            options->min_p = DS4_MODEL_VARIANT == DS4_VARIANT_MISTRAL5_MINI
+                ? 0.005f : DS4_DEFAULT_MIN_P;
         return;
     }
     if (!ds4_engine_is_qwen4_35b(e)) return;
