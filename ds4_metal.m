@@ -55015,6 +55015,7 @@ int ds4_gpu_qwen4_hc_mix_rows_tensor(ds4_gpu_tensor *mixed, const ds4_gpu_tensor
 enum {
     M5_K_EMBED = 0,
     M5_K_WR_READ_RMS,
+    M5_K_WR_READ_RMS3_WIDE,
     M5_K_WR_WRITE,
     M5_K_RMSNORM,
     M5_K_LAYERNORM,
@@ -55047,6 +55048,7 @@ enum {
 static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_embed_replicate",
     "kernel_m5_wr_read_rms",
+    "kernel_m5_wr_read_rms3_wide",
     "kernel_m5_wr_write",
     "kernel_m5_rmsnorm",
     "kernel_m5_layernorm",
@@ -55148,6 +55150,15 @@ int ds4_gpu_m5_embed_replicate_tensor(
                        MTLSizeMake((n_embd + 255u) / 256u, n_tokens, 1), MTLSizeMake(256, 1, 1));
 }
 
+static bool m5_wr_read_wide_ok(void) {
+    if (!g_initialized && !ds4_gpu_init()) return false;
+    @autoreleasepool {
+        id<MTLComputePipelineState> __strong *p = &g_m5_pipelines[M5_K_WR_READ_RMS3_WIDE];
+        if (!*p) *p = ds4_gpu_get_pipeline(m5_kernel_names[M5_K_WR_READ_RMS3_WIDE]);
+        return *p && (*p).maxTotalThreadsPerThreadgroup >= 1024u;
+    }
+}
+
 int ds4_gpu_m5_wr_read_rms_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *R,
         const void *model_map, uint64_t model_size, uint64_t read_offset, uint64_t norm_offset,
@@ -55160,6 +55171,12 @@ int ds4_gpu_m5_wr_read_rms_tensor(
         !qwen4_bind_weight(&b[2], model_map, model_size, norm_offset, (uint64_t)n_embd * sizeof(float), "m5 norm") ||
         !qwen4_bind_tensor(&b[3], out, (uint64_t)n_tokens * n_embd * sizeof(float), "m5 wr_read out")) {
         return 0;
+    }
+    /* A decode row is one threadgroup; 256 threads leave it latency bound.
+     * The wide kernel strides by 1024, so it needs a pipeline that allows them. */
+    if (n_wr == 3u && n_tokens <= 2u && n_embd >= 1024u && n_embd <= 6144u && m5_wr_read_wide_ok()) {
+        return m5_dispatch(M5_K_WR_READ_RMS3_WIDE, &args, sizeof(args), b, 4,
+                           MTLSizeMake(n_tokens, 1, 1), MTLSizeMake(1024, 1, 1));
     }
     const NSUInteger tg = n_embd >= 256u ? 256u : 128u;
     return m5_dispatch(M5_K_WR_READ_RMS, &args, sizeof(args), b, 4,

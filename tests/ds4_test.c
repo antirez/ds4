@@ -5056,6 +5056,39 @@ cleanup:
     free(weights);
 }
 
+/* One- and two-row reads use the wide kernel; three rows use the generic one.
+ * Both must give the same bits for the same row. */
+static void test_metal_m5_wr_read_wide(void) {
+    enum { E = 5632, ROWS = 3 };
+    const size_t page = (size_t)getpagesize();
+    const size_t model_bytes = (E + page / sizeof(float)) * sizeof(float);
+    float *model = NULL;
+    TEST_ASSERT(posix_memalign((void **)&model, page, model_bytes) == 0);
+    if (!model) return;
+    model[0] = 0.7f, model[1] = -1.3f, model[2] = 0.2f;
+    for (uint32_t d = 0; d < E; d++) model[4 + d] = (float)((int)(d % 23) - 11) / 17.0f;
+    TEST_ASSERT(ds4_gpu_set_model_map(model, model_bytes));
+    ds4_gpu_tensor *R = ds4_gpu_tensor_alloc((uint64_t)ROWS * 3 * E * sizeof(float));
+    ds4_gpu_tensor *wide = ds4_gpu_tensor_alloc((uint64_t)ROWS * E * sizeof(float));
+    ds4_gpu_tensor *base = ds4_gpu_tensor_alloc((uint64_t)ROWS * E * sizeof(float));
+    TEST_ASSERT(R && wide && base);
+    if (R && wide && base) {
+        float *r = ds4_gpu_tensor_contents(R);
+        for (uint32_t i = 0; i < ROWS * 3 * E; i++) r[i] = (float)((int)((i * 2654435761u) % 4001u) - 2000) / 997.0f;
+        TEST_ASSERT(ds4_gpu_m5_wr_read_rms_tensor(wide, R, model, model_bytes, 0, 4 * sizeof(float),
+                                                  2, E, 3, 1e-5f));
+        TEST_ASSERT(ds4_gpu_m5_wr_read_rms_tensor(base, R, model, model_bytes, 0, 4 * sizeof(float),
+                                                  ROWS, E, 3, 1e-5f));
+        TEST_ASSERT(ds4_gpu_synchronize());
+        TEST_ASSERT(!memcmp(ds4_gpu_tensor_contents(wide), ds4_gpu_tensor_contents(base),
+                            2 * E * sizeof(float)));
+    }
+    ds4_gpu_tensor_free(base);
+    ds4_gpu_tensor_free(wide);
+    ds4_gpu_tensor_free(R);
+    free(model);
+}
+
 static void test_metal_router_weights_batch_exact(void) {
     typedef struct {
         const char *name;
@@ -5346,6 +5379,7 @@ static void test_metal_kernel_group(void) {
     test_metal_router_simd_finalize_exact();
     test_metal_router_weights_batch_exact();
     test_metal_m5_conv4_qkv();
+    test_metal_m5_wr_read_wide();
 #endif
 }
 

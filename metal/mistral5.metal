@@ -165,6 +165,46 @@ kernel void kernel_m5_wr_read_rms(
     }
 }
 
+/* The three-stream read for one or two decode rows with 1024 threads. The
+ * first 256 threads add the squares in the order of kernel_m5_wr_read_rms
+ * with 256 threads, so the result is identical. Rows up to 6144 wide. */
+kernel void kernel_m5_wr_read_rms3_wide(
+        constant ds4_metal_args_m5_wr_read_rms & args,
+        device const float *R,
+        device const float *read_logits,
+        device const float *norm_w,
+        device float       *out,
+        uint t   [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]]) {
+    const uint E = args.n_embd;
+    device const float *Rt = R + (uint64_t)t * 3u * E;
+    device float *ot = out + (uint64_t)t * E;
+    const float a = m5_sigmoid(read_logits[0]);
+    const float b = m5_sigmoid(read_logits[1]);
+    const float c = m5_sigmoid(read_logits[2]);
+    threadgroup float row[6144];
+    threadgroup float smem[256];
+    for (uint d = tid; d < E; d += 1024u) {
+        float acc = a * Rt[d];
+        acc += b * Rt[E + d];
+        acc += c * Rt[2u * E + d];
+        row[d] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 256u) {
+        float partial = 0.0f;
+        for (uint d = tid; d < E; d += 256u) partial += row[d] * row[d];
+        smem[tid] = partial;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128u; stride > 0; stride >>= 1) {
+        if (tid < stride) smem[tid] += smem[tid + stride];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float inv = rsqrt(smem[0] / (float)E + args.eps);
+    for (uint d = tid; d < E; d += 1024u) ot[d] = row[d] * inv * norm_w[d];
+}
+
 /* --- 3. Wide Residual Writer (with optional fused u0 + u1 add) ---------- */
 
 struct ds4_metal_args_m5_wr_write {
