@@ -40,7 +40,9 @@ If you already have a three-part BF16 GGUF with the n-gram table in the last sha
 Start `./ds4` with either file and type `/read image.png` at the prompt.
 You can also use `view_image` in `ds4-agent` or send an image to
 [`ds4-server`](SERVER.md#images). On Metal, CUDA and ROCm the encoder
-loads at startup, even when streaming experts from the SSD on Metal.
+loads at startup, even when streaming experts from the SSD on Metal or CUDA.
+On CUDA, `DS4_QWEN4_NO_VISION=1` skips it to leave more VRAM for the expert
+cache: see [SSD streaming on CUDA](QWEN4_CUDA_SSD_STREAMING.md).
 If you supply `--vision FILE`, DwarfStar uses that encoder instead.
 
 The filenames are the same as for the original text-only release.
