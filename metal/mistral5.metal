@@ -637,6 +637,51 @@ kernel void kernel_m5_dsa_scores_mm(
     }
 }
 
+// M1 Max Nano: 2x2 SIMD groups, each evaluating 32 query heads x 32 keys.
+kernel void kernel_m5_dsa_scores_mm_4x4(
+        constant ds4_metal_args_m5_dsa_select &a,
+        device const float *qi, device const float *wi,
+        device const float *keys, device float *scores,
+        uint2 group [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint M = 4, N = 4, width = N * 16, nq = M * 4;
+    const uint stride = a.pos0 + a.n_tokens;
+    const uint t0 = min(group.y * nq, a.n_tokens - nq);
+    const uint j0 = min(group.x * width, stride - width);
+    if (group.x * width >= a.pos0 + t0 + nq || a.pos0 + t0 + nq <= a.top_k) return;
+
+    const uint col = (sg % 2) * N * 8, row = (sg / 2) * M * 8;
+    simdgroup_float8x8 acc[M * N];
+    FOR_UNROLL (uint i = 0; i < M * N; i++) acc[i] = make_filled_simdgroup_matrix<float, 8, 8>(0);
+    for (uint k = 0; k < 128; k += 8) {
+        simdgroup_float8x8 key[N];
+        FOR_UNROLL (uint j = 0; j < N; j++)
+            simdgroup_load(key[j], keys + (j0 + col + j * 8) * 128 + k, 128, 0, true);
+        FOR_UNROLL (uint i = 0; i < M; i++) {
+            simdgroup_float8x8 q;
+            simdgroup_load(q, qi + (t0 * 4 + row + i * 8) * 128 + k, 128, 0, false);
+            FOR_UNROLL (uint j = 0; j < N; j++)
+                simdgroup_multiply_accumulate(acc[i*N+j], q, key[j], acc[i*N+j]);
+        }
+    }
+    threadgroup float partial[M * 16 * width];
+    FOR_UNROLL (uint i = 0; i < M; i++)
+        FOR_UNROLL (uint j = 0; j < N; j++)
+            simdgroup_store(acc[i*N+j], partial + (row+i*8)*width + col+j*8, width, 0, false);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint j = j0 + tid % width;
+    if (j < group.x * width) return;
+    for (uint r = tid / width; r < nq; r += 128 / width) {
+        const uint t = t0 + r;
+        if (t < group.y * nq || j > a.pos0 + t || a.pos0 + t < a.top_k) continue;
+        float score = 0;
+        for (uint h = 0; h < a.idx_heads; h++)
+            score += wi[t * a.idx_heads + h] * max(0.0f, partial[(r * a.idx_heads + h) * width + tid % width]);
+        scores[t * stride + j] = score * rsqrt((float)(a.idx_heads * 128));
+    }
+}
+
 /* One SIMD group scores one key. Selection sees only the causal prefix. */
 kernel void kernel_m5_dsa_scores(
         constant ds4_metal_args_m5_dsa_select & args,
@@ -929,6 +974,59 @@ kernel void kernel_m5_attn_pair(
     }
     out[row + tid] = val.x / total.x;
     out[row + 256 + tid] = val.y / total.y;
+}
+
+kernel void kernel_m5_attn_quad(
+        constant ds4_metal_args_m5_attn &a,
+        device const float *q, device const float *kv_k, device const float *kv_v,
+        device const int *sel, device float *out,
+        uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint t = group.y, h = 4 * group.x;
+    const uint count = a.pos0 + t + 1, lane = tid % 32, sg = tid / 32;
+    const bool sparse = a.dsa_top_k && count > a.dsa_top_k;
+    const uint n = sparse ? a.dsa_top_k : count;
+    const uint row = (t * a.n_heads + h) * 256;
+    float4 query[8], acc[8] = {};
+    for (uint i = 0; i < 8; i++) {
+        const uint p = row + 32 * i + lane;
+        query[i] = float4(q[p], q[p+256], q[p+512], q[p+768]) * (1.0f / 16);
+    }
+    float4 peak = -INFINITY, den = 0;
+    for (uint s = sg; s < n; s += 8) {
+        const uint j = sparse ? (uint)sel[t * a.dsa_top_k + s] : s;
+        const uint base = j * 256 + lane;
+        float4 prod = 0;
+        for (uint i = 0; i < 8; i++) prod += query[i] * kv_k[base + 32*i];
+        const float4 score = simd_sum(prod);
+        const float4 next = max(peak, score);
+        const float4 alpha = exp(peak - next), beta = exp(score - next);
+        for (uint i = 0; i < 8; i++) acc[i] = acc[i] * alpha + beta * kv_v[base + 32*i];
+        den = den * alpha + beta;
+        peak = next;
+    }
+
+    // A full float4 array would exceed 32 KiB including softmax statistics.
+    // Reduce two heads at a time with the same FP32 order as attn_pair.
+    threadgroup float2 part[8][256], high[8], weight[8];
+    FOR_UNROLL (uint pair = 0; pair < 2; pair++) {
+        if (!lane) {
+            high[sg] = pair ? peak.zw : peak.xy;
+            weight[sg] = pair ? den.zw : den.xy;
+        }
+        for (uint i = 0; i < 8; i++) part[sg][32*i + lane] = pair ? acc[i].zw : acc[i].xy;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float2 m = high[0];
+        for (uint i = 1; i < 8; i++) m = max(m, high[i]);
+        float2 total = 0, val = 0;
+        for (uint i = 0; i < 8; i++) {
+            const float2 f = exp(high[i] - m);
+            total += f * weight[i];
+            val += f * part[i][tid];
+        }
+        out[row + pair*512 + tid] = val.x / total.x;
+        out[row + pair*512 + 256 + tid] = val.y / total.y;
+        if (pair == 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
 }
 
 /* One threadgroup per (head h, token t).

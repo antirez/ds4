@@ -55026,6 +55026,7 @@ enum {
     M5_K_KV_STORE,
     M5_K_DSA_SCORES,
     M5_K_DSA_SCORES_MM,
+    M5_K_DSA_SCORES_MM_4X4,
     M5_K_DSA_SCORES_NANO,
     M5_K_DSA_HIST,
     M5_K_DSA_CUT,
@@ -55033,6 +55034,7 @@ enum {
     M5_K_DSA_SELECT,
     M5_K_ATTN_NOPE_MQA,
     M5_K_ATTN_PAIR,
+    M5_K_ATTN_QUAD,
     M5_K_ATTN_MERGE,
     M5_K_MOE_ROUTER,
     M5_K_EXPERT_MM,
@@ -55064,6 +55066,7 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_kv_store",
     "kernel_m5_dsa_scores",
     "kernel_m5_dsa_scores_mm",
+    "kernel_m5_dsa_scores_mm_4x4",
     "kernel_m5_dsa_scores_nano",
     "kernel_m5_dsa_hist",
     "kernel_m5_dsa_cut",
@@ -55071,6 +55074,7 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_dsa_select",
     "kernel_m5_attn_nope_mqa",
     "kernel_m5_attn_pair",
+    "kernel_m5_attn_quad",
     "kernel_m5_attn_merge",
     "kernel_m5_moe_router",
     "kernel_m5_expert_mm",
@@ -55366,6 +55370,12 @@ int ds4_gpu_m5_dsa_select_tensor(
     if (nano_decode) {
         if (!m5_dispatch(M5_K_DSA_SCORES_NANO, &args, sizeof(args), b, 4,
                          MTLSizeMake((width + 7u) / 8u, 1, 1), MTLSizeMake(256, 1, 1))) return 0;
+    } else if (n_tokens >= 16u && idx_heads == 4u && idx_head_dim == 128u && top_k == 2048u &&
+               !g_ssd_streaming_mode && ds4_gpu_device_name_contains("M1 Max")) {
+        // A 64-key by 16-query tile. width > top_k guarantees at least 64 keys.
+        if (!m5_dispatch(M5_K_DSA_SCORES_MM_4X4, &args, sizeof(args), b, 4,
+                         MTLSizeMake((width + 63) / 64, (n_tokens + 15) / 16, 1),
+                         MTLSizeMake(128, 1, 1))) return 0;
     } else if (width >= 32 && n_tokens >= 8 && idx_head_dim == 128 && (idx_heads == 4 || idx_heads == 8)) {
         const uint32_t nq = 32 / idx_heads;
         if (!m5_dispatch(M5_K_DSA_SCORES_MM, &args, sizeof(args), b, 4,
@@ -55431,6 +55441,10 @@ int ds4_gpu_m5_attn_nope_mqa_tensor(
                m5_dispatch(M5_K_ATTN_MERGE, &parts, sizeof(parts), merge, 2,
                            MTLSizeMake(n_heads * n_tokens, 1, 1), MTLSizeMake(256, 1, 1));
     }
+    if (head_dim == 256 && n_kv_heads == 1 && n_heads == 16 && n_tokens >= 32 &&
+        dsa_top_k == 2048 && !g_ssd_streaming_mode && ds4_gpu_device_name_contains("M1 Max"))
+        return m5_dispatch(M5_K_ATTN_QUAD, &args, sizeof(args), b, 5,
+                           MTLSizeMake(n_heads / 4, n_tokens, 1), MTLSizeMake(256, 1, 1));
     if (head_dim == 256 && n_kv_heads == 1 && n_heads % 2 == 0 && n_tokens >= 32)
         return m5_dispatch(M5_K_ATTN_PAIR, &args, sizeof(args), b, 5,
                            MTLSizeMake(n_heads / 2, n_tokens, 1), MTLSizeMake(256, 1, 1));
