@@ -12978,7 +12978,8 @@ static char *build_responses_visible_assistant_suffix(const request *r,
  * The next request can then continue from live KV while tokenizing only the new
  * visible suffix. */
 static char *build_thinking_visible_text(const request *r,
-                                         const char *content) {
+                                         const char *content,
+                                         const tool_calls *calls) {
     if (!r || !r->prompt_text) return NULL;
     if (!ds4_think_mode_enabled(r->think_mode)) return NULL;
 
@@ -12990,6 +12991,7 @@ static char *build_thinking_visible_text(const request *r,
         buf visible = {0};
         buf_append(&visible, r->prompt_text, pt_len - m5_len);
         buf_puts(&visible, content ? content : "");
+        if (calls && calls->len) buf_puts(&visible, calls->raw_tool_text);
         buf_puts(&visible, "</s>");
         return buf_take(&visible);
     }
@@ -13029,14 +13031,18 @@ static char *build_thinking_visible_text(const request *r,
 static void remember_thinking_checkpoint(server *s, server_slot *slot,
                                          const job *j, const char *ctx,
                                          uint64_t trace_id, const char *content,
-                                         bool visible_continuation) {
-    char *visible = build_thinking_visible_text(&j->req, content);
-    if (!visible) return;
+                                         const tool_calls *calls, bool visible_continuation) {
+    char *visible = build_thinking_visible_text(&j->req, content, calls);
+    if (!visible) {
+        thinking_live_clear(s, slot);
+        return;
+    }
 
     thinking_live_remember(s, slot, visible, &j->req);
     pthread_mutex_lock(&s->tool_mu);
     slot->thinking_live.token_text_disk_key =
-        j->req.prompt_preserves_reasoning && !visible_continuation;
+        j->req.prompt_preserves_reasoning &&
+        (!visible_continuation || j->req.model_syntax == SERVER_MODEL_SYNTAX_MISTRAL5);
     pthread_mutex_unlock(&s->tool_mu);
     server_log(DS4_LOG_KVCACHE,
                "ds4-server: thinking live checkpoint remembered ctx=%s live=%d visible=%zu",
@@ -14702,6 +14708,14 @@ decode_again:
         }
     }
 
+    /* Mistral Chat clients can omit reasoning on both sides of a tool result.
+     * Bind only complete sampled turns, including the exact call bytes. */
+    const bool mistral_tool_turn =
+        j->req.kind == REQ_CHAT && j->req.api == API_OPENAI && j->req.has_tools &&
+        j->req.model_syntax == SERVER_MODEL_SYNTAX_MISTRAL5 &&
+        ds4_think_mode_enabled(j->req.think_mode) && !thinking.inside &&
+        stop_token >= 0 && !strcmp(finish, "stop") &&
+        !dsml_recovery_attempted && !recovered_tool_parse_failure;
     if (j->req.kind == REQ_CHAT && parsed_calls.len &&
         j->req.api != API_RESPONSES &&
         should_canonicalize_tool_checkpoint(s, &parsed_calls))
@@ -14716,6 +14730,12 @@ decode_again:
                                      parsed_content ? parsed_content : "",
                                      parsed_reasoning, &parsed_calls);
         thinking_live_clear(s, slot);
+    } else if (mistral_tool_turn ||
+               (!parsed_calls.len && should_remember_thinking_checkpoint(&j->req, &thinking, final_finish))) {
+        remember_thinking_checkpoint(s, slot, j, ctx_span, trace_id,
+                                     parsed_content ? parsed_content : "", &parsed_calls,
+                                     thinking_live_continuation ||
+                                     (disk_cache_ext_flags & KV_EXT_THINKING_VISIBLE));
     } else if (parsed_calls.len) {
         if (!remember_qwen_tool_turn_visible_checkpoint(
                 s, slot, j, ctx_span, finish, thinking.inside,
@@ -14724,13 +14744,7 @@ decode_again:
         {
             thinking_live_clear(s, slot);
         }
-    } else if (!parsed_calls.len &&
-               should_remember_thinking_checkpoint(&j->req, &thinking, final_finish)) {
-        remember_thinking_checkpoint(s, slot, j, ctx_span, trace_id,
-                                     parsed_content ? parsed_content : "",
-                                     thinking_live_continuation ||
-                                     (disk_cache_ext_flags & KV_EXT_THINKING_VISIBLE));
-    } else if (!parsed_calls.len) {
+    } else {
         thinking_live_clear(s, slot);
     }
 
@@ -18624,6 +18638,20 @@ static void test_mistral5_visible_eos(void) {
         r.prompt_text = extended;
         TEST_ASSERT(slot_probe_reuse_locked(&s, &slot, &r).kind == REUSE_NONE);
     }
+
+    r.has_tools = true;
+    r.think_mode = DS4_THINK_LOW;
+    r.prompt_text = "<s>[INST]Q[/INST][THINK]";
+    tool_calls calls = {.len = 1, .raw_tool_text = "[TOOL_CALLS]read[ARGS]{\"id\": 7}"};
+    char *visible = build_thinking_visible_text(&r, "ok", &calls);
+    thinking_live_remember(&s, &slot, visible, &r);
+    free(visible);
+    r.prompt_text = "<s>[INST]Q[/INST]ok[TOOL_CALLS]read[ARGS]{\"id\": 7}</s>[TOOL_RESULTS]42[/TOOL_RESULTS][THINK]";
+    slot_reuse hit = slot_probe_reuse_locked(&s, &slot, &r);
+    TEST_ASSERT(hit.kind == REUSE_THINKING_VISIBLE);
+    TEST_ASSERT(!strcmp(r.prompt_text + hit.suffix_off, "</s>[TOOL_RESULTS]42[/TOOL_RESULTS][THINK]"));
+    r.prompt_text = "<s>[INST]Q[/INST]ok[TOOL_CALLS]read[ARGS]{\"id\": 8}</s>[TOOL_RESULTS]42[/TOOL_RESULTS][THINK]";
+    TEST_ASSERT(slot_probe_reuse_locked(&s, &slot, &r).kind == REUSE_NONE);
     ds4_tokens_free(&r.prompt);
     live_tool_state_free(&slot.responses_live);
     visible_live_free(&slot.thinking_live);
@@ -18985,7 +19013,7 @@ static void test_qwen_thinking_visible_text_matches_render(void) {
         r.think_mode = DS4_THINK_HIGH;
         r.model_syntax = SERVER_MODEL_SYNTAX_QWEN;
         r.prompt_text = xstrdup(prompt_text);
-        char *visible = build_thinking_visible_text(&r, "The answer is 4.\n");
+        char *visible = build_thinking_visible_text(&r, "The answer is 4.\n", NULL);
         TEST_ASSERT(visible != NULL);
         chat_msgs history = {0};
         chat_msg h_user1 = {0};
@@ -22597,7 +22625,7 @@ static void test_thinking_checkpoint_canonical_matches_future_prompt(void) {
     request_init(&r, REQ_CHAT, 128);
     r.think_mode = DS4_THINK_HIGH;
     r.prompt_text = xstrdup(prompt_text);
-    char *visible = build_thinking_visible_text(&r, content);
+    char *visible = build_thinking_visible_text(&r, content, NULL);
     TEST_ASSERT(visible != NULL);
     TEST_ASSERT(!strcmp(visible, canonical.ptr));
     free(visible);
@@ -22927,7 +22955,7 @@ static void test_visible_image_key(void) {
 
     request glm = {.model_syntax = SERVER_MODEL_SYNTAX_GLM, .think_mode = DS4_THINK_HIGH,
                    .prompt_text = "<|user|>hello<|assistant|><think>"};
-    char *visible = build_thinking_visible_text(&glm, " hello ");
+    char *visible = build_thinking_visible_text(&glm, " hello ", NULL);
     TEST_ASSERT(!strcmp(visible, "<|user|>hello<|assistant|><think></think>hello"));
     free(visible);
 }
