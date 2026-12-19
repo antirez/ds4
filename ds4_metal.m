@@ -55038,6 +55038,7 @@ enum {
     M5_K_MOE_DOWN_MXFP4,
     M5_K_DENSE_GEMV,
     M5_K_TP_FILTER,
+    M5_K_VIS_ATTEND4,
     M5_K_VIS_ROTATE,
     M5_K_VIS_ATTEND,
     M5_K_COUNT
@@ -55069,6 +55070,7 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_moe_down_accum_mxfp4",
     "kernel_m5_dense_gemv",
     "kernel_m5_tp_filter_experts",
+    "kernel_m5_vis_attend4",
     "kernel_m5_vis_rotate",
     "kernel_m5_vis_attend",
 };
@@ -55115,6 +55117,9 @@ int ds4_gpu_m5_vision_attention_tensor(
     const uint64_t r = (uint64_t)rows * 64u * sizeof(float);
     struct { uint32_t rows, heads; } args = {rows, heads};
     MTLSize grid = MTLSizeMake(rows, heads, 1);
+    /* Small images need the parallelism of one SIMD group per query. */
+    const bool grouped = rows >= 256;
+    MTLSize queries = grouped ? MTLSizeMake(((NSUInteger)rows + 3) / 4, heads, 1) : grid;
     qwen4_bind b[4];
     return rows && heads &&
         qwen4_bind_tensor(&b[0], q, n, "vision q") &&
@@ -55124,7 +55129,8 @@ int ds4_gpu_m5_vision_attention_tensor(
         m5_dispatch(M5_K_VIS_ROTATE, &args, sizeof(args), b, 4, grid, MTLSizeMake(64,1,1)) &&
         qwen4_bind_tensor(&b[2], v, n, "vision v") &&
         qwen4_bind_tensor(&b[3], out, n, "vision attention") &&
-        m5_dispatch(M5_K_VIS_ATTEND, &args, sizeof(args), b, 4, grid, MTLSizeMake(32,1,1));
+        m5_dispatch(grouped ? M5_K_VIS_ATTEND4 : M5_K_VIS_ATTEND, &args, sizeof(args),
+                    b, 4, queries, MTLSizeMake(32,1,1));
 }
 
 int ds4_gpu_m5_embed_replicate_tensor(
