@@ -55091,10 +55091,10 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
 
 static id<MTLComputePipelineState> g_m5_pipelines[M5_K_COUNT];
 
-/* Decode top-k state: per row a threshold, the ties still needed and a
+/* Split top-k state: per row a threshold, the ties still needed and a
  * 256-bin histogram, then each group's winner counts. Sized once for the
  * largest split, because command buffers keep unretained references. */
-enum { M5_DSA_SPLIT_ROWS = 2, M5_DSA_SPLIT_GROUPS = 256, M5_DSA_SPLIT_MIN_KEYS = 16384 };
+enum { M5_DSA_SPLIT_ROWS = 32, M5_DSA_SPLIT_GROUPS = 256 };
 static ds4_gpu_tensor *g_m5_dsa_state, *g_m5_dsa_counts;
 
 static void m5_release_pipelines(void) {
@@ -55381,7 +55381,7 @@ int ds4_gpu_m5_dsa_select_tensor(
         /* At 1M keys the score buffer fits only 32 rows. Size the grid by
          * score count, but avoid repeating queries in a partial wide tile. */
         const uint32_t wide_nq = 128u / idx_heads;
-        const bool wide = width >= 16384 && n_tokens >= 32 && n_tokens % wide_nq == 0 &&
+        const bool wide = width >= 16384 && n_tokens % wide_nq == 0 &&
                           (uint64_t)width * n_tokens >= 16384u * 128u;
         const uint32_t nq = wide ? wide_nq : 32u / idx_heads;
         if (!m5_dispatch(wide ? M5_K_DSA_SCORES_MM128 : M5_K_DSA_SCORES_MM, &args, sizeof(args), b, 4,
@@ -55393,7 +55393,12 @@ int ds4_gpu_m5_dsa_select_tensor(
                          MTLSizeMake(groups, n_tokens, 1), MTLSizeMake(256, 1, 1))) return 0;
     } else if (!m5_dispatch(M5_K_DSA_SCORES, &args, sizeof(args), b, 4,
                      MTLSizeMake((width + 7u) / 8u, n_tokens, 1), MTLSizeMake(256, 1, 1))) return 0;
-    if (n_tokens > M5_DSA_SPLIT_ROWS || width < M5_DSA_SPLIT_MIN_KEYS) {
+    /* At 32 rows splitting still pays on M5 Ultra, but slows down M5 Max. */
+    const bool split = n_tokens <= 2 ? width >= 16384 :
+        width >= 32768 && n_tokens <= M5_DSA_SPLIT_ROWS &&
+        (ds4_gpu_device_name_contains("M5 Ultra") ||
+         (n_tokens <= 16 && ds4_gpu_device_name_contains("M5 Max")));
+    if (!split) {
         m5_order_after_previous();
         bool wide = false;
         if (width >= 131072) {
