@@ -493,6 +493,12 @@ int main(void) {
     CHECK(null_ref == null_opt && null_ref_rng == null_opt_rng,
           "null probability scratch fallback mismatch");
 
+    const float masked[] = {NAN, -INFINITY, 1, 7, 7, INFINITY, -3, 0, 7, 8, NAN};
+    for (uint32_t n = 8; n <= 11; n++) {
+        compare_case(masked, scratch, n, 0.8f, 0, 0.95f, 0.0f, "masked-top-p");
+        compare_case(masked, scratch, n, 1.0f, 0, 1.0f, 1.1f, "empty-filter-first-maximum");
+    }
+
     const float nonfinite_logits[] = {-INFINITY, NAN, INFINITY, NAN};
     float nonfinite_scratch[sizeof(nonfinite_logits) /
                             sizeof(nonfinite_logits[0])];

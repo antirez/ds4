@@ -48582,7 +48582,28 @@ static int sample_full_vocab(
     float max_logit = DS4_NEG_INF;
     int best = 0;
     uint32_t finite = 0;
-    for (uint32_t i = 0; i < n_vocab; i++) {
+    uint32_t i = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    float32x4_t peaks = vdupq_n_f32(max_logit);
+    uint32x4_t ids = vdupq_n_u32(0), counts = vdupq_n_u32(0);
+    uint32x4_t lanes = {0, 1, 2, 3};
+    for (; n_vocab - i >= 4; i += 4) {
+        const float32x4_t v = vld1q_f32(logits + i);
+        const uint32x4_t bits = vreinterpretq_u32_f32(vabsq_f32(v));
+        const uint32x4_t valid = vcltq_u32(bits, vdupq_n_u32(0x7f800000u));
+        const uint32x4_t take = vandq_u32(valid, vcgtq_f32(v, peaks));
+        counts = vsubq_u32(counts, valid);
+        ids = vbslq_u32(take, lanes, ids);
+        peaks = vbslq_f32(take, v, peaks);
+        lanes = vaddq_u32(lanes, vdupq_n_u32(4));
+    }
+    finite = vaddvq_u32(counts);
+    max_logit = vmaxvq_f32(peaks);
+    /* The scalar scan keeps the first token at the maximum, regardless of lane. */
+    const uint32x4_t winners = vceqq_f32(peaks, vdupq_n_f32(max_logit));
+    best = (int)vminvq_u32(vbslq_u32(winners, ids, vdupq_n_u32(UINT32_MAX)));
+#endif
+    for (; i < n_vocab; i++) {
         const float v = logits[i];
         if (!isfinite(v)) continue;
         finite++;
