@@ -7569,6 +7569,18 @@ static const char *stream_tool_start(const request *r, const char *raw, size_t s
     return pos >= start && pos < len ? raw + pos : NULL;
 }
 
+/* A sampled stop token commits the entire v15 call group. Keep the same
+ * visible prefix as SSE when a length limit or client stop cuts it off. */
+static bool mistral_finish_calls(const request *r, buf *text, bool complete) {
+    const char *start = stream_tool_start(r, text->ptr, 0, text->len);
+    if (!start) return false;
+    if (!complete) {
+        text->len = (size_t)(start - text->ptr);
+        text->ptr[text->len] = '\0';
+    }
+    return true;
+}
+
 static size_t text_stream_safe_limit(const char *raw, size_t start,
                                      size_t raw_len, const request *r,
                                      bool final);
@@ -14809,8 +14821,9 @@ decode_again:
     bool recovered_tool_parse_failure = false;
     if (j->req.kind == REQ_CHAT) {
         if (j->req.model_syntax == SERVER_MODEL_SYNTAX_MISTRAL5 && j->req.has_tools && text.ptr) {
-            saw_tool_start = stream_tool_start(&j->req, text.ptr, 0, text.len) != NULL;
-            saw_tool_end = saw_tool_start && !strcmp(final_finish, "stop");
+            const bool complete = stop_token >= 0 && !strcmp(final_finish, "stop");
+            saw_tool_start = mistral_finish_calls(&j->req, &text, complete);
+            saw_tool_end = saw_tool_start && complete;
         }
         bool parsed_ok = parse_generated_message_for_response_for_syntax(
             j->req.model_syntax,
@@ -18922,6 +18935,7 @@ static void test_mistral5_literal_controls(void) {
     free(content);
     tool_calls_free(&parsed);
 
+    TEST_ASSERT(mistral_finish_calls(&r, &raw, true));
     api_style apis[] = {API_OPENAI, API_RESPONSES, API_ANTHROPIC};
     for (int i = 0; i < 3; i++) {
         int sv[2];
@@ -18950,6 +18964,16 @@ static void test_mistral5_literal_controls(void) {
         free(out);
         close(sv[0]); close(sv[1]);
     }
+
+    /* An unfinished second call must not publish the complete first call. */
+    mistral_note_control(&r.mistral, "[TOOL_CALLS]", raw.len, false);
+    buf_puts(&raw, "[TOOL_CALLS]list");
+    mistral_note_control(&r.mistral, "[ARGS]", raw.len, false);
+    buf_puts(&raw, "[ARGS]{");
+    TEST_ASSERT(mistral_finish_calls(&r, &raw, false));
+    TEST_ASSERT(parse_mistral5_generated_message_ex(raw.ptr, &r.mistral, false, &content, &reason, &parsed));
+    TEST_ASSERT(!parsed.len && !strcmp(content, quote));
+    free(content);
     buf_free(&raw);
     request_free(&r);
 }
