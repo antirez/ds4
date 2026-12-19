@@ -75897,11 +75897,11 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                 if (ok) ok = m5_save_latent(g, calib, il, T, LD);
                 if (ok) in_cmd = ok = ds4_gpu_begin_commands() != 0;
             }
-            /* Apply the next router to a sample of the current residual.
-             * The mixer and shared FFN scratch is still free at this point. */
             if (predict) {
                 const ds4_layer_weights *q = &w->layer[next];
-                ok = ok && ds4_gpu_m5_wr_read_rms_tensor(g->normed, g->R, m->map, m->size,
+                /* The first chunk runs next and has already finished this layer. */
+                const ds4_gpu_tensor *sample_R = paired ? g->ssd_pair_R : g->R;
+                ok = ok && ds4_gpu_m5_wr_read_rms_tensor(g->normed, sample_R, m->map, m->size,
                         q->m5_moe_sc_read->abs_offset, q->m5_moe_sc_norm->abs_offset, sample, E, WR, DS4_RMS_EPS);
                 ok = ok && m5_graph_dense_mm(g->router_logits, m, q->ffn_gate_inp, g->normed, sample);
                 ok = ok && ds4_gpu_m5_moe_router_tensor(g->ffn_h, g->u_sh, g->router_logits,
