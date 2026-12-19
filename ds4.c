@@ -74694,7 +74694,7 @@ static bool m5_graph_dense_mm(ds4_gpu_tensor *out, const ds4_model *m, const ds4
         break;
     case DS4_TENSOR_F32:
 #ifdef __APPLE__
-        if (T >= 32u && in_dim == 3072u && out_dim == 512u) {
+        if (T >= 32u && (in_dim == 3072u || in_dim == 5632u) && out_dim == 512u) {
             rc = ds4_gpu_m5_dense_gemv_tensor(out, x, m->map, m->size, w->abs_offset,
                                               w->type, T, (uint32_t)in_dim, (uint32_t)out_dim);
             break;

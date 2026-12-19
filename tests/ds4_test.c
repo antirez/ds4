@@ -5009,6 +5009,42 @@ static void test_metal_router_simd_finalize_exact(void) {
     free(model_raw);
 }
 
+static void test_metal_m5_flash_gate(void) {
+    /* An incomplete final tile and a second stripe in three SIMD groups. */
+    enum { T = 131, E = 5632, NE = 512 };
+    const size_t bytes = (size_t)E * NE * sizeof(float);
+    void *model = NULL;
+    TEST_ASSERT(posix_memalign(&model, (size_t)getpagesize(), bytes) == 0);
+    if (!model) return;
+    ds4_gpu_tensor *x = ds4_gpu_tensor_alloc(T * E * sizeof(float));
+    ds4_gpu_tensor *ref = ds4_gpu_tensor_alloc(T * NE * sizeof(float));
+    ds4_gpu_tensor *out = ds4_gpu_tensor_alloc((T + 1) * NE * sizeof(float));
+    TEST_ASSERT(x && ref && out);
+    if (x && ref && out) {
+        float *input = ds4_gpu_tensor_contents(x);
+        float *weights = model;
+        uint32_t seed = 109;
+        for (int i = 0; i < (NE + T) * E; i++) {
+            seed = seed * 1664525u + 1013904223u;
+            float value = ((int)(seed >> 12) - 524288) / 524288.0f;
+            if (i < NE * E) weights[i] = value;
+            else input[i - NE * E] = value;
+        }
+        float *got = ds4_gpu_tensor_contents(out);
+        for (int j = 0; j < NE; j++) got[T * NE + j] = 1e20f;
+        TEST_ASSERT(ds4_gpu_set_model_map(model, bytes));
+        TEST_ASSERT(ds4_gpu_matmul_f32_tensor(ref, model, bytes, 0, E, NE, x, T));
+        TEST_ASSERT(ds4_gpu_m5_dense_gemv_tensor(out, x, model, bytes, 0, 0, T, E, NE));
+        TEST_ASSERT(ds4_gpu_synchronize());
+        TEST_ASSERT(!memcmp(got, ds4_gpu_tensor_contents(ref), T * NE * sizeof(float)));
+        for (int j = 0; j < NE; j++) TEST_ASSERT(got[T * NE + j] == 1e20f);
+    }
+    ds4_gpu_tensor_free(out);
+    ds4_gpu_tensor_free(ref);
+    ds4_gpu_tensor_free(x);
+    free(model);
+}
+
 static void test_metal_router_weights_batch_exact(void) {
     typedef struct {
         const char *name;
@@ -5298,6 +5334,7 @@ static void test_metal_kernel_group(void) {
     test_metal_hc_rms_scale_project_f16_exact();
     test_metal_router_simd_finalize_exact();
     test_metal_router_weights_batch_exact();
+    test_metal_m5_flash_gate();
 #endif
 }
 

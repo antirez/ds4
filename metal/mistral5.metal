@@ -1603,6 +1603,48 @@ kernel void kernel_m5_router_f32(
     }
 }
 
+/* Flash spans eleven 512-value stripes. Keep the same eight SIMD groups
+ * as the plain F32 kernel: the first three groups accumulate twice. */
+kernel void kernel_m5_flash_router_f32(
+        constant ds4_metal_args_m5_gemv &args,
+        device const float4 *x, device const float4 *w, device float *out,
+        uint2 group [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint row = group.x * 4u, first = group.y * 4u;
+    const uint k = (sg * 32u + lane) * 4u;
+    threadgroup float partial[16][8];
+    float sums[4][4] = {};
+    for (uint off = k; off < 1408u; off += 1024u) {
+        float4 weights[4][4];
+        FOR_UNROLL (uint r = 0; r < 4; r++)
+            FOR_UNROLL (uint i = 0; i < 4; i++)
+                weights[r][i] = w[(row + r) * 1408u + off + i];
+        FOR_UNROLL (uint t = 0; t < 4; t++) {
+            const uint token = min(first + t, args.n_tokens - 1u);
+            float4 v[4];
+            FOR_UNROLL (uint i = 0; i < 4; i++) v[i] = x[token * 1408u + off + i];
+            FOR_UNROLL (uint r = 0; r < 4; r++) {
+                float sum = 0;
+                FOR_UNROLL (uint i = 0; i < 4; i++) sum += dot(weights[r][i], v[i]);
+                sums[t][r] += sum;
+            }
+        }
+    }
+    FOR_UNROLL (uint t = 0; t < 4; t++)
+        FOR_UNROLL (uint r = 0; r < 4; r++) {
+            const float p = simd_sum(sums[t][r]);
+            if (lane == 0) partial[t * 4 + r][sg] = p;
+        }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = sg; j < 16; j += 8) {
+        const float total = simd_sum(lane < 8 ? partial[j][lane] : 0.0f);
+        const uint token = first + j / 4u;
+        if (lane == 0 && token < args.n_tokens)
+            out[token * 512u + row + j % 4u] = total;
+    }
+}
+
 kernel void kernel_m5_dense_gemv(
         constant ds4_metal_args_m5_gemv & args,
         device const float *x,   /* [T][in_dim] */

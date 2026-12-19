@@ -55045,6 +55045,7 @@ enum {
     M5_K_MOE_UP_MXFP4,
     M5_K_MOE_DOWN_MXFP4,
     M5_K_ROUTER_F32,
+    M5_K_FLASH_ROUTER_F32,
     M5_K_DENSE_GEMV,
     M5_K_TP_FILTER,
     M5_K_VIS_ROTATE,
@@ -55085,6 +55086,7 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_moe_up_sqrelu_mxfp4",
     "kernel_m5_moe_down_accum_mxfp4",
     "kernel_m5_router_f32",
+    "kernel_m5_flash_router_f32",
     "kernel_m5_dense_gemv",
     "kernel_m5_tp_filter_experts",
     "kernel_m5_vis_rotate",
@@ -55638,10 +55640,12 @@ int ds4_gpu_m5_dense_gemv_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         const void *model_map, uint64_t model_size, uint64_t w_offset, uint32_t weight_type,
         uint32_t n_tokens, uint32_t in_dim, uint32_t out_dim) {
-    // Keep the generic FP32 reduction outside the measured Nano gate.
-    if (weight_type == 0u && (in_dim != 3072u || out_dim != 512u || n_tokens < 32u ||
-        g_ssd_streaming_mode || ds4_gpu_tp_world_is_two() || !ds4_gpu_device_name_contains("M1 Max"))) {
-        return ds4_gpu_matmul_f32_tensor(out, model_map, model_size, w_offset, in_dim, out_dim, x, n_tokens);
+    if (weight_type == 0u) {
+        const bool nano = in_dim == 3072u && ds4_gpu_device_name_contains("M1 Max");
+        const bool flash = in_dim == 5632u && n_tokens >= 128u && ds4_gpu_device_name_contains("M5 Ultra");
+        if ((!nano && !flash) || out_dim != 512u || n_tokens < 32u ||
+            g_ssd_streaming_mode || ds4_gpu_tp_world_is_two())
+            return ds4_gpu_matmul_f32_tensor(out, model_map, model_size, w_offset, in_dim, out_dim, x, n_tokens);
     }
     const uint64_t row_bytes = qwen4_expert_row_bytes(weight_type, in_dim);
     if (row_bytes == 0 || n_tokens == 0 || out_dim == 0) return 0;
@@ -55655,9 +55659,10 @@ int ds4_gpu_m5_dense_gemv_tensor(
         return 0;
     }
     if (weight_type == 0u) {
-        return m5_dispatch(M5_K_ROUTER_F32, &args, sizeof(args), b, 3,
+        const bool flash = in_dim == 5632u;
+        return m5_dispatch(flash ? M5_K_FLASH_ROUTER_F32 : M5_K_ROUTER_F32, &args, sizeof(args), b, 3,
                            MTLSizeMake(out_dim / 4u, (n_tokens + 3u) / 4u, 1),
-                           MTLSizeMake(192, 1, 1));
+                           MTLSizeMake(flash ? 256 : 192, 1, 1));
     }
     return m5_dispatch(M5_K_DENSE_GEMV, &args, sizeof(args), b, 3,
                        MTLSizeMake((out_dim + 3u) / 4u, n_tokens, 1), MTLSizeMake(32, 4, 1));
