@@ -10690,12 +10690,28 @@ static void anthropic_live_clear(server *s, server_slot *slot) {
     pthread_mutex_unlock(&s->tool_mu);
 }
 
+/* A cancelled request leaves its partial live frontier and the parent base in
+ * place: the next request's probe decides whether to reuse the live prefix,
+ * return to the base, or miss.  Only protocol bindings are cleared here. */
 static void request_live_state_clear(server *s, server_slot *slot) {
     if (!slot) return;
     slot->last_job_cancelled = true;
     responses_live_clear(s, slot);
     anthropic_live_clear(s, slot);
     thinking_live_clear(s, slot);
+    /* A request cancelled after restoring the base but before advancing it
+     * leaves live == base.  The parent's protocol bindings are still valid
+     * for that exact frontier; promote them back to live so a following
+     * tool-output continuation does not see a missing live binding. */
+    if (s && slot->base_valid && slot->session &&
+        ds4_session_checkpoint_valid(slot->session) &&
+        ds4_session_pos(slot->session) == slot->base_pos) {
+        pthread_mutex_lock(&s->tool_mu);
+        live_tool_state_copy(&slot->responses_live, &slot->base_responses_live);
+        live_tool_state_copy(&slot->anthropic_live, &slot->base_anthropic_live);
+        visible_live_copy(&slot->thinking_live, &slot->base_thinking_live);
+        pthread_mutex_unlock(&s->tool_mu);
+    }
 }
 
 static bool responses_live_has_call_id(server *s, const char *id) {
@@ -11721,7 +11737,7 @@ static int live_prefix_rewind_target(bool backend_can_rewind,
                                      int old_pos, int prompt_len, int common);
 
 static bool slot_skip_shutdown_store(const server_slot *slot) {
-    return slot && slot->last_job_cancelled && slot->base_valid;
+    return slot && slot->last_job_cancelled;
 }
 
 static void slot_base_clear(server *s, server_slot *slot) {
@@ -13846,7 +13862,6 @@ static void *decode_worker_main(void *arg) {
  * immediately continue to the real prompt.  The live graph therefore always
  * moves forward. */
 static void generate_job_inner(server *s, server_slot *slot, job *j) {
-    slot->last_job_cancelled = false;
     char err[160];
     err[0] = '\0';
     const bool multimodal = j->req.image_count != 0;
@@ -15305,6 +15320,7 @@ decode_again:
                        now_sec() - t0);
         }
     }
+    slot->last_job_cancelled = false;
     free(parsed_content);
     free(parsed_reasoning);
     tool_calls_free(&parsed_calls);
@@ -17037,8 +17053,8 @@ static void test_branch_cancel_semantics(void) {
     server_slot slot = {0};
     pthread_mutex_init(&s.tool_mu, NULL);
 
-    int toks[3] = {1, 2, 3};
-    slot.session = ds4_session_new_test_checkpoint(toks, 3);
+    int toks[4] = {1, 2, 3, 4};
+    slot.session = ds4_session_new_test_checkpoint(toks, 4);
     slot.base_valid = true;
     slot.base_pos = 3;
     slot.base_text = xstrdup("base");
@@ -17058,8 +17074,45 @@ static void test_branch_cancel_semantics(void) {
     TEST_ASSERT(slot_skip_shutdown_store(&slot));
 
     slot_base_clear(NULL, &slot);
+    TEST_ASSERT(slot_skip_shutdown_store(&slot));
+    slot.last_job_cancelled = false;
     TEST_ASSERT(!slot_skip_shutdown_store(&slot));
 
+    ds4_session_free_test_checkpoint(slot.session);
+    pthread_mutex_destroy(&s.tool_mu);
+}
+
+static void test_branch_cancel_promotes_base_protocol(void) {
+    server s = {0};
+    server_slot slot = {0};
+    pthread_mutex_init(&s.tool_mu, NULL);
+
+    int toks[3] = {1, 2, 3};
+    slot.session = ds4_session_new_test_checkpoint(toks, 3);
+    slot.base_valid = true;
+    slot.base_pos = 3;
+    slot.base_text = xstrdup("base");
+    slot.base_text_len = 4;
+    slot.branch_uncommitted = true;
+    slot.base_responses_live.valid = true;
+    slot.base_responses_live.live_tokens = 3;
+    slot.base_anthropic_live.valid = true;
+    slot.base_anthropic_live.live_tokens = 3;
+    slot.base_thinking_live.valid = true;
+    slot.base_thinking_live.live_tokens = 3;
+
+    request_live_state_clear(&s, &slot);
+    TEST_ASSERT(slot.last_job_cancelled);
+    TEST_ASSERT(slot.base_valid);
+    TEST_ASSERT(slot.responses_live.valid);
+    TEST_ASSERT(slot.responses_live.live_tokens == 3);
+    TEST_ASSERT(slot.anthropic_live.valid);
+    TEST_ASSERT(slot.thinking_live.valid);
+
+    responses_live_clear(&s, &slot);
+    anthropic_live_clear(&s, &slot);
+    thinking_live_clear(&s, &slot);
+    slot_base_clear(NULL, &slot);
     ds4_session_free_test_checkpoint(slot.session);
     pthread_mutex_destroy(&s.tool_mu);
 }
@@ -23964,6 +24017,7 @@ static void ds4_server_unit_tests_run(void) {
     test_slot_probe_and_routing_scores();
     test_base_tool_output_probe();
     test_branch_cancel_semantics();
+    test_branch_cancel_promotes_base_protocol();
     test_branch_store_semantics();
     test_base_vision_marker_prefix_match();
     test_base_vision_text_probe();
