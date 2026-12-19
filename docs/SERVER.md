@@ -45,6 +45,27 @@ returned separately from visible text in each API's native form. Standard
 sampling and output-budget fields are supported; explicit request parameters
 take precedence over defaults.
 
+OpenAI-compatible responses (`/v1/chat/completions`, `/v1/completions` and
+`/v1/responses`) carry a llama-server style `timings` block next to `usage`:
+`cache_n`, `prompt_n`, `prompt_ms`, `prompt_per_token_ms`,
+`prompt_per_second`, `predicted_n`, `predicted_ms`,
+`predicted_per_token_ms`, `predicted_per_second`. `prompt_n` counts only the
+tokens processed, so `prompt_n + cache_n` is the whole prompt. In a stream the
+block rides on the finish chunk and, when
+`stream_options.include_usage` is set, on the usage chunk; proxies such as
+llama-swap read `predicted_per_second` from it. There are no
+`draft_n`/`draft_n_accepted` fields: draft counts are not tracked here.
+
+OpenAI-compatible `usage` also reports the thinking split as
+`completion_tokens_details.reasoning_tokens` on `/v1/chat/completions` and
+`/v1/completions`, and as `output_tokens_details.reasoning_tokens` on
+`/v1/responses`. The count is the generated tokens spent inside the thinking
+block and is a share of `completion_tokens`/`output_tokens`; a request with
+thinking disabled reports 0. In a stream the field rides on the usage chunk,
+so it needs `stream_options.include_usage` like the other usage fields. Proxies
+such as llama-swap use it to separate reasoning tokens from answer tokens in
+their activity metrics.
+
 The default sampling settings are temperature 1, top-p 1, and min-p 0.05.
 For DeepSeek, thinking is on by default. `reasoning_effort=max` selects Think
 Max only with sufficient context; otherwise it falls back to normal thinking.
