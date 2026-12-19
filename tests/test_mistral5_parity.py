@@ -916,22 +916,24 @@ def test_ssd_read_ahead(tmp: str) -> None:
     print(f"[PASS] SSD read-ahead ({gpu}, 4 MoE layers, 32/33 slots, decode tail)")
 
     if gpu == "--metal":
-        # One layer fits. Exercise two pairs and a one-token tail with different inputs.
-        prompt = "ABCDEFGH" * 8 + "IJKLMNOP" * 8 + "QRSTUVWX" * 8 + "YXWVUTSR" * 8 + "Z"
-        args = [DS4_BIN, gpu, "-m", path, "--ssd-streaming", "--ssd-streaming-cache-experts", "16",
-                "--raw", "-p", prompt, "--prefill-chunk", "64", "--ctx", "512", "--temp", "0", "-n", "8"]
-        results = []
-        reads = []
-        for pair in ("0", "1"):
-            p = run(args, env={"DS4_LOCK_FILE": env["DS4_LOCK_FILE"], "DS4_CLI_FORCE_SESSION": "1",
-                               "DS4_M5_PROFILE": "1", "DS4_M5_SSD_PAIR": pair}, binary=True)
-            results.append(p.stdout)
-            profile = re.search(rb"misses=(\d+).*prefetched=(\d+)", p.stderr)
-            assert profile, p.stderr
-            reads.append(sum(map(int, profile.groups())))
-        assert results[0] == results[1], results
-        assert reads[1] < reads[0], reads
-        print(f"[PASS] Metal SSD paired prefill: same generation with {reads[1]} vs {reads[0]} expert reads")
+        # One layer fits. Exercise two full pairs plus a decode tail, then an unequal pair.
+        cases = [(64, "ABCDEFGH" * 8 + "IJKLMNOP" * 8 + "QRSTUVWX" * 8 + "YXWVUTSR" * 8 + "Z"),
+                 (97, "ABCDEFGH" * 12 + "I" + "YXWVUTSR" * 9)]
+        for chunk, prompt in cases:
+            args = [DS4_BIN, gpu, "-m", path, "--ssd-streaming", "--ssd-streaming-cache-experts", "16",
+                    "--raw", "-p", prompt, "--prefill-chunk", str(chunk), "--ctx", "512", "--temp", "0", "-n", "8"]
+            results = []
+            reads = []
+            for pair in ("0", "1"):
+                p = run(args, env={"DS4_LOCK_FILE": env["DS4_LOCK_FILE"], "DS4_CLI_FORCE_SESSION": "1",
+                                   "DS4_M5_PROFILE": "1", "DS4_M5_SSD_PAIR": pair}, binary=True)
+                results.append(p.stdout)
+                profile = re.search(rb"misses=(\d+).*prefetched=(\d+)", p.stderr)
+                assert profile, p.stderr
+                reads.append(sum(map(int, profile.groups())))
+            assert results[0] == results[1], results
+            assert reads[1] < reads[0], reads
+            print(f"[PASS] Metal SSD paired prefill: chunk {chunk}, same generation with {reads[1]} vs {reads[0]} expert reads")
 
 
 def _free_port() -> int:

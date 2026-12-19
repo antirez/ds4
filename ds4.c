@@ -1301,10 +1301,12 @@ static uint64_t m5_score_count(uint32_t ctx, uint32_t tokens) {
     return full < limit ? full : limit;
 }
 
+enum { M5_SSD_PAIR_MIN = 64 };
+
 static bool m5_ssd_pair_prefill(uint32_t ctx, uint32_t chunk) {
 #ifdef __APPLE__
     const char *opt = getenv("DS4_M5_SSD_PAIR");
-    return chunk >= 64 && chunk <= ctx / 2 && opt && !strcmp(opt, "1");
+    return chunk >= M5_SSD_PAIR_MIN && chunk <= ctx / 2 && opt && !strcmp(opt, "1");
 #else
     (void)ctx; (void)chunk;
     return false;
@@ -75751,9 +75753,11 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
 
     const char *calib = n_tokens > 2 ? getenv("DS4_M5_CALIBRATE_DIR") : NULL;
     const bool paired = n_tokens > g->cap_tokens;
-    if (paired && (!g->ssd_pair_R || n_tokens != 2u * g->cap_tokens || all_logits ||
-                   g->tp_world > 1 || g->vis_span_count || calib)) return false;
-    const uint32_t T = paired ? g->cap_tokens : n_tokens;
+    const uint32_t first_rows = paired ? g->cap_tokens : 0;
+    const uint32_t last_rows = n_tokens - first_rows;
+    if (paired && (!g->ssd_pair_R || last_rows < M5_SSD_PAIR_MIN || last_rows > g->cap_tokens ||
+                   all_logits || g->tp_world > 1 || g->vis_span_count || calib)) return false;
+    uint32_t T = last_rows;
     const uint32_t start = g->pos;
     const uint32_t E = DS4_N_EMBD, V = DS4_N_VOCAB;
     const uint32_t WR = g_ds4_m5.wide_residual_count;
@@ -75792,9 +75796,8 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
         if (!ok) return false;
     } else {
         _Static_assert(sizeof(*tokens) == sizeof(int32_t), "Mistral 5 expects 32-bit token IDs");
-        const uint64_t bytes = (uint64_t)T * sizeof(int32_t);
-        if (paired) ok = ds4_gpu_tensor_write(g->ssd_pair_ids, 0, tokens, bytes) != 0;
-        ok = ok && ds4_gpu_tensor_write(g->token_ids, 0, tokens + (n_tokens - T), bytes) != 0;
+        if (paired) ok = ds4_gpu_tensor_write(g->ssd_pair_ids, 0, tokens, first_rows * sizeof(*tokens)) != 0;
+        ok = ok && ds4_gpu_tensor_write(g->token_ids, 0, tokens + first_rows, last_rows * sizeof(*tokens)) != 0;
         if (!ok) return false;
     }
 
@@ -75839,7 +75842,7 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
 
     if (paired) {
         ok = ds4_gpu_m5_embed_replicate_tensor(g->ssd_pair_R, g->ssd_pair_ids, m->map, m->size,
-                w->token_embd->abs_offset, w->token_embd->type, T, E, V, WR) != 0;
+                w->token_embd->abs_offset, w->token_embd->type, first_rows, E, V, WR) != 0;
     }
     if (!has_vision_in_chunk) {
         ok = ok && ds4_gpu_m5_embed_replicate_tensor(g->R, g->token_ids, m->map, m->size,
@@ -75864,8 +75867,9 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
     for (uint32_t pass = 0; pass < chunks * g_ds4_m5.n_blocks && ok; pass++) {
         const uint32_t il = paired ? pass / 2u : pass;
         const bool first = paired && pass % 2u == 0;
-        const uint32_t pos0 = first ? start : start + (n_tokens - T);
+        const uint32_t pos0 = first ? start : start + first_rows;
         if (paired) {
+            T = first ? first_rows : last_rows;
             g->R = first ? g->ssd_pair_R : last_R;
             g->pos = pos0;
         }
@@ -85041,8 +85045,12 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             const uint32_t rem = (uint32_t)(prompt->len - i);
             const uint32_t cap = s->m5_graph.cap_tokens;
             uint32_t step = rem < cap ? rem : cap;
-            if (s->m5_graph.ssd_pair_R && rem >= 2u * cap && !s->sync_image_count &&
-                !e->tp.active && !getenv("DS4_M5_CALIBRATE_DIR")) step = 2u * cap;
+            if (s->m5_graph.ssd_pair_R && rem >= cap + M5_SSD_PAIR_MIN && !s->sync_image_count &&
+                !e->tp.active && !getenv("DS4_M5_CALIBRATE_DIR")) {
+                /* A short second chunk leaves too little work to hide next-layer reads. */
+                if (rem >= 2u * cap) step = 2u * cap;
+                else if (s->m5_graph.ssd_n_slots < 2u * DS4_N_EXPERT) step = rem;
+            }
             const bool last = (i + (int)step == prompt->len);
             if (!m5_graph_forward_tokens(&s->m5_graph, &e->model, &e->weights,
                                          prompt->v + i, step, false, last ? s->logits : NULL)) {
