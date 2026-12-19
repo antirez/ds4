@@ -1858,7 +1858,9 @@ static void test_moe_types(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, 
                                             sg_off, su_off, shared_type), "moe mid");
     require_ok(ds4_gpu_qwen4_moe_down_tensor(gpart, gmid, gsel, a->base, a->size, down_off, dtype, NE, T, slots, F, E,
                                              sd_off, shared_type), "moe down");
-    if ((dtype == 10u || dtype == 39u) && getenv("DS4_TEST_QWEN4_MV_EXACT")) {
+    char name[96];
+    const char *dname = dtype == 10u ? "q2_K" : dtype == 39u ? "mxfp4" : q8 ? "q8_0" : "f32";
+    if ((dtype == 8u || dtype == 10u || dtype == 39u) && getenv("DS4_TEST_QWEN4_MV_EXACT")) {
         /* Specialized decode row kernels must match the generic dispatch bit
          * for bit across every NR/NSG geometry; Q4_K gate/up keep their own
          * ordered kernel, so a Q4_K/MXFP4 pair exercises the down rows. */
@@ -1891,8 +1893,12 @@ static void test_moe_types(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, 
             require_ok(ds4_gpu_tensor_read(gmid, 0, am, nm * sizeof(float)) &&
                        ds4_gpu_tensor_read(gpart, 0, ap, np * sizeof(float)), "exact read");
             if (!mode) { memcpy(bm, am, nm * sizeof(float)); memcpy(bp, ap, np * sizeof(float)); }
-            else { check_exact_f32(dtype == 10u ? "specialized IQ2 mid" : "Q4K mid beside specialized down", am, bm, nm);
-                   check_exact_f32(dtype == 10u ? "specialized Q2 down" : "specialized MXFP4 down", ap, bp, np); }
+            else {
+                snprintf(name, sizeof(name), "MoE %s mid T=%u mode=%u", tier_name, T, mode);
+                check_exact_f32(name, am, bm, nm);
+                snprintf(name, sizeof(name), "MoE %s down T=%u mode=%u", dname, T, mode);
+                check_exact_f32(name, ap, bp, np);
+            }
         }
         unsetenv("DS4_QWEN4_MOE_MV_SPECIALIZE");
         unsetenv("DS4_QWEN4_MOE_MV_NR");
@@ -1927,7 +1933,6 @@ static void test_moe_types(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, 
                     dtype, NE, T, slots, F + 1u, E, 0, UINT32_MAX),
                    "Q2_K down rejects a partial activation group");
     }
-    char name[96];
     const uint32_t CH = DS4_QWEN4_HC_CHUNKS;
     float *R0 = rand_vec((uint64_t)T * 4 * E, 1.0f);
     float *injv = rand_vec((uint64_t)T * 4 * CH * 4, 1.0f);
@@ -1943,7 +1948,6 @@ static void test_moe_types(arena_t *a, uint32_t NE, uint32_t slots, uint32_t E, 
     ds4_gpu_tensor *gR = upload(R0, (uint64_t)T * 4 * E);
     ds4_gpu_tensor *ginj = upload(injv, (uint64_t)T * 4 * CH * 4);
     require_ok(ds4_gpu_qwen4_moe_reduce_tensor(gout, gpart, gw, gsg, NULL, gR, ginj, T, slots, n_out, E, 4), "moe reduce");
-    const char *dname = dtype == 10u ? "q2_K" : dtype == 39u ? "mxfp4" : q8 ? "q8_0" : "f32";
     snprintf(name, sizeof(name), "moe %s E=%u F=%u slots=%u T=%u: reduce+combine", dname, E, F, slots, T);
     check_tensor(name, gR, R_ref, (uint64_t)T * 4 * E, 2e-5);
     ds4_gpu_tensor_free(ginj); ds4_gpu_tensor_free(gR); free(R_ref); free(injv); free(R0);
@@ -4681,6 +4685,8 @@ int main(void) {
         test_moe_types(&arena, 8, 6, 2560, 640, 2, 12u, 39u);
         test_moe_types(&arena, 8, 6, 256, 256, 9, 12u, 39u);
         test_moe_types(&arena, 8, 6, 256, 672, 3, 12u, 39u);
+        for (uint32_t T = 1; T <= 3; T++)
+            test_moe_types(&arena, 8, 8, 2048, 512, T, 8u, 8u);
         printf("all Qwen MoE decode specialization tests passed\n");
         return 0;
     }
