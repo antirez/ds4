@@ -43,6 +43,7 @@ struct ds4_web {
     int port;
     pid_t chrome_pid;
     bool browser_allowed;
+    char browser_name[128];
     ds4_web_confirm_fn confirm;
     void *confirm_privdata;
     ds4_web_log_fn log;
@@ -960,14 +961,30 @@ static bool web_scroll_dynamic_page(cdp_ws *ws, char *err, size_t err_len) {
     return true;
 }
 
+#ifdef __APPLE__
+/* Chromium-based browsers that speak CDP, in order of preference. */
+static const struct {
+    const char *app_name;
+    const char *exe;
+} web_macos_browsers[] = {
+    {"Google Chrome", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"},
+    {"Chromium", "/Applications/Chromium.app/Contents/MacOS/Chromium"},
+    {"Brave Browser", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"},
+    {"Microsoft Edge", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"},
+    {"Vivaldi", "/Applications/Vivaldi.app/Contents/MacOS/Vivaldi"},
+};
+#define WEB_MACOS_BROWSERS (sizeof(web_macos_browsers) / sizeof(web_macos_browsers[0]))
+#endif
+
+/* Returns NULL when no Chromium-based browser can be found. */
 static char *web_chrome_executable(void) {
     const char *env = getenv("DS4_CHROME");
     if (env && env[0]) return web_xstrdup(env);
 #ifdef __APPLE__
-    if (access("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", X_OK) == 0)
-        return web_xstrdup("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
-    if (access("/Applications/Chromium.app/Contents/MacOS/Chromium", X_OK) == 0)
-        return web_xstrdup("/Applications/Chromium.app/Contents/MacOS/Chromium");
+    for (size_t i = 0; i < WEB_MACOS_BROWSERS; i++) {
+        if (access(web_macos_browsers[i].exe, X_OK) == 0)
+            return web_xstrdup(web_macos_browsers[i].exe);
+    }
 #endif
     const char *paths[] = {
         "/usr/bin/google-chrome",
@@ -976,6 +993,9 @@ static char *web_chrome_executable(void) {
         "/usr/bin/chromium-browser",
         "/snap/bin/chromium",
         "/opt/google/chrome/chrome",
+        "/usr/bin/brave-browser",
+        "/usr/bin/microsoft-edge",
+        "/usr/bin/vivaldi",
         NULL
     };
     for (int i = 0; paths[i]; i++) {
@@ -987,6 +1007,10 @@ static char *web_chrome_executable(void) {
         "google-chrome-stable",
         "chromium",
         "chromium-browser",
+        "brave-browser",
+        "microsoft-edge",
+        "microsoft-edge-stable",
+        "vivaldi",
         NULL
     };
     const char *pathenv = getenv("PATH");
@@ -1006,27 +1030,40 @@ static char *web_chrome_executable(void) {
         }
         free(path);
     }
-    return web_xstrdup("google-chrome");
+    return NULL;
 }
 
 #ifdef __APPLE__
 static const char *web_macos_chrome_app_name(void) {
     if (getenv("DS4_CHROME")) return NULL;
-    if (access("/Applications/Google Chrome.app", F_OK) == 0)
-        return "Google Chrome";
-    if (access("/Applications/Chromium.app", F_OK) == 0)
-        return "Chromium";
+    for (size_t i = 0; i < WEB_MACOS_BROWSERS; i++) {
+        if (access(web_macos_browsers[i].exe, X_OK) == 0)
+            return web_macos_browsers[i].app_name;
+    }
     return NULL;
 }
 #endif
 
-static bool web_spawn_chrome(ds4_web *web, char *err, size_t err_len) {
+/* Name shown to the user: the executable's file name, which on macOS is the
+ * app name ("Brave Browser").  Falls back to "browser" when no executable is
+ * known, e.g. when we attach to a session left running by an earlier run. */
+static void web_set_browser_name(ds4_web *web, const char *exe) {
+    const char *base = exe ? strrchr(exe, '/') : NULL;
+    base = base ? base + 1 : exe;
+    snprintf(web->browser_name, sizeof(web->browser_name), "%s",
+             base && base[0] ? base : "");
+}
+
+static const char *web_name(const ds4_web *web) {
+    return web && web->browser_name[0] ? web->browser_name : "browser";
+}
+
+static bool web_spawn_chrome(ds4_web *web, const char *exe, char *err, size_t err_len) {
     if (!web_mkdir_p(web->profile_dir)) {
-        web_set_err(err, err_len, "failed to create Chrome profile dir %s: %s",
+        web_set_err(err, err_len, "failed to create browser profile dir %s: %s",
                     web->profile_dir, strerror(errno));
         return false;
     }
-    char *exe = web_chrome_executable();
 #ifdef __APPLE__
     const char *mac_app_name = web_macos_chrome_app_name();
     bool launched_via_open = mac_app_name != NULL && access("/usr/bin/open", X_OK) == 0;
@@ -1038,8 +1075,7 @@ static bool web_spawn_chrome(ds4_web *web, char *err, size_t err_len) {
     snprintf(profile_arg, sizeof(profile_arg), "--user-data-dir=%s", web->profile_dir);
     pid_t pid = fork();
     if (pid < 0) {
-        web_set_err(err, err_len, "failed to fork Chrome: %s", strerror(errno));
-        free(exe);
+        web_set_err(err, err_len, "failed to fork %s: %s", web_name(web), strerror(errno));
         return false;
     }
     if (pid == 0) {
@@ -1077,12 +1113,13 @@ static bool web_spawn_chrome(ds4_web *web, char *err, size_t err_len) {
 #endif
         _exit(127);
     }
-    free(exe);
     web->chrome_pid = pid;
     for (int i = 0; i < 80; i++) {
         if (web_set_cancel_err(web, err, err_len)) return false;
         if (web_cdp_alive(web)) {
-            web_log(web, "Chrome browser session is ready");
+            char msg[192];
+            snprintf(msg, sizeof(msg), "%s session is ready", web_name(web));
+            web_log(web, msg);
             return true;
         }
         int status = 0;
@@ -1090,7 +1127,7 @@ static bool web_spawn_chrome(ds4_web *web, char *err, size_t err_len) {
         if (rc == pid) {
             web->chrome_pid = 0;
             if (launched_via_open) continue;
-            web_set_err(err, err_len, "Chrome exited before CDP became ready");
+            web_set_err(err, err_len, "%s exited before CDP became ready", web_name(web));
             return false;
         }
         if (!web_sleep_ms(web, 250)) {
@@ -1098,7 +1135,7 @@ static bool web_spawn_chrome(ds4_web *web, char *err, size_t err_len) {
             return false;
         }
     }
-    web_set_err(err, err_len, "Chrome did not expose CDP on port %d", web->port);
+    web_set_err(err, err_len, "%s did not expose CDP on port %d", web_name(web), web->port);
     return false;
 }
 
@@ -1109,22 +1146,37 @@ static bool web_ensure_browser(ds4_web *web, char *err, size_t err_len) {
         waitpid(web->chrome_pid, &status, WNOHANG);
         web->chrome_pid = 0;
     }
+    char *exe = web_chrome_executable();
+    if (!exe) {
+        web_set_err(err, err_len,
+                    "no Chromium-based browser found (Chrome, Chromium, Brave, Edge or "
+                    "Vivaldi); install one or set DS4_CHROME to its executable");
+        return false;
+    }
+    web_set_browser_name(web, exe);
     if (!web->browser_allowed) {
         if (!web->confirm) {
             web_set_err(err, err_len,
-                        "starting a visible Chrome browser requires interactive approval");
+                        "starting a visible %s window requires interactive approval",
+                        web_name(web));
+            free(exe);
             return false;
         }
-        if (!web->confirm(web->confirm_privdata,
-                          "The web tool wants to start a visible Chrome browser. Allow? (y/n) ",
-                          err, err_len))
-        {
-            if (err && !err[0]) web_set_err(err, err_len, "user denied Chrome browser start");
+        char prompt[256];
+        snprintf(prompt, sizeof(prompt),
+                 "The web tool wants to open a visible %s window. Allow? (y/n) ",
+                 web_name(web));
+        if (!web->confirm(web->confirm_privdata, prompt, err, err_len)) {
+            if (err && !err[0])
+                web_set_err(err, err_len, "user denied %s start", web_name(web));
+            free(exe);
             return false;
         }
         web->browser_allowed = true;
     }
-    return web_spawn_chrome(web, err, err_len);
+    bool ok = web_spawn_chrome(web, exe, err, err_len);
+    free(exe);
+    return ok;
 }
 
 static void web_tab_free(web_tab *tab) {
@@ -1140,7 +1192,7 @@ static char *web_browser_ws_url(ds4_web *web, char *err, size_t err_len) {
     if (!body) return NULL;
     char *ws = web_json_get_string(body, "webSocketDebuggerUrl");
     free(body);
-    if (!ws) web_set_err(err, err_len, "Chrome did not return a browser WebSocket URL");
+    if (!ws) web_set_err(err, err_len, "%s did not return a browser WebSocket URL", web_name(web));
     return ws;
 }
 
@@ -1229,12 +1281,12 @@ static bool web_open_tab(ds4_web *web, const char *url, web_tab *tab,
             web_tab_free(tab);
             if (herr[0])
                 web_set_err(err, err_len,
-                            "Chrome did not return a page target id (%s)", herr);
+                            "%s did not return a page target id (%s)", web_name(web), herr);
             else
-                web_set_err(err, err_len, "Chrome did not return a page target id");
+                web_set_err(err, err_len, "%s did not return a page target id", web_name(web));
             return false;
         }
-        web_log(web, "recovered Chrome target creation over HTTP");
+        web_log(web, "recovered browser target creation over HTTP");
     }
 
     char ws_url[PATH_MAX + 128];
@@ -1252,7 +1304,7 @@ static void web_close_tab(ds4_web *web, const web_tab *tab) {
        one tab alive is enough to hold the window open. */
     int remaining = web_page_target_count(web);
     if (remaining >= 0 && remaining <= 1) {
-        web_log(web, "keeping last Chrome page target open");
+        web_log(web, "keeping last browser page target open");
         return;
     }
 
@@ -1401,6 +1453,9 @@ ds4_web *ds4_web_create(const ds4_web_config *cfg) {
     web->port = cfg && cfg->port > 0 ? cfg->port : DS4_WEB_DEFAULT_PORT;
     web->chrome_pid = 0;
     web->next_cdp_id = 1;
+    char *exe = web_chrome_executable();
+    web_set_browser_name(web, exe);
+    free(exe);
     if (cfg) {
         web->confirm = cfg->confirm;
         web->confirm_privdata = cfg->confirm_privdata;
