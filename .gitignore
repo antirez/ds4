@@ -1,4 +1,5 @@
 /ds4
+/clef/libds4-clef.dylib
 /ds4-server
 /ds4-bench
 /ds4-eval

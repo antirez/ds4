@@ -63188,6 +63188,75 @@ static bool qwen4_graph_stage_inputs(ds4_qwen4_gpu_graph *g, const ds4_model *m,
            qwen4_graph_stage_ple(g, m, tokens, T, prefetched_ple);
 }
 
+/* Only the independent Clef call owns a readout. Never retain caller buffers
+ * in a session or its shared prefill workspace. */
+enum { QWEN4_CLEF_LAYERS = 10, QWEN4_CLEF_TAPS = 4 };
+typedef struct {
+    const int *spans;
+    uint32_t fields;
+    ds4_gpu_tensor *queries;
+    const float *q;
+    const uint16_t *k[QWEN4_CLEF_LAYERS];
+    float *output;
+} qwen4_clef;
+
+#ifdef DS4_HAS_QWEN4_METAL
+/* Attention prep leaves normalized, rotated Q in chunk-local scratch and K
+ * in the layer's persistent cache. Save only the requested Q rows before
+ * the next full layer reuses them, even if a field crosses a chunk edge. */
+static bool qwen4_clef_capture(const qwen4_clef *c, const ds4_gpu_tensor *q,
+                               uint32_t il, uint32_t pos0, uint32_t T) {
+    const uint32_t layer = il / DS4_N_FULL_ATTN_INTERVAL;
+    const uint64_t row_bytes = (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM * sizeof(float);
+    for (uint32_t f = 0; f < c->fields; f++) {
+        const uint32_t begin = (uint32_t)c->spans[2 * f + 2];
+        const uint32_t end = (uint32_t)c->spans[2 * f + 3];
+        const uint32_t lo = begin > pos0 ? begin : pos0;
+        const uint32_t hi = end < pos0 + T ? end : pos0 + T;
+        if (lo >= hi) continue;
+        const uint32_t dst = (layer * c->fields + f) * QWEN4_CLEF_TAPS + (lo - begin);
+        if (!ds4_gpu_tensor_copy(c->queries, dst * row_bytes, q, (lo - pos0) * row_bytes,
+                                 (hi - lo) * row_bytes)) return false;
+    }
+    return true;
+}
+
+/* After the last command batch completes, read the shared Metal buffers in
+ * place. Rows are [layer, head, field, tap]; eight Q heads share each K.
+ * The pointer head scores the whole source, independent of QSA selection. */
+static void qwen4_clef_score_rows(void *ctx, uint64_t row0, uint64_t row1) {
+    const qwen4_clef *c = ctx;
+    const uint32_t taps = c->fields * QWEN4_CLEF_TAPS;
+    const uint32_t n = (uint32_t)(c->spans[1] - c->spans[0]);
+    const uint32_t H = DS4_N_HEAD, Hkv = DS4_N_HEAD_KV, D = DS4_N_HEAD_DIM;
+    for (uint64_t row = row0; row < row1; row++) {
+        const uint32_t layer = row / (H * taps);
+        const uint32_t head = (row / taps) % H;
+        const uint32_t tap = row % taps;
+        const float *q = c->q + ((layer * taps + tap) * H + head) * D;
+        const uint16_t *k = c->k[layer] + (head / (H / Hkv)) * D;
+        float *dst = c->output + row * n;
+        for (uint32_t i = 0; i < n; i++) {
+            dst[i] = dot_f16_row(k + i * Hkv * D, q, D) * (1.0f / 16.0f);
+        }
+    }
+}
+
+static bool qwen4_clef_scores(qwen4_clef *c, const ds4_qwen4_gpu_graph *g) {
+    c->q = ds4_gpu_tensor_contents(c->queries);
+    if (!c->q) return false;
+    for (uint32_t layer = 0; layer < QWEN4_CLEF_LAYERS; layer++) {
+        const uint32_t il = (layer + 1u) * DS4_N_FULL_ATTN_INTERVAL - 1u;
+        const uint16_t *cache = ds4_gpu_tensor_contents(g->layer_k_cache[il]);
+        if (!cache) return false;
+        c->k[layer] = cache + (size_t)c->spans[0] * DS4_N_HEAD_KV * DS4_N_HEAD_DIM;
+    }
+    ds4_parallel_for(QWEN4_CLEF_LAYERS * DS4_N_HEAD * c->fields * QWEN4_CLEF_TAPS,
+                     qwen4_clef_score_rows, c);
+    return true;
+}
+#endif
+
 /* Forward T tokens at g->pos..; logits (optional) receive the last token's
  * row, or all T rows with all_rows (T <= n_logit_rows).  T <= cap_tokens;
  * everything is causal by construction because the recurrent kernels walk
@@ -63195,7 +63264,8 @@ static bool qwen4_graph_stage_inputs(ds4_qwen4_gpu_graph *g, const ds4_model *m,
  * chunk.  g->R keeps the pre-mixer streams of every row afterwards. */
 static bool qwen4_graph_forward_tokens_impl(ds4_qwen4_gpu_graph *g,
         const ds4_model *m, const ds4_weights *w, const int *tokens, uint32_t T,
-        float *logits_out, bool all_rows, bool inputs_staged, double stage_start) {
+        float *logits_out, bool all_rows, bool inputs_staged, double stage_start,
+        const qwen4_clef *clef) {
     if (!g || T == 0 || T > g->cap_tokens || g->pos + T > g->ctx_cap) return false;
     if (all_rows && T > g->n_logit_rows) return false;
     const uint32_t pos0 = g->pos;
@@ -63292,6 +63362,10 @@ qwen_encode_layer:
             ok = ds4_qwen4_layer_is_linear(il) ? qwen4_graph_linear(g, m, l, il, T)
                                                : qwen4_graph_attention(g, m, l, il, pos0, T);
         }
+#ifdef DS4_HAS_QWEN4_METAL
+        if (ok && clef && clef->fields && !ds4_qwen4_layer_is_linear(il))
+            ok = qwen4_clef_capture(clef, g->q, il, pos0, T);
+#endif
         if (ok) {
             /* GDN and full attention both project into the same E-wide blk
              * stream before the hyper-connection residual combine. */
@@ -63352,9 +63426,12 @@ qwen_layer_done:
                 1000.0 * prof[2], 1000.0 * prof[3], 1000.0 * prof[4], 1000.0 * prof[5]);
     }
 #undef QWEN4_PROF
-    if (ok && logits_out && all_rows) {
-        ok = qwen4_graph_hc_mix(g, m, w->output_hc_norm, w->output_hc_down, w->output_hc_up, NULL, T) &&
-             qwen4_gemv(g->logits, m, w->output, g->mixed, T);
+    /* The final HC mixer applies the output norm. Clef needs its rows before
+     * vocabulary projection, independent of the graph's logit row capacity. */
+    const bool hidden = clef && !clef->fields;
+    if (ok && (hidden || (logits_out && all_rows))) {
+        ok = qwen4_graph_hc_mix(g, m, w->output_hc_norm, w->output_hc_down, w->output_hc_up, NULL, T);
+        if (ok && logits_out) ok = qwen4_gemv(g->logits, m, w->output, g->mixed, T);
     } else if (ok && logits_out) {
         /* final mixer on the last token only */
         ds4_gpu_tensor *last = ds4_gpu_tensor_view(g->R, (uint64_t)(T - 1u) * hc_dim * sizeof(float),
@@ -63380,7 +63457,10 @@ qwen_layer_done:
     const double t2 = timing ? now_sec() : 0.0;
     if (!ds4_gpu_end_commands()) ok = false;
     const double t3 = timing ? now_sec() : 0.0;
-    if (ok && logits_out) {
+    if (ok && hidden) {
+        ok = ds4_gpu_tensor_read(g->mixed, 0, clef->output + (size_t)pos0 * DS4_N_EMBD,
+                                 (uint64_t)T * DS4_N_EMBD * sizeof(float)) != 0;
+    } else if (ok && logits_out) {
         const uint64_t rows = all_rows ? T : 1u;
         ok = ds4_gpu_tensor_read(g->logits, 0, logits_out, rows * DS4_N_VOCAB * sizeof(float)) != 0;
     }
@@ -63415,7 +63495,7 @@ qwen_layer_done:
 
 static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
                                        const int *tokens, uint32_t T, float *logits_out, bool all_rows) {
-    return qwen4_graph_forward_tokens_impl(g, m, w, tokens, T, logits_out, all_rows, false, 0.0);
+    return qwen4_graph_forward_tokens_impl(g, m, w, tokens, T, logits_out, all_rows, false, 0.0, NULL);
 }
 
 static bool qwen4_graph_forward_token(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
@@ -81005,7 +81085,7 @@ void ds4_vision_embedding_free(ds4_vision_embedding *embedding) {
 #define DS4_VISION_LAYOUT_DEEPSEEK4_NATURAL 1u
 
 #ifndef DS4_NO_GPU
-static float ds4_vision_bf16_to_f32(uint16_t value) {
+static float ds4_bf16_to_f32(uint16_t value) {
     uint32_t bits = (uint32_t)value << 16;
     float result;
     memcpy(&result, &bits, sizeof(result));
@@ -81103,7 +81183,7 @@ static int ds4_prompt_append_deepseek4_vision(
         } else {
             const uint16_t *src = sentinel[type];
             for (uint32_t d = 0; d < DS4_N_EMBD; d++)
-                dst[d] = ds4_vision_bf16_to_f32(src[d]);
+                dst[d] = ds4_bf16_to_f32(src[d]);
         }
     }
     if (image_pos != layout.image_count) {
@@ -84646,7 +84726,147 @@ int ds4_session_sync(ds4_session *s, const ds4_tokens *prompt, char *err, size_t
     return rc;
 }
 
-int ds4_session_sync_multimodal(
+#ifdef DS4_HAS_QWEN4_METAL
+static bool qwen4_clef_bf16(const ds4_engine *e) {
+    ds4_str name = {0};
+    if (!model_get_string(&e->model, "general.name", &name) ||
+        !ds4_streq(name, "Cloudflare/clef-2")) return false;
+    /* The original GGUF keeps norms, routers and recurrent controls in
+     * F32. A quantized model can still have BF16 embeddings and n-grams. */
+    if (e->weights.token_embd->type != DS4_TENSOR_BF16 ||
+        e->weights.output->type != DS4_TENSOR_BF16) return false;
+    for (uint64_t i = 0; i < e->model.n_tensors; i++) {
+        const ds4_tensor *t = &e->model.tensors[i];
+        if (t->type != DS4_TENSOR_BF16 && !(t->type == DS4_TENSOR_F32 && t->ndim < 3)) return false;
+    }
+    return true;
+}
+#endif
+
+/* Only the option tokens need lexical vectors. Keep the vocabulary matrix
+ * in the same mapped model as the trunk rather than loading a second copy. */
+bool ds4_engine_clef_rows(ds4_engine *e, const int *ids, int n, float *dst, size_t count) {
+#ifndef DS4_HAS_QWEN4_METAL
+    (void)e; (void)ids; (void)n; (void)dst; (void)count;
+    return false;
+#else
+    if (!e || e->backend != DS4_BACKEND_METAL || !ds4_engine_is_qwen4_35b(e) ||
+        !qwen4_clef_bf16(e) || n < 0 || (n && (!ids || !dst)) ||
+        count != (size_t)n * DS4_N_EMBD) return false;
+    const uint16_t *table = tensor_data(&e->model, e->weights.output);
+    for (int i = 0; i < n; i++) {
+        if ((unsigned)ids[i] >= DS4_N_VOCAB) return false;
+        const uint16_t *row = table + (size_t)ids[i] * DS4_N_EMBD;
+        for (uint32_t j = 0; j < DS4_N_EMBD; j++) *dst++ = ds4_bf16_to_f32(row[j]);
+    }
+    return true;
+#endif
+}
+
+static int validate_image_spans(ds4_session *s, const ds4_tokens *prompt, const ds4_vision_span *images,
+                                size_t image_count, char *err, size_t errlen);
+
+int ds4_session_clef_prefill(ds4_session *s, const ds4_tokens *ids, const int *spans, int nspans,
+                             const ds4_vision_span *images, size_t image_count,
+                             float *output, size_t output_count, char *err, size_t errlen) {
+    if (!err) errlen = 0;
+#ifndef DS4_HAS_QWEN4_METAL
+    (void)s; (void)ids; (void)spans; (void)nspans; (void)output; (void)output_count;
+    (void)images; (void)image_count;
+    snprintf(err, errlen, "Clef requires Metal");
+    return 1;
+#else
+    if (!ds4_session_is_qwen4(s) || !s->qwen4_graph_ready || s->engine->backend != DS4_BACKEND_METAL ||
+        DS4_MODEL_VARIANT != DS4_VARIANT_QWEN4_35B || !qwen4_clef_bf16(s->engine)) {
+        snprintf(err, errlen, "Clef requires a BF16 Qwen4-35B Metal session");
+        return 1;
+    }
+    ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+    if (!ids || !ids->v || ids->len <= 0 || (uint32_t)ids->len > g->ctx_cap) {
+        snprintf(err, errlen, "Clef requires 1..%u input tokens", g->ctx_cap);
+        return 1;
+    }
+    const uint32_t len = (uint32_t)ids->len;
+    if (nspans == 0 ? spans != NULL : (!spans || nspans < 2 || nspans > 33)) {
+        snprintf(err, errlen, "expected no Clef spans or a source and 1..32 fields");
+        return 1;
+    }
+    if (image_count > 4 || (image_count && nspans)) {
+        snprintf(err, errlen, "Clef supports up to four images for decisions only");
+        return 1;
+    }
+    if (validate_image_spans(s, ids, images, image_count, err, errlen)) return 1;
+    qwen4_clef clef = { .spans = spans, .output = output };
+    size_t required = (size_t)len * DS4_N_EMBD;
+    if (nspans) {
+        clef.fields = (uint32_t)nspans - 1u;
+        if (spans[0] < 0 || spans[1] <= spans[0] || spans[1] > ids->len ||
+            (uint32_t)(spans[1] - spans[0]) > 32768u / clef.fields) {
+            snprintf(err, errlen, "invalid Clef source span or source length * fields exceeds 32768");
+            return 1;
+        }
+        for (int i = 1; i < nspans; i++) {
+            const int begin = spans[2 * i], end = spans[2 * i + 1];
+            if (begin < spans[1] || end > ids->len || end <= begin || end - begin != QWEN4_CLEF_TAPS) {
+                snprintf(err, errlen, "Clef field %d must cover four tokens after the source", i);
+                return 1;
+            }
+        }
+        required = (size_t)QWEN4_CLEF_LAYERS * DS4_N_HEAD * clef.fields * QWEN4_CLEF_TAPS *
+                   (spans[1] - spans[0]);
+    }
+    if (!output || output_count < required) {
+        snprintf(err, errlen, "Clef output requires %zu floats", required);
+        return 1;
+    }
+    for (uint32_t i = 0; i < len; i++) {
+        if ((uint32_t)ids->v[i] >= DS4_N_VOCAB) {
+            snprintf(err, errlen, "Clef token at position %u is outside the vocabulary", i);
+            return 1;
+        }
+    }
+
+    if (clef.fields) {
+        const uint64_t rows = QWEN4_CLEF_LAYERS * clef.fields * QWEN4_CLEF_TAPS;
+        clef.queries = ds4_gpu_tensor_alloc(rows * DS4_N_HEAD * DS4_N_HEAD_DIM * sizeof(float));
+        if (!clef.queries) {
+            snprintf(err, errlen, "cannot allocate Clef query rows");
+            return 1;
+        }
+    }
+
+    /* No checkpoint or logits belong to this pass. Disable the predictor
+     * across chunk boundaries as well as for the final row. */
+    ds4_session_invalidate(s);
+    qwen4_graph_reset(g);
+    g->vis_spans = images;
+    g->vis_span_count = image_count;
+    ds4_gpu_tensor *mtp_R = g->mtp_R;
+    g->mtp_R = NULL;
+    int rc = 0;
+    while (g->pos < len) {
+        const uint32_t left = len - g->pos;
+        const uint32_t T = left < g->cap_tokens ? left : g->cap_tokens;
+        if (!qwen4_graph_forward_tokens_impl(g, &s->engine->model, &s->engine->weights,
+                                              ids->v + g->pos, T, NULL, false, false, 0.0, &clef)) {
+            snprintf(err, errlen, "Clef prefill failed at token %u", g->pos);
+            rc = 1;
+            break;
+        }
+    }
+    g->mtp_R = mtp_R;
+    g->vis_spans = NULL;
+    g->vis_span_count = 0;
+    if (!rc && clef.fields && !qwen4_clef_scores(&clef, g)) {
+        snprintf(err, errlen, "cannot read Clef attention tensors");
+        rc = 1;
+    }
+    ds4_gpu_tensor_free(clef.queries);
+    return rc;
+#endif
+}
+
+static int validate_image_spans(
         ds4_session *s,
         const ds4_tokens *prompt,
         const ds4_vision_span *images,
@@ -84705,6 +84925,17 @@ int ds4_session_sync_multimodal(
         }
         previous_end = end;
     }
+    return 0;
+}
+
+int ds4_session_sync_multimodal(
+        ds4_session *s,
+        const ds4_tokens *prompt,
+        const ds4_vision_span *images,
+        size_t image_count,
+        char *err,
+        size_t errlen) {
+    if (validate_image_spans(s, prompt, images, image_count, err, errlen)) return 1;
     s->sync_images = images;
     s->sync_image_count = image_count;
 #ifdef DS4_HAS_DEEPSEEK41_GPU
@@ -84855,7 +85086,7 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
                     if (!reading) fprintf(stderr, "ds4: Qwen PLE prefetch thread unavailable\n");
                 }
                 if (ok) ok = qwen4_graph_forward_tokens_impl(&s->qwen4_graph, &e->model,
-                    &e->weights, prompt->v + i, chunk, s->logits, false, true, stage_start);
+                    &e->weights, prompt->v + i, chunk, s->logits, false, true, stage_start, NULL);
                 /* Join before the progress callback can expose this frontier.
                  * A failed read falls back to synchronous staging next chunk. */
                 if (reading) {
