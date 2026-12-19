@@ -960,14 +960,30 @@ static bool web_scroll_dynamic_page(cdp_ws *ws, char *err, size_t err_len) {
     return true;
 }
 
+#ifdef __APPLE__
+/* Chromium-based browsers that speak CDP, in order of preference. */
+static const struct {
+    const char *app_name;
+    const char *exe;
+} web_macos_browsers[] = {
+    {"Google Chrome", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"},
+    {"Chromium", "/Applications/Chromium.app/Contents/MacOS/Chromium"},
+    {"Brave Browser", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"},
+    {"Microsoft Edge", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"},
+    {"Vivaldi", "/Applications/Vivaldi.app/Contents/MacOS/Vivaldi"},
+};
+#define WEB_MACOS_BROWSERS (sizeof(web_macos_browsers) / sizeof(web_macos_browsers[0]))
+#endif
+
+/* Returns NULL when no Chromium-based browser can be found. */
 static char *web_chrome_executable(void) {
     const char *env = getenv("DS4_CHROME");
     if (env && env[0]) return web_xstrdup(env);
 #ifdef __APPLE__
-    if (access("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", X_OK) == 0)
-        return web_xstrdup("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
-    if (access("/Applications/Chromium.app/Contents/MacOS/Chromium", X_OK) == 0)
-        return web_xstrdup("/Applications/Chromium.app/Contents/MacOS/Chromium");
+    for (size_t i = 0; i < WEB_MACOS_BROWSERS; i++) {
+        if (access(web_macos_browsers[i].exe, X_OK) == 0)
+            return web_xstrdup(web_macos_browsers[i].exe);
+    }
 #endif
     const char *paths[] = {
         "/usr/bin/google-chrome",
@@ -976,6 +992,9 @@ static char *web_chrome_executable(void) {
         "/usr/bin/chromium-browser",
         "/snap/bin/chromium",
         "/opt/google/chrome/chrome",
+        "/usr/bin/brave-browser",
+        "/usr/bin/microsoft-edge",
+        "/usr/bin/vivaldi",
         NULL
     };
     for (int i = 0; paths[i]; i++) {
@@ -987,6 +1006,10 @@ static char *web_chrome_executable(void) {
         "google-chrome-stable",
         "chromium",
         "chromium-browser",
+        "brave-browser",
+        "microsoft-edge",
+        "microsoft-edge-stable",
+        "vivaldi",
         NULL
     };
     const char *pathenv = getenv("PATH");
@@ -1006,16 +1029,16 @@ static char *web_chrome_executable(void) {
         }
         free(path);
     }
-    return web_xstrdup("google-chrome");
+    return NULL;
 }
 
 #ifdef __APPLE__
 static const char *web_macos_chrome_app_name(void) {
     if (getenv("DS4_CHROME")) return NULL;
-    if (access("/Applications/Google Chrome.app", F_OK) == 0)
-        return "Google Chrome";
-    if (access("/Applications/Chromium.app", F_OK) == 0)
-        return "Chromium";
+    for (size_t i = 0; i < WEB_MACOS_BROWSERS; i++) {
+        if (access(web_macos_browsers[i].exe, X_OK) == 0)
+            return web_macos_browsers[i].app_name;
+    }
     return NULL;
 }
 #endif
@@ -1027,6 +1050,12 @@ static bool web_spawn_chrome(ds4_web *web, char *err, size_t err_len) {
         return false;
     }
     char *exe = web_chrome_executable();
+    if (!exe) {
+        web_set_err(err, err_len,
+                    "no Chromium-based browser found (Chrome, Chromium, Brave, Edge or "
+                    "Vivaldi); install one or set DS4_CHROME to its executable");
+        return false;
+    }
 #ifdef __APPLE__
     const char *mac_app_name = web_macos_chrome_app_name();
     bool launched_via_open = mac_app_name != NULL && access("/usr/bin/open", X_OK) == 0;
