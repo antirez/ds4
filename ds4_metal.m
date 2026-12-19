@@ -55035,6 +55035,8 @@ enum {
     M5_K_MOE_UP_SQRELU,
     M5_K_MOE_DOWN_ACCUM,
     M5_K_MOE_UP_MXFP4,
+    M5_K_MOE_UP_ORDER,
+    M5_K_MOE_UP_SPARSE,
     M5_K_MOE_DOWN_MXFP4,
     M5_K_DENSE_GEMV,
     M5_K_TP_FILTER,
@@ -55066,6 +55068,8 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_moe_experts_up_sqrelu",
     "kernel_m5_moe_experts_down_accum",
     "kernel_m5_moe_up_sqrelu_mxfp4",
+    "kernel_m5_moe_up_order",
+    "kernel_m5_moe_up_sparse",
     "kernel_m5_moe_down_accum_mxfp4",
     "kernel_m5_dense_gemv",
     "kernel_m5_tp_filter_experts",
@@ -55444,11 +55448,48 @@ int ds4_gpu_m5_expert_mm_tensor(
                        MTLSizeMake(rows / 32u, ne, tiles), MTLSizeMake(128, 1, 1));
 }
 
+ds4_gpu_tensor *ds4_gpu_m5_up_order(
+        const void *model_map, uint64_t model_size, uint64_t down_offset,
+        uint32_t n_experts, uint32_t latent_dim, uint32_t ff_exp) {
+    if (!n_experts || !latent_dim || !ff_exp || ff_exp % 32 || ff_exp > 8192) return NULL;
+    const uint32_t args[] = {latent_dim, ff_exp};
+    const uint64_t bytes = (uint64_t)n_experts * ff_exp * sizeof(uint16_t);
+    const uint64_t down_bytes = (uint64_t)n_experts * latent_dim * (ff_exp / 32) * 17;
+    qwen4_bind b[2];
+    if (!qwen4_bind_weight(&b[0], model_map, model_size, down_offset, down_bytes, "m5 down bank")) return NULL;
+    ds4_gpu_tensor *order = ds4_gpu_tensor_alloc_weights(bytes);
+    if (!order) return NULL;
+    if (!qwen4_bind_tensor(&b[1], order, bytes, "m5 up order") ||
+        !m5_dispatch(M5_K_MOE_UP_ORDER, args, sizeof(args), b, 2,
+                     MTLSizeMake(n_experts, 1, 1), MTLSizeMake(256, 1, 1))) {
+        ds4_gpu_tensor_free(order);
+        return NULL;
+    }
+    /* Keep the map only if at least half the experts skip an eighth of their rows. */
+    const uint16_t *rows = ds4_gpu_tensor_contents(order);
+    uint32_t sparse = 0;
+    for (uint32_t e = 0; e < n_experts; e++)
+        sparse += rows[(uint64_t)e * ff_exp + 7 * ff_exp / 8] >> 15;
+    if (2 * sparse >= n_experts) return order;
+    ds4_gpu_tensor_free(order);
+    return NULL;
+}
+
 int ds4_gpu_m5_moe_experts_up_sqrelu_tensor(
         ds4_gpu_tensor *h_out, const ds4_gpu_tensor *latent, const ds4_gpu_tensor *top_idx,
         const void *model_map, uint64_t model_size, uint64_t w_up_offset, uint32_t weight_type,
         uint32_t n_tokens, uint32_t n_experts, uint32_t top_k,
         uint32_t latent_dim, uint32_t ff_exp, float clamp_scale) {
+    return ds4_gpu_m5_moe_up_ordered_tensor(h_out, latent, top_idx, model_map, model_size,
+        w_up_offset, weight_type, n_tokens, n_experts, top_k, latent_dim, ff_exp, clamp_scale, NULL);
+}
+
+int ds4_gpu_m5_moe_up_ordered_tensor(
+        ds4_gpu_tensor *h_out, const ds4_gpu_tensor *latent, const ds4_gpu_tensor *top_idx,
+        const void *model_map, uint64_t model_size, uint64_t w_up_offset, uint32_t weight_type,
+        uint32_t n_tokens, uint32_t n_experts, uint32_t top_k,
+        uint32_t latent_dim, uint32_t ff_exp, float clamp_scale, const ds4_gpu_tensor *order) {
+    if (order && (ff_exp % 32 || ff_exp > 8192)) return 0;
     const uint64_t row_bytes = qwen4_expert_row_bytes(weight_type, latent_dim);
     if (row_bytes == 0 || n_tokens == 0 || top_k == 0 || ff_exp == 0) return 0;
     const uint64_t exp_bytes = (uint64_t)ff_exp * row_bytes;
@@ -55459,7 +55500,7 @@ int ds4_gpu_m5_moe_experts_up_sqrelu_tensor(
         float clamp_scale;
         uint32_t pad1;
     } args = { n_tokens, top_k, latent_dim, ff_exp, weight_type, 0, row_bytes, exp_bytes, clamp_scale, 0 };
-    qwen4_bind b[4];
+    qwen4_bind b[5];
     if (!qwen4_bind_tensor(&b[0], latent, (uint64_t)n_tokens * latent_dim * sizeof(float), "m5 moe latent") ||
         !qwen4_bind_tensor(&b[1], top_idx, (uint64_t)n_tokens * top_k * sizeof(int32_t), "m5 moe top_idx") ||
         !qwen4_bind_weight(&b[2], model_map, model_size, w_up_offset, (uint64_t)n_experts * exp_bytes, "m5 moe w_up") ||
@@ -55467,7 +55508,8 @@ int ds4_gpu_m5_moe_experts_up_sqrelu_tensor(
         return 0;
     }
     if (weight_type == 39u && (latent_dim & 31u) == 0u) {
-        return m5_dispatch(M5_K_MOE_UP_MXFP4, &args, sizeof(args), b, 4,
+        if (order && !qwen4_bind_tensor(&b[4], order, (uint64_t)n_experts * ff_exp * 2, "m5 up order")) return 0;
+        return m5_dispatch(order ? M5_K_MOE_UP_SPARSE : M5_K_MOE_UP_MXFP4, &args, sizeof(args), b, order ? 5 : 4,
                            MTLSizeMake((ff_exp + 7u) / 8u, top_k, n_tokens), MTLSizeMake(32, 4, 1));
     }
     return m5_dispatch(M5_K_MOE_UP_SQRELU, &args, sizeof(args), b, 4,
