@@ -523,6 +523,13 @@ static bool kv_cache_incoming_supersedes_continued(
      * the reverse.  The incoming checkpoint dominates this one only if it is at
      * least as widely reusable. */
     if (incoming->ctx_size > e->ctx_size) return false;
+    /* A visible-transcript key (thinking-visible / responses-visible) matches
+     * reasoning-omitting clients, not the token-text key that continued
+     * checkpoints use.  Never let a visible-key store downgrade a token-text
+     * continued prefix. */
+    if ((incoming->ext_flags & DS4_KVSTORE_EXT_VISIBLE_KEY_MASK) !=
+        (e->ext_flags & DS4_KVSTORE_EXT_VISIBLE_KEY_MASK))
+        return false;
 
     char prefix_sha[41];
     ds4_kvstore_sha1_bytes_hex(incoming->text, (size_t)e->text_bytes,
@@ -1053,6 +1060,7 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
         .text_len = text_len,
         .model_id = (uint8_t)model_id,
         .quant_bits = (uint8_t)quant_bits,
+        .ext_flags = text_override ? cache_text_ext : 0,
         .ctx_size = (uint32_t)ds4_session_ctx(session),
         .reject_different_quant = kc->reject_different_quant,
     };
