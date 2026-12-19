@@ -10120,6 +10120,7 @@ struct server_slot {
     char *live_text;
     size_t live_text_len;
     int live_text_pos;              /* checkpoint.len at render time; 0 = stale */
+    size_t live_text_image_count;   /* images folded into live_text */
 
     job *assigned;
     job *running;
@@ -10247,6 +10248,7 @@ struct server {
     int default_tokens;
     kv_disk_cache kv;
     tool_memory tool_mem;
+    uint64_t tool_map_offset; /* bytes of the side file already loaded */
     server_image_cache image_cache; /* Protected by inference_mu. */
     bool disable_exact_dsml_tool_replay;
     bool enable_cors;
@@ -10484,9 +10486,9 @@ static tool_memory_entry *tool_memory_find_entry_locked(tool_memory *m,
     return v == raxNotFound ? NULL : v;
 }
 
-static void tool_memory_put_locked(tool_memory *m, const char *id,
+static bool tool_memory_put_locked(tool_memory *m, const char *id,
                                    const char *dsml, tool_memory_source source) {
-    if (!id || !id[0] || !dsml || !dsml[0]) return;
+    if (!id || !id[0] || !dsml || !dsml[0]) return false;
     tool_memory_init_locked(m);
 
     size_t dsml_len = strlen(dsml);
@@ -10497,7 +10499,7 @@ static void tool_memory_put_locked(tool_memory *m, const char *id,
         if (source == TOOL_MEMORY_RAM) old->source = TOOL_MEMORY_RAM;
         tool_memory_touch(m, old);
         tool_memory_prune_locked(m);
-        return;
+        return false;
     }
     if (old) tool_memory_remove_entry_locked(m, old);
 
@@ -10524,6 +10526,7 @@ static void tool_memory_put_locked(tool_memory *m, const char *id,
     m->entries++;
     m->bytes += e->bytes;
     tool_memory_prune_locked(m);
+    return true;
 }
 
 static void tool_memory_free(tool_memory *m) {
@@ -10729,6 +10732,27 @@ static bool anthropic_live_matches_request_locked(server_slot *slot,
     return ok;
 }
 
+/* Exact-DSML replay has to survive KV eviction.  The sampled DSML block is
+ * what keeps the next request's rendered text byte-identical to the live
+ * frontier, but it is stored as a trailer on checkpoints that are hundreds of
+ * MiB each and get evicted for disk space.  Append every remembered block to a
+ * small model-scoped side file instead, and load that before falling back to
+ * scanning checkpoints. */
+/* The compacted file holds exactly the live map, so this threshold must stay
+ * above DS4_TOOL_MEMORY_MAX_BYTES.  A smaller one makes every restore rewrite
+ * the whole map, turning compaction into the cost it exists to avoid. */
+#define TOOL_MAP_COMPACT_BYTES \
+    ((uint64_t)DS4_TOOL_MEMORY_MAX_BYTES + 64ull * 1024ull * 1024ull)
+
+static void tool_map_append(server *s, const char *id, const char *dsml);
+
+static bool tool_map_path(const server *s, char *buf, size_t cap) {
+    if (!s || !s->kv.enabled || !s->kv.dir || !s->kv.dir[0]) return false;
+    uint8_t model_id = s->engine ? (uint8_t)ds4_engine_model_id(s->engine) : 0;
+    int n = snprintf(buf, cap, "%s/toolmap-%u.bin", s->kv.dir, (unsigned)model_id);
+    return n > 0 && (size_t)n < cap;
+}
+
 static bool tool_memory_has_id(server *s, const char *id) {
     if (!s || s->disable_exact_dsml_tool_replay || !id || !id[0]) return false;
     pthread_mutex_lock(&s->tool_mu);
@@ -10751,12 +10775,24 @@ static const char *tool_memory_lookup_locked(tool_memory *m, const char *id,
 static void tool_memory_remember(server *s, const tool_calls *calls) {
     if (!s || s->disable_exact_dsml_tool_replay ||
         !calls || !calls->raw_tool_text || !calls->raw_tool_text[0]) return;
+    /* The side file is a log of changes to the in-memory map.  Re-remembering
+     * the same sampled block must not append a duplicate record for every id;
+     * only ids whose map entry actually changed are persisted. */
+    const char **changed = NULL;
+    size_t changed_count = 0;
     pthread_mutex_lock(&s->tool_mu);
     for (int i = 0; i < calls->len; i++) {
-        tool_memory_put_locked(&s->tool_mem, calls->v[i].id, calls->raw_tool_text,
-                               TOOL_MEMORY_RAM);
+        if (tool_memory_put_locked(&s->tool_mem, calls->v[i].id,
+                                   calls->raw_tool_text, TOOL_MEMORY_RAM)) {
+            if (!changed)
+                changed = xmalloc(sizeof(*changed) * (size_t)calls->len);
+            changed[changed_count++] = calls->v[i].id;
+        }
     }
     pthread_mutex_unlock(&s->tool_mu);
+    for (size_t i = 0; i < changed_count; i++)
+        tool_map_append(s, changed[i], calls->raw_tool_text);
+    free(changed);
 }
 
 static void tool_memory_put_source(server *s, const char *id, const char *dsml,
@@ -11171,6 +11207,201 @@ static int kv_tool_map_load_from_pos(server *s, FILE *fp, const stop_list *wante
     return loaded;
 }
 
+/* Side-file record: u32 id_len, u32 dsml_len, id bytes, dsml bytes.  There is
+ * no header or count, so an append interrupted by a full disk only truncates
+ * the tail; every earlier record still loads. */
+static void tool_map_append(server *s, const char *id, const char *dsml) {
+    char path[4096];
+    if (!s || s->disable_exact_dsml_tool_replay || !id || !id[0] ||
+        !dsml || !dsml[0] || !tool_map_path(s, path, sizeof(path)))
+        return;
+    size_t id_len = strlen(id);
+    size_t dsml_len = strlen(dsml);
+    if (id_len > 256 || dsml_len > DS4_TOOL_MEMORY_MAX_BYTES) return;
+    /* Held across the write so a concurrent compact() cannot rename the file
+     * out from under this record and drop it. */
+    pthread_mutex_lock(&s->tool_mu);
+    FILE *fp = fopen(path, "ab");
+    if (!fp) {
+        pthread_mutex_unlock(&s->tool_mu);
+        return;
+    }
+    uint8_t lens[8];
+    le_put32(lens, (uint32_t)id_len);
+    le_put32(lens + 4, (uint32_t)dsml_len);
+    bool ok = fwrite(lens, 1, sizeof(lens), fp) == sizeof(lens) &&
+              fwrite(id, 1, id_len, fp) == id_len &&
+              fwrite(dsml, 1, dsml_len, fp) == dsml_len;
+    if (fclose(fp) != 0) ok = false;
+    /* The record is already in memory; advance the read cursor so the next
+     * restore does not re-parse bytes this process just wrote. */
+    if (ok)
+        s->tool_map_offset +=
+            sizeof(lens) + (uint64_t)id_len + (uint64_t)dsml_len;
+    pthread_mutex_unlock(&s->tool_mu);
+}
+
+/* The side file is append-only, so only bytes past tool_map_offset need a
+ * re-read; a request that appends nothing pays one stat().  Lookups go through
+ * a rax built from the request's call ids instead of scanning the wanted list
+ * once per record.  The whole read is under tool_mu: an interrupted append
+ * must not race a torn-tail repair, and the cursor update must be ordered
+ * with tool_map_append()'s advance. */
+static int tool_map_load_file(server *s, const stop_list *wanted) {
+    char path[4096];
+    if (!s || s->disable_exact_dsml_tool_replay ||
+        !tool_map_path(s, path, sizeof(path)))
+        return 0;
+    pthread_mutex_lock(&s->tool_mu);
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        pthread_mutex_unlock(&s->tool_mu);
+        return 0;
+    }
+    const uint64_t size = (uint64_t)st.st_size;
+    const uint64_t offset = s->tool_map_offset;
+    if (size <= offset) {
+        /* Compacted or replaced: memory already holds what it holds. */
+        if (size < offset) s->tool_map_offset = size;
+        pthread_mutex_unlock(&s->tool_mu);
+        return 0;
+    }
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        pthread_mutex_unlock(&s->tool_mu);
+        return 0;
+    }
+    if (fseeko(fp, (off_t)offset, SEEK_SET) != 0) {
+        fclose(fp);
+        pthread_mutex_unlock(&s->tool_mu);
+        return 0;
+    }
+    rax *wanted_rax = NULL;
+    if (wanted && wanted->len > 0) {
+        wanted_rax = raxNew();
+        if (!wanted_rax) die("out of memory");
+        for (int i = 0; i < wanted->len; i++)
+            raxInsert(wanted_rax, (unsigned char *)wanted->v[i],
+                      strlen(wanted->v[i]), (void *)1, NULL);
+    }
+    int loaded = 0;
+    uint64_t pos = offset;
+    bool torn = false;
+    uint64_t torn_at = 0;
+    for (;;) {
+        uint8_t lens[8];
+        size_t got = fread(lens, 1, sizeof(lens), fp);
+        if (got == 0) break;
+        if (got != sizeof(lens)) {
+            torn = true;
+            torn_at = pos;
+            break;
+        }
+        uint32_t id_len = le_get32(lens);
+        uint32_t dsml_len = le_get32(lens + 4);
+        if (id_len == 0 || id_len > 256 || dsml_len == 0 ||
+            dsml_len > DS4_TOOL_MEMORY_MAX_BYTES) {
+            torn = true;
+            torn_at = pos;
+            break;
+        }
+        char *id = xmalloc((size_t)id_len + 1);
+        char *dsml = xmalloc((size_t)dsml_len + 1);
+        bool ok = fread(id, 1, id_len, fp) == id_len &&
+                  fread(dsml, 1, dsml_len, fp) == dsml_len;
+        id[id_len] = '\0';
+        dsml[dsml_len] = '\0';
+        if (ok &&
+            (!wanted_rax ||
+             raxFind(wanted_rax, (unsigned char *)id, id_len) != raxNotFound)) {
+            tool_memory_put_locked(&s->tool_mem, id, dsml, TOOL_MEMORY_DISK);
+            loaded++;
+        }
+        free(id);
+        free(dsml);
+        if (!ok) {
+            torn = true;
+            torn_at = pos;
+            break;
+        }
+        pos += sizeof(lens) + (uint64_t)id_len + (uint64_t)dsml_len;
+    }
+    fclose(fp);
+    if (wanted_rax) raxFree(wanted_rax);
+    if (torn) {
+        /* A crash or full disk can leave a partial record at the tail.  Drop
+         * it so the next append starts on a clean record boundary instead of
+         * writing behind an unparseable prefix that no future read can pass. */
+        if (truncate(path, (off_t)torn_at) == 0) {
+            pos = torn_at;
+        } else {
+            pos = size;
+            server_log(DS4_LOG_KVCACHE,
+                       "ds4-server: tool map torn tail at %llu could not be truncated; skipping to %llu",
+                       (unsigned long long)torn_at,
+                       (unsigned long long)size);
+        }
+    }
+    s->tool_map_offset = pos;
+    if (loaded > 0)
+        server_log(DS4_LOG_KVCACHE,
+                   "ds4-server: tool map side file loaded records=%d bytes=%llu offset=%llu",
+                   loaded, (unsigned long long)(pos - offset),
+                   (unsigned long long)pos);
+    pthread_mutex_unlock(&s->tool_mu);
+    return loaded;
+}
+
+/* Rewrite the side file from the live map once appends have grown it past the
+ * compaction threshold, dropping records pruned from memory. */
+static void tool_map_compact(server *s) {
+    char path[4096], tmp[4096 + 8];
+    if (!s || !tool_map_path(s, path, sizeof(path))) return;
+    /* Same lock as tool_map_append(): the rename must not race a record that
+     * is already in flight to the file it replaces. */
+    pthread_mutex_lock(&s->tool_mu);
+    struct stat st;
+    if (stat(path, &st) != 0 ||
+        (uint64_t)st.st_size <= (uint64_t)TOOL_MAP_COMPACT_BYTES) {
+        pthread_mutex_unlock(&s->tool_mu);
+        return;
+    }
+    int n = snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    if (n <= 0 || (size_t)n >= sizeof(tmp)) {
+        pthread_mutex_unlock(&s->tool_mu);
+        return;
+    }
+    FILE *fp = fopen(tmp, "wb");
+    if (!fp) {
+        pthread_mutex_unlock(&s->tool_mu);
+        return;
+    }
+    bool ok = true;
+    uint64_t written = 0;
+    for (tool_memory_entry *e = s->tool_mem.tail; e && ok; e = e->prev) {
+        if (!e->id || !e->block || e->block->len == 0) continue;
+        size_t id_len = strlen(e->id);
+        size_t dsml_len = e->block->len;
+        if (id_len == 0 || id_len > 256 || dsml_len > DS4_TOOL_MEMORY_MAX_BYTES)
+            continue;
+        uint8_t lens[8];
+        le_put32(lens, (uint32_t)id_len);
+        le_put32(lens + 4, (uint32_t)dsml_len);
+        ok = fwrite(lens, 1, sizeof(lens), fp) == sizeof(lens) &&
+             fwrite(e->id, 1, id_len, fp) == id_len &&
+             fwrite(e->block->dsml, 1, dsml_len, fp) == dsml_len;
+        if (ok) written += sizeof(lens) + (uint64_t)id_len + (uint64_t)dsml_len;
+    }
+    if (fclose(fp) != 0) ok = false;
+    if (!ok || rename(tmp, path) != 0) {
+        unlink(tmp);
+        pthread_mutex_unlock(&s->tool_mu);
+        return;
+    }
+    s->tool_map_offset = written;
+    pthread_mutex_unlock(&s->tool_mu);
+}
+
 #ifdef DS4_SERVER_TEST
 static void kv_fill_header(uint8_t h[KV_CACHE_FIXED_HEADER], uint8_t quant_bits,
                            uint8_t reason, uint8_t ext_flags,
@@ -11194,9 +11425,22 @@ static void kv_cache_restore_tool_memory_for_messages(server *s, const chat_msgs
     stop_list wanted = {0};
     collect_tool_call_ids(msgs, &wanted);
     if (wanted.len == 0) return;
-    /* Tool replay payloads are stored next to KV checkpoints; keep them model
-     * scoped too, since token positions and graph state are not portable across
-     * Flash/Pro shapes even when the rendered chat text is identical. */
+    /* Tool replay payloads are model scoped: token positions and graph state are
+     * not portable across Flash/Pro shapes even when the rendered chat text is
+     * identical.  The side file is authoritative and survives checkpoint
+     * eviction; only ids it does not know need the checkpoint scan. */
+    tool_map_load_file(s, &wanted);
+    bool complete = true;
+    for (int i = 0; i < wanted.len; i++) {
+        if (!tool_memory_has_id(s, wanted.v[i])) {
+            complete = false;
+            break;
+        }
+    }
+    if (complete) {
+        id_list_free(&wanted);
+        return;
+    }
     uint8_t model_id = s->engine ? (uint8_t)ds4_engine_model_id(s->engine) : 0;
 
     DIR *d = opendir(s->kv.dir);
@@ -11227,6 +11471,7 @@ static void kv_cache_restore_tool_memory_for_messages(server *s, const chat_msgs
         fclose(fp);
     }
     closedir(d);
+    tool_map_compact(s);
     id_list_free(&wanted);
 }
 
@@ -11273,6 +11518,92 @@ static bool byte_prefix_match(const char *text, size_t text_len,
     return ds4_kvstore_byte_prefix_match(text, text_len, prefix, prefix_len);
 }
 
+
+/* slot->live_text folds each vision span to "\036DS4_IMAGE_" + 24 zeros + \x1f
+ * while the request renders the real nonce.  Compare in that normalized space;
+ * both sides spend exactly 36 bytes per image, so a match keeps the byte offset
+ * usable against the raw prompt_text. */
+#define VISION_MARKER_LEN 36
+#define VISION_MARKER_PREFIX "\036" "DS4_IMAGE_"
+
+/* A request image marker is exactly 36 bytes:
+ *   \036 DS4_IMAGE_ <24 hex> \037
+ * Check the complete structure without reading past len. */
+static bool vision_marker_at(const char *p, size_t len) {
+    if (!p || len < VISION_MARKER_LEN) return false;
+    if (memcmp(p, VISION_MARKER_PREFIX, 11) != 0) return false;
+    for (size_t i = 11; i < 35; i++) {
+        char c = p[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+              (c >= 'A' && c <= 'F')))
+            return false;
+    }
+    return p[35] == '\x1f';
+}
+
+static bool vision_marker_prefix_match(const char *text, size_t text_len,
+                                       const char *prefix, size_t prefix_len) {
+    if (prefix_len > text_len) return false;
+    size_t i = 0;
+    while (i < prefix_len) {
+        /* Both sides spend exactly 36 bytes per image, so offsets stay equal:
+         * compare the plain-text runs with memcmp and only inspect the spans. */
+        const char *marker = memchr(prefix + i, '\036', prefix_len - i);
+        size_t run = marker ? (size_t)(marker - (prefix + i)) : prefix_len - i;
+        if (run > 0) {
+            if (memcmp(text + i, prefix + i, run) != 0) return false;
+            i += run;
+        }
+        if (i >= prefix_len) break;
+        if (i + VISION_MARKER_LEN > prefix_len) return false;
+        if (memcmp(prefix + i, VISION_MARKER_PREFIX, 11) != 0 ||
+            memcmp(prefix + i + 11, "000000000000000000000000", 24) != 0 ||
+            prefix[i + 35] != '\x1f')
+            return false;
+        if (i + VISION_MARKER_LEN > text_len) return false;
+        if (!vision_marker_at(text + i, text_len - i)) return false;
+        i += VISION_MARKER_LEN;
+    }
+    return true;
+}
+
+/* The suffix of a live continuation is materialized by
+ * build_live_prompt_suffix(), which splices each image marker from the
+ * request's already-built vision token block.  That is only sound when every
+ * marker in the suffix is exactly the next request image after the images
+ * already folded into the live prefix: an unknown marker, a historical marker,
+ * a duplicate or an out-of-order marker would otherwise be tokenized as
+ * literal text.  Walk every marker occurrence in suffix order, not just the
+ * ones we expect to find. */
+static bool suffix_vision_markers_resolvable(const request *req,
+                                             const char *suffix,
+                                             size_t prefix_images) {
+    if (!suffix || !req) return false;
+    if (prefix_images > req->image_count) return false;
+    size_t next = prefix_images;
+    /* One forward pass: find each marker introducer with strchr, check the
+     * 11-byte prefix, then validate the fixed 36-byte marker.  No whole-suffix
+     * strlen and no rescanning from the start per expected image. */
+    const char *p = suffix;
+    for (;;) {
+        const char *hit = strchr(p, '\036');
+        if (!hit) break;
+        p = hit;
+        if (strncmp(p, VISION_MARKER_PREFIX, 11) != 0) {
+            p++;
+            continue;
+        }
+        if (!vision_marker_at(p, strnlen(p, VISION_MARKER_LEN))) return false;
+        if (next >= req->image_count || !req->image_markers) return false;
+        const char *expected = req->image_markers[next];
+        if (!expected || strlen(expected) != VISION_MARKER_LEN ||
+            memcmp(p, expected, VISION_MARKER_LEN) != 0)
+            return false;
+        next++;
+        p += VISION_MARKER_LEN;
+    }
+    return next == req->image_count;
+}
 
 static void tokens_copy_prefix(ds4_tokens *dst, const ds4_tokens *src, int n) {
     ds4_kvstore_tokens_copy_prefix(dst, src, n);
@@ -11571,20 +11902,25 @@ static bool build_live_prompt_suffix(server *s, server_slot *slot,
                                       ds4_tokens *out) {
     const ds4_tokens *live = ds4_session_tokens(slot->session);
     if (!live || !suffix || req->image_count > SERVER_MAX_IMAGES) return false;
+    if (req->image_count && !req->images) return false;
+    /* The live checkpoint already owns prefix_images images; the request's
+     * first prefix_images entries are those historical images, and the
+     * remaining entries must appear, in order, as the suffix's markers. */
+    const size_t prefix_images = ds4_session_checkpoint_image_spans(
+        slot->session, NULL, 0);
+    if (!suffix_vision_markers_resolvable(req, suffix, prefix_images))
+        return false;
+    if (req->image_count > prefix_images && !req->image_markers) return false;
     ds4_vision_span spans[SERVER_MAX_IMAGES];
-    size_t old_count = req->image_count;
-    for (size_t i = 0; i < req->image_count; i++) {
-        if (!req->image_markers) return false;
+    for (size_t i = 0; i < req->image_count; i++)
         spans[i] = req->images[i];
-        if (old_count == req->image_count &&
-            strstr(suffix, req->image_markers[i])) old_count = i;
-    }
-    if (!ds4_session_rebase_vision_state(slot->session, spans, old_count)) return false;
+    if (!ds4_session_rebase_vision_state(slot->session, spans, prefix_images))
+        return false;
     ds4_tokens prompt = {0};
     ds4_tokens_copy(&prompt, live);
     const char *cursor = suffix;
     const int wrapper = ds4_engine_is_glm_dsa(s->engine) ? 1 : 0;
-    for (size_t i = old_count; i < req->image_count; i++) {
+    for (size_t i = prefix_images; i < req->image_count; i++) {
         const char *marker = strstr(cursor, req->image_markers[i]);
         int64_t start = (int64_t)req->images[i].token_start - wrapper;
         uint64_t end = (uint64_t)req->images[i].token_start +
@@ -11811,9 +12147,59 @@ static slot_reuse slot_probe_reuse_locked(server *s, server_slot *slot,
         }
     }
 
+    if (ptext && s->trace) {
+        size_t ltlen = slot->live_text ? slot->live_text_len : 0;
+        int mt = -2;
+        size_t diff_at = 0;
+        if (slot->live_text && slot->live_text_pos == live_pos &&
+            slot->live_text_len <= plen) {
+            mt = (int)vision_marker_prefix_match(ptext, plen, slot->live_text, ltlen);
+            if (!mt && ltlen > 0) {
+                size_t lo = 0, hi = ltlen;
+                while (lo < hi) {
+                    size_t mid = lo + (hi - lo) / 2;
+                    if (memcmp(ptext, slot->live_text, mid + 1) == 0) lo = mid + 1;
+                    else hi = mid;
+                }
+                diff_at = lo;
+            }
+        }
+        server_log(DS4_LOG_KVCACHE,
+                   "ds4-server: memory-text probe live_text=%s pos=%d live=%d len=%zu plen=%zu match=%d diff_at=%zu",
+                   slot->live_text ? "set" : "null", slot->live_text_pos,
+                   live_pos, ltlen, plen, mt, diff_at);
+        if (!mt && slot->live_text && diff_at < ltlen) {
+            size_t a = diff_at > 40 ? diff_at - 40 : 0;
+            size_t blen = ltlen - a > 80 ? 80 : ltlen - a;
+            char lbuf[512], pbuf[512];
+            size_t li = 0, pi = 0;
+            for (size_t i = a; i < a + blen && li < sizeof(lbuf) - 8; i++) {
+                unsigned char c = (unsigned char)slot->live_text[i];
+                if (c >= 32 && c < 127) lbuf[li++] = (char)c;
+                else li += (size_t)snprintf(lbuf + li, sizeof(lbuf) - li, "\\x%02x", c);
+            }
+            lbuf[li] = 0;
+            size_t plim = a + blen > plen ? plen : a + blen;
+            for (size_t i = a; i < plim && pi < sizeof(pbuf) - 8; i++) {
+                unsigned char c = (unsigned char)ptext[i];
+                if (c >= 32 && c < 127) pbuf[pi++] = (char)c;
+                else pi += (size_t)snprintf(pbuf + pi, sizeof(pbuf) - pi, "\\x%02x", c);
+            }
+            pbuf[pi] = 0;
+            server_log(DS4_LOG_KVCACHE,
+                       "ds4-server: memory-text diff live[%zu]=%s | prompt[%zu]=%s",
+                       a, lbuf, a, pbuf);
+        }
+    }
+    /* Images already in the reusable prefix are compared in folded form;
+     * images in the new suffix are spliced as vision spans by
+     * build_live_prompt_suffix(), so the tier only needs the suffix markers to
+     * resolve to request images in order. */
     if (ptext && slot->live_text && slot->live_text_pos == live_pos &&
         slot->live_text_len <= plen &&
-        byte_prefix_match(ptext, plen, slot->live_text, slot->live_text_len))
+        vision_marker_prefix_match(ptext, plen, slot->live_text, slot->live_text_len) &&
+        suffix_vision_markers_resolvable(req, ptext + slot->live_text_len,
+                                         slot->live_text_image_count))
     {
         pr.kind = REUSE_MEMORY_TEXT;
         pr.reuse_tokens = live_pos;
@@ -11855,6 +12241,7 @@ static void slot_refresh_live_text(server *s, server_slot *slot) {
     slot->live_text = NULL;
     slot->live_text_len = 0;
     slot->live_text_pos = 0;
+    slot->live_text_image_count = 0;
     if (!s || !slot->session ||
         !ds4_session_checkpoint_valid(slot->session))
     {
@@ -11862,7 +12249,19 @@ static void slot_refresh_live_text(server *s, server_slot *slot) {
     }
     const ds4_tokens *live = ds4_session_tokens(slot->session);
     if (!live || live->len <= 0) return;
-    slot->live_text = render_tokens_text(s->engine, live, &slot->live_text_len);
+    ds4_image_token_span spans[SERVER_MAX_IMAGES];
+    size_t span_count = ds4_session_checkpoint_image_spans(
+        slot->session, spans, SERVER_MAX_IMAGES);
+    slot->live_text_image_count = span_count;
+    if (span_count > SERVER_MAX_IMAGES) {
+        /* Cannot fold every image without dropping spans; plain rendering
+         * keeps the memory-text tier from matching a partially folded text. */
+        slot->live_text = render_tokens_text(s->engine, live,
+                                             &slot->live_text_len);
+    } else {
+        slot->live_text = ds4_kvstore_render_tokens_text_vision_folded(
+            s->engine, live, spans, span_count, &slot->live_text_len);
+    }
     if (slot->live_text) slot->live_text_pos = live->len;
 }
 
@@ -16703,10 +17102,15 @@ static void test_slot_probe_vision_tiers(void) {
         slots[0].live_text = xstrdup("hello world");
         slots[0].live_text_len = 11;
         slots[0].live_text_pos = 10;
+        slots[0].live_text_image_count = 0;
         slots[1].session = ds4_session_new_test_checkpoint(NULL, 0);
         job j = {0};
         ds4_tokens_push(&j.req.prompt, 999);  /* force text tier */
-        j.req.prompt_text = xstrdup("hello world <M1>");
+        j.req.prompt_text = xstrdup(
+            "hello world \036DS4_IMAGE_0123456789abcdef01234567\037");
+        j.req.image_markers = xmalloc(sizeof(*j.req.image_markers));
+        snprintf(j.req.image_markers[0], sizeof(j.req.image_markers[0]),
+                 "\036DS4_IMAGE_0123456789abcdef01234567\037");
         j.req.images = calloc(1, sizeof(*j.req.images));
         j.req.images[0].token_start = 10;
         j.req.images[0].embedding.token_count = 16;
@@ -16725,6 +17129,206 @@ static void test_slot_probe_vision_tiers(void) {
         request_free(&j.req);
     }
 
+    /* 1b. Real DS4_IMAGE marker in the suffix: the request appends a new
+     *     image after the live text.  memory-text must select and let
+     *     build_live_prompt_suffix() splice the image span, not decline. */
+    {
+        server_slot slot = {0};
+        slot.session = ds4_session_new_test_checkpoint(ckpt_tok, 10);
+        slot.live_text = xstrdup("hello world");
+        slot.live_text_len = 11;
+        slot.live_text_pos = 10;
+        job j = {0};
+        ds4_tokens_push(&j.req.prompt, 999);  /* force text tier */
+        j.req.prompt_text = xstrdup(
+            "hello world \036DS4_IMAGE_0123456789abcdef01234567\037");
+        j.req.image_markers = xmalloc(sizeof(*j.req.image_markers));
+        snprintf(j.req.image_markers[0], sizeof(j.req.image_markers[0]),
+                 "\036DS4_IMAGE_0123456789abcdef01234567\037");
+        j.req.images = calloc(1, sizeof(*j.req.images));
+        j.req.images[0].token_start = 10;
+        j.req.images[0].embedding.token_count = 16;
+        j.req.images[0].embedding.fingerprint[0] = 7;
+        j.req.image_count = 1;
+        slot_reuse pr = slot_probe_reuse_locked(&s, &slot, &j.req);
+        TEST_ASSERT(pr.kind == REUSE_MEMORY_TEXT);
+        TEST_ASSERT(pr.reuse_tokens == 10);
+        TEST_ASSERT(pr.suffix_off == 11);
+        /* A suffix marker that belongs to no request image must not bind. */
+        free(j.req.prompt_text);
+        j.req.prompt_text = xstrdup(
+            "hello world \036DS4_IMAGE_fedcba9876543210fedcba98\037");
+        TEST_ASSERT(slot_probe_reuse_locked(&s, &slot, &j.req).kind ==
+                    REUSE_NONE);
+        ds4_session_free_test_checkpoint(slot.session);
+        free(slot.live_text);
+        request_free(&j.req);
+    }
+
+    /* 1c. Live checkpoint already holds a folded historical image; the
+     *     request replays it with a fresh nonce and appends a second image. */
+    {
+        server_slot slot = {0};
+        slot.session = ds4_session_new_test_checkpoint(ckpt_tok, 10);
+        ds4_vision_span live_img = {0};
+        live_img.token_start = 4;
+        live_img.embedding.token_count = 16;
+        live_img.embedding.fingerprint[0] = 7;
+        ds4_session_set_test_images(slot.session, &live_img, 1);
+        slot.live_text = xstrdup(
+            "see \036DS4_IMAGE_000000000000000000000000\037 now");
+        slot.live_text_len = strlen(slot.live_text);
+        slot.live_text_pos = 10;
+        slot.live_text_image_count = 1;
+        job j = {0};
+        ds4_tokens_push(&j.req.prompt, 999);  /* force text tier */
+        j.req.prompt_text = xstrdup(
+            "see \036DS4_IMAGE_aaaaaaaaaaaaaaaaaaaaaaaa\037 now and "
+            "\036DS4_IMAGE_bbbbbbbbbbbbbbbbbbbbbbbb\037");
+        j.req.image_markers = xmalloc(2 * sizeof(*j.req.image_markers));
+        snprintf(j.req.image_markers[0], sizeof(j.req.image_markers[0]),
+                 "\036DS4_IMAGE_aaaaaaaaaaaaaaaaaaaaaaaa\037");
+        snprintf(j.req.image_markers[1], sizeof(j.req.image_markers[1]),
+                 "\036DS4_IMAGE_bbbbbbbbbbbbbbbbbbbbbbbb\037");
+        j.req.images = calloc(2, sizeof(*j.req.images));
+        j.req.images[0].token_start = 4;
+        j.req.images[0].embedding.token_count = 16;
+        j.req.images[0].embedding.fingerprint[0] = 7;
+        j.req.images[1].token_start = 20;
+        j.req.images[1].embedding.token_count = 16;
+        j.req.images[1].embedding.fingerprint[0] = 8;
+        j.req.image_count = 2;
+        slot_reuse pr = slot_probe_reuse_locked(&s, &slot, &j.req);
+        TEST_ASSERT(pr.kind == REUSE_MEMORY_TEXT);
+        TEST_ASSERT(pr.reuse_tokens == 10);
+        TEST_ASSERT(pr.suffix_off == slot.live_text_len);
+        ds4_session_free_test_checkpoint(slot.session);
+        free(slot.live_text);
+        request_free(&j.req);
+    }
+
+    /* 1d. Several images in one message: adjacent bare-pad images have no
+     *     separator, so the folded live text must keep one marker per
+     *     recorded checkpoint span.  A single marker for the whole run
+     *     leaves the suffix offset pointing at the second image and breaks
+     *     the memory-text comparison against a prompt that carries every
+     *     request marker. */
+    {
+        server_slot slot = {0};
+        int img_ckpt[24];
+        for (int i = 0; i < 24; i++) img_ckpt[i] = 1;
+        slot.session = ds4_session_new_test_checkpoint(img_ckpt, 24);
+        ds4_vision_span live_imgs[7] = {0};
+        ds4_vision_span req_imgs[7] = {0};
+        for (int i = 0; i < 7; i++) {
+            live_imgs[i].token_start = 4 + (uint32_t)i * 2;
+            live_imgs[i].embedding.token_count = 2;
+            live_imgs[i].embedding.fingerprint[0] = (uint8_t)(i + 1);
+            req_imgs[i] = live_imgs[i];
+        }
+        ds4_session_set_test_images(slot.session, live_imgs, 7);
+        ds4_image_token_span spans[7];
+        TEST_ASSERT(ds4_session_checkpoint_image_spans(slot.session, spans, 7) == 7);
+        for (int i = 0; i < 7; i++) {
+            TEST_ASSERT(spans[i].token_start == 4 + (uint32_t)i * 2);
+            TEST_ASSERT(spans[i].token_count == 2);
+        }
+        ds4_image_token_span few[3];
+        TEST_ASSERT(ds4_session_checkpoint_image_spans(slot.session, few, 3) == 7);
+        TEST_ASSERT(few[0].token_start == 4 && few[2].token_start == 8);
+        TEST_ASSERT(ds4_session_checkpoint_image_spans(slot.session, NULL, 0) == 7);
+
+        ds4_tokens live_tokens = {0};
+        for (int i = 0; i < 24; i++) ds4_tokens_push(&live_tokens, img_ckpt[i]);
+        size_t folded_len = 0;
+        char *folded = ds4_kvstore_render_tokens_text_vision_folded(
+            NULL, &live_tokens, spans, 7, &folded_len);
+        TEST_ASSERT(folded != NULL);
+        TEST_ASSERT(folded_len == 7 * VISION_MARKER_LEN);
+        for (int i = 0; i < 7; i++)
+            TEST_ASSERT(memcmp(folded + i * VISION_MARKER_LEN,
+                               "\036DS4_IMAGE_000000000000000000000000\037",
+                               VISION_MARKER_LEN) == 0);
+        ds4_tokens_free(&live_tokens);
+
+        static const char tail[] = " tail";
+        slot.live_text = xmalloc(folded_len + sizeof(tail));
+        memcpy(slot.live_text, folded, folded_len);
+        memcpy(slot.live_text + folded_len, tail, sizeof(tail));
+        slot.live_text_len = folded_len + sizeof(tail) - 1;
+        slot.live_text_pos = 24;
+        slot.live_text_image_count = 7;
+        free(folded);
+
+        job j = {0};
+        ds4_tokens_push(&j.req.prompt, 999);  /* force text tier */
+        size_t plen = 7 * VISION_MARKER_LEN + sizeof(tail) - 1;
+        char *ptext = xmalloc(plen + 1);
+        size_t off = 0;
+        j.req.image_markers = xmalloc(7 * sizeof(*j.req.image_markers));
+        j.req.images = calloc(7, sizeof(*j.req.images));
+        for (int i = 0; i < 7; i++) {
+            snprintf(j.req.image_markers[i], sizeof(j.req.image_markers[i]),
+                     "\036DS4_IMAGE_%024x\037", i + 1);
+            memcpy(ptext + off, j.req.image_markers[i], VISION_MARKER_LEN);
+            off += VISION_MARKER_LEN;
+            j.req.images[i] = req_imgs[i];
+        }
+        memcpy(ptext + off, tail, sizeof(tail));
+        j.req.prompt_text = ptext;
+        j.req.image_count = 7;
+        slot_reuse pr = slot_probe_reuse_locked(&s, &slot, &j.req);
+        TEST_ASSERT(pr.kind == REUSE_MEMORY_TEXT);
+        TEST_ASSERT(pr.reuse_tokens == 24);
+        TEST_ASSERT(pr.suffix_off == slot.live_text_len);
+
+        /* The pre-fix fold (one marker for the whole run) cannot match the
+         * prompt once the live text continues after the first marker. */
+        char *old_live = xstrdup(
+            "\036DS4_IMAGE_000000000000000000000000\037 tail");
+        TEST_ASSERT(!vision_marker_prefix_match(ptext, plen,
+                                                old_live, strlen(old_live)));
+        free(old_live);
+
+        ds4_session_free_test_checkpoint(slot.session);
+        free(slot.live_text);
+        request_free(&j.req);
+    }
+
+    /* 1e. Suffix image markers must map, in order, to exactly the request
+     *     images after the live prefix: unknown, historical, duplicate,
+     *     out-of-order, malformed and missing markers all decline. */
+    {
+        char markers[2][SERVER_IMAGE_MARKER_BYTES];
+        snprintf(markers[0], sizeof(markers[0]),
+                 "\036DS4_IMAGE_111111111111111111111111\037");
+        snprintf(markers[1], sizeof(markers[1]),
+                 "\036DS4_IMAGE_222222222222222222222222\037");
+        request req = {0};
+        req.image_markers = markers;
+        req.image_count = 2;
+        TEST_ASSERT(suffix_vision_markers_resolvable(&req,
+            "x \036DS4_IMAGE_111111111111111111111111\037 "
+            "\036DS4_IMAGE_222222222222222222222222\037", 0));
+        TEST_ASSERT(suffix_vision_markers_resolvable(&req,
+            " \036DS4_IMAGE_222222222222222222222222\037", 1));
+        TEST_ASSERT(!suffix_vision_markers_resolvable(&req,
+            " \036DS4_IMAGE_222222222222222222222222\037 "
+            "\036DS4_IMAGE_111111111111111111111111\037", 0));
+        TEST_ASSERT(!suffix_vision_markers_resolvable(&req,
+            " \036DS4_IMAGE_111111111111111111111111\037 "
+            "\036DS4_IMAGE_111111111111111111111111\037", 0));
+        TEST_ASSERT(!suffix_vision_markers_resolvable(&req,
+            " \036DS4_IMAGE_111111111111111111111111\037", 1));
+        TEST_ASSERT(!suffix_vision_markers_resolvable(&req,
+            " \036DS4_IMAGE_333333333333333333333333\037", 0));
+        TEST_ASSERT(!suffix_vision_markers_resolvable(&req, " no markers", 0));
+        TEST_ASSERT(!suffix_vision_markers_resolvable(&req,
+            " \036DS4_IMAGE_111111111111111111111111", 0));
+        TEST_ASSERT(!suffix_vision_markers_resolvable(&req,
+            " \036DS4_IMAGE_11111111111111111111111g\037", 0));
+    }
+
     /* 2. Pixel mismatch binds nowhere: same text, different fingerprint.
      *    Materialization would fail rebase, so the probe must already say
      *    NONE -- otherwise routing evicts a good checkpoint for a cold
@@ -16741,6 +17345,7 @@ static void test_slot_probe_vision_tiers(void) {
         slots[0].live_text = xstrdup("hello world");
         slots[0].live_text_len = 11;
         slots[0].live_text_pos = 10;
+        slots[0].live_text_image_count = 1;
         slots[1].session = ds4_session_new_test_checkpoint(NULL, 0);
         job j = {0};
         ds4_tokens_push(&j.req.prompt, 999);
@@ -22131,6 +22736,279 @@ static void test_kv_tool_map_filters_by_dsml_text(void) {
     pthread_mutex_destroy(&dst.tool_mu);
 }
 
+static void test_vision_marker_prefix_match(void) {
+    const char *live =
+        "abc\036" "DS4_IMAGE_000000000000000000000000\037" "def";
+    const char *prompt =
+        "abc\036" "DS4_IMAGE_0123456789abcdef01234567\037" "def";
+    /* Same 36-byte span, different nonce: the request nonce must not matter. */
+    TEST_ASSERT(vision_marker_prefix_match(prompt, strlen(prompt), live,
+                                           strlen("abc")));
+    TEST_ASSERT(vision_marker_prefix_match(prompt, strlen(prompt), live,
+                                           strlen(live)));
+    /* Live text that still carries a different real nonce is not folded. */
+    const char *live_nonce =
+        "abc\036" "DS4_IMAGE_fedcba9876543210fedcba98\037" "def";
+    TEST_ASSERT(!vision_marker_prefix_match(prompt, strlen(prompt), live_nonce,
+                                            strlen(live_nonce)));
+    /* A checkpoint that still holds the decoded pads cannot match a marker. */
+    const char *live_pads = "abc<|image_pad|><|image_pad|>def";
+    TEST_ASSERT(!vision_marker_prefix_match(prompt, strlen(prompt), live_pads,
+                                            strlen(live_pads)));
+    /* A malformed request marker is not a vision span. */
+    const char *bad = "abc\036" "DS4_IMAGE_0123456789abcdef01234567def";
+    TEST_ASSERT(!vision_marker_prefix_match(bad, strlen(bad), live, strlen(live)));
+    /* Plain text and length checks keep the old semantics. */
+    TEST_ASSERT(!vision_marker_prefix_match("abc", 3, "abcd", 4));
+    TEST_ASSERT(vision_marker_prefix_match("abcdef", 6, "abc", 3));
+}
+
+/* The vectorized fast path returns n on a full match; the binary search must
+ * still report the exact split point for every divergence position. */
+static void test_session_common_prefix_boundaries(void) {
+    const int ckpt[5] = {11, 22, 33, 44, 55};
+    ds4_session *s = ds4_session_new_test_checkpoint(ckpt, 5);
+    TEST_ASSERT(s != NULL);
+    int buf[5];
+    ds4_tokens p = {0};
+    p.v = buf;
+
+    memcpy(buf, ckpt, sizeof(buf));
+    p.len = 5;
+    TEST_ASSERT(ds4_session_common_prefix(s, &p) == 5);
+
+    p.len = 3;
+    TEST_ASSERT(ds4_session_common_prefix(s, &p) == 3);
+
+    p.len = 0;
+    TEST_ASSERT(ds4_session_common_prefix(s, &p) == 0);
+
+    for (int split = 0; split < 5; split++) {
+        memcpy(buf, ckpt, sizeof(buf));
+        buf[split] = 999;
+        p.len = 5;
+        TEST_ASSERT(ds4_session_common_prefix(s, &p) == split);
+    }
+
+    ds4_session_free_test_checkpoint(s);
+}
+
+/* The side file must carry exact DSML replay across checkpoint eviction: a
+ * 700 MiB checkpoint can be evicted for disk space, the tool map cannot. */
+static void test_tool_map_side_file_survives_checkpoint_eviction(void) {
+    char tmpl[] = "/tmp/ds4-tool-map-side.XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    TEST_ASSERT(dir != NULL);
+    if (!dir) return;
+
+    const char *dsml =
+        "\n\n<｜​DSML｜tool_calls>\n"
+        "<｜​DSML｜invoke name=\"bash\">\n"
+        "<｜​DSML｜parameter name=\"command\" string=\"true\">echo side</｜​DSML｜parameter>\n"
+        "</｜​DSML｜invoke>\n"
+        "</｜​DSML｜tool_calls>";
+
+    server src = {0};
+    pthread_mutex_init(&src.tool_mu, NULL);
+    src.kv.enabled = true;
+    src.kv.dir = xstrdup(dir);
+    tool_map_append(&src, "call_side", dsml);
+    tool_memory_free(&src.tool_mem);
+    pthread_mutex_destroy(&src.tool_mu);
+    free(src.kv.dir);
+
+    /* No .kv checkpoint exists in dir: the side file is the only source. */
+    server dst = {0};
+    pthread_mutex_init(&dst.tool_mu, NULL);
+    dst.kv.enabled = true;
+    dst.kv.dir = xstrdup(dir);
+
+    chat_msgs msgs = {0};
+    chat_msg a = {0};
+    a.role = xstrdup("assistant");
+    tool_call tc = {0};
+    tc.id = xstrdup("call_side");
+    tc.name = xstrdup("bash");
+    tc.arguments = xstrdup("{\"command\":\"echo canonical\"}");
+    tool_calls_push(&a.calls, tc);
+    chat_msgs_push(&msgs, a);
+
+    kv_cache_restore_tool_memory_for_messages(&dst, &msgs);
+    tool_replay_stats stats = {0};
+    tool_memory_attach_to_messages(&dst, &msgs, &stats);
+    TEST_ASSERT(msgs.v[0].calls.raw_tool_text != NULL);
+    TEST_ASSERT(strstr(msgs.v[0].calls.raw_tool_text, "echo side") != NULL);
+    TEST_ASSERT(strstr(msgs.v[0].calls.raw_tool_text, "echo canonical") == NULL);
+    TEST_ASSERT(stats.disk == 1);
+    TEST_ASSERT(stats.canonical == 0);
+    TEST_ASSERT(stats.missing_ids == 0);
+
+    chat_msgs_free(&msgs);
+    tool_memory_free(&dst.tool_mem);
+    pthread_mutex_destroy(&dst.tool_mu);
+    free(dst.kv.dir);
+    char *path = path_join(dir, "toolmap-0.bin");
+    unlink(path);
+    free(path);
+    rmdir(dir);
+}
+
+/* Compaction must rewrite the file to exactly the live map and leave the
+ * incremental read cursor at the new end; a stale cursor would either re-parse
+ * or skip records on the next restore. */
+static void test_tool_map_torn_tail_and_duplicate_append(void) {
+    char tmpl[] = "/tmp/ds4-tool-map-torn.XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    TEST_ASSERT(dir != NULL);
+    if (!dir) return;
+    const char *dsml_a = "<raw-tool-a>";
+    const char *dsml_b = "<raw-tool-b>";
+
+    server src = {0};
+    pthread_mutex_init(&src.tool_mu, NULL);
+    src.kv.enabled = true;
+    src.kv.dir = xstrdup(dir);
+    tool_calls calls = {0};
+    calls.raw_tool_text = xstrdup(dsml_a);
+    tool_call tc = {0};
+    tc.id = xstrdup("call_a");
+    tool_calls_push(&calls, tc);
+    tool_memory_remember(&src, &calls);
+    char path[4096];
+    TEST_ASSERT(tool_map_path(&src, path, sizeof(path)));
+    struct stat st;
+    TEST_ASSERT(stat(path, &st) == 0);
+    off_t once = st.st_size;
+    TEST_ASSERT(once > 0);
+    /* Re-remembering the same id/block is not a change: no duplicate record. */
+    tool_memory_remember(&src, &calls);
+    TEST_ASSERT(stat(path, &st) == 0 && st.st_size == once);
+    tool_calls_free(&calls);
+    tool_memory_free(&src.tool_mem);
+
+    /* Simulate an interrupted append: four stray bytes after the last record. */
+    FILE *fp = fopen(path, "ab");
+    TEST_ASSERT(fp != NULL);
+    const char junk[4] = {'x', 'y', 'z', 'w'};
+    TEST_ASSERT(fwrite(junk, 1, sizeof(junk), fp) == sizeof(junk));
+    fclose(fp);
+    TEST_ASSERT(stat(path, &st) == 0 && st.st_size == once + 4);
+
+    server dst = {0};
+    pthread_mutex_init(&dst.tool_mu, NULL);
+    dst.kv.enabled = true;
+    dst.kv.dir = xstrdup(dir);
+    stop_list wanted = {0};
+    stop_list_push(&wanted, xstrdup("call_a"));
+    TEST_ASSERT(tool_map_load_file(&dst, &wanted) == 1);
+    TEST_ASSERT(tool_memory_has_id(&dst, "call_a"));
+    TEST_ASSERT(stat(path, &st) == 0 && st.st_size == once);
+    TEST_ASSERT(dst.tool_map_offset == (uint64_t)once);
+
+    /* The repaired tail must accept a new record and a fresh reader must see
+     * both records; writing behind an unparseable tail would hide it forever. */
+    tool_map_append(&dst, "call_b", dsml_b);
+    server fresh = {0};
+    pthread_mutex_init(&fresh.tool_mu, NULL);
+    fresh.kv.enabled = true;
+    fresh.kv.dir = xstrdup(dir);
+    stop_list wanted2 = {0};
+    stop_list_push(&wanted2, xstrdup("call_a"));
+    stop_list_push(&wanted2, xstrdup("call_b"));
+    TEST_ASSERT(tool_map_load_file(&fresh, &wanted2) == 2);
+    TEST_ASSERT(tool_memory_has_id(&fresh, "call_a"));
+    TEST_ASSERT(tool_memory_has_id(&fresh, "call_b"));
+
+    id_list_free(&wanted);
+    id_list_free(&wanted2);
+    tool_memory_free(&dst.tool_mem);
+    tool_memory_free(&fresh.tool_mem);
+    pthread_mutex_destroy(&dst.tool_mu);
+    pthread_mutex_destroy(&fresh.tool_mu);
+    pthread_mutex_destroy(&src.tool_mu);
+    free(dst.kv.dir);
+    free(fresh.kv.dir);
+    free(src.kv.dir);
+    unlink(path);
+    rmdir(dir);
+}
+
+static void test_tool_map_compact_rewrites_live_entries(void) {
+    char tmpl[] = "/tmp/ds4-tool-map-compact.XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    TEST_ASSERT(dir != NULL);
+    if (!dir) return;
+
+    const char *dsml =
+        "\n\n<｜​DSML｜tool_calls>\n"
+        "<｜​DSML｜invoke name=\"bash\">\n"
+        "<｜​DSML｜parameter name=\"command\" string=\"true\">echo compact</｜​DSML｜parameter>\n"
+        "</｜​DSML｜invoke>\n"
+        "</｜​DSML｜tool_calls>";
+
+    server src = {0};
+    pthread_mutex_init(&src.tool_mu, NULL);
+    src.kv.enabled = true;
+    src.kv.dir = xstrdup(dir);
+    /* Compaction writes the in-memory map, so seed both the map and the file
+     * the way tool_memory_remember() does. */
+    tool_memory_put(&src, "call_a", dsml);
+    tool_map_append(&src, "call_a", dsml);
+    tool_memory_put(&src, "call_b", dsml);
+    tool_map_append(&src, "call_b", dsml);
+
+    char path[4096];
+    TEST_ASSERT(tool_map_path(&src, path, sizeof(path)));
+    /* Grow past the threshold without writing 576 MiB: ftruncate makes the
+     * tail sparse, and compaction only looks at st_size. */
+    FILE *fp = fopen(path, "r+b");
+    TEST_ASSERT(fp != NULL);
+    TEST_ASSERT(ftruncate(fileno(fp), (off_t)TOOL_MAP_COMPACT_BYTES + 1) == 0);
+    fclose(fp);
+
+    tool_map_compact(&src);
+
+    struct stat st;
+    TEST_ASSERT(stat(path, &st) == 0);
+    TEST_ASSERT((uint64_t)st.st_size < (uint64_t)TOOL_MAP_COMPACT_BYTES);
+    TEST_ASSERT((uint64_t)st.st_size == src.tool_map_offset);
+
+    /* The compacted file must reload both records from offset 0. */
+    server dst = {0};
+    pthread_mutex_init(&dst.tool_mu, NULL);
+    dst.kv.enabled = true;
+    dst.kv.dir = xstrdup(dir);
+    chat_msgs msgs = {0};
+    chat_msg a = {0};
+    a.role = xstrdup("assistant");
+    for (int i = 0; i < 2; i++) {
+        tool_call tc = {0};
+        tc.id = xstrdup(i == 0 ? "call_a" : "call_b");
+        tc.name = xstrdup("bash");
+        tc.arguments = xstrdup("{}");
+        tool_calls_push(&a.calls, tc);
+    }
+    chat_msgs_push(&msgs, a);
+    kv_cache_restore_tool_memory_for_messages(&dst, &msgs);
+    tool_replay_stats stats = {0};
+    tool_memory_attach_to_messages(&dst, &msgs, &stats);
+    /* One assistant message carrying both calls resolves to a single block. */
+    TEST_ASSERT(stats.disk == 1);
+    TEST_ASSERT(stats.missing_ids == 0);
+    TEST_ASSERT(msgs.v[0].calls.raw_tool_text != NULL);
+    TEST_ASSERT(strstr(msgs.v[0].calls.raw_tool_text, "echo compact") != NULL);
+
+    chat_msgs_free(&msgs);
+    tool_memory_free(&src.tool_mem);
+    tool_memory_free(&dst.tool_mem);
+    pthread_mutex_destroy(&src.tool_mu);
+    pthread_mutex_destroy(&dst.tool_mu);
+    free(src.kv.dir);
+    free(dst.kv.dir);
+    unlink(path);
+    rmdir(dir);
+}
+
 static void test_kv_tool_map_restores_before_prompt_render(void) {
     char tmpl[] = "/tmp/ds4-kv-tool-map-test.XXXXXX";
     char *dir = mkdtemp(tmpl);
@@ -23307,6 +24185,11 @@ static void ds4_server_unit_tests_run(void) {
     test_tool_body_escape_round_trip();
     test_tool_memory_max_ids_prunes_oldest();
     test_kv_tool_map_filters_by_dsml_text();
+    test_vision_marker_prefix_match();
+    test_session_common_prefix_boundaries();
+    test_tool_map_side_file_survives_checkpoint_eviction();
+    test_tool_map_torn_tail_and_duplicate_append();
+    test_tool_map_compact_rewrites_live_entries();
     test_kv_tool_map_restores_before_prompt_render();
     test_thinking_checkpoint_canonical_matches_future_prompt();
     test_thinking_canonical_empty_content();

@@ -48057,6 +48057,39 @@ char *ds4_token_text(ds4_engine *e, int token, size_t *len) {
     return out;
 }
 
+/* Allocation-free variant of ds4_token_text() for callers that render whole
+ * token vectors: writing into a caller buffer keeps a 170k-token checkpoint
+ * refresh from doing 170k malloc/free pairs.  Returns the full byte length even
+ * when it exceeds cap, so callers can detect truncation. */
+size_t ds4_token_text_fill(ds4_engine *e, int token, char *out, size_t cap) {
+    if (!e || !out) return 0;
+    ds4_vocab *vocab = &e->vocab;
+    if (token < 0 || token >= vocab->n_vocab) return 0;
+    ds4_str s = vocab->token[token];
+    if (vocab_token_is_literal_special(s)) {
+        size_t n = s.len < cap ? (size_t)s.len : cap;
+        memcpy(out, s.ptr, n);
+        return (size_t)s.len;
+    }
+    size_t n = 0;
+    uint64_t pos = 0;
+    while (pos < s.len) {
+        uint32_t cp = utf8_decode_one(s.ptr, s.len, &pos);
+        int b = gpt2_codepoint_to_byte(cp);
+        if (b >= 0) {
+            if (n < cap) out[n] = (char)b;
+            n++;
+        }
+    }
+    return n;
+}
+
+void ds4_engine_vision_token_ids(ds4_engine *e, int *start, int *image, int *end) {
+    if (start) *start = e ? e->vision_start_token : -1;
+    if (image) *image = e ? e->vision_image_token : -1;
+    if (end) *end = e ? e->vision_end_token : -1;
+}
+
 static bool vocab_token_is_generation_stop(const ds4_vocab *vocab, int token) {
     if (!vocab || token < 0) return false;
     if (token == vocab->eos_id) return true;
@@ -86101,9 +86134,24 @@ ds4_session_rewrite_result ds4_session_rewrite_from_common(
 int ds4_session_common_prefix(ds4_session *s, const ds4_tokens *prompt) {
     if (!s->checkpoint_valid) return 0;
     int n = s->checkpoint.len < prompt->len ? s->checkpoint.len : prompt->len;
-    int i = 0;
-    while (i < n && s->checkpoint.v[i] == prompt->v[i]) i++;
-    return i;
+    if (n <= 0) return 0;
+    const int *a = s->checkpoint.v;
+    const int *b = prompt->v;
+    const size_t span = (size_t)n * sizeof(int);
+    /* A continuing conversation re-sends the whole prefix, so the all-match
+     * case dominates and a single vectorized compare beats a scalar loop by
+     * ~2x.  Only a real divergence pays for the binary search that locates
+     * the split point, and that case ends in a full prefill anyway. */
+    if (memcmp(a, b, span) == 0) return n;
+    int lo = 0, hi = n; /* a[0..lo) is known equal */
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (memcmp(a + lo, b + lo, (size_t)(mid - lo + 1) * sizeof(int)) == 0)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
 }
 
 int ds4_session_argmax(ds4_session *s) {
@@ -95916,6 +95964,24 @@ int ds4_session_pos(ds4_session *s) {
 
 bool ds4_session_checkpoint_valid(const ds4_session *s) {
     return s && s->checkpoint_valid;
+}
+
+/* Copy up to cap recorded image spans into out, in token order.  Returns the
+ * total number of images in the checkpoint, even when it exceeds cap, so the
+ * caller can detect an incomplete copy instead of silently folding a prefix. */
+size_t ds4_session_checkpoint_image_spans(const ds4_session *s,
+                                          ds4_image_token_span *out,
+                                          size_t cap) {
+    if (!s || !s->checkpoint_valid) return 0;
+    const size_t count = s->checkpoint_image_count;
+    if (out && cap > 0) {
+        const size_t write = count < cap ? count : cap;
+        for (size_t i = 0; i < write; i++) {
+            out[i].token_start = s->checkpoint_images[i].token_start;
+            out[i].token_count = s->checkpoint_images[i].token_count;
+        }
+    }
+    return count;
 }
 
 ds4_session *ds4_session_new_test_checkpoint(const int *tokens, int n) {
