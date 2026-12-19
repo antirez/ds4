@@ -4206,6 +4206,26 @@ static bool request_parse_sampling_or_skip(const char **p, const char *key,
     return true;
 }
 
+/* Forced calls need constrained decoding. Never silently downgrade them to auto. */
+static bool parse_tool_choice(const char **p, bool *none, char *err, size_t errlen) {
+    json_ws(p);
+    if (json_lit(p, "null")) return true;
+    if (**p == '{') {
+        snprintf(err, errlen, "forced tool_choice not supported");
+        return false;
+    }
+    char *choice = NULL;
+    if (!json_string(p, &choice)) {
+        snprintf(err, errlen, "invalid JSON request");
+        return false;
+    }
+    *none = !strcmp(choice, "none");
+    bool ok = *none || !strcmp(choice, "auto");
+    if (!ok) snprintf(err, errlen, "tool_choice=%s not supported", choice);
+    free(choice);
+    return ok;
+}
+
 /* The API parsers are intentionally selective JSON parsers: they keep only
  * fields that affect model semantics, rendering, streaming, or cache keys, and
  * skip extension fields.  The output is always a rendered DS4 chat/completion
@@ -4251,18 +4271,9 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
                 goto bad;
             }
         } else if (!strcmp(key, "tool_choice")) {
-            json_ws(&p);
-            if (*p == '"') {
-                char *choice = NULL;
-                if (!json_string(&p, &choice)) {
-                    free(key);
-                    goto bad;
-                }
-                tool_choice_none = !strcmp(choice, "none");
-                free(choice);
-            } else if (!json_skip_value(&p)) {
+            if (!parse_tool_choice(&p, &tool_choice_none, err, errlen)) {
                 free(key);
-                goto bad;
+                goto fail;
             }
         } else if (!strcmp(key, "model")) {
             if (!json_string_replace(&p, &r->model)) {
@@ -4369,9 +4380,10 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
     free(tool_schemas);
     return true;
 bad:
+    snprintf(err, errlen, "invalid JSON request");
+fail:
     chat_msgs_free(&msgs);
     free(tool_schemas);
-    snprintf(err, errlen, "invalid JSON request");
     request_free(r);
     return false;
 }
@@ -4429,6 +4441,7 @@ static bool parse_anthropic_request(ds4_engine *e, server *s, const char *body, 
         } else if (!strcmp(key, "tool_choice")) {
             json_ws(&p);
             if (*p == '{') {
+                bool got_type = false;
                 p++;
                 json_ws(&p);
                 while (*p && *p != '}') {
@@ -4445,14 +4458,18 @@ static bool parse_anthropic_request(ds4_engine *e, server *s, const char *body, 
                     }
                     p++;
                     if (!strcmp(ckey, "type")) {
-                        char *choice = NULL;
-                        if (!json_string(&p, &choice)) {
+                        json_ws(&p);
+                        if (*p != '"') {
                             free(ckey);
                             free(key);
                             goto bad;
                         }
-                        tool_choice_none = !strcmp(choice, "none");
-                        free(choice);
+                        if (!parse_tool_choice(&p, &tool_choice_none, err, errlen)) {
+                            free(ckey);
+                            free(key);
+                            goto fail;
+                        }
+                        got_type = true;
                     } else if (!json_skip_value(&p)) {
                         free(ckey);
                         free(key);
@@ -4463,14 +4480,14 @@ static bool parse_anthropic_request(ds4_engine *e, server *s, const char *body, 
                     if (*p == ',') p++;
                     json_ws(&p);
                 }
-                if (*p != '}') {
+                if (*p != '}' || !got_type) {
                     free(key);
                     goto bad;
                 }
                 p++;
-            } else if (!json_skip_value(&p)) {
+            } else if (!parse_tool_choice(&p, &tool_choice_none, err, errlen)) {
                 free(key);
-                goto bad;
+                goto fail;
             }
         } else if (!strcmp(key, "model")) {
             if (!json_string_replace(&p, &r->model)) {
@@ -4575,10 +4592,11 @@ static bool parse_anthropic_request(ds4_engine *e, server *s, const char *body, 
     free(tool_schemas);
     return true;
 bad:
+    snprintf(err, errlen, "invalid JSON request");
+fail:
     chat_msgs_free(&msgs);
     free(system);
     free(tool_schemas);
-    snprintf(err, errlen, "invalid JSON request");
     request_free(r);
     return false;
 }
@@ -5410,43 +5428,9 @@ static bool parse_responses_request(ds4_engine *e, server *s, const char *body, 
                 goto bad;
             }
         } else if (!strcmp(key, "tool_choice")) {
-            json_ws(&p);
-            if (*p == '"') {
-                char *choice = NULL;
-                if (!json_string(&p, &choice)) {
-                    free(key);
-                    goto bad;
-                }
-                /* DS4 honours "none" (disable tools) and "auto" (model decides).
-                 * "required" and explicit function targets need constrained
-                 * decoding we don't implement — reject so clients see the
-                 * limitation instead of silently downgrading to auto. */
-                if (!strcmp(choice, "none")) {
-                    tool_choice_none = true;
-                } else if (strcmp(choice, "auto") != 0) {
-                    snprintf(err, errlen, "tool_choice=%s not supported", choice);
-                    free(choice);
-                    free(key);
-                    chat_msgs_free(&msgs);
-                    buf_free(&loaded_tool_schemas);
-                    free(instructions);
-                    free(tool_schemas);
-                    request_free(r);
-                    return false;
-                }
-                free(choice);
-            } else if (*p == '{') {
-                snprintf(err, errlen, "forced tool_choice not supported");
+            if (!parse_tool_choice(&p, &tool_choice_none, err, errlen)) {
                 free(key);
-                chat_msgs_free(&msgs);
-                buf_free(&loaded_tool_schemas);
-                free(instructions);
-                free(tool_schemas);
-                request_free(r);
-                return false;
-            } else if (!json_skip_value(&p)) {
-                free(key);
-                goto bad;
+                goto fail;
             }
         } else if (!strcmp(key, "model")) {
             if (!json_string_replace(&p, &r->model)) {
@@ -5592,11 +5576,12 @@ static bool parse_responses_request(ds4_engine *e, server *s, const char *body, 
     free(tool_schemas);
     return true;
 bad:
+    snprintf(err, errlen, "invalid JSON request");
+fail:
     chat_msgs_free(&msgs);
     buf_free(&loaded_tool_schemas);
     free(instructions);
     free(tool_schemas);
-    snprintf(err, errlen, "invalid JSON request");
     request_free(r);
     return false;
 }
@@ -18272,6 +18257,26 @@ static void test_request_defaults_use_min_p_filtering(void) {
     request_free(&r);
 }
 
+static void test_forced_tool_choice(void) {
+    request r;
+    char err[128];
+    const char *chat[] = {"\"required\"", "{\"type\":\"function\",\"function\":{\"name\":\"read\"}}"};
+    const char *messages[] = {"{\"type\":\"any\"}", "{\"name\":\"read\",\"type\":\"tool\"}"};
+    const char *responses[] = {"\"required\"", "{\"type\":\"function\",\"name\":\"read\"}"};
+    for (int i = 0; i < 2; i++) {
+        char body[256];
+        snprintf(body, sizeof(body), "{\"messages\":[],\"tool_choice\":%s}", chat[i]);
+        TEST_ASSERT(!parse_chat_request(NULL, NULL, body, 64, 512, &r, err, sizeof(err)));
+        TEST_ASSERT(strstr(err, "tool_choice") != NULL);
+        snprintf(body, sizeof(body), "{\"messages\":[],\"tool_choice\":%s}", messages[i]);
+        TEST_ASSERT(!parse_anthropic_request(NULL, NULL, body, 64, 512, &r, err, sizeof(err)));
+        TEST_ASSERT(strstr(err, "tool_choice") != NULL);
+        snprintf(body, sizeof(body), "{\"input\":\"hello\",\"tool_choice\":%s}", responses[i]);
+        TEST_ASSERT(!parse_responses_request(NULL, NULL, body, 64, 512, &r, err, sizeof(err)));
+        TEST_ASSERT(strstr(err, "tool_choice") != NULL);
+    }
+}
+
 static void test_chat_ignore_eos_contract(void) {
     request r;
     request_init(&r, REQ_CHAT, 128);
@@ -23208,6 +23213,7 @@ static void ds4_server_unit_tests_run(void) {
     test_slot_routing_staleness_tiers();
     test_dispatch_routes_alien_request_to_empty_slot();
     test_request_defaults_use_min_p_filtering();
+    test_forced_tool_choice();
     test_chat_ignore_eos_contract();
     test_reasoning_effort_mapping();
     test_model_alias_thinking_controls();
