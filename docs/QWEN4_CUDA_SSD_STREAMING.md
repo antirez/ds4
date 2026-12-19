@@ -133,7 +133,11 @@ measurements above.
 - Single CUDA GPU only; ROCm and multi-GPU streaming are not supported.
 - Tested on one machine (above), under WSL2, with the Q4_K GGUF only. The
   BF16 GGUF and native Linux are untested.
-- `--mtp` is untested on this branch.
+- `--mtp` works with streaming: 1000 greedy tokens are identical with and
+  without it, and generation goes from 56.9 / 57.2 to 82.5 / 80.7 t/s (same
+  command as above, `--prefill-chunk 1024 --ctx 32768`). The MTP verification
+  steps (two rows) use the host path; extending zero-copy to them was slower
+  (-24%), so it stays off.
 - Speed depends on how much of the routed experts fit in VRAM and on PCIe
   bandwidth.
 
