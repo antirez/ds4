@@ -181,6 +181,40 @@ __global__ void wr_write_kernel(float *R, const float *u, const float *u_add,
     }
 }
 
+#ifndef __HIP_PLATFORM_AMD__
+__global__ void wr_write_vec4_kernel(float * __restrict__ R, const float * __restrict__ u,
+        const float * __restrict__ u_add, const float * __restrict__ write_logit,
+        const float * __restrict__ retain_logit,
+        uint32_t T, uint32_t E, uint32_t WR, float max_forget) {
+    const uint32_t E4 = E >> 2u;
+    const uint32_t d4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t t = blockIdx.y;
+    if (t >= T) return;
+    __shared__ float ww[8];
+    __shared__ float disc[8];
+    if (threadIdx.x < WR) {
+        ww[threadIdx.x] = 2.0f * sigmoidf(write_logit[threadIdx.x]);
+        disc[threadIdx.x] = 1.0f - max_forget * sigmoidf(-retain_logit[threadIdx.x]);
+    }
+    __syncthreads();
+    if (d4 >= E4) return;
+    float4 val = ((const float4 *)(u + (uint64_t)t * E))[d4];
+    if (u_add) {
+        const float4 a = ((const float4 *)(u_add + (uint64_t)t * E))[d4];
+        val.x += a.x; val.y += a.y; val.z += a.z; val.w += a.w;
+    }
+    float4 *Rt4 = (float4 *)(R + (uint64_t)t * WR * E);
+    for (uint32_t s = 0; s < WR; s++) {
+        const uint64_t idx = (uint64_t)s * E4 + d4;
+        const float4 r = Rt4[idx];
+        const float d = disc[s];
+        const float w = ww[s];
+        Rt4[idx] = make_float4(fmaf(w, val.x, d * r.x), fmaf(w, val.y, d * r.y),
+                               fmaf(w, val.z, d * r.z), fmaf(w, val.w, d * r.w));
+    }
+}
+#endif
+
 /* 4. Standalone RMSNorm */
 __global__ void rmsnorm_kernel(float *out, const float *x, const float *w,
         uint32_t T, uint32_t D, uint32_t dst_row_offset, float eps) {
@@ -360,6 +394,89 @@ __global__ void gdp_scan_warp_kernel(float *out, float *state, float *snap,
     base[0] = sx; base[64] = sy; base[128] = sz; base[192] = sw;
 }
 
+#ifndef __HIP_PLATFORM_AMD__
+/* 7b. Coalesced 2-columns-per-warp GDP scan for CUDA (dk=128, dv=64, nh=3).
+ * Loads/stores 8 consecutive dv columns (32B full sector) per dk row through a
+ * bank-conflict-free 4 KB shared-memory transpose tile and amortizes q/k loads
+ * and L2-norm reductions across 2 columns per warp. */
+__global__ void gdp_scan_warp2_kernel(float * __restrict__ out, float * __restrict__ state,
+        float * __restrict__ snap, const float4 * __restrict__ q, const float4 * __restrict__ k,
+        const float * __restrict__ v, const float * __restrict__ dec, const float * __restrict__ beta,
+        const float * __restrict__ a_log, const float * __restrict__ dt_bias,
+        uint32_t T, uint32_t H, float decay_lb) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u, warp = tid >> 5u, h = blockIdx.y;
+    const uint32_t col0 = blockIdx.x * 8u;
+    const uint32_t wcol = col0 + warp * 2u;
+    __shared__ float tile[128][9];
+    float *hstate = state + (uint64_t)h * 128u * 64u + col0;
+    {
+        const float4 a = ((const float4 *)(hstate + (uint64_t)tid * 64u))[0];
+        const float4 b = ((const float4 *)(hstate + (uint64_t)tid * 64u))[1];
+        tile[tid][0] = a.x; tile[tid][1] = a.y; tile[tid][2] = a.z; tile[tid][3] = a.w;
+        tile[tid][4] = b.x; tile[tid][5] = b.y; tile[tid][6] = b.z; tile[tid][7] = b.w;
+    }
+    __syncthreads();
+    const uint32_t c0 = warp * 2u, c1 = c0 + 1u;
+    float s0x = tile[4u * lane + 0u][c0], s0y = tile[4u * lane + 1u][c0];
+    float s0z = tile[4u * lane + 2u][c0], s0w = tile[4u * lane + 3u][c0];
+    float s1x = tile[4u * lane + 0u][c1], s1y = tile[4u * lane + 1u][c1];
+    float s1z = tile[4u * lane + 2u][c1], s1w = tile[4u * lane + 3u][c1];
+    const float a = -expf(a_log[h]), b = dt_bias[h];
+    for (uint32_t t = 0; t < T; t++) {
+        const uint32_t row = t * H + h;
+        const float ld = a * softplusf(dec[row] + b);
+        const float decay = expf(decay_lb < 0.0f ? fmaxf(ld, decay_lb) : ld);
+        s0x *= decay; s0y *= decay; s0z *= decay; s0w *= decay;
+        s1x *= decay; s1y *= decay; s1z *= decay; s1w *= decay;
+#pragma unroll
+        for (int u = 0; u < 3; u++) {
+            const uint32_t step = 3u * row + u;
+            float4 key = k[step * 32u + lane];
+            const float norm = rsqrtf(sum(key.x * key.x + key.y * key.y + key.z * key.z + key.w * key.w) + 1e-6f);
+            key.x *= norm; key.y *= norm; key.z *= norm; key.w *= norm;
+            const float p0 = sum(s0x * key.x + s0y * key.y + s0z * key.z + s0w * key.w);
+            const float p1 = sum(s1x * key.x + s1y * key.y + s1z * key.z + s1w * key.w);
+            const float bf = sigmoidf(beta[step]);
+            const float2 vv = *(const float2 *)(v + (uint64_t)step * 64u + wcol);
+            const float d0 = bf * (vv.x - p0);
+            const float d1 = bf * (vv.y - p1);
+            s0x = fmaf(key.x, d0, s0x); s0y = fmaf(key.y, d0, s0y);
+            s0z = fmaf(key.z, d0, s0z); s0w = fmaf(key.w, d0, s0w);
+            s1x = fmaf(key.x, d1, s1x); s1y = fmaf(key.y, d1, s1y);
+            s1z = fmaf(key.z, d1, s1z); s1w = fmaf(key.w, d1, s1w);
+        }
+        /* A rejected MTP draft needs the state just after token zero. */
+        if (snap && !t) {
+            __syncthreads();
+            tile[4u * lane + 0u][c0] = s0x; tile[4u * lane + 1u][c0] = s0y;
+            tile[4u * lane + 2u][c0] = s0z; tile[4u * lane + 3u][c0] = s0w;
+            tile[4u * lane + 0u][c1] = s1x; tile[4u * lane + 1u][c1] = s1y;
+            tile[4u * lane + 2u][c1] = s1z; tile[4u * lane + 3u][c1] = s1w;
+            __syncthreads();
+            float *hsnap = snap + (uint64_t)h * 128u * 64u + col0;
+            ((float4 *)(hsnap + (uint64_t)tid * 64u))[0] = make_float4(tile[tid][0], tile[tid][1], tile[tid][2], tile[tid][3]);
+            ((float4 *)(hsnap + (uint64_t)tid * 64u))[1] = make_float4(tile[tid][4], tile[tid][5], tile[tid][6], tile[tid][7]);
+        }
+        float4 query = q[row * 32u + lane];
+        const float norm = rsqrtf(sum(query.x * query.x + query.y * query.y +
+                                      query.z * query.z + query.w * query.w) + 1e-6f) * rsqrtf(128.0f);
+        query.x *= norm; query.y *= norm; query.z *= norm; query.w *= norm;
+        const float o0 = sum(s0x * query.x + s0y * query.y + s0z * query.z + s0w * query.w);
+        const float o1 = sum(s1x * query.x + s1y * query.y + s1z * query.z + s1w * query.w);
+        if (!lane) *(float2 *)(out + (uint64_t)row * 64u + wcol) = make_float2(o0, o1);
+    }
+    __syncthreads();
+    tile[4u * lane + 0u][c0] = s0x; tile[4u * lane + 1u][c0] = s0y;
+    tile[4u * lane + 2u][c0] = s0z; tile[4u * lane + 3u][c0] = s0w;
+    tile[4u * lane + 0u][c1] = s1x; tile[4u * lane + 1u][c1] = s1y;
+    tile[4u * lane + 2u][c1] = s1z; tile[4u * lane + 3u][c1] = s1w;
+    __syncthreads();
+    ((float4 *)(hstate + (uint64_t)tid * 64u))[0] = make_float4(tile[tid][0], tile[tid][1], tile[tid][2], tile[tid][3]);
+    ((float4 *)(hstate + (uint64_t)tid * 64u))[1] = make_float4(tile[tid][4], tile[tid][5], tile[tid][6], tile[tid][7]);
+}
+#endif
+
 /* 8. Generalized Delta Product (GDP, n_h Householder steps) recurrent scan.
  * One block per v-head; one thread per dv column (blockDim.x = v_head_dim).
  * S[dk, dv] stays resident in registers across all T tokens! */
@@ -469,6 +586,30 @@ __global__ void gdp_gated_rms_kernel(float *out, const float *o, const float *ga
         out[base + i] = out[base + i] * inv * wg[i];
     }
 }
+
+#ifndef __HIP_PLATFORM_AMD__
+/* 9b. Register-resident 1-warp-per-group gated RMSNorm for group_size == 64 (Nano/Flash).
+ * Eliminates the global out[] write+reread round-trip and block-wide barriers; uses
+ * 1 warp/block at small T (full SM occupancy) and 4 warps/block at large T (prefill). */
+template<uint32_t WARPS_PER_BLOCK>
+__global__ void gdp_gated_rms_warp64_kernel(float * __restrict__ out, const float * __restrict__ o,
+        const float * __restrict__ gate, const float * __restrict__ w,
+        uint32_t T, uint32_t n_groups, float eps) {
+    const uint32_t g = blockIdx.x * WARPS_PER_BLOCK + (threadIdx.x >> 5u);
+    const uint32_t t = blockIdx.y;
+    if (t >= T || g >= n_groups) return;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint64_t base = ((uint64_t)t * n_groups + g) * 64u;
+    const float2 ov = ((const float2 *)(o + base))[lane];
+    const float2 gv = ((const float2 *)(gate + base))[lane];
+    const float2 wv = ((const float2 *)(w + (uint64_t)g * 64u))[lane];
+    const float v0 = ov.x * siluf(gv.x);
+    const float v1 = ov.y * siluf(gv.y);
+    const float ss = sum(v0 * v0 + v1 * v1);
+    const float inv = rsqrtf(ss * (1.0f / 64.0f) + eps);
+    ((float2 *)(out + base))[lane] = make_float2(v0 * inv * wv.x, v1 * inv * wv.y);
+}
+#endif
 
 /* 10. KV cache store */
 __global__ void kv_store_kernel(float *kv_k, float *kv_v,
@@ -1382,6 +1523,16 @@ extern "C" int ds4_gpu_m5_wr_write_tensor(
     const float *wl = (const float *)m5_gpu::weight_ptr(model_map, model_size, write_offset, (uint64_t)n_wr * sizeof(float));
     const float *rl = (const float *)m5_gpu::weight_ptr(model_map, model_size, retain_offset, (uint64_t)n_wr * sizeof(float));
     if (!wl || !rl) return 0;
+#ifndef __HIP_PLATFORM_AMD__
+    if ((n_embd & 3u) == 0u &&
+        (((uintptr_t)R->ptr | (uintptr_t)u->ptr | (u_add ? (uintptr_t)u_add->ptr : 0u)) & 15u) == 0u) {
+        const dim3 grid(((n_embd >> 2u) + 255u) / 256u, n_tokens);
+        m5_gpu::wr_write_vec4_kernel<<<grid, 256, 0, cuda_decode_stream()>>>(
+            (float *)R->ptr, (const float *)u->ptr, u_add ? (const float *)u_add->ptr : NULL,
+            wl, rl, n_tokens, n_embd, n_wr, max_forget);
+        return m5_gpu::ok_launch("Mistral 5 wr_write vec4");
+    }
+#endif
     const dim3 grid((n_embd + 255u) / 256u, n_tokens);
     m5_gpu::wr_write_kernel<<<grid, 256, 0, cuda_decode_stream()>>>(
         (float *)R->ptr, (const float *)u->ptr, u_add ? (const float *)u_add->ptr : NULL,
@@ -1470,6 +1621,19 @@ extern "C" int ds4_gpu_m5_gdp_scan_tensor(
     if (!m5_gpu::has_bytes(o_out, (uint64_t)n_tokens * v_heads * v_head_dim * sizeof(float)) ||
         !m5_gpu::has_bytes(S_buf, (uint64_t)v_heads * qk_head_dim * v_head_dim * sizeof(float)) ||
         (S_snap_t0 && !m5_gpu::has_bytes(S_snap_t0, (uint64_t)v_heads * qk_head_dim * v_head_dim * sizeof(float)))) return 0;
+#ifndef __HIP_PLATFORM_AMD__
+    if (qk_heads == v_heads && qk_head_dim == 128u && v_head_dim == 64u && num_householder == 3u &&
+        (((uintptr_t)S_buf->ptr | (S_snap_t0 ? (uintptr_t)S_snap_t0->ptr : 0u) |
+          (uintptr_t)q->ptr | (uintptr_t)k->ptr) & 15u) == 0u &&
+        (((uintptr_t)v->ptr | (uintptr_t)o_out->ptr) & 7u) == 0u) {
+        m5_gpu::gdp_scan_warp2_kernel<<<dim3(8, v_heads), 128, 0, cuda_decode_stream()>>>(
+            (float *)o_out->ptr, (float *)S_buf->ptr, S_snap_t0 ? (float *)S_snap_t0->ptr : NULL,
+            (const float4 *)q->ptr, (const float4 *)k->ptr, (const float *)v->ptr,
+            (const float *)dec_raw->ptr, (const float *)beta_raw->ptr, al, db,
+            n_tokens, v_heads, decay_lower_bound);
+        return m5_gpu::ok_launch("Mistral 5 gdp_scan_warp2");
+    }
+#endif
     /* On CUDA the per-head kernel is already as fast for one or two
      * tokens. Keep its reduction order for those short calls. */
     if (
@@ -1505,6 +1669,23 @@ extern "C" int ds4_gpu_m5_gdp_gated_rms_tensor(
         !m5_gpu::has_bytes(gate, (uint64_t)n_tokens * total * sizeof(float))) return 0;
     const float *nw = (const float *)m5_gpu::weight_ptr(model_map, model_size, norm_offset, total * sizeof(float));
     if (!nw) return 0;
+#ifndef __HIP_PLATFORM_AMD__
+    if (group_size == 64u &&
+        (((uintptr_t)out->ptr | (uintptr_t)o->ptr | (uintptr_t)gate->ptr | (uintptr_t)nw) & 7u) == 0u) {
+        if (n_tokens >= 16u) {
+            const dim3 grid((n_groups + 3u) / 4u, n_tokens);
+            m5_gpu::gdp_gated_rms_warp64_kernel<4u><<<grid, 128, 0, cuda_decode_stream()>>>(
+                (float *)out->ptr, (const float *)o->ptr, (const float *)gate->ptr, nw,
+                n_tokens, n_groups, eps);
+        } else {
+            const dim3 grid(n_groups, n_tokens);
+            m5_gpu::gdp_gated_rms_warp64_kernel<1u><<<grid, 32, 0, cuda_decode_stream()>>>(
+                (float *)out->ptr, (const float *)o->ptr, (const float *)gate->ptr, nw,
+                n_tokens, n_groups, eps);
+        }
+        return m5_gpu::ok_launch("Mistral 5 gdp_gated_rms warp64");
+    }
+#endif
     const dim3 grid(n_groups, n_tokens);
     m5_gpu::gdp_gated_rms_kernel<<<grid, 256, 0, cuda_decode_stream()>>>(
         (float *)out->ptr, (const float *)o->ptr, (const float *)gate->ptr, nw,
