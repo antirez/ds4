@@ -103,6 +103,13 @@ int ds4_gpu_begin_commands(void);
 int ds4_gpu_flush_encoder(void);
 int ds4_gpu_flush_commands(void);
 int ds4_gpu_commands_active(void);
+#ifdef __APPLE__
+int ds4_gpu_flush_commands_mark(void);
+int ds4_gpu_wait_mark(void);
+int ds4_gpu_m5_concurrent_begin(void);
+void ds4_gpu_m5_concurrent_barrier(void);
+void ds4_gpu_m5_concurrent_end(void);
+#endif
 #include "ds4_deepseek41_gpu.h"
 #ifdef __APPLE__
 int ds4_gpu_parallel_ffn_finish(void);

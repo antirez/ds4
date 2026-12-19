@@ -67442,6 +67442,8 @@ static int ds41_load_payload(ds4_session *s, FILE *fp, const uint32_t *h,
 static uint64_t qwen4_payload_tensor_bytes(uint32_t rows, uint32_t mtp_rows, bool tail);
 #endif
 
+static uint64_t mistral5_payload_tensor_bytes(uint32_t rows);
+
 uint64_t ds4_session_payload_bytes(ds4_session *s) {
     if (s && !s->distributed && ds4_session_is_qwen4(s)) {
 #ifndef DS4_HAS_QWEN4_GPU
@@ -67463,6 +67465,15 @@ uint64_t ds4_session_payload_bytes(ds4_session *s) {
     }
     if (!s || !s->checkpoint_valid) return 0;
     if (s->distributed) return 0;
+    if (ds4_model_is_mistral5()) {
+        /* Mistral 5 serializes its own layout (mistral5_session_save_payload);
+         * without this the size came from the DeepSeek graph and the
+         * in-memory snapshot buffer was too small. */
+        const uint32_t rows = (uint32_t)s->checkpoint.len;
+        return (uint64_t)DS4_SESSION_PAYLOAD_U32_FIELDS * sizeof(uint32_t) +
+               (uint64_t)rows * sizeof(uint32_t) + (uint64_t)DS4_N_VOCAB * sizeof(float) +
+               mistral5_payload_tensor_bytes(rows);
+    }
 #ifdef DS4_HAS_DEEPSEEK41_GPU
     if (ds4_session_is_ds41(s)) {
         if (!s->ds41_graph_ready || !s->ds41_graph.valid ||
@@ -74649,6 +74660,17 @@ static bool m5_graph_dense_mm(ds4_gpu_tensor *out, const ds4_model *m, const ds4
     return rc != 0;
 }
 
+/* Decode sections of independent dispatches (see ds4_gpu_m5_concurrent_begin). */
+#ifdef __APPLE__
+#define M5_CC_BEGIN() ds4_gpu_m5_concurrent_begin()
+#define M5_CC_BARRIER() ds4_gpu_m5_concurrent_barrier()
+#define M5_CC_END() ds4_gpu_m5_concurrent_end()
+#else
+#define M5_CC_BEGIN() 0
+#define M5_CC_BARRIER() ((void)0)
+#define M5_CC_END() ((void)0)
+#endif
+
 /* All of a mixer's input projections consume the same normalized row. */
 static bool m5_mixer_input(ds4_m5_gpu_graph *g, const ds4_model *m,
                            const ds4_layer_weights *l, uint32_t T) {
@@ -75858,19 +75880,40 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
         if (ahead) while (next < g_ds4_m5.n_blocks && !ds4_m5_is_moe(next)) next++;
         const bool predict = ahead && next < g_ds4_m5.n_blocks;
         const bool is_moe = ds4_m5_is_moe(il);
+#ifdef __APPLE__
+        static int overlap_env = -1;
+        if (overlap_env < 0) {
+            const char *v = getenv("DS4_M5_SSD_OVERLAP_ROUTER");
+            overlap_env = (v && v[0] == '0') ? 0 : 1;
+        }
+        /* The lookahead router writes its ids into the shared expert's
+         * scratch, so it keeps the synchronous wait. */
+        const bool overlap_router = overlap_env && is_moe && g->ssd_direct_ptr &&
+                                    !ds4_m5_is_dense_ffn(il) && !predict && !(calib && *calib);
+#else
+        const bool overlap_router = false;
+#endif
+        bool router_pending = false;
 
         /* Shortcut-MoE reads R_in (the wide residual BEFORE the mixer).
          * Computing rx, router top_idx/top_w, and latent BEFORE the mixer
          * eliminates the full R_in tensor copy AND allows --ssd-streaming to
-         * overlap parallel NVMe expert loads with the entire Mixer + Shared Expert! */
+         * overlap parallel NVMe expert loads with the entire Mixer + Shared Expert!
+         * For decode and the two-row MTP verify step, independent dispatches
+         * share a concurrent encoder. */
+        const bool cc_ok = T <= 2u && !use_dpos && !predict && !(calib && *calib);
         if (is_moe) {
+            const int cc_r = cc_ok ? M5_CC_BEGIN() : 0;
             ok = ok && ds4_gpu_m5_wr_read_rms_tensor(g->rx, g->R, m->map, m->size,
                     l->m5_moe_sc_read->abs_offset, l->m5_moe_sc_norm->abs_offset, T, E, WR, DS4_RMS_EPS);
+            if (cc_r) M5_CC_BARRIER();
             ok = ok && m5_graph_dense_mm(g->router_logits, m, l->ffn_gate_inp, g->rx, T);
+            ok = ok && m5_graph_dense_mm(g->latent, m, l->m5_moe_down_proj, g->rx, T);
+            if (cc_r) M5_CC_BARRIER();
             ok = ok && ds4_gpu_m5_moe_router_tensor(g->top_idx, g->top_w, g->router_logits,
                     m->map, m->size, l->ffn_exp_probs_b->abs_offset, T, NE, K,
                     g_ds4_m5.router_bias_logit, g_ds4_m5.routed_scale);
-            ok = ok && m5_graph_dense_mm(g->latent, m, l->m5_moe_down_proj, g->rx, T);
+            if (cc_r) M5_CC_END();
             if (ok && calib && *calib) {
                 ok = ds4_gpu_end_commands() != 0;
                 in_cmd = false;
@@ -75888,7 +75931,15 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                         m->map, m->size, q->ffn_exp_probs_b->abs_offset, sample, NE, K,
                         g_ds4_m5.router_bias_logit, g_ds4_m5.routed_scale);
             }
-            if (g->ssd_streaming && ok) {
+            if (g->ssd_streaming && ok && overlap_router) {
+#ifdef __APPLE__
+                /* Commit the router batch and keep encoding: the mixer and
+                 * shared expert do not depend on top_idx, so the GPU runs them
+                 * while the CPU waits for the router and prepares the slots. */
+                ok = ds4_gpu_flush_commands_mark() != 0;
+                router_pending = ok;
+#endif
+            } else if (g->ssd_streaming && ok) {
                 const double tw0 = m5_now_ms();
                 ok = ds4_gpu_end_commands() != 0;
                 in_cmd = false;
@@ -75916,7 +75967,9 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
         if (ds4_m5_has_mixer(il)) {
             ok = ok && ds4_gpu_m5_wr_read_rms_tensor(g->normed, g->R, m->map, m->size,
                     l->m5_attn_read->abs_offset, l->attn_norm->abs_offset, T, E, WR, DS4_RMS_EPS);
+            const int cc_m = cc_ok ? M5_CC_BEGIN() : 0;
             ok = ok && m5_mixer_input(g, m, l, T);
+            if (cc_m) M5_CC_BARRIER();
             if (ds4_m5_is_gdp(il)) {
                 const bool snap_t0 = (T == 2u && all_logits && g->mtp_h != NULL);
                 ok = ok && ds4_gpu_m5_conv1d_silu_tensor(g->q_conv, g->gdp_q_hist[il],
@@ -75928,13 +75981,16 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                 ok = ok && ds4_gpu_m5_conv1d_silu_tensor(g->v_conv, g->gdp_v_hist[il],
                         snap_t0 ? g->mtp_snap_gdp_v_hist[il] : NULL, g->v_buf,
                         m->map, m->size, l->m5_gdp_v_conv->abs_offset, T, nh * v_dim, ck);
+                if (cc_m) M5_CC_BARRIER();
                 ok = ok && ds4_gpu_m5_gdp_scan_tensor(g->o_buf, g->gdp_state[il],
                         snap_t0 ? g->mtp_snap_gdp_state[il] : NULL,
                         g->q_conv, g->k_conv, g->v_conv, g->dec_buf, g->beta_buf,
                         m->map, m->size, l->m5_gdp_a_log->abs_offset, l->m5_gdp_dt_bias->abs_offset,
                         T, qk_h, v_h, qk_d, v_d, nh, g_ds4_m5.gdp_decay_lower_bound);
+                if (cc_m) M5_CC_BARRIER();
                 ok = ok && ds4_gpu_m5_gdp_gated_rms_tensor(g->normed_o, g->o_buf, g->gate_buf,
                         m->map, m->size, l->m5_gdp_o_norm->abs_offset, T, qk_h, v_dim / qk_h, DS4_RMS_EPS);
+                if (cc_m) M5_CC_BARRIER();
                 ok = ok && m5_graph_dense_mm(g->u, m, l->m5_gdp_out, g->normed_o, T);
             } else {
                 ok = ok && ds4_gpu_m5_kv_store_tensor(g->kv_k[il], g->kv_v[il], g->k_buf, g->v_buf,
@@ -75943,19 +75999,25 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                     const uint32_t ih = g_ds4_m5.dsa_n_head, id = g_ds4_m5.dsa_head_dim;
                     ok = ok && ds4_gpu_m5_layernorm_tensor(g->idx_qin, g->normed, m->map, m->size,
                             l->m5_idx_q_norm->abs_offset, l->m5_idx_q_norm_bias->abs_offset, T, E, 0, 1e-6f);
+                    if (cc_m) M5_CC_BARRIER();
                     ok = ok && m5_graph_dense_mm(g->idx_qi, m, l->m5_idx_wq_b, g->idx_qin, T);
                     ok = ok && m5_graph_dense_mm(g->idx_ki_raw, m, l->m5_idx_wk, g->normed, T);
+                    ok = ok && m5_graph_dense_mm(g->idx_wi, m, l->m5_idx_weights, g->normed, T);
+                    if (cc_m) M5_CC_BARRIER();
                     ok = ok && ds4_gpu_m5_layernorm_tensor(g->idx_k[il], g->idx_ki_raw, m->map, m->size,
                             l->m5_idx_k_norm->abs_offset, l->m5_idx_k_norm_bias->abs_offset, T, id,
                             use_dpos ? UINT32_MAX : pos0, 1e-6f);
-                    ok = ok && m5_graph_dense_mm(g->idx_wi, m, l->m5_idx_weights, g->normed, T);
+                    if (cc_m) M5_CC_BARRIER();
                     ok = ok && m5_select_keys(g, il, T, pos0, ih, id);
                 }
+                if (cc_m) M5_CC_BARRIER();
                 ok = ok && ds4_gpu_m5_attn_nope_mqa_tensor(g->o_buf, g->idx_scores, g->q_buf, g->kv_k[il], g->kv_v[il],
                         g_ds4_m5.dsa_n_head > 0 ? g->idx_sel : NULL,
                         T, pos0, DS4_N_HEAD, DS4_N_HEAD_KV, DS4_N_HEAD_DIM, g_ds4_m5.dsa_top_k);
+                if (cc_m) M5_CC_BARRIER();
                 ok = ok && m5_graph_dense_mm(g->u, m, l->attn_output, g->o_buf, T);
             }
+            if (cc_m) M5_CC_END();
             ok = ok && ds4_gpu_m5_wr_write_tensor(g->R, g->u, NULL, m->map, m->size,
                     l->m5_attn_write->abs_offset, l->m5_attn_retain->abs_offset, T, E, WR, max_forget);
         }
@@ -75984,6 +76046,17 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                 /* Commit Mixer + Shared Expert command buffer asynchronously so the GPU
                  * executes them concurrently with CPU parallel NVMe expert pread! */
                 ok = ok && ds4_gpu_flush_commands() != 0;
+                if (ok && router_pending) {
+                    const double tw0 = m5_now_ms();
+                    ok = ds4_gpu_wait_mark() != 0;
+                    g->ssd_wait_ms += (m5_now_ms() - tw0);
+                    router_pending = false;
+                    const void *src = ok ? ds4_gpu_tensor_contents(g->top_idx) : NULL;
+                    if (!src) ok = false;
+                    else memcpy(g->ssd_top_idx_host, src, (size_t)T * K * sizeof(int32_t));
+                }
+#else
+                (void)router_pending;
 #endif
                 m5_ssd_ahead_finish(g, ahead, ok ? T * K : 0);
                 ok = ok && m5_ssd_prepare_layer_from_host(g, l, il, T, ahead, &up_done);
@@ -76027,6 +76100,7 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                 ok = ok && ds4_gpu_m5_moe_experts_down_accum_buf_tensor(g->routed_acc, g->moe_h,
                         g->ssd_slots_gpu, g->top_w, g->ssd_dn_pool, l->ffn_down_exps->type,
                         T, g->ssd_n_slots, K, g->ssd_max_rows, FE, LD);
+
             } else if (g->tp_world == 2u) {
                 const uint32_t low = NE / 2u;
                 const uint32_t exp_first = g->tp_rank == 1u ? low : 0u;
