@@ -76,7 +76,7 @@ def cases():
     typed = dict(first, function=dict(name="weather", arguments=json.dumps(values)))
     yield "quoted tool values", dict(messages=[user, dict(calls, tool_calls=[typed]), result], tools=[tool])
 
-    escapes = '雪\b\f\n\r\t\x01\\"/'
+    escapes = '雪\b\f\n\r\t\x01\\"/\\b\\f\b'
     schema = dict(type="object", properties={"p": {"enum": [escapes, "é", None]}}, required=["p"])
     extra = dict(type="function", function=dict(description=escapes, name="echo", parameters=schema))
     args = json.dumps(dict(p=escapes, n=[1, True, None]), separators=(",", ":"))

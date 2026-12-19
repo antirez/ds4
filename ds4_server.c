@@ -2949,8 +2949,21 @@ static void append_qwen_tool_calls_text(buf *b, const tool_calls *calls, bool ha
     }
 }
 
-static void json_quote(buf *b, const char *s, bool short_escapes);
+static void json_escape_fragment_n(buf *b, const char *s, size_t n);
 static void append_prompt_json(buf *out, const char *raw, bool short_escapes);
+
+/* Tekken v15 expects Python's short escapes for backspace and form feed. */
+static void mistral_json_quote(buf *b, const char *s) {
+    buf_putc(b, '"');
+    while (*s) {
+        const size_t n = strcspn(s, "\b\f");
+        json_escape_fragment_n(b, s, n);
+        s += n;
+        if (!*s) break;
+        buf_puts(b, *s++ == '\b' ? "\\b" : "\\f");
+    }
+    buf_putc(b, '"');
+}
 
 /* Keep literal fields intact for BPE, even if they contain Tekken controls.
  * Store only ambiguous spans. Most requests need no extra storage. */
@@ -3006,7 +3019,7 @@ static void append_mistral_calls(buf *b, const tool_calls *calls, mistral_litera
         bool valid = json_skip_value(&end);
         if (valid) json_ws(&end);
         if (valid && !*end) append_prompt_json(b, args, true);
-        else json_quote(b, args, true);
+        else mistral_json_quote(b, args);
         mistral_literal(data, b, start);
     }
 }
@@ -3571,7 +3584,8 @@ static void append_prompt_json(buf *out, const char *raw, bool short_escapes) {
         if (*s == '"') {
             char *value = NULL;
             if (!json_string(&s, &value)) return;
-            json_quote(out, value, short_escapes);
+            if (short_escapes) mistral_json_quote(out, value);
+            else json_escape(out, value);
             free(value);
         } else {
             char c = *s++;
@@ -3766,9 +3780,9 @@ static void append_mistral_tools(buf *out, const char *schemas, mistral_literals
                     buf_puts(out, ", ");
                 }
                 buf_puts(out, "{\"type\": \"function\", \"function\": {\"name\": ");
-                json_quote(out, args.v[name].value, true);
+                mistral_json_quote(out, args.v[name].value);
                 buf_puts(out, ", \"description\": ");
-                json_quote(out, desc >= 0 ? args.v[desc].value : "", true);
+                mistral_json_quote(out, desc >= 0 ? args.v[desc].value : "");
                 buf_puts(out, ", \"parameters\": ");
                 append_prompt_json(out, params >= 0 ? args.v[params].value : "{}", true);
                 buf_puts(out, "}}");
@@ -6128,7 +6142,7 @@ static bool send_all(int fd, const void *p, size_t n) {
     return true;
 }
 
-static void json_quote(buf *b, const char *s, bool short_escapes) {
+static void json_escape(buf *b, const char *s) {
     buf_putc(b, '"');
     for (; *s; s++) {
         unsigned char c = (unsigned char)*s;
@@ -6141,8 +6155,6 @@ static void json_quote(buf *b, const char *s, bool short_escapes) {
             buf_puts(b, "\\r");
         } else if (c == '\t') {
             buf_puts(b, "\\t");
-        } else if (short_escapes && (c == '\b' || c == '\f')) {
-            buf_puts(b, c == '\b' ? "\\b" : "\\f");
         } else if (c < 0x20) {
             buf_printf(b, "\\u%04x", (unsigned)c);
         } else {
@@ -6150,10 +6162,6 @@ static void json_quote(buf *b, const char *s, bool short_escapes) {
         }
     }
     buf_putc(b, '"');
-}
-
-static void json_escape(buf *b, const char *s) {
-    json_quote(b, s, false);
 }
 
 static void json_escape_n(buf *b, const char *s, size_t n) {
