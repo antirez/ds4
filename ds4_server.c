@@ -16999,6 +16999,29 @@ static void test_base_vision_text_probe(void) {
     ds4_session_free_test_checkpoint(tslot.session);
 }
 
+static void test_branch_store_semantics(void) {
+    server s = {0};
+    server_slot slot = {0};
+    ds4_tokens tokens = {0};
+
+    slot.branch_uncommitted = true;
+    slot.branch_store_override = false;
+    TEST_ASSERT(!kv_cache_store_live_prefix_text(
+        &s, &slot, &tokens, 1, "continued", NULL, 0, NULL));
+
+    slot.base_valid = true;
+    slot.base_text = xstrdup("base");
+    slot.base_text_len = 4;
+    slot.base_pos = 3;
+    slot.branch_store_override = true;
+    slot_base_clear(NULL, &slot);
+    TEST_ASSERT(!slot.base_valid);
+    TEST_ASSERT(slot.base_text == NULL);
+    TEST_ASSERT(slot.base_pos == 0);
+    TEST_ASSERT(!slot.branch_uncommitted);
+    TEST_ASSERT(!slot.branch_store_override);
+}
+
 static void test_base_tool_output_probe(void) {
     server s = {0};
     server_slot tslot = {0};
@@ -17038,6 +17061,25 @@ static void test_base_tool_output_probe(void) {
 
     request_free(&base_tool.req);
     live_tool_state_free(&tslot.base_responses_live);
+
+    tslot.base_anthropic_live.valid = true;
+    tslot.base_anthropic_live.live_tokens = 2;
+    id_list_push_unique(&tslot.base_anthropic_live.call_ids, "toolu-base");
+    job base_anthropic = {0};
+    base_anthropic.req.api = API_ANTHROPIC;
+    base_anthropic.req.anthropic_live_suffix_text = xstrdup("tool result");
+    base_anthropic.req.image_count = 1;
+    base_anthropic.req.images = calloc(1, sizeof(*base_anthropic.req.images));
+    base_anthropic.req.images[0] = base_img;
+    id_list_push_unique(&base_anthropic.req.anthropic_live_call_ids,
+                        "toolu-base");
+    pr = slot_probe_reuse_locked(&s, &tslot, &base_anthropic.req);
+    TEST_ASSERT(pr.kind == REUSE_BASE_ANTHROPIC_TOOL_OUTPUT);
+    TEST_ASSERT(pr.reuse_tokens == 2);
+    TEST_ASSERT(pr.matched_ids == 1);
+    request_free(&base_anthropic.req);
+    live_tool_state_free(&tslot.base_anthropic_live);
+
     ds4_vision_prefix_free(tslot.base_vision);
     ds4_session_free_test_checkpoint(base_session);
     ds4_session_free_test_checkpoint(tslot.session);
@@ -17510,6 +17552,16 @@ static void test_batched_live_continuation_slot_binding(void) {
     slots[1].base_responses_live.valid = true;
     id_list_push_unique(&slots[1].base_responses_live.call_ids, "call-base-1");
     TEST_ASSERT(job_required_slot_locked(&s, &jb) == 1);
+
+    job jba = {0};
+    jba.req.anthropic_requires_live_tool_state = true;
+    id_list_push_unique(&jba.req.anthropic_live_call_ids, "toolu-base-2");
+    slots[2].base_anthropic_live.valid = true;
+    id_list_push_unique(&slots[2].base_anthropic_live.call_ids,
+                        "toolu-base-2");
+    TEST_ASSERT(job_required_slot_locked(&s, &jba) == 2);
+    request_free(&jba.req);
+    live_tool_state_free(&slots[2].base_anthropic_live);
     request_free(&jb.req);
     live_tool_state_free(&slots[1].base_responses_live);
     request_free(&j.req);
@@ -23846,6 +23898,7 @@ static void ds4_server_unit_tests_run(void) {
     test_live_continuation_contract();
     test_slot_probe_and_routing_scores();
     test_base_tool_output_probe();
+    test_branch_store_semantics();
     test_base_vision_marker_prefix_match();
     test_base_vision_text_probe();
     test_slot_probe_live_state_tiers();
