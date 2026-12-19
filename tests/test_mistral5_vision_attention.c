@@ -112,7 +112,11 @@ static void run_case(uint32_t rows, uint32_t heads) {
             const float *g = got + ((size_t)r * heads + h) * HEAD_DIM;
             for (uint32_t d = 0; d < HEAD_DIM; d++) {
                 const double err = fabs((double)g[d] - want[d] / den);
-                if (!(err <= worst)) worst = err;
+                if (!isfinite(err)) {
+                    fprintf(stderr, "mistral5 vision attention: nonfinite error at row %u head %u dim %u\n", r, h, d);
+                    exit(1);
+                }
+                if (err > worst) worst = err;
             }
         }
     }
