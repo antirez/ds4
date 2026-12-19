@@ -946,14 +946,16 @@ def test_server_and_snapshot_roundtrip(tmp: str) -> None:
     gpu_flag = detect_gpu_flag()
     backend_flag = gpu_flag if gpu_flag else "--cpu"
 
-    def run_server_once(extra_flags: list[str]) -> tuple[dict, str, str]:
+    def run_server_once(extra_flags: list[str]) -> tuple[dict, str, str, dict]:
         port = _free_port()
         cmd = [
             DS4_SERVER_BIN, backend_flag, "-m", gguf,
             "--host", "127.0.0.1", "--port", str(port),
             "--ctx", "128", "--kv-disk-dir", kv_dir,
             "--kv-cache-min-tokens", "1",
-            "--kv-cache-continued-interval-tokens", "1",
+            "--prefill-chunk", "8",
+            "--kv-cache-cold-max-tokens", "32",
+            "--kv-cache-continued-interval-tokens", "8",
             "--kv-cache-boundary-trim-tokens", "0",
             "--kv-cache-boundary-align-tokens", "1",
             *extra_flags,
@@ -973,6 +975,21 @@ def test_server_and_snapshot_roundtrip(tmp: str) -> None:
                 except Exception:
                     time.sleep(0.1)
             assert models is not None, "ds4-server did not become ready"
+            # Only continued snapshots cover this prompt. A live reply is too long to reuse.
+            body = {
+                "model": "mistral-5-mini-chat",
+                "messages": [{"role": "user", "content": "x" * 40}],
+                "max_tokens": 6,
+                "temperature": 0.0,
+            }
+            url = f"{base}/v1/chat/completions"
+            first = _http_json(url, body)
+            replay = _http_json(url, body)
+            usage = replay["usage"]
+            tokens = first["usage"]["prompt_tokens"]
+            assert tokens > 32 and tokens % 8 and usage["prompt_tokens"] == tokens, usage
+            assert usage["prompt_tokens_details"]["cached_tokens"] == tokens // 8 * 8, usage
+            assert replay["choices"] == first["choices"], (first, replay)
             r1 = _http_json(f"{base}/v1/chat/completions", {
                 "model": "mistral-5-mini-chat",
                 "messages": [{"role": "user", "content": "Hello Mistral"}],
@@ -991,7 +1008,7 @@ def test_server_and_snapshot_roundtrip(tmp: str) -> None:
                 "temperature": 0.0,
             })
             c2 = r2["choices"][0]["message"]["content"]
-            return models, c1, c2
+            return models, c1, c2, first
         finally:
             proc.terminate()
             try:
@@ -1000,7 +1017,8 @@ def test_server_and_snapshot_roundtrip(tmp: str) -> None:
                 proc.kill()
                 proc.wait()
 
-    models, c1_a, c2_a = run_server_once([])
+    models, c1_a, c2_a, cold = run_server_once([])
+    assert cold["usage"]["prompt_tokens_details"]["cached_tokens"] == 0, cold
     ids = [m["id"] for m in models["data"]]
     assert "mistral-5-mini" in ids and "mistral-5-mini-chat" in ids and "mistral-5-mini-reasoner" in ids, f"unexpected models: {ids}"
     kv_files = [f for f in os.listdir(kv_dir) if f.endswith(".ds4kv") or f.endswith(".kv") or not f.startswith(".")]
@@ -1008,7 +1026,9 @@ def test_server_and_snapshot_roundtrip(tmp: str) -> None:
 
     # Restart server pointing at the same --kv-disk-dir (with --ssd-streaming when on GPU!)
     extra = ["--ssd-streaming", "--ssd-streaming-cache-experts", "8"] if gpu_flag else []
-    _, c1_b, c2_b = run_server_once(extra)
+    _, c1_b, c2_b, warm = run_server_once(extra)
+    assert warm["usage"]["prompt_tokens_details"]["cached_tokens"] == cold["usage"]["prompt_tokens"] // 8 * 8, warm
+    assert warm["choices"] == cold["choices"], (cold, warm)
     assert c1_a == c1_b and c2_a == c2_b, f"snapshot roundtrip mismatch: ({c1_a!r}, {c2_a!r}) != ({c1_b!r}, {c2_b!r})"
     print(f"[PASS] server_and_snapshot_roundtrip ({backend_flag}): models={ids}, snapshots={len(kv_files)}, exact_restore=True")
 
