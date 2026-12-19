@@ -94534,7 +94534,11 @@ static int ds4_session_m5_spec_cycle(ds4_session *s, int first_token, float temp
         if (ok) draft = (int)draft_i32;
     }
 #endif
-    if (!ok || draft < 0 || (uint32_t)draft >= V) {
+    /* A drafted stop token is never evaluated. Accepted, it would end the
+     * turn with the session one token too far: the caller rewinds to the
+     * token before it, and this session cannot step back; it would be
+     * rebuilt from its first token. */
+    if (!ok || draft < 0 || (uint32_t)draft >= V || ds4_token_is_stop(e, draft)) {
         if (ds4_session_eval(s, first_token, err, errlen) != 0) return -1;
         accepted[0] = first_token;
         return 1;

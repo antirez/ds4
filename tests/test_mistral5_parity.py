@@ -1077,6 +1077,106 @@ def test_mtp_speculative_parity(tmp: str) -> None:
         print(f"[PASS] mtp_speculative_parity ({label}): CPU==CPU+MTP, GPU==GPU+MTP, SSD==SSD+MTP ({len(p_cpu.stdout.strip())} bytes)")
 
 
+def _write_forced_mtp_gguf(path: str, target: int, draft: int) -> None:
+    """Write a Mini whose output is fixed: 'A' (129) after [/INST], then
+    `target` from the trunk while the MTP head drafts `draft`."""
+    cfg = m5c.mini_config(with_mtp=True)
+    tensors = m5c.make_synthetic_weights(cfg)
+    dim = cfg["dim"]
+
+    def weight(name: str) -> array.array:
+        return tensors[name + ".weight"][1]
+
+    for _, arr, _ in tensors.values():
+        arr[:] = array.array("f", [0.0]) * len(arr)
+    for name in ("output_norm", "mtp.enorm", "mtp.shared_head_norm"):
+        weight(name)[:] = array.array("f", [1.0]) * dim
+    weight("token_embd")[4 * dim] = 1.0          # [/INST] -> direction 0
+    weight("token_embd")[129 * dim + 1] = 1.0    # 'A'     -> direction 1
+    weight("mtp.eh_proj")[2 * (2 * dim) + 1] = 1.0  # MTP: direction 1 -> 2
+    for direction, tok in enumerate((129, target, draft)):
+        weight("output")[tok * dim + direction] = 2.0
+
+    tokens, num_special = m5c.build_synthetic_tekken_tokens(cfg["vocab_size"], 64)
+    w = m5c.GGUFWriter()
+    m5c.write_mistral5_metadata(w, cfg, tokens, num_special)
+    for name, (shape, arr, _) in tensors.items():
+        w.add_tensor(name, shape, m5c.QTYPE_F32, arr.tobytes())
+    w.write(path)
+
+
+def test_mtp_drafted_stop_token(tmp: str) -> None:
+    """A stop token drafted by the MTP head must not be evaluated: ds4-server
+    would rewind to the token before it, and a Mistral 5 session cannot step
+    back, so the whole prompt would be prefilled again."""
+    if not os.path.exists(DS4_SERVER_BIN):
+        print("[SKIP] mtp_drafted_stop_token (ds4-server not built)")
+        return
+
+    eos, tok_b = 2, 130
+    cases = (
+        # label, trunk target, MTP draft, content, finish reason, completion tokens
+        ("accepted_stop", eos, eos, "A", "stop", 1),
+        ("rejected_stop", tok_b, eos, "AB", "length", 2),
+        ("accepted_pair", tok_b, tok_b, "AB", "length", 2),
+    )
+    gpu_flag = detect_gpu_flag()
+    backends = ["--cpu"] + ([gpu_flag] if gpu_flag else [])
+
+    for label, target, draft, want_text, want_finish, want_tokens in cases:
+        gguf = os.path.join(tmp, f"m5_mtp_forced_{label}.gguf")
+        _write_forced_mtp_gguf(gguf, target, draft)
+        for backend in backends:
+            port = _free_port()
+            trace = os.path.join(tmp, f"m5_mtp_forced_{label}_{backend.strip('-')}.trace")
+            env = os.environ.copy()
+            env["DS4_LOCK_FILE"] = os.path.join(tmp, f"ds4_srv_{port}.lock")
+            proc = subprocess.Popen(
+                [DS4_SERVER_BIN, backend, "-m", gguf, "--host", "127.0.0.1", "--port", str(port),
+                 "--ctx", "128", "--mtp-timing", "--trace", trace],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, text=True)
+            try:
+                base = f"http://127.0.0.1:{port}"
+                ready = False
+                for _ in range(100):
+                    if proc.poll() is not None:
+                        raise RuntimeError(f"ds4-server exited early ({proc.returncode}):\n{proc.stderr.read()}")
+                    try:
+                        _http_json(f"{base}/v1/models")
+                        ready = True
+                        break
+                    except Exception:
+                        time.sleep(0.1)
+                assert ready, "ds4-server did not become ready"
+                r = _http_json(f"{base}/v1/chat/completions", {
+                    "model": "mistral-5-mini-chat",
+                    "messages": [{"role": "user", "content": "Hello Mistral"}],
+                    "think": False,
+                    "temperature": 0.0,
+                    "max_tokens": 2,
+                })
+            finally:
+                proc.terminate()
+                try:
+                    _, stderr = proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    _, stderr = proc.communicate()
+
+            choice = r["choices"][0]
+            got = (choice["message"]["content"], choice["finish_reason"], r["usage"]["completion_tokens"])
+            assert got == (want_text, want_finish, want_tokens), f"{label} {backend}: {got!r}"
+            with open(trace, encoding="utf-8", errors="replace") as f:
+                trace_text = f.read()
+            assert "speculative boundary rewind" not in trace_text, \
+                f"{label} {backend}: the server rewound a Mistral 5 session after an MTP cycle"
+            if label == "accepted_pair":
+                # Without this the cases above would also pass with MTP off.
+                assert "Mistral 5 MTP stats: cycles=1 accepted=1" in stderr, \
+                    f"{label} {backend}: MTP did not accept the drafted pair:\n{stderr}"
+        print(f"[PASS] mtp_drafted_stop_token ({label}): {', '.join(backends)}, no rewind")
+
+
 def _write_rgb_png(path: str, width: int, height: int, pattern: str) -> None:
     """Write a minimal valid 8-bit RGB PNG using only Python stdlib (zlib + struct)."""
     import zlib
@@ -1341,6 +1441,7 @@ def main() -> None:
         test_ssd_read_ahead(tmp)
         test_server_and_snapshot_roundtrip(tmp)
         test_mtp_speculative_parity(tmp)
+        test_mtp_drafted_stop_token(tmp)
         test_vision_multimodal_parity(tmp)
         test_invalid_vision_outputs(tmp)
         test_tensor_parallel_parity(tmp)
