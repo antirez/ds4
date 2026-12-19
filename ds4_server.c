@@ -10135,6 +10135,10 @@ struct server_slot {
      * the branch confirms it and stores the previous frontier first. */
     bool branch_uncommitted;
     bool branch_store_override;
+    /* Set when the current request exited through a cancellation path.  A
+     * cancelled branch is kept in memory for the next request's probe, but
+     * must not be persisted as the slot's shutdown frontier. */
+    bool last_job_cancelled;
     live_tool_state base_responses_live;
     live_tool_state base_anthropic_live;
     visible_live_state base_thinking_live;
@@ -10687,6 +10691,8 @@ static void anthropic_live_clear(server *s, server_slot *slot) {
 }
 
 static void request_live_state_clear(server *s, server_slot *slot) {
+    if (!slot) return;
+    slot->last_job_cancelled = true;
     responses_live_clear(s, slot);
     anthropic_live_clear(s, slot);
     thinking_live_clear(s, slot);
@@ -11713,6 +11719,10 @@ static bool build_live_prompt_suffix(server *s, server_slot *slot,
 
 static int live_prefix_rewind_target(bool backend_can_rewind,
                                      int old_pos, int prompt_len, int common);
+
+static bool slot_skip_shutdown_store(const server_slot *slot) {
+    return slot && slot->last_job_cancelled && slot->base_valid;
+}
 
 static void slot_base_clear(server *s, server_slot *slot) {
     if (!slot) return;
@@ -13836,6 +13846,7 @@ static void *decode_worker_main(void *arg) {
  * immediately continue to the real prompt.  The live graph therefore always
  * moves forward. */
 static void generate_job_inner(server *s, server_slot *slot, job *j) {
+    slot->last_job_cancelled = false;
     char err[160];
     err[0] = '\0';
     const bool multimodal = j->req.image_count != 0;
@@ -16694,6 +16705,12 @@ int main(int argc, char **argv) {
         server_slot *slot = &s.slots[i];
         const ds4_tokens *tokens = ds4_session_tokens(slot->session);
         if (!tokens || tokens->len < s.kv.opt.min_tokens) continue;
+        if (slot_skip_shutdown_store(slot)) {
+            server_log(DS4_LOG_KVCACHE,
+                       "ds4-server: skipping cancelled branch before shutdown slot=%d tokens=%d base=%d",
+                       i, tokens->len, slot->base_pos);
+            continue;
+        }
         server_log(DS4_LOG_KVCACHE,
                    "ds4-server: persisting resident KV cache before shutdown slot=%d tokens=%d",
                    i, tokens->len);
@@ -17013,6 +17030,38 @@ static void test_base_vision_text_probe(void) {
     ds4_vision_prefix_free(tslot.base_vision);
     ds4_session_free_test_checkpoint(base_session);
     ds4_session_free_test_checkpoint(tslot.session);
+}
+
+static void test_branch_cancel_semantics(void) {
+    server s = {0};
+    server_slot slot = {0};
+    pthread_mutex_init(&s.tool_mu, NULL);
+
+    int toks[3] = {1, 2, 3};
+    slot.session = ds4_session_new_test_checkpoint(toks, 3);
+    slot.base_valid = true;
+    slot.base_pos = 3;
+    slot.base_text = xstrdup("base");
+    slot.base_text_len = 4;
+    slot.branch_uncommitted = true;
+    slot.last_job_cancelled = false;
+
+    request_live_state_clear(&s, &slot);
+    TEST_ASSERT(slot.last_job_cancelled);
+    TEST_ASSERT(slot.base_valid);
+    TEST_ASSERT(slot.base_pos == 3);
+    TEST_ASSERT(slot.base_text != NULL);
+    TEST_ASSERT(slot.branch_uncommitted);
+    TEST_ASSERT(!slot.responses_live.valid);
+    TEST_ASSERT(!slot.anthropic_live.valid);
+    TEST_ASSERT(!slot.thinking_live.valid);
+    TEST_ASSERT(slot_skip_shutdown_store(&slot));
+
+    slot_base_clear(NULL, &slot);
+    TEST_ASSERT(!slot_skip_shutdown_store(&slot));
+
+    ds4_session_free_test_checkpoint(slot.session);
+    pthread_mutex_destroy(&s.tool_mu);
 }
 
 static void test_branch_store_semantics(void) {
@@ -23914,6 +23963,7 @@ static void ds4_server_unit_tests_run(void) {
     test_live_continuation_contract();
     test_slot_probe_and_routing_scores();
     test_base_tool_output_probe();
+    test_branch_cancel_semantics();
     test_branch_store_semantics();
     test_base_vision_marker_prefix_match();
     test_base_vision_text_probe();
