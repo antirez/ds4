@@ -710,7 +710,9 @@ kernel void kernel_m5_dsa_scores(
  * lower-position tie break, including +/-0. Determine the Kth score by
  * four radix passes, then collect winners in position order. */
 static inline uint m5_score_key(float x) {
-    const uint bits = as_type<uint>(x == 0.0f ? 0.0f : x);
+    // Fast math may elide a floating-point signed zero test.
+    const uint raw = as_type<uint>(x);
+    const uint bits = (raw & 0x7fffffffu) ? raw : 0u;
     return bits ^ ((bits >> 31) ? ~0u : 0x80000000u);
 }
 
