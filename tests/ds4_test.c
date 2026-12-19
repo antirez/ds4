@@ -4748,6 +4748,54 @@ static void test_metal_hc_rms_scale_project_f16_exact(void) {
     test_restore_env(disable_env, saved_disable);
 }
 
+static void test_metal_m5_split_attention_exact(void) {
+    enum { D = 256, H = 32, K = 2048, N = 4096 };
+    const uint32_t cases[][2] = {{2, 257}, {1, 1025}, {2, 2049}, {1, N}, {2, N}};
+    const size_t row_bytes = H * D * sizeof(float);
+    ds4_gpu_tensor *q = ds4_gpu_tensor_alloc(2 * (H + 1) * D * sizeof(float));
+    ds4_gpu_tensor *k = ds4_gpu_tensor_alloc(N * D * sizeof(float));
+    ds4_gpu_tensor *v = ds4_gpu_tensor_alloc(N * D * sizeof(float));
+    ds4_gpu_tensor *sel = ds4_gpu_tensor_alloc(2 * K * sizeof(int32_t));
+    ds4_gpu_tensor *scratch = ds4_gpu_tensor_alloc(2 * (H + 1) * 8 * 258 * sizeof(float));
+    ds4_gpu_tensor *ref = ds4_gpu_tensor_alloc(2 * (H + 1) * D * sizeof(float));
+    ds4_gpu_tensor *out = ds4_gpu_tensor_alloc(2 * row_bytes);
+    TEST_ASSERT(q && k && v && sel && scratch && ref && out);
+    if (q && k && v && sel && scratch && ref && out) {
+        float *query = ds4_gpu_tensor_contents(q);
+        float *keys = ds4_gpu_tensor_contents(k), *values = ds4_gpu_tensor_contents(v);
+        int32_t *indices = ds4_gpu_tensor_contents(sel);
+        for (uint32_t i = 0; i < N * D; i++) {
+            keys[i] = ((int)((i * 31u) % 251) - 125) / 128.f;
+            values[i] = ((int)((i * 73u) % 257) - 128) / 128.f;
+        }
+        for (uint32_t c = 0; c < sizeof(cases) / sizeof(*cases); c++) {
+            const uint32_t rows = cases[c][0], pos = cases[c][1] - rows;
+            for (uint32_t i = 0; i < rows * K; i++)
+                indices[i] = (i * 127u) % (pos + i / K + 1);
+            /* An extra query head forces the single-head kernel on the same rows. */
+            for (uint32_t i = 0; i < rows * (H + 1) * D; i++)
+                query[i] = ((int)((i * 17u) % 241) - 120) / 128.f;
+            TEST_ASSERT(ds4_gpu_m5_attn_nope_mqa_tensor(ref, scratch, q, k, v, sel,
+                                                        rows, pos, H + 1, 1, D, K));
+            TEST_ASSERT(ds4_gpu_synchronize());
+            if (rows == 2) memmove(query + H * D, query + (H + 1) * D, row_bytes);
+            TEST_ASSERT(ds4_gpu_m5_attn_nope_mqa_tensor(out, scratch, q, k, v, sel,
+                                                        rows, pos, H, 1, D, K));
+            TEST_ASSERT(ds4_gpu_synchronize());
+            const float *want = ds4_gpu_tensor_contents(ref), *got = ds4_gpu_tensor_contents(out);
+            for (uint32_t r = 0; r < rows; r++)
+                TEST_ASSERT(!memcmp(want + r * (H + 1) * D, got + r * H * D, row_bytes));
+        }
+    }
+    ds4_gpu_tensor_free(out);
+    ds4_gpu_tensor_free(ref);
+    ds4_gpu_tensor_free(scratch);
+    ds4_gpu_tensor_free(sel);
+    ds4_gpu_tensor_free(v);
+    ds4_gpu_tensor_free(k);
+    ds4_gpu_tensor_free(q);
+}
+
 static void test_metal_router_simd_finalize_exact(void) {
     typedef struct {
         const char *name;
@@ -5296,6 +5344,7 @@ static void test_metal_kernel_group(void) {
     test_metal_hc_split_weighted_sum_norm_batch_exact();
     test_metal_output_hc_weights4_exact();
     test_metal_hc_rms_scale_project_f16_exact();
+    test_metal_m5_split_attention_exact();
     test_metal_router_simd_finalize_exact();
     test_metal_router_weights_batch_exact();
 #endif

@@ -748,7 +748,8 @@ kernel void kernel_m5_attn_pair(
         constant ds4_metal_args_m5_attn &a,
         device const float *q, device const float *kv_k, device const float *kv_v,
         device const int *sel, device float *out,
-        uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+        uint3 group [[threadgroup_position_in_grid]], uint3 grid [[threadgroups_per_grid]],
+        uint tid [[thread_index_in_threadgroup]]) {
     const uint t = group.y, h = 2 * group.x;
     const uint count = a.pos0 + t + 1, lane = tid % 32, sg = tid / 32;
     const bool sparse = a.dsa_top_k && count > a.dsa_top_k;
@@ -759,8 +760,11 @@ kernel void kernel_m5_attn_pair(
         const uint p = row + 32 * i + lane;
         query[i] = float2(q[p], q[p+256]) * (1.0f / 16);
     }
-    float2 peak = -INFINITY, den = 0;
-    for (uint s = sg; s < n; s += 8) {
+    float2 peak = -FLT_MAX, den = 0;
+    /* Match the single-head walk even when a verify pair straddles 256 keys. */
+    const uint parts = n <= 256 ? 1 : grid.z;
+    const uint first = group.z < parts ? group.z * 8 + sg : n;
+    for (uint s = first; s < n; s += 8 * parts) {
         const uint j = sparse ? (uint)sel[t * a.dsa_top_k + s] : s;
         const uint base = j * 256 + lane;
         float2 prod = 0;
@@ -783,6 +787,17 @@ kernel void kernel_m5_attn_pair(
         const float2 f = exp(high[i] - m);
         total += f * weight[i];
         val += f * part[i][tid];
+    }
+    if (grid.z > 1) {
+        device float *p = out + ((t * a.n_heads + h) * grid.z + group.z) * 258;
+        device float *other = p + grid.z * 258;
+        p[tid] = val.x;
+        other[tid] = val.y;
+        if (tid == 0) {
+            p[256] = m.x;     p[257] = total.x;
+            other[256] = m.y; other[257] = total.y;
+        }
+        return;
     }
     out[row + tid] = val.x / total.x;
     out[row + 256 + tid] = val.y / total.y;
