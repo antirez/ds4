@@ -742,78 +742,69 @@ struct ds4_metal_args_m5_attn {
     uint32_t dsa_top_k; /* 0 = dense causal, >0 = sparse sel */
 };
 
-/* Adjacent query heads share K/V loads. Wide prefill has enough rows
- * to keep the GPU busy with four heads per group instead of two. */
-template<typename V>
-kernel void kernel_m5_attn_group(
+/* Both models share one key and value head. Two adjacent query heads
+ * use the same positions and softmax schedule, so load each K/V just once. */
+kernel void kernel_m5_attn_pair(
         constant ds4_metal_args_m5_attn &a,
         device const float *q, device const float *kv_k, device const float *kv_v,
         device const int *sel, device float *out,
         uint3 group [[threadgroup_position_in_grid]], uint3 grid [[threadgroups_per_grid]],
         uint tid [[thread_index_in_threadgroup]]) {
-    constexpr uint heads = sizeof(V) / sizeof(float);
-    const uint t = group.y, h = heads * group.x;
+    const uint t = group.y, h = 2 * group.x;
     const uint count = a.pos0 + t + 1, lane = tid % 32, sg = tid / 32;
     const bool sparse = a.dsa_top_k && count > a.dsa_top_k;
     const uint n = sparse ? a.dsa_top_k : count;
     const uint row = (t * a.n_heads + h) * 256;
-    V query[8], acc[8] = {};
+    float2 query[8], acc[8] = {};
     for (uint i = 0; i < 8; i++) {
         const uint p = row + 32 * i + lane;
-        for (uint j = 0; j < heads; j++) query[i][j] = q[p + 256*j] * (1.0f / 16);
+        query[i] = float2(q[p], q[p+256]) * (1.0f / 16);
     }
-    V peak = -FLT_MAX, den = 0;
+    float2 peak = -FLT_MAX, den = 0;
     /* Match the single-head walk even when a verify pair straddles 256 keys. */
-    const uint parts = heads == 4 || n <= 256 ? 1 : grid.z;
+    const uint parts = n <= 256 ? 1 : grid.z;
     const uint first = group.z < parts ? group.z * 8 + sg : n;
     for (uint s = first; s < n; s += 8 * parts) {
         const uint j = sparse ? (uint)sel[t * a.dsa_top_k + s] : s;
         const uint base = j * 256 + lane;
-        V prod = 0;
+        float2 prod = 0;
         for (uint i = 0; i < 8; i++) prod += query[i] * kv_k[base + 32*i];
-        const V score = simd_sum(prod);
-        const V next = max(peak, score);
-        const V alpha = exp(peak - next), beta = exp(score - next);
+        const float2 score = simd_sum(prod);
+        const float2 next = max(peak, score);
+        const float2 alpha = exp(peak - next), beta = exp(score - next);
         for (uint i = 0; i < 8; i++) acc[i] = acc[i] * alpha + beta * kv_v[base + 32*i];
         den = den * alpha + beta;
         peak = next;
     }
-    /* Reduce two heads at a time. Staging all four plus the softmax
-     * statistics would exceed 32 KiB of threadgroup memory. */
-    threadgroup float2 part[8][256];
-    threadgroup V high[8], weight[8];
+    threadgroup float2 part[8][256], high[8], weight[8];
     if (!lane) { high[sg] = peak; weight[sg] = den; }
-    for (uint j = 0; j < heads; j += 2) {
-        if (j) threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint i = 0; i < 8; i++) part[sg][32*i + lane] = float2(acc[i][j], acc[i][j+1]);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float2 m = float2(high[0][j], high[0][j+1]);
-        for (uint i = 1; i < 8; i++) m = max(m, float2(high[i][j], high[i][j+1]));
-        float2 total = 0, val = 0;
-        for (uint i = 0; i < 8; i++) {
-            const float2 f = exp(float2(high[i][j], high[i][j+1]) - m);
-            total += f * float2(weight[i][j], weight[i][j+1]);
-            val += f * part[i][tid];
-        }
-        if (heads == 2 && grid.z > 1) {
-            device float *p = out + ((t * a.n_heads + h) * grid.z + group.z) * 258;
-            device float *other = p + grid.z * 258;
-            p[tid] = val.x;
-            other[tid] = val.y;
-            if (tid == 0) {
-                p[256] = m.x;     p[257] = total.x;
-                other[256] = m.y; other[257] = total.y;
-            }
-            return;
-        }
-        out[row + j*256 + tid] = val.x / total.x;
-        out[row + (j+1)*256 + tid] = val.y / total.y;
+    for (uint i = 0; i < 8; i++) part[sg][32*i + lane] = acc[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float2 m = high[0];
+    for (uint i = 1; i < 8; i++) m = max(m, high[i]);
+    float2 total = 0, val = 0;
+    for (uint i = 0; i < 8; i++) {
+        const float2 f = exp(high[i] - m);
+        total += f * weight[i];
+        val += f * part[i][tid];
     }
+    if (grid.z > 1) {
+        device float *p = out + ((t * a.n_heads + h) * grid.z + group.z) * 258;
+        device float *other = p + grid.z * 258;
+        p[tid] = val.x;
+        other[tid] = val.y;
+        if (tid == 0) {
+            p[256] = m.x;     p[257] = total.x;
+            other[256] = m.y; other[257] = total.y;
+        }
+        return;
+    }
+    out[row + tid] = val.x / total.x;
+    out[row + 256 + tid] = val.y / total.y;
 }
 
-template [[host_name("kernel_m5_attn_pair")]] kernel decltype(kernel_m5_attn_group<float2>) kernel_m5_attn_group<float2>;
-template [[host_name("kernel_m5_attn_four")]] kernel decltype(kernel_m5_attn_group<float4>) kernel_m5_attn_group<float4>;
-
+/* One threadgroup per (head h, token t).
+ * Online softmax over causal (or DSA-selected) keys. */
 // Merge the unnormalized partials from independent walks over the keys.
 kernel void kernel_m5_attn_merge(
         constant uint &count, device const float *parts, device float *out,
