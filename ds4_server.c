@@ -11147,6 +11147,37 @@ static void tool_memory_put(server *s, const char *id, const char *dsml) {
 }
 #endif
 
+/* Each ID names the whole sampled block. Reuse it only if the current
+ * call list still describes that block in order, ignoring JSON spacing. */
+static bool mistral_replay_matches(const tool_calls *calls, const char *p) {
+    for (int i = 0; i < calls->len; i++) {
+        const tool_call *tc = &calls->v[i];
+        if (!json_lit(&p, "[TOOL_CALLS]")) return false;
+        json_ws(&p);
+        if (!tc->name || !json_lit(&p, tc->name)) return false;
+        json_ws(&p);
+        if (!json_lit(&p, "[ARGS]")) return false;
+        json_ws(&p);
+        const char *end = p;
+        if (*p != '{' || !json_skip_value(&end)) return false;
+        const char *args = tc->arguments && *tc->arguments ? tc->arguments : "{}";
+        json_ws(&args);
+        size_t len = (size_t)(end - p);
+        if (strncmp(args, p, len) || *skip_ascii_ws(args + len)) {
+            const char *tail = args;
+            if (!json_skip_value(&tail) || *skip_ascii_ws(tail)) return false;
+            char *cached = json_minify_raw_value(p);
+            char *current = json_minify_raw_value(args);
+            bool same = !strcmp(cached, current);
+            free(cached);
+            free(current);
+            if (!same) return false;
+        }
+        p = skip_ascii_ws(end);
+    }
+    return !*p;
+}
+
 static void tool_memory_attach_to_messages(server *s, chat_msgs *msgs,
                                            tool_replay_stats *stats) {
     if (!msgs) return;
@@ -11188,6 +11219,8 @@ static void tool_memory_attach_to_messages(server *s, chat_msgs *msgs,
             }
             if (source == TOOL_MEMORY_RAM) matched_source = TOOL_MEMORY_RAM;
         }
+        if (exact && matched && !strncmp(matched->dsml, "[TOOL_CALLS]", strlen("[TOOL_CALLS]")))
+            exact = mistral_replay_matches(calls, matched->dsml);
         if (exact && matched) {
             calls->raw_tool_text = xstrdup(matched->dsml);
             if (stats) {
@@ -19100,6 +19133,39 @@ static void test_mistral5_split_calls(void) {
     TEST_ASSERT(!strcmp(prompt, "<s>[INST]read[/INST]one\n\ntwo[TOOL_CALLS]a[ARGS]{ \"x\":1 }"
                         "[TOOL_CALLS]b[ARGS]{}</s>[TOOL_RESULTS]A[/TOOL_RESULTS]"
                         "[TOOL_RESULTS]B[/TOOL_RESULTS]"));
+    free(prompt);
+    chat_msgs_free(&msgs);
+
+    const char *reversed = "[{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"second\","
+        "\"function\":{\"name\":\"b\",\"arguments\":\"{}\"}}]},"
+        "{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"first\","
+        "\"function\":{\"name\":\"a\",\"arguments\":\"{\\\"x\\\":1}\"}}]},"
+        "{\"role\":\"tool\",\"tool_call_id\":\"first\",\"content\":\"A\"},"
+        "{\"role\":\"tool\",\"tool_call_id\":\"second\",\"content\":\"B\"}]";
+    TEST_ASSERT(parse_messages(&reversed, &msgs));
+    prepare_tool_replay(&s, &r, &msgs);
+    prompt = render_mistral5_chat(&msgs, 0, NULL, NULL, DS4_THINK_NONE, false, NULL, NULL);
+    TEST_ASSERT(!strcmp(prompt, "<s>[TOOL_CALLS]b[ARGS]{}[TOOL_CALLS]a[ARGS]{\"x\": 1}"
+                        "</s>[TOOL_RESULTS]B[/TOOL_RESULTS][TOOL_RESULTS]A[/TOOL_RESULTS]"));
+    free(prompt);
+    chat_msgs_free(&msgs);
+
+    const char *subset = "[{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"first\","
+        "\"function\":{\"name\":\"a\",\"arguments\":\"{\\\"x\\\":1}\"}}]}]";
+    TEST_ASSERT(parse_messages(&subset, &msgs));
+    prepare_tool_replay(&s, &r, &msgs);
+    prompt = render_mistral5_chat(&msgs, 0, NULL, NULL, DS4_THINK_NONE, false, NULL, NULL);
+    TEST_ASSERT(!strcmp(prompt, "<s>[TOOL_CALLS]a[ARGS]{\"x\": 1}</s>"));
+    free(prompt);
+    chat_msgs_free(&msgs);
+
+    tool_memory_put(&s, "first", "[TOOL_CALLS]a[ARGS]{\"x\":\"red blue [TOOL_CALLS]\"}");
+    const char *edit = "[{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"first\","
+        "\"function\":{\"name\":\"a\",\"arguments\":\"{\\\"x\\\":\\\"redblue [TOOL_CALLS]\\\"}\"}}]}]";
+    TEST_ASSERT(parse_messages(&edit, &msgs));
+    prepare_tool_replay(&s, &r, &msgs);
+    prompt = render_mistral5_chat(&msgs, 0, NULL, NULL, DS4_THINK_NONE, false, NULL, NULL);
+    TEST_ASSERT(!strcmp(prompt, "<s>[TOOL_CALLS]a[ARGS]{\"x\": \"redblue [TOOL_CALLS]\"}</s>"));
     free(prompt);
     chat_msgs_free(&msgs);
     tool_memory_free(&s.tool_mem);
