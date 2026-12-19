@@ -229,6 +229,9 @@ typedef struct {
     uint64_t cap;
 } ds4_session_snapshot;
 
+typedef struct ds4_rewind_point ds4_rewind_point;
+typedef struct ds4_vision_prefix ds4_vision_prefix;
+
 typedef struct {
     char *path;
     uint64_t bytes;
@@ -627,6 +630,23 @@ bool ds4_session_rewind_speculative(ds4_session *s, int pos);
  * Otherwise the checkpoint becomes invalid: sync the retained prefix before eval.
  * Callers retaining images must use sync_multimodal for that rebuild. */
 void ds4_session_rewind(ds4_session *s, int pos);
+/* Save/restore the small persistent frontier state of the live checkpoint.
+ * KV rows are append-only; rows beyond the restored position may remain as
+ * invisible garbage.  Unlike ds4_session_rewind(), a successful restore keeps
+ * checkpoint_valid true.  Only backends with a compact frontier implement
+ * this; callers must treat a save failure as "branching unavailable". */
+int ds4_session_save_rewind_point(ds4_session *s, ds4_rewind_point **out);
+int ds4_session_restore_rewind_point(ds4_session *s,
+                                     const ds4_rewind_point *point);
+void ds4_rewind_point_free(ds4_rewind_point *point);
+size_t ds4_session_checkpoint_image_count(const ds4_session *s);
+/* Snapshot of the checkpoint's image identities for branch/base matching. */
+ds4_vision_prefix *ds4_session_save_vision_prefix(const ds4_session *s);
+bool ds4_vision_prefix_matches(const ds4_vision_prefix *prefix,
+                               const ds4_vision_span *images,
+                               size_t image_count);
+size_t ds4_vision_prefix_image_count(const ds4_vision_prefix *prefix);
+void ds4_vision_prefix_free(ds4_vision_prefix *prefix);
 int ds4_session_pos(ds4_session *s);
 int ds4_session_ctx(ds4_session *s);
 int ds4_session_prefill_cap(ds4_session *s);

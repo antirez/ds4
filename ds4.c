@@ -65057,6 +65057,11 @@ static bool m5_graph_mtp_predict_ex(ds4_m5_gpu_graph *g, const ds4_model *m, con
                                     uint32_t h_row, int tok, float *logits_out, int32_t *argmax_out);
 static void m5_graph_snap_restore(ds4_m5_gpu_graph *g);
 #endif
+struct ds4_vision_prefix {
+    uint32_t pos;
+    size_t count;
+    ds4_vision_identity *images;
+};
 
 struct ds4_session {
     ds4_engine *engine;
@@ -67436,6 +67441,161 @@ static int ds41_load_payload(ds4_session *s, FILE *fp, const uint32_t *h,
     }
     ds4_tokens_free(&tokens);
     return rc;
+}
+#endif
+
+#ifdef DS4_HAS_DEEPSEEK41_GPU
+/* The V4.1 graph keeps the persistent state in append-only compressed caches
+ * plus a small raw window and a partial pair per layer.  Generation only
+ * appends (or overwrites the raw ring), so a rewind point needs the raw
+ * windows, the unfinished compression pair, the engram history and the
+ * device/host logits; compressed/index rows before the restored position are
+ * untouched. */
+struct ds4_rewind_point {
+    uint32_t pos;
+    size_t image_count;
+    ds4_vision_identity *images;
+    int32_t history[DS4_ENGRAM_NGRAM - 1];
+    ds4_gpu_tensor *window[40];
+    ds4_gpu_tensor *previous_kv[4];
+    ds4_gpu_tensor *previous_score[4];
+    float *logits;
+};
+
+void ds4_rewind_point_free(ds4_rewind_point *p) {
+    if (!p) return;
+    for (uint32_t i = 0; i < 40; i++) ds4_gpu_tensor_free(p->window[i]);
+    for (uint32_t i = 0; i < 4; i++) {
+        ds4_gpu_tensor_free(p->previous_kv[i]);
+        ds4_gpu_tensor_free(p->previous_score[i]);
+    }
+    free(p->images);
+    free(p->logits);
+    free(p);
+}
+
+int ds4_session_save_rewind_point(ds4_session *s, ds4_rewind_point **out) {
+    if (!s || !out) return 1;
+    *out = NULL;
+    ds41_gpu_graph *g = &s->ds41_graph;
+    if (!s->ds41_graph_ready || !s->checkpoint_valid || !g->valid ||
+        g->pos != (uint32_t)s->checkpoint.len || s->distributed ||
+        !ds4_gpu_synchronize())
+        return 1;
+    ds4_rewind_point *p = xcalloc(1, sizeof(*p));
+    p->pos = g->pos;
+    p->image_count = s->checkpoint_image_count;
+    if (p->image_count) {
+        p->images = xmalloc(p->image_count * sizeof(*p->images));
+        memcpy(p->images, s->checkpoint_images,
+               p->image_count * sizeof(*p->images));
+    }
+    memcpy(p->history, g->history.tail, sizeof(p->history));
+    if (s->logits) {
+        p->logits = xmalloc((size_t)DS4_N_VOCAB * sizeof(float));
+        memcpy(p->logits, s->logits, (size_t)DS4_N_VOCAB * sizeof(float));
+    }
+    ds4_gpu_copy_span spans[48];
+    uint32_t n = 0;
+    for (uint32_t il = 0; il < 40; il++) {
+        const uint64_t bytes = ds4_gpu_tensor_bytes(g->window[il]);
+        p->window[il] = ds4_gpu_tensor_alloc(bytes);
+        if (!p->window[il]) goto fail;
+        spans[n++] = (ds4_gpu_copy_span){p->window[il], 0, g->window[il], 0, bytes};
+    }
+    for (uint32_t i = 0; i < 4; i++) {
+        const uint64_t bytes = 512u * sizeof(float);
+        p->previous_kv[i] = ds4_gpu_tensor_alloc(bytes);
+        p->previous_score[i] = ds4_gpu_tensor_alloc(bytes);
+        if (!p->previous_kv[i] || !p->previous_score[i]) goto fail;
+        spans[n++] = (ds4_gpu_copy_span){p->previous_kv[i], 0,
+                                         g->previous_kv[i], 0, bytes};
+        spans[n++] = (ds4_gpu_copy_span){p->previous_score[i], 0,
+                                         g->previous_score[i], 0, bytes};
+    }
+    {
+        const bool ok = ds4_gpu_begin_commands() != 0 &&
+                        spec_frontier_copy(spans, n) &&
+                        ds4_gpu_end_commands() != 0;
+        if (!ok) goto fail;
+    }
+    *out = p;
+    return 0;
+fail:
+    ds4_rewind_point_free(p);
+    return 1;
+}
+
+int ds4_session_restore_rewind_point(ds4_session *s,
+                                     const ds4_rewind_point *p) {
+    if (!s || !p) return 1;
+    ds41_gpu_graph *g = &s->ds41_graph;
+    if (!s->ds41_graph_ready || !g->valid || p->pos == 0 ||
+        p->pos > (uint32_t)s->checkpoint.len || p->pos >= g->ctx ||
+        (p->image_count && !p->images) || !ds4_gpu_synchronize())
+        return 1;
+    ds4_gpu_copy_span spans[48];
+    uint32_t n = 0;
+    for (uint32_t il = 0; il < 40; il++) {
+        const uint64_t bytes = ds4_gpu_tensor_bytes(g->window[il]);
+        spans[n++] = (ds4_gpu_copy_span){g->window[il], 0,
+                                         p->window[il], 0, bytes};
+    }
+    for (uint32_t i = 0; i < 4; i++) {
+        const uint64_t bytes = 512u * sizeof(float);
+        spans[n++] = (ds4_gpu_copy_span){g->previous_kv[i], 0,
+                                         p->previous_kv[i], 0, bytes};
+        spans[n++] = (ds4_gpu_copy_span){g->previous_score[i], 0,
+                                         p->previous_score[i], 0, bytes};
+    }
+    if (!(ds4_gpu_begin_commands() != 0 &&
+          spec_frontier_copy(spans, n) &&
+          ds4_gpu_end_commands() != 0))
+        return 1;
+    g->pos = p->pos;
+    g->valid = true;
+    g->verify_prefix = false;
+    g->kv_stored = false;
+    g->hc_attn_deferred = false;
+    memcpy(g->history.tail, p->history, sizeof(p->history));
+    ds41_dspark_reset(g->dspark);
+    s->checkpoint.len = p->pos;
+    s->checkpoint_valid = true;
+    free(s->checkpoint_images);
+    s->checkpoint_images = NULL;
+    s->checkpoint_image_count = p->image_count;
+    if (p->image_count) {
+        s->checkpoint_images =
+            xmalloc(p->image_count * sizeof(*s->checkpoint_images));
+        memcpy(s->checkpoint_images, p->images,
+               p->image_count * sizeof(*s->checkpoint_images));
+    }
+    s->sync_image_count = 0;
+    s->sync_images = NULL;
+    s->mtp_draft_valid = false;
+    s->dspark_draft_valid = false;
+    if (p->logits && s->logits) {
+        memcpy(s->logits, p->logits, (size_t)DS4_N_VOCAB * sizeof(float));
+        if (g->logits &&
+            !ds4_gpu_tensor_write(g->logits, 0, p->logits,
+                                  (uint64_t)DS4_N_VOCAB * sizeof(float)))
+            return 1;
+    }
+    ds41_index_bf16_restore(g, p->pos);
+    return ds4_gpu_synchronize() == 0;
+}
+#else
+struct ds4_rewind_point { int unused; };
+void ds4_rewind_point_free(ds4_rewind_point *p) { (void)p; }
+int ds4_session_save_rewind_point(ds4_session *s, ds4_rewind_point **out) {
+    (void)s;
+    if (out) *out = NULL;
+    return 1;
+}
+int ds4_session_restore_rewind_point(ds4_session *s,
+                                     const ds4_rewind_point *p) {
+    (void)s; (void)p;
+    return 1;
 }
 #endif
 #ifdef DS4_HAS_QWEN4_GPU
@@ -84410,6 +84570,51 @@ bool ds4_session_rebase_vision_state(const ds4_session *s,
 
 bool ds4_session_has_vision_state(const ds4_session *s) {
     return s && (s->checkpoint_image_count != 0 || s->sync_image_count != 0);
+}
+
+size_t ds4_session_checkpoint_image_count(const ds4_session *s) {
+    return s ? s->checkpoint_image_count : 0;
+}
+
+ds4_vision_prefix *ds4_session_save_vision_prefix(const ds4_session *s) {
+    if (!s || !s->checkpoint_valid) return NULL;
+    ds4_vision_prefix *p = xcalloc(1, sizeof(*p));
+    p->pos = (uint32_t)s->checkpoint.len;
+    p->count = s->checkpoint_image_count;
+    if (p->count) {
+        p->images = xmalloc(p->count * sizeof(*p->images));
+        memcpy(p->images, s->checkpoint_images,
+               p->count * sizeof(*p->images));
+    }
+    return p;
+}
+
+bool ds4_vision_prefix_matches(const ds4_vision_prefix *prefix,
+                               const ds4_vision_span *images,
+                               size_t image_count) {
+    if (!prefix || (prefix->count && !prefix->images) ||
+        (image_count && !images)) return false;
+    if (prefix->count > image_count) return false;
+    for (size_t i = 0; i < prefix->count; i++) {
+        const ds4_vision_identity *old = &prefix->images[i];
+        const ds4_vision_span *current = &images[i];
+        if (old->token_count != current->embedding.token_count ||
+            memcmp(old->fingerprint, current->embedding.fingerprint,
+                   sizeof(old->fingerprint)) != 0) return false;
+    }
+    if (prefix->count < image_count &&
+        images[prefix->count].token_start < prefix->pos) return false;
+    return true;
+}
+
+size_t ds4_vision_prefix_image_count(const ds4_vision_prefix *prefix) {
+    return prefix ? prefix->count : 0;
+}
+
+void ds4_vision_prefix_free(ds4_vision_prefix *prefix) {
+    if (!prefix) return;
+    free(prefix->images);
+    free(prefix);
 }
 
 static bool ds4_session_vision_range_overlaps(
