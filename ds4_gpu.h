@@ -3931,6 +3931,16 @@ int ds4_gpu_m5_layernorm_tensor(
         const void *model_map, uint64_t model_size, uint64_t g_offset, uint64_t b_offset,
         uint32_t n_tokens, uint32_t dim, uint32_t dst_row_offset, float eps);
 int ds4_gpu_m5_sqrelu_tensor(ds4_gpu_tensor *x, uint32_t count, float clamp_scale);
+#ifdef __APPLE__
+typedef struct {
+    ds4_gpu_tensor *out, *hist, *snap;
+    const ds4_gpu_tensor *x;
+    uint64_t cw_offset;
+    uint32_t channels;
+} ds4_gpu_m5_conv;
+int ds4_gpu_m5_conv4_qkv_tensor(const ds4_gpu_m5_conv qkv[3],
+        const void *model_map, uint64_t model_size, uint32_t n_tokens);
+#endif
 int ds4_gpu_m5_conv1d_silu_tensor(
         ds4_gpu_tensor *out, ds4_gpu_tensor *hist, ds4_gpu_tensor *hist_snap_t0,
         const ds4_gpu_tensor *x,

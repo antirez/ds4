@@ -128,15 +128,27 @@ kernel void kernel_m5_wr_read_rms(
     device const float *Rt = R + (uint64_t)t * WR * E;
     device float *ot = out + (uint64_t)t * E;
 
-    float w[8];
-    for (uint k = 0; k < WR; k++) w[k] = m5_sigmoid(read_logits[k]);
-
     float partial = 0.0f;
-    for (uint d = tid; d < E; d += tg_sz) {
-        float acc = 0.0f;
-        for (uint k = 0; k < WR; k++) acc += w[k] * Rt[(uint64_t)k * E + d];
-        ot[d] = acc;
-        partial += acc * acc;
+    if (WR == 3u) {
+        const float a = m5_sigmoid(read_logits[0]);
+        const float b = m5_sigmoid(read_logits[1]);
+        const float c = m5_sigmoid(read_logits[2]);
+        for (uint d = tid; d < E; d += tg_sz) {
+            float acc = a * Rt[d];
+            acc += b * Rt[E + d];
+            acc += c * Rt[2u * E + d];
+            ot[d] = acc;
+            partial += acc * acc;
+        }
+    } else {
+        float w[8];
+        for (uint k = 0; k < WR; k++) w[k] = m5_sigmoid(read_logits[k]);
+        for (uint d = tid; d < E; d += tg_sz) {
+            float acc = 0.0f;
+            for (uint k = 0; k < WR; k++) acc += w[k] * Rt[(uint64_t)k * E + d];
+            ot[d] = acc;
+            partial += acc * acc;
+        }
     }
 
     threadgroup float smem[256];
@@ -151,6 +163,46 @@ kernel void kernel_m5_wr_read_rms(
     for (uint d = tid; d < E; d += tg_sz) {
         ot[d] = ot[d] * inv * norm_w[d];
     }
+}
+
+/* The three-stream read for one or two decode rows with 1024 threads. The
+ * first 256 threads add the squares in the order of kernel_m5_wr_read_rms
+ * with 256 threads, so the result is identical. Rows up to 6144 wide. */
+kernel void kernel_m5_wr_read_rms3_wide(
+        constant ds4_metal_args_m5_wr_read_rms & args,
+        device const float *R,
+        device const float *read_logits,
+        device const float *norm_w,
+        device float       *out,
+        uint t   [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]]) {
+    const uint E = args.n_embd;
+    device const float *Rt = R + (uint64_t)t * 3u * E;
+    device float *ot = out + (uint64_t)t * E;
+    const float a = m5_sigmoid(read_logits[0]);
+    const float b = m5_sigmoid(read_logits[1]);
+    const float c = m5_sigmoid(read_logits[2]);
+    threadgroup float row[6144];
+    threadgroup float smem[256];
+    for (uint d = tid; d < E; d += 1024u) {
+        float acc = a * Rt[d];
+        acc += b * Rt[E + d];
+        acc += c * Rt[2u * E + d];
+        row[d] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 256u) {
+        float partial = 0.0f;
+        for (uint d = tid; d < E; d += 256u) partial += row[d] * row[d];
+        smem[tid] = partial;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128u; stride > 0; stride >>= 1) {
+        if (tid < stride) smem[tid] += smem[tid + stride];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float inv = rsqrt(smem[0] / (float)E + args.eps);
+    for (uint d = tid; d < E; d += 1024u) ot[d] = row[d] * inv * norm_w[d];
 }
 
 /* --- 3. Wide Residual Writer (with optional fused u0 + u1 add) ---------- */
@@ -340,6 +392,46 @@ kernel void kernel_m5_conv1d_silu(
     }
 
     for (uint k = 0; k < HT; k++) hist[(uint64_t)k * C + c] = hbuf[k];
+}
+
+struct ds4_metal_args_m5_conv4_qkv {
+    uint32_t n_tokens, channels[3], save_t0;
+};
+
+static inline void m5_conv4_channel(
+        constant ds4_metal_args_m5_conv4_qkv &args, uint c, uint64_t C,
+        device const float *x, device const float *cw,
+        device float *hist, device float *out, device float *snap) {
+    device const float *w = cw + (uint64_t)c * 4;
+    float a = hist[c], b = hist[C + c], d = hist[2 * C + c];
+    for (uint t = 0; t < args.n_tokens; t++) {
+        const float v = x[t * C + c];
+        // Separate additions match the generic loop in Metal's strict math mode.
+        float y = 0.0f;
+        y += w[0] * a;
+        y += w[1] * b;
+        y += w[2] * d;
+        y += w[3] * v;
+        out[t * C + c] = m5_silu(y);
+        a = b; b = d; d = v;
+        if (t == 0 && args.save_t0) {
+            snap[c] = a; snap[C + c] = b; snap[2 * C + c] = d;
+        }
+    }
+    hist[c] = a; hist[C + c] = b; hist[2 * C + c] = d;
+}
+
+// Short rows share a dispatch without packing the three histories.
+kernel void kernel_m5_conv4_qkv(
+        constant ds4_metal_args_m5_conv4_qkv &args,
+        device const float *qx, device const float *qw, device float *qh, device float *qo, device float *qs,
+        device const float *kx, device const float *kw, device float *kh, device float *ko, device float *ks,
+        device const float *vx, device const float *vw, device float *vh, device float *vo, device float *vs,
+        uint gid [[thread_position_in_grid]]) {
+    const uint q = args.channels[0], k = args.channels[1], v = args.channels[2];
+    if (gid < q) m5_conv4_channel(args, gid, q, qx, qw, qh, qo, qs);
+    else if (gid - q < k) m5_conv4_channel(args, gid - q, k, kx, kw, kh, ko, ks);
+    else if (gid - q - k < v) m5_conv4_channel(args, gid - q - k, v, vx, vw, vh, vo, vs);
 }
 
 /* --- 6. Gated DeltaProduct: Householder Recurrence Scan ----------------- */
