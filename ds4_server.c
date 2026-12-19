@@ -3817,8 +3817,10 @@ static char *render_chat_prompt_text_for_syntax(server_model_syntax syntax,
 
 static void render_request_chat(ds4_engine *e, request *r, const chat_msgs *msgs, const char *schemas) {
     if (r->model_syntax == SERVER_MODEL_SYNTAX_MISTRAL5) {
+        const stop_list *order = r->responses_requires_live_tool_state ? &r->responses_live_call_ids :
+                                 r->anthropic_requires_live_tool_state ? &r->anthropic_live_call_ids : NULL;
         r->literals.engine = e;
-        r->prompt_text = render_mistral5_chat(msgs, 0, schemas, r->think_mode, false, NULL, &r->literals);
+        r->prompt_text = render_mistral5_chat(msgs, 0, schemas, r->think_mode, false, order, &r->literals);
     } else if (ds4_engine_is_qwen4_35b(e)) {
         bool has_images = false;
         for (int i = 0; i < msgs->len; i++) has_images |= msgs->v[i].images.len != 0;
@@ -4108,7 +4110,7 @@ static DS4_SERVER_MAYBE_UNUSED char *render_live_tool_tail(
 
 static char *render_request_live_tool_tail(server *s, request *r,
                                            const chat_msgs *msgs, int start,
-                                           const stop_list *ids) {
+                                           stop_list *ids) {
     if (r->model_syntax != SERVER_MODEL_SYNTAX_DEEPSEEK41 &&
         r->model_syntax != SERVER_MODEL_SYNTAX_MISTRAL5)
         return render_live_tool_tail_for_syntax(r->model_syntax, msgs, start,
@@ -4116,9 +4118,15 @@ static char *render_request_live_tool_tail(server *s, request *r,
     /* Output-only requests omit the assistant message which declares order.
      * Copy the remembered order under its mutex, never borrow mutable IDs. */
     stop_list order = live_tool_call_order(s, r->api, ids);
-    char *text = r->model_syntax == SERVER_MODEL_SYNTAX_MISTRAL5 ?
-        render_mistral5_chat(msgs, start, NULL, r->think_mode, true, &order, &r->tail_literals) :
-        render_deepseek41_chat_ordered(msgs, start, NULL, r->think_mode, true, &order);
+    if (r->model_syntax == SERVER_MODEL_SYNTAX_MISTRAL5) {
+        /* The full prompt supplies the image spans that the live suffix consumes in order. */
+        if (order.len) {
+            id_list_free(ids);
+            *ids = order;
+        }
+        return render_mistral5_chat(msgs, start, NULL, r->think_mode, true, ids, &r->tail_literals);
+    }
+    char *text = render_deepseek41_chat_ordered(msgs, start, NULL, r->think_mode, true, &order);
     id_list_free(&order);
     return text;
 }
@@ -23211,6 +23219,68 @@ static void test_anthropic_tool_image_output(void) {
     }
 }
 
+static void test_mistral5_live_image_order(void) {
+    server s = {0};
+    server_slot slot;
+    test_server_bind_slot(&s, &slot);
+    pthread_mutex_init(&s.tool_mu, NULL);
+    for (int anthropic = 0; anthropic < 2; anthropic++) {
+        request r;
+        request_init(&r, REQ_CHAT, 128);
+        r.api = anthropic ? API_ANTHROPIC : API_RESPONSES;
+        r.model_syntax = SERVER_MODEL_SYNTAX_MISTRAL5;
+        r.think_mode = DS4_THINK_NONE;
+        live_tool_state *live = anthropic ? &slot.anthropic_live : &slot.responses_live;
+        live->valid = true;
+        id_list_push_unique(&live->call_ids, "a");
+        id_list_push_unique(&live->call_ids, "b");
+        buf json = {0};
+        buf_puts(&json, anthropic ? "[{\"role\":\"user\",\"content\":[" : "[");
+        for (const char *id = "ba"; *id; id++) {
+            if (*id == 'a') buf_putc(&json, ',');
+            if (anthropic)
+                buf_printf(&json, "{\"type\":\"tool_result\",\"tool_use_id\":\"%c\",\"content\":["
+                           "{\"type\":\"image\",\"source\":{\"type\":\"base64\","
+                           "\"media_type\":\"image/png\",\"data\":\"%s\"}}]}", *id, test_inline_png_base64);
+            else
+                buf_printf(&json, "{\"type\":\"function_call_output\",\"call_id\":\"%c\",\"output\":["
+                           "{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,%s\"}]}",
+                           *id, test_inline_png_base64);
+        }
+        buf_puts(&json, anthropic ? "]}]" : "]");
+        const char *p = json.ptr;
+        char err[160] = {0};
+        chat_msgs msgs = {0};
+        if (anthropic) {
+            TEST_ASSERT(parse_anthropic_messages(&p, &msgs));
+            TEST_ASSERT(anthropic_validate_tool_results(&s, &msgs, &r.anthropic_requires_live_tool_state,
+                                                       err, sizeof(err)));
+            anthropic_prepare_live_continuation(&s, &r, &msgs);
+        } else {
+            TEST_ASSERT(parse_responses_input(&p, &msgs, NULL, NULL));
+            TEST_ASSERT(responses_validate_tool_outputs(&s, &msgs, r.think_mode,
+                                                       &r.responses_requires_live_tool_state,
+                                                       &r.responses_requires_live_reasoning, err, sizeof(err)));
+            responses_prepare_live_continuation(&s, &r, &msgs);
+        }
+        live_tool_state_clear_locked(live);
+        render_request_chat(NULL, &r, &msgs, NULL);
+        const char *tail = anthropic ? r.anthropic_live_suffix_text : r.responses_live_suffix_text;
+        const char *a = anthropic ? msgs.v[0].images.v[1].marker : msgs.v[1].images.v[0].marker;
+        const char *b = msgs.v[0].images.v[0].marker;
+        buf ordered = {0};
+        buf_printf(&ordered, "[TOOL_RESULTS]%s[/TOOL_RESULTS][TOOL_RESULTS]%s[/TOOL_RESULTS]", a, b);
+        TEST_ASSERT(tail && strstr(tail, ordered.ptr));
+        TEST_ASSERT(strstr(r.prompt_text, ordered.ptr));
+        buf_free(&ordered);
+        buf_free(&json);
+        free(live->call_ids.v);
+        chat_msgs_free(&msgs);
+        request_free(&r);
+    }
+    pthread_mutex_destroy(&s.tool_mu);
+}
+
 static void test_responses_tool_image_output(void) {
     const char *types[] = {"function_call_output", "custom_tool_call_output", "reasoning"};
     for (size_t i = 0; i < 3; i++) {
@@ -23477,6 +23547,7 @@ static void ds4_server_unit_tests_run(void) {
     test_deepseek41_live_result_order();
     test_visible_image_key();
     test_anthropic_tool_image_output();
+    test_mistral5_live_image_order();
     test_responses_tool_image_output();
     test_server_image_embedding_cache();
     test_batched_prefill_round_robin();
