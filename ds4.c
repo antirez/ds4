@@ -73797,10 +73797,16 @@ static void mistral5_ref_moe(const ds4_model *m, const ds4_layer_weights *l,
     const float *biases = qwen4_ref_f32(m, l->ffn_exp_probs_b);
 
     uint32_t top_idx[DS4_MAX_EXPERT_USED];
-    float top_sc[DS4_MAX_EXPERT_USED];
-    for (uint32_t k = 0; k < K; k++) { top_idx[k] = UINT32_MAX; top_sc[k] = -FLT_MAX; }
+    uint32_t top_sc[DS4_MAX_EXPERT_USED] = {0};
+    for (uint32_t k = 0; k < K; k++) top_idx[k] = UINT32_MAX;
     for (uint32_t e = 0; e < NE; e++) {
-        const float sc = (g_ds4_m5.router_bias_logit ? logits[e] : m5_sigmoidf(logits[e])) + biases[e];
+        const float score = (g_ds4_m5.router_bias_logit ? logits[e] : m5_sigmoidf(logits[e])) + biases[e];
+        /* Match Metal: even a score that overflows to -inf must outrank an empty slot. */
+        uint32_t bits;
+        memcpy(&bits, &score, sizeof(bits));
+        const uint32_t mag = bits & 0x7fffffffu;
+        const uint32_t sc = mag > 0x7f800000u ? 1u :
+            (bits >> 31 ? 0x80000000u - mag : 0x80000000u + mag);
         uint32_t ins = K;
         while (ins > 0 && (sc > top_sc[ins - 1u] ||
                (sc == top_sc[ins - 1u] && e < top_idx[ins - 1u]))) {
