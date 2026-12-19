@@ -594,9 +594,9 @@ struct ds4_metal_args_m5_dsa_select {
     uint32_t top_k;
 };
 
-/* Multiply 32 keys by 32 query heads. A tile spans eight queries
- * on Nano and four on Flash. Slide the final tile inward so every matrix
- * load stays in bounds, and store only this tile's own causal scores. */
+/* Share 32 keys across Q query heads. Slide the final tile inward so every
+ * matrix load stays in bounds, and store only this tile's causal scores. */
+template<uint Q>
 kernel void kernel_m5_dsa_scores_mm(
         constant ds4_metal_args_m5_dsa_select &a,
         device const float *qi, device const float *wi,
@@ -605,24 +605,24 @@ kernel void kernel_m5_dsa_scores_mm(
         ushort tid [[thread_index_in_threadgroup]],
         ushort sg [[simdgroup_index_in_threadgroup]]) {
     const uint stride = a.pos0 + a.n_tokens;
-    const uint nq = 32u / a.idx_heads;
+    const uint nq = Q / a.idx_heads;
     const uint t0 = min(group.y * nq, a.n_tokens - nq);
     const uint j0 = min(group.x * 32u, stride - 32u);
     if (group.x * 32u >= a.pos0 + t0 + nq || a.pos0 + t0 + nq <= a.top_k) return;
 
-    simdgroup_float8x8 acc[4];
-    for (uint i = 0; i < 4; i++) acc[i] = make_filled_simdgroup_matrix<float, 8, 8>(0);
+    simdgroup_float8x8 acc[Q / 8];
+    for (uint i = 0; i < Q / 8; i++) acc[i] = make_filled_simdgroup_matrix<float, 8, 8>(0);
     for (uint k = 0; k < 128; k += 8) {
         simdgroup_float8x8 key;
         simdgroup_load(key, keys + (j0 + sg * 8) * 128 + k, 128, 0, true);
-        for (uint i = 0; i < 4; i++) {
+        for (uint i = 0; i < Q / 8; i++) {
             simdgroup_float8x8 q;
             simdgroup_load(q, qi + (t0 * a.idx_heads + i * 8) * 128 + k, 128, 0, false);
             simdgroup_multiply_accumulate(acc[i], q, key, acc[i]);
         }
     }
-    threadgroup float partial[32 * 32];
-    for (uint i = 0; i < 4; i++)
+    threadgroup float partial[Q * 32];
+    for (uint i = 0; i < Q / 8; i++)
         simdgroup_store(acc[i], partial + i * 256 + sg * 8, 32, 0, false);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint j = j0 + tid % 32;
@@ -636,6 +636,9 @@ kernel void kernel_m5_dsa_scores_mm(
         scores[t * stride + j] = score * rsqrt((float)(a.idx_heads * 128));
     }
 }
+
+template [[host_name("kernel_m5_dsa_scores_mm")]] kernel decltype(kernel_m5_dsa_scores_mm<32>) kernel_m5_dsa_scores_mm<32>;
+template [[host_name("kernel_m5_dsa_scores_mm128")]] kernel decltype(kernel_m5_dsa_scores_mm<128>) kernel_m5_dsa_scores_mm<128>;
 
 /* One SIMD group scores one key. Selection sees only the causal prefix. */
 kernel void kernel_m5_dsa_scores(
@@ -708,6 +711,7 @@ static inline uint m5_score_key(float x) {
     return bits ^ ((bits >> 31) ? ~0u : 0x80000000u);
 }
 
+template<uint Threads>
 kernel void kernel_m5_dsa_select(
         constant ds4_metal_args_m5_dsa_select & args,
         device const float *scores, device int32_t *sel,
@@ -723,10 +727,10 @@ kernel void kernel_m5_dsa_select(
     threadgroup uint threshold, need;
     if (tid == 0) { threshold = 0; need = k; }
     for (int shift = 24; shift >= 0; shift -= 8) {
-        atomic_store_explicit(&bins[tid], 0u, memory_order_relaxed);
+        if (tid < 256) atomic_store_explicit(&bins[tid], 0u, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint mask = shift == 24 ? 0u : (~0u << (shift + 8));
-        for (uint j = tid; j < n; j += 256) {
+        for (uint j = tid; j < n; j += Threads) {
             uint key = m5_score_key(row[j]);
             if ((key & mask) == threshold)
                 atomic_fetch_add_explicit(&bins[(key >> shift) & 255], 1u, memory_order_relaxed);
@@ -750,10 +754,10 @@ kernel void kernel_m5_dsa_select(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     // Reserve the last 'need' slots for ties. Each SIMD group computes
-    // local ranks. The eight group counts make the ranks global.
-    threadgroup uint2 counts[8];
+    // local ranks. Prefix sums of the group counts make the ranks global.
+    threadgroup uint2 counts[Threads / 32];
     uint2 base = uint2(0, k - need);
-    for (uint start = 0; start < n; start += 256) {
+    for (uint start = 0; start < n; start += Threads) {
         const uint j = start + tid;
         const uint key = j < n ? m5_score_key(row[j]) : 0;
         const uint2 take = uint2(key > threshold, key == threshold && j < n);
@@ -762,15 +766,24 @@ kernel void kernel_m5_dsa_select(
         if (lane == 0) counts[sg] = count;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         uint2 pos = base + rank;
-        for (uint i = 0; i < 8; i++) {
-            if (i < sg) pos += counts[i];
-            base += counts[i];
+        if (Threads == 1024) {
+            const uint2 c = counts[lane];
+            pos += simd_shuffle(simd_prefix_exclusive_sum(c), sg);
+            base += simd_sum(c);
+        } else {
+            for (uint i = 0; i < Threads / 32; i++) {
+                if (i < sg) pos += counts[i];
+                base += counts[i];
+            }
         }
         if (take.x) dst[pos.x] = (int)j;
         if (take.y && pos.y < k) dst[pos.y] = (int)j;
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
+
+template [[host_name("kernel_m5_dsa_select")]] kernel decltype(kernel_m5_dsa_select<256>) kernel_m5_dsa_select<256>;
+template [[host_name("kernel_m5_dsa_select1024")]] kernel decltype(kernel_m5_dsa_select<1024>) kernel_m5_dsa_select<1024>;
 
 /* The same selection for one or two decode rows across many threadgroups.
  * Each group owns a contiguous range of positions. Four histogram passes find

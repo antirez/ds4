@@ -55026,7 +55026,9 @@ enum {
     M5_K_KV_STORE,
     M5_K_DSA_SCORES,
     M5_K_DSA_SCORES_MM,
+    M5_K_DSA_SCORES_MM128,
     M5_K_DSA_SELECT,
+    M5_K_DSA_SELECT1024,
     M5_K_DSA_SCORES_ROWS4,
     M5_K_DSA_SCORES_ROWS8,
     M5_K_DSA_HIST,
@@ -55063,7 +55065,9 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_kv_store",
     "kernel_m5_dsa_scores",
     "kernel_m5_dsa_scores_mm",
+    "kernel_m5_dsa_scores_mm128",
     "kernel_m5_dsa_select",
+    "kernel_m5_dsa_select1024",
     "kernel_m5_dsa_scores_rows4",
     "kernel_m5_dsa_scores_rows8",
     "kernel_m5_dsa_hist",
@@ -55374,8 +55378,11 @@ int ds4_gpu_m5_dsa_select_tensor(
     const uint32_t width = pos0 + n_tokens;
     if (width <= top_k) return 1; /* dense causal attention ignores sel */
     if (width >= 32 && n_tokens >= 8 && idx_head_dim == 128 && (idx_heads == 4 || idx_heads == 8)) {
-        const uint32_t nq = 32 / idx_heads;
-        if (!m5_dispatch(M5_K_DSA_SCORES_MM, &args, sizeof(args), b, 4,
+        /* A partial wide tile repeats up to 31 queries. Keep the short tile for tails. */
+        const uint32_t wide_nq = 128u / idx_heads;
+        const bool wide = width >= 16384 && n_tokens >= 128 && n_tokens % wide_nq == 0;
+        const uint32_t nq = wide ? wide_nq : 32u / idx_heads;
+        if (!m5_dispatch(wide ? M5_K_DSA_SCORES_MM128 : M5_K_DSA_SCORES_MM, &args, sizeof(args), b, 4,
                          MTLSizeMake((width + 31) / 32, (n_tokens + nq - 1) / nq, 1),
                          MTLSizeMake(128, 1, 1))) return 0;
     } else if (idx_head_dim == 128 && (idx_heads == 4 || idx_heads == 8)) {
@@ -55386,8 +55393,16 @@ int ds4_gpu_m5_dsa_select_tensor(
                      MTLSizeMake((width + 7u) / 8u, n_tokens, 1), MTLSizeMake(256, 1, 1))) return 0;
     if (n_tokens > M5_DSA_SPLIT_ROWS || width < M5_DSA_SPLIT_MIN_KEYS) {
         m5_order_after_previous();
-        return m5_dispatch(M5_K_DSA_SELECT, &args, sizeof(args), b + 3, 2,
-                           MTLSizeMake(n_tokens, 1, 1), MTLSizeMake(256, 1, 1));
+        bool wide = false;
+        if (width >= 131072) {
+            @autoreleasepool {
+                id<MTLComputePipelineState> __strong *p = &g_m5_pipelines[M5_K_DSA_SELECT1024];
+                if (!*p) *p = ds4_gpu_get_pipeline(m5_kernel_names[M5_K_DSA_SELECT1024]);
+                wide = *p && (*p).maxTotalThreadsPerThreadgroup >= 1024u;
+            }
+        }
+        return m5_dispatch(wide ? M5_K_DSA_SELECT1024 : M5_K_DSA_SELECT, &args, sizeof(args), b + 3, 2,
+                           MTLSizeMake(n_tokens, 1, 1), MTLSizeMake(wide ? 1024 : 256, 1, 1));
     }
 
     /* One threadgroup per row leaves most of the GPU idle during decode.
