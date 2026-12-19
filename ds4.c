@@ -74343,7 +74343,7 @@ static int mistral5_vision_encode_image(
     free(rope_sin); free(rope_cos);
     if (p2) {
         free(h);
-        goto done;
+        goto projection_ready;
     }
 
     /* 6. Optional pre_mm_projector_norm */
@@ -74392,6 +74392,8 @@ static int mistral5_vision_encode_image(
     p2 = xmalloc((size_t)Nm * E * sizeof(float));
     m5_vis_mm_mt(vm, vw->proj2_w, p0, p2, Nm);
     free(p0);
+
+projection_ready:
     if (vw->proj2_b) {
         const float *b2 = qwen4_ref_f32(vm, vw->proj2_b);
         for (uint32_t i = 0; i < Nm; i++) {
@@ -74400,7 +74402,6 @@ static int mistral5_vision_encode_image(
         }
     }
 
-done:
     *out_emb    = p2;
     *out_tokens = Nm;
     *out_gw     = Wm;
