@@ -11737,7 +11737,9 @@ static slot_reuse slot_probe_reuse_locked(server *s, server_slot *slot,
             if (ok) {
                 pr.kind = REUSE_RESPONSES_VISIBLE;
                 pr.reuse_tokens = live_pos;
-                pr.suffix_off = slot->responses_live.visible_len;
+                pr.suffix_off = ds4_kvstore_visible_suffix_offset(
+                    ptext, slot->responses_live.visible_len,
+                    req->model_syntax == SERVER_MODEL_SYNTAX_MISTRAL5);
                 free(vkey);
                 return pr;
             }
@@ -11803,7 +11805,9 @@ static slot_reuse slot_probe_reuse_locked(server *s, server_slot *slot,
             if (ok) {
                 pr.kind = REUSE_THINKING_VISIBLE;
                 pr.reuse_tokens = live_pos;
-                pr.suffix_off = slot->thinking_live.visible_len;
+                pr.suffix_off = ds4_kvstore_visible_suffix_offset(
+                    ptext, slot->thinking_live.visible_len,
+                    req->model_syntax == SERVER_MODEL_SYNTAX_MISTRAL5);
                 free(vkey);
                 return pr;
             }
@@ -18598,6 +18602,35 @@ static void test_mistral5_tool_round_trip(void) {
     free(content); free(reason);
 }
 
+static void test_mistral5_visible_eos(void) {
+    server s = {0};
+    pthread_mutex_init(&s.tool_mu, NULL);
+    int tokens[] = {1, 3, 145, 4, 129};
+    server_slot slot = {.session = ds4_session_new_test_checkpoint(tokens, 5)};
+    const char *key = "<s>[INST]Q[/INST]A</s>";
+    char replay[] = "<s>[INST]Q[/INST]A</s>[INST]Z[/INST]";
+    char extended[] = "<s>[INST]Q[/INST]AB</s>[INST]Z[/INST]";
+    request r = {.kind = REQ_CHAT, .model_syntax = SERVER_MODEL_SYNTAX_MISTRAL5};
+    ds4_tokens_push(&r.prompt, 999);  /* Force a token-prefix miss. */
+    for (int i = 0; i < 2; i++) {
+        r.api = i ? API_OPENAI : API_RESPONSES;
+        if (i) thinking_live_remember(&s, &slot, key, &r);
+        else responses_live_remember(&s, &slot, key, NULL, &r);
+        r.prompt_text = replay;
+        slot_reuse hit = slot_probe_reuse_locked(&s, &slot, &r);
+        TEST_ASSERT(hit.kind == (i ? REUSE_THINKING_VISIBLE : REUSE_RESPONSES_VISIBLE));
+        TEST_ASSERT(!strcmp(r.prompt_text + hit.suffix_off, "</s>[INST]Z[/INST]"));
+        /* The lookup must still match the whole answer, including its close. */
+        r.prompt_text = extended;
+        TEST_ASSERT(slot_probe_reuse_locked(&s, &slot, &r).kind == REUSE_NONE);
+    }
+    ds4_tokens_free(&r.prompt);
+    live_tool_state_free(&slot.responses_live);
+    visible_live_free(&slot.thinking_live);
+    ds4_session_free_test_checkpoint(slot.session);
+    pthread_mutex_destroy(&s.tool_mu);
+}
+
 static void test_render_qwen_chat_prompt_text(void) {
     chat_msgs msgs = {0};
     chat_msg sys = {0};
@@ -23220,6 +23253,7 @@ static void ds4_server_unit_tests_run(void) {
     test_render_chat_prompt_text_renders_tools_before_system();
     test_render_glm_chat_prompt_text();
     test_mistral5_tool_round_trip();
+    test_mistral5_visible_eos();
     test_render_qwen_chat_prompt_text();
     test_render_qwen_tool_round_trip();
     test_qwen_tool_visible_checkpoint_boundary();
