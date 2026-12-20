@@ -7072,9 +7072,10 @@ static bool parse_mistral5_generated_message_ex(const char *text, const mistral_
     }
     *content_out = xstrndup(p, (size_t)(start - p));
     p = start;
+    size_t next = 0;
     while (*p) {
         tool_call tc = {0};
-        if (!json_mistral_call(&p, &tc.name, &tc.arguments, text, &m->calls, calls->len)) {
+        if (!json_mistral_call(&p, &tc.name, &tc.arguments, text, &m->calls, &next)) {
             tool_calls_free(calls);
             return false;
         }
@@ -19181,7 +19182,7 @@ static void test_mistral5_split_calls(void) {
 }
 
 static void test_mistral5_tool_round_trip(void) {
-    const char *calls = "[TOOL_CALLS]read[ARGS]{\"path\":\"[TOOL_CALLS]\"}"
+    const char *calls = "[TOOL_CALLS]read[ARGS]{\"path\":\"[TOOL_CALLS]\",\"data\":[\"</tool_call>\",\"[ARGS]\"]}"
                         "[TOOL_CALLS]list[ARGS]{}";
     char *content = NULL, *reason = NULL;
     tool_calls parsed = {0};
@@ -19192,11 +19193,12 @@ static void test_mistral5_tool_round_trip(void) {
     mistral_note_control(&r.mistral, "[/THINK]", strlen("plan"), true);
     mistral_note_control(&r.mistral, "[TOOL_CALLS]", strlen("plan[/THINK]ok"), false);
     mistral_note_control(&r.mistral, "[ARGS]", strstr(raw.ptr, "[ARGS]") - raw.ptr, false);
+    mistral_note_control(&r.mistral, "[ARGS]", strstr(raw.ptr, "[ARGS]\"") - raw.ptr, false);
     mistral_note_control(&r.mistral, "[TOOL_CALLS]", strstr(raw.ptr, "[TOOL_CALLS]list") - raw.ptr, false);
     mistral_note_control(&r.mistral, "[ARGS]", strstr(raw.ptr, "[ARGS]{}") - raw.ptr, false);
     TEST_ASSERT(parse_mistral5_generated_message_ex(raw.ptr, &r.mistral, true, &content, &reason, &parsed));
     TEST_ASSERT(!strcmp(content, "ok") && !strcmp(reason, "plan") && parsed.len == 2);
-    TEST_ASSERT(!strcmp(parsed.v[0].arguments, "{\"path\":\"[TOOL_CALLS]\"}"));
+    TEST_ASSERT(!strcmp(parsed.v[0].arguments, "{\"path\":\"[TOOL_CALLS]\",\"data\":[\"</tool_call>\",\"[ARGS]\"]}"));
     TEST_ASSERT(!strcmp(parsed.v[1].name, "list"));
     char *suffix = build_tool_checkpoint_suffix(&r, content, reason, &parsed);
     buf_puts(&raw, "</s>");

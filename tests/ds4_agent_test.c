@@ -691,6 +691,7 @@ static void test_mistral_preview(void) {
         /* Grow the backing buffer repeatedly inside a single argument. */
         const char *line = "\\n// one more line of source code";
         for (int i = 0; i < 750; i++) agent_stream_text(&sr, line, strlen(line), false);
+        agent_stream_token(&sr, "[ARGS]", strlen("[ARGS]"), true);
         agent_stream_token(&sr, tail, strlen(tail), false);
         test_mistral_header(&sr, " write ");
         agent_stream_token(&sr, second, strlen(second), false);
@@ -717,7 +718,7 @@ static void test_mistral_preview(void) {
                 const char *content = agent_tool_arg_value(&p.calls.v[0], "content");
                 AGENT_TEST_ASSERT(content && strlen(content) > 22000);
                 AGENT_TEST_ASSERT(content && strstr(content, "🐋 \x1b[2J\n"));
-                AGENT_TEST_ASSERT(content && strstr(content, "[TOOL_CALLS] [/THINK]\n"));
+                AGENT_TEST_ASSERT(content && strstr(content, "[ARGS] [TOOL_CALLS] [/THINK]\n"));
             }
         }
         free(w.out);

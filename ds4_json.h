@@ -271,12 +271,15 @@ static bool json_mistral_header(const char **p, const char **name, size_t *len,
 }
 
 static bool json_mistral_call(const char **p, char **name, char **args,
-                              const char *base, const mistral_offsets *controls, size_t call) {
+                              const char *base, const mistral_offsets *controls, size_t *next) {
     const char *start;
     size_t n;
-    if (2 * call + 1 >= controls->len ||
-        !json_mistral_header(p, &start, &n, base, controls->v + 2 * call) ||
+    if (*next + 1 >= controls->len ||
+        !json_mistral_header(p, &start, &n, base, controls->v + *next) ||
         !json_raw_value(p, args)) return false;
+    /* A quoted control inside this JSON value cannot start the next call. */
+    *next += 2;
+    while (*next < controls->len && controls->v[*next] < (size_t)(*p - base)) (*next)++;
     *name = xmalloc(n + 1);
     memcpy(*name, start, n);
     (*name)[n] = 0;

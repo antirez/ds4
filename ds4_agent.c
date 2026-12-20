@@ -2450,10 +2450,11 @@ static bool agent_mistral_args(agent_tool_call *call, const char *s) {
 
 static void agent_mistral_finish(agent_dsml_parser *p) {
     const char *s = p->raw;
+    size_t next = 0;
     while (*s) {
         char *args = NULL;
         if (!json_mistral_call(&s, &p->current.name, &args, p->raw,
-                               &p->controls, p->calls.len) ||
+                               &p->controls, &next) ||
             !agent_mistral_args(&p->current, args)) {
             free(args);
             agent_tool_calls_free(&p->calls);
@@ -4328,7 +4329,7 @@ static void agent_mistral_preview(agent_stream_renderer *sr, char c) {
         const char *name;
         size_t len;
         size_t n = p->controls.len;
-        if (n < 2 || n % 2 || !json_mistral_header(&s, &name, &len, p->raw, p->controls.v + n - 2) ||
+        if (n < 2 || !json_mistral_header(&s, &name, &len, p->raw, p->controls.v + n - 2) ||
             len >= sizeof(v->tool_name)) goto stop;
         for (size_t i = 0; i < len; i++) if (iscntrl((unsigned char)name[i])) goto stop;
         char tool[sizeof(v->tool_name)];
