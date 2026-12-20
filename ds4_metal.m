@@ -55032,6 +55032,8 @@ enum {
     M5_K_DSA_SELECT1024,
     M5_K_DSA_SCORES_ROWS4,
     M5_K_DSA_SCORES_ROWS8,
+    M5_K_DSA_SCORES_NANO,
+    M5_K_DSA_SCORES_FLASH,
     M5_K_DSA_HIST,
     M5_K_DSA_PICK,
     M5_K_DSA_COUNT,
@@ -55072,6 +55074,8 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_dsa_select1024",
     "kernel_m5_dsa_scores_rows4",
     "kernel_m5_dsa_scores_rows8",
+    "kernel_m5_dsa_scores_nano",
+    "kernel_m5_dsa_scores_flash",
     "kernel_m5_dsa_hist",
     "kernel_m5_dsa_pick",
     "kernel_m5_dsa_count",
@@ -55379,7 +55383,14 @@ int ds4_gpu_m5_dsa_select_tensor(
     }
     const uint32_t width = pos0 + n_tokens;
     if (width <= top_k) return 1; /* dense causal attention ignores sel */
-    if (width >= 32 && n_tokens >= 8 && idx_head_dim == 128 && (idx_heads == 4 || idx_heads == 8)) {
+    /* Sharing each key across two rows costs more than it saves at eight heads on M5 Max. */
+    const bool share_keys = n_tokens == 2 && width >= 262144 && pos0 >= top_k &&
+        idx_head_dim == 128 && (idx_heads == 4 || idx_heads == 8) &&
+        (ds4_gpu_device_name_contains("M5 Ultra") || (idx_heads == 4 && ds4_gpu_device_name_contains("M5 Max")));
+    if (share_keys) {
+        if (!m5_dispatch(idx_heads == 8 ? M5_K_DSA_SCORES_FLASH : M5_K_DSA_SCORES_NANO, &args, sizeof(args), b, 4,
+                         MTLSizeMake((width + 7u) / 8u, 1, 1), MTLSizeMake(256, 1, 1))) return 0;
+    } else if (width >= 32 && n_tokens >= 8 && idx_head_dim == 128 && (idx_heads == 4 || idx_heads == 8)) {
         /* At 1M keys the score buffer fits only 32 rows. Size the grid by
          * score count, but avoid repeating queries in a partial wide tile. */
         const uint32_t wide_nq = 128u / idx_heads;

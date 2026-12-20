@@ -705,6 +705,37 @@ kernel void kernel_m5_dsa_scores_rows(
 template [[host_name("kernel_m5_dsa_scores_rows4")]] kernel decltype(kernel_m5_dsa_scores_rows<4>) kernel_m5_dsa_scores_rows<4>;
 template [[host_name("kernel_m5_dsa_scores_rows8")]] kernel decltype(kernel_m5_dsa_scores_rows<8>) kernel_m5_dsa_scores_rows<8>;
 
+/* Giorgio Oppo's two-row scorer from #1465. Keep the same dot and head order. */
+template<uint H>
+kernel void kernel_m5_dsa_scores_decode(
+        constant ds4_metal_args_m5_dsa_select &a,
+        device const float *qi, device const float *wi,
+        device const float *keys, device float *scores,
+        uint group [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint j = group * 8u + sg;
+    const uint width = a.pos0 + a.n_tokens;
+    if (j >= width) return;
+    float key[4];
+    FOR_UNROLL (uint i = 0; i < 4; i++) key[i] = keys[(uint64_t)j * 128 + i * 32 + lane];
+    for (uint t = 0; t < a.n_tokens; t++) {
+        if (j > a.pos0 + t) continue;
+        float score = 0.0f;
+        FOR_UNROLL (uint h = 0; h < H; h++) {
+            const uint qh = t * H + h;
+            float dot = 0.0f;
+            FOR_UNROLL (uint i = 0; i < 4; i++) dot += qi[qh * 128 + i * 32 + lane] * key[i];
+            score += wi[qh] * max(0.0f, simd_sum(dot));
+        }
+        if (!lane) scores[(uint64_t)t * width + j] = score * rsqrt((float)(a.idx_heads * a.idx_head_dim));
+    }
+}
+
+typedef decltype(kernel_m5_dsa_scores_decode<4>) m5_dsa_decode_fn;
+template [[host_name("kernel_m5_dsa_scores_nano")]] kernel m5_dsa_decode_fn kernel_m5_dsa_scores_decode<4>;
+template [[host_name("kernel_m5_dsa_scores_flash")]] kernel m5_dsa_decode_fn kernel_m5_dsa_scores_decode<8>;
+
 /* Fast math can drop a floating-point zero check. Both signs must tie. */
 static inline uint m5_score_key(float x) {
     const uint raw = as_type<uint>(x);
