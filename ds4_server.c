@@ -588,8 +588,7 @@ static void stop_list_clear(stop_list *stops);
 static bool id_list_contains(const stop_list *ids, const char *id);
 static void id_list_push_unique(stop_list *ids, const char *id);
 static void id_list_free(stop_list *ids);
-static bool responses_live_has_call_id(server *s, const char *id);
-static bool anthropic_live_has_call_id(server *s, const char *id);
+static bool live_tool_has_call_id(server *s, api_style api, const char *id);
 static stop_list live_tool_call_order(server *s, api_style api, const stop_list *ids);
 
 typedef struct {
@@ -4015,7 +4014,7 @@ static bool responses_validate_tool_outputs(server *s, const chat_msgs *msgs,
         chat_msg_collect_tool_call_ids(m, &ids);
         for (int j = 0; j < ids.len; j++) {
             const char *id = ids.v[j];
-            const bool live_known = responses_live_has_call_id(s, id);
+            const bool live_known = live_tool_has_call_id(s, API_RESPONSES, id);
             void *found = id && id[0]
                 ? raxFind(by_call_id, (unsigned char *)id, strlen(id)) : raxNotFound;
             const chat_msg *prior = found == raxNotFound ? NULL : (const chat_msg *)found;
@@ -4121,7 +4120,7 @@ static bool anthropic_validate_tool_results(server *s, const chat_msgs *msgs,
         chat_msg_collect_tool_call_ids(m, &ids);
         for (int j = 0; j < ids.len; j++) {
             const char *id = ids.v[j];
-            const bool live_known = anthropic_live_has_call_id(s, id);
+            const bool live_known = live_tool_has_call_id(s, API_ANTHROPIC, id);
             void *found = id && id[0]
                 ? raxFind(by_call_id, (unsigned char *)id, strlen(id)) : raxNotFound;
             const chat_msg *prior = found == raxNotFound ? NULL : (const chat_msg *)found;
@@ -10716,45 +10715,47 @@ static void request_live_state_clear(server *s, server_slot *slot) {
     }
 }
 
-static bool responses_live_has_call_id(server *s, const char *id) {
+static const live_tool_state *slot_tool_binding(const server_slot *slot, api_style api, bool base) {
+    if (api == API_RESPONSES) return base ? &slot->base_responses_live : &slot->responses_live;
+    if (api == API_ANTHROPIC) return base ? &slot->base_anthropic_live : &slot->anthropic_live;
+    return NULL;
+}
+
+static bool live_tool_has_call_id(server *s, api_style api, const char *id) {
     if (!s || !id || !id[0]) return false;
     pthread_mutex_lock(&s->tool_mu);
     bool found = false;
     for (int i = 0; i < s->slot_count && !found; i++) {
-        found = s->slots[i].responses_live.valid &&
-                id_list_contains(&s->slots[i].responses_live.call_ids, id);
+        const server_slot *slot = &s->slots[i];
+        for (int base = 0; base <= slot->base_valid && !found; base++) {
+            const live_tool_state *st = slot_tool_binding(slot, api, base);
+            found = st && st->valid && id_list_contains(&st->call_ids, id);
+        }
     }
     pthread_mutex_unlock(&s->tool_mu);
     return found;
 }
 
-static bool anthropic_live_has_call_id(server *s, const char *id) {
-    if (!s || !id || !id[0]) return false;
-    pthread_mutex_lock(&s->tool_mu);
-    bool found = false;
-    for (int i = 0; i < s->slot_count && !found; i++) {
-        found = s->slots[i].anthropic_live.valid &&
-                id_list_contains(&s->slots[i].anthropic_live.call_ids, id);
-    }
-    pthread_mutex_unlock(&s->tool_mu);
-    return found;
+static bool live_tool_ids_match(const live_tool_state *live, const stop_list *ids) {
+    if (!live || !live->valid || live->call_ids.len != ids->len) return false;
+    for (int i = 0; i < ids->len; i++)
+        if (!id_list_contains(&live->call_ids, ids->v[i])) return false;
+    return true;
 }
 
 static stop_list live_tool_call_order(server *s, api_style api, const stop_list *ids) {
     stop_list order = {0};
-    if (!s || !ids || !ids->len || (api != API_RESPONSES && api != API_ANTHROPIC)) return order;
+    if (!s || !ids || !ids->len) return order;
     pthread_mutex_lock(&s->tool_mu);
-    for (int i = 0; i < s->slot_count; i++) {
-        const live_tool_state *live = api == API_RESPONSES ?
-            &s->slots[i].responses_live : &s->slots[i].anthropic_live;
-        if (!live->valid || live->call_ids.len != ids->len) continue;
-        bool match = true;
-        for (int j = 0; j < ids->len && match; j++)
-            match = id_list_contains(&live->call_ids, ids->v[j]);
-        if (!match) continue;
-        for (int j = 0; j < live->call_ids.len; j++)
-            id_list_push_unique(&order, live->call_ids.v[j]);
-        break;
+    for (int i = 0; i < s->slot_count && !order.len; i++) {
+        const server_slot *slot = &s->slots[i];
+        for (int base = 0; base <= slot->base_valid; base++) {
+            const live_tool_state *live = slot_tool_binding(slot, api, base);
+            if (!live_tool_ids_match(live, ids)) continue;
+            for (int j = 0; j < live->call_ids.len; j++)
+                id_list_push_unique(&order, live->call_ids.v[j]);
+            break;
+        }
     }
     pthread_mutex_unlock(&s->tool_mu);
     return order;
@@ -10763,12 +10764,7 @@ static stop_list live_tool_call_order(server *s, api_style api, const stop_list 
 static bool live_tool_state_matches_request_locked(const live_tool_state *live,
                                                    const stop_list *ids,
                                                    int live_tokens) {
-    bool ok = live && live->valid && live->live_tokens == live_tokens &&
-              live->call_ids.len == ids->len;
-    for (int i = 0; ok && i < ids->len; i++) {
-        ok = id_list_contains(&live->call_ids, ids->v[i]);
-    }
-    return ok;
+    return live && live->live_tokens == live_tokens && live_tool_ids_match(live, ids);
 }
 
 static bool responses_live_matches_request_locked(server_slot *slot,
@@ -21306,6 +21302,47 @@ static void test_responses_live_tail_renders_tool_outputs_only(void) {
     request_free(&r);
 }
 
+static void test_parent_tool_results(void) {
+    server s = {0};
+    server_slot slot;
+    test_server_bind_slot(&s, &slot);
+    pthread_mutex_init(&s.tool_mu, NULL);
+    slot.base_valid = true;
+    id_list_push_unique(&slot.base_responses_live.call_ids, "first");
+    id_list_push_unique(&slot.base_responses_live.call_ids, "second");
+    slot.base_responses_live.valid = true;
+    chat_msgs msgs = {0};
+    chat_msgs_push(&msgs, (chat_msg){.role = xstrdup("tool"), .tool_call_id = xstrdup("second"), .content = xstrdup("value-B")});
+    chat_msgs_push(&msgs, (chat_msg){.role = xstrdup("tool"), .tool_call_id = xstrdup("first"), .content = xstrdup("value-A")});
+    char err[160] = {0};
+    bool required = false;
+    TEST_ASSERT(responses_validate_tool_outputs(&s, &msgs, DS4_THINK_NONE, &required, NULL, err, sizeof(err)));
+    TEST_ASSERT(required);
+    request r = {.api = API_RESPONSES, .model_syntax = SERVER_MODEL_SYNTAX_DEEPSEEK41};
+    responses_prepare_live_continuation(&s, &r, &msgs);
+    const char *a = r.responses_live_suffix_text ? strstr(r.responses_live_suffix_text, "value-A") : NULL;
+    const char *b = r.responses_live_suffix_text ? strstr(r.responses_live_suffix_text, "value-B") : NULL;
+    TEST_ASSERT(a && b && a < b);
+    request_free(&r);
+    slot.base_valid = false;
+    TEST_ASSERT(!responses_validate_tool_outputs(&s, &msgs, DS4_THINK_NONE, NULL, NULL, err, sizeof(err)));
+    chat_msgs_free(&msgs);
+
+    chat_msg user = {.role = xstrdup("user"), .content = xstrdup("<tool_result>value-A</tool_result>")};
+    chat_msg_add_tool_call_id(&user, "first");
+    chat_msgs_push(&msgs, user);
+    slot.base_valid = true;
+    TEST_ASSERT(!anthropic_validate_tool_results(&s, &msgs, NULL, err, sizeof(err)));
+    slot.base_anthropic_live.valid = true;
+    id_list_push_unique(&slot.base_anthropic_live.call_ids, "first");
+    TEST_ASSERT(anthropic_validate_tool_results(&s, &msgs, &required, err, sizeof(err)));
+    TEST_ASSERT(required);
+    chat_msgs_free(&msgs);
+    live_tool_state_free(&slot.base_responses_live);
+    live_tool_state_free(&slot.base_anthropic_live);
+    pthread_mutex_destroy(&s.tool_mu);
+}
+
 static void test_responses_tool_output_id_validation(void) {
     server s = {0};
     server_slot slot;
@@ -24033,6 +24070,7 @@ static void ds4_server_unit_tests_run(void) {
     test_live_continuation_contract();
     test_slot_probe_and_routing_scores();
     test_base_tool_output_probe();
+    test_parent_tool_results();
     test_branch_cancel_semantics();
     test_branch_cancel_promotes_base_protocol();
     test_branch_store_semantics();
