@@ -970,6 +970,7 @@ static const struct {
     {"Google Chrome", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"},
     {"Chromium", "/Applications/Chromium.app/Contents/MacOS/Chromium"},
     {"Brave Browser", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"},
+    {"Brave Origin", "/Applications/Brave Origin.app/Contents/MacOS/Brave Origin"},
     {"Microsoft Edge", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"},
     {"Vivaldi", "/Applications/Vivaldi.app/Contents/MacOS/Vivaldi"},
 };
@@ -994,6 +995,7 @@ static char *web_chrome_executable(void) {
         "/snap/bin/chromium",
         "/opt/google/chrome/chrome",
         "/usr/bin/brave-browser",
+        "/usr/bin/brave-origin",
         "/usr/bin/microsoft-edge",
         "/usr/bin/vivaldi",
         NULL
@@ -1008,6 +1010,7 @@ static char *web_chrome_executable(void) {
         "chromium",
         "chromium-browser",
         "brave-browser",
+        "brave-origin",
         "microsoft-edge",
         "microsoft-edge-stable",
         "vivaldi",
