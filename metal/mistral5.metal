@@ -801,10 +801,12 @@ kernel void kernel_m5_attn_pair(
 /* kernel_m5_attn_pair for four adjacent query heads: each K/V row is read
  * once for four heads. Every head runs the same operations in the same order
  * as in kernel_m5_attn_pair (float4 lanes instead of float2), so results are
- * identical. The partials are merged in two 16 KiB passes (heads 0-1, 2-3). */
+ * identical. The partials are merged in two 16 KiB passes (heads 0-1, 2-3).
+ * T follows the attention cache type: float, or half for the F16 default. */
+template<typename T>
 kernel void kernel_m5_attn_quad(
         constant ds4_metal_args_m5_attn &a,
-        device const float *q, device const float *kv_k, device const float *kv_v,
+        device const float *q, device const T *kv_k, device const T *kv_v,
         device const int *sel, device float *out,
         uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     const uint t = group.y, h = 4 * group.x;
@@ -822,11 +824,11 @@ kernel void kernel_m5_attn_quad(
         const uint j = sparse ? (uint)sel[t * a.dsa_top_k + s] : s;
         const uint base = j * 256 + lane;
         float4 prod = 0;
-        for (uint i = 0; i < 8; i++) prod += query[i] * kv_k[base + 32*i];
+        for (uint i = 0; i < 8; i++) prod += query[i] * float(kv_k[base + 32*i]);
         const float4 score = simd_sum(prod);
         const float4 next = max(peak, score);
         const float4 alpha = exp(peak - next), beta = exp(score - next);
-        for (uint i = 0; i < 8; i++) acc[i] = acc[i] * alpha + beta * kv_v[base + 32*i];
+        for (uint i = 0; i < 8; i++) acc[i] = acc[i] * alpha + beta * float(kv_v[base + 32*i]);
         den = den * alpha + beta;
         peak = next;
     }
@@ -852,6 +854,11 @@ kernel void kernel_m5_attn_quad(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
+
+template [[host_name("kernel_m5_attn_quad")]]
+kernel decltype(kernel_m5_attn_quad<float>) kernel_m5_attn_quad<float>;
+template [[host_name("kernel_m5_attn_quad_f16")]]
+kernel decltype(kernel_m5_attn_quad<half>) kernel_m5_attn_quad<half>;
 
 /* One threadgroup per (head h, token t).
  * Online softmax over causal (or DSA-selected) keys. */
