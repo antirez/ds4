@@ -55051,6 +55051,7 @@ enum {
     M5_K_MOE_UP_MXFP4,
     M5_K_MOE_DOWN_MXFP4,
     M5_K_ROUTER_F32,
+    M5_K_FLASH_ROUTER_F32,
     M5_K_Q8_PACK_X,
     M5_K_Q8_BLOCK,
     M5_K_DENSE_GEMV,
@@ -55099,6 +55100,7 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_moe_up_sqrelu_mxfp4",
     "kernel_m5_moe_down_accum_mxfp4",
     "kernel_m5_router_f32",
+    "kernel_m5_flash_router_f32",
     "kernel_m5_q8_pack_x",
     "kernel_m5_q8_block",
     "kernel_m5_dense_gemv",
@@ -55721,10 +55723,12 @@ int ds4_gpu_m5_dense_gemv_tensor(
         ds4_gpu_env_bool("DS4_METAL_Q8_PREFILL_PROFILE") == 1)) {
         return ds4_gpu_qwen4_matmul_q8_0_tensor(out, model_map, model_size, w_offset, in_dim, out_dim, x, n_tokens);
     }
-    // Keep the generic FP32 reduction outside the measured Nano gate.
-    if (weight_type == 0u && (in_dim != 3072u || out_dim != 512u || n_tokens < 32u ||
-        g_ssd_streaming_mode || ds4_gpu_tp_world_is_two() || !ds4_gpu_device_name_contains("M1 Max"))) {
-        return ds4_gpu_matmul_f32_tensor(out, model_map, model_size, w_offset, in_dim, out_dim, x, n_tokens);
+    if (weight_type == 0u) {
+        const bool nano = in_dim == 3072u && ds4_gpu_device_name_contains("M1 Max");
+        const bool flash = in_dim == 5632u && n_tokens >= 128u && ds4_gpu_device_name_contains("M5 Ultra");
+        if ((!nano && !flash) || out_dim != 512u || n_tokens < 32u ||
+            g_ssd_streaming_mode || ds4_gpu_tp_world_is_two())
+            return ds4_gpu_matmul_f32_tensor(out, model_map, model_size, w_offset, in_dim, out_dim, x, n_tokens);
     }
     const uint64_t row_bytes = qwen4_expert_row_bytes(weight_type, in_dim);
     if (row_bytes == 0 || n_tokens == 0 || out_dim == 0) return 0;
@@ -55756,9 +55760,12 @@ int ds4_gpu_m5_dense_gemv_tensor(
                            MTLSizeMake(n_tokens / 64u, out_dim / 16u, 1), MTLSizeMake(32, 1, 1));
     }
     if (weight_type == 0u) {
-        return m5_dispatch(M5_K_ROUTER_F32, &args, sizeof(args), b, 3,
-                           MTLSizeMake(out_dim / 4u, (n_tokens + 7u) / 8u, 1),
-                           MTLSizeMake(192, 1, 1));
+        // Flash covers four tokens per group and Nano covers eight.
+        const bool flash = in_dim == 5632u;
+        const uint32_t tile = flash ? 4u : 8u;
+        return m5_dispatch(flash ? M5_K_FLASH_ROUTER_F32 : M5_K_ROUTER_F32, &args, sizeof(args), b, 3,
+                           MTLSizeMake(out_dim / 4u, (n_tokens + tile - 1u) / tile, 1),
+                           MTLSizeMake(flash ? 256 : 192, 1, 1));
     }
     return m5_dispatch(M5_K_DENSE_GEMV, &args, sizeof(args), b, 3,
                        MTLSizeMake((out_dim + 3u) / 4u, n_tokens, 1), MTLSizeMake(32, 4, 1));
