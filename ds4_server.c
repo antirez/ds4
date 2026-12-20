@@ -10599,7 +10599,7 @@ static void visible_live_free(visible_live_state *st) {
 
 static void live_tool_state_copy(live_tool_state *dst,
                                  const live_tool_state *src) {
-    memset(dst, 0, sizeof(*dst));
+    live_tool_state_free(dst);
     dst->valid = src->valid;
     dst->live_tokens = src->live_tokens;
     dst->visible_text = src->visible_text ? xstrdup(src->visible_text) : NULL;
@@ -10611,7 +10611,7 @@ static void live_tool_state_copy(live_tool_state *dst,
 
 static void visible_live_copy(visible_live_state *dst,
                               const visible_live_state *src) {
-    memset(dst, 0, sizeof(*dst));
+    visible_live_free(dst);
     dst->valid = src->valid;
     dst->live_tokens = src->live_tokens;
     dst->visible_text = src->visible_text ? xstrdup(src->visible_text) : NULL;
@@ -11823,15 +11823,13 @@ static bool slot_base_restore(server *s, server_slot *slot) {
                                                     slot->base_point);
     pthread_mutex_unlock(&s->inference_mu);
     if (rc != 0) return false;
+    const size_t base_len = slot->base_text ? slot->base_text_len : 0;
     free(slot->live_text);
     slot->live_text = xstrndup(slot->base_text ? slot->base_text : "",
-                               slot->base_text_len);
-    slot->live_text_len = slot->base_text_len;
+                               base_len);
+    slot->live_text_len = base_len;
     slot->live_text_pos = slot->base_pos;
     pthread_mutex_lock(&s->tool_mu);
-    live_tool_state_free(&slot->responses_live);
-    live_tool_state_free(&slot->anthropic_live);
-    visible_live_free(&slot->thinking_live);
     live_tool_state_copy(&slot->responses_live, &slot->base_responses_live);
     live_tool_state_copy(&slot->anthropic_live, &slot->base_anthropic_live);
     visible_live_copy(&slot->thinking_live, &slot->base_thinking_live);
