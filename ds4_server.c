@@ -3517,6 +3517,43 @@ static void qwen4_assistant_call(qwen4_prompt *p, const tool_call *tc) {
     qwen4_segment(p, "</tool_call>", true);
 }
 
+/* End of the call body: the first </tool_call> outside parameter values. */
+static const char *qwen4_raw_call_end(const char *p) {
+    static const char param_end[] = "</parameter>";
+    for (;;) {
+        const char *end = strstr(p, "</tool_call>");
+        const char *param = strstr(p, "<parameter=");
+        if (!end || !param || param > end) return end;
+        p = strstr(param, param_end);
+        if (!p) return NULL;
+        p += sizeof(param_end) - 1;
+    }
+}
+
+/* Replay the sampled calls byte for byte: clients may reorder or reformat the
+ * JSON arguments, and any change would drop the live KV state.  Only the call
+ * delimiters are control tokens; argument data that looks like one is not. */
+static void qwen4_raw_calls(qwen4_prompt *p, const char *raw) {
+    static const char open_nl[] = "<tool_call>\n";
+    static const char close[] = "</tool_call>";
+    const char *start;
+    while ((start = strstr(raw, open_nl)) != NULL) {
+        const char *body = start + sizeof(open_nl) - 1;
+        const char *end = qwen4_raw_call_end(body);
+        if (!end) break;
+        char *gap = xstrndup(raw, (size_t)(start - raw));
+        char *text = xstrndup(body, (size_t)(end - body));
+        qwen4_segment(p, gap, false);
+        qwen4_segment(p, open_nl, true);
+        qwen4_segment(p, text, false);
+        qwen4_segment(p, close, true);
+        free(gap);
+        free(text);
+        raw = end + sizeof(close) - 1;
+    }
+    qwen4_segment(p, raw, false);
+}
+
 static char *render_qwen4_protocol(ds4_engine *e, ds4_tokens *ids, const chat_msgs *msgs,
                                    int start, const char *schemas, ds4_think_mode mode, bool tail) {
     qwen4_prompt p = {.engine = e, .ids = ids};
@@ -3537,7 +3574,11 @@ static char *render_qwen4_protocol(ds4_engine *e, ds4_tokens *ids, const chat_ms
             qwen4_segment(&p, reasoning.ptr, false);
             qwen4_segment(&p, "</think>", true);
             qwen4_segment(&p, answer.ptr, false);
-            for (int j = 0; j < m->calls.len; j++) qwen4_assistant_call(&p, &m->calls.v[j]);
+            if (m->calls.raw_tool_text && m->calls.raw_tool_text[0]) {
+                qwen4_raw_calls(&p, m->calls.raw_tool_text);
+            } else {
+                for (int j = 0; j < m->calls.len; j++) qwen4_assistant_call(&p, &m->calls.v[j]);
+            }
             buf_free(&reasoning);
             buf_free(&answer);
         } else if (chat_msg_is_glm_tool_result(m)) {
@@ -18782,6 +18823,77 @@ static void test_render_qwen_tool_round_trip(void) {
     chat_msgs_free(&msgs);
 }
 
+/* Clients may re-serialize tool arguments (Hermes sorts the JSON keys).  The
+ * next Qwen4 prompt must still extend the sampled bytes, or the live KV state
+ * is dropped. */
+static void test_render_qwen4_replays_sampled_tool_calls(void) {
+    const char *generated =
+        "need a file</think>Writing it."
+        "<tool_call>\n<function=write_file>\n<parameter=path>\n/tmp/x\n</parameter>\n"
+        "<parameter=content>\nliteral </tool_call> <tool_call> text\n</parameter>\n</function>\n</tool_call>"
+        "\n<tool_call>\n<function=bash>\n<parameter=timeout>\n10\n</parameter>\n"
+        "<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>";
+    static const char *const sorted_args[] = {
+        "{\"content\":\"literal </tool_call> <tool_call> text\",\"path\":\"/tmp/x\"}",
+        "{\"command\":\"ls\",\"timeout\":10}",
+    };
+    char *content = NULL;
+    char *reasoning = NULL;
+    tool_calls sampled = {0};
+    TEST_ASSERT(parse_generated_message_ex_for_syntax(
+        SERVER_MODEL_SYNTAX_QWEN, generated, true, &content, &reasoning, &sampled));
+    TEST_ASSERT(sampled.len == 2);
+
+    server s;
+    memset(&s, 0, sizeof(s));
+    pthread_mutex_init(&s.tool_mu, NULL);
+    assign_tool_call_ids(&s, &sampled, API_OPENAI);
+    tool_memory_remember(&s, &sampled);
+
+    chat_msgs msgs = {0};
+    chat_msg user = {0};
+    user.role = xstrdup("user");
+    user.content = xstrdup("go");
+    chat_msgs_push(&msgs, user);
+    char *prompt = render_qwen4_protocol(NULL, NULL, &msgs, 0, NULL, DS4_THINK_HIGH, false);
+
+    chat_msg asst = {0};
+    asst.role = xstrdup("assistant");
+    asst.reasoning = xstrdup(reasoning ? reasoning : "");
+    asst.content = xstrdup(content ? content : "");
+    for (int i = 0; i < sampled.len && i < 2; i++) {
+        tool_call tc = {0};
+        tc.id = xstrdup(sampled.v[i].id);
+        tc.name = xstrdup(sampled.v[i].name);
+        tc.arguments = xstrdup(sorted_args[i]);
+        tool_calls_push(&asst.calls, tc);
+    }
+    chat_msgs_push(&msgs, asst);
+    tool_memory_attach_to_messages(&s, &msgs, NULL);
+    char *next = render_qwen4_protocol(NULL, NULL, &msgs, 0, NULL, DS4_THINK_HIGH, false);
+
+    buf expected = {0};
+    buf_puts(&expected, prompt);
+    buf_puts(&expected, generated);
+    buf_puts(&expected, "<|im_end|>\n<|im_start|>assistant\n<think>");
+    TEST_ASSERT(!strcmp(next, expected.ptr));
+
+    /* Delimiters inside a parameter value do not end the call. */
+    const char *first = strstr(generated, "<function=");
+    const char *second = strstr(generated, "\n<tool_call>\n<function=bash>");
+    TEST_ASSERT(qwen4_raw_call_end(first) == second - strlen("</tool_call>"));
+
+    buf_free(&expected);
+    free(next);
+    free(prompt);
+    chat_msgs_free(&msgs);
+    free(content);
+    free(reasoning);
+    tool_calls_free(&sampled);
+    tool_memory_free(&s.tool_mem);
+    pthread_mutex_destroy(&s.tool_mu);
+}
+
 static void test_parse_qwen_tool_call_message(void) {
     const char *generated =
         "need bash\n</think>\n\nOK\n\n"
@@ -23222,6 +23334,7 @@ static void ds4_server_unit_tests_run(void) {
     test_mistral5_tool_round_trip();
     test_render_qwen_chat_prompt_text();
     test_render_qwen_tool_round_trip();
+    test_render_qwen4_replays_sampled_tool_calls();
     test_qwen_tool_visible_checkpoint_boundary();
     test_qwen_decode_tracker_markers();
     test_parse_qwen_tool_call_message();
