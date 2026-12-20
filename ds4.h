@@ -639,7 +639,6 @@ int ds4_session_save_rewind_point(ds4_session *s, ds4_rewind_point **out);
 int ds4_session_restore_rewind_point(ds4_session *s,
                                      const ds4_rewind_point *point);
 void ds4_rewind_point_free(ds4_rewind_point *point);
-size_t ds4_session_checkpoint_image_count(const ds4_session *s);
 /* Snapshot of the checkpoint's image identities for branch/base matching. */
 ds4_vision_prefix *ds4_session_save_vision_prefix(const ds4_session *s);
 bool ds4_vision_prefix_matches(const ds4_vision_prefix *prefix,

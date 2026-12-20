@@ -67486,6 +67486,7 @@ int ds4_session_save_rewind_point(ds4_session *s, ds4_rewind_point **out) {
     p->pos = g->pos;
     p->image_count = s->checkpoint_image_count;
     if (p->image_count) {
+        if (!s->checkpoint_images) goto fail;
         p->images = xmalloc(p->image_count * sizeof(*p->images));
         memcpy(p->images, s->checkpoint_images,
                p->image_count * sizeof(*p->images));
@@ -67514,9 +67515,10 @@ int ds4_session_save_rewind_point(ds4_session *s, ds4_rewind_point **out) {
                                          g->previous_score[i], 0, bytes};
     }
     {
-        const bool ok = ds4_gpu_begin_commands() != 0 &&
-                        spec_frontier_copy(spans, n) &&
-                        ds4_gpu_end_commands() != 0;
+        bool ok = ds4_gpu_begin_commands() != 0 &&
+                  spec_frontier_copy(spans, n);
+        if (ok) ok = ds4_gpu_end_commands() != 0;
+        else (void)ds4_gpu_synchronize();
         if (!ok) goto fail;
     }
     *out = p;
@@ -67538,19 +67540,26 @@ int ds4_session_restore_rewind_point(ds4_session *s,
     uint32_t n = 0;
     for (uint32_t il = 0; il < 40; il++) {
         const uint64_t bytes = ds4_gpu_tensor_bytes(g->window[il]);
+        if (!p->window[il]) return 1;
         spans[n++] = (ds4_gpu_copy_span){g->window[il], 0,
                                          p->window[il], 0, bytes};
     }
     for (uint32_t i = 0; i < 4; i++) {
         const uint64_t bytes = 512u * sizeof(float);
+        if (!p->previous_kv[i] || !p->previous_score[i]) return 1;
         spans[n++] = (ds4_gpu_copy_span){g->previous_kv[i], 0,
                                          p->previous_kv[i], 0, bytes};
         spans[n++] = (ds4_gpu_copy_span){g->previous_score[i], 0,
                                          p->previous_score[i], 0, bytes};
     }
-    if (!(ds4_gpu_begin_commands() != 0 &&
-          spec_frontier_copy(spans, n) &&
-          ds4_gpu_end_commands() != 0))
+    bool ok = ds4_gpu_begin_commands() != 0 &&
+              spec_frontier_copy(spans, n);
+    if (ok) ok = ds4_gpu_end_commands() != 0;
+    else (void)ds4_gpu_synchronize();
+    if (!ok) return 1;
+    if (p->logits && s->logits && g->logits &&
+        !ds4_gpu_tensor_write(g->logits, 0, p->logits,
+                              (uint64_t)DS4_N_VOCAB * sizeof(float)))
         return 1;
     g->pos = p->pos;
     g->valid = true;
@@ -67576,13 +67585,8 @@ int ds4_session_restore_rewind_point(ds4_session *s,
     s->dspark_draft_valid = false;
     s->dspark_draft_len = 0;
     s->dspark_tp_proposal = false;
-    if (p->logits && s->logits) {
+    if (p->logits && s->logits)
         memcpy(s->logits, p->logits, (size_t)DS4_N_VOCAB * sizeof(float));
-        if (g->logits &&
-            !ds4_gpu_tensor_write(g->logits, 0, p->logits,
-                                  (uint64_t)DS4_N_VOCAB * sizeof(float)))
-            return 1;
-    }
     ds41_index_bf16_restore(g, p->pos);
     return ds4_gpu_synchronize() == 0;
 }
@@ -84574,16 +84578,16 @@ bool ds4_session_has_vision_state(const ds4_session *s) {
     return s && (s->checkpoint_image_count != 0 || s->sync_image_count != 0);
 }
 
-size_t ds4_session_checkpoint_image_count(const ds4_session *s) {
-    return s ? s->checkpoint_image_count : 0;
-}
-
 ds4_vision_prefix *ds4_session_save_vision_prefix(const ds4_session *s) {
     if (!s || !s->checkpoint_valid) return NULL;
     ds4_vision_prefix *p = xcalloc(1, sizeof(*p));
     p->pos = (uint32_t)s->checkpoint.len;
     p->count = s->checkpoint_image_count;
     if (p->count) {
+        if (!s->checkpoint_images) {
+            free(p);
+            return NULL;
+        }
         p->images = xmalloc(p->count * sizeof(*p->images));
         memcpy(p->images, s->checkpoint_images,
                p->count * sizeof(*p->images));
