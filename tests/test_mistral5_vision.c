@@ -1,6 +1,30 @@
 /* Compare complete image embeddings without loading the language model. */
 #include "../ds4.c"
 
+static bool check_patch_rows(const ds4_model *vm, const ds4_tensor *w) {
+    const uint32_t in = w->dim[0], out = w->dim[1], rows = 17;
+    float *x = xmalloc((size_t)rows * in * sizeof(float));
+    float *y = xmalloc((size_t)rows * out * sizeof(float));
+    float *ref = xmalloc((size_t)out * sizeof(float));
+    for (size_t i = 0; i < (size_t)rows * in; i++) x[i] = ((int)(i % 113) - 56) / 29.0f;
+    m5_vis_mm_mt(vm, w, x, y, rows);
+    bool ok = true;
+    for (uint32_t i = 0; ok && i < rows; i++) {
+        qwen4_ref_matvec(vm, w, x + (size_t)i * in, ref);
+        for (uint32_t j = 0; j < out; j++) {
+            if (!(fabsf(y[(size_t)i * out + j] - ref[j]) <= 1e-6f * (1 + fabsf(ref[j])))) {
+                fprintf(stderr, "patch %u channel %u differs from reference\n", i, j);
+                ok = false;
+                break;
+            }
+        }
+    }
+    free(ref);
+    free(y);
+    free(x);
+    return ok;
+}
+
 static bool check(ds4_engine *engine, uint32_t width, uint32_t height) {
     ds4_image image = {.width = width, .height = height};
     image.rgb = xmalloc((size_t)width * height * 3);
@@ -52,7 +76,12 @@ int main(int argc, char **argv) {
     bool ok = e->vision_map_ready && m5_vis_bf16(&e->mistral5_vision_weights) &&
               m5_vis_metal_projector(&e->mistral5_vision_weights);
     if (!ok) fprintf(stderr, "Expected a BF16 encoder with a Metal-compatible projector\n");
+    ok = ok && check_patch_rows(vm, e->mistral5_vision_weights.patch_conv);
     ok = ok && check(e, 28, 28) && check(e, 83, 57) && check(e, 140, 112);
+    if (ok && e->mistral5_vision_weights.n_layers > 7) {
+        e->mistral5_vision_weights.n_layers = 7;
+        ok = check(e, 83, 57);
+    }
     ds4_gpu_cleanup();
     model_close(vm);
     free(e);
