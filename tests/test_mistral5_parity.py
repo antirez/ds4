@@ -593,10 +593,10 @@ def test_tokenizer_and_generation(tmp: str) -> None:
     m2 = re.search(r"\[([0-9,\s]+)\]", p_nothink.stdout)
     assert m2
     ids_nothink = [int(x.strip()) for x in m2.group(1).split(",") if x.strip()]
-    assert ids_nothink[-1] == 4, f"Expected trailing [/INST]=4 for --nothink, got {ids_nothink}"
+    assert ids_nothink[-3:] == [4, 34, 35], f"Expected trailing [/INST][THINK][/THINK] for --nothink, got {ids_nothink}"
     start, end = ids_think.index(36), ids_think.index(37)
     assert ids_think[start - 1] == 18 and ids_think[end + 1] == 3
-    assert ids_nothink == ids_think[:start] + ids_think[end+1:-1], (ids_nothink, ids_think)
+    assert ids_nothink == ids_think[:start] + ids_think[end + 1 :] + [35], (ids_nothink, ids_think)
     print(f"[PASS] tekken_chat_template: think_len={len(ids_think)} nothink_len={len(ids_nothink)}")
 
     # 3. Live --cpu autoregressive generation via ds4_session (greedy --temp 0)

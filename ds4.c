@@ -47623,8 +47623,11 @@ static void encode_chat_prompt(
         token_vec_push(out, vocab->inst_start_id);
         bpe_tokenize_text(vocab, prompt, out);
         token_vec_push(out, vocab->inst_end_id);
-        if (ds4_think_mode_enabled(think_mode) && vocab->think_start_id >= 0) {
+        if (vocab->think_start_id >= 0 &&
+            (ds4_think_mode_enabled(think_mode) || vocab->think_end_id >= 0)) {
             token_vec_push(out, vocab->think_start_id);
+            if (!ds4_think_mode_enabled(think_mode))
+                token_vec_push(out, vocab->think_end_id);
         }
         return;
     }
@@ -47847,6 +47850,14 @@ void ds4_chat_append_message(ds4_engine *e, ds4_tokens *tokens, const char *role
             bpe_tokenize_text(vocab, content, tokens);
             if (vocab->sys_end_id >= 0) token_vec_push(tokens, vocab->sys_end_id);
         } else if (!strcmp(role, "assistant")) {
+            /* Match [THINK][/THINK] prefix emitted for DS4_THINK_NONE so
+             * history turns stay aligned with live and disk KV prefixes. */
+            if (strncmp(content, "[THINK]", 7) != 0 &&
+                strncmp(content, "[/THINK]", 8) != 0 &&
+                vocab->think_start_id >= 0 && vocab->think_end_id >= 0) {
+                token_vec_push(tokens, vocab->think_start_id);
+                token_vec_push(tokens, vocab->think_end_id);
+            }
             tokenize_rendered_chat_vocab(vocab, content, tokens);
             if (vocab->eos_id >= 0) token_vec_push(tokens, vocab->eos_id);
         } else if (!strcmp(role, "tool") || !strcmp(role, "function")) {
@@ -47932,8 +47943,11 @@ void ds4_chat_append_message(ds4_engine *e, ds4_tokens *tokens, const char *role
 
 void ds4_chat_append_assistant_prefix(ds4_engine *e, ds4_tokens *tokens, ds4_think_mode think_mode) {
     if (ds4_model_is_mistral5()) {
-        if (ds4_think_mode_enabled(think_mode) && e->vocab.think_start_id >= 0) {
+        if (e->vocab.think_start_id >= 0 &&
+            (ds4_think_mode_enabled(think_mode) || e->vocab.think_end_id >= 0)) {
             token_vec_push(tokens, e->vocab.think_start_id);
+            if (!ds4_think_mode_enabled(think_mode))
+                token_vec_push(tokens, e->vocab.think_end_id);
         }
         return;
     }
