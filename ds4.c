@@ -74684,6 +74684,19 @@ static bool m5_graph_dense_mm(ds4_gpu_tensor *out, const ds4_model *m, const ds4
     switch (w->type) {
 #if defined(__APPLE__) || defined(DS4_ROCM_BUILD)
     case DS4_TENSOR_Q8_0:
+#ifdef __APPLE__
+        // For full Nano batches, pack the common input once per
+        // product, leaving narrow projections on the generic path.
+        if (T == 2048u &&
+            ((in_dim == 3072u && (out_dim == 1536u || out_dim == 3072u || out_dim == 4096u ||
+                                  out_dim == 4608u || out_dim == 9216u || out_dim == 12288u)) ||
+             (out_dim == 3072u && (in_dim == 768u || in_dim == 1536u || in_dim == 4096u ||
+                                   in_dim == 9216u || in_dim == 12288u)))) {
+            rc = ds4_gpu_m5_dense_gemv_tensor(out, x, m->map, m->size, w->abs_offset,
+                                              w->type, T, (uint32_t)in_dim, (uint32_t)out_dim);
+            break;
+        }
+#endif
         /* Keep the same activation precision on ROCm for a single token and
          * a two-token MTP verification. The generic Q8 path changes it at T=2. */
         rc = ds4_gpu_qwen4_matmul_q8_0_tensor(out, m->map, m->size, w->abs_offset, in_dim, out_dim, x, T);
@@ -76066,7 +76079,12 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
             }
             const uint32_t up = l->ffn_up_exps->type, down = l->ffn_down_exps->type;
 #ifdef __APPLE__
-            const uint32_t min_group = 64;
+            /* Share loads across short batches or use paired products
+             * for a full block. Both preserve the original route order. */
+            const bool nano = ((T >= 8u && T < 64u) || T == 2048u) && !g->ssd_streaming &&
+                up == DS4_TENSOR_MXFP4 && down == DS4_TENSOR_Q2_K && LD == 768 && FE == 4096 &&
+                K == 10 && NE == 512 && ds4_gpu_m5_nano_m1_max();
+            const uint32_t min_group = nano && T < 64u ? 8u : 64u;
 #else
             const uint32_t min_group = 96;
 #endif
@@ -76087,12 +76105,21 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                 const ds4_gpu_tensor *ids = g->ssd_streaming ? g->ssd_slots_gpu : g->top_idx;
                 const uint32_t nw = g->ssd_streaming ? g->ssd_n_slots : NE;
                 ok = ok && ds4_gpu_qwen4_moe_build_lists_tensor(lists, counts, g->top_idx, T, K, NE, T);
-                ok = ok && ds4_gpu_m5_expert_mm_tensor(g->moe_h, g->latent, lists, counts,
-                        ids, g->ssd_up_pool, m->map, m->size, l->ffn_up_exps->abs_offset,
-                        up, nw, NE, T, K, LD, FE, true, g_ds4_m5.sqrelu_clamp);
-                ok = ok && ds4_gpu_m5_expert_mm_tensor(part, g->moe_h, lists, counts,
-                        ids, g->ssd_dn_pool, m->map, m->size, l->ffn_down_exps->abs_offset,
-                        down, nw, NE, T, K, FE, LD, false, 0);
+#ifdef __APPLE__
+                if (nano && T == 2048u) {
+                    ok = ok && ds4_gpu_m5_nano_pair_tensor(part, g->moe_h, g->latent,
+                            lists, counts, ids, m->map, m->size, l->ffn_up_exps->abs_offset,
+                            l->ffn_down_exps->abs_offset, g_ds4_m5.sqrelu_clamp);
+                } else
+#endif
+                {
+                    ok = ok && ds4_gpu_m5_expert_mm_tensor(g->moe_h, g->latent, lists, counts,
+                            ids, g->ssd_up_pool, m->map, m->size, l->ffn_up_exps->abs_offset,
+                            up, nw, NE, T, K, LD, FE, true, g_ds4_m5.sqrelu_clamp);
+                    ok = ok && ds4_gpu_m5_expert_mm_tensor(part, g->moe_h, lists, counts,
+                            ids, g->ssd_dn_pool, m->map, m->size, l->ffn_down_exps->abs_offset,
+                            down, nw, NE, T, K, FE, LD, false, 0);
+                }
                 ok = ok && ds4_gpu_qwen4_moe_reduce_tensor(g->routed_acc, part, g->top_w,
                         NULL, NULL, NULL, NULL, T, K, K, LD, 0);
             } else if (g->ssd_streaming) {

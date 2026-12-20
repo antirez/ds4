@@ -55037,6 +55037,12 @@ enum {
     M5_K_ATTN_QUAD,
     M5_K_ATTN_MERGE,
     M5_K_MOE_ROUTER,
+    M5_K_SHORT_JOBS,
+    M5_K_SHORT_UP,
+    M5_K_SHORT_DOWN,
+    M5_K_PANEL_JOBS,
+    M5_K_PANEL_UP,
+    M5_K_PANEL_DOWN,
     M5_K_EXPERT_MM,
     M5_K_EXPERT_MM_MXFP4,
     M5_K_EXPERT_MM_Q2K,
@@ -55045,6 +55051,8 @@ enum {
     M5_K_MOE_UP_MXFP4,
     M5_K_MOE_DOWN_MXFP4,
     M5_K_ROUTER_F32,
+    M5_K_Q8_PACK_X,
+    M5_K_Q8_BLOCK,
     M5_K_DENSE_GEMV,
     M5_K_TP_FILTER,
     M5_K_VIS_ROTATE,
@@ -55077,6 +55085,12 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_attn_quad",
     "kernel_m5_attn_merge",
     "kernel_m5_moe_router",
+    "kernel_m5_short_jobs",
+    "kernel_m5_short_up",
+    "kernel_m5_short_down",
+    "kernel_m5_panel_jobs",
+    "kernel_m5_panel_up",
+    "kernel_m5_panel_down",
     "kernel_m5_expert_mm",
     "kernel_m5_expert_mm_mxfp4",
     "kernel_m5_expert_mm_q2k",
@@ -55085,6 +55099,8 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_moe_up_sqrelu_mxfp4",
     "kernel_m5_moe_down_accum_mxfp4",
     "kernel_m5_router_f32",
+    "kernel_m5_q8_pack_x",
+    "kernel_m5_q8_block",
     "kernel_m5_dense_gemv",
     "kernel_m5_tp_filter_experts",
     "kernel_m5_vis_rotate",
@@ -55473,13 +55489,17 @@ int ds4_gpu_m5_moe_router_tensor(
                        MTLSizeMake(n_tokens, 1, 1), MTLSizeMake(32, 1, 1));
 }
 
-int ds4_gpu_m5_expert_mm_tensor(
+int ds4_gpu_m5_nano_m1_max(void) {
+    return !g_ssd_streaming_mode && ds4_gpu_device_name_contains("M1 Max");
+}
+
+static int m5_expert_mm(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts,
         const ds4_gpu_tensor *ids, const ds4_gpu_tensor *pool,
         const void *map, uint64_t size, uint64_t offset, uint32_t type,
         uint32_t n_weights, uint32_t ne, uint32_t tokens, uint32_t top_k,
-        uint32_t cols, uint32_t rows, bool up, float clamp) {
+        uint32_t cols, uint32_t rows, bool up, float clamp, bool panel) {
     const uint32_t stride = qwen4_expert_row_bytes(type, cols);
     const uint64_t bytes = (uint64_t)n_weights * rows * stride;
     const uint64_t pairs = (uint64_t)tokens * top_k;
@@ -55488,7 +55508,15 @@ int ds4_gpu_m5_expert_mm_tensor(
     // expert receives every token. Empty groups return before loading weights.
     const bool split_down = !up && !pool && type == 10u && rows == 768u && cols == 4096u &&
         tokens >= 256u && tokens <= 2048u && ds4_gpu_device_name_contains("M1 Max");
-    const uint32_t tiles = split_down ? (tokens + 31u) / 32u :
+    // With an explicit larger prefill chunk, four tiles serialize
+    // the busiest experts. Give the wider up projection fewer tiles
+    // per expert, since it already has 128 independent row groups.
+    const bool large = tokens > 2048u && pairs <= 65535u && top_k == 10u && ne == 512u &&
+        !pool && !g_ssd_streaming_mode && ds4_gpu_device_name_contains("M1 Max");
+    const bool large_up = large && up && type == 39u && rows == 4096u && cols == 768u;
+    const bool large_down = large && !up && type == 10u && rows == 768u && cols == 4096u;
+    const uint32_t tiles = large_up ? (tokens + 511u) / 512u :
+                           (split_down || large_down) ? (tokens + 31u) / 32u :
                            tokens >= 2048 ? 4u : tokens >= 512 ? 2u : 1u;
     struct {
         uint32_t tokens, top_k, cols, rows, type, stride, up, streamed, tiles;
@@ -55503,11 +55531,59 @@ int ds4_gpu_m5_expert_mm_tensor(
         !(pool ? qwen4_bind_tensor(&b[4], pool, bytes, "m5 pool") :
                  qwen4_bind_weight(&b[4], map, size, offset, bytes, "m5 weights")) ||
         !qwen4_bind_tensor(&b[5], out, pairs * rows * 4, "m5 output")) return 0;
+    if (panel) {
+        // Each expert can contribute at most one partial group. Keep
+        // descriptors after counts and reuse them across both dispatches.
+        const uint32_t limit = ne + (uint32_t)(pairs / 32u);
+        if (ds4_gpu_tensor_bytes(counts) < (ne + 1u + limit) * sizeof(int32_t)) return 0;
+        if (up) {
+            return m5_dispatch(M5_K_PANEL_JOBS, &ne, sizeof(ne), &b[2], 1,
+                               MTLSizeMake(1, 1, 1), MTLSizeMake(32, 1, 1)) &&
+                   m5_dispatch(M5_K_PANEL_UP, &args, sizeof(args), b, 6,
+                               MTLSizeMake(rows / 16u, limit, 1), MTLSizeMake(32, 1, 1));
+        }
+        return m5_dispatch(M5_K_PANEL_DOWN, &args, sizeof(args), b, 6,
+                           MTLSizeMake(rows / 32u, limit, 1), MTLSizeMake(128, 1, 1));
+    }
+    if (tokens >= 8u && tokens < 64u && !pool && top_k == 10u && ne == 512u &&
+        ((up && type == 39u && cols == 768u && rows == 4096u) ||
+         (!up && type == 10u && cols == 4096u && rows == 768u)) && ds4_gpu_m5_nano_m1_max()) {
+        // A job holds at most two routes to the same expert. Reuse the
+        // descriptors in the down projection, after the 512 expert counts.
+        if (ds4_gpu_tensor_bytes(counts) < (ne + 1u + pairs) * sizeof(int32_t)) return 0;
+        if (up && !m5_dispatch(M5_K_SHORT_JOBS, &args, sizeof(args), &b[1], 2,
+                               MTLSizeMake(1, 1, 1), MTLSizeMake(32, 1, 1))) return 0;
+        return m5_dispatch(up ? M5_K_SHORT_UP : M5_K_SHORT_DOWN, &args, sizeof(args), b, 6,
+                           MTLSizeMake(rows / 8u, pairs, 1), MTLSizeMake(128, 1, 1));
+    }
     const int kernel = type == 39u ? M5_K_EXPERT_MM_MXFP4 :
                        type == 10u ? M5_K_EXPERT_MM_Q2K : M5_K_EXPERT_MM;
     // Schedule a given expert's route tiles together to reuse its weights.
     return m5_dispatch(kernel, &args, sizeof(args), b, 6,
                        MTLSizeMake(rows / 32u, tiles, ne), MTLSizeMake(128, 1, 1));
+}
+
+int ds4_gpu_m5_expert_mm_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts,
+        const ds4_gpu_tensor *ids, const ds4_gpu_tensor *pool,
+        const void *map, uint64_t size, uint64_t offset, uint32_t type,
+        uint32_t n_weights, uint32_t ne, uint32_t tokens, uint32_t top_k,
+        uint32_t cols, uint32_t rows, bool up, float clamp) {
+    return m5_expert_mm(out, x, lists, counts, ids, pool, map, size, offset, type,
+                        n_weights, ne, tokens, top_k, cols, rows, up, clamp, false);
+}
+
+// Keep the producer and consumer together. Only complete panels change
+// layout. Both kernels use the same lists until the final route reduction.
+int ds4_gpu_m5_nano_pair_tensor(
+        ds4_gpu_tensor *out, ds4_gpu_tensor *mid, const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts, const ds4_gpu_tensor *ids,
+        const void *map, uint64_t size, uint64_t up_offset, uint64_t down_offset, float clamp) {
+    return m5_expert_mm(mid, x, lists, counts, ids, NULL, map, size, up_offset, 39u,
+                        512, 512, 2048, 10, 768, 4096, true, clamp, true) &&
+           m5_expert_mm(out, mid, lists, counts, ids, NULL, map, size, down_offset, 10u,
+                        512, 512, 2048, 10, 4096, 768, false, 0, true);
 }
 
 int ds4_gpu_m5_moe_experts_up_sqrelu_tensor(
@@ -55638,6 +55714,13 @@ int ds4_gpu_m5_dense_gemv_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         const void *model_map, uint64_t model_size, uint64_t w_offset, uint32_t weight_type,
         uint32_t n_tokens, uint32_t in_dim, uint32_t out_dim) {
+    if (weight_type == 8u && (n_tokens != 2048u || !in_dim || !out_dim || in_dim % 32u ||
+        out_dim % 16u || in_dim > 12288u || out_dim > 12288u ||
+        g_batch_encoder_concurrent || g_ssd_streaming_mode || ds4_gpu_tp_world_is_two() ||
+        !ds4_gpu_device_name_contains("M1 Max") || ds4_gpu_env_bool("DS4_QWEN4_Q8_PREFILL_UNPACK") == 1 ||
+        ds4_gpu_env_bool("DS4_METAL_Q8_PREFILL_PROFILE") == 1)) {
+        return ds4_gpu_qwen4_matmul_q8_0_tensor(out, model_map, model_size, w_offset, in_dim, out_dim, x, n_tokens);
+    }
     // Keep the generic FP32 reduction outside the measured Nano gate.
     if (weight_type == 0u && (in_dim != 3072u || out_dim != 512u || n_tokens < 32u ||
         g_ssd_streaming_mode || ds4_gpu_tp_world_is_two() || !ds4_gpu_device_name_contains("M1 Max"))) {
@@ -55654,9 +55737,27 @@ int ds4_gpu_m5_dense_gemv_tensor(
         !qwen4_bind_tensor(&b[2], out, (uint64_t)n_tokens * out_dim * sizeof(float), "m5 gemv out")) {
         return 0;
     }
+    if (weight_type == 8u) {
+        const NSUInteger bytes = (NSUInteger)n_tokens * in_dim * sizeof(uint16_t);
+        if (!ds4_gpu_ensure_scratch_buffer(&g_q8_prefill_scratch_buffer, &g_q8_prefill_scratch_bytes,
+                                            bytes, "m5 q8 prefill activations")) {
+            return ds4_gpu_qwen4_matmul_q8_0_tensor(out, model_map, model_size, w_offset, in_dim, out_dim, x, n_tokens);
+        }
+        // A subsequent projection may grow scratch before this batch finishes.
+        // A single retain per backing allocation suffices for the batch.
+        if ([g_transient_buffers indexOfObjectIdenticalTo:g_q8_prefill_scratch_buffer] == NSNotFound)
+            [g_transient_buffers addObject:g_q8_prefill_scratch_buffer];
+        const qwen4_bind half_x = {g_q8_prefill_scratch_buffer, 0};
+        const qwen4_bind pack[] = {b[0], half_x}, product[] = {b[1], half_x, b[2]};
+        const ds4_gpu_mul_mm_args mm = ds4_gpu_make_mm_args(in_dim, out_dim, n_tokens, row_bytes);
+        return m5_dispatch(M5_K_Q8_PACK_X, &mm, sizeof(mm), pack, 2,
+                           MTLSizeMake(in_dim / 32u, n_tokens / 32u, 1), MTLSizeMake(128, 1, 1)) &&
+               m5_dispatch(M5_K_Q8_BLOCK, &mm, sizeof(mm), product, 3,
+                           MTLSizeMake(n_tokens / 64u, out_dim / 16u, 1), MTLSizeMake(32, 1, 1));
+    }
     if (weight_type == 0u) {
         return m5_dispatch(M5_K_ROUTER_F32, &args, sizeof(args), b, 3,
-                           MTLSizeMake(out_dim / 4u, (n_tokens + 3u) / 4u, 1),
+                           MTLSizeMake(out_dim / 4u, (n_tokens + 7u) / 8u, 1),
                            MTLSizeMake(192, 1, 1));
     }
     return m5_dispatch(M5_K_DENSE_GEMV, &args, sizeof(args), b, 3,
