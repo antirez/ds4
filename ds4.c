@@ -67574,6 +67574,8 @@ int ds4_session_restore_rewind_point(ds4_session *s,
     s->sync_images = NULL;
     s->mtp_draft_valid = false;
     s->dspark_draft_valid = false;
+    s->dspark_draft_len = 0;
+    s->dspark_tp_proposal = false;
     if (p->logits && s->logits) {
         memcpy(s->logits, p->logits, (size_t)DS4_N_VOCAB * sizeof(float));
         if (g->logits &&
