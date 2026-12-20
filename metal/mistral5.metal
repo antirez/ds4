@@ -637,15 +637,17 @@ kernel void kernel_m5_dsa_scores_mm(
     }
 }
 
-// M1 Max Nano: 2x2 SIMD groups, each evaluating 32 query heads x 32 keys.
-kernel void kernel_m5_dsa_scores_mm_4x4(
+// M1 Max: 2x2 SIMD groups, each evaluating 32 query heads x 32 keys.
+template<uint H>
+kernel void kernel_m5_dsa_scores_tiled(
         constant ds4_metal_args_m5_dsa_select &a,
         device const float *qi, device const float *wi,
         device const float *keys, device float *scores,
         uint2 group [[threadgroup_position_in_grid]],
         ushort tid [[thread_index_in_threadgroup]],
         ushort sg [[simdgroup_index_in_threadgroup]]) {
-    constexpr uint M = 4, N = 4, width = N * 16, nq = M * 4;
+    constexpr uint M = 4, N = 4, width = N * 16;
+    constexpr uint nq = M * 16 / H;
     const uint stride = a.pos0 + a.n_tokens;
     const uint t0 = min(group.y * nq, a.n_tokens - nq);
     const uint j0 = min(group.x * width, stride - width);
@@ -660,7 +662,7 @@ kernel void kernel_m5_dsa_scores_mm_4x4(
             simdgroup_load(key[j], keys + (j0 + col + j * 8) * 128 + k, 128, 0, true);
         FOR_UNROLL (uint i = 0; i < M; i++) {
             simdgroup_float8x8 q;
-            simdgroup_load(q, qi + (t0 * 4 + row + i * 8) * 128 + k, 128, 0, false);
+            simdgroup_load(q, qi + (t0 * H + row + i * 8) * 128 + k, 128, 0, false);
             FOR_UNROLL (uint j = 0; j < N; j++)
                 simdgroup_multiply_accumulate(acc[i*N+j], q, key[j], acc[i*N+j]);
         }
@@ -681,6 +683,10 @@ kernel void kernel_m5_dsa_scores_mm_4x4(
         scores[t * stride + j] = score * rsqrt((float)(a.idx_heads * 128));
     }
 }
+
+typedef decltype(kernel_m5_dsa_scores_tiled<4>) m5_dsa_tiled_fn;
+template [[host_name("kernel_m5_dsa_scores_mm_4x4")]] kernel m5_dsa_tiled_fn kernel_m5_dsa_scores_tiled<4>;
+template [[host_name("kernel_m5_dsa_scores_mm_flash")]] kernel m5_dsa_tiled_fn kernel_m5_dsa_scores_tiled<8>;
 
 /* One SIMD group scores one key. Selection sees only the causal prefix. */
 kernel void kernel_m5_dsa_scores(
@@ -1546,6 +1552,120 @@ kernel void kernel_m5_panel_down(
     else if (remaining <= 16) m5_expert_tile<16, 10>(a, x, w, list, out, n, row, first, tid, sg, A, B);
     else m5_expert_tile<32, 10>(a, x, w, list, out, n, row, first, tid, sg, A, B);
 }
+
+// Pack 9 expert bits, 8 tile bits (up to 192 tiles per expert) and
+// 14 bits for the unused lanes in all preceding experts' tails.
+// There are at most 511 * 31 such lanes, even for 6144 tokens.
+kernel void kernel_m5_flash_jobs(
+        constant uint &ne, device int *counts, ushort lane [[thread_index_in_simdgroup]]) {
+    uint jobs = 0, routes = 0;
+    for (uint base = 0; base < ne; base += 32) {
+        const uint e = base + lane, n = uint(counts[e]), tiles = (n + 31u) / 32u;
+        const uint j0 = jobs + simd_prefix_exclusive_sum(tiles);
+        const uint r0 = routes + simd_prefix_exclusive_sum(n);
+        jobs += simd_sum(tiles);
+        routes += simd_sum(n);
+        const uint padding = j0 * 32u - r0;
+        for (uint i = 0; i < tiles; i++)
+            counts[ne + 1 + j0 + i] = int(e | (i << 9) | (padding << 17));
+    }
+    if (!lane) counts[ne] = int(jobs);
+}
+
+// The up product writes [7168, live routes] for each tile, without padding.
+// The down product reads contiguous routes and scatters by the router id.
+// Reuse each MXFP4 exponent and pair of bytes for both nibbles.
+template<uint N, bool UP, uint M>
+static inline void m5_flash_panel_product(
+        constant m5_mm_args &a, device const float *x, device const char *w,
+        device const int *list, device float *out, uint n, uint row,
+        uint offset, short2 xy) {
+    constexpr uint C = UP ? 1536u : 7168u;
+    constexpr uint R = UP ? 7168u : 1536u;
+    constexpr uint stride = C / 32u * 17u;
+    simdgroup_float8x8 acc[M][N];
+    uint route[N], pair[N][2], off[N][2];
+    FOR_UNROLL (uint j = 0; j < N; j++) {
+        route[j] = j * 8u + uint(xy.x);
+        FOR_UNROLL (uint c = 0; c < 2; c++) {
+            pair[j][c] = route[j] + c < n ? uint(list[route[j] + c]) : 0u;
+            off[j][c] = (pair[j][c] / 10u) * C + uint(xy.y);
+        }
+        FOR_UNROLL (uint i = 0; i < M; i++)
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0);
+    }
+    if constexpr (!UP) x += offset * C;
+    for (uint b = 0; b < C / 32u; b++) {
+        float scales[M];
+        uchar2 codes[M][2];
+        FOR_UNROLL (uint i = 0; i < M; i++) {
+            device const uchar *blk = (device const uchar *)w + i * 8u * stride + 17u * b;
+            scales[i] = ds4_metal_e8m0_to_f32(blk[0]);
+            FOR_UNROLL (uint k = 0; k < 2; k++) {
+                device const uchar *code = blk + 1u + uint(xy.x) + 8u * k;
+                codes[i][k] = uchar2(code[0], code[1]);
+            }
+        }
+        FOR_UNROLL (uint k = 0; k < 4; k++) {
+            simdgroup_float8x8 r[N];
+            const uint col = 32u * b + 8u * k;
+            FOR_UNROLL (uint j = 0; j < N; j++) {
+                if constexpr (!UP) {
+                    const uint pos = (col + uint(xy.y)) * n;
+                    r[j].thread_elements()[0] = x[pos + min(route[j], n - 1u)];
+                    r[j].thread_elements()[1] = x[pos + min(route[j] + 1u, n - 1u)];
+                } else {
+                    r[j].thread_elements()[0] = x[off[j][0] + col];
+                    r[j].thread_elements()[1] = x[off[j][1] + col];
+                }
+            }
+            FOR_UNROLL (uint i = 0; i < M; i++) {
+                simdgroup_float8x8 l;
+                const uint2 code = (uint2(codes[i][k & 1u]) >> ((k >> 1u) * 4u)) & 15u;
+                l.thread_elements()[0] = scales[i] * ds4_metal_mxfp4_values[code.x];
+                l.thread_elements()[1] = scales[i] * ds4_metal_mxfp4_values[code.y];
+                FOR_UNROLL (uint j = 0; j < N; j++)
+                    simdgroup_multiply_accumulate(acc[i][j], l, r[j], acc[i][j]);
+            }
+        }
+    }
+    FOR_UNROLL (uint j = 0; j < N; j++) {
+        FOR_UNROLL (uint c = 0; c < 2; c++) {
+            if (route[j] + c >= n) continue;
+            FOR_UNROLL (uint i = 0; i < M; i++) {
+                const uint z = row + 8u * i + uint(xy.y);
+                const float v = acc[i][j].thread_elements()[c];
+                if constexpr (UP) out[offset * R + z * n + route[j] + c] = m5_sqrelu_val(v, a.clamp_scale);
+                else out[pair[j][c] * R + z] = v;
+            }
+        }
+    }
+}
+
+template<bool UP, uint M>
+kernel void kernel_m5_flash_panel(
+        constant m5_mm_args &a,
+        device const float *x, device const int *lists, device const int *counts,
+        device const int *slots, device const char *weights, device float *out,
+        uint3 group [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+    if (group.y >= uint(counts[512])) return;
+    const uint job = uint(counts[513 + group.y]), e = job & 511u, first = ((job >> 9) & 255u) * 32u;
+    const uint n = min(uint(counts[e]) - first, 32u), row = group.x * (8u * M);
+    const uint offset = group.y * 32u - (job >> 17);
+    device const int *list = lists + e * a.tokens + first;
+    // A tile contains a single logical expert. The SSD cache keeps its
+    // slot pinned until this entire chunk has finished.
+    const uint slot = a.streamed ? uint(slots[list[0]]) : e;
+    const short2 xy = dsv41_mma_coord(lane);
+    device const char *w = weights + ((uint64_t)slot * a.rows + row + uint(xy.y)) * a.stride;
+    if (n <= 8) m5_flash_panel_product<1, UP, M>(a, x, w, list, out, n, row, offset, xy);
+    else if (n <= 16) m5_flash_panel_product<2, UP, M>(a, x, w, list, out, n, row, offset, xy);
+    else if (n <= 24) m5_flash_panel_product<3, UP, M>(a, x, w, list, out, n, row, offset, xy);
+    else m5_flash_panel_product<4, UP, M>(a, x, w, list, out, n, row, offset, xy);
+}
+typedef decltype(kernel_m5_flash_panel<true, 2>) m5_flash_panel_fn;
+template [[host_name("kernel_m5_flash_panel_up")]] kernel m5_flash_panel_fn kernel_m5_flash_panel<true, 2>;
+template [[host_name("kernel_m5_flash_panel_down")]] kernel m5_flash_panel_fn kernel_m5_flash_panel<false, 4>;
 
 struct ds4_metal_args_m5_moe_up {
     uint32_t n_tokens;

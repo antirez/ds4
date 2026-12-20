@@ -65001,6 +65001,8 @@ typedef struct {
     int32_t         ssd_lru_tail;   /* LRU victim slot */
     uint32_t        ssd_free_next;  /* next never-used slot index */
     int32_t        *ssd_layer_slot; /* [n_blocks * n_experts] -> slot or -1 */
+    uint16_t       *ssd_freq;       /* Decaying demand by layer and logical expert. */
+    uint32_t        ssd_freq_steps;
     int32_t        *ssd_top_idx_host;
     int32_t        *ssd_slots_host;
     uint8_t        *ssd_stage_buf;
@@ -74685,13 +74687,17 @@ static bool m5_graph_dense_mm(ds4_gpu_tensor *out, const ds4_model *m, const ds4
 #if defined(__APPLE__) || defined(DS4_ROCM_BUILD)
     case DS4_TENSOR_Q8_0:
 #ifdef __APPLE__
-        // For full Nano batches, pack the common input once per
-        // product, leaving narrow projections on the generic path.
-        if (T == 2048u &&
+        // Only pack full blocks. Narrow projections stay on the generic path.
+        if ((T == 2048u || ((T == 4096u || T == 6144u) && (in_dim == 5632u || out_dim == 5632u))) &&
             ((in_dim == 3072u && (out_dim == 1536u || out_dim == 3072u || out_dim == 4096u ||
                                   out_dim == 4608u || out_dim == 9216u || out_dim == 12288u)) ||
              (out_dim == 3072u && (in_dim == 768u || in_dim == 1536u || in_dim == 4096u ||
-                                   in_dim == 9216u || in_dim == 12288u)))) {
+                                   in_dim == 9216u || in_dim == 12288u)) ||
+             (in_dim == 5632u && (out_dim == 1024u || out_dim == 1536u || out_dim == 2560u ||
+                                  out_dim == 5120u || out_dim == 7168u || out_dim == 7680u ||
+                                  out_dim == 8192u || out_dim == 15360u || out_dim == 22528u)) ||
+             (out_dim == 5632u && (in_dim == 1536u || in_dim == 2560u || in_dim == 7168u ||
+                                   in_dim == 8192u || in_dim == 22528u)))) {
             rc = ds4_gpu_m5_dense_gemv_tensor(out, x, m->map, m->size, w->abs_offset,
                                               w->type, T, (uint32_t)in_dim, (uint32_t)out_dim);
             break;
@@ -74849,6 +74855,7 @@ static void m5_graph_free(ds4_m5_gpu_graph *g) {
     free(g->ssd_lru_prev);
     free(g->ssd_lru_next);
     free(g->ssd_layer_slot);
+    free(g->ssd_freq);
     free(g->ssd_top_idx_host);
     free(g->ssd_slots_host);
     if (g->ssd_streaming && g->ssd_direct_fd >= 0) close(g->ssd_direct_fd);
@@ -75346,6 +75353,18 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
     /* Pin any already-cached experts needed by this chunk first so LRU eviction
      * cannot evict a peer expert in the same chunk. */
     const uint64_t pin_mark = ++g->ssd_clock;
+    if (g->ssd_freq) {
+        // Seed the cache from recent prompt routes. A decoded occurrence
+        // has the weight of 16 prompt occurrences. Count even evicted IDs.
+        uint16_t *freq = g->ssd_freq + (size_t)il * NE;
+        if (T >= 64u) memset(freq, 0, NE * sizeof(*freq));
+        const uint32_t start = T > 512u ? (T - 512u) * K : 0u;
+        const uint32_t step = T >= 64u ? 4u : 64u;
+        for (uint32_t i = start; i < total; i++) {
+            const uint32_t e = top_idx[i];
+            if (e < NE && freq[e] <= UINT16_MAX - step) freq[e] += step;
+        }
+    }
     int32_t *layer_map = g->ssd_layer_slot + (size_t)il * NE;
     /* The CUDA grid has one channel per cache slot. Bound its width by
      * the busiest actual expert, rather than all tokens times top-k. */
@@ -75382,16 +75401,24 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
             slots[i] = slot;
             continue;
         }
-        /* Pick free slot or oldest unpinned LRU tail in O(1) amortized */
+        /* Only replace slots not pinned by the current router. */
         int32_t victim = -1;
         if (g->ssd_free_next < g->ssd_n_slots) {
             victim = (int32_t)(g->ssd_free_next++);
             m5_ssd_lru_insert_head(g, victim);
         } else {
+            // Decode protects repeated routes across layers. Walk from the
+            // tail so ties still favor the oldest evictable slot.
+            uint32_t best = UINT32_MAX;
             for (int32_t s = g->ssd_lru_tail; s >= 0; s = g->ssd_lru_prev[s]) {
-                if (g->ssd_slot_lru[s] < pin_mark) {
+                if (g->ssd_slot_lru[s] >= pin_mark) continue;
+                const int32_t key = g->ssd_slot_key[s];
+                const uint32_t score = g->ssd_freq && T == 1 && key >= 0 ?
+                    g->ssd_freq[(size_t)(key >> 16) * NE + (key & 0xffff)] : 0u;
+                if (score < best) {
                     victim = s;
-                    break;
+                    best = score;
+                    if (!best) break;
                 }
             }
             if (victim < 0) { ok = false; break; }
@@ -75673,6 +75700,12 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
         g->ssd_free_next    = 0;
         const size_t n_ssd_layers = (size_t)g_ds4_m5.n_blocks + (DS4_N_NEXTN_PREDICT > 0 ? 1u : 0u);
         g->ssd_layer_slot   = xmalloc(n_ssd_layers * NE * sizeof(int32_t));
+#ifdef __APPLE__
+        if (!tensor_parallel && E == 5632u && LD == 1536u && FE == 7168u && NE == 512u &&
+            g->ssd_up_exp_bytes == LD * FE / 32u * 17u && g->ssd_dn_exp_bytes == g->ssd_up_exp_bytes &&
+            g->ssd_n_slots >= NE && ds4_gpu_m5_flash_m1_max())
+            g->ssd_freq = xcalloc(n_ssd_layers * NE, sizeof(*g->ssd_freq));
+#endif
         g->ssd_top_idx_host = xmalloc((size_t)T * K * sizeof(int32_t));
         g->ssd_slots_host   = xmalloc((size_t)T * K * sizeof(int32_t));
 #ifdef __APPLE__
@@ -75929,6 +75962,16 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                 w->token_embd->abs_offset, w->token_embd->type, T, E, V, WR) != 0;
     }
 
+    if (g->ssd_freq) {
+        // Only demand history ages. Slot mappings and weights stay valid.
+        if (T >= 64u) g->ssd_freq_steps = 0;
+        else if (g->ssd_freq_steps++ == 8u) {
+            g->ssd_freq_steps = 1u;
+            const size_t layers = g_ds4_m5.n_blocks + (DS4_N_NEXTN_PREDICT > 0 ? 1u : 0u);
+            for (size_t i = 0; i < layers * NE; i++) g->ssd_freq[i] >>= 1;
+        }
+    }
+
     /* Even a short prompt faults in many experts with an empty cache.
      * On a follow-up, avoid extra reads for a handful of tokens. A large
      * warm cache usually covers almost all routes in a small addition. */
@@ -76109,6 +76152,14 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                 if (nano && T == 2048u) {
                     ok = ok && ds4_gpu_m5_nano_pair_tensor(part, g->moe_h, g->latent,
                             lists, counts, ids, m->map, m->size, l->ffn_up_exps->abs_offset,
+                            l->ffn_down_exps->abs_offset, g_ds4_m5.sqrelu_clamp);
+                } else if ((T == 2048u || T == 4096u || T == 6144u) &&
+                           LD == 1536u && FE == 7168u && NE == 512u && K == 10u &&
+                           up == DS4_TENSOR_MXFP4 && down == DS4_TENSOR_MXFP4 &&
+                           ds4_gpu_m5_flash_m1_max()) {
+                    ok = ok && ds4_gpu_m5_flash_pair_tensor(part, g->moe_h, g->latent,
+                            lists, counts, ids, g->ssd_up_pool, g->ssd_dn_pool, nw, T,
+                            m->map, m->size, l->ffn_up_exps->abs_offset,
                             l->ffn_down_exps->abs_offset, g_ds4_m5.sqrelu_clamp);
                 } else
 #endif
