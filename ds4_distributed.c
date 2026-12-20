@@ -7631,6 +7631,40 @@ static int dist_worker_handle_work(
     return rc;
 }
 
+/* Exercise the private WORK parser without starting a worker or loading weights. */
+bool ds4_dist_test_short_glm53_work(ds4_engine *engine, char *err, size_t errlen) {
+    ds4_dist_worker_state state = {.engine = engine, .ctx_size = 2, .layer_start = 31, .layer_end = 31};
+    const int tokens[] = {17, 42};
+    struct {
+        ds4_dist_work_fixed work;
+        uint32_t ids[2];
+        float hidden[2][4096]; /* Only one of four streams per token. */
+    } frame = {
+        .work = {.layer_start = 31, .layer_end = 31, .n_tokens = 2, .route_count = 1,
+                 .flags = DS4_DIST_WORK_F_INPUT_HC, .token_bytes = sizeof(frame.ids),
+                 .input_hc_bits = 32, .input_hc_bytes = sizeof(frame.hidden)},
+        .ids = {htonl(tokens[0]), htonl(tokens[1])},
+    };
+    dist_u64_to_halves(DS4_DIST_TOKEN_HASH_INIT, &frame.work.prefix_hash_hi, &frame.work.prefix_hash_lo);
+    dist_u64_to_halves(dist_token_hash_prefix(tokens, 2), &frame.work.result_hash_hi, &frame.work.result_hash_lo);
+    dist_work_to_wire(&frame.work);
+
+    int fd[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fd) != 0) return false;
+    ds4_dist_worker_upstream upstream;
+    dist_worker_upstream_init(&upstream, &state, fd[0]);
+    int rc = dist_worker_process_work_payload(&state, &upstream, &frame, sizeof(frame));
+    dist_worker_upstream_destroy(&upstream);
+    close(fd[0]);
+    uint32_t kind, bytes;
+    void *payload = NULL;
+    bool rejected = rc > 0 && dist_recv_result_alloc(fd[1], NULL, 0, &kind, NULL, &payload,
+                                                      &bytes, err, errlen) == DS4_DIST_RECV_REMOTE_ERROR;
+    free(payload);
+    close(fd[1]);
+    return rejected;
+}
+
 /* =========================================================================
  * Worker Prefetch Queue
  * ========================================================================= */

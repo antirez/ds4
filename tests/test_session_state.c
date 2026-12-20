@@ -874,7 +874,83 @@ static void test_qwen4_sampling(void) {
     g_ds4_shape = saved;
 }
 
+static void test_pipeline_hidden_width(void) {
+    const ds4_shape saved = g_ds4_shape;
+    g_ds4_shape = DS4_SHAPE_GLM53;
+    assert(ds4_engine_hidden_f32_values(NULL) == 16384);
+    extern bool ds4_dist_test_short_glm53_work(ds4_engine *, char *, size_t);
+    ds4_engine e = {.vocab.n_vocab = DS4_N_VOCAB};
+    char err[128];
+    assert(ds4_dist_test_short_glm53_work(&e, err, sizeof(err)));
+    assert(strcmp(err, "input hidden-state size does not match token span") == 0);
+    g_ds4_shape = DS4_SHAPE_GLM52;
+    assert(ds4_engine_hidden_f32_values(NULL) == 6144);
+    g_ds4_shape = DS4_SHAPE_FLASH;
+    assert(ds4_engine_hidden_f32_values(NULL) == 16384);
+    g_ds4_shape = saved;
+}
+
+#ifndef DS4_NO_GPU
+static void test_glm53_pipeline(void) {
+    const char *path = getenv("DS4_TEST_GLM53_MODEL");
+    if (!path || !*path) {
+        fprintf(stderr, "GLM 5.3 pipeline skipped (set DS4_TEST_GLM53_MODEL)\n");
+        return;
+    }
+    ds4_engine_options opt = {
+        .model_path = path, .context_size = 512, .n_threads = 1,
+#ifdef __APPLE__
+        .backend = DS4_BACKEND_METAL,
+#else
+        .backend = DS4_BACKEND_CUDA,
+#endif
+    };
+    ds4_engine *e = NULL;
+    assert(ds4_engine_open(&e, &opt) == 0);
+    assert(ds4_engine_is_glm53(e));
+    const uint32_t last = ds4_model_normal_layer_count() - 1;
+    const int tokens[] = {17, 42, 83, 105};
+    const size_t width = ds4_engine_hidden_f32_values(e);
+    float *hidden = xcalloc(4 * width, sizeof(float));
+    float *returned = xcalloc(4 * width, sizeof(float));
+    float *expected = xmalloc(DS4_N_VOCAB * sizeof(float));
+    char err[256];
+    ds4_session *full, *first, *second;
+    assert(ds4_session_create(&full, e, opt.context_size) == 0);
+    /* Match chunk sizes while forcing a nonzero offset on both ranks. */
+    full->glm_graph.indexed_prefill_cap = 2;
+    assert(ds4_session_eval_layer_slice(full, tokens, 4, 0, 0, last,
+                                        NULL, NULL, true, expected, err, sizeof(err)) == 0);
+    ds4_session_free(full);
+
+    /* Share resident weights but allocate independent slice graphs and KV. */
+    e->distributed.role = DS4_DISTRIBUTED_WORKER;
+    e->distributed.layers = (ds4_distributed_layers){.set = true, .end = 30};
+    assert(ds4_session_create(&first, e, opt.context_size) == 0);
+    e->distributed.layers = (ds4_distributed_layers){.set = true, .start = 31, .end = last};
+    assert(ds4_session_create(&second, e, opt.context_size) == 0);
+    first->glm_graph.indexed_prefill_cap = second->glm_graph.indexed_prefill_cap = 2;
+    assert(ds4_session_eval_layer_slice(first, tokens, 4, 0, 0, 30,
+                                        NULL, hidden, false, NULL, err, sizeof(err)) == 0);
+    for (size_t i = 1; i < 4; i++)
+        assert(memcmp(hidden + (i - 1) * width, hidden + i * width, width * sizeof(float)));
+    assert(ds4_session_eval_layer_slice(second, tokens, 4, 0, 31, last,
+                                        hidden, returned, false, NULL, err, sizeof(err)) == 0);
+    assert(ds4_session_eval_output_head_from_hc(first, returned, 4, first->logits,
+                                                err, sizeof(err)) == 0);
+    for (uint32_t i = 0; i < DS4_N_VOCAB; i++)
+        assert(fabsf(first->logits[i] - expected[i]) < 1e-3f);
+    ds4_session_free(second);
+    ds4_session_free(first);
+    ds4_engine_close(e);
+    free(expected);
+    free(returned);
+    free(hidden);
+}
+#endif
+
 int main(void) {
+    test_pipeline_hidden_width();
     test_qwen4_sampling();
     test_dspark_tp_verify_flags();
     test_dspark_tp_split_reserve();
@@ -892,6 +968,7 @@ int main(void) {
     test_glm_mixed_ssd_prefill();
 #endif
     test_glm_spec_rollback();
+    test_glm53_pipeline();
 #endif
 #if !defined(DS4_NO_GPU) && !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
     test_spark_dspark_policy();
