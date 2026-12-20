@@ -3043,10 +3043,10 @@ static void test_metal_inplace_rope_pair_exact(void) {
     TEST_ASSERT(total_affine_tail_mismatch == 0);
 }
 
-static void test_metal_m5_cache_f16(void) {
-    /* 32 queries use paired attention and matrix scoring. One uses split
-     * attention and scalar scoring. Keep even the sparse walk above 256. */
-    enum { N = 305, T = 32, H = 2, D = 256, IH = 4, ID = 128, K = 265 };
+static void test_metal_m5_cache_f16(int H) {
+    /* At 32 rows, test one head pair and a full group of four.
+     * One row uses split attention. Keep even the sparse walk above 256. */
+    enum { N = 305, T = 32, D = 256, IH = 4, ID = 128, K = 265 };
     const size_t page = (size_t)getpagesize();
     void *model = NULL;
     TEST_ASSERT(posix_memalign(&model, page, page) == 0);
@@ -5478,7 +5478,8 @@ static void test_metal_kernel_group(void) {
     test_metal_compressor_ratio4_replay_pack_exact();
     test_metal_compressor_ratio4_direct_pool_exact();
     test_metal_inplace_rope_pair_exact();
-    test_metal_m5_cache_f16();
+    test_metal_m5_cache_f16(2);
+    test_metal_m5_cache_f16(4);
     test_metal_contiguous_f32_f16_roundtrip_exact();
     test_metal_gathered_kv_stage_exact();
     test_metal_contiguous_compressed_f16_attention_exact();
