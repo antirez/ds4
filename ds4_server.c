@@ -23943,8 +23943,8 @@ static void ds4_server_unit_tests_run(void) {
     test_render_chat_prompt_text_renders_tools_before_system();
     test_render_glm_chat_prompt_text();
     test_mistral5_literal_controls();
-    test_mistral5_tool_round_trip();
     test_mistral5_split_calls();
+    test_mistral5_tool_round_trip();
     test_render_qwen_chat_prompt_text();
     test_render_qwen_tool_round_trip();
     test_qwen_tool_visible_checkpoint_boundary();
