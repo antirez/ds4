@@ -55036,6 +55036,9 @@ enum {
     M5_K_MOE_DOWN_ACCUM,
     M5_K_MOE_UP_MXFP4,
     M5_K_MOE_DOWN_MXFP4,
+    M5_K_MUL_MV_F32_TOK,
+    M5_K_EXPERT_MM64,
+    M5_K_ATTN_QUAD,
     M5_K_DENSE_GEMV,
     M5_K_TP_FILTER,
     M5_K_LAYERNORM_F16,
@@ -55073,6 +55076,9 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_moe_experts_down_accum",
     "kernel_m5_moe_up_sqrelu_mxfp4",
     "kernel_m5_moe_down_accum_mxfp4",
+    "kernel_m5_mul_mv_f32_4_tok",
+    "kernel_m5_expert_mm64",
+    "kernel_m5_attn_quad",
     "kernel_m5_dense_gemv",
     "kernel_m5_tp_filter_experts",
     "kernel_m5_layernorm_f16",
@@ -55405,12 +55411,48 @@ int ds4_gpu_m5_attn_nope_mqa_tensor(
                m5_dispatch(M5_K_ATTN_MERGE, &parts, sizeof(parts), merge, 2,
                            MTLSizeMake(n_heads * n_tokens, 1, 1), MTLSizeMake(256, 1, 1));
     }
+    static int quad = -1;
+    if (quad < 0) quad = !(getenv("DS4_M5_ATTN_QUAD") && getenv("DS4_M5_ATTN_QUAD")[0] == '0');
+    if (quad && head_dim == 256 && n_kv_heads == 1 && n_heads % 4 == 0 && n_tokens >= 32)
+        return m5_dispatch(M5_K_ATTN_QUAD, &args, sizeof(args), b, 5,
+                           MTLSizeMake(n_heads / 4, n_tokens, 1), MTLSizeMake(256, 1, 1));
     if (head_dim == 256 && n_kv_heads == 1 && n_heads % 2 == 0 && n_tokens >= 32)
         return m5_dispatch(cache_f16 ? M5_K_ATTN_PAIR_F16 : M5_K_ATTN_PAIR, &args, sizeof(args), b, 5,
                            MTLSizeMake(n_heads / 2, n_tokens, 1), MTLSizeMake(256, 1, 1));
     const NSUInteger tg = head_dim == 256u ? 256u : (head_dim >= 128u ? 128u : 64u);
     return m5_dispatch(attn, &args, sizeof(args), b, 5,
                        MTLSizeMake(n_heads, n_tokens, 1), MTLSizeMake(tg, 1, 1));
+}
+
+/* F32 weights times n_tok activation rows, bit-identical per row to the
+ * plain vectorized matvec (kernel_mul_mv_f32_f32_4, nr0 = 2) that
+ * ds4_gpu_matmul_f32_tensor uses for n_tok > 8, but reading each weight block
+ * once per 8 rows. Returns 0 without encoding when the shape does not fit,
+ * including inputs wider than one block per lane. */
+int ds4_gpu_m5_matmul_f32_tok_tensor(
+        ds4_gpu_tensor *out, const void *model_map, uint64_t model_size, uint64_t weight_offset,
+        uint64_t in_dim, uint64_t out_dim, const ds4_gpu_tensor *x, uint64_t n_tok) {
+    if (n_tok <= 8u || n_tok > UINT32_MAX || in_dim < 32u || (in_dim % 4u) != 0 ||
+        (out_dim % 2u) != 0 || in_dim > UINT32_MAX || out_dim > UINT32_MAX) return 0;
+    const uint32_t nsg = (uint32_t)((in_dim + 127u) / 128u > 8u ? 8u : (in_dim + 127u) / 128u);
+    /* Exact only while each lane walks at most one 32-value block (one
+     * partial per lane, no cross-block sum): Metal compiles with fast math,
+     * so a second block's add may be associated differently than in
+     * kernel_mul_mv_f32_f32_4. Nano's 3072-wide gate fits; Flash's 5632 does
+     * not and keeps the per-row matvec. */
+    if (in_dim > 512u * nsg) return 0;
+    struct { uint32_t ne00, ne01, n_tok, nsg; uint64_t nb01; } args = {
+        (uint32_t)in_dim, (uint32_t)out_dim, (uint32_t)n_tok, nsg, in_dim * sizeof(float)
+    };
+    qwen4_bind b[3];
+    if (!qwen4_bind_weight(&b[0], model_map, model_size, weight_offset, in_dim * out_dim * sizeof(float), "m5 f32 tok w") ||
+        !qwen4_bind_tensor(&b[1], x, n_tok * in_dim * sizeof(float), "m5 f32 tok x") ||
+        !qwen4_bind_tensor(&b[2], out, n_tok * out_dim * sizeof(float), "m5 f32 tok out")) {
+        return 0;
+    }
+    return m5_dispatch(M5_K_MUL_MV_F32_TOK, &args, sizeof(args), b, 3,
+                       MTLSizeMake((NSUInteger)(out_dim / 2u), (NSUInteger)((n_tok + 7u) / 8u), 1),
+                       MTLSizeMake(32, nsg, 1));
 }
 
 int ds4_gpu_m5_moe_router_tensor(
@@ -55457,6 +55499,11 @@ int ds4_gpu_m5_expert_mm_tensor(
         !(pool ? qwen4_bind_tensor(&b[4], pool, bytes, "m5 pool") :
                  qwen4_bind_weight(&b[4], map, size, offset, bytes, "m5 weights")) ||
         !qwen4_bind_tensor(&b[5], out, pairs * rows * 4, "m5 output")) return 0;
+    static int r64 = -1;
+    if (r64 < 0) r64 = !(getenv("DS4_M5_EXPERT_R64") && getenv("DS4_M5_EXPERT_R64")[0] == '0');
+    if (r64 && rows % 64u == 0)
+        return m5_dispatch(M5_K_EXPERT_MM64, &args, sizeof(args), b, 6,
+                           MTLSizeMake(rows / 64u, ne, tiles), MTLSizeMake(256, 1, 1));
     return m5_dispatch(M5_K_EXPERT_MM, &args, sizeof(args), b, 6,
                        MTLSizeMake(rows / 32u, ne, tiles), MTLSizeMake(128, 1, 1));
 }

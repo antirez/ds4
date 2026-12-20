@@ -4011,6 +4011,12 @@ int ds4_gpu_m5_dense_gemv_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         const void *model_map, uint64_t model_size, uint64_t w_offset, uint32_t weight_type,
         uint32_t n_tokens, uint32_t in_dim, uint32_t out_dim);
+#ifdef __APPLE__
+/* Mistral 5 prefill: F32 weights times n_tok > 8 rows, bit-identical per row
+ * to ds4_gpu_matmul_f32_tensor. Returns 0 when the shape does not fit. */
+int ds4_gpu_m5_matmul_f32_tok_tensor(ds4_gpu_tensor *out, const void *model_map, uint64_t model_size,
+        uint64_t weight_offset, uint64_t in_dim, uint64_t out_dim, const ds4_gpu_tensor *x, uint64_t n_tok);
+#endif
 void ds4_gpu_m5_set_decode_pos_tensor(const ds4_gpu_tensor *d_pos0);
 
 /* Filter top-K expert indices/weights to a contiguous TP shard [exp_first, exp_first + exp_count).
