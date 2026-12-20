@@ -8480,6 +8480,7 @@ static bool openai_sse_stream_update(int fd, server *s, const request *r, const 
     const char *think_close = syntax_think_close(r->model_syntax);
     const size_t think_close_len = strlen(think_close);
 
+    if (r->mistral.opened && !st->checked_think_prefix) st->mode = OPENAI_STREAM_THINKING;
     if (st->mode == OPENAI_STREAM_THINKING) {
         if (!st->checked_think_prefix) {
             const char *open = think_open;
@@ -9207,6 +9208,7 @@ static bool responses_sse_stream_update(int fd, const request *r,
     const char *think_close = syntax_think_close(r->model_syntax);
     const size_t think_close_len = strlen(think_close);
 
+    if (r->mistral.opened && !st->checked_think_prefix) st->mode = RESP_STREAM_THINKING;
     if (st->mode == RESP_STREAM_THINKING) {
         if (!st->checked_think_prefix) {
             /* The chat template ends the prompt with the literal `<think>` (or
@@ -10119,6 +10121,7 @@ static bool anthropic_sse_stream_update(int fd, server *s, const request *r, con
     const char *think_close = syntax_think_close(r->model_syntax);
     const size_t think_close_len = strlen(think_close);
 
+    if (r->mistral.opened && !st->checked_think_prefix) st->mode = ANTH_STREAM_THINKING;
     if (st->mode == ANTH_STREAM_THINKING) {
         if (!st->checked_think_prefix) {
             const char *open = think_open;
@@ -19047,8 +19050,46 @@ static void test_render_chat_prompt_text_renders_tools_before_system(void) {
     chat_msgs_free(&msgs);
 }
 
+static void test_mistral5_stream_controls(request *r, const char *raw, const char *visible,
+                                          const char *unexpected) {
+    const size_t len = strlen(raw);
+    api_style apis[] = {API_OPENAI, API_RESPONSES, API_ANTHROPIC};
+    for (int i = 0; i < 3; i++) {
+        int sv[2];
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        r->api = apis[i];
+        if (r->api == API_OPENAI) {
+            openai_stream st;
+            openai_stream_start(r, &st);
+            TEST_ASSERT(openai_sse_stream_update(sv[0], NULL, r, "chat", &st, raw, len, false));
+            openai_stream_free(&st);
+        } else if (r->api == API_RESPONSES) {
+            responses_stream st;
+            responses_stream_init(r, &st);
+            st.active = true;
+            TEST_ASSERT(responses_sse_stream_update(sv[0], r, &st, raw, len, false));
+            responses_stream_free(&st);
+        } else {
+            anthropic_stream st;
+            TEST_ASSERT(anthropic_sse_start_live(sv[0], r, "msg", 5, &st));
+            TEST_ASSERT(anthropic_sse_stream_update(sv[0], NULL, r, "msg", &st, raw, len, false));
+            anthropic_stream_free(&st);
+        }
+        shutdown(sv[0], SHUT_WR);
+        char *out = read_socket_text(sv[1]);
+        TEST_ASSERT(strstr(out, visible) && !strstr(out, unexpected));
+        if (r->mistral.opened) {
+            if (r->api == API_OPENAI) TEST_ASSERT(strstr(out, "\"reasoning_content\":\"plan\""));
+            if (r->api == API_ANTHROPIC) TEST_ASSERT(strstr(out, "\"thinking\":\"plan\""));
+            if (r->api == API_RESPONSES) TEST_ASSERT(!strstr(out, "plan"));
+        }
+        free(out);
+        close(sv[0]); close(sv[1]);
+    }
+}
+
 static void test_mistral5_literal_controls(void) {
-    const char *quote = "The marker [TOOL_CALLS] starts a call and [ARGS] starts its arguments.";
+    const char *quote = "[THINK]quoted[/THINK] The marker [TOOL_CALLS] starts a call and [ARGS] starts its arguments.";
     const char *example = "[TOOL_CALLS]read[ARGS]{}";
     request r;
     request_init(&r, REQ_CHAT, 128);
@@ -19079,34 +19120,7 @@ static void test_mistral5_literal_controls(void) {
     tool_calls_free(&parsed);
 
     TEST_ASSERT(mistral_finish_calls(&r, &raw, true));
-    api_style apis[] = {API_OPENAI, API_RESPONSES, API_ANTHROPIC};
-    for (int i = 0; i < 3; i++) {
-        int sv[2];
-        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
-        r.api = apis[i];
-        if (r.api == API_OPENAI) {
-            openai_stream st;
-            openai_stream_start(&r, &st);
-            TEST_ASSERT(openai_sse_stream_update(sv[0], NULL, &r, "chat", &st, raw.ptr, raw.len, false));
-            openai_stream_free(&st);
-        } else if (r.api == API_RESPONSES) {
-            responses_stream st;
-            responses_stream_init(&r, &st);
-            st.active = true;
-            TEST_ASSERT(responses_sse_stream_update(sv[0], &r, &st, raw.ptr, raw.len, false));
-            responses_stream_free(&st);
-        } else {
-            anthropic_stream st;
-            TEST_ASSERT(anthropic_sse_start_live(sv[0], &r, "msg", 5, &st));
-            TEST_ASSERT(anthropic_sse_stream_update(sv[0], NULL, &r, "msg", &st, raw.ptr, raw.len, false));
-            anthropic_stream_free(&st);
-        }
-        shutdown(sv[0], SHUT_WR);
-        char *out = read_socket_text(sv[1]);
-        TEST_ASSERT(strstr(out, quote) && !strstr(out, example));
-        free(out);
-        close(sv[0]); close(sv[1]);
-    }
+    test_mistral5_stream_controls(&r, raw.ptr, quote, example);
 
     /* An unfinished second call must not publish the complete first call. */
     mistral_note_control(&r.mistral, "[TOOL_CALLS]", raw.len, false);
@@ -19118,6 +19132,11 @@ static void test_mistral5_literal_controls(void) {
     TEST_ASSERT(!parsed.len && !strcmp(content, quote));
     free(content);
     buf_free(&raw);
+
+    r.mistral.calls.len = 0;
+    mistral_note_control(&r.mistral, "[THINK]", 0, false);
+    mistral_note_control(&r.mistral, "[/THINK]", strlen("[THINK]plan"), true);
+    test_mistral5_stream_controls(&r, "[THINK]plan[/THINK]answer", "answer", "[THINK]");
     request_free(&r);
 }
 
