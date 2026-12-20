@@ -596,7 +596,7 @@ struct ds4_metal_args_m5_dsa_select {
 
 /* Share 32 keys across Q query heads. Slide the final tile inward so every
  * matrix load stays in bounds, and store only this tile's causal scores. */
-template<uint Q>
+template<uint Q, bool QueryFirst = false>
 kernel void kernel_m5_dsa_scores_mm(
         constant ds4_metal_args_m5_dsa_select &a,
         device const float *qi, device const float *wi,
@@ -604,6 +604,7 @@ kernel void kernel_m5_dsa_scores_mm(
         uint2 group [[threadgroup_position_in_grid]],
         ushort tid [[thread_index_in_threadgroup]],
         ushort sg [[simdgroup_index_in_threadgroup]]) {
+    if (QueryFirst) group = group.yx;
     const uint stride = a.pos0 + a.n_tokens;
     const uint nq = Q / a.idx_heads;
     const uint t0 = min(group.y * nq, a.n_tokens - nq);
@@ -639,6 +640,7 @@ kernel void kernel_m5_dsa_scores_mm(
 
 template [[host_name("kernel_m5_dsa_scores_mm")]] kernel decltype(kernel_m5_dsa_scores_mm<32>) kernel_m5_dsa_scores_mm<32>;
 template [[host_name("kernel_m5_dsa_scores_mm128")]] kernel decltype(kernel_m5_dsa_scores_mm<128>) kernel_m5_dsa_scores_mm<128>;
+template [[host_name("kernel_m5_dsa_scores_mm_query_first")]] kernel decltype(kernel_m5_dsa_scores_mm<32, true>) kernel_m5_dsa_scores_mm<32, true>;
 
 /* One SIMD group scores one key. Selection sees only the causal prefix. */
 kernel void kernel_m5_dsa_scores(

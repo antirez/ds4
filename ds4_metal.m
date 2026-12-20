@@ -55027,6 +55027,7 @@ enum {
     M5_K_DSA_SCORES,
     M5_K_DSA_SCORES_MM,
     M5_K_DSA_SCORES_MM128,
+    M5_K_DSA_SCORES_MM_QUERY_FIRST,
     M5_K_DSA_SELECT,
     M5_K_DSA_SELECT1024,
     M5_K_DSA_SCORES_ROWS4,
@@ -55066,6 +55067,7 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_dsa_scores",
     "kernel_m5_dsa_scores_mm",
     "kernel_m5_dsa_scores_mm128",
+    "kernel_m5_dsa_scores_mm_query_first",
     "kernel_m5_dsa_select",
     "kernel_m5_dsa_select1024",
     "kernel_m5_dsa_scores_rows4",
@@ -55384,9 +55386,15 @@ int ds4_gpu_m5_dsa_select_tensor(
         const bool wide = width >= 16384 && n_tokens % wide_nq == 0 &&
                           (uint64_t)width * n_tokens >= 16384u * 128u;
         const uint32_t nq = wide ? wide_nq : 32u / idx_heads;
-        if (!m5_dispatch(wide ? M5_K_DSA_SCORES_MM128 : M5_K_DSA_SCORES_MM, &args, sizeof(args), b, 4,
-                         MTLSizeMake((width + 31) / 32, (n_tokens + nq - 1) / nq, 1),
-                         MTLSizeMake(128, 1, 1))) return 0;
+        const uint32_t keys = (width + 31) / 32, queries = (n_tokens + nq - 1) / nq;
+        int kernel = wide ? M5_K_DSA_SCORES_MM128 : M5_K_DSA_SCORES_MM;
+        MTLSize grid = MTLSizeMake(keys, queries, 1);
+        /* On M5 Ultra, group adjacent queries before the key tile leaves cache. */
+        if (!wide && width >= 524288 && n_tokens >= 32 && ds4_gpu_device_name_contains("M5 Ultra")) {
+            kernel = M5_K_DSA_SCORES_MM_QUERY_FIRST;
+            grid = MTLSizeMake(queries, keys, 1);
+        }
+        if (!m5_dispatch(kernel, &args, sizeof(args), b, 4, grid, MTLSizeMake(128, 1, 1))) return 0;
     } else if (idx_head_dim == 128 && (idx_heads == 4 || idx_heads == 8)) {
         const uint32_t groups = (width + 7u) / 8u < 1024u ? (width + 7u) / 8u : 1024u;
         if (!m5_dispatch(idx_heads == 4 ? M5_K_DSA_SCORES_ROWS4 : M5_K_DSA_SCORES_ROWS8, &args, sizeof(args), b, 4,
