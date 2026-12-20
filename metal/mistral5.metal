@@ -716,9 +716,10 @@ static inline uint m5_score_key(float x) {
     return bits ^ ((bits >> 31) ? ~0u : 0x80000000u);
 }
 
-// Nano decode: reuse each key across four heads and, for MTP, across
+// Reuse each key across all index heads and, for MTP, across
 // both queries. Keep the four-term dot and the head accumulation order.
-kernel void kernel_m5_dsa_scores_nano(
+template<uint H>
+kernel void kernel_m5_dsa_scores_decode(
         constant ds4_metal_args_m5_dsa_select &a,
         device const float *qi, device const float *wi,
         device const float *keys, device float *scores,
@@ -733,8 +734,8 @@ kernel void kernel_m5_dsa_scores_nano(
     for (uint t = 0; t < a.n_tokens; t++) {
         if (j > a.pos0 + t) continue;
         float score = 0.0f;
-        FOR_UNROLL (uint h = 0; h < 4; h++) {
-            const uint qh = t * 4 + h;
+        FOR_UNROLL (uint h = 0; h < H; h++) {
+            const uint qh = t * H + h;
             float dot = 0.0f;
             FOR_UNROLL (uint i = 0; i < 4; i++) dot += qi[qh * 128 + i * 32 + lane] * key[i];
             score += wi[qh] * max(0.0f, simd_sum(dot));
@@ -742,6 +743,10 @@ kernel void kernel_m5_dsa_scores_nano(
         if (!lane) scores[(uint64_t)t * width + j] = score * rsqrt((float)(a.idx_heads * a.idx_head_dim));
     }
 }
+
+typedef decltype(kernel_m5_dsa_scores_decode<4>) m5_dsa_decode_fn;
+template [[host_name("kernel_m5_dsa_scores_nano")]] kernel m5_dsa_decode_fn kernel_m5_dsa_scores_decode<4>;
+template [[host_name("kernel_m5_dsa_scores_flash")]] kernel m5_dsa_decode_fn kernel_m5_dsa_scores_decode<8>;
 
 // Split very long decode rows over independent blocks. Each radix pass
 // writes a private histogram. Its reduction advances the same threshold
