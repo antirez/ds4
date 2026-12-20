@@ -3410,6 +3410,44 @@ static void test_metal_gathered_kv_stage_exact(void) {
     ds4_gpu_tensor_free(raw_base);
 }
 
+static void test_metal_m5_pair_one_row_scratch(void) {
+    enum { heads = 2, dim = 256, top = 257, pos = 258, width = heads * dim };
+    const size_t bytes = 2 * width * sizeof(float);
+    const size_t parts = heads * 8 * 258 * sizeof(float);
+    ds4_gpu_tensor *q = ds4_gpu_tensor_alloc(bytes);
+    ds4_gpu_tensor *kv = ds4_gpu_tensor_alloc((pos + 2) * dim * sizeof(float));
+    ds4_gpu_tensor *sel = ds4_gpu_tensor_alloc(2 * top * sizeof(int32_t));
+    ds4_gpu_tensor *out = ds4_gpu_tensor_alloc(bytes);
+    ds4_gpu_tensor *scratch = ds4_gpu_tensor_alloc(2 * parts);
+    ds4_gpu_tensor *one = ds4_gpu_tensor_view(scratch, 0, parts);
+    TEST_ASSERT(q && kv && sel && out && one);
+    if (q && kv && sel && out && one) {
+        float *x = ds4_gpu_tensor_contents(q), *keys = ds4_gpu_tensor_contents(kv);
+        int32_t *idx = ds4_gpu_tensor_contents(sel);
+        for (int i = 0; i < 2 * width; i++) x[i] = sinf(i * 0.07f);
+        for (int i = 0; i < (pos + 2) * dim; i++) keys[i] = cosf(i * 0.03f);
+        for (int i = 0; i < 2 * top; i++) idx[i] = i < top ? i : pos + 1 - (i - top);
+        float ref[2 * width], got[2 * width];
+        const bool quality = ds4_gpu_quality_enabled();
+        ds4_gpu_set_quality(true);
+        TEST_ASSERT(ds4_gpu_m5_attn_nope_mqa_tensor(out, scratch, q, kv, kv, sel,
+                                                   2, pos, heads, 1, dim, top));
+        TEST_ASSERT(ds4_gpu_tensor_read(out, 0, ref, bytes));
+        memset(ds4_gpu_tensor_contents(out), 0, bytes);
+        TEST_ASSERT(ds4_gpu_m5_attn_nope_mqa_tensor(out, one, q, kv, kv, sel,
+                                                   2, pos, heads, 1, dim, top));
+        TEST_ASSERT(ds4_gpu_tensor_read(out, 0, got, bytes));
+        TEST_ASSERT(!memcmp(ref, got, bytes));
+        ds4_gpu_set_quality(quality);
+    }
+    ds4_gpu_tensor_free(one);
+    ds4_gpu_tensor_free(scratch);
+    ds4_gpu_tensor_free(out);
+    ds4_gpu_tensor_free(sel);
+    ds4_gpu_tensor_free(kv);
+    ds4_gpu_tensor_free(q);
+}
+
 static void test_metal_contiguous_compressed_f16_attention_exact(void) {
     const uint32_t head_dim = 512;
     const uint32_t n_head = 2;
@@ -5289,6 +5327,7 @@ static void test_metal_kernel_group(void) {
     test_metal_inplace_rope_pair_exact();
     test_metal_contiguous_f32_f16_roundtrip_exact();
     test_metal_gathered_kv_stage_exact();
+    test_metal_m5_pair_one_row_scratch();
     test_metal_contiguous_compressed_f16_attention_exact();
     test_metal_compressed_selection_causality();
     test_metal_persistent_zero_attention_mask_exact();
