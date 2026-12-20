@@ -1003,8 +1003,15 @@ def test_server_and_snapshot_roundtrip(tmp: str) -> None:
     models, c1_a, c2_a = run_server_once([])
     ids = [m["id"] for m in models["data"]]
     assert "mistral-5-mini" in ids and "mistral-5-mini-chat" in ids and "mistral-5-mini-reasoner" in ids, f"unexpected models: {ids}"
-    kv_files = [f for f in os.listdir(kv_dir) if f.endswith(".ds4kv") or f.endswith(".kv") or not f.startswith(".")]
-    assert len(kv_files) > 0, f"expected saved KV snapshot in {kv_dir}"
+    kv_files = [f for f in os.listdir(kv_dir) if f.endswith(".kv")]
+    assert kv_files, f"expected saved KV snapshot in {kv_dir}"
+    for name in kv_files:
+        with open(os.path.join(kv_dir, name), "rb") as fp:
+            header = fp.read(52)
+            assert header[:3] == b"KVC"
+            payload_bytes, text_bytes = struct.unpack_from("<QI", header, 40)
+            assert payload_bytes > 0
+            assert os.fstat(fp.fileno()).st_size == len(header) + text_bytes + payload_bytes
 
     # Restart server pointing at the same --kv-disk-dir (with --ssd-streaming when on GPU!)
     extra = ["--ssd-streaming", "--ssd-streaming-cache-experts", "8"] if gpu_flag else []
