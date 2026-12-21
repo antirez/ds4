@@ -850,14 +850,20 @@ static bool kv_cache_file_text_matches(const char *path, const char sha[41],
 static bool kv_cache_existing_compatible(ds4_kvstore *kc, const char *path,
                                          const char sha[41],
                                          const char *text, size_t text_len,
-                                         int model_id, int quant_bits, int ctx_size) {
+                                         int model_id, int quant_bits, int ctx_size,
+                                         uint32_t tokens_len) {
     if (access(path, F_OK) != 0) return false;
     ds4_kvstore_entry e = {0};
     if (!ds4_kvstore_read_entry_file(path, sha, &e)) return false;
+    /* A visible-text key can stay the same while hidden reasoning or tool
+     * calls grow the token prefix.  Keep the existing payload only when it
+     * represents the same token length; otherwise replace it with the newer
+     * checkpoint instead of silently preserving stale KV rows. */
     bool compatible = e.model_id == (uint8_t)model_id &&
                       (!kc->reject_different_quant ||
                        e.quant_bits == (uint8_t)quant_bits) &&
                       e.ctx_size <= (uint32_t)ctx_size &&
+                      e.tokens == tokens_len &&
                       kv_cache_file_text_matches(path, sha, text, text_len);
     ds4_kvstore_entry_free(&e);
     if (!compatible) {
@@ -1003,8 +1009,12 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
 
     if (kv_cache_existing_compatible(kc, path, sha, text, text_len,
                                      model_id,
-                                     quant_bits, ds4_session_ctx(session))) {
+                                     quant_bits, ds4_session_ctx(session),
+                                     (uint32_t)store_tokens.len)) {
         kv_cache_rewrite_trailer(kc, path, text, hooks);
+        kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                "%s: kv cache kept existing tokens=%d reason=%s",
+                kv_log_name(kc), store_tokens.len, reason);
         free(text);
         free(path);
         ds4_tokens_free(&store_tokens);
