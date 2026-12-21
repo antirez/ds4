@@ -129,7 +129,7 @@ The server listens at `http://127.0.0.1:8000` by default; see [serving](docs/SER
 for API access and multiple sessions.
 
 The interactive CLI keeps a multi-turn conversation. Use `/help`, `/read FILE`,
-`/ctx N`, and `/quit`. Ctrl+C interrupts generation and returns to the prompt.
+`/save FILE`, `/ctx N`, and `/quit`. Ctrl+C interrupts generation and returns to the prompt.
 Run each binary with `--help` for its full options.
 
 ### Native coding agent
