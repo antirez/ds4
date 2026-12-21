@@ -866,15 +866,10 @@ static bool kv_cache_existing_compatible(ds4_kvstore *kc, const char *path,
                       e.tokens == tokens_len &&
                       kv_cache_file_text_matches(path, sha, text, text_len);
     ds4_kvstore_entry_free(&e);
-    if (!compatible) {
-        if (unlink(path) == 0) {
-            kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
-                    "%s: kv cache replaced incompatible file %s",
-                    kv_log_name(kc), path);
-        }
-        return false;
-    }
-    return true;
+    /* Do not unlink an incompatible file here: the caller writes a temporary
+     * file and atomically renames it over this path.  If the write fails or
+     * is interrupted, the previous checkpoint must remain usable. */
+    return compatible;
 }
 
 static bool kv_trailer_serialized_size(const ds4_kvstore_trailer_hooks *hooks,
