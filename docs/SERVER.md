@@ -134,7 +134,7 @@ Disk caching saves useful prefixes across slot reuse and server restarts:
 
 ```sh
 ./ds4-server --ctx 100000 \
-  --kv-disk-dir /tmp/ds4-kv --kv-disk-space-mb 8192
+  --kv-disk-dir ~/.ds4/kv --kv-disk-space-mb 8192
 ```
 
 Clients can resend complete conversation histories. The server first tries
@@ -167,7 +167,7 @@ part of the prefix.
 
 `--tool-memory-max-ids` bounds this map.
 `--disable-exact-dsml-tool-replay` disables it for diagnostic comparisons.
-Use `--trace /tmp/ds4-trace.txt` to record prompt rendering, cache decisions,
+Use `--trace ~/.ds4/trace.txt` to record prompt rendering, cache decisions,
 generated text, and tool-parser events. Traces can contain sensitive content.
 
 Cache formats are implementation details. The current header and extension
