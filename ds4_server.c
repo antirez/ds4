@@ -5800,52 +5800,164 @@ static bool send_all(int fd, const void *p, size_t n) {
     return true;
 }
 
-static void json_escape(buf *b, const char *s) {
-    buf_putc(b, '"');
-    for (; *s; s++) {
-        unsigned char c = (unsigned char)*s;
-        if (c == '"' || c == '\\') {
-            buf_putc(b, '\\');
-            buf_putc(b, (char)c);
-        } else if (c == '\n') {
-            buf_puts(b, "\\n");
-        } else if (c == '\r') {
-            buf_puts(b, "\\r");
-        } else if (c == '\t') {
-            buf_puts(b, "\\t");
-        } else if (c < 0x20) {
-            buf_printf(b, "\\u%04x", (unsigned)c);
-        } else {
-            buf_putc(b, (char)c);
+/* RFC 3629 lead-byte length and the allowed range of the first continuation
+ * byte. Returns 0 for stray continuations, overlong 2-byte leads, and bytes
+ * that would encode a code point above U+10FFFF. */
+static int utf8_lead_need(unsigned char c, unsigned char *min2, unsigned char *max2) {
+    if (c <= 0x7f) return 1;
+    if (c <= 0xbf) return 0;
+    if (c <= 0xc1) return 0;
+    if (c <= 0xdf) {
+        *min2 = 0x80;
+        *max2 = 0xbf;
+        return 2;
+    }
+    if (c == 0xe0) {
+        *min2 = 0xa0;
+        *max2 = 0xbf;
+        return 3;
+    }
+    if (c <= 0xec) {
+        *min2 = 0x80;
+        *max2 = 0xbf;
+        return 3;
+    }
+    if (c == 0xed) {
+        *min2 = 0x80;
+        *max2 = 0x9f;
+        return 3;
+    }
+    if (c <= 0xef) {
+        *min2 = 0x80;
+        *max2 = 0xbf;
+        return 3;
+    }
+    if (c == 0xf0) {
+        *min2 = 0x90;
+        *max2 = 0xbf;
+        return 4;
+    }
+    if (c <= 0xf3) {
+        *min2 = 0x80;
+        *max2 = 0xbf;
+        return 4;
+    }
+    if (c == 0xf4) {
+        *min2 = 0x80;
+        *max2 = 0x8f;
+        return 4;
+    }
+    return 0;
+}
+
+/* Well-formed sequence length at s, or 0 if ill-formed. On ill-formed input
+ * with n > 0, *ill_len is the maximal subpart to replace (at least 1). */
+static size_t utf8_next_seq(const unsigned char *s, size_t n, size_t *ill_len) {
+    unsigned char min2 = 0, max2 = 0;
+    int need;
+    if (!s || n == 0) {
+        if (ill_len) *ill_len = 0;
+        return 0;
+    }
+    need = utf8_lead_need(s[0], &min2, &max2);
+    if (need <= 0) {
+        if (ill_len) *ill_len = 1;
+        return 0;
+    }
+    if (need == 1) {
+        if (ill_len) *ill_len = 0;
+        return 1;
+    }
+    size_t have = 1;
+    if (n > 1 && s[1] >= min2 && s[1] <= max2) {
+        have = 2;
+        if (need >= 3 && n > 2 && (s[2] & 0xc0) == 0x80) {
+            have = 3;
+            if (need == 4 && n > 3 && (s[3] & 0xc0) == 0x80) have = 4;
         }
     }
+    if (have == (size_t)need) {
+        if (ill_len) *ill_len = 0;
+        return (size_t)need;
+    }
+    if (ill_len) *ill_len = have;
+    return 0;
+}
+
+static bool utf8_is_valid(const char *s, size_t n) {
+    const unsigned char *p = (const unsigned char *)s;
+    size_t i = 0;
+    if (n == 0) return true;
+    if (!p) return false;
+    while (i < n) {
+        size_t seq = utf8_next_seq(p + i, n - i, NULL);
+        if (!seq) return false;
+        i += seq;
+    }
+    return true;
+}
+
+static void json_escape_char(buf *b, unsigned char c) {
+    if (c == '"' || c == '\\') {
+        buf_putc(b, '\\');
+        buf_putc(b, (char)c);
+    } else if (c == '\n') {
+        buf_puts(b, "\\n");
+    } else if (c == '\r') {
+        buf_puts(b, "\\r");
+    } else if (c == '\t') {
+        buf_puts(b, "\\t");
+    } else if (c < 0x20) {
+        buf_printf(b, "\\u%04x", (unsigned)c);
+    } else {
+        buf_putc(b, (char)c);
+    }
+}
+
+static void json_escape_len(buf *b, const char *s, size_t n) {
     buf_putc(b, '"');
+    if (s) {
+        for (size_t i = 0; i < n; i++) json_escape_char(b, (unsigned char)s[i]);
+    }
+    buf_putc(b, '"');
+}
+
+static void json_escape(buf *b, const char *s) {
+    json_escape_len(b, s ? s : "", s ? strlen(s) : 0);
 }
 
 static void json_escape_n(buf *b, const char *s, size_t n) {
-    char *tmp = xstrndup(s ? s : "", n);
-    json_escape(b, tmp);
-    free(tmp);
+    json_escape_len(b, s, n);
 }
 
 static void json_escape_fragment_n(buf *b, const char *s, size_t n) {
-    for (size_t i = 0; i < n; i++) {
-        unsigned char c = (unsigned char)s[i];
-        if (c == '"' || c == '\\') {
-            buf_putc(b, '\\');
-            buf_putc(b, (char)c);
-        } else if (c == '\n') {
-            buf_puts(b, "\\n");
-        } else if (c == '\r') {
-            buf_puts(b, "\\r");
-        } else if (c == '\t') {
-            buf_puts(b, "\\t");
-        } else if (c < 0x20) {
-            buf_printf(b, "\\u%04x", (unsigned)c);
+    if (!s) return;
+    for (size_t i = 0; i < n; i++) json_escape_char(b, (unsigned char)s[i]);
+}
+
+/* Quoted JSON string. Valid UTF-8 is preserved; each ill-formed or incomplete
+ * sequence is replaced with U+FFFD. Control bytes including 0x00 become \u00xx. */
+static void json_escape_utf8_len(buf *b, const char *s, size_t n) {
+    if (!s) n = 0;
+    if (utf8_is_valid(s, n)) {
+        json_escape_len(b, s, n);
+        return;
+    }
+    buf_putc(b, '"');
+    const unsigned char *p = (const unsigned char *)s;
+    size_t i = 0;
+    while (i < n) {
+        size_t ill = 0;
+        size_t seq = utf8_next_seq(p + i, n - i, &ill);
+        if (seq) {
+            for (size_t k = 0; k < seq; k++) json_escape_char(b, p[i + k]);
+            i += seq;
         } else {
-            buf_putc(b, (char)c);
+            buf_puts(b, "\xef\xbf\xbd");
+            i += ill ? ill : 1;
         }
     }
+    buf_putc(b, '"');
 }
 
 #define DS4_DSML "｜DSML｜"
@@ -7211,6 +7323,15 @@ bad:
     return false;
 }
 
+static void json_put_byte_array(buf *b, const unsigned char *p, size_t n) {
+    buf_putc(b, '[');
+    for (size_t i = 0; i < n; i++) {
+        if (i) buf_putc(b, ',');
+        buf_printf(b, "%u", (unsigned)p[i]);
+    }
+    buf_putc(b, ']');
+}
+
 static void append_tokenize_json(buf *b, ds4_engine *e, const ds4_tokens *ids,
                                  bool with_pieces) {
     buf_puts(b, "{\"tokens\":[");
@@ -7225,7 +7346,11 @@ static void append_tokenize_json(buf *b, ds4_engine *e, const ds4_tokens *ids,
             if (i) buf_putc(b, ',');
             buf piece = {0};
             tokenizer_append_piece(e, ids->v[i], &piece);
-            json_escape(b, piece.ptr ? piece.ptr : "");
+            if (utf8_is_valid(piece.ptr, piece.len)) {
+                json_escape_len(b, piece.ptr, piece.len);
+            } else {
+                json_put_byte_array(b, (const unsigned char *)piece.ptr, piece.len);
+            }
             buf_free(&piece);
         }
         buf_putc(b, ']');
@@ -7233,9 +7358,9 @@ static void append_tokenize_json(buf *b, ds4_engine *e, const ds4_tokens *ids,
     buf_puts(b, "}\n");
 }
 
-static void append_detokenize_json(buf *b, const char *content) {
+static void append_detokenize_json(buf *b, const char *content, size_t len) {
     buf_puts(b, "{\"content\":");
-    json_escape(b, content ? content : "");
+    json_escape_utf8_len(b, content, len);
     buf_puts(b, "}\n");
 }
 
@@ -7272,7 +7397,7 @@ static bool detokenize_request_json(ds4_engine *e, const char *body, buf *out,
     buf text = {0};
     for (int i = 0; i < ids.len; i++)
         tokenizer_append_piece(e, ids.v[i], &text);
-    append_detokenize_json(out, text.ptr ? text.ptr : "");
+    append_detokenize_json(out, text.ptr, text.len);
     buf_free(&text);
     ds4_tokens_free(&ids);
     return true;
@@ -23581,11 +23706,13 @@ static void test_tokenize_detokenize_round_trip(void) {
 
         buf tok = {0};
         TEST_ASSERT(tokenize_request_json(NULL, req.ptr, &tok, err, sizeof(err)));
+        TEST_ASSERT(utf8_is_valid(tok.ptr, tok.len));
         TEST_ASSERT(strstr(tok.ptr, "\"tokens\":") != NULL);
         TEST_ASSERT(strstr(tok.ptr, "\"count\":") != NULL);
 
         buf det = {0};
         TEST_ASSERT(detokenize_request_json(NULL, tok.ptr, &det, err, sizeof(err)));
+        TEST_ASSERT(utf8_is_valid(det.ptr, det.len));
         tokenize_req got;
         TEST_ASSERT(parse_tokenize_request(det.ptr, &got, err, sizeof(err)));
         TEST_ASSERT(got.content && !strcmp(got.content, cases[i]));
@@ -23625,15 +23752,127 @@ static void test_tokenize_detokenize_round_trip(void) {
     buf_free(&pieces);
 }
 
+static void test_utf8_rfc3629(void) {
+    TEST_ASSERT(utf8_is_valid(NULL, 0));
+    TEST_ASSERT(utf8_is_valid("", 0));
+    TEST_ASSERT(utf8_is_valid("abc", 3));
+    TEST_ASSERT(utf8_is_valid("\x00", 1));
+    TEST_ASSERT(utf8_is_valid("\xc3\xa9", 2));
+    TEST_ASSERT(utf8_is_valid("\xf0\xa0\xae\xb7", 4));
+    TEST_ASSERT(utf8_is_valid("\xf0\xa0\xae\xb7\xe9\x87\x8e\xe5\xae\xb6", 10));
+    TEST_ASSERT(!utf8_is_valid("\xf0", 1));
+    TEST_ASSERT(!utf8_is_valid("\xc3", 1));
+    TEST_ASSERT(!utf8_is_valid("\xe9\x87", 2));
+    TEST_ASSERT(!utf8_is_valid("\x80", 1));
+    TEST_ASSERT(!utf8_is_valid("a\x80", 2));
+    TEST_ASSERT(!utf8_is_valid("\xc0\x80", 2));
+    TEST_ASSERT(!utf8_is_valid("\xe0\x80\x80", 3));
+    TEST_ASSERT(!utf8_is_valid("\xed\xa0\x80", 3));
+    TEST_ASSERT(!utf8_is_valid("\xf5\x80\x80\x80", 4));
+    TEST_ASSERT(!utf8_is_valid("\xf4\x90\x80\x80", 4));
+    TEST_ASSERT(!utf8_is_valid("\xf0\x80\x80\x80", 4));
+}
+
+static bool test_buf_has_byte(const buf *b, unsigned char c) {
+    if (!b->ptr) return false;
+    for (size_t i = 0; i < b->len; i++) {
+        if ((unsigned char)b->ptr[i] == c) return true;
+    }
+    return false;
+}
+
+static void test_tokenize_utf8_byte_pieces(void) {
+    char err[128];
+    const char cafe[] = "caf\xc3\xa9";
+    const char yoshinoya[] = "\xf0\xa0\xae\xb7\xe9\x87\x8e\xe5\xae\xb6";
+
+    buf cafe_req = {0};
+    buf_puts(&cafe_req, "{\"content\":");
+    json_escape_len(&cafe_req, cafe, sizeof(cafe) - 1);
+    buf_puts(&cafe_req, ",\"with_pieces\":true}");
+    buf cafe_tok = {0};
+    TEST_ASSERT(tokenize_request_json(NULL, cafe_req.ptr, &cafe_tok, err, sizeof(err)));
+    TEST_ASSERT(utf8_is_valid(cafe_tok.ptr, cafe_tok.len));
+    TEST_ASSERT(!test_buf_has_byte(&cafe_tok, 0xc3));
+    TEST_ASSERT(!test_buf_has_byte(&cafe_tok, 0xa9));
+    TEST_ASSERT(strstr(cafe_tok.ptr, "\"tokens\":[99,97,102,195,169]") != NULL);
+    TEST_ASSERT(strstr(cafe_tok.ptr, "\"pieces\":[\"c\",\"a\",\"f\",[195],[169]]") != NULL);
+
+    buf cafe_det = {0};
+    TEST_ASSERT(detokenize_request_json(NULL, cafe_tok.ptr, &cafe_det, err, sizeof(err)));
+    TEST_ASSERT(utf8_is_valid(cafe_det.ptr, cafe_det.len));
+    tokenize_req cafe_got;
+    TEST_ASSERT(parse_tokenize_request(cafe_det.ptr, &cafe_got, err, sizeof(err)));
+    TEST_ASSERT(cafe_got.content && !strcmp(cafe_got.content, cafe));
+    tokenize_req_free(&cafe_got);
+    buf_free(&cafe_det);
+    buf_free(&cafe_tok);
+    buf_free(&cafe_req);
+
+    buf yo_req = {0};
+    buf_puts(&yo_req, "{\"content\":");
+    json_escape_len(&yo_req, yoshinoya, sizeof(yoshinoya) - 1);
+    buf_puts(&yo_req, ",\"with_pieces\":true}");
+    buf yo_tok = {0};
+    TEST_ASSERT(tokenize_request_json(NULL, yo_req.ptr, &yo_tok, err, sizeof(err)));
+    TEST_ASSERT(utf8_is_valid(yo_tok.ptr, yo_tok.len));
+    TEST_ASSERT(!test_buf_has_byte(&yo_tok, 0xf0));
+    TEST_ASSERT(!test_buf_has_byte(&yo_tok, 0xa0));
+    TEST_ASSERT(!test_buf_has_byte(&yo_tok, 0xae));
+    TEST_ASSERT(!test_buf_has_byte(&yo_tok, 0xb7));
+    TEST_ASSERT(strstr(yo_tok.ptr,
+        "\"tokens\":[240,160,174,183,233,135,142,229,174,182]") != NULL);
+    TEST_ASSERT(strstr(yo_tok.ptr, "[240],[160],[174],[183]") != NULL);
+    TEST_ASSERT(strstr(yo_tok.ptr,
+        "\"pieces\":[[240],[160],[174],[183],[233],[135],[142],[229],[174],[182]]") != NULL);
+
+    buf yo_det = {0};
+    TEST_ASSERT(detokenize_request_json(NULL, yo_tok.ptr, &yo_det, err, sizeof(err)));
+    TEST_ASSERT(utf8_is_valid(yo_det.ptr, yo_det.len));
+    tokenize_req yo_got;
+    TEST_ASSERT(parse_tokenize_request(yo_det.ptr, &yo_got, err, sizeof(err)));
+    TEST_ASSERT(yo_got.content && !strcmp(yo_got.content, yoshinoya));
+    tokenize_req_free(&yo_got);
+    buf_free(&yo_det);
+    buf_free(&yo_tok);
+    buf_free(&yo_req);
+
+    buf partial = {0};
+    TEST_ASSERT(detokenize_request_json(NULL, "{\"tokens\":[240]}", &partial, err, sizeof(err)));
+    TEST_ASSERT(utf8_is_valid(partial.ptr, partial.len));
+    TEST_ASSERT(strstr(partial.ptr, "\xef\xbf\xbd") != NULL);
+    tokenize_req partial_got;
+    TEST_ASSERT(parse_tokenize_request(partial.ptr, &partial_got, err, sizeof(err)));
+    TEST_ASSERT(partial_got.content && !strcmp(partial_got.content, "\xef\xbf\xbd"));
+    tokenize_req_free(&partial_got);
+    buf_free(&partial);
+
+    ds4_tokens nul_ids = {0};
+    ds4_tokens_push(&nul_ids, 0);
+    buf nul_tok = {0};
+    append_tokenize_json(&nul_tok, NULL, &nul_ids, true);
+    TEST_ASSERT(utf8_is_valid(nul_tok.ptr, nul_tok.len));
+    TEST_ASSERT(strstr(nul_tok.ptr, "\"pieces\":[\"\\u0000\"]") != NULL);
+    ds4_tokens_free(&nul_ids);
+    buf_free(&nul_tok);
+}
+
 static void test_detokenize_json_escapes_special_characters(void) {
     buf b = {0};
-    append_detokenize_json(&b, "say \"hi\"\n\t\\ path");
+    const char quoted[] = "say \"hi\"\n\t\\ path";
+    append_detokenize_json(&b, quoted, sizeof(quoted) - 1);
     TEST_ASSERT(strstr(b.ptr, "\"content\":\"say \\\"hi\\\"\\n\\t\\\\ path\"") != NULL);
     buf_free(&b);
 
     b = (buf){0};
-    append_detokenize_json(&b, "\x01");
+    append_detokenize_json(&b, "\x01", 1);
     TEST_ASSERT(strstr(b.ptr, "\\u0001") != NULL);
+    buf_free(&b);
+
+    b = (buf){0};
+    append_detokenize_json(&b, "\x00", 1);
+    TEST_ASSERT(strstr(b.ptr, "\\u0000") != NULL);
+    TEST_ASSERT(utf8_is_valid(b.ptr, b.len));
     buf_free(&b);
 
     char err[128];
@@ -23717,9 +23956,11 @@ static void test_tokenizer_http_status_and_routes(void) {
 }
 
 static void test_tokenizer_endpoints(void) {
+    test_utf8_rfc3629();
     test_tokenize_request_parse();
     test_detokenize_request_parse();
     test_tokenize_detokenize_round_trip();
+    test_tokenize_utf8_byte_pieces();
     test_detokenize_json_escapes_special_characters();
     test_tokenizer_http_status_and_routes();
 }
