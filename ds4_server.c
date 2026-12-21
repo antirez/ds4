@@ -13909,10 +13909,11 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         reuse.kind == REUSE_BASE_ANTHROPIC_TOOL_OUTPUT ||
         reuse.kind == REUSE_BASE_THINKING_VISIBLE;
     if (!reuse_base && reuse.kind != REUSE_NONE && slot->branch_uncommitted) {
-        /* The previous branch is confirmed by this continuation.  Persist its
-         * frontier before it is replaced by the next branch. */
+        /* The previous branch is confirmed by this continuation.  Promote it
+         * to the new parent; the periodic continued store persists the
+         * frontier without rewriting the whole KV cache on every request. */
         slot->branch_store_override = true;
-        kv_cache_store_current(s, slot, "confirmed");
+        kv_cache_maybe_store_continued(s, slot);
         slot->branch_store_override = false;
     }
     const bool branch_rewrites_base =
