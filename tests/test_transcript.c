@@ -1,3 +1,4 @@
+#include "ds4_prompt_prefix.h"
 #include "ds4_transcript.h"
 
 #include <errno.h>
@@ -141,6 +142,53 @@ static void test_save_arg_matches_read(void) {
     CHECK(!strcmp(ds4_transcript_trim(quoted + 5), "\"quoted file.txt\""));
 }
 
+static void check_prefix_roundtrip(const char *system,
+                                   const char *user,
+                                   const char *assistant) {
+    ds4_transcript t;
+    ds4_transcript_init(&t);
+    CHECK(ds4_transcript_set_system(&t, system) == 0);
+    CHECK(ds4_transcript_add(&t, DS4_TRANSCRIPT_USER, user) == 0);
+    CHECK(ds4_transcript_add(&t, DS4_TRANSCRIPT_ASSISTANT, assistant) == 0);
+
+    char path[] = "/tmp/ds4-transcript-prefix-XXXXXX";
+    int fd = mkstemp(path);
+    CHECK(fd >= 0);
+    if (fd < 0) {
+        ds4_transcript_free(&t);
+        return;
+    }
+    CHECK(close(fd) == 0);
+
+    char error[256] = {0};
+    CHECK(ds4_transcript_save(&t, path, error, sizeof(error)) == 0);
+    ds4_transcript_free(&t);
+
+    ds4_prompt_prefix prefix = {0};
+    CHECK(ds4_prompt_prefix_load(&prefix, path, error, sizeof(error)) == 0);
+    CHECK(prefix.count == 2);
+    if (prefix.count == 2) {
+        CHECK(prefix.turns[0].role == DS4_PROMPT_PREFIX_USER);
+        CHECK(!strcmp(prefix.turns[0].content, user));
+        CHECK(prefix.turns[1].role == DS4_PROMPT_PREFIX_ASSISTANT);
+        CHECK(!strcmp(prefix.turns[1].content, assistant));
+    }
+    ds4_prompt_prefix_free(&prefix);
+    CHECK(unlink(path) == 0);
+}
+
+static void test_save_prefix_roundtrip(void) {
+    /* Default CLI system prompt, and an explicit --system value. */
+    check_prefix_roundtrip("You are a helpful assistant",
+                           "hello",
+                           "hi there");
+    check_prefix_roundtrip("Be terse; use \"quotes\" & <tags>.",
+                           "Hello\nline two",
+                           "Hi & welcome");
+    /* --system '' omits the SYSTEM: header. */
+    check_prefix_roundtrip("", "plain user", "plain assistant");
+}
+
 static void test_unwritable_path(void) {
     ds4_transcript t;
     ds4_transcript_init(&t);
@@ -161,6 +209,7 @@ int main(void) {
     test_multi_turn_file();
     test_empty_conversation();
     test_save_arg_matches_read();
+    test_save_prefix_roundtrip();
     test_unwritable_path();
     if (failures) {
         fprintf(stderr, "%d transcript test(s) failed\n", failures);

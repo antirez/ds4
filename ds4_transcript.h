@@ -40,7 +40,8 @@ int ds4_transcript_text_append(ds4_transcript_text *buf, const char *s, size_t n
 void ds4_transcript_text_reset(ds4_transcript_text *buf);
 void ds4_transcript_text_free(ds4_transcript_text *buf);
 
-/* Write SYSTEM:/USER:/ASSISTANT: blocks, matching --prefix-file markers. */
+/* Write SYSTEM:/USER:/ASSISTANT: blocks. --prefix-file loads the USER:/ASSISTANT:
+ * turns and skips an optional leading SYSTEM: section. */
 int ds4_transcript_write(const ds4_transcript *t, FILE *fp);
 int ds4_transcript_save(const ds4_transcript *t, const char *path,
                         char *error, size_t error_cap);

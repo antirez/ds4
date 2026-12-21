@@ -1389,7 +1389,9 @@ static void print_repl_help(void) {
     puts("  /power N       Set GPU duty cycle percentage, 1..100.");
     puts("  /steer F       Set FFN steering for subsequent tokens; no value shows it.");
     puts("  /read FILE     Submit a text file, PNG, or JPEG.");
-    puts("  /save FILE     Write the conversation transcript to FILE.");
+    puts("  /save FILE     Write a readable SYSTEM:/USER:/ASSISTANT: transcript.");
+    puts("                 Human-readable export, not token-for-token replay;");
+    puts("                 saved assistant text can include reasoning.");
     puts("  /quit, /exit   Leave the prompt.");
     puts("  Ctrl+C         Stop generation and return to the prompt.");
 }

@@ -276,7 +276,7 @@ static void print_cli_specific(FILE *fp, const help_colors *c, bool full) {
     opt(fp, c, "ds4", "Start the interactive prompt.");
     opt(fp, c, "ds4 -p TEXT", "Run one prompt and exit.");
     opt(fp, c, "ds4 --prompt-file FILE", "Run a long prompt from a file and exit.");
-    opt(fp, c, "--prefix-file FILE", "Preload complete alternating USER:/ASSISTANT: turns before the live conversation.");
+    opt(fp, c, "--prefix-file FILE", "Preload complete alternating USER:/ASSISTANT: turns. Optional leading SYSTEM: is skipped; --system still sets the live system prompt.");
     opt(fp, c, "--inject TEXT", "Start each reply with TEXT. With thinking enabled it starts the reasoning.");
     opt(fp, c, "--dir-steering-fade N", "Fade FFN steering linearly to zero over the first N generated tokens of each reply.");
     fputc('\n', fp);
@@ -315,7 +315,7 @@ static void print_cli_commands(FILE *fp, const help_colors *c) {
     opt(fp, c, "/ctx N", "Restart the interactive session with a new context size.");
     opt(fp, c, "/power N", "Set GPU duty cycle percentage, 1..100.");
     opt(fp, c, "/read FILE", "Submit a text file, PNG, or JPEG as the next user message.");
-    opt(fp, c, "/save FILE", "Write the conversation transcript to FILE.");
+    opt(fp, c, "/save FILE", "Write a readable SYSTEM:/USER:/ASSISTANT: transcript. Human-readable export, not token-for-token replay; may include reasoning.");
     opt(fp, c, "/quit, /exit", "Leave the prompt.");
     opt(fp, c, "Ctrl+C", "Stop current generation and return to ds4>.");
     fputc('\n', fp);
@@ -325,7 +325,7 @@ static void print_agent_specific(FILE *fp, const help_colors *c) {
     title(fp, c, "Agent Options");
     opt(fp, c, "-p, --prompt TEXT", "Submit an initial prompt after startup.");
     opt(fp, c, "--prompt-file FILE", "Read the initial prompt from FILE.");
-    opt(fp, c, "--prefix-file FILE", "Preload complete alternating USER:/ASSISTANT: turns before the live task.");
+    opt(fp, c, "--prefix-file FILE", "Preload complete alternating USER:/ASSISTANT: turns before the live task. Optional leading SYSTEM: is skipped.");
     opt(fp, c, "--non-interactive", "Run without TUI. With an initial prompt: one turn; otherwise: repeated stdin prompts.");
     opt(fp, c, "--raw-prompt", "Non-interactive initial prompt only: omit agent chat/tool text.");
     opt(fp, c, "--edit-upto", "Enable anchored [upto] edits and automatic marker insertion.");

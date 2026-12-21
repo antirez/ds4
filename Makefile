@@ -1501,10 +1501,10 @@ tests/test_prompt_prefix.o: tests/test_prompt_prefix.c ds4_prompt_prefix.h
 tests/test_prompt_prefix: tests/test_prompt_prefix.o ds4_prompt_prefix.o
 	$(CC) $(CFLAGS) -o $@ $^
 
-tests/test_transcript.o: tests/test_transcript.c ds4_transcript.h
+tests/test_transcript.o: tests/test_transcript.c ds4_transcript.h ds4_prompt_prefix.h
 	$(CC) $(CFLAGS) -I. -c -o $@ $<
 
-tests/test_transcript: tests/test_transcript.o ds4_transcript.o
+tests/test_transcript: tests/test_transcript.o ds4_transcript.o ds4_prompt_prefix.o
 	$(CC) $(CFLAGS) -o $@ $^
 
 .PHONY: test-frontends

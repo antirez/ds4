@@ -75,6 +75,47 @@ static void test_errors(void) {
     expect_error("USER: one", "must end with an ASSISTANT");
     expect_error("USER:\nASSISTANT: two", "empty USER");
     expect_error("USER: one\nASSISTANT:\n", "empty ASSISTANT");
+    expect_error("SYSTEM: You are a helpful assistant", "no turns");
+    expect_error("SYSTEM: Be terse.\nASSISTANT: one", "expected USER");
+}
+
+static void test_leading_system(void) {
+    static const char default_sys[] =
+        "SYSTEM: You are a helpful assistant\n"
+        "USER: hello\n"
+        "ASSISTANT: hi there\n";
+    ds4_prompt_prefix prefix = {0};
+    char error[256] = {0};
+    CHECK(ds4_prompt_prefix_parse(&prefix, default_sys, sizeof(default_sys) - 1,
+                                  error, sizeof(error)) == 0);
+    CHECK(prefix.count == 2);
+    if (prefix.count == 2) {
+        CHECK(prefix.turns[0].role == DS4_PROMPT_PREFIX_USER);
+        CHECK(!strcmp(prefix.turns[0].content, "hello"));
+        CHECK(prefix.turns[1].role == DS4_PROMPT_PREFIX_ASSISTANT);
+        CHECK(!strcmp(prefix.turns[1].content, "hi there"));
+    }
+    ds4_prompt_prefix_free(&prefix);
+
+    static const char explicit_sys[] =
+        "\xef\xbb\xbfSYSTEM: Be terse;\n"
+        "use quotes.\r\n"
+        "USER: first line\n"
+        "SYSTEM: stays in the user turn\n"
+        "ASSISTANT: ok\n"
+        "USER: again\n"
+        "ASSISTANT: done";
+    CHECK(ds4_prompt_prefix_parse(&prefix, explicit_sys, sizeof(explicit_sys) - 1,
+                                  error, sizeof(error)) == 0);
+    CHECK(prefix.count == 4);
+    if (prefix.count == 4) {
+        CHECK(!strcmp(prefix.turns[0].content,
+                      "first line\nSYSTEM: stays in the user turn"));
+        CHECK(!strcmp(prefix.turns[1].content, "ok"));
+        CHECK(!strcmp(prefix.turns[2].content, "again"));
+        CHECK(!strcmp(prefix.turns[3].content, "done"));
+    }
+    ds4_prompt_prefix_free(&prefix);
 }
 
 static void test_load_file(void) {
@@ -102,6 +143,7 @@ int main(void) {
     test_multiline();
     test_multiple_pairs_and_bom();
     test_errors();
+    test_leading_system();
     test_load_file();
     if (failures) {
         fprintf(stderr, "%d prefix parser test(s) failed\n", failures);

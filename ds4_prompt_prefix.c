@@ -35,6 +35,43 @@ static bool prefix_marker_at(const char *data, size_t len, size_t pos,
     return false;
 }
 
+/* Next USER:/ASSISTANT: at the start of a later line, or len. */
+static size_t prefix_next_marker(const char *data, size_t len, size_t start,
+                                 size_t line, size_t *next_line) {
+    size_t scan_line = line;
+    for (size_t i = start; i < len; i++) {
+        if (data[i] != '\n') continue;
+        scan_line++;
+        ds4_prompt_prefix_role ignored_role;
+        size_t ignored_len;
+        if (i + 1 < len &&
+            prefix_marker_at(data, len, i + 1, &ignored_role, &ignored_len)) {
+            *next_line = scan_line;
+            return i + 1;
+        }
+    }
+    *next_line = scan_line;
+    return len;
+}
+
+/* /save writes an optional SYSTEM: header. It is not a prefix turn; --system
+ * still sets the live system prompt. Lines starting with SYSTEM: later in the
+ * file stay inside the surrounding USER:/ASSISTANT: content. */
+static void prefix_skip_leading_system(const char *data, size_t len,
+                                       size_t *pos, size_t *line) {
+    static const char system[] = "SYSTEM:";
+    if (len - *pos < sizeof(system) - 1 ||
+        memcmp(data + *pos, system, sizeof(system) - 1) != 0) {
+        return;
+    }
+    size_t content_start = *pos + (sizeof(system) - 1);
+    if (content_start < len &&
+        (data[content_start] == ' ' || data[content_start] == '\t')) {
+        content_start++;
+    }
+    *pos = prefix_next_marker(data, len, content_start, *line, line);
+}
+
 static char *prefix_copy_content(const char *data, size_t start, size_t end) {
     size_t len = end - start;
     char *content = malloc(len + 1);
@@ -78,6 +115,7 @@ int ds4_prompt_prefix_parse(ds4_prompt_prefix *out,
         pos = 3;
     }
     size_t line = 1;
+    prefix_skip_leading_system(data, len, &pos, &line);
 
     while (pos < len) {
         ds4_prompt_prefix_role role;
@@ -106,22 +144,9 @@ int ds4_prompt_prefix_parse(ds4_prompt_prefix *out,
             content_start++;
         }
 
-        size_t next = len;
         size_t next_line = line;
-        size_t scan_line = line;
-        for (size_t i = content_start; i < len; i++) {
-            if (data[i] != '\n') continue;
-            scan_line++;
-            ds4_prompt_prefix_role ignored_role;
-            size_t ignored_len;
-            if (i + 1 < len &&
-                prefix_marker_at(data, len, i + 1,
-                                 &ignored_role, &ignored_len)) {
-                next = i + 1;
-                next_line = scan_line;
-                break;
-            }
-        }
+        size_t next = prefix_next_marker(data, len, content_start, line,
+                                        &next_line);
 
         size_t content_end = next;
         if (content_end > content_start && data[content_end - 1] == '\n') {

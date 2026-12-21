@@ -130,6 +130,9 @@ for API access and multiple sessions.
 
 The interactive CLI keeps a multi-turn conversation. Use `/help`, `/read FILE`,
 `/save FILE`, `/ctx N`, and `/quit`. Ctrl+C interrupts generation and returns to the prompt.
+`/save` writes a human-readable `SYSTEM:` / `USER:` / `ASSISTANT:` transcript.
+It is not a token-for-token replay: saved assistant text can include reasoning,
+and quoted tool markup may retokenize differently.
 Run each binary with `--help` for its full options.
 
 ### Native coding agent
@@ -278,8 +281,10 @@ includes a [V4.1 Flash 1214 vector and examples](dir-steering/README.md#deepseek
 for direct replies and thinking mode.
 
 `--prefix-file FILE` preloads complete `USER:` / `ASSISTANT:` pairs before
-the live conversation. A turn marker must start a line, roles must alternate,
-and the last turn must be `ASSISTANT:`. To supply just the first few words
+the live conversation. An optional leading `SYSTEM:` section is skipped; the
+live system prompt still comes from `--system` (or the default). A turn
+marker must start a line, roles must alternate, and the last turn must be
+`ASSISTANT:`. To supply just the first few words
 of each reply, try `./ds4 --nothink --inject "Once upon a time" -p "Tell me a story."`
 With thinking enabled, `--inject` starts the reasoning.
 
