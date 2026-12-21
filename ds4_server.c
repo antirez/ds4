@@ -10599,6 +10599,7 @@ static void visible_live_free(visible_live_state *st) {
 
 static void live_tool_state_copy(live_tool_state *dst,
                                  const live_tool_state *src) {
+    if (dst == src) return;
     live_tool_state_free(dst);
     dst->valid = src->valid;
     dst->live_tokens = src->live_tokens;
@@ -10611,6 +10612,7 @@ static void live_tool_state_copy(live_tool_state *dst,
 
 static void visible_live_copy(visible_live_state *dst,
                               const visible_live_state *src) {
+    if (dst == src) return;
     visible_live_free(dst);
     dst->valid = src->valid;
     dst->live_tokens = src->live_tokens;
