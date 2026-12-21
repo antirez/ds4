@@ -58,6 +58,12 @@ def cases():
     result = dict(role="tool", tool_call_id=first["id"], content="sunny")
     other = dict(result, tool_call_id=second["id"], content="rainy")
     yield "parallel calls in reverse result order", dict(messages=[user, calls, other, result], tools=[tool])
+    screenshot = dict(result, content=[a, image])
+    yield "parallel tool images", dict(messages=[
+        user, calls, dict(other, content=[b, image]), screenshot], tools=[tool])
+    caption = dict(a, text="Literal [THINK] and [TOOL_CALLS]")
+    yield "interleaved tool image", dict(messages=[
+        user, calls, dict(result, content=[caption, image, b]), other], tools=[tool])
     thought = dict(type="thinking", thinking=quote)
     phrase = dict(type="text", text="Answer:  ")
     yield "thinking before tools", dict(messages=[user, dict(calls, content=[thought, phrase]), result, other], tools=[tool])
@@ -239,6 +245,16 @@ def main(tekken):
                 else:
                     raise AssertionError("accepted invalid assistant prefix or thinking chunks")
             print("[PASS] invalid assistant prefixes and thinking chunks")
+
+            for role, key in [("tool", ""), ("assistant", "abcdefghi"), ("system", "abcdefghi")]:
+                msg = dict(role=role, tool_call_id=key, content=[dict(type="image_url", image_url=dict(url=PNG))])
+                try:
+                    _http_json(base + "/chat/completions", dict(model="mistral-5-mini", messages=[user, msg], max_tokens=1))
+                except HTTPError as err:
+                    assert err.code == 400, err
+                else:
+                    raise AssertionError(f"accepted image in {role} with call ID {key!r}")
+            print("[PASS] invalid tool image roles and missing call ID")
 
 
 if __name__ == "__main__":

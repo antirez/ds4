@@ -2022,7 +2022,8 @@ static bool parse_chat_messages(const char **p, chat_msgs *msgs, bool mistral) {
         (*p)++;
         if (!msg.role) msg.role = xstrdup("user");
         if (!msg.content) msg.content = xstrdup("");
-        if (msg.images.len && strcmp(msg.role, "user")) goto fail;
+        if (msg.images.len && strcmp(msg.role, "user") &&
+            !(mistral && !strcmp(msg.role, "tool") && msg.tool_call_id)) goto fail;
         if ((msg.think_chunks.len || msg.prefix) && strcmp(msg.role, "assistant")) goto fail;
         if (msg.think_chunks.len && msg.reasoning) goto fail;
         if (msg.prefix) {
