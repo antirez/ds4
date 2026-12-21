@@ -342,7 +342,9 @@ fi
 # 6b: ds4-agent accepts the same TP coordinator flags as ds4. The worker role
 # remains a serving mode and is intentionally handled by ./ds4.
 if [ -x ./ds4-agent ]; then
-    if ./ds4-agent --help 2>&1 | grep -q -- "--rocm"; then
+    # Not piped into grep -q: with pipefail an early match reads as a miss.
+    ./ds4-agent --help > "$LOG" 2>&1 || true
+    if grep -q -- "--rocm" "$LOG"; then
         AGENT_GPU_FLAG=--rocm
         AGENT_GPU_BACKEND=rocm
     else
