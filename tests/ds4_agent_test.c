@@ -517,6 +517,22 @@ static void test_shell_terminal_controls(void) {
     }
 }
 
+static void test_compaction_summary_controls(void) {
+    enum { OPEN = 1, CLOSE, TOOL, PLAN, ANSWER, ARGS };
+    int tokens[] = {OPEN, PLAN, CLOSE, ANSWER, TOOL, ARGS};
+    bool thinking = false;
+    int visible = 0;
+    for (size_t i = 0; i < sizeof(tokens) / sizeof(*tokens); i++) {
+        agent_summary_piece piece = agent_summary_token(tokens[i], TOOL, OPEN, CLOSE, &thinking);
+        if (piece == SUMMARY_STOP) break;
+        if (piece == SUMMARY_TEXT) {
+            AGENT_TEST_ASSERT(tokens[i] == ANSWER);
+            visible++;
+        }
+    }
+    AGENT_TEST_ASSERT(visible == 1);
+}
+
 /* A resumed headless response can continue in the middle of a C declaration. */
 static void test_compaction_output(void) {
     agent_tail_capture capture = {.cap = 128};
@@ -1269,6 +1285,7 @@ int main(int argc, char **argv) {
     test_background_jobs();
     test_fragmented_terminal_input();
     test_shell_terminal_controls();
+    test_compaction_summary_controls();
     test_compaction_output();
     test_markdown_literals();
     test_thinking_style();

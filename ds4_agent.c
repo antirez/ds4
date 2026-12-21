@@ -10466,6 +10466,18 @@ static int agent_compact_chatml_fragment(agent_worker *w, const agent_chat_heade
     return tail_start;
 }
 
+typedef enum { SUMMARY_TEXT, SUMMARY_HIDDEN, SUMMARY_STOP } agent_summary_piece;
+
+static agent_summary_piece agent_summary_token(int token, int tool, int open, int close,
+                                                bool *thinking) {
+    if (token == tool) return SUMMARY_STOP;
+    if (token == open || token == close) {
+        *thinking = token == open;
+        return SUMMARY_HIDDEN;
+    }
+    return *thinking ? SUMMARY_HIDDEN : SUMMARY_TEXT;
+}
+
 static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
                                   int *open_assistant,
                                   char *err, size_t err_len) {
@@ -10582,7 +10594,12 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
      * cannot accidentally continue from the private compaction exchange. */
     agent_buf summary = {0};
     char eval_err[160] = {0};
-    int dsml_id = agent_special_token_id(w->engine, "｜DSML｜");
+    const bool mistral = ds4_engine_is_mistral5(w->engine);
+    const int tool = mistral ? ds4_mistral5_control_at(w->engine, "[TOOL_CALLS]") :
+                               agent_special_token_id(w->engine, "｜DSML｜");
+    const int think_open = mistral ? ds4_mistral5_control_at(w->engine, "[THINK]") : -1;
+    const int think_close = mistral ? ds4_mistral5_control_at(w->engine, "[/THINK]") : -1;
+    bool thinking = false;
     double t0 = now_sec();
     for (int i = 0; i < summary_max; i++) {
         if (worker_should_interrupt(w)) {
@@ -10598,11 +10615,10 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
             return false;
         }
         int token = ds4_session_argmax(w->session);
-        if (ds4_token_is_stop_for_think_mode(w->engine,
-                                             token,
-                                             DS4_THINK_NONE) ||
-            token == dsml_id) {
-            if (token == dsml_id && summary.len && summary.ptr[summary.len - 1] == '<') {
+        agent_summary_piece piece = agent_summary_token(token, tool, think_open, think_close, &thinking);
+        if (ds4_token_is_stop_for_think_mode(w->engine, token, DS4_THINK_NONE) ||
+            piece == SUMMARY_STOP) {
+            if (!mistral && token == tool && summary.len && summary.ptr[summary.len - 1] == '<') {
                 summary.ptr[--summary.len] = '\0';
             }
             agent_trace(w, "compaction summary stopped before control token id=%d", token);
@@ -10618,11 +10634,13 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
             return false;
         }
 
-        size_t text_len = 0;
-        char *text = ds4_token_text(w->engine, token, &text_len);
-        agent_buf_append(&summary, text, text_len);
-        if (interactive) agent_publish(w, text, text_len);
-        free(text);
+        if (piece == SUMMARY_TEXT) {
+            size_t text_len = 0;
+            char *text = ds4_token_text(w->engine, token, &text_len);
+            agent_buf_append(&summary, text, text_len);
+            if (interactive) agent_publish(w, text, text_len);
+            free(text);
+        }
 
         double dt = now_sec() - t0;
         pthread_mutex_lock(&w->mu);
@@ -10635,7 +10653,8 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     if (interactive) agent_publish(w, "\x1b[0m\n", 5);
     ds4_tokens_free(&prompt);
 
-    if (!summary.ptr || !summary.ptr[0]) {
+    if (!summary.ptr || !summary.ptr[0] ||
+        (mistral && strspn(summary.ptr, " \t\r\n") == summary.len)) {
         snprintf(err, err_len, "compaction summary was empty");
         ds4_session_invalidate(w->session);
         ds4_tokens_free(&sys);
@@ -10667,8 +10686,8 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
      * partial word or code line. A synthetic user request to "continue" can
      * make the model skip the unfinished fragment or start a different task. */
     if (open_assistant && tail_start > *open_assistant) {
-        int think_start = agent_special_token_id(w->engine, "<think>");
-        int think_end = agent_special_token_id(w->engine, "</think>");
+        int think_start = mistral ? think_open : agent_special_token_id(w->engine, "<think>");
+        int think_end = mistral ? think_close : agent_special_token_id(w->engine, "</think>");
         bool in_think = false;
         for (int i = *open_assistant; i < tail_start; i++) {
             if (w->transcript.v[i] == think_start) in_think = true;
