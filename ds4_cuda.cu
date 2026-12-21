@@ -5853,9 +5853,10 @@ __device__ __forceinline__ static float block_sum_f32_256(float v, float *partia
     return partial[0];
 }
 
+template<class Weight>
 __global__ static void matmul_f32_kernel(
         float *out,
-        const float *w,
+        const Weight *w,
         const float *x,
         uint64_t in_dim,
         uint64_t out_dim,
@@ -5865,10 +5866,13 @@ __global__ static void matmul_f32_kernel(
     if (row >= out_dim || tok >= n_tok) return;
 
     float sum = 0.0f;
-    const float *wr = w + row * in_dim;
+    const Weight *wr = w + row * in_dim;
     const float *xr = x + tok * in_dim;
     for (uint64_t i = threadIdx.x; i < in_dim; i += blockDim.x) {
-        sum += wr[i] * xr[i];
+        float v;
+        if constexpr (sizeof(Weight) == 2) v = __uint_as_float((uint32_t)wr[i] << 16);
+        else v = wr[i];
+        sum += v * xr[i];
     }
 
     __shared__ float partial[256];
@@ -16206,7 +16210,7 @@ extern "C" int ds4_gpu_indexer_topk_tensor(
         return 0;
     }
     if (top_k == 1u && !g_cuda_no_top1) {
-        indexer_top1_kernel<<<n_tokens, 1024>>>((uint32_t *)selected->ptr,
+        indexer_top1_kernel<<<n_tokens, 1024, 0, cuda_decode_stream()>>>((uint32_t *)selected->ptr,
                                                 (const float *)scores->ptr,
                                                 n_comp,
                                                 n_tokens);
@@ -16587,6 +16591,7 @@ static int cuda_matmul_q8_0_tensor_labeled(ds4_gpu_tensor *out, const void *mode
               in_dim, out_dim, 1u, aligned_bytes)
         : NULL;
     if (aligned && (n_tok == 1u ||
+                    (n_tok <= 4u && !g_q8_dequant_gemm_enabled) ||
                     (n_tok <= 8u && ds4_gpu_device_is_spark() &&
                      !g_q8_dequant_gemm_enabled))) {
         const int rc = ds4_mmq_q8_0_aligned_dense_vec(
@@ -16621,6 +16626,17 @@ static int cuda_matmul_q8_0_tensor_labeled(ds4_gpu_tensor *out, const void *mode
     }
     const char *wptr = cuda_resolve_weight_ptr(model_map, weight_offset, weight_bytes, logical_tier, "q8_0");
     if (!wptr) return 0;
+    /* Coalesced __dp4a mmvq decode & short-batch tier (N=1..8, K%256==0) on raw
+     * Q8_0 weights with persistent per-device Q8_1 scratch (CUDA Graph safe).
+     * Avoids falling through to the uncoalesced 34B-strided warp8 kernel on
+     * models without pre-repacked aligned Q8_0 artifacts (e.g. Mistral 5). */
+    if (n_tok >= 1u && n_tok <= 8u && (in_dim % 256u) == 0 &&
+        !g_q8_dequant_gemm_enabled && !g_quality_mode && cuda_use_mxfp4_mmq()) {
+        int rc = ds4_mmq_q8_0_dense_vec(wptr, (const float *)x->ptr, (float *)out->ptr,
+                                        (int)out_dim, (int)n_tok, (int)in_dim,
+                                        cuda_decode_stream());
+        if (rc == 0) return 1;
+    }
     /* mmq fused-dequant-matmul prefill tier (ported from the Entrpi/ds4
      * fork).  Layout-compatible drop-in for the cuBLAS+dequant pipeline
      * below: mmq's [out_dim, n_tok] column-major output flattens to
@@ -16633,14 +16649,15 @@ static int cuda_matmul_q8_0_tensor_labeled(ds4_gpu_tensor *out, const void *mode
      * raw dense MMQ fallback is allocator-dependent for other GLM shapes on
      * GB10, including short prefills, so retain the deterministic kernels
      * below. DeepSeek keeps its established MMQ prefill path. */
-    if (n_tok > 1 && (in_dim % 256u) == 0 &&
+    if (n_tok > 8u && (in_dim % 256u) == 0 &&
         !g_q8_dequant_gemm_enabled && cuda_use_mmq()) {
-        /* Inside a side region the MMQ follows the side stream (same
-         * kernels); otherwise the legacy stream as always. */
+        /* Inside a side region or CUDA decode graph capture, MMQ follows
+         * cuda_decode_stream(); otherwise the legacy stream as always. */
         int rc = ds4_mmq_q8_0_dense(wptr, (const float *)x->ptr, (float *)out->ptr,
                                     (int)out_dim, (int)n_tok, (int)in_dim,
-                                    g_dsv41_shared.active ? cuda_decode_stream()
-                                                          : (cudaStream_t)0);
+                                    (g_dsv41_shared.active || g_decode_graph_capturing)
+                                        ? cuda_decode_stream()
+                                        : (cudaStream_t)0);
         if (rc == 0) return 1;
         /* Replicated TP work cannot independently change arithmetic after
          * a rank-local kernel/allocation failure. */
@@ -16649,7 +16666,7 @@ static int cuda_matmul_q8_0_tensor_labeled(ds4_gpu_tensor *out, const void *mode
                 rc, label ? label : "", (unsigned long long)in_dim,
                 (unsigned long long)out_dim, (unsigned long long)n_tok);
     }
-    if (g_cublas_ready && n_tok > 1) {
+    if (g_cublas_ready && n_tok > 2) {
         const float *w_f32 = cuda_q8_f32_ptr(model_map, weight_offset, weight_bytes, in_dim, out_dim, physical_device, label);
         if (w_f32) {
             const float alpha = 1.0f;
@@ -16816,7 +16833,7 @@ static int cuda_matmul_q8_0_tensor_labeled(ds4_gpu_tensor *out, const void *mode
         return cuda_ok(cudaGetLastError(), "matmul_q8_0 warp launch");
     }
     const bool force_decode_warp =
-        n_tok == 2u && g_glm_mtp_verify_mode;
+        n_tok == 2u && (g_glm_mtp_verify_mode || g_decode_graph_capturing || !g_q8_dequant_gemm_enabled);
     if (n_tok > 1u && !force_decode_warp) {
         /* T matches the reduction width of whichever reference kernel would
          * have run: warp tree (32) for blocks <= 32, exact-thread tree
@@ -18156,6 +18173,16 @@ extern "C" int ds4_gpu_matmul_f16_pair_compressor_store_tensor(
     return 0;
 }
 
+extern "C" int ds4_gpu_matmul_bf16_weights_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *weights,
+        uint64_t in_dim, uint64_t out_dim, const ds4_gpu_tensor *x) {
+    if (!weights || !out || !x || !in_dim || !out_dim || out_dim > INT_MAX ||
+        in_dim > x->bytes / sizeof(float) || out_dim > out->bytes / sizeof(float) ||
+        in_dim > weights->bytes / sizeof(uint16_t) / out_dim) return 0;
+    matmul_f32_kernel<<<(unsigned)out_dim, 256, 0, cuda_decode_stream()>>>(
+        (float *)out->ptr, (const uint16_t *)weights->ptr, (const float *)x->ptr, in_dim, out_dim, 1);
+    return cuda_ok(cudaGetLastError(), "BF16 router matvec");
+}
+
 extern "C" int ds4_gpu_matmul_f32_tensor(ds4_gpu_tensor *out, const void *model_map, uint64_t model_size, uint64_t weight_offset, uint64_t in_dim, uint64_t out_dim, const ds4_gpu_tensor *x, uint64_t n_tok) {
     if (!out || !x || !model_map || in_dim == 0 || out_dim == 0 || n_tok == 0) return 0;
     if (weight_offset > model_size || out_dim > UINT64_MAX / in_dim) return 0;
@@ -18169,7 +18196,7 @@ extern "C" int ds4_gpu_matmul_f32_tensor(ds4_gpu_tensor *out, const void *model_
     const char *wptr = cuda_resolve_weight_ptr(model_map, weight_offset, weight_bytes, logical_tier, "f32");
     if (!wptr) return 0;
     const float *w = (const float *)wptr;
-    if (g_cublas_ready && n_tok > 1) {
+    if (g_cublas_ready && n_tok > 2) {
         const float alpha = 1.0f;
         const float beta = 0.0f;
         cublasStatus_t st = cublasSgemm(cuda_cublas_for_tier(logical_tier),
@@ -35922,7 +35949,7 @@ extern "C" int ds4_gpu_tp_batch_gate_encode(uint32_t layer, uint32_t rows) {
 extern "C" int ds4_gpu_tp_big_gate_encode(uint32_t layer, uint32_t rows,
         const ds4_gpu_tensor *out_t, ds4_gpu_tensor *in_t, uint64_t bytes) {
     if (!g_cuda_tp.row || !g_cuda_tp.big || g_cuda_tp.failed || !out_t || !in_t ||
-        !rows || bytes != (uint64_t)rows * g_cuda_tp.vec_bytes ||
+        !rows || bytes == 0 || bytes > (uint64_t)rows * g_cuda_tp.vec_bytes ||
         bytes > SIZE_MAX / 2 || bytes > out_t->bytes || bytes > in_t->bytes) return 0;
     if (bytes > g_cuda_tp.staging_bytes) {
         if (g_cuda_tp.staging) (void)cudaFreeHost(g_cuda_tp.staging);
@@ -36287,6 +36314,7 @@ extern "C" int ds4_gpu_tp_big_gate_wait(uint64_t seq) {
 #include "ds4_deepseek4_vision_gpu.cuh"
 #include "ds4_deepseek41_cuda.cuh"
 #include "ds4_qwen4_cuda.cuh"
+#include "ds4_mistral5_cuda.cuh"
 
 /* Side region: work encoded between ds4_gpu_side_begin() and
  * ds4_gpu_side_end() is ordered after everything already queued on the main

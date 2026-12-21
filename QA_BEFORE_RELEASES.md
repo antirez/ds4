@@ -1513,6 +1513,22 @@ Also score the 100 short general prompts in
 when comparing quantizations. Keep this broader probability check separate from
 the long sparse-boundary tests; neither substitutes for the other.
 
+### Updating the V4.1 Flash checkpoint
+
+- Add the upstream commit to `CHECKPOINTS` in `gguf-tools/deepseek41_metadata.py`.
+  Build the [BF16 vision encoder](gguf-tools/README.md#convert-v41-vision) from
+  the same snapshot and `--source-revision` as the language GGUFs. Tensor
+  shapes can stay the same even when every vision tensor has changed.
+- Run `deepseek41_vision.py` with `--validate FILE --verify-payload` against
+  that snapshot. Check the matching and mismatched pairs on Metal as described
+  below. Publish one dated encoder per checkpoint alongside the language files.
+  Q2 and MXFP4 from the same checkpoint share it.
+- Update `ds41f-vision` with the default language downloads. Keep older encoders
+  available for every release we still serve, including Q4. Update filenames,
+  sizes and SHA-256 values in `download_model.sh` and `tests/test_model_download.py`,
+  the pairing table in `docs/MODELS.md` and the Hugging Face model card.
+  Test the public downloads in an empty directory.
+
 ### Metal
 
 - Audit the completed GGUF against its pinned source with
@@ -1526,9 +1542,14 @@ the long sparse-boundary tests; neither substitutes for the other.
   the V4.1 manifest tests and the official RoPE/quantization primitive checks.
   Run `make test-download-model` to check verified downloads, damaged files,
   partial transfers and the default model link. Check the published artifacts
-  using `ds41f-q2`, `ds41f-q4` and `ds41f-vision` on a runtime host. Q4 comes
+  using `ds41f-q2`, `ds41f-q4` and `ds41f-mxfp4` on a runtime host. Q4 comes
   in two transport parts: check interrupted assembly, insufficient disk space,
   corrupt parts and the final complete-file checksum before opening the model.
+- On Metal, check each [V4.1 encoder](docs/MODELS.md#deepseek-v41-flash)
+  with `./ds4 --inspect -m MODEL --vision ENCODER`. Require a matching pair
+  to load and a different release to fail. With SSD streaming, ask the model
+  to read the access code in `tests/vision-fixtures/glm53/text.png` and check
+  that it returns `MINT-731`.
 - With real weights, run `tests/test_deepseek41_graph MODEL --session-fixture`
   and `tests/test_deepseek41_graph MODEL --partitions` under Metal API validation.
   Check restored continuation logits, compression carry, sliding-window wrap,

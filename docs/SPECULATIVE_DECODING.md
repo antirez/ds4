@@ -58,7 +58,7 @@ and uses a different draft graph from V4 Flash. Do not interchange the files.
 See [conversion](../gguf-tools/README.md#convert-v41-dspark) to build it.
 
 ```sh
-./ds4 -m gguf/DeepSeek-V4.1-Flash-Q2.gguf \
+./ds4 -m gguf/DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf \
   --ssd-streaming --dspark \
   --mtp-model gguf/DeepSeek-V4.1-Flash-DSpark.gguf
 ```

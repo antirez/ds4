@@ -4041,13 +4041,14 @@ kernel void kernel_mul_mv_slots6_iq2_xxs_pair_swiglu_f32(
         device       char * dst_up,
         device       char * dst_mid,
         device const char * weights,
+        constant uchar *slots,
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
         ushort tiisg[[thread_index_in_simdgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
     const int iid1 = tgpig.z / args.nei0;
-    const int idx  = tgpig.z % args.nei0;
+    const int idx = slots[tgpig.z % args.nei0];
 
     tgpig.z = 0;
 
@@ -5164,13 +5165,14 @@ kernel void kernel_mul_mv_slots6_mxfp4_pair_swiglu_f32(
         device char *dst_up,
         device char *dst_mid,
         device const char *weights,
+        constant uchar *slots,
         threadgroup char *shmem [[threadgroup(0)]],
         uint3 tgpig [[threadgroup_position_in_grid]],
         ushort tiitg [[thread_index_in_threadgroup]],
         ushort tiisg [[thread_index_in_simdgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]]) {
     const int iid1 = tgpig.z / args.nei0;
-    const int idx = tgpig.z % args.nei0;
+    const int idx = slots[tgpig.z % args.nei0];
     device const char *gate_expert = gate0;
     device const char *up_expert = up0;
     switch (idx) {
@@ -6301,6 +6303,8 @@ kernel void kernel_mul_mv_slots6_q2_K_sum6_f32(
         device const char * src05,
         device const char * src1,
         device       char * dst,
+        device float *carry,
+        constant uint2 &span,
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
@@ -6321,7 +6325,12 @@ kernel void kernel_mul_mv_slots6_q2_K_sum6_f32(
     const short ir = it % 4;
     const short is = (8 * ir) / 16;
 
-    for (int expert_slot = 0; expert_slot < 6; expert_slot++) {
+    // A split keeps each SIMD lane's accumulator until the last slot.
+    if (span.x) {
+        for (short r = 0; r < nr0; r++)
+            sumf[r] = carry[(first_row + r) * 32 + tiisg];
+    }
+    for (int expert_slot = span.x; expert_slot < int(span.y); expert_slot++) {
         device const char *src0_cur = src00;
         switch (expert_slot) {
         case 1: src0_cur = src01; break;
@@ -6381,6 +6390,12 @@ kernel void kernel_mul_mv_slots6_q2_K_sum6_f32(
 
             y4 += 4 * QK_K;
         }
+    }
+
+    if (span.y < 6) {
+        for (short r = 0; r < nr0; r++)
+            carry[(first_row + r) * 32 + tiisg] = sumf[r];
+        return;
     }
 
     device float *dst_f32 = (device float *)(dst + (uint64_t)token * args.nb1);
@@ -7007,6 +7022,8 @@ kernel void kernel_mul_mv_slots6_mxfp4_sum6_f32(
         device const char *src04, device const char *src05,
         device const char *src1,
         device char *dst,
+        device float *carry,
+        constant uint2 &span,
         threadgroup char *shmem [[threadgroup(0)]],
         uint3 tgpig [[threadgroup_position_in_grid]],
         ushort tiitg [[thread_index_in_threadgroup]],
@@ -7021,7 +7038,12 @@ kernel void kernel_mul_mv_slots6_mxfp4_sum6_f32(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float2 sumf = 0.0f;
-    for (int slot = 0; slot < 6; slot++) {
+    // A split keeps each SIMD lane's accumulator until the last slot.
+    if (span.x) {
+        for (short r = 0; r < N_R0_MXFP4; r++)
+            sumf[r] = carry[(first_row + r) * 32 + tiisg];
+    }
+    for (int slot = span.x; slot < int(span.y); slot++) {
         device const char *expert_base = src00;
         switch (slot) {
         case 1: expert_base = src01; break;
@@ -7036,6 +7058,12 @@ kernel void kernel_mul_mv_slots6_mxfp4_sum6_f32(
         sumf += ds4_mxfp4_accumulate_rows(expert_base, args.nb01, y,
                                            args.ne00, first_row, args.ne0,
                                            lut, tiisg);
+    }
+
+    if (span.y < 6) {
+        for (short r = 0; r < N_R0_MXFP4; r++)
+            carry[(first_row + r) * 32 + tiisg] = sumf[r];
+        return;
     }
 
     device float *out = (device float *)(dst + (uint64_t)token * args.nb1);

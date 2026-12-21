@@ -25,7 +25,7 @@ Q2 needs SSD streaming on one 128 GB Spark:
 
 ```sh
 ./download_model.sh ds41f-q2
-./ds4 --cuda -m gguf/DeepSeek-V4.1-Flash-Q2.gguf \
+./ds4 --cuda -m gguf/DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf \
   --ssd-streaming --ctx 32768
 ```
 
@@ -36,9 +36,11 @@ other programs and the context. Use the same options with `ds4-agent` or
 
 Two Sparks can instead keep half the experts each, using
 [network tensor parallelism](DISTRIBUTED.md#tensor-parallelism-between-two-sparks).
-Both need the complete GGUF on their local SSD. Single-host V4.1
-[DSpark](SPECULATIVE_DECODING.md#deepseek-v41-flash-dspark) also works with SSD
-streaming; TP speculation and CUDA vision are not supported for V4.1.
+Both need the complete GGUF on their local SSD. V4.1
+[DSpark](SPECULATIVE_DECODING.md#deepseek-v41-flash-dspark) works with SSD
+streaming on one Spark or with tensor parallelism on two. Start with ordinary
+decoding, which was faster in our [1214 test](DISTRIBUTED.md#deepseek-v41-flash-1214).
+V4.1 vision needs Metal.
 The [model guide](MODELS.md#deepseek-v41-flash) covers
 thinking levels and the separate Metal configurations.
 
@@ -133,6 +135,46 @@ Q2 is the resident target for one Spark:
 
 Q4 does not fit resident. GLM Spark-to-Spark tensor parallelism is not
 implemented; the two-Mac RDMA instructions do not apply to GLM on CUDA.
+
+## Mistral 5 Nano
+
+Mistral 5 Nano (95B / 7B active, `Q8_0` dense + native `MXFP4` routed experts,
+51.38 GiB) fits fully resident on one DGX Spark alongside the 3.11 GiB BF16
+Pixtral vision encoder:
+
+```sh
+make cuda-spark
+make -C gguf-tools quants-shared
+python3 gguf-tools/mistral5_convert.py \
+  --src /path/to/NemoChonk-Nano-95B-A7B-Preview \
+  --out gguf/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf \
+  --quant q8_0 --expert-quant mxfp4
+python3 gguf-tools/mistral5_convert.py \
+  --src /path/to/NemoChonk-Nano-95B-A7B-Preview \
+  --vision-out gguf/NemoChonk-Nano-95B-A7B-Preview-Vision-BF16.gguf
+
+./ds4 --cuda --mtp -m gguf/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf \
+  --vision gguf/NemoChonk-Nano-95B-A7B-Preview-Vision-BF16.gguf --ctx 8192
+```
+
+Use the same flags with `ds4-server` or `ds4-agent`; `--ssd-streaming` is also
+supported when sharing UMA with other workloads (about 8.5 GiB planned with a
+1,024-slot expert cache). Measured on one GB10 Spark (resident, 4K-8K context,
+temperature 0):
+
+| Mode | Workload | Speed |
+| --- | --- | ---: |
+| Ordinary decode | Short prose, 4K ctx | 34.0 t/s |
+| `--mtp` | Short prose, 4K ctx (64.9% accept) | 41.2 t/s |
+| `--mtp` | C coding, 4K ctx (92.3% accept) | 47.8 t/s |
+| `--mtp` | 3.7K prompt DSA recall (71.2% accept) | 387.6 t/s prefill / 30.9 t/s decode |
+
+## Mistral 5 Flash
+
+Even the calibrated IQ2 file takes 130.58 GiB. On one Spark, use
+`--ssd-streaming`. The [model guide](MODELS.md#mistral-5) has a working
+example, and the [conversion notes](MISTRAL5.md) compare the two-bit
+recipes with Mistral's original MXFP4 experts.
 
 ## Vision and speculative decoding
 

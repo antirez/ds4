@@ -176,122 +176,7 @@ static void buf_free(buf *b) {
     memset(b, 0, sizeof(*b));
 }
 
-static void json_ws(const char **p) {
-    while (**p && isspace((unsigned char)**p)) (*p)++;
-}
-
-static bool json_lit(const char **p, const char *lit) {
-    size_t n = strlen(lit);
-    if (strncmp(*p, lit, n) != 0) return false;
-    *p += n;
-    return true;
-}
-
-static int json_hex(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return 10 + c - 'a';
-    if (c >= 'A' && c <= 'F') return 10 + c - 'A';
-    return -1;
-}
-
-static void utf8_put(buf *b, uint32_t cp) {
-    if (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) cp = 0xfffd;
-    if (cp <= 0x7f) {
-        buf_putc(b, (char)cp);
-    } else if (cp <= 0x7ff) {
-        buf_putc(b, (char)(0xc0 | (cp >> 6)));
-        buf_putc(b, (char)(0x80 | (cp & 0x3f)));
-    } else if (cp <= 0xffff) {
-        buf_putc(b, (char)(0xe0 | (cp >> 12)));
-        buf_putc(b, (char)(0x80 | ((cp >> 6) & 0x3f)));
-        buf_putc(b, (char)(0x80 | (cp & 0x3f)));
-    } else {
-        buf_putc(b, (char)(0xf0 | (cp >> 18)));
-        buf_putc(b, (char)(0x80 | ((cp >> 12) & 0x3f)));
-        buf_putc(b, (char)(0x80 | ((cp >> 6) & 0x3f)));
-        buf_putc(b, (char)(0x80 | (cp & 0x3f)));
-    }
-}
-
-static bool json_u16(const char **p, uint32_t *out) {
-    if ((*p)[0] != '\\' || (*p)[1] != 'u') return false;
-    uint32_t cp = 0;
-    for (int i = 0; i < 4; i++) {
-        int h = json_hex((*p)[2 + i]);
-        if (h < 0) return false;
-        cp = (cp << 4) | (uint32_t)h;
-    }
-    *p += 6;
-    *out = cp;
-    return true;
-}
-
-static bool json_string(const char **p, char **out) {
-    /* Always define *out. Every failure path below returns false without
-     * producing a string, and several callers reparse in place with
-     * `free(x); json_string(&p, &x)` (e.g. duplicate JSON keys, the "model"
-     * field). Without this, a non-string or malformed value leaves *out
-     * holding the just-freed pointer, which a later cleanup frees again --
-     * a double-free. Nulling on entry closes that whole class at the root. */
-    *out = NULL;
-    json_ws(p);
-    if (**p != '"') return false;
-    (*p)++;
-    buf b = {0};
-    while (**p && **p != '"') {
-        unsigned char c = (unsigned char)*(*p)++;
-        if (c != '\\') {
-            buf_putc(&b, (char)c);
-            continue;
-        }
-        c = (unsigned char)*(*p)++;
-        switch (c) {
-        case '"': buf_putc(&b, '"'); break;
-        case '\\': buf_putc(&b, '\\'); break;
-        case '/': buf_putc(&b, '/'); break;
-        case 'b': buf_putc(&b, '\b'); break;
-        case 'f': buf_putc(&b, '\f'); break;
-        case 'n': buf_putc(&b, '\n'); break;
-        case 'r': buf_putc(&b, '\r'); break;
-        case 't': buf_putc(&b, '\t'); break;
-        case 'u': {
-            *p -= 2;
-            uint32_t cp = 0, lo = 0;
-            if (!json_u16(p, &cp)) goto fail;
-            if (cp >= 0xd800 && cp <= 0xdbff) {
-                const char *low_start = *p;
-                if (json_u16(p, &lo) && lo >= 0xdc00 && lo <= 0xdfff) {
-                    cp = 0x10000u + ((cp - 0xd800u) << 10) + (lo - 0xdc00u);
-                } else {
-                    *p = low_start;
-                    cp = 0xfffd;
-                }
-            }
-            utf8_put(&b, cp);
-            break;
-        }
-        default:
-            goto fail;
-        }
-    }
-    if (**p != '"') goto fail;
-    (*p)++;
-    *out = buf_take(&b);
-    return true;
-fail:
-    buf_free(&b);
-    return false;
-}
-
-static bool json_number(const char **p, double *out) {
-    json_ws(p);
-    char *end = NULL;
-    double v = strtod(*p, &end);
-    if (end == *p) return false;
-    *p = end;
-    *out = v;
-    return true;
-}
+#include "ds4_json.h"
 
 static bool json_int(const char **p, int *out) {
     double v = 0.0;
@@ -317,95 +202,6 @@ static bool json_bool(const char **p, bool *out) {
         return true;
     }
     return false;
-}
-
-/* The request parser only understands the API fields we use and skips the
- * rest.  Skipping is recursive because JSON values nest, so keep an explicit
- * ceiling: without it, a useless ignored field like {"x":[[[...]]]} can spend
- * the whole C stack before the request is rejected. */
-#define JSON_MAX_NESTING 256
-
-static bool json_skip_value_depth(const char **p, int depth);
-
-static bool json_skip_array_depth(const char **p, int depth) {
-    if (depth >= JSON_MAX_NESTING) return false;
-    json_ws(p);
-    if (**p != '[') return false;
-    (*p)++;
-    json_ws(p);
-    if (**p == ']') {
-        (*p)++;
-        return true;
-    }
-    for (;;) {
-        if (!json_skip_value_depth(p, depth + 1)) return false;
-        json_ws(p);
-        if (**p == ']') {
-            (*p)++;
-            return true;
-        }
-        if (**p != ',') return false;
-        (*p)++;
-    }
-}
-
-static bool json_skip_object_depth(const char **p, int depth) {
-    if (depth >= JSON_MAX_NESTING) return false;
-    json_ws(p);
-    if (**p != '{') return false;
-    (*p)++;
-    json_ws(p);
-    if (**p == '}') {
-        (*p)++;
-        return true;
-    }
-    for (;;) {
-        char *key = NULL;
-        if (!json_string(p, &key)) return false;
-        free(key);
-        json_ws(p);
-        if (**p != ':') return false;
-        (*p)++;
-        if (!json_skip_value_depth(p, depth + 1)) return false;
-        json_ws(p);
-        if (**p == '}') {
-            (*p)++;
-            return true;
-        }
-        if (**p != ',') return false;
-        (*p)++;
-    }
-}
-
-static bool json_skip_value_depth(const char **p, int depth) {
-    json_ws(p);
-    if (**p == '"') {
-        char *s = NULL;
-        bool ok = json_string(p, &s);
-        free(s);
-        return ok;
-    }
-    if (**p == '{') return json_skip_object_depth(p, depth);
-    if (**p == '[') return json_skip_array_depth(p, depth);
-    if (json_lit(p, "true") || json_lit(p, "false") || json_lit(p, "null")) return true;
-    double v = 0.0;
-    return json_number(p, &v);
-}
-
-static bool json_skip_value(const char **p) {
-    return json_skip_value_depth(p, 0);
-}
-
-static bool json_raw_value(const char **p, char **out) {
-    json_ws(p);
-    const char *start = *p;
-    if (!json_skip_value(p)) return false;
-    size_t n = (size_t)(*p - start);
-    char *s = xmalloc(n + 1);
-    memcpy(s, start, n);
-    s[n] = '\0';
-    *out = s;
-    return true;
 }
 
 static char *json_minify_raw_value(const char *json) {
@@ -673,6 +469,7 @@ typedef enum {
     SERVER_MODEL_SYNTAX_GLM,
     SERVER_MODEL_SYNTAX_DEEPSEEK41,
     SERVER_MODEL_SYNTAX_QWEN,
+    SERVER_MODEL_SYNTAX_MISTRAL5,
 } server_model_syntax;
 
 #define DS41_TOOL_CALLS_START "<｜DSML｜ calls>"
@@ -1182,8 +979,25 @@ static const char *qwen4_35b_alias_suffix(const char *model) {
     return !strncmp(model, base, sizeof(base) - 1) ? model + sizeof(base) - 1 : NULL;
 }
 
+static const char *mistral5_alias_suffix(const char *model) {
+    static const char *const bases[] = {
+        "mistral-5-nano",
+        "mistral-5-flash",
+        "mistral-5-mini",
+    };
+    if (!model) return NULL;
+    if (!strncmp(model, "mistralai/", 10)) model += 10;
+    else if (!strncmp(model, "mistral/", 8)) model += 8;
+    for (size_t i = 0; i < sizeof(bases) / sizeof(bases[0]); i++) {
+        const size_t n = strlen(bases[i]);
+        if (!strncmp(model, bases[i], n)) return model + n;
+    }
+    return NULL;
+}
+
 static bool model_alias_disables_thinking(const char *model) {
     const char *suffix = qwen4_35b_alias_suffix(model);
+    if (!suffix) suffix = mistral5_alias_suffix(model);
     if (suffix) return !strcmp(suffix, "-chat") || !strcmp(suffix, "-no-think") ||
                        !strcmp(suffix, "-nothink");
     return model &&
@@ -1204,6 +1018,7 @@ static bool model_alias_disables_thinking(const char *model) {
 
 static bool model_alias_enables_thinking(const char *model) {
     const char *suffix = qwen4_35b_alias_suffix(model);
+    if (!suffix) suffix = mistral5_alias_suffix(model);
     if (suffix) return !strcmp(suffix, "-reasoner");
     return model &&
            (!strcmp(model, "deepseek-reasoner") ||
@@ -1216,6 +1031,7 @@ static bool model_alias_enables_thinking(const char *model) {
 }
 
 static server_model_syntax server_model_syntax_for_engine(ds4_engine *engine) {
+    if (ds4_engine_is_mistral5(engine)) return SERVER_MODEL_SYNTAX_MISTRAL5;
     if (ds4_engine_is_qwen4(engine)) return SERVER_MODEL_SYNTAX_QWEN;
     return ds4_engine_is_glm_dsa(engine) ?
            SERVER_MODEL_SYNTAX_GLM : ds4_engine_is_deepseek41(engine) ?
@@ -1223,6 +1039,7 @@ static server_model_syntax server_model_syntax_for_engine(ds4_engine *engine) {
 }
 
 static const char *server_model_id_from_engine(ds4_engine *engine) {
+    if (ds4_engine_is_mistral5(engine)) return ds4_engine_mistral5_model_id(engine);
     if (ds4_engine_is_deepseek41(engine)) return "deepseek-v4.1-flash";
     if (ds4_engine_is_qwen4(engine)) {
         if (ds4_engine_is_qwen4_35b(engine)) return "qwen4-35b-a3b";
@@ -1236,6 +1053,7 @@ static const char *server_model_id_from_engine(ds4_engine *engine) {
 
 static bool server_model_alias_known(const char *id) {
     const char *suffix = qwen4_35b_alias_suffix(id);
+    if (!suffix) suffix = mistral5_alias_suffix(id);
     if (suffix) return !*suffix || model_alias_disables_thinking(id) || model_alias_enables_thinking(id);
     return id &&
            (!strcmp(id, "deepseek-v4-flash") ||
@@ -3076,11 +2894,30 @@ static void append_qwen_tool_calls_text(buf *b, const tool_calls *calls, bool ha
     }
 }
 
+static void qwen4_json(buf *out, const char *raw);
+
+/* Preserve sampled argument spelling on replay. The API's call ids link
+ * results to calls on the wire, but do not appear in the Tekken template. */
+static void append_mistral_calls(buf *b, const tool_calls *calls) {
+    if (!calls || !calls->len) return;
+    if (calls->raw_tool_text) {
+        buf_puts(b, calls->raw_tool_text);
+        return;
+    }
+    for (int i = 0; i < calls->len; i++) {
+        const tool_call *tc = &calls->v[i];
+        buf_printf(b, "[TOOL_CALLS]%s[ARGS]", tc->name);
+        qwen4_json(b, tc->arguments && *tc->arguments ? tc->arguments : "{}");
+    }
+}
+
 static void append_tool_calls_text_for_syntax(buf *b,
                                               server_model_syntax syntax,
                                               const tool_calls *calls,
                                               const tool_schema_orders *tool_orders) {
-    if (syntax == SERVER_MODEL_SYNTAX_GLM) {
+    if (syntax == SERVER_MODEL_SYNTAX_MISTRAL5) {
+        append_mistral_calls(b, calls);
+    } else if (syntax == SERVER_MODEL_SYNTAX_GLM) {
         append_glm_tool_calls_text(b, calls, tool_orders);
     } else if (syntax == SERVER_MODEL_SYNTAX_QWEN) {
         append_qwen_tool_calls_text(b, calls, b->len > 0, tool_orders);
@@ -3757,11 +3594,91 @@ static char *render_qwen_chat_prompt_text(const chat_msgs *msgs,
     return buf_take(&out);
 }
 
+static void append_mistral_conversation(buf *out, const chat_msgs *msgs,
+                                        int start, ds4_think_mode think_mode) {
+    for (int i = start; i < msgs->len; i++) {
+        const chat_msg *m = &msgs->v[i];
+        if (!strcmp(m->role, "system") || !strcmp(m->role, "developer")) continue;
+        if (!strcmp(m->role, "user")) {
+            buf_puts(out, "[INST]");
+            if (m->content) buf_puts(out, m->content);
+            buf_puts(out, "[/INST]");
+        } else if (!strcmp(m->role, "tool")) {
+            buf_puts(out, "[TOOL_RESULTS]");
+            if (m->content) buf_puts(out, m->content);
+            buf_puts(out, "[/TOOL_RESULTS]");
+        } else if (!strcmp(m->role, "assistant")) {
+            if (m->reasoning && m->reasoning[0]) {
+                buf_puts(out, "[THINK]");
+                buf_puts(out, m->reasoning);
+                buf_puts(out, "[/THINK]");
+            }
+            if (m->content) buf_puts(out, m->content);
+            append_mistral_calls(out, &m->calls);
+            buf_puts(out, "</s>");
+        }
+    }
+    if (ds4_think_mode_enabled(think_mode)) {
+        buf_puts(out, "[THINK]");
+    }
+}
+
+static char *render_mistral5_chat_prompt_text(const chat_msgs *msgs,
+                                              const char *tool_schemas,
+                                              ds4_think_mode think_mode) {
+    buf out = {0};
+    buf_puts(&out, "<s>");
+    bool has_sys = false;
+    for (int i = 0; i < msgs->len; i++) {
+        if (!strcmp(msgs->v[i].role, "system") || !strcmp(msgs->v[i].role, "developer")) {
+            if (!has_sys) {
+                buf_puts(&out, "[SYSTEM_PROMPT]");
+                has_sys = true;
+            } else {
+                buf_puts(&out, "\n\n");
+            }
+            if (msgs->v[i].content) buf_puts(&out, msgs->v[i].content);
+        }
+    }
+    if (has_sys) buf_puts(&out, "[/SYSTEM_PROMPT]");
+    if (tool_schemas && *tool_schemas) {
+        const char *s = tool_schemas;
+        bool first = true;
+        buf_puts(&out, "[AVAILABLE_TOOLS][");
+        json_ws(&s);
+        while (*s) {
+            char *raw = NULL;
+            if (!json_raw_value(&s, &raw)) break;
+            if (!first) buf_puts(&out, ", ");
+            buf_puts(&out, "{\"type\": \"function\", \"function\": ");
+            qwen4_json(&out, raw);
+            buf_putc(&out, '}');
+            free(raw);
+            first = false;
+            json_ws(&s);
+        }
+        buf_puts(&out, "][/AVAILABLE_TOOLS]");
+    }
+
+    const char *settings = ds4_mistral5_settings(think_mode);
+    if (settings) {
+        buf_puts(&out, "[MODEL_SETTINGS]");
+        buf_puts(&out, settings);
+        buf_puts(&out, "[/MODEL_SETTINGS]");
+    }
+
+    append_mistral_conversation(&out, msgs, 0, think_mode);
+    return buf_take(&out);
+}
+
 static char *render_chat_prompt_text_for_syntax(server_model_syntax syntax,
                                                 const chat_msgs *msgs,
                                                 const char *tool_schemas,
                                                 const tool_schema_orders *tool_orders,
                                                 ds4_think_mode think_mode) {
+    if (syntax == SERVER_MODEL_SYNTAX_MISTRAL5) {
+        return render_mistral5_chat_prompt_text(msgs, tool_schemas, think_mode);
+    }
     if (syntax == SERVER_MODEL_SYNTAX_GLM) {
         return render_glm_chat_prompt_text(msgs, tool_schemas,
                                            tool_orders, think_mode);
@@ -4003,6 +3920,12 @@ static char *render_live_tool_tail_for_syntax(server_model_syntax syntax,
                                               const chat_msgs *msgs, int start,
                                               const tool_schema_orders *tool_orders,
                                               ds4_think_mode think_mode) {
+    if (syntax == SERVER_MODEL_SYNTAX_MISTRAL5) {
+        buf out = {0};
+        buf_puts(&out, "</s>");
+        append_mistral_conversation(&out, msgs, start, think_mode);
+        return buf_take(&out);
+    }
     if (syntax == SERVER_MODEL_SYNTAX_GLM) {
         return render_glm_live_tool_tail(msgs, start, tool_orders, think_mode);
     }
@@ -6760,12 +6683,54 @@ static bool parse_qwen_generated_message_ex(const char *text,
     return true;
 }
 
+static bool parse_mistral5_generated_message_ex(const char *text,
+                                                 bool require_thinking_closed,
+                                                 char **content_out,
+                                                 char **reasoning_out,
+                                                 tool_calls *calls) {
+    *content_out = NULL;
+    *reasoning_out = NULL;
+    const char *p = text ? text : "";
+    bool opened = !strncmp(p, "[THINK]", 7);
+    if (opened) p += 7;
+    const char *close = strstr(p, "[/THINK]");
+    if (close) {
+        *reasoning_out = xstrndup(p, (size_t)(close - p));
+        p = close + 8;
+    } else if (require_thinking_closed || opened) {
+        *reasoning_out = xstrdup(p);
+        *content_out = xstrdup("");
+        return true;
+    }
+    const char *start = calls ? strstr(p, "[TOOL_CALLS]") : NULL;
+    if (!start) {
+        *content_out = xstrdup(p);
+        return true;
+    }
+    *content_out = xstrndup(p, (size_t)(start - p));
+    p = start;
+    while (*p) {
+        tool_call tc = {0};
+        if (!json_mistral_call(&p, &tc.name, &tc.arguments)) {
+            tool_calls_free(calls);
+            return false;
+        }
+        tool_calls_push(calls, tc);
+    }
+    calls->raw_tool_text = xstrdup(start);
+    return true;
+}
+
 static bool parse_generated_message_ex_for_syntax(server_model_syntax syntax,
                                                   const char *text,
                                                   bool require_thinking_closed,
                                                   char **content_out,
                                                   char **reasoning_out,
                                                   tool_calls *calls) {
+    if (syntax == SERVER_MODEL_SYNTAX_MISTRAL5) {
+        return parse_mistral5_generated_message_ex(text, require_thinking_closed,
+                                                   content_out, reasoning_out, calls);
+    }
     if (syntax == SERVER_MODEL_SYNTAX_GLM) {
         return parse_glm_generated_message_ex(text, require_thinking_closed,
                                               content_out, reasoning_out,
@@ -6888,6 +6853,12 @@ static bool parse_generated_message_for_response_for_syntax(server_model_syntax 
                                                             const tool_schema_orders *orders) {
     if (recovered_out) *recovered_out = false;
 
+    /* Mistral permits several adjacent calls and commits the group at EOS.
+     * Never pass a cut-off group or a quoted example without tools to a client. */
+    if (syntax == SERVER_MODEL_SYNTAX_MISTRAL5 &&
+        (!has_tools || (finish_io && *finish_io && strcmp(*finish_io, "stop"))))
+        return parse_mistral5_generated_message_ex(text, require_thinking_closed,
+                                                   content_out, reasoning_out, NULL);
     bool parsed_ok = syntax == SERVER_MODEL_SYNTAX_QWEN ?
         parse_qwen_generated_message_ex(text, require_thinking_closed,
                                          content_out, reasoning_out, calls, orders) :
@@ -7281,7 +7252,8 @@ typedef struct {
 
 static bool stream_needs_second_reasoning_guard(const request *r) {
     return ds4_think_mode_enabled(r->think_mode) && r->has_tools &&
-           r->model_syntax != SERVER_MODEL_SYNTAX_QWEN;
+           r->model_syntax != SERVER_MODEL_SYNTAX_QWEN &&
+           r->model_syntax != SERVER_MODEL_SYNTAX_MISTRAL5;
 }
 
 static void openai_stream_start(const request *r, openai_stream *st) {
@@ -7337,8 +7309,14 @@ static const char *openai_tool_stream_id(server *s, openai_tool_stream *ts,
     return ts->ids[index];
 }
 
+static const char *stream_tool_start(const request *r, const char *s) {
+    if (!r->has_tools) return NULL;
+    return r->model_syntax == SERVER_MODEL_SYNTAX_MISTRAL5 ?
+           strstr(s, "[TOOL_CALLS]") : find_any_tool_start(s);
+}
+
 static size_t text_stream_safe_limit(const char *raw, size_t start,
-                                     size_t raw_len, bool has_tools,
+                                     size_t raw_len, const request *r,
                                      bool final);
 
 static bool sse_chat_delta_n(int fd, const request *r, const char *id,
@@ -8102,15 +8080,26 @@ static bool openai_tool_stream_update(int fd, server *s, const request *r, const
     return true;
 }
 
+static const char *syntax_think_open(server_model_syntax syntax) {
+    return syntax == SERVER_MODEL_SYNTAX_MISTRAL5 ? "[THINK]" : "<think>";
+}
+
+static const char *syntax_think_close(server_model_syntax syntax) {
+    return syntax == SERVER_MODEL_SYNTAX_MISTRAL5 ? "[/THINK]" : "</think>";
+}
+
 static bool openai_sse_stream_update(int fd, server *s, const request *r, const char *id,
                                      openai_stream *st,
                                      const char *raw, size_t raw_len,
                                      bool final) {
     if (!st->active || !raw) return true;
+    const char *think_open = syntax_think_open(r->model_syntax);
+    const char *think_close = syntax_think_close(r->model_syntax);
+    const size_t think_close_len = strlen(think_close);
 
     if (st->mode == OPENAI_STREAM_THINKING) {
         if (!st->checked_think_prefix) {
-            const char *open = "<think>";
+            const char *open = think_open;
             const size_t open_len = strlen(open);
             if (raw_len < open_len && !strncmp(raw, open, raw_len) && !final) {
                 return true;
@@ -8121,9 +8110,9 @@ static bool openai_sse_stream_update(int fd, server *s, const request *r, const 
             st->checked_think_prefix = true;
         }
 
-        const char *close = strstr(raw + st->emit_pos, "</think>");
-        const char *tool = r->has_tools ?
-            find_any_tool_start(raw + st->emit_pos) : NULL;
+        const char *close = strstr(raw + st->emit_pos, think_close);
+        const char *tool = r->model_syntax == SERVER_MODEL_SYNTAX_MISTRAL5 ? NULL :
+            stream_tool_start(r, raw + st->emit_pos);
         const bool tool_before_close = tool && (!close || tool < close);
         const bool complete_tool =
             tool_before_close && find_any_tool_end(tool) != NULL;
@@ -8136,7 +8125,7 @@ static bool openai_sse_stream_update(int fd, server *s, const request *r, const 
         } else if (final) {
             limit = raw_len;
         } else {
-            const size_t hold = strlen("</think>") - 1;
+            const size_t hold = think_close_len - 1;
             limit = raw_len > hold ? raw_len - hold : st->emit_pos;
             limit = utf8_stream_safe_len(raw, st->emit_pos, limit, false);
         }
@@ -8158,7 +8147,7 @@ static bool openai_sse_stream_update(int fd, server *s, const request *r, const 
         }
 
         if (close) {
-            st->emit_pos = (size_t)(close - raw) + strlen("</think>");
+            st->emit_pos = (size_t)(close - raw) + think_close_len;
             st->mode = OPENAI_STREAM_TEXT;
         } else if (final) {
             st->mode = OPENAI_STREAM_SUPPRESS;
@@ -8170,9 +8159,8 @@ static bool openai_sse_stream_update(int fd, server *s, const request *r, const 
 
     if (st->mode == OPENAI_STREAM_TEXT) {
         if (st->guard_second_reasoning) {
-            const char *close = strstr(raw + st->emit_pos, "</think>");
-            const char *tool = r->has_tools ?
-                find_any_tool_start(raw + st->emit_pos) : NULL;
+            const char *close = strstr(raw + st->emit_pos, think_close);
+            const char *tool = stream_tool_start(r, raw + st->emit_pos);
             if (close && (!tool || close < tool)) {
                 const size_t limit = (size_t)(close - raw);
                 if (limit > st->emit_pos &&
@@ -8180,7 +8168,7 @@ static bool openai_sse_stream_update(int fd, server *s, const request *r, const 
                                       raw + st->emit_pos,
                                       limit - st->emit_pos)) return false;
                 if (limit > st->emit_pos) st->sent_reasoning = true;
-                st->emit_pos = limit + strlen("</think>");
+                st->emit_pos = limit + think_close_len;
                 st->guard_second_reasoning = false;
             } else if (!tool && !final) {
                 return true;
@@ -8189,9 +8177,9 @@ static bool openai_sse_stream_update(int fd, server *s, const request *r, const 
             }
         }
 
-        const char *tool = r->has_tools ? find_any_tool_start(raw + st->emit_pos) : NULL;
+        const char *tool = stream_tool_start(r, raw + st->emit_pos);
         size_t limit = text_stream_safe_limit(raw, st->emit_pos, raw_len,
-                                              r->has_tools, final);
+                                              r, final);
 
         if (limit > st->emit_pos) {
             if (!sse_chat_delta_n(fd, r, id, "content",
@@ -8831,6 +8819,9 @@ static bool responses_sse_stream_update(int fd, const request *r,
      * reasoning.summary. Otherwise we still need to walk past <think>...</think>
      * to find the user-visible text, but we suppress the per-chunk emission. */
     const bool emit_reasoning = r->reasoning_summary_emit;
+    const char *think_open = syntax_think_open(r->model_syntax);
+    const char *think_close = syntax_think_close(r->model_syntax);
+    const size_t think_close_len = strlen(think_close);
 
     if (st->mode == RESP_STREAM_THINKING) {
         if (!st->checked_think_prefix) {
@@ -8843,7 +8834,7 @@ static bool responses_sse_stream_update(int fd, const request *r,
              * regular output_text because the model was already inside the
              * think block when it produced its first token. The actual
              * mode change to TEXT happens only when `</think>` is observed. */
-            const char *open = "<think>";
+            const char *open = think_open;
             const size_t open_len = strlen(open);
             if (raw_len < open_len && !strncmp(raw, open, raw_len) && !final) {
                 return true;
@@ -8854,9 +8845,9 @@ static bool responses_sse_stream_update(int fd, const request *r,
             st->checked_think_prefix = true;
         }
 
-        const char *close = strstr(raw + st->emit_pos, "</think>");
-        const char *tool = r->has_tools ?
-            find_any_tool_start(raw + st->emit_pos) : NULL;
+        const char *close = strstr(raw + st->emit_pos, think_close);
+        const char *tool = r->model_syntax == SERVER_MODEL_SYNTAX_MISTRAL5 ? NULL :
+            stream_tool_start(r, raw + st->emit_pos);
         const bool tool_before_close = tool && (!close || tool < close);
         const bool complete_tool =
             tool_before_close && find_any_tool_end(tool) != NULL;
@@ -8869,7 +8860,7 @@ static bool responses_sse_stream_update(int fd, const request *r,
         } else if (final) {
             limit = raw_len;
         } else {
-            const size_t hold = strlen("</think>") - 1;
+            const size_t hold = think_close_len - 1;
             limit = raw_len > hold ? raw_len - hold : st->emit_pos;
             limit = utf8_stream_safe_len(raw, st->emit_pos, limit, false);
         }
@@ -8903,7 +8894,7 @@ static bool responses_sse_stream_update(int fd, const request *r,
         }
 
         if (close) {
-            st->emit_pos = (size_t)(close - raw) + strlen("</think>");
+            st->emit_pos = (size_t)(close - raw) + think_close_len;
             st->mode = RESP_STREAM_TEXT;
             st->reasoning_closed_naturally = true;
         } else if (final) {
@@ -8915,9 +8906,9 @@ static bool responses_sse_stream_update(int fd, const request *r,
     }
 
     if (st->mode == RESP_STREAM_TEXT) {
-        const char *tool = r->has_tools ? find_any_tool_start(raw + st->emit_pos) : NULL;
+        const char *tool = stream_tool_start(r, raw + st->emit_pos);
         size_t limit = text_stream_safe_limit(raw, st->emit_pos, raw_len,
-                                              r->has_tools, final);
+                                              r, final);
 
         if (limit > st->emit_pos) {
             if (!st->message_item_opened) {
@@ -9689,12 +9680,26 @@ static bool anthropic_tool_stream_update(int fd, server *s, const char *id,
 }
 
 static size_t text_stream_safe_limit(const char *raw, size_t start,
-                                     size_t raw_len, bool has_tools,
+                                     size_t raw_len, const request *r,
                                      bool final) {
     if (raw_len <= start) return raw_len;
 
     size_t limit = raw_len;
-    if (has_tools) {
+    if (r->has_tools && r->model_syntax == SERVER_MODEL_SYNTAX_MISTRAL5) {
+        const char *tool = stream_tool_start(r, raw + start);
+        if (tool) limit = (size_t)(tool - raw);
+        else if (!final) {
+            const char *marker = "[TOOL_CALLS]";
+            for (size_t n = 1; n < strlen(marker) && n <= raw_len - start; n++) {
+                if (!memcmp(raw + raw_len - n, marker, n)) {
+                    limit -= n;
+                    break;
+                }
+            }
+        }
+        return utf8_stream_safe_len(raw, start, limit, final);
+    }
+    if (r->has_tools) {
         const char *tool = find_any_tool_start(raw + start);
         if (tool) {
             limit = trim_tool_separator_ws(raw, start, (size_t)(tool - raw));
@@ -9734,10 +9739,13 @@ static bool anthropic_sse_stream_update(int fd, server *s, const request *r, con
                                         const char *raw, size_t raw_len,
                                         bool final) {
     if (!st->active || !raw) return true;
+    const char *think_open = syntax_think_open(r->model_syntax);
+    const char *think_close = syntax_think_close(r->model_syntax);
+    const size_t think_close_len = strlen(think_close);
 
     if (st->mode == ANTH_STREAM_THINKING) {
         if (!st->checked_think_prefix) {
-            const char *open = "<think>";
+            const char *open = think_open;
             const size_t open_len = strlen(open);
             if (raw_len < open_len && !strncmp(raw, open, raw_len) && !final) {
                 return true;
@@ -9748,9 +9756,9 @@ static bool anthropic_sse_stream_update(int fd, server *s, const request *r, con
             st->checked_think_prefix = true;
         }
 
-        const char *close = strstr(raw + st->emit_pos, "</think>");
-        const char *tool = r->has_tools ?
-            find_any_tool_start(raw + st->emit_pos) : NULL;
+        const char *close = strstr(raw + st->emit_pos, think_close);
+        const char *tool = r->model_syntax == SERVER_MODEL_SYNTAX_MISTRAL5 ? NULL :
+            stream_tool_start(r, raw + st->emit_pos);
         const bool tool_before_close = tool && (!close || tool < close);
         const bool complete_tool =
             tool_before_close && find_any_tool_end(tool) != NULL;
@@ -9763,7 +9771,7 @@ static bool anthropic_sse_stream_update(int fd, server *s, const request *r, con
         } else if (final) {
             limit = raw_len;
         } else {
-            const size_t hold = strlen("</think>") - 1;
+            const size_t hold = think_close_len - 1;
             limit = raw_len > hold ? raw_len - hold : st->emit_pos;
             limit = utf8_stream_safe_len(raw, st->emit_pos, limit, false);
         }
@@ -9789,7 +9797,7 @@ static bool anthropic_sse_stream_update(int fd, server *s, const request *r, con
         if (close || final) {
             if (!anthropic_sse_close_block_live(fd, id, st)) return false;
             if (close) {
-                st->emit_pos = (size_t)(close - raw) + strlen("</think>");
+                st->emit_pos = (size_t)(close - raw) + think_close_len;
                 st->mode = ANTH_STREAM_TEXT;
             } else {
                 st->mode = ANTH_STREAM_SUPPRESS;
@@ -9802,9 +9810,8 @@ static bool anthropic_sse_stream_update(int fd, server *s, const request *r, con
 
     if (st->mode == ANTH_STREAM_TEXT) {
         if (st->guard_second_reasoning) {
-            const char *close = strstr(raw + st->emit_pos, "</think>");
-            const char *tool = r->has_tools ?
-                find_any_tool_start(raw + st->emit_pos) : NULL;
+            const char *close = strstr(raw + st->emit_pos, think_close);
+            const char *tool = stream_tool_start(r, raw + st->emit_pos);
             if (close && (!tool || close < tool)) {
                 const size_t limit = (size_t)(close - raw);
                 if (limit > st->emit_pos) {
@@ -9815,7 +9822,7 @@ static bool anthropic_sse_stream_update(int fd, server *s, const request *r, con
                     st->sent_thinking = true;
                 }
                 if (!anthropic_sse_close_block_live(fd, id, st)) return false;
-                st->emit_pos = limit + strlen("</think>");
+                st->emit_pos = limit + think_close_len;
                 st->guard_second_reasoning = false;
             } else if (!tool && !final) {
                 return true;
@@ -9824,9 +9831,9 @@ static bool anthropic_sse_stream_update(int fd, server *s, const request *r, con
             }
         }
 
-        const char *tool = r->has_tools ? find_any_tool_start(raw + st->emit_pos) : NULL;
+        const char *tool = stream_tool_start(r, raw + st->emit_pos);
         size_t limit = text_stream_safe_limit(raw, st->emit_pos, raw_len,
-                                              r->has_tools, final);
+                                              r, final);
 
         if (limit > st->emit_pos) {
             if (!anthropic_sse_open_block(fd, st, ANTH_BLOCK_TEXT)) return false;
@@ -12265,7 +12272,8 @@ static void log_decode_progress(req_kind kind, int prompt_tokens, int completion
 
 typedef struct {
     bool inside;
-    char tail[8]; /* Long enough for "</think>". */
+    server_model_syntax syntax;
+    char tail[8]; /* Long enough for "</think>" and "[/THINK]". */
     int tail_len;
 } thinking_state;
 
@@ -12276,19 +12284,22 @@ static bool thinking_tail_ends_with(const thinking_state *st, const char *s) {
 
 static void thinking_state_feed(thinking_state *st, const char *p, size_t len) {
     if (!st || !p) return;
+    const char *open = syntax_think_open(st->syntax);
+    const char *close = syntax_think_close(st->syntax);
     for (size_t i = 0; i < len; i++) {
         if (st->tail_len == (int)sizeof(st->tail)) {
             memmove(st->tail, st->tail + 1, sizeof(st->tail) - 1);
             st->tail_len--;
         }
         st->tail[st->tail_len++] = p[i];
-        if (thinking_tail_ends_with(st, "<think>")) st->inside = true;
-        else if (thinking_tail_ends_with(st, "</think>")) st->inside = false;
+        if (thinking_tail_ends_with(st, open)) st->inside = true;
+        else if (thinking_tail_ends_with(st, close)) st->inside = false;
     }
 }
 
 static thinking_state thinking_state_from_prompt(const request *r) {
     thinking_state st = {0};
+    st.syntax = r ? r->model_syntax : SERVER_MODEL_SYNTAX_DEEPSEEK;
     if (r && r->prompt_text) {
         thinking_state_feed(&st, r->prompt_text, strlen(r->prompt_text));
     } else if (r && ds4_think_mode_enabled(r->think_mode)) {
@@ -12444,6 +12455,10 @@ static char *build_invalid_tool_call_error_suffix(const request *r,
     if (r && r->model_syntax == SERVER_MODEL_SYNTAX_QWEN) {
         return build_invalid_qwen_tool_error_suffix(r, thinking, detail);
     }
+    if (r && r->model_syntax == SERVER_MODEL_SYNTAX_MISTRAL5)
+        return xstrdup(ds4_think_mode_enabled(r->think_mode) ?
+            "</s>[TOOL_RESULTS]Invalid tool call. Use [TOOL_CALLS]name[ARGS] followed by a JSON object.[/TOOL_RESULTS][THINK]" :
+            "</s>[TOOL_RESULTS]Invalid tool call. Use [TOOL_CALLS]name[ARGS] followed by a JSON object.[/TOOL_RESULTS]");
     return build_invalid_dsml_tool_error_suffix(r, thinking, detail);
 }
 
@@ -12900,13 +12915,13 @@ static char *build_tool_checkpoint_suffix(const request *r, const char *content,
     buf suffix = {0};
     if (r && ds4_think_mode_enabled(r->think_mode)) {
         buf_puts(&suffix, reasoning ? reasoning : "");
-        buf_puts(&suffix, "</think>");
+        buf_puts(&suffix, syntax_think_close(syntax));
     }
     buf_puts(&suffix, content ? content : "");
     append_tool_calls_text_for_syntax(&suffix, syntax, calls,
                                       r ? &r->tool_orders : NULL);
     if (syntax != SERVER_MODEL_SYNTAX_GLM) {
-        buf_puts(&suffix, "<｜end▁of▁sentence｜>");
+        buf_puts(&suffix, syntax == SERVER_MODEL_SYNTAX_MISTRAL5 ? "</s>" : "<｜end▁of▁sentence｜>");
     }
     return buf_take(&suffix);
 }
@@ -12934,13 +12949,13 @@ static char *build_responses_visible_assistant_suffix(const request *r,
         if (r->reasoning_summary_emit && calls && calls->len > 0) {
             buf_puts(&suffix, reasoning ? reasoning : "");
         }
-        buf_puts(&suffix, "</think>");
+        buf_puts(&suffix, syntax_think_close(syntax));
     }
     buf_puts(&suffix, content ? content : "");
     append_tool_calls_text_for_syntax(&suffix, syntax, calls,
                                       r ? &r->tool_orders : NULL);
     if (syntax != SERVER_MODEL_SYNTAX_GLM) {
-        buf_puts(&suffix, "<｜end▁of▁sentence｜>");
+        buf_puts(&suffix, syntax == SERVER_MODEL_SYNTAX_MISTRAL5 ? "</s>" : "<｜end▁of▁sentence｜>");
     }
     return buf_take(&suffix);
 }
@@ -12964,6 +12979,16 @@ static char *build_thinking_visible_text(const request *r,
     if (!ds4_think_mode_enabled(r->think_mode)) return NULL;
 
     size_t pt_len = strlen(r->prompt_text);
+    if (r->model_syntax == SERVER_MODEL_SYNTAX_MISTRAL5) {
+        const char *m5_tag = "[THINK]";
+        const size_t m5_len = strlen(m5_tag);
+        if (pt_len < m5_len || memcmp(r->prompt_text + pt_len - m5_len, m5_tag, m5_len) != 0) return NULL;
+        buf visible = {0};
+        buf_append(&visible, r->prompt_text, pt_len - m5_len);
+        buf_puts(&visible, content ? content : "");
+        buf_puts(&visible, "</s>");
+        return buf_take(&visible);
+    }
     if (r->model_syntax == SERVER_MODEL_SYNTAX_QWEN) {
         /* the next request renders this turn as an empty think block plus the
          * trimmed content, closed by <|im_end|> */
@@ -14222,7 +14247,8 @@ decode_again:
             }
             free(piece);
 
-            if (j->req.kind == REQ_CHAT && j->req.has_tools) {
+            if (j->req.kind == REQ_CHAT && j->req.has_tools &&
+                j->req.model_syntax != SERVER_MODEL_SYNTAX_MISTRAL5) {
                 if (thinking_gates_tool_markers && thinking.inside) {
                     /* Do not act on an opening marker alone: it can be quoted
                      * protocol text. A complete block is unambiguous enough to
@@ -14497,6 +14523,11 @@ decode_again:
     const char *final_finish = finish;
     bool recovered_tool_parse_failure = false;
     if (j->req.kind == REQ_CHAT) {
+        if (j->req.model_syntax == SERVER_MODEL_SYNTAX_MISTRAL5 && j->req.has_tools && text.ptr) {
+            const char *end = strstr(text.ptr, "[/THINK]");
+            saw_tool_start = strstr(end ? end + 8 : text.ptr, "[TOOL_CALLS]") != NULL;
+            saw_tool_end = saw_tool_start && !strcmp(final_finish, "stop");
+        }
         bool parsed_ok = parse_generated_message_for_response_for_syntax(
             j->req.model_syntax,
             text.ptr ? text.ptr : "",
@@ -15240,7 +15271,7 @@ static bool send_models(server *s, int fd) {
     buf_puts(&b, "{\"object\":\"list\",\"data\":[");
     if (ds4_engine_is_deepseek41(s->engine)) {
         append_model_json(&b, s, server_model_id_from_engine(s->engine));
-    } else if (ds4_engine_is_qwen4(s->engine) || ds4_engine_is_glm_dsa(s->engine)) {
+    } else if (ds4_engine_is_qwen4(s->engine) || ds4_engine_is_glm_dsa(s->engine) || ds4_engine_is_mistral5(s->engine)) {
         const char *base = server_model_id_from_engine(s->engine);
         char variant[64];
         append_model_json(&b, s, base);
@@ -18528,6 +18559,45 @@ static void test_render_chat_prompt_text_renders_tools_before_system(void) {
     chat_msgs_free(&msgs);
 }
 
+static void test_mistral5_tool_round_trip(void) {
+    const char *calls = "[TOOL_CALLS]read[ARGS]{\"path\":\"[TOOL_CALLS]\"}"
+                        "[TOOL_CALLS]list[ARGS]{}";
+    char *content = NULL, *reason = NULL;
+    tool_calls parsed = {0};
+    request r = {.model_syntax = SERVER_MODEL_SYNTAX_MISTRAL5,
+                 .has_tools = true, .think_mode = DS4_THINK_HIGH};
+    buf raw = {0};
+    buf_printf(&raw, "plan[/THINK]ok%s", calls);
+    TEST_ASSERT(parse_mistral5_generated_message_ex(raw.ptr, true, &content, &reason, &parsed));
+    TEST_ASSERT(!strcmp(content, "ok") && !strcmp(reason, "plan") && parsed.len == 2);
+    TEST_ASSERT(!strcmp(parsed.v[0].arguments, "{\"path\":\"[TOOL_CALLS]\"}"));
+    TEST_ASSERT(!strcmp(parsed.v[1].name, "list"));
+    char *suffix = build_tool_checkpoint_suffix(&r, content, reason, &parsed);
+    buf_puts(&raw, "</s>");
+    TEST_ASSERT(!strcmp(suffix, raw.ptr));
+    for (size_t n = 1; n <= strlen("[TOOL_CALLS]"); n++) {
+        char *part = xstrndup("ok[TOOL_CALLS]", 2 + n);
+        TEST_ASSERT(text_stream_safe_limit(part, 0, 2+n, &r, false) == 2);
+        free(part);
+    }
+    chat_msg items[] = {{.role="user", .content="Hi"},
+                        {.role="assistant", .content=content, .reasoning=reason, .calls=parsed},
+                        {.role="tool", .content="42"}};
+    chat_msgs msgs = {.v=items, .len=3};
+    char *full = render_mistral5_chat_prompt_text(&msgs, "{\"name\":\"read\"}", r.think_mode);
+    TEST_ASSERT(strstr(full, "[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"read\"}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]"));
+    TEST_ASSERT(strstr(full, "[INST]Hi[/INST][THINK]plan[/THINK]ok[TOOL_CALLS]read[ARGS]"));
+    char *tail = render_live_tool_tail_for_syntax(r.model_syntax, &msgs, 2, NULL, r.think_mode);
+    TEST_ASSERT(!strcmp(tail, "</s>[TOOL_RESULTS]42[/TOOL_RESULTS][THINK]") && strstr(full, tail));
+    free(full); free(tail); free(suffix); free(content); free(reason);
+    buf_free(&raw);
+    tool_calls_free(&parsed);
+    TEST_ASSERT(!parse_mistral5_generated_message_ex(
+        "[TOOL_CALLS]a[ARGS]{}[TOOL_CALLS]b[ARGS]{", false, &content, &reason, &parsed));
+    TEST_ASSERT(!parsed.len);
+    free(content); free(reason);
+}
+
 static void test_render_qwen_chat_prompt_text(void) {
     chat_msgs msgs = {0};
     chat_msg sys = {0};
@@ -21572,6 +21642,44 @@ static void test_thinking_state_tracks_prompt_and_generated_tags(void) {
     st = thinking_state_from_prompt(&r);
     TEST_ASSERT(st.inside == false);
     request_free(&r);
+
+    /* Mistral 5 uses [THINK]/[/THINK] delimiters in both thinking_state and SSE streaming. */
+    request_init(&r, REQ_CHAT, 128);
+    r.model_syntax = SERVER_MODEL_SYNTAX_MISTRAL5;
+    r.think_mode = DS4_THINK_HIGH;
+    r.prompt_text = xstrdup("<s>[INST]Hi[/INST][THINK]");
+    st = thinking_state_from_prompt(&r);
+    TEST_ASSERT(st.inside == true);
+    thinking_state_feed(&st, "plan[/THI", strlen("plan[/THI"));
+    TEST_ASSERT(st.inside == true);
+    thinking_state_feed(&st, "NK]Paris", strlen("NK]Paris"));
+    TEST_ASSERT(st.inside == false);
+
+    int fds[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    r.model = xstrdup("mistral-5-nano-reasoner");
+    openai_stream ost;
+    openai_stream_start(&r, &ost);
+    const char *m5_part = "plan[/THI";
+    const char *m5_raw = "plan[/THINK]Paris";
+    TEST_ASSERT(openai_sse_stream_update(fds[1], NULL, &r, "chatcmpl-m5", &ost,
+                                         m5_part, strlen(m5_part), false));
+    TEST_ASSERT(ost.mode == OPENAI_STREAM_THINKING);
+    TEST_ASSERT(openai_sse_stream_update(fds[1], NULL, &r, "chatcmpl-m5", &ost,
+                                         m5_raw, strlen(m5_raw), true));
+    TEST_ASSERT(ost.sent_reasoning && ost.sent_content);
+    shutdown(fds[1], SHUT_WR);
+    close(fds[1]);
+    char sse_buf[2048];
+    ssize_t nread = read(fds[0], sse_buf, sizeof(sse_buf) - 1);
+    close(fds[0]);
+    TEST_ASSERT(nread > 0);
+    sse_buf[nread] = '\0';
+    TEST_ASSERT(strstr(sse_buf, "\"reasoning_content\":\"pl\"") != NULL);
+    TEST_ASSERT(strstr(sse_buf, "\"reasoning_content\":\"an\"") != NULL);
+    TEST_ASSERT(strstr(sse_buf, "\"content\":\"Paris\"") != NULL);
+    TEST_ASSERT(strstr(sse_buf, "[/THINK]") == NULL);
+    request_free(&r);
 }
 
 static void test_thinking_checkpoint_remember_gate(void) {
@@ -23111,6 +23219,7 @@ static void ds4_server_unit_tests_run(void) {
     test_render_preserves_reasoning_with_tools();
     test_render_chat_prompt_text_renders_tools_before_system();
     test_render_glm_chat_prompt_text();
+    test_mistral5_tool_round_trip();
     test_render_qwen_chat_prompt_text();
     test_render_qwen_tool_round_trip();
     test_qwen_tool_visible_checkpoint_boundary();

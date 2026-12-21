@@ -148,7 +148,7 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
     title(fp, c, "Model And Runtime");
     opt(fp, c, "-m, --model FILE", "GGUF model path. Default: ds4flash.gguf");
     if (tool == DS4_HELP_DS4 || tool == DS4_HELP_AGENT || tool == DS4_HELP_SERVER) {
-        opt(fp, c, "--vision FILE", "Supply a vision encoder GGUF or override the one built into Qwen4-35B.");
+        opt(fp, c, "--vision FILE", "Supply a vision encoder GGUF or override the one built into Qwen4-35B or Mistral 5.");
     }
 #ifdef DS4_ROCM_BUILD
     opt(fp, c, "--metal | --rocm | --cpu", "Select the backend explicitly.");
@@ -210,7 +210,9 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
 
 static void print_sampling(FILE *fp, const help_colors *c, bool full, ds4_help_tool tool) {
     title(fp, c, "Prompt And Sampling");
-    opt(fp, c, "-n, --tokens N", "Maximum generated tokens.");
+    opt(fp, c, "-n, --tokens N", tool == DS4_HELP_AGENT ?
+        "Limit each reply to N tokens, including thinking. Defaults to 1,000,000. Compaction preserves the count." :
+        "Maximum generated tokens.");
     opt(fp, c, "--temp F", "Sampling temperature. 0 is greedy/deterministic.");
     opt(fp, c, "--top-k N", "Keep the N most likely tokens (0 disables).");
     opt(fp, c, "--presence-penalty F", "Subtract F from the score of each token already generated in this reply (-2 to 2).");
@@ -220,6 +222,7 @@ static void print_sampling(FILE *fp, const help_colors *c, bool full, ds4_help_t
     para(fp, c, "Qwen4-35B uses top-k 20 and min-p 0. Thinking uses temperature 1 and top-p 0.95. Direct replies use temperature 0.7, top-p 0.8, and presence penalty 1.5.");
     para(fp, c, "GLM CLI and agent runs default to temperature 1.0, top-p 0.95, and min-p 0 unless those options are set explicitly.");
     opt(fp, c, "--think", "Use normal thinking mode (V4.1: effort 75).");
+    opt(fp, c, "--think-low", "Use low reasoning effort on Mistral 5 or Qwen.");
     opt(fp, c, "--think-max", "Use maximum thinking (V4.1: 100; V4: requires ctx >= 393216).");
     if (tool == DS4_HELP_DS4 || tool == DS4_HELP_AGENT)
         opt(fp, c, "--think-level N", "V4.1 thinking effort, 1..100; 0 disables thinking.");
@@ -277,6 +280,8 @@ static void print_cli_specific(FILE *fp, const help_colors *c, bool full) {
     opt(fp, c, "ds4 -p TEXT", "Run one prompt and exit.");
     opt(fp, c, "ds4 --prompt-file FILE", "Run a long prompt from a file and exit.");
     opt(fp, c, "--prefix-file FILE", "Preload complete alternating USER:/ASSISTANT: turns before the live conversation.");
+    opt(fp, c, "--inject TEXT", "Start each reply with TEXT. With thinking enabled it starts the reasoning.");
+    opt(fp, c, "--dir-steering-fade N", "Fade FFN steering linearly to zero over the first N generated tokens of each reply.");
     fputc('\n', fp);
     if (full) {
         print_cli_diagnostics(fp, c);

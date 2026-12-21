@@ -1663,6 +1663,21 @@ static int routed_moe_launch(
             if (ok && use_iq2_gate_wmma && iq2_gate_hot_count != 0u) {
                 constexpr uint32_t bm = 16u, bn = 16u, bk = 16u;
                 const uint32_t wmma_mtiles = 4u;
+#if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx1151__)
+                /* Full Flash expert tables only. Cold experts and the ordinary
+                 * down projection continue to use their existing paths. */
+                if (use_iq2_hot_f16_mid && use_iq2_x_f16 && iq2_path &&
+                    n_tokens >= 128u && n_tokens <= 2048u && n_total_expert == 384u &&
+                    expert_in_dim == 5120u && expert_mid_dim == 2304u && out_dim == 5120u &&
+                    gate_row_bytes == 1320u && gate_expert_bytes == 3041280u &&
+                    (stream_full_layer || full_table_cached) && ((uintptr_t)iq2_x_h % 32u) == 0 &&
+                    ds4_rocm_is_gfx1151() && ds4_rocm_gfx1151_flag("DS4_ROCM_V41_GATE_UP")) {
+                    const dim3 grid(2304 / 64, (iq2_gate_hot_max + 63) / 64, iq2_gate_hot_count);
+                    v41_iq2::gate_up<<<grid, 128>>>(iq2_hot_mid_h, gate_w, up_w, iq2_x_h,
+                        (const float *)weights->ptr, sorted_counts, sorted_offsets, sorted_pairs,
+                        iq2_gate_hot_dev, clamp);
+                } else
+#endif
                 if (wmma_mtiles == 4u) {
                     constexpr uint32_t mt = 4u;
                     const dim3 block(32u * mt, 1u, 1u);

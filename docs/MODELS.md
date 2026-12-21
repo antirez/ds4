@@ -67,7 +67,7 @@ On one 128 GB Mac, use SSD streaming. Leave the expert cache budget automatic:
 
 ```sh
 ./download_model.sh ds41f-q2
-./ds4 -m gguf/DeepSeek-V4.1-Flash-1017-IQ2_XXS-Q2_K-imatrix.gguf \
+./ds4 -m gguf/DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf \
   --ssd-streaming --ctx 32768
 ```
 
@@ -90,22 +90,21 @@ The download comes in two parts; the script joins and verifies them automaticall
 Allow another 37 GiB of free disk space while joining. Rerun the command to resume an
 interrupted download or join.
 
-For the 1017 MXFP4 build, run:
+Use the same script for MXFP4.
 
 ```sh
 ./download_model.sh ds41f-mxfp4
 ```
 
 The target downloads all nine standard GGUF shards, verifies each size and
-SHA-256, and merges them into `gguf/DeepSeek-V4.1-Flash-1017-MXFP4-experts.gguf`.
+SHA-256, and merges them into `gguf/DeepSeek-V4.1-Flash-1214-MXFP4-experts.gguf`.
 DwarfStar's V4.1 loader needs this single file with page-aligned Engram tables;
 the script restores the original 16 KiB alignment and verifies the original
 whole-file checksum before updating `ds4flash.gguf`. The shard files are kept,
 so allow about **935 GiB** for shards plus the merged output. Free space is
 checked before downloading. Rerun the same command to resume downloads or an
 interrupted merge; existing files and the previous default model are preserved
-if verification fails. Q2 and MXFP4 use the 1017 checkpoint; Q4 remains the
-previous release.
+if verification fails. Q2 and MXFP4 use the 1214 checkpoint. Q4 is unchanged.
 
 Large SSD prefills process layers in wide batches. Metal overlaps computation
 with the next layer's reads; CUDA stages experts into its bounded device cache.
@@ -126,12 +125,22 @@ continuation test, with unchanged overall top-token agreement. See the
 [QA results](../QA_BEFORE_RELEASES.md#17-deepseek-v41-flash) for details
 and remaining differences.
 
-For images, download the matching encoder and add it to the same command:
+For images on Metal, pick the encoder by the date in the language GGUF's
+filename. Q2 and MXFP4 from the same release use the same 0.90 GiB encoder.
+If you already have the language GGUF, you only need to download the encoder.
+
+| Language GGUF | Download command | File to pass with `--vision` |
+| --- | --- | --- |
+| 1214 Q2 or MXFP4 | `./download_model.sh ds41f-vision` | `gguf/DeepSeek-V4.1-Flash-1214-Vision.gguf` |
+| 1017 Q2 or MXFP4 | `./download_model.sh ds41f-vision-1017` | `gguf/DeepSeek-V4.1-Flash-1017-Vision.gguf` |
+| Original release, including Q4 | `./download_model.sh ds41f-vision-original` | `gguf/DeepSeek-V4.1-Flash-Vision.gguf` |
+
+For example, with the current Q2 download, run
 
 ```sh
 ./download_model.sh ds41f-vision
-./ds4-agent -m gguf/DeepSeek-V4.1-Flash-1017-IQ2_XXS-Q2_K-imatrix.gguf \
-  --ssd-streaming --vision gguf/DeepSeek-V4.1-Flash-Vision.gguf
+./ds4-agent -m gguf/DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf \
+  --ssd-streaming --vision gguf/DeepSeek-V4.1-Flash-1214-Vision.gguf
 ```
 
 Vision works with SSD streaming, full residency and two-Mac TP. Pass the encoder
@@ -230,6 +239,107 @@ an arbitrary combination of supported tensor types.
 GLM uses graph-selected prefill chunks and does not accept `--prefill-chunk`
 or an external `--mtp-model`. It currently requires `--power 100`.
 Directional steering is supported for GLM 5.3, not GLM 5.2.
+
+## Mistral 5
+
+The two NemoChonk previews are [Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
+(95B, 7B active) and [Flash](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview)
+(422B, 24B active). Both use the same code on Metal, CUDA and ROCm.
+The agent and the HTTP server speak Mistral's native tool syntax.
+
+If you have 128 GB, I would start with Nano and leave the experts in
+MXFP4, the format Mistral ships. On a 64 GB Mac you can save almost 9 GiB
+by converting just the down projections to Q2_K. This makes a surprisingly
+small difference to the model. Quantizing the up projections as well is
+quite a different story. See [the measurements](MISTRAL5.md).
+
+Run `./download_model.sh mistral5` to see the choices without downloading
+anything. For instance, on a 64 GB Mac I would run
+
+```sh
+./download_model.sh mistral5-nano-balanced
+./ds4 --ctx 8192
+```
+
+Pick one GGUF from [Nano](https://huggingface.co/antirez/mistral-5-nano-gguf)
+or [Flash](https://huggingface.co/antirez/mistral-5-flash-gguf). All seven
+include Q8_0 dense projections, MTP and the model's BF16 image encoder.
+Even `best` uses Q8_0 for the dense weights. It keeps both routed expert
+matrices in Mistral's original MXFP4.
+
+| Download target | Size | Expert up | Expert down |
+| --- | ---: | --- | --- |
+| `mistral5-nano-best` | 54.49 GiB | MXFP4 | MXFP4 |
+| `mistral5-nano-balanced` | 45.66 GiB | MXFP4 | Q2_K |
+| `mistral5-nano-compact` | 36.82 GiB | Q2_K | Q2_K |
+| `mistral5-nano-smallest` | 33.76 GiB | IQ2_XXS | Q2_K |
+| `mistral5-flash-best` | 226.32 GiB | MXFP4 | MXFP4 |
+| `mistral5-flash-balanced` | 147.41 GiB | Q2_K | Q2_K |
+| `mistral5-flash-smallest` | 133.75 GiB | IQ2_XXS | Q2_K |
+
+Allow extra space for the context and working buffers. Even the smallest
+Flash needs SSD streaming on a single 128 GB machine. I would start with
+`mistral5-flash-balanced` there. It saves 79 GiB over `best`. If you want
+to keep more experts in RAM, `smallest` saves another 14 GiB.
+
+On Nano I would try `--mtp` first. The predictor is in the same file.
+On the [short code test](MISTRAL5.md#generating-text-with-nano) we got
+about 83 tokens/s on the M5 Max, 43 on DGX Spark and 40 on Strix Halo.
+How much it helps depends on what you are generating.
+
+### Converting the weights
+
+Build DwarfStar for your machine first. To convert Nano, run the following
+from the project directory with the Hugging Face CLI installed.
+
+```sh
+name=NemoChonk-Nano-95B-A7B-Preview
+mkdir -p gguf
+hf download "mistralai/$name" --local-dir "$name"
+make -C gguf-tools quants-shared
+python3 gguf-tools/mistral5_convert.py --src "$name" --quant q8_0 \
+    --expert-quant mxfp4 --embed-vision --out "gguf/$name-Q8_0-MXFP4.gguf"
+```
+
+For Flash set `name=NemoChonk-Flash-422B-A24B-Preview` before downloading
+and converting. For the smaller Nano change `--expert-quant` to
+`mxfp4-q2_k` and use a different output name. For either two-bit recipe,
+[calibrate the up projections](MISTRAL5.md#calibrating-the-two-bit-files).
+The default without calibration is useful for comparisons but loses quality.
+
+### Running it
+
+```sh
+# Nano on a Mac, with a picture.
+./download_model.sh mistral5-nano-best
+./ds4 --metal -m gguf/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf \
+    --ctx 32768 --image photo.jpg -p 'What can you see?'
+
+# Flash on a DGX Spark with a calibrated file.
+./download_model.sh mistral5-flash-balanced
+./ds4 --cuda --ssd-streaming --ssd-streaming-cache-experts 8000 \
+    -m gguf/NemoChonk-Flash-422B-A24B-Preview-Q8_0-Q2_K.gguf --ctx 8192
+```
+
+Use `--rocm` on a Strix Halo. The same model files work with `ds4-agent`
+and `ds4-server`. The CLI, agent and server all find the image encoder
+automatically. If you have an older text-only GGUF, use `--vision FILE`
+with the matching encoder. An explicit `--vision` also overrides the
+built-in one. Two-rank `--tensor-parallel` is available on Metal and CUDA.
+
+For prefill the default batch is 2,048 tokens in memory and 4,096
+with SSD streaming. On a single GPU we try smaller batches when
+memory is tight. You can set the batch size with `--prefill-chunk`.
+Smaller batches can involve a lot more disk reads. See the
+[prefill measurements](MISTRAL5.md#prompt-processing).
+
+The default reasoning effort is high. Use `--think-low` or `--think-max`
+to change it. With `--nothink` we omit the reasoning request, but the
+model can still decide to reason. Sampling defaults are temperature 1,
+top-p 1 and min-p 0.05 on Nano and Flash. We found that this cuts down on
+stray words in other languages, especially in long replies. You can try
+Mistral's recommended setting with `--min-p 0.005`. Use `--temp 0` for
+greedy decoding.
 
 ## Vision
 
