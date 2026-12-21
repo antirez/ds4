@@ -23,7 +23,7 @@ static void json_byte(json_bytes *b, char c) {
 }
 
 static void json_ws(const char **p) {
-    while (**p && isspace((unsigned char)**p)) (*p)++;
+    while (**p == ' ' || **p == '\t' || **p == '\r' || **p == '\n') (*p)++;
 }
 
 static bool json_lit(const char **p, const char *lit) {
@@ -136,13 +136,25 @@ fail:
     return false;
 }
 
-static bool json_number(const char **p, double *out) {
-    json_ws(p);
-    char *end = NULL;
-    double v = strtod(*p, &end);
-    if (end == *p) return false;
-    *p = end;
-    *out = v;
+/* Raw values go back on the wire. strtod also accepts non-JSON spellings. */
+static bool json_skip_number(const char **p) {
+    const char *s = *p;
+    if (*s == '-') s++;
+    if (!isdigit((unsigned char)*s)) return false;
+    if (*s == '0') s++;
+    else while (isdigit((unsigned char)*s)) s++;
+    if (*s == '.') {
+        s++;
+        if (!isdigit((unsigned char)*s)) return false;
+        while (isdigit((unsigned char)*s)) s++;
+    }
+    if (*s == 'e' || *s == 'E') {
+        s++;
+        if (*s == '+' || *s == '-') s++;
+        if (!isdigit((unsigned char)*s)) return false;
+        while (isdigit((unsigned char)*s)) s++;
+    }
+    *p = s;
     return true;
 }
 
@@ -215,8 +227,7 @@ static bool json_skip_value_depth(const char **p, int depth) {
     if (**p == '{') return json_skip_object_depth(p, depth);
     if (**p == '[') return json_skip_array_depth(p, depth);
     if (json_lit(p, "true") || json_lit(p, "false") || json_lit(p, "null")) return true;
-    double v = 0.0;
-    return json_number(p, &v);
+    return json_skip_number(p);
 }
 
 static bool json_skip_value(const char **p) {

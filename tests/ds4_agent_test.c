@@ -672,7 +672,7 @@ static void test_mistral_preview(void) {
     const char *tail = " [TOOL_CALLS] [/THINK]\\n\"} ";
     const char *second = " {\"path\":\"two.c\",\"content\":\"second\"}";
     const char *third = "{\"path\":\"two.c\",\"start_line\": 3, \"whole\":true}";
-    for (int bad = 0; bad < 3; bad++) {
+    for (int bad = 0; bad < 4; bad++) {
         agent_worker w = {.wake_pending = true};
         pthread_mutex_init(&w.mu, NULL);
         agent_token_renderer r = {.worker = &w, .format_markdown = true,
@@ -706,6 +706,10 @@ static void test_mistral_preview(void) {
             const char *literal = "[TOOL_CALLS]read[ARGS]{\"path\":\"literal.c\"}";
             agent_stream_token(&sr, literal, strlen(literal), false);
             AGENT_TEST_ASSERT(!strstr(w.out, "literal.c"));
+        } else if (bad == 3) {
+            test_mistral_header(&sr, "read");
+            const char *broken = "{\"start_line\":01}";
+            agent_stream_token(&sr, broken, strlen(broken), false);
         }
         agent_stream_text(&sr, NULL, 0, true);
         renderer_finish(&r);

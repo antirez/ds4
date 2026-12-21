@@ -178,6 +178,16 @@ static void buf_free(buf *b) {
 
 #include "ds4_json.h"
 
+static bool json_number(const char **p, double *out) {
+    json_ws(p);
+    char *end = NULL;
+    double v = strtod(*p, &end);
+    if (end == *p) return false;
+    *p = end;
+    *out = v;
+    return true;
+}
+
 static bool json_int(const char **p, int *out) {
     double v = 0.0;
     if (!json_number(p, &v)) return false;
@@ -7070,17 +7080,19 @@ static bool parse_mistral5_generated_message_ex(const char *text, const mistral_
         *content_out = xstrdup(p);
         return true;
     }
-    *content_out = xstrndup(p, (size_t)(start - p));
+    const char *visible = p;
     p = start;
     size_t next = 0;
     while (*p) {
         tool_call tc = {0};
         if (!json_mistral_call(&p, &tc.name, &tc.arguments, text, &m->calls, &next)) {
             tool_calls_free(calls);
+            *content_out = xstrdup(visible);
             return false;
         }
         tool_calls_push(calls, tc);
     }
+    *content_out = xstrndup(visible, (size_t)(start - visible));
     calls->raw_tool_text = xstrdup(start);
     return true;
 }
@@ -7213,7 +7225,7 @@ static bool parse_generated_message_for_response_for_syntax(server_model_syntax 
                                                             tool_calls *calls,
                                                             bool *recovered_out,
                                                             const tool_schema_orders *orders,
-                                                            const mistral_output *mistral) {
+                                                            mistral_output *mistral) {
     if (recovered_out) *recovered_out = false;
 
     /* Mistral permits several adjacent calls and commits the group at EOS.
@@ -7232,11 +7244,16 @@ static bool parse_generated_message_for_response_for_syntax(server_model_syntax 
     }
     if (parsed_ok) return true;
 
-    free(*content_out);
-    free(*reasoning_out);
-    *content_out = xstrdup(text ? text : "");
-    *reasoning_out = NULL;
-    tool_calls_free(calls);
+    if (syntax == SERVER_MODEL_SYNTAX_MISTRAL5) {
+        /* Release the withheld suffix as text without replaying the reasoning. */
+        mistral->calls.len = 0;
+    } else {
+        free(*content_out);
+        free(*reasoning_out);
+        *content_out = xstrdup(text ? text : "");
+        *reasoning_out = NULL;
+        tool_calls_free(calls);
+    }
 
     /* A malformed tool block is model output, not a server failure.  The
      * generation worker may hide this turn from the client, append a tool error
@@ -8574,7 +8591,7 @@ static bool openai_sse_stream_update(int fd, server *s, const request *r, const 
             st->emit_pos = limit;
         }
 
-        if (tool) {
+        if (tool && r->model_syntax != SERVER_MODEL_SYNTAX_MISTRAL5) {
             st->emit_pos = (size_t)(tool - raw);
             if (openai_tool_stream_init(&st->tool, raw, raw_len, st->emit_pos)) {
                 st->mode = OPENAI_STREAM_TOOL;
@@ -10224,7 +10241,7 @@ static bool anthropic_sse_stream_update(int fd, server *s, const request *r, con
             st->emit_pos = limit;
         }
 
-        if (tool) {
+        if (tool && r->model_syntax != SERVER_MODEL_SYNTAX_MISTRAL5) {
             if (!anthropic_sse_close_block_live(fd, id, st)) return false;
             st->emit_pos = (size_t)(tool - raw);
             /* On normal token-by-token updates, switch from hidden text to a
@@ -19200,6 +19217,29 @@ static void test_mistral5_split_calls(void) {
     pthread_mutex_destroy(&s.tool_mu);
 }
 
+static void test_mistral5_malformed_call_group(void) {
+    const char *bad[] = {"NaN", "Infinity", "+1", "01", "0x10", "1.", ".5", "1e+", "\v2"};
+    const char *prefix = "plan[/THINK]ok[TOOL_CALLS]a[ARGS]{}";
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
+        buf raw = {0};
+        buf_printf(&raw, "%s[TOOL_CALLS]b[ARGS]{\"n\":[%s]}", prefix, bad[i]);
+        size_t a = strlen("plan[/THINK]ok"), b = strlen(prefix), n = strlen("[TOOL_CALLS]a");
+        mistral_output m = {.think_end = strlen("plan[/THINK]"),
+                            .calls = {.v = (size_t[]){a, a+n, b, b+n}, .len = 4}};
+        char *content = NULL, *reason = NULL, err[64];
+        const char *finish = "stop";
+        tool_calls calls = {0};
+        bool recovered = false;
+        TEST_ASSERT(!parse_generated_message_for_response_for_syntax(
+            SERVER_MODEL_SYNTAX_MISTRAL5, raw.ptr, true, true, true, &finish, err, sizeof(err),
+            &content, &reason, &calls, &recovered, NULL, &m));
+        TEST_ASSERT(recovered && !calls.len && !strcmp(finish, "stop"));
+        TEST_ASSERT(reason && !strcmp(reason, "plan"));
+        TEST_ASSERT(content && !strcmp(content, raw.ptr + m.think_end));
+        free(content); free(reason); tool_calls_free(&calls); buf_free(&raw);
+    }
+}
+
 static void test_mistral5_tool_round_trip(void) {
     const char *calls = "[TOOL_CALLS]read[ARGS]{\"path\":\"[TOOL_CALLS]\",\"data\":[\"</tool_call>\",\"[ARGS]\"]}"
                         "[TOOL_CALLS]list[ARGS]{}";
@@ -23944,6 +23984,7 @@ static void ds4_server_unit_tests_run(void) {
     test_render_glm_chat_prompt_text();
     test_mistral5_literal_controls();
     test_mistral5_split_calls();
+    test_mistral5_malformed_call_group();
     test_mistral5_tool_round_trip();
     test_render_qwen_chat_prompt_text();
     test_render_qwen_tool_round_trip();
