@@ -67556,11 +67556,16 @@ int ds4_session_restore_rewind_point(ds4_session *s,
               spec_frontier_copy(spans, n);
     if (ok) ok = ds4_gpu_end_commands() != 0;
     else (void)ds4_gpu_synchronize();
-    if (!ok) return 1;
+    if (!ok) {
+        g->valid = false;
+        return 1;
+    }
     if (p->logits && s->logits && g->logits &&
         !ds4_gpu_tensor_write(g->logits, 0, p->logits,
-                              (uint64_t)DS4_N_VOCAB * sizeof(float)))
+                              (uint64_t)DS4_N_VOCAB * sizeof(float))) {
+        g->valid = false;
         return 1;
+    }
     g->pos = p->pos;
     g->valid = true;
     g->verify_prefix = false;
