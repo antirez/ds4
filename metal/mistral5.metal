@@ -764,8 +764,13 @@ kernel void kernel_m5_attn_pair(
     /* Match the single-head walk even when a verify pair straddles 256 keys. */
     const uint parts = n <= 256 ? 1 : grid.z;
     const uint first = group.z < parts ? group.z * 8 + sg : n;
-    for (uint s = first; s < n; s += 8 * parts) {
-        const uint j = sparse ? (uint)sel[t * a.dsa_top_k + s] : s;
+    const uint step = 8 * parts;
+    /* Hide the next index load in split decode. Prefill loses throughput with lookahead. */
+    const bool lookahead = sparse && grid.z > 1;
+    uint key = lookahead && first < n ? (uint)sel[t * a.dsa_top_k + first] : first;
+    for (uint s = first; s < n; s += step) {
+        const uint j = lookahead ? key : (sparse ? (uint)sel[t * a.dsa_top_k + s] : s);
+        if (lookahead && s + step < n) key = (uint)sel[t * a.dsa_top_k + s + step];
         const uint base = j * 256 + lane;
         float2 prod = 0;
         for (uint i = 0; i < 8; i++) prod += query[i] * kv_k[base + 32*i];
