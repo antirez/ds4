@@ -11437,6 +11437,9 @@ static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
      * checkpoint_image_count covers completed sessions. */
     if (ds4_session_has_vision_state(slot->session)) {
         pthread_mutex_unlock(&s->inference_mu);
+        server_log(DS4_LOG_KVCACHE,
+                   "ds4-server: kv cache skipped tokens=%d reason=%s because vision session is not persisted",
+                   store_len, reason);
         return false;
     }
     pthread_mutex_lock(&s->kv_mu);
@@ -11449,6 +11452,11 @@ static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
                                                   &hooks, err, sizeof(err));
     pthread_mutex_unlock(&s->kv_mu);
     pthread_mutex_unlock(&s->inference_mu);
+    if (!ok) {
+        server_log(DS4_LOG_KVCACHE,
+                   "ds4-server: kv cache store failed tokens=%d reason=%s: %s",
+                   store_len, reason, err[0] ? err : "unknown");
+    }
     return ok;
 }
 
@@ -11459,11 +11467,11 @@ static bool kv_cache_store_live_prefix(server *s, server_slot *slot,
                                            NULL, 0, NULL);
 }
 
-static void kv_cache_store_current(server *s, server_slot *slot,
+static bool kv_cache_store_current(server *s, server_slot *slot,
                                    const char *reason) {
-    if (!s || !slot) return;
+    if (!s || !slot) return false;
     const ds4_tokens *tokens = ds4_session_tokens(slot->session);
-    if (!tokens) return;
+    if (!tokens) return false;
 
     char *visible_text = NULL;
     uint8_t visible_ext = 0;
@@ -11494,13 +11502,16 @@ static void kv_cache_store_current(server *s, server_slot *slot,
      * key that payload by the visible protocol transcript, not by rendering the
      * hidden sampled tokens.  On load, DS4 restores the hidden KV payload and
      * tokenizes only the visible suffix that follows this key. */
+    bool ok;
     if (visible_text) {
-        kv_cache_store_live_prefix_text(s, slot, tokens, tokens->len, reason,
-                                        visible_text, visible_ext, visible_key);
+        ok = kv_cache_store_live_prefix_text(s, slot, tokens, tokens->len,
+                                             reason, visible_text, visible_ext,
+                                             visible_key);
         free(visible_text);
     } else {
-        kv_cache_store_live_prefix(s, slot, tokens, tokens->len, reason);
+        ok = kv_cache_store_live_prefix(s, slot, tokens, tokens->len, reason);
     }
+    return ok;
 }
 
 #ifdef DS4_SERVER_TEST
@@ -14190,7 +14201,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         /* Loading a disk snapshot replaces the live Metal session.  Persist the
          * current checkpoint first, otherwise a cache hit for an older prefix
          * would silently discard the newer conversation state. */
-        kv_cache_store_current(s, slot, "evict");
+        (void)kv_cache_store_current(s, slot, "evict");
     }
     if (!multimodal && cached == 0) {
         disk_cached = kv_cache_try_load(s, slot, &j->req, &effective_prompt,
@@ -16732,8 +16743,13 @@ int main(int argc, char **argv) {
                    "ds4-server: persisting resident KV cache before shutdown slot=%d tokens=%d",
                    i, tokens->len);
         slot->branch_store_override = true;
-        kv_cache_store_current(&s, slot, "shutdown");
+        bool stored = kv_cache_store_current(&s, slot, "shutdown");
         slot->branch_store_override = false;
+        if (!stored) {
+            server_log(DS4_LOG_KVCACHE,
+                       "ds4-server: failed to persist resident KV cache before shutdown slot=%d tokens=%d",
+                       i, tokens->len);
+        }
     }
     server_close_resources(&s);
     return 0;
