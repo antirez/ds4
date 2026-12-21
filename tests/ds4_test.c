@@ -178,6 +178,34 @@ static void test_prompt_prefix_qwen_turn_close(void) {
     ds4_tokens_free(&tokens);
 }
 
+static void test_prompt_prefix_mistral5_turn_close(void) {
+    ds4_engine *engine = test_get_engine(false);
+    if (!engine) return;
+    if (!ds4_engine_is_mistral5(engine)) {
+        puts("prompt-prefix-mistral5: Mistral 5 model required, skipped");
+        return;
+    }
+    ds4_prompt_prefix_turn turns[] = {
+        {DS4_PROMPT_PREFIX_USER, "What is 2+3?"},
+        {DS4_PROMPT_PREFIX_ASSISTANT, "5"},
+        {DS4_PROMPT_PREFIX_USER, "And 3+4?"},
+        {DS4_PROMPT_PREFIX_ASSISTANT, "7"},
+    };
+    ds4_prompt_prefix prefix = {turns, 4};
+    ds4_tokens tokens = {0};
+    ds4_prompt_prefix_append(engine, &tokens, &prefix);
+    const int eos = ds4_token_eos(engine);
+    int closes = 0;
+    for (int i = 0; i < tokens.len; i++) {
+        if (tokens.v[i] != eos) continue;
+        TEST_ASSERT(i > 0 && tokens.v[i - 1] != eos);
+        closes++;
+    }
+    TEST_ASSERT(closes == 2);
+    TEST_ASSERT(tokens.len > 0 && tokens.v[tokens.len - 1] == eos);
+    ds4_tokens_free(&tokens);
+}
+
 /* Qwen3.8 rewind: one token back restores the verify snapshot, anything else
  * resets the recurrent state and replays the kept tokens on the next eval;
  * both must land on the logits a fresh session produces for the same tokens. */
@@ -7361,6 +7389,7 @@ static const ds4_test_entry test_entries[] = {
     {"--session-snapshot", "session-snapshot", "session snapshot and recurrent-state round trip", test_session_snapshot_roundtrip},
     {"--session-rewind", "session-rewind", "Qwen3.8 rewind by snapshot restore and by replay", test_session_rewind_replay},
     {"--prompt-prefix-qwen", "prompt-prefix-qwen", "Qwen prefix import closes each turn once", test_prompt_prefix_qwen_turn_close},
+    {"--prompt-prefix-mistral5", "prompt-prefix-mistral5", "Mistral 5 prefix import closes each turn once", test_prompt_prefix_mistral5_turn_close},
     {"--session-rewind-resample", "session-rewind-resample", "exact-sampling tool-boundary resample rewind restores the block-start state", test_session_rewind_resample_boundary},
     {"--long-context", "long-context", "long-context story fact-recall regression", test_long_story_fact_recall},
     {"--tool-call-quality", "tool-call-quality", "model tool call and post-result stop regression", test_tool_call_quality},

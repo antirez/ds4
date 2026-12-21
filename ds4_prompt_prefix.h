@@ -41,10 +41,9 @@ static inline void ds4_prompt_prefix_append(ds4_engine *engine,
         ds4_chat_append_message(engine, tokens,
                                 assistant ? "assistant" : "user",
                                 turn->content);
-        /* Qwen's chat_append_message already closes the turn with
-         * <|im_end|>, which is also its EOS. */
+        /* Qwen and Mistral 5 already close assistant turns in ds4_chat_append_message. */
         if (assistant && !ds4_engine_is_glm_dsa(engine) &&
-            !ds4_engine_is_qwen4(engine))
+            !ds4_engine_is_qwen4(engine) && !ds4_engine_is_mistral5(engine))
             ds4_tokens_push(tokens, ds4_token_eos(engine));
     }
 }
