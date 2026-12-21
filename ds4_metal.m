@@ -55100,7 +55100,7 @@ static id<MTLComputePipelineState> g_m5_pipelines[M5_K_COUNT];
 /* Split top-k state: per row a threshold, the ties still needed and a
  * 256-bin histogram, then each group's winner counts. Sized once for the
  * largest split, because command buffers keep unretained references. */
-enum { M5_DSA_SPLIT_ROWS = 32, M5_DSA_SPLIT_GROUPS = 256 };
+enum { M5_DSA_SPLIT_GROUPS = 256 };
 static ds4_gpu_tensor *g_m5_dsa_state, *g_m5_dsa_counts;
 
 static void m5_release_pipelines(void) {
@@ -55412,11 +55412,9 @@ int ds4_gpu_m5_dsa_select_tensor(
                          MTLSizeMake(groups, n_tokens, 1), MTLSizeMake(256, 1, 1))) return 0;
     } else if (!m5_dispatch(M5_K_DSA_SCORES, &args, sizeof(args), b, 4,
                      MTLSizeMake((width + 7u) / 8u, n_tokens, 1), MTLSizeMake(256, 1, 1))) return 0;
-    /* At 32 rows splitting still pays on M5 Ultra, but slows down M5 Max. */
-    const bool split = n_tokens <= 2 ? width >= 16384 :
-        width >= 32768 && n_tokens <= M5_DSA_SPLIT_ROWS &&
-        (ds4_gpu_device_name_contains("M5 Ultra") ||
-         (n_tokens <= 16 && ds4_gpu_device_name_contains("M5 Max")));
+    const uint32_t split_rows = ds4_gpu_device_name_contains("M5 Ultra") ? 64u :
+                                ds4_gpu_device_name_contains("M5 Max") ? 16u : 2u;
+    const bool split = n_tokens <= split_rows && width >= (n_tokens <= 2 ? 16384u : 32768u);
     if (!split) {
         m5_order_after_previous();
         bool wide = false;
@@ -55433,8 +55431,8 @@ int ds4_gpu_m5_dsa_select_tensor(
 
     /* One threadgroup per row leaves most of the GPU idle during decode.
      * Split each row into position ranges; every pass keeps the result exact. */
-    const uint64_t state_bytes = (uint64_t)M5_DSA_SPLIT_ROWS * 258u * sizeof(uint32_t);
-    const uint64_t count_bytes = (uint64_t)M5_DSA_SPLIT_ROWS * M5_DSA_SPLIT_GROUPS * 2u * sizeof(uint32_t);
+    const uint64_t state_bytes = (uint64_t)split_rows * 258u * sizeof(uint32_t);
+    const uint64_t count_bytes = (uint64_t)split_rows * M5_DSA_SPLIT_GROUPS * 2u * sizeof(uint32_t);
     if (!g_m5_dsa_state) {
         g_m5_dsa_state = ds4_gpu_tensor_alloc(state_bytes);
         g_m5_dsa_counts = ds4_gpu_tensor_alloc(count_bytes);
