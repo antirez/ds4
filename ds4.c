@@ -44973,13 +44973,14 @@ static uint32_t ds41_prefill_count(const ds41_gpu_graph *g, uint32_t remaining) 
      * the server's 128-token mixed quantum must not become scalar prefill. */
     if (!g->streaming && g->tp_world == 1) minimum = 8u;
 #if defined(__APPLE__) && !defined(DS4_NO_GPU)
-    /* With at least half the experts cached, warm short appends beat a full
-     * disk sweep. Leave a token-major tail to warm the following decode too. */
+    /* With at least half the experts cached, appends below the 256-row batch
+     * threshold stay token-major: a sweep would run them row by row anyway and
+     * cost the following decode its warm experts. From 256 rows the sweep is
+     * several times faster. Leave a token-major tail to warm the decode too. */
     const bool large_cache = g->streaming &&
         ds4_gpu_stream_expert_cache_configured_count() >= DS4_N_LAYER * DS4_N_EXPERT / 2u;
     if (ds41_stream_row_tail(g, remaining) ||
         ((!large_cache || !g->pos) && ds41_stream_short_rows(g, remaining))) return remaining;
-    if (large_cache && g->pos) minimum = 1024u;
 #endif
     if (remaining < minimum) return 1;
 #if !defined(DS4_ROCM_BUILD)
