@@ -490,6 +490,50 @@ static void test_glm_mtp_boundary(void) {
 }
 
 #ifdef __APPLE__
+static void test_m5_q8_projections(void) {
+    enum { COLS = 256, STRIDE = COLS / 32 * 34, BYTES = 65536 };
+    assert(ds4_gpu_init());
+    uint8_t *model = mmap(NULL, BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(model != MAP_FAILED);
+    const uint32_t rows[] = {32, 16, 8, 4, 12, 16};
+    uint64_t offsets[6], end = 0;
+    ds4_gpu_tensor *out[6], *ref = m5_alloc_f32(64), *x = m5_alloc_f32(2 * COLS);
+    assert(ref && x);
+    for (int i = 0; i < 6; i++) {
+        offsets[i] = end;
+        end += rows[i] * STRIDE;
+        out[i] = m5_alloc_f32(2 * rows[i]);
+        assert(out[i]);
+    }
+    for (uint64_t j = 0; j < end; j += 34) {
+        model[j] = 0;
+        model[j+1] = 0x30;
+        for (int b = 2; b < 34; b++) model[j+b] = (uint8_t)(j * 13 + b);
+    }
+    assert(ds4_gpu_set_model_map(model, BYTES));
+    float *input = ds4_gpu_tensor_contents(x);
+    for (int i = 0; i < 2 * COLS; i++) input[i] = sinf((i + 1) * 0.013f);
+    for (unsigned n = 3; n <= 6; n += 3) for (unsigned t = 1; t <= 2; t++) {
+        int rc = ds4_gpu_m5_project_q8_tensor(out, x, model, BYTES, offsets, rows, n, t, COLS);
+        if (!ds4_gpu_device_is_m5_apple_silicon() || (t == 2 && getenv("DS4_METAL_MV_EXT_NSG") && !rc)) {
+            assert(!rc);
+            continue;
+        }
+        assert(rc == 1);
+        for (unsigned i = 0; i < n; i++) {
+            assert(ds4_gpu_qwen4_matmul_q8_0_tensor(ref, model, BYTES, offsets[i], COLS, rows[i], x, t));
+            assert(!memcmp(ds4_gpu_tensor_contents(out[i]), ds4_gpu_tensor_contents(ref), t * rows[i] * sizeof(float)));
+        }
+    }
+    offsets[1] += 32;
+    assert(!ds4_gpu_m5_project_q8_tensor(out, x, model, BYTES, offsets, rows, 6, 1, COLS));
+    for (int i = 0; i < 6; i++) ds4_gpu_tensor_free(out[i]);
+    ds4_gpu_tensor_free(x);
+    ds4_gpu_tensor_free(ref);
+    ds4_gpu_cleanup();
+    munmap(model, BYTES);
+}
+
 static void test_glm_mixed_ssd_prefill(void) {
     const char *flag = "DS4_METAL_DISABLE_GLM_MIXED_PREFILL";
     const char *previous = getenv(flag);
@@ -890,6 +934,7 @@ int main(void) {
     test_glm_mtp_boundary();
 #ifdef __APPLE__
     test_glm_mixed_ssd_prefill();
+    test_m5_q8_projections();
 #endif
     test_glm_spec_rollback();
 #endif
