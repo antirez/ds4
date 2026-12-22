@@ -55439,11 +55439,13 @@ int ds4_gpu_m5_matmul_f32_tok_tensor(
         !qwen4_bind_tensor(&b[2], out, n_tok * out_dim * sizeof(float), "m5 f32 tok out")) {
         return 0;
     }
-    /* Measured on M4 Pro only. DS4_M5_F32_TOK_R4=1 tries it on other GPUs, 0 disables it. */
+    /* Measured with Nano on M4 Pro and M5 Max. DS4_M5_F32_TOK_R4=1 tries it on
+     * other GPUs, 0 disables it. */
     static int r4 = -1;
     if (r4 < 0) {
         const char *v = getenv("DS4_M5_F32_TOK_R4");
-        r4 = v && *v ? v[0] != '0' : ds4_gpu_device_name_contains("M4");
+        r4 = v && *v ? v[0] != '0' :
+            ds4_gpu_device_name_contains("M4") || ds4_gpu_device_name_contains("M5 Max");
     }
     if (r4 && in_dim % 512u == 0 && in_dim <= 4096u && out_dim % 4u == 0) {
         args.nsg = (uint32_t)(in_dim / 512u);
@@ -55488,17 +55490,18 @@ int ds4_gpu_m5_expert_mm_tensor(
     const uint64_t pairs = (uint64_t)tokens * top_k;
     /* MXFP4 and Q2_K have a kernel without threadgroup staging. Its tiles are
      * small, so split the busiest experts further. On by default where it was
-     * measured: Nano with SSD streaming on M4 Pro, resident Flash MXFP4 on
-     * M5 Ultra. DS4_M5_EXPERT_REG=1 tries it everywhere, 0 disables it. */
-    static int reg_env = -2, reg_m4, reg_m5u;
+     * measured: Nano with SSD streaming on M4 Pro, resident MXFP4 on M5 Max
+     * (Nano) and M5 Ultra (Flash). DS4_M5_EXPERT_REG=1 tries it everywhere,
+     * 0 disables it. */
+    static int reg_env = -2, reg_m4, reg_m5;
     if (reg_env == -2) {
         const char *v = getenv("DS4_M5_EXPERT_REG");
         reg_env = v && *v ? v[0] != '0' : -1;
         reg_m4 = ds4_gpu_device_name_contains("M4");
-        reg_m5u = ds4_gpu_device_name_contains("M5 Ultra");
+        reg_m5 = ds4_gpu_device_name_contains("M5 Max") || ds4_gpu_device_name_contains("M5 Ultra");
     }
     const bool reg = (type == 39u || type == 10u) &&
-        (reg_env >= 0 ? reg_env : reg_m4 || (reg_m5u && type == 39u && !pool));
+        (reg_env >= 0 ? reg_env : reg_m4 || (reg_m5 && type == 39u && !pool));
     const uint32_t split = (tokens + 127u) / 128u;
     const uint32_t tiles = reg ? (split > 8u ? split : 8u) : tokens >= 2048 ? 4u : tokens >= 512 ? 2u : 1u;
     struct {
