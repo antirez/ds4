@@ -67595,7 +67595,7 @@ int ds4_session_restore_rewind_point(ds4_session *s,
     if (p->logits && s->logits)
         memcpy(s->logits, p->logits, (size_t)DS4_N_VOCAB * sizeof(float));
     ds41_index_bf16_restore(g, p->pos);
-    if (ds4_gpu_synchronize() != 0) {
+    if (!ds4_gpu_synchronize()) {
         g->valid = false;
         s->checkpoint_valid = false;
         return 1;
