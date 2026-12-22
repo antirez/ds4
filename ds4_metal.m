@@ -55038,6 +55038,8 @@ enum {
     M5_K_MOE_DOWN_MXFP4,
     M5_K_MUL_MV_F32_TOK,
     M5_K_EXPERT_MM64,
+    M5_K_EXPERT_MM_REG_MXFP4,
+    M5_K_EXPERT_MM_REG_Q2K,
     M5_K_ATTN_QUAD,
     M5_K_DENSE_GEMV,
     M5_K_TP_FILTER,
@@ -55072,6 +55074,8 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_moe_down_accum_mxfp4",
     "kernel_m5_mul_mv_f32_4_tok",
     "kernel_m5_expert_mm64",
+    "kernel_m5_expert_mm_reg_mxfp4",
+    "kernel_m5_expert_mm_reg_q2k",
     "kernel_m5_attn_quad",
     "kernel_m5_dense_gemv",
     "kernel_m5_tp_filter_experts",
@@ -55468,7 +55472,13 @@ int ds4_gpu_m5_expert_mm_tensor(
     const uint32_t stride = qwen4_expert_row_bytes(type, cols);
     const uint64_t bytes = (uint64_t)n_weights * rows * stride;
     const uint64_t pairs = (uint64_t)tokens * top_k;
-    const uint32_t tiles = tokens >= 2048 ? 4u : tokens >= 512 ? 2u : 1u;
+    /* MXFP4 and Q2_K have a kernel without threadgroup staging. Its tiles are
+     * small, so split the busiest experts further. DS4_M5_EXPERT_REG=0 disables it. */
+    static int reg_on = -1;
+    if (reg_on < 0) reg_on = !(getenv("DS4_M5_EXPERT_REG") && getenv("DS4_M5_EXPERT_REG")[0] == '0');
+    const bool reg = reg_on && (type == 39u || type == 10u);
+    const uint32_t split = (tokens + 127u) / 128u;
+    const uint32_t tiles = reg ? (split > 8u ? split : 8u) : tokens >= 2048 ? 4u : tokens >= 512 ? 2u : 1u;
     struct {
         uint32_t tokens, top_k, cols, rows, type, stride, up, streamed, tiles;
         float clamp;
@@ -55482,6 +55492,9 @@ int ds4_gpu_m5_expert_mm_tensor(
         !(pool ? qwen4_bind_tensor(&b[4], pool, bytes, "m5 pool") :
                  qwen4_bind_weight(&b[4], map, size, offset, bytes, "m5 weights")) ||
         !qwen4_bind_tensor(&b[5], out, pairs * rows * 4, "m5 output")) return 0;
+    if (reg)
+        return m5_dispatch(type == 39u ? M5_K_EXPERT_MM_REG_MXFP4 : M5_K_EXPERT_MM_REG_Q2K, &args, sizeof(args), b, 6,
+                           MTLSizeMake((rows + 127u) / 128u, ne, tiles), MTLSizeMake(128, 1, 1));
     static int r64 = -1;
     if (r64 < 0) r64 = !(getenv("DS4_M5_EXPERT_R64") && getenv("DS4_M5_EXPERT_R64")[0] == '0');
     if (r64 && rows % 64u == 0)
