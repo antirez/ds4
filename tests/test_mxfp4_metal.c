@@ -79,6 +79,7 @@ static int test_m5_decode_experts(void) {
     const int32_t slots[T * K] = { 4, -1, 2, 0, 3, 1 };
     const float weights[T * K] = { 0.5f, 9.0f, 0.3f, 0.2f, 0.7f, 0.1f };
     const float clamp = 16.0f;
+    const float UNTOUCHED = -12345.0f; /* not NAN: the build uses fast math */
     float latent[T * LD], h[T * K * FE], out[T * LD];
     double h_ref[T * K * FE] = {0}, out_ref[T * LD] = {0};
     uint8_t *up = malloc(up_bytes), *dn = malloc(dn_bytes);
@@ -104,8 +105,8 @@ static int test_m5_decode_experts(void) {
          ds4_gpu_tensor_write(gw, 0, weights, sizeof(weights));
     for (uint32_t tokens = 1; ok && tokens <= T; tokens++) {
         /* A skipped route must neither be written nor added. */
-        for (uint32_t i = 0; i < T * K * FE; i++) h[i] = NAN;
-        for (uint32_t i = 0; i < T * LD; i++) out[i] = NAN;
+        for (uint32_t i = 0; i < T * K * FE; i++) h[i] = UNTOUCHED;
+        for (uint32_t i = 0; i < T * LD; i++) out[i] = UNTOUCHED;
         ok = ds4_gpu_tensor_write(gh, 0, h, sizeof(h)) && ds4_gpu_tensor_write(go, 0, out, sizeof(out)) &&
              ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(gh, gl, gs, gu, MXFP4_TYPE,
                      tokens, SLOTS, K, 1, LD, FE, clamp) &&
@@ -119,7 +120,7 @@ static int test_m5_decode_experts(void) {
                 const uint32_t p = t * K + k;
                 const int32_t e = slots[p];
                 for (uint32_t r = 0; r < FE; r++) {
-                    if (t >= tokens || e < 0) { ok = ok && isnan(h[p * FE + r]); continue; }
+                    if (t >= tokens || e < 0) { ok = ok && h[p * FE + r] == UNTOUCHED; continue; }
                     double v = m5_row_dot(up + (e * FE + r) * up_row, latent + t * LD, LD);
                     v = clamp * tanh(v / clamp);
                     h_ref[p * FE + r] = v > 0.0 ? v * v : 0.0;
@@ -133,7 +134,7 @@ static int test_m5_decode_experts(void) {
                         m5_row_dot(dn + (e * LD + d) * dn_row, h + p * FE, FE);
             }
             for (uint32_t d = 0; d < LD; d++) {
-                if (t >= tokens) { ok = ok && isnan(out[t * LD + d]); continue; }
+                if (t >= tokens) { ok = ok && out[t * LD + d] == UNTOUCHED; continue; }
                 const double err = fabs(out[t * LD + d] - out_ref[t * LD + d]) / (1.0 + fabs(out_ref[t * LD + d]));
                 ok = ok && isfinite(out[t * LD + d]);
                 if (err > worst_out) worst_out = err;
