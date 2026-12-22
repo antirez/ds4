@@ -23,7 +23,7 @@ static void json_byte(json_bytes *b, char c) {
 }
 
 static void json_ws(const char **p) {
-    while (**p && isspace((unsigned char)**p)) (*p)++;
+    while (**p == ' ' || **p == '\t' || **p == '\r' || **p == '\n') (*p)++;
 }
 
 static bool json_lit(const char **p, const char *lit) {
@@ -136,13 +136,25 @@ fail:
     return false;
 }
 
-static bool json_number(const char **p, double *out) {
-    json_ws(p);
-    char *end = NULL;
-    double v = strtod(*p, &end);
-    if (end == *p) return false;
-    *p = end;
-    *out = v;
+/* Raw values go back on the wire. strtod also accepts non-JSON spellings. */
+static bool json_skip_number(const char **p) {
+    const char *s = *p;
+    if (*s == '-') s++;
+    if (!isdigit((unsigned char)*s)) return false;
+    if (*s == '0') s++;
+    else while (isdigit((unsigned char)*s)) s++;
+    if (*s == '.') {
+        s++;
+        if (!isdigit((unsigned char)*s)) return false;
+        while (isdigit((unsigned char)*s)) s++;
+    }
+    if (*s == 'e' || *s == 'E') {
+        s++;
+        if (*s == '+' || *s == '-') s++;
+        if (!isdigit((unsigned char)*s)) return false;
+        while (isdigit((unsigned char)*s)) s++;
+    }
+    *p = s;
     return true;
 }
 
@@ -215,8 +227,7 @@ static bool json_skip_value_depth(const char **p, int depth) {
     if (**p == '{') return json_skip_object_depth(p, depth);
     if (**p == '[') return json_skip_array_depth(p, depth);
     if (json_lit(p, "true") || json_lit(p, "false") || json_lit(p, "null")) return true;
-    double v = 0.0;
-    return json_number(p, &v);
+    return json_skip_number(p);
 }
 
 static bool json_skip_value(const char **p) {
@@ -235,17 +246,34 @@ static bool json_raw_value(const char **p, char **out) {
     return true;
 }
 
+/* Byte offsets survive reallocations of the generated text buffer. */
+typedef struct {
+    size_t *v;
+    size_t len, cap;
+} mistral_offsets;
+
+static void mistral_mark(mistral_offsets *marks, size_t pos) {
+    if (marks->len == marks->cap) {
+        marks->cap = marks->cap ? marks->cap * 2 : 8;
+        marks->v = xrealloc(marks->v, marks->cap * sizeof(*marks->v));
+    }
+    marks->v[marks->len++] = pos;
+}
+
 /* Tekken v15 emits one or more adjacent calls, terminated by EOS.
  * Consuming a complete JSON value keeps delimiters in string arguments
  * (including source code containing another [TOOL_CALLS]) literal. */
-static bool json_mistral_header(const char **p, const char **name, size_t *len) {
+static bool json_mistral_header(const char **p, const char **name, size_t *len,
+                                const char *base, const size_t *marks) {
     json_ws(p);
+    if (marks[0] != (size_t)(*p - base)) return false;
     if (!json_lit(p, "[TOOL_CALLS]")) return false;
     json_ws(p);
     const char *start = *p;
     while (**p && **p != '[' && !isspace((unsigned char)**p)) (*p)++;
     size_t n = (size_t)(*p - start);
     json_ws(p);
+    if (marks[1] != (size_t)(*p - base)) return false;
     if (!n || !json_lit(p, "[ARGS]")) return false;
     json_ws(p);
     *name = start;
@@ -253,10 +281,28 @@ static bool json_mistral_header(const char **p, const char **name, size_t *len) 
     return **p == '{';
 }
 
-static bool json_mistral_call(const char **p, char **name, char **args) {
+static bool json_mistral_call(const char **p, char **name, char **args,
+                              const char *base, const mistral_offsets *controls, size_t *next) {
     const char *start;
     size_t n;
-    if (!json_mistral_header(p, &start, &n) || !json_raw_value(p, args)) return false;
+    if (*next + 1 >= controls->len ||
+        !json_mistral_header(p, &start, &n, base, controls->v + *next) ||
+        !json_raw_value(p, args)) return false;
+    /* A missing quote can fold a second control-token header into a valid string. */
+    *next += 2;
+    const size_t end = (size_t)(*p - base);
+    while (*next < controls->len && controls->v[*next] < end) {
+        const char *inner = base + controls->v[*next];
+        const char *inner_name;
+        size_t inner_len;
+        if (*next + 1 < controls->len && controls->v[*next + 1] < end &&
+            json_mistral_header(&inner, &inner_name, &inner_len, base, controls->v + *next)) {
+            free(*args);
+            *args = NULL;
+            return false;
+        }
+        (*next)++;
+    }
     *name = xmalloc(n + 1);
     memcpy(*name, start, n);
     (*name)[n] = 0;

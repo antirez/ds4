@@ -6937,6 +6937,7 @@ static bool test_generate_chat_turn(ds4_engine *engine, ds4_session *session,
     bool saw_tool_start = false;
     bool saw_tool_end = false;
     bool decode_ok = true;
+    mistral_output mistral = {0};
     dsml_decode_tracker tracker;
     dsml_decode_tracker_init(&tracker);
     tracker.model_syntax = r->model_syntax;
@@ -6958,9 +6959,14 @@ static bool test_generate_chat_turn(ds4_engine *engine, ds4_session *session,
         ds4_session_note_output(session, token);
         size_t piece_len = 0;
         char *piece = ds4_token_text(engine, token, &piece_len);
+        if (r->model_syntax == SERVER_MODEL_SYNTAX_MISTRAL5 &&
+            token == ds4_mistral5_control_at(engine, piece))
+            mistral_note_control(&mistral, piece, text.len, ds4_think_mode_enabled(r->think_mode));
         buf_append(&text, piece, piece_len);
         free(piece);
-        if (r->has_tools) {
+        if (r->model_syntax == SERVER_MODEL_SYNTAX_MISTRAL5) {
+            saw_tool_start = mistral.calls.len != 0;
+        } else if (r->has_tools) {
             dsml_decode_tracker_update(&tracker, text.ptr, text.len);
             observe_tool_markers(&tracker, text.ptr ? text.ptr : "",
                                  &saw_tool_start, &saw_tool_end, NULL);
@@ -6975,6 +6981,7 @@ static bool test_generate_chat_turn(ds4_engine *engine, ds4_session *session,
     turn->finish = finish;
     if (!decode_ok) {
         fprintf(stderr, "ds4-test: tool-call decode failed: %s\n", err);
+        free(mistral.calls.v);
         return false;
     }
 
@@ -6991,7 +6998,8 @@ static bool test_generate_chat_turn(ds4_engine *engine, ds4_session *session,
         &turn->content,
         &turn->reasoning,
         &turn->calls,
-        &recovered, &r->tool_orders);
+        &recovered, &r->tool_orders, &mistral);
+    free(mistral.calls.v);
     if (turn->calls.len > 0) turn->finish = "tool_calls";
     if (!parsed) {
         fprintf(stderr,
