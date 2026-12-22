@@ -460,6 +460,22 @@ int main(void) {
                  (uint32_t)(sizeof(boundary_logits) / sizeof(boundary_logits[0])),
                  1.0f, 0, 1.0f, 0.05f, "min-p-boundary");
 
+    /* Keep the maximum in the scalar tail and cross the shortlist capacity. */
+    for (uint32_t i = 0; i < semantic_n; i++) logits[i] = -100.0f;
+    logits[semantic_n - 2] = 0.0f;
+    logits[15] = nextafterf(cutoff, -INFINITY);
+    logits[16] = nextafterf(cutoff, INFINITY);
+    logits[32] = cutoff;
+    compare_case(logits, scratch, semantic_n - 1, 1.0f, 0, 1.0f, 0.05f,
+                 "sparse-min-p-cutoff-and-tail");
+    for (uint32_t i = 0; i < 255; i++) logits[15 + 16 * i] = 0.0f;
+    logits[16] = logits[32] = -100.0f;
+    compare_case(logits, scratch, semantic_n - 1, 1.0f, 0, 1.0f, 0.005f,
+                 "sparse-min-p-tied");
+    logits[0] = 0.0f;
+    compare_case(logits, scratch, semantic_n - 1, 1.0f, 0, 1.0f, 0.005f,
+                 "dense-min-p-tied");
+
     const float tied_logits[] = {
         2.0f, 2.0f, 2.0f, 1.0f, 1.0f, 0.0f, -INFINITY, NAN,
     };
