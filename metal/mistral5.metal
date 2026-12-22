@@ -1341,12 +1341,14 @@ kernel void kernel_m5_vis_rotate(
 }
 
 /* Share each key and value across queries without changing the reduction order. */
-template<uint N>
+template<uint N, uint Groups = 1>
 kernel void m5_vis_attend(
         constant uint2 &shape, device const float4 *q, device const float4 *k,
         device const float4 *v, device float4 *out,
-        uint2 tg [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
-    const uint first = tg.x * N;
+        uint2 tg [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint first = (Groups == 1 ? tg.x : tg.x * Groups + sg) * N;
+    if (Groups > 1 && first >= shape.x) return;
     const uint stride = shape.y * 32, base = tg.y * 32 + lane;
     float4 query[N], acc[N] = {};
     float mx[N], den[N] = {};
@@ -1376,3 +1378,4 @@ kernel void m5_vis_attend(
 typedef decltype(m5_vis_attend<1>) m5_vis_attend_t;
 template [[host_name("kernel_m5_vis_attend")]] kernel m5_vis_attend_t m5_vis_attend<1>;
 template [[host_name("kernel_m5_vis_attend4")]] kernel m5_vis_attend_t m5_vis_attend<4>;
+template [[host_name("kernel_m5_vis_attend16")]] kernel m5_vis_attend_t m5_vis_attend<4, 4>;
