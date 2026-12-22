@@ -1109,6 +1109,27 @@ __global__ __launch_bounds__(128) void expert_mm_kernel(float *out, const float 
     }
 }
 
+// Each lane visits the same packed byte four times. Expand a full Q2_K
+// block together so those loads and the two FP16 factors can be reused.
+template<unsigned TYPE>
+__device__ __forceinline__ float expert_dot(const char *row, const float *x, unsigned n) {
+#if defined(__gfx1151__)
+    if (TYPE == 10 && n % 256 == 0) {
+        float acc = 0;
+        const unsigned lane = threadIdx.x & 31;
+        for (unsigned i = 0; i < n; i += 256) {
+#pragma unroll
+            for (unsigned j = 0; j < 8; j++) {
+                const unsigned col = i + j * 32 + lane;
+                acc = __builtin_fmaf(qwen4_rocm::value<10>(row, col), x[col], acc);
+            }
+        }
+        return qwen4_rocm::sum(acc);
+    }
+#endif
+    return dot<TYPE>(row, x, n);
+}
+
 /* 15. Multi-quant MoE experts up + clamped SqReLU */
 template<unsigned TYPE>
 __global__ void moe_up_sqrelu_kernel(float *h_out, const float *latent,
@@ -1122,7 +1143,7 @@ __global__ void moe_up_sqrelu_kernel(float *h_out, const float *latent,
     const int32_t ei = top_idx[tk];
     if (ei < 0) return;
     const uint32_t e = (uint32_t)ei;
-    const float v = dot<TYPE>(W_up + (uint64_t)e * exp_stride + (uint64_t)row * row_stride,
+    const float v = expert_dot<TYPE>(W_up + (uint64_t)e * exp_stride + (uint64_t)row * row_stride,
                               latent + (uint64_t)t * LD, LD);
     if ((threadIdx.x & 31u) == 0u) {
         h_out[(uint64_t)tk * FE + row] = clamp_sqreluf(v, clamp_scale);
@@ -1268,7 +1289,7 @@ __global__ void moe_down_accum_kernel(float *out, const float *h_in,
         const int32_t ei = top_idx[tk];
         if (ei < 0) continue;
         const uint32_t e = (uint32_t)ei;
-        const float v = dot<TYPE>(W_dn + (uint64_t)e * exp_stride + (uint64_t)row * row_stride,
+        const float v = expert_dot<TYPE>(W_dn + (uint64_t)e * exp_stride + (uint64_t)row * row_stride,
                                   h_in + (uint64_t)tk * FE, FE);
         acc += top_w[tk] * v;
     }
