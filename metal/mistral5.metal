@@ -1073,6 +1073,54 @@ kernel void kernel_m5_mul_mv_f32_4_tok(
     }
 }
 
+/* The same product for widths that are a multiple of 512, four weight rows by
+ * eight activation rows per threadgroup. Each lane owns one half of one 32-value
+ * block, as above. It walks that half four values at a time, so it holds only
+ * the operands of one step and reads them once for all 32 products. One SIMD
+ * group per 512 columns; the last simd_sum adds them in the original order.
+ * Grid: (ne01 / 4, ceil(n_tok / 8)); threads (32, ne00 / 512). */
+kernel void kernel_m5_mul_mv_f32_4_tok_r4(
+        constant ds4_metal_args_m5_mvt & args,
+        device const float *src0,
+        device const float *src1,
+        device float       *dst,
+        uint2  tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint R = 4, P = M5_MVT;
+    threadgroup float part[8][P * R];
+    const uint r0 = tgpig.x * R, t0 = tgpig.y * P;
+    if (t0 >= args.n_tok || r0 >= args.ne01) return;
+    const uint nt = min(P, args.n_tok - t0);
+    const uint col = (sgitg * 16u + tiisg / 2u) * 32u + (tiisg % 2u) * 16u;
+    device const float4 *w[R], *y[P];
+    FOR_UNROLL (uint r = 0; r < R; r++)
+        w[r] = (device const float4 *)(src0 + (uint64_t)(r0 + r) * args.ne00 + col);
+    /* A short last tile repeats its last row and drops the copies below. */
+    FOR_UNROLL (uint t = 0; t < P; t++)
+        y[t] = (device const float4 *)(src1 + (uint64_t)(t0 + min(t, nt - 1u)) * args.ne00 + col);
+
+    float sum[P][R];
+    FOR_UNROLL (uint t = 0; t < P; t++) FOR_UNROLL (uint r = 0; r < R; r++) sum[t][r] = 0.0f;
+    FOR_UNROLL (uint i = 0; i < 4; i++) {
+        float4 wi[R], yi[P];
+        FOR_UNROLL (uint r = 0; r < R; r++) wi[r] = w[r][i];
+        FOR_UNROLL (uint t = 0; t < P; t++) yi[t] = y[t][i];
+        FOR_UNROLL (uint t = 0; t < P; t++) FOR_UNROLL (uint r = 0; r < R; r++) sum[t][r] += dot(wi[r], yi[t]);
+    }
+    FOR_UNROLL (uint t = 0; t < P; t++) {
+        FOR_UNROLL (uint r = 0; r < R; r++) {
+            const float v = simd_sum(sum[t][r]);
+            if (tiisg == 0) part[sgitg][t * R + r] = v;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint k = sgitg; k < nt * R; k += args.nsg) {
+        const float v = simd_sum(tiisg < args.nsg ? part[tiisg][k] : 0.0f);
+        if (tiisg == 0) dst[(uint64_t)(t0 + k / R) * args.ne01 + r0 + k % R] = v;
+    }
+}
+
 /* --- 9. Latent Shortcut MoE Router -------------------------------------- */
 
 struct ds4_metal_args_m5_router {

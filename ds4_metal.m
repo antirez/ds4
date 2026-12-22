@@ -55037,6 +55037,7 @@ enum {
     M5_K_MOE_UP_MXFP4,
     M5_K_MOE_DOWN_MXFP4,
     M5_K_MUL_MV_F32_TOK,
+    M5_K_MUL_MV_F32_TOK_R4,
     M5_K_EXPERT_MM64,
     M5_K_EXPERT_MM_REG_MXFP4,
     M5_K_EXPERT_MM_REG_Q2K,
@@ -55073,6 +55074,7 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_moe_up_sqrelu_mxfp4",
     "kernel_m5_moe_down_accum_mxfp4",
     "kernel_m5_mul_mv_f32_4_tok",
+    "kernel_m5_mul_mv_f32_4_tok_r4",
     "kernel_m5_expert_mm64",
     "kernel_m5_expert_mm_reg_mxfp4",
     "kernel_m5_expert_mm_reg_q2k",
@@ -55436,6 +55438,18 @@ int ds4_gpu_m5_matmul_f32_tok_tensor(
         !qwen4_bind_tensor(&b[1], x, n_tok * in_dim * sizeof(float), "m5 f32 tok x") ||
         !qwen4_bind_tensor(&b[2], out, n_tok * out_dim * sizeof(float), "m5 f32 tok out")) {
         return 0;
+    }
+    /* Measured on M4 Pro only. DS4_M5_F32_TOK_R4=1 tries it on other GPUs, 0 disables it. */
+    static int r4 = -1;
+    if (r4 < 0) {
+        const char *v = getenv("DS4_M5_F32_TOK_R4");
+        r4 = v && *v ? v[0] != '0' : ds4_gpu_device_name_contains("M4");
+    }
+    if (r4 && in_dim % 512u == 0 && in_dim <= 4096u && out_dim % 4u == 0) {
+        args.nsg = (uint32_t)(in_dim / 512u);
+        return m5_dispatch(M5_K_MUL_MV_F32_TOK_R4, &args, sizeof(args), b, 3,
+                           MTLSizeMake((NSUInteger)(out_dim / 4u), (NSUInteger)((n_tok + 7u) / 8u), 1),
+                           MTLSizeMake(32, args.nsg, 1));
     }
     return m5_dispatch(M5_K_MUL_MV_F32_TOK, &args, sizeof(args), b, 3,
                        MTLSizeMake((NSUInteger)(out_dim / 2u), (NSUInteger)((n_tok + 7u) / 8u), 1),
