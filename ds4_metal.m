@@ -55487,14 +55487,18 @@ int ds4_gpu_m5_expert_mm_tensor(
     const uint64_t bytes = (uint64_t)n_weights * rows * stride;
     const uint64_t pairs = (uint64_t)tokens * top_k;
     /* MXFP4 and Q2_K have a kernel without threadgroup staging. Its tiles are
-     * small, so split the busiest experts further. Measured on M4 Pro only:
-     * DS4_M5_EXPERT_REG=1 tries it on other GPUs, 0 disables it. */
-    static int reg_on = -1;
-    if (reg_on < 0) {
+     * small, so split the busiest experts further. On by default where it was
+     * measured: Nano with SSD streaming on M4 Pro, resident Flash MXFP4 on
+     * M5 Ultra. DS4_M5_EXPERT_REG=1 tries it everywhere, 0 disables it. */
+    static int reg_env = -2, reg_m4, reg_m5u;
+    if (reg_env == -2) {
         const char *v = getenv("DS4_M5_EXPERT_REG");
-        reg_on = v && *v ? v[0] != '0' : ds4_gpu_device_name_contains("M4");
+        reg_env = v && *v ? v[0] != '0' : -1;
+        reg_m4 = ds4_gpu_device_name_contains("M4");
+        reg_m5u = ds4_gpu_device_name_contains("M5 Ultra");
     }
-    const bool reg = reg_on && (type == 39u || type == 10u);
+    const bool reg = (type == 39u || type == 10u) &&
+        (reg_env >= 0 ? reg_env : reg_m4 || (reg_m5u && type == 39u && !pool));
     const uint32_t split = (tokens + 127u) / 128u;
     const uint32_t tiles = reg ? (split > 8u ? split : 8u) : tokens >= 2048 ? 4u : tokens >= 512 ? 2u : 1u;
     struct {
