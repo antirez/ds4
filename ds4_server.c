@@ -10135,7 +10135,7 @@ struct server_slot {
     bool branch_uncommitted;
     bool branch_store_override;
     /* Set when the current request exited through a cancellation path.  A
-     * cancelled branch is kept in memory for the next request's probe, but
+     * cancelled request is kept in memory for the next request's probe, but
      * must not be persisted as the slot's shutdown frontier. */
     bool last_job_cancelled;
     live_tool_state base_responses_live;
@@ -10715,9 +10715,12 @@ static void request_live_state_clear(server *s, server_slot *slot) {
     }
 }
 
-static const live_tool_state *slot_tool_binding(const server_slot *slot, api_style api, bool base) {
-    if (api == API_RESPONSES) return base ? &slot->base_responses_live : &slot->responses_live;
-    if (api == API_ANTHROPIC) return base ? &slot->base_anthropic_live : &slot->anthropic_live;
+static const live_tool_state *slot_tool_binding(const server_slot *slot,
+                                                api_style api, bool base) {
+    if (api == API_RESPONSES)
+        return base ? &slot->base_responses_live : &slot->responses_live;
+    if (api == API_ANTHROPIC)
+        return base ? &slot->base_anthropic_live : &slot->anthropic_live;
     return NULL;
 }
 
@@ -11433,9 +11436,11 @@ static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
      * checkpoint_image_count covers completed sessions. */
     if (ds4_session_has_vision_state(slot->session)) {
         pthread_mutex_unlock(&s->inference_mu);
-        server_log(DS4_LOG_KVCACHE,
-                   "ds4-server: kv cache skipped tokens=%d reason=%s because vision session is not persisted",
-                   store_len, reason);
+        if (reason &&
+            (!strcmp(reason, "shutdown") || !strcmp(reason, "evict")))
+            server_log(DS4_LOG_KVCACHE,
+                       "ds4-server: kv cache skipped tokens=%d reason=%s because vision session is not persisted",
+                       store_len, reason);
         return false;
     }
     pthread_mutex_lock(&s->kv_mu);
@@ -11856,9 +11861,9 @@ static bool base_vision_marker_at(const char *p, size_t avail) {
     return p[35] == '\x1f';
 }
 
-/* The PR #1416 renderer folds checkpoint image spans to the same 36-byte
- * marker with a zero nonce.  Request text keeps a per-request nonce, so a
- * plain byte compare would reject every image-bearing base prefix. */
+/* The checkpoint renderer folds image spans to the same 36-byte marker with
+ * a zero nonce.  Request text keeps a per-request nonce, so a plain byte
+ * compare would reject every image-bearing base prefix. */
 static bool base_vision_marker_prefix_match(const char *text, size_t text_len,
                                             const char *prefix,
                                             size_t prefix_len) {
@@ -21312,11 +21317,17 @@ static void test_parent_tool_results(void) {
     id_list_push_unique(&slot.base_responses_live.call_ids, "second");
     slot.base_responses_live.valid = true;
     chat_msgs msgs = {0};
-    chat_msgs_push(&msgs, (chat_msg){.role = xstrdup("tool"), .tool_call_id = xstrdup("second"), .content = xstrdup("value-B")});
-    chat_msgs_push(&msgs, (chat_msg){.role = xstrdup("tool"), .tool_call_id = xstrdup("first"), .content = xstrdup("value-A")});
+    chat_msgs_push(&msgs, (chat_msg){.role = xstrdup("tool"),
+                                     .tool_call_id = xstrdup("second"),
+                                     .content = xstrdup("value-B")});
+    chat_msgs_push(&msgs, (chat_msg){.role = xstrdup("tool"),
+                                     .tool_call_id = xstrdup("first"),
+                                     .content = xstrdup("value-A")});
     char err[160] = {0};
     bool required = false;
-    TEST_ASSERT(responses_validate_tool_outputs(&s, &msgs, DS4_THINK_NONE, &required, NULL, err, sizeof(err)));
+    TEST_ASSERT(responses_validate_tool_outputs(&s, &msgs, DS4_THINK_NONE,
+                                                &required, NULL, err,
+                                                sizeof(err)));
     TEST_ASSERT(required);
     request r = {.api = API_RESPONSES, .model_syntax = SERVER_MODEL_SYNTAX_DEEPSEEK41};
     responses_prepare_live_continuation(&s, &r, &msgs);
@@ -21325,7 +21336,9 @@ static void test_parent_tool_results(void) {
     TEST_ASSERT(a && b && a < b);
     request_free(&r);
     slot.base_valid = false;
-    TEST_ASSERT(!responses_validate_tool_outputs(&s, &msgs, DS4_THINK_NONE, NULL, NULL, err, sizeof(err)));
+    TEST_ASSERT(!responses_validate_tool_outputs(&s, &msgs, DS4_THINK_NONE,
+                                                 NULL, NULL, err,
+                                                 sizeof(err)));
     chat_msgs_free(&msgs);
 
     chat_msg user = {.role = xstrdup("user"), .content = xstrdup("<tool_result>value-A</tool_result>")};
