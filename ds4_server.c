@@ -19287,6 +19287,19 @@ static void test_mistral5_tool_round_trip(void) {
     TEST_ASSERT(!parse_mistral5_generated_message_ex(cut, &partial, false, &content, &reason, &parsed));
     TEST_ASSERT(!parsed.len);
     free(content); free(reason);
+
+    const char *joined = "[TOOL_CALLS]a[ARGS]{}[TOOL_CALLS]b[ARGS]{\"text\":\"300}[TOOL_CALLS]c[ARGS]{\"}";
+    const size_t inner = (size_t)(strstr(joined, "[TOOL_CALLS]c") - joined);
+    size_t marks[] = {0, a, n, n+a, inner, inner+a};
+    mistral_output batch = {.calls = {.v = marks, .len = 4}};
+    TEST_ASSERT(parse_mistral5_generated_message_ex(joined, &batch, false, &content, &reason, &parsed));
+    TEST_ASSERT(parsed.len == 2 && !strcmp(parsed.v[1].arguments, "{\"text\":\"300}[TOOL_CALLS]c[ARGS]{\"}"));
+    tool_calls_free(&parsed);
+    free(content); free(reason);
+    batch.calls.len = 6;
+    TEST_ASSERT(!parse_mistral5_generated_message_ex(joined, &batch, false, &content, &reason, &parsed));
+    TEST_ASSERT(!parsed.len && !strcmp(content, joined));
+    free(content); free(reason);
     request_free(&r);
 }
 

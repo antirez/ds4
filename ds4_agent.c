@@ -8124,6 +8124,7 @@ static void test_agent_mistral_tool_calls(void) {
         {"[TOOL_CALLS]", "bash", "[ARGS]", "{\"command\":\"one\\u0000two\"}"},
         {"[TOOL_CALLS]", "bash", "[AR", "GS]{}"},
         {"[TOOL_CALLS]", "bash", "[ARGS]", "{}[TOOL_CALLS]edit[ARGS]{}"},
+        {"[TOOL_CALLS]", "read", "[ARGS]", "{\"path\":\"one}", "[TOOL_CALLS]", "read", "[ARGS]", "{\"}"},
     };
     for (size_t i = 0; i < sizeof(bad)/sizeof(*bad); i++) {
         size_t n = 0;

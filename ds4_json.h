@@ -288,9 +288,21 @@ static bool json_mistral_call(const char **p, char **name, char **args,
     if (*next + 1 >= controls->len ||
         !json_mistral_header(p, &start, &n, base, controls->v + *next) ||
         !json_raw_value(p, args)) return false;
-    /* A quoted control inside this JSON value cannot start the next call. */
+    /* A missing quote can fold a second control-token header into a valid string. */
     *next += 2;
-    while (*next < controls->len && controls->v[*next] < (size_t)(*p - base)) (*next)++;
+    const size_t end = (size_t)(*p - base);
+    while (*next < controls->len && controls->v[*next] < end) {
+        const char *inner = base + controls->v[*next];
+        const char *inner_name;
+        size_t inner_len;
+        if (*next + 1 < controls->len && controls->v[*next + 1] < end &&
+            json_mistral_header(&inner, &inner_name, &inner_len, base, controls->v + *next)) {
+            free(*args);
+            *args = NULL;
+            return false;
+        }
+        (*next)++;
+    }
     *name = xmalloc(n + 1);
     memcpy(*name, start, n);
     (*name)[n] = 0;
