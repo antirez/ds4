@@ -1206,8 +1206,76 @@ static inline float2 m5_mxfp4_dot2(device const char *row0, device const char *r
     return float2(simd_sum(a0), has_row1 ? simd_sum(a1) : 0.0f);
 }
 
-/* The nibble values of ds4_metal_mxfp4_values are exact in half. The smaller
- * table lets the decode kernels below keep up with memory. */
+/* Grid: (ceil(ff_exp / 8), top_k, n_tokens); threadsPerThreadgroup = (32, 4, 1) */
+kernel void kernel_m5_moe_up_sqrelu_mxfp4(
+        constant ds4_metal_args_m5_moe_up & args,
+        device const float   *latent,   /* [T][LD] */
+        device const int32_t *top_idx,  /* [T][K] */
+        device const char    *w_up,     /* [NE][FE][LD] */
+        device float         *h_out,    /* [T][K][FE] */
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint row0 = (tgpig.x * 4u + (uint)sgitg) * 2u;
+    const uint k = tgpig.y;
+    const uint t = tgpig.z;
+    if (row0 >= args.ff_exp || k >= args.top_k || t >= args.n_tokens) return;
+    const bool has1 = (row0 + 1u) < args.ff_exp;
+
+    const int32_t ei = top_idx[(uint64_t)t * args.top_k + k];
+    if (ei < 0) return;
+    const uint e = (uint)ei;
+    device const char  *wbase = w_up + (uint64_t)e * args.exp_bytes + (uint64_t)row0 * args.row_bytes;
+    device const float *xt    = latent + (uint64_t)t * args.latent_dim;
+    const float2 v = m5_mxfp4_dot2(wbase, wbase + args.row_bytes, has1, xt, args.latent_dim, tiisg);
+    if (tiisg == 0) {
+        const uint64_t out_off = ((uint64_t)t * args.top_k + k) * args.ff_exp + row0;
+        h_out[out_off] = m5_sqrelu_val(v.x, args.clamp_scale);
+        if (has1) h_out[out_off + 1u] = m5_sqrelu_val(v.y, args.clamp_scale);
+    }
+}
+
+kernel void kernel_m5_moe_down_accum_mxfp4(
+        constant ds4_metal_args_m5_moe_down & args,
+        device const float   *h_in,    /* [T][K][FE] */
+        device const int32_t *top_idx, /* [T][K] */
+        device const float   *top_w,   /* [T][K] */
+        device const char    *w_dn,    /* [NE][LD][FE] */
+        device float         *out,     /* [T][LD] */
+        uint2  tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint row0 = tgpig.x * 2u, t = tgpig.y;
+    if (row0 >= args.latent_dim || t >= args.n_tokens) return;
+    const bool has1 = row0 + 1u < args.latent_dim;
+
+    /* Assign a SIMD group to each selected expert. Keep the final weighted
+     * sum in router order, including for SSD slots and skipped TP experts. */
+    threadgroup float2 values[16];
+    const uint tk = t * args.top_k + sgitg;
+    const int ei = top_idx[tk];
+    float2 y = 0;
+    if (ei >= 0) {
+        device const char *w = w_dn + (uint64_t)ei * args.exp_bytes + (uint64_t)row0 * args.row_bytes;
+        device const float *h = h_in + (uint64_t)tk * args.ff_exp;
+        y = m5_mxfp4_dot2(w, w + args.row_bytes, has1, h, args.ff_exp, tiisg);
+    }
+    if (tiisg == 0) values[sgitg] = y;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgitg == 0 && tiisg == 0) {
+        float2 acc = 0;
+        for (uint k = 0; k < args.top_k; k++) {
+            if (top_idx[tk+k] >= 0) acc = fma(float2(top_w[tk+k]), values[k], acc);
+        }
+        const uint64_t out_off = (uint64_t)t * args.latent_dim + row0;
+        out[out_off] = acc.x;
+        if (has1) out[out_off + 1u] = acc.y;
+    }
+}
+
+/* Four rows per SIMD group: the same products and sums as the two kernels above.
+ * Faster on M4 Pro. On M5 Ultra single-token decode prefers the ones above.
+ * The nibble values of ds4_metal_mxfp4_values are exact in half. */
 static constant half m5_mxfp4_values_h[16] = {
      0.0h,  0.5h,  1.0h,  1.5h,  2.0h,  3.0h,  4.0h,  6.0h,
     -0.0h, -0.5h, -1.0h, -1.5h, -2.0h, -3.0h, -4.0h, -6.0h,
@@ -1250,7 +1318,7 @@ static inline float4 m5_mxfp4_dot4(device const char *w, uint64_t row_bytes,
 
 /* Rows are a multiple of 4.
  * Grid: (ceil(ff_exp / 16), top_k, n_tokens); threadsPerThreadgroup = (32, 4, 1) */
-kernel void kernel_m5_moe_up_sqrelu_mxfp4(
+kernel void kernel_m5_moe_up_sqrelu_mxfp4_r4(
         constant ds4_metal_args_m5_moe_up & args,
         device const float   *latent,   /* [T][LD] */
         device const int32_t *top_idx,  /* [T][K] */
@@ -1277,7 +1345,7 @@ kernel void kernel_m5_moe_up_sqrelu_mxfp4(
 
 /* Rows are a multiple of 4.
  * Grid: (latent_dim / 4, n_tokens, 1); threadsPerThreadgroup = (32, top_k, 1) */
-kernel void kernel_m5_moe_down_accum_mxfp4(
+kernel void kernel_m5_moe_down_accum_mxfp4_r4(
         constant ds4_metal_args_m5_moe_down & args,
         device const float   *h_in,    /* [T][K][FE] */
         device const int32_t *top_idx, /* [T][K] */
