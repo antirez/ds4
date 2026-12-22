@@ -15,6 +15,8 @@ Sections:
   growing-images  Run first on a freshly started resident Nano MXFP4 CUDA
             server with default graph reuse. Grow the expert workspace after
             capturing a short decode, then change the image order.
+  responses-replay  On a single V4.1 slot, check the length of a Responses
+            continuation against a full replay with the same images.
   image-prefix  On V4.1, reuse an image across turns, append a new one
             and replace a historical image with another of the same size.
             Supply --log to check that no historical rows were encoded.
@@ -146,6 +148,39 @@ def image_prefix_section(args):
     _, cached, _ = chat(args, history + [last, follow], "replace a past image")
     assert cached == 0, (cached, usage3)
     print("PASS: verified the image prefix and rejected different pixels")
+
+
+def responses_replay_section(args):
+    """Compare the live Responses prompt to a full replay without reasoning."""
+    def turn(history):
+        status, reply = post(args.url, "/v1/responses", {
+            "model": args.model, "input": history, "temperature": 0,
+            "reasoning": {"effort": "none"}, "max_output_tokens": 32})
+        assert status == 200 and reply["status"] == "completed", (status, reply)
+        text = "".join(c["text"] for item in reply["output"] if item["type"] == "message"
+                       for c in item["content"] if c["type"] == "output_text")
+        usage = reply["usage"]
+        cached = usage["input_tokens_details"]["cached_tokens"]
+        print("  input=%d cached=%d" % (usage["input_tokens"], cached), flush=True)
+        return {"role": "assistant", "content": text}, usage["input_tokens"], cached
+
+    fixtures = FIXTURES.parent / "qwen38"
+    one, two = [image_part(fixtures / name, "responses") for name in ("maple.png", "orbit.png")]
+    question = {"type": "input_text", "text": "Transcribe the last image. Only give the text."}
+    history = [{"role": "user", "content": [one, question]}]
+    first, n1, _ = turn(history)
+    history += [first, {"role": "user", "content": "Repeat exactly."}]
+    second, n2, cached = turn(history)
+    assert cached >= n1
+    history += [second, {"role": "user", "content": [two, question]}]
+    _, live, cached = turn(history)
+    assert cached >= n2
+    # Evict the live conversation on a single-slot server. Image prompts
+    # cannot hit the text-only disk cache.
+    turn([{"role": "user", "content": "Reply with X."}])
+    _, cold, cached = turn(history)
+    assert cached == 0 and live == cold, (live, cold, cached)
+    print("PASS: live and replayed Responses prompts include both turn boundaries")
 
 
 def logged_evictions(path):
@@ -299,7 +334,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:8080")
     parser.add_argument("--model", default="deepseek-v4-flash")
-    parser.add_argument("--section", choices=["growing-images", "image-prefix", "eviction", "tool-409"], required=True)
+    parser.add_argument("--section", choices=["growing-images", "image-prefix", "responses-replay", "eviction", "tool-409"], required=True)
     parser.add_argument("--log", type=Path,
                         help="server stderr log, for the eviction assertions")
     args = parser.parse_args()
@@ -307,6 +342,8 @@ def main():
         growing_images_section(args)
     elif args.section == "image-prefix":
         image_prefix_section(args)
+    elif args.section == "responses-replay":
+        responses_replay_section(args)
     elif args.section == "eviction":
         eviction_section(args)
     else:

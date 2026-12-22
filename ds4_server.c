@@ -13661,6 +13661,10 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
      * live in slot_probe_reuse_locked(); below we only materialize the tier
      * the probe selected. */
     slot_reuse reuse = slot_probe_reuse(s, slot, &j->req);
+    if (reuse.kind == REUSE_RESPONSES_VISIBLE || reuse.kind == REUSE_THINKING_VISIBLE) {
+        reuse.suffix_off = ds4_kvstore_visible_suffix_offset(
+            s->engine, ds4_session_tokens(slot->session), j->req.prompt_text, reuse.suffix_off);
+    }
 
     if (responses_protocol &&
         j->req.responses_requires_live_tool_state &&
