@@ -282,6 +282,34 @@ static void test_snapshot_bytes(void) {
     g_ds4_compress_ratios[0] = saved_ratio;
 }
 
+static void test_bpe_adjacent_merges(void) {
+    ds4_vocab v = {0};
+    table_init(&v.token_to_id, 8);
+    table_init(&v.merge_rank, 4);
+    table_put(&v.token_to_id, (ds4_str){"a", 1}, 1);
+    table_put(&v.token_to_id, (ds4_str){"b", 1}, 2);
+    table_put(&v.token_to_id, (ds4_str){"ab", 2}, 3);
+    table_put(&v.token_to_id, (ds4_str){"ba", 2}, 4);
+    table_put(&v.token_to_id, (ds4_str){"abab", 4}, 5);
+    table_put(&v.merge_rank, (ds4_str){"b a", 3}, 0);
+    table_put(&v.merge_rank, (ds4_str){"a b", 3}, 1);
+    token_vec ids = {0};
+    const ds4_str piece = {"ababababababababababababababababa", 33};
+    bpe_emit_piece(&v, piece, &ids);
+    assert(ids.len == 17 && ids.v[0] == 1);
+    for (int i = 1; i < ids.len; i++) assert(ids.v[i] == 4);
+
+    ids.len = 0;
+    v.tiktoken_bpe = true;
+    v.tiktoken_bpe_max_id = 6;
+    bpe_emit_piece(&v, piece, &ids);
+    assert(ids.len == 9 && ids.v[8] == 1);
+    for (int i = 0; i < 8; i++) assert(ids.v[i] == 5);
+    token_vec_free(&ids);
+    table_free(&v.token_to_id);
+    table_free(&v.merge_rank);
+}
+
 static void test_text_observations(void) {
     ds4_engine e = {0};
     ds4_vocab *v = &e.vocab;
@@ -884,6 +912,7 @@ int main(void) {
     test_session_memory();
     test_payload_tokens();
     test_snapshot_bytes();
+    test_bpe_adjacent_merges();
     test_text_observations();
 #ifndef DS4_NO_GPU
     test_glm_attention_budget();
