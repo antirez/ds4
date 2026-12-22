@@ -162,7 +162,23 @@ static int check_uniform_resample(uint32_t width, uint32_t height, uint8_t color
     return ok;
 }
 
+static int check_v41_grid(uint32_t w, uint32_t h) {
+    ds4_image image = {.width = w, .height = h, .rgb = calloc((size_t)w*h, 3)};
+    ds4_deepseek4_image_patches patches = {0};
+    uint32_t cols, rows;
+    char err[160];
+    int ok = image.rgb &&
+        ds4_deepseek41_image_grid(&image, &cols, &rows, err, sizeof(err)) &&
+        ds4_image_preprocess_deepseek41(&patches, &image, err, sizeof(err)) &&
+        cols == patches.llm_grid_width && rows == patches.llm_grid_height;
+    ds4_deepseek4_image_patches_free(&patches);
+    free(image.rgb);
+    return ok;
+}
+
 int main(void) {
+    if (!check_v41_grid(37, 19) || !check_v41_grid(640, 480) ||
+        !check_v41_grid(1920, 1440) || !check_v41_grid(1350, 1920)) return 1;
     static const uint8_t types_a[] = {
         1, 1, 1, 0, 2, 2, 2, 2, 2, 2, 3, 3, 4,
     };

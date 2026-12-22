@@ -42742,6 +42742,7 @@ static bool ds41_embed(ds41_gpu_graph *g, const ds4_model *m, const ds4_weights 
     const ds4_vision_span *image = ds41_image_at(g, pos);
     if (!image) return ds4_gpu_embed_token_hc_tensor(out, m->map, m->size,
         w->token_embd->abs_offset, DS4_N_VOCAB, (uint32_t)token, DS4_N_EMBD, DS4_N_HC);
+    if (!image->embedding.data) return false; /* A prefix reference is never replayable. */
     const float *data = image->embedding.data + (uint64_t)(pos - image->token_start) * DS4_N_EMBD;
     return ds4_gpu_tensor_write(scratch, 0, data, (uint64_t)DS4_N_EMBD * sizeof(float)) &&
         ds4_gpu_repeat_hc_tensor(out, scratch, DS4_N_EMBD, DS4_N_HC);
@@ -81151,6 +81152,47 @@ static int ds4_prompt_append_deepseek4_vision(
 }
 #endif
 
+int ds4_prompt_plan_deepseek41_image(ds4_engine *e, ds4_tokens *tokens,
+                                    ds4_vision_span *span,
+                                    const uint8_t *encoded, size_t len,
+                                    const ds4_vision_embedding *cached,
+                                    char *err, size_t errlen) {
+    if (!e || !ds4_engine_is_deepseek41(e) || !e->vision_ready || !tokens || !span) return 0;
+    ds4_vision_embedding meta = {0};
+    uint32_t cols, rows;
+    if (cached) {
+        meta = *cached;
+        meta.data = NULL;
+        cols = meta.grid_width;
+        rows = meta.grid_height;
+    } else {
+        ds4_image image = {0};
+        if (!ds4_image_decode_memory(&image, encoded, len, err, errlen)) return 0;
+        int ok = ds4_deepseek41_image_grid(&image, &cols, &rows, err, errlen);
+        meta.width = image.width;
+        meta.height = image.height;
+        memcpy(meta.fingerprint, image.fingerprint, sizeof(meta.fingerprint));
+        ds4_image_free(&image);
+        if (!ok) return 0;
+    }
+    /* V4.1 uses the same placeholder for every row, including the boundary
+     * vectors. Use the encoder's layout to count them. */
+    ds4_deepseek4_image_layout layout = {0};
+    if (!ds4_deepseek41_image_layout_build(&layout, rows, cols, err, errlen)) return 0;
+    const uint32_t count = layout.token_count;
+    ds4_deepseek4_image_layout_free(&layout);
+    if (count > (uint32_t)(INT_MAX - tokens->len)) {
+        snprintf(err, errlen, "DeepSeek V4.1 vision prompt is too large");
+        return 0;
+    }
+    meta.token_count = count;
+    meta.layout = meta.grid_width = meta.grid_height = 0;
+    span->token_start = (uint32_t)tokens->len;
+    span->embedding = meta;
+    for (uint32_t i = 0; i < count; i++) ds4_tokens_push(tokens, e->vision_image_token);
+    return 1;
+}
+
 int ds4_prompt_append_vision(
         ds4_engine *e,
         ds4_tokens *tokens,
@@ -84661,12 +84703,29 @@ int ds4_session_sync_multimodal(
         snprintf(err, errlen, "vision encoder is not loaded");
         return 1;
     }
+    /* Only the V4.1 graph resumes unconditionally at the checkpoint when
+     * these conditions hold. Fail closed before entering TP collectives. */
+    if (image_count && !images[0].embedding.data) {
+        bool live = false;
+#ifdef DS4_HAS_DEEPSEEK41_GPU
+        live = ds4_session_is_ds41(s) && s->ds41_graph_ready &&
+               s->ds41_graph.valid && s->ds41_graph.pos == (uint32_t)s->checkpoint.len &&
+               ds4_tokens_starts_with(prompt, &s->checkpoint) &&
+               ds4_session_vision_prefix_matches(s, images, image_count);
+#endif
+        if (!live) {
+            snprintf(err, errlen, "image prefix no longer matches the live V4.1 session");
+            return 1;
+        }
+    }
     uint64_t previous_end = 0;
     for (size_t i = 0; i < image_count; i++) {
         const ds4_vision_span *span = &images[i];
         const uint64_t end = (uint64_t)span->token_start +
                              span->embedding.token_count;
-        if (!span->embedding.data || span->embedding.token_count == 0 ||
+        if ((!span->embedding.data &&
+             (images[0].embedding.data || i >= s->checkpoint_image_count ||
+              end > (uint64_t)s->checkpoint.len)) || span->embedding.token_count == 0 ||
             span->token_start < previous_end || end > (uint64_t)prompt->len) {
             snprintf(err, errlen, "invalid or overlapping image token span");
             return 1;

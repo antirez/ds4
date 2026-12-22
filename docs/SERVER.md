@@ -105,8 +105,20 @@ separate encoder, pass the matching `--vision FILE` as described in the
 
 OpenAI chat and Responses accept inline PNG/JPEG data URIs. Anthropic accepts
 base64 image sources. Remote URLs and server-side file paths are rejected.
-Image blocks preserve their order in the request. The limit is 16 images and
-a 64 MiB HTTP body.
+Image blocks preserve their order. A request can contain up to 256 images
+and the HTTP body can be at most 64 MiB, including base64 overhead.
+
+With DeepSeek V4.1 you can keep sending the complete conversation after
+each tool call. If the text and images match a live prefix, the server skips
+the vision encoder for those images. On two Macs it also skips copying their
+rows to the second Mac. Changing an earlier image, even to another of the
+same size, invalidates that prefix.
+
+For replays the server also keeps a separate cache of image embeddings.
+It grows on demand up to 1/128 of physical memory, with a minimum budget
+of 128 MiB and a maximum of 1 GiB. Live prefix reuse still works if images
+fall out of this cache. For streaming V4.1 requests the server sends
+keepalives between images during long encoding runs.
 
 ## Disk KV cache
 

@@ -15,6 +15,9 @@ Sections:
   growing-images  Run first on a freshly started resident Nano MXFP4 CUDA
             server with default graph reuse. Grow the expert workspace after
             capturing a short decode, then change the image order.
+  image-prefix  On V4.1, reuse an image across turns, append a new one
+            and replace a historical image with another of the same size.
+            Supply --log to check that no historical rows were encoded.
   eviction  Conversations that own a checkpoint keep their slots: a request
             that reuses nothing takes an empty slot while one exists, and once
             every slot is occupied the shortest fresh checkpoint is evicted
@@ -116,6 +119,33 @@ def continue_chat(args, messages, answer, label, prompt, frontier):
         "%s: lost part of the live prefix (cached=%d, frontier=%d)" % (
             label, cached, frontier)
     return answer, cached, usage
+
+
+def image_prefix_section(args):
+    fixtures = FIXTURES.parent / "qwen38"
+    one, two = [image_part(fixtures / name, "chat") for name in ("maple.png", "orbit.png")]
+    question = {"type": "text", "text": "Transcribe the image. Only give the text."}
+    first = {"role": "user", "content": [one, question]}
+    answer, _, usage = chat(args, [first], "initial image")
+    offset = args.log.stat().st_size if args.log else None
+    follow = {"role": "user", "content": "Repeat that answer."}
+    history = [first, answer, follow]
+    repeat, cached, usage2 = chat(args, history, "same image and text suffix")
+    assert cached >= usage["prompt_tokens"]
+    if args.log:
+        with args.log.open() as f:
+            f.seek(offset)
+            log = f.read()
+        assert "reused 1/1 images from live KV" in log
+        assert "vision embedding encoded" not in log and "vision embedding cache hit" not in log
+    history += [repeat, {"role": "user", "content": [two, question]}]
+    last, cached, usage3 = chat(args, history, "append an image")
+    assert cached >= usage2["prompt_tokens"]
+    # Preserve the token prefix and image dimensions. Only the pixels differ.
+    history[0] = {"role": "user", "content": [two, question]}
+    _, cached, _ = chat(args, history + [last, follow], "replace a past image")
+    assert cached == 0, (cached, usage3)
+    print("PASS: verified the image prefix and rejected different pixels")
 
 
 def logged_evictions(path):
@@ -269,12 +299,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:8080")
     parser.add_argument("--model", default="deepseek-v4-flash")
-    parser.add_argument("--section", choices=["growing-images", "eviction", "tool-409"], required=True)
+    parser.add_argument("--section", choices=["growing-images", "image-prefix", "eviction", "tool-409"], required=True)
     parser.add_argument("--log", type=Path,
                         help="server stderr log, for the eviction assertions")
     args = parser.parse_args()
     if args.section == "growing-images":
         growing_images_section(args)
+    elif args.section == "image-prefix":
+        image_prefix_section(args)
     elif args.section == "eviction":
         eviction_section(args)
     else:

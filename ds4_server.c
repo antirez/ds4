@@ -504,6 +504,8 @@ static void random_tool_id(char *dst, size_t dstlen, api_style api) {
 typedef struct server server;
 static void server_inference_lock(server *s);
 static void server_inference_unlock(server *s);
+static bool server_image_metadata(server *s, const server_image_input *input,
+                                  ds4_vision_embedding *meta);
 static bool server_encode_image(server *s, const server_image_input *input,
                                 ds4_vision_embedding *out,
                                 char *err, size_t errlen);
@@ -598,6 +600,7 @@ typedef struct {
     server_model_syntax model_syntax;
     ds4_tokens prompt;
     ds4_vision_span *images;
+    server_image_input *image_sources; /* V4.1 encodes only after slot selection. */
     char (*image_markers)[SERVER_IMAGE_MARKER_BYTES];
     size_t image_count;
     char *model;
@@ -798,8 +801,11 @@ static bool request_validate_ignore_eos(const request *r,
 
 static void request_free(request *r) {
     ds4_tokens_free(&r->prompt);
-    for (size_t i = 0; i < r->image_count; i++)
+    for (size_t i = 0; i < r->image_count; i++) {
         ds4_vision_embedding_free(&r->images[i].embedding);
+        if (r->image_sources) free(r->image_sources[i].encoded);
+    }
+    free(r->image_sources);
     free(r->images);
     free(r->image_markers);
     free(r->model);
@@ -3745,15 +3751,23 @@ static bool request_tokenize_multimodal_prompt(ds4_engine *e, server *s,
     }
 
     bool ok = true;
-    server_inference_lock(s);
-    for (size_t i = 0; i < count; i++) {
-        if (!server_encode_image(s, inputs[i], &embeddings[i], err, errlen)) {
-            ok = false;
-            break;
+    const bool defer = ds4_engine_is_deepseek41(e);
+    if (defer) {
+        /* Don't run the vision tower in the HTTP parser. Most images in a
+         * tool request already belong to a live session. We need just their
+         * identity and length here to route the request to that session. */
+        r->image_sources = xmalloc(count * sizeof(*r->image_sources));
+    } else {
+        server_inference_lock(s);
+        for (size_t i = 0; i < count; i++) {
+            if (!server_encode_image(s, inputs[i], &embeddings[i], err, errlen)) {
+                ok = false;
+                break;
+            }
         }
+        server_inference_unlock(s);
+        if (!ok) goto done;
     }
-    server_inference_unlock(s);
-    if (!ok) goto done;
 
     r->images = xmalloc(count * sizeof(r->images[0]));
     r->image_markers = xmalloc(count * sizeof(r->image_markers[0]));
@@ -3769,8 +3783,17 @@ static bool request_tokenize_multimodal_prompt(ds4_engine *e, server *s,
         char *prefix = xstrndup(cursor, (size_t)(marker - cursor));
         ds4_tokenize_rendered_chat(e, prefix, &r->prompt);
         free(prefix);
-        if (!ds4_prompt_append_vision(e, &r->prompt, &r->images[i],
-                                      &embeddings[i], err, errlen)) {
+        if (defer) {
+            ds4_vision_embedding meta;
+            bool hit = server_image_metadata(s, inputs[i], &meta);
+            ok = ds4_prompt_plan_deepseek41_image(e, &r->prompt, &r->images[i],
+                    inputs[i]->encoded, inputs[i]->encoded_len, hit ? &meta : NULL,
+                    err, errlen);
+            if (!ok) break;
+            r->image_sources[i] = *inputs[i];
+            inputs[i]->encoded = NULL; /* The request now owns these bytes. */
+        } else if (!ds4_prompt_append_vision(e, &r->prompt, &r->images[i],
+                                             &embeddings[i], err, errlen)) {
             ok = false;
             break;
         }
@@ -3785,16 +3808,7 @@ done:
         ds4_vision_embedding_free(&embeddings[i]);
     free(embeddings);
     free(inputs);
-    if (!ok) {
-        ds4_tokens_free(&r->prompt);
-        for (size_t i = 0; i < r->image_count; i++)
-            ds4_vision_embedding_free(&r->images[i].embedding);
-        free(r->images);
-        free(r->image_markers);
-        r->image_markers = NULL;
-        r->images = NULL;
-        r->image_count = 0;
-    }
+    /* On failure the parser calls request_free() for the completed spans. */
     return ok;
 }
 
@@ -10137,8 +10151,23 @@ struct server_slot {
     char decode_err[160];
 };
 
-#define SERVER_IMAGE_CACHE_ENTRIES 32
+#define SERVER_IMAGE_CACHE_ENTRIES SERVER_MAX_IMAGES
 #define SERVER_IMAGE_CACHE_BYTES (128u * 1024u * 1024u)
+
+/* This cache also helps when the client edits an earlier turn and the KV
+ * prefix no longer matches. Grow on demand up to 1/128 of physical memory,
+ * between 128 MiB and 1 GiB. Never reserve it at startup. */
+static size_t server_image_cache_budget(void) {
+#ifdef _SC_PHYS_PAGES
+    long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && page > 0) {
+        uint64_t bytes = (uint64_t)pages * page / 128;
+        if (bytes > (1u << 30)) return 1u << 30;
+        if (bytes > SERVER_IMAGE_CACHE_BYTES) return (size_t)bytes;
+    }
+#endif
+    return SERVER_IMAGE_CACHE_BYTES;
+}
 
 typedef struct {
     uint8_t *encoded;
@@ -10168,22 +10197,29 @@ static void server_image_cache_clear(server_image_cache *cache) {
     cache->clock = 0;
 }
 
-static bool server_image_cache_get(server_image_cache *cache,
-                                   const server_image_input *input,
-                                   ds4_vision_embedding *out) {
+static server_image_cache_entry *server_image_cache_find(server_image_cache *cache,
+                                                         const server_image_input *input) {
     for (size_t i = 0; i < SERVER_IMAGE_CACHE_ENTRIES; i++) {
         server_image_cache_entry *entry = &cache->entries[i];
         if (!entry->encoded || entry->encoded_len != input->encoded_len ||
             memcmp(entry->encoded, input->encoded, input->encoded_len)) continue;
-        float *data = malloc(entry->data_bytes);
-        if (!data) return false;
-        memcpy(data, entry->embedding.data, entry->data_bytes);
-        *out = entry->embedding;
-        out->data = data;
         entry->used = ++cache->clock;
-        return true;
+        return entry;
     }
-    return false;
+    return NULL;
+}
+
+static bool server_image_cache_get(server_image_cache *cache,
+                                   const server_image_input *input,
+                                   ds4_vision_embedding *out) {
+    server_image_cache_entry *entry = server_image_cache_find(cache, input);
+    if (!entry) return false;
+    float *data = malloc(entry->data_bytes);
+    if (!data) return false;
+    memcpy(data, entry->embedding.data, entry->data_bytes);
+    *out = entry->embedding;
+    out->data = data;
+    return true;
 }
 
 /* Cache only successful encodes. Exact byte keys avoid trusting a client hash;
@@ -10283,6 +10319,19 @@ static void server_inference_unlock(server *s) {
     pthread_mutex_unlock(&s->inference_mu);
 }
 
+/* Do not copy megabytes of rows just to check the live prefix. */
+static bool server_image_metadata(server *s, const server_image_input *input,
+                                  ds4_vision_embedding *meta) {
+    server_inference_lock(s);
+    server_image_cache_entry *entry = server_image_cache_find(&s->image_cache, input);
+    if (entry) {
+        *meta = entry->embedding;
+        meta->data = NULL;
+    }
+    server_inference_unlock(s);
+    return entry != NULL;
+}
+
 /* The caller holds inference_mu across cache lookup and encoder execution. */
 static bool server_encode_image(server *s, const server_image_input *input,
                                 ds4_vision_embedding *out,
@@ -10299,7 +10348,7 @@ static bool server_encode_image(server *s, const server_image_input *input,
      * 2560-wide, not 4096; a wrong width over-reads the source in put). */
     server_image_cache_put(&s->image_cache, input, out,
                             (uint32_t)ds4_engine_embd_dim(s->engine),
-                            SERVER_IMAGE_CACHE_BYTES);
+                            server_image_cache_budget());
     server_log(DS4_LOG_KVCACHE, "ds4-server: vision embedding encoded; cache=%zu bytes",
                s->image_cache.bytes);
     return true;
@@ -12598,14 +12647,99 @@ static int server_multimodal_resume_pos(ds4_session *session,
         ds4_session_vision_prefix_matches(session, images, image_count));
 }
 
+static void server_prefill_keepalive(server_prefill_progress *p, double now) {
+    /* Keep the HTTP/SSE connection alive while prefill runs.  We write the SSE
+     * response headers the first time the callback fires and then emit a
+     * comment line (`:` prefix, ignored by SSE clients) every few seconds.
+     * A failed write marks the job cancelled; the session callback then stops
+     * prefill at the next backend-safe boundary. */
+    if (p->stream && p->fd >= 0 && !p->stream_failed) {
+        if (!p->headers_sent) {
+            p->headers_sent = true;
+            if (sse_headers(p->fd, p->enable_cors)) {
+                p->last_keepalive = now;
+            } else {
+                p->stream_failed = true;
+                job_mark_cancelled(p->request_job);
+                return;
+            }
+        } else if (now - p->last_keepalive >= 5.0) {
+            static const char ka[] = ": prefill\n\n";
+            if (send_all(p->fd, ka, sizeof(ka) - 1)) {
+                p->last_keepalive = now;
+            } else {
+                p->stream_failed = true;
+                job_mark_cancelled(p->request_job);
+                return;
+            }
+        }
+    }
+}
+
+/* The client can resend hundreds of images on every tool call. Once the
+ * slot and exact prompt are known, historical images need only identities.
+ * Recheck on every sync, including generation rewinds that may need a full
+ * replay. Keep the original bytes until the request is released. */
+static int server_prepare_images(server *s, server_slot *slot,
+                                 const ds4_tokens *prompt, const request *r,
+                                 server_prefill_progress *progress,
+                                 char *err, size_t errlen) {
+    if (!r->image_sources) return 0;
+    server_inference_lock(s);
+    int live = server_multimodal_resume_pos(slot->session, prompt,
+                                           r->images, r->image_count);
+    server_inference_unlock(s);
+    size_t reused = 0;
+    for (size_t i = 0; i < r->image_count; i++) {
+        ds4_vision_span *span = &r->images[i];
+        const uint64_t end = (uint64_t)span->token_start + span->embedding.token_count;
+        if (end <= (uint64_t)live) {
+            reused++;
+            continue;
+        }
+        if (span->embedding.data) continue;
+        if (progress) server_prefill_keepalive(progress, now_sec());
+        if (g_stop_requested || slot_job_cancelled(slot)) return DS4_SESSION_SYNC_INTERRUPTED;
+        if (!server_prefill_enter(s, slot)) return DS4_SESSION_SYNC_INTERRUPTED;
+        ds4_vision_embedding raw = {0};
+        bool ok = server_encode_image(s, &r->image_sources[i], &raw, err, errlen);
+        server_prefill_leave(s);
+        if (!ok) return 1;
+
+        ds4_tokens block = {0};
+        ds4_vision_span ready = {0};
+        ok = ds4_prompt_append_vision(s->engine, &block, &ready, &raw, err, errlen);
+        ds4_vision_embedding_free(&raw);
+        if (ok && (end > (uint64_t)prompt->len ||
+                   (uint32_t)block.len != span->embedding.token_count ||
+                   memcmp(prompt->v + span->token_start, block.v, block.len * sizeof(int)) ||
+                   memcmp(span->embedding.fingerprint, ready.embedding.fingerprint,
+                          sizeof(span->embedding.fingerprint)))) {
+            snprintf(err, errlen, "V4.1 image does not match planned prompt");
+            ds4_vision_embedding_free(&ready.embedding);
+            ok = false;
+        }
+        ds4_tokens_free(&block);
+        if (!ok) return 1;
+        span->embedding = ready.embedding;
+    }
+    if (reused) server_log(DS4_LOG_KVCACHE,
+        "ds4-server: reused %zu/%zu images from live KV", reused, r->image_count);
+    return 0;
+}
+
 static int server_session_sync_multimodal(server *s, server_slot *slot,
                                           const ds4_tokens *prompt,
-                                          const ds4_vision_span *images,
-                                          size_t image_count,
+                                          const request *r,
+                                          server_prefill_progress *progress,
                                           char *err, size_t errlen) {
+    const ds4_vision_span *images = r->images;
+    const size_t image_count = r->image_count;
     if (!image_count)
         return server_session_sync(s, slot, prompt, err, errlen);
     if (!s || !slot || !prompt || !images) return 1;
+    int rc = server_prepare_images(s, slot, prompt, r, progress, err, errlen);
+    if (rc) return rc;
     if (!s->batched_mode) {
         if (!server_prefill_enter(s, slot)) return DS4_SESSION_SYNC_INTERRUPTED;
         int rc = ds4_session_sync_multimodal(slot->session, prompt,
@@ -12709,7 +12843,7 @@ static int server_generation_rewind(server *s, server_slot *slot,
     bool rebuild = ds4_session_common_prefix(slot->session, &prefix) != prefix.len;
     pthread_mutex_unlock(&s->inference_mu);
     int rc = rebuild ? server_session_sync_multimodal(s, slot, &prefix,
-        r->images, r->image_count, err, errlen) : 0;
+        r, NULL, err, errlen) : 0;
     ds4_tokens_free(&prefix);
     if (rc == 0 && resample)
         rc = server_eval_token(s, slot, last_token, err, errlen);
@@ -12786,32 +12920,7 @@ static void server_progress_cb(void *ud, const char *event, int current, int tot
     if (!is_chunk && !is_display) return;
 
     double now = now_sec();
-    /* Keep the HTTP/SSE connection alive while prefill runs.  We write the SSE
-     * response headers the first time the callback fires and then emit a
-     * comment line (`:` prefix, ignored by SSE clients) every few seconds.
-     * A failed write marks the job cancelled; the session callback then stops
-     * prefill at the next backend-safe boundary. */
-    if (p->stream && p->fd >= 0 && !p->stream_failed) {
-        if (!p->headers_sent) {
-            p->headers_sent = true;
-            if (sse_headers(p->fd, p->enable_cors)) {
-                p->last_keepalive = now;
-            } else {
-                p->stream_failed = true;
-                job_mark_cancelled(p->request_job);
-                return;
-            }
-        } else if (now - p->last_keepalive >= 5.0) {
-            static const char ka[] = ": prefill\n\n";
-            if (send_all(p->fd, ka, sizeof(ka) - 1)) {
-                p->last_keepalive = now;
-            } else {
-                p->stream_failed = true;
-                job_mark_cancelled(p->request_job);
-                return;
-            }
-        }
-    }
+    server_prefill_keepalive(p, now);
     if (is_display) return;
     double elapsed = now - p->t0;
     if (p->seen && current == p->last_current) {
@@ -13884,7 +13993,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
 
     int prompt_sync_rc = multimodal ?
         server_session_sync_multimodal(s, slot, prompt_for_sync,
-                                       j->req.images, j->req.image_count,
+                                       &j->req, &progress,
                                        err, sizeof(err)) :
         server_session_sync(s, slot, prompt_for_sync, err, sizeof(err));
     if (prompt_sync_rc != 0) {
@@ -21420,6 +21529,30 @@ static void test_cancel_job_destroy(job *j) {
     pthread_mutex_destroy(&j->mu);
 }
 
+static void test_vision_prefill_keepalive(void) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) {
+        TEST_ASSERT(false);
+        return;
+    }
+    job j;
+    test_cancel_job_init(&j);
+    server_prefill_progress p = {.request_job = &j, .fd = sv[0], .stream = true};
+    server_prefill_keepalive(&p, 1);
+    TEST_ASSERT(p.headers_sent && !p.stream_failed && !p.seen);
+    server_prefill_keepalive(&p, 2);
+    server_prefill_keepalive(&p, 6);
+    /* The first text prefill callback shares the vision stream. */
+    server_progress_cb(&p, "prefill_display", 1, 2);
+    char bytes[1024] = {0};
+    ssize_t n = recv(sv[1], bytes, sizeof(bytes)-1, MSG_DONTWAIT);
+    TEST_ASSERT(n > 0 && strstr(bytes, "text/event-stream") && strstr(bytes, ": prefill"));
+    TEST_ASSERT(n > 0 && !strstr(bytes + 1, "HTTP/"));
+    close(sv[0]);
+    close(sv[1]);
+    test_cancel_job_destroy(&j);
+}
+
 static void test_cancelled_progress_callback_is_inert(void) {
     job j;
     test_cancel_job_init(&j);
@@ -22987,12 +23120,17 @@ static void test_server_image_embedding_cache(void) {
     ds4_vision_embedding_free(&out);
     server_image_cache_clear(&cache);
     TEST_ASSERT(cache.bytes == 0 && cache.clock == 0);
-    for (key = 1; key <= SERVER_IMAGE_CACHE_ENTRIES + 1; key++)
+    uint32_t sequence;
+    input.encoded = (uint8_t *)&sequence;
+    input.encoded_len = sizeof(sequence);
+    for (sequence = 1; sequence <= SERVER_IMAGE_CACHE_ENTRIES + 1; sequence++)
         server_image_cache_put(&cache, &input, &src, 2, 4096);
-    TEST_ASSERT(cache.bytes == SERVER_IMAGE_CACHE_ENTRIES * (sizeof(data) + 1));
-    key = 1;
+    TEST_ASSERT(cache.bytes == SERVER_IMAGE_CACHE_ENTRIES * (sizeof(data) + sizeof(sequence)));
+    sequence = 1;
     TEST_ASSERT(!server_image_cache_get(&cache, &input, &out));
     server_image_cache_clear(&cache);
+    input.encoded = &key;
+    input.encoded_len = 1;
     src.token_count = UINT32_MAX;
     server_image_cache_put(&cache, &input, &src, UINT32_MAX, SIZE_MAX);
     TEST_ASSERT(cache.bytes == 0);
@@ -23332,6 +23470,7 @@ static void ds4_server_unit_tests_run(void) {
     test_live_prefix_rewind_target();
     test_client_socket_nonblocking_flag();
     test_client_disconnect_probe();
+    test_vision_prefill_keepalive();
     test_cancelled_progress_callback_is_inert();
     test_waiting_job_cancels_on_client_close();
     test_cancel_unlinks_queued_jobs();

@@ -89,7 +89,10 @@ because a retry works.
 
 The coordinator can be `ds4`, `ds4-agent`, `ds4-server`, or `ds4-bench`;
 workers run `ds4`. For models with vision support, pass the same `--vision FILE`
-to both for image input.
+to both for image input. Use the same build on both machines. Starting
+with protocol version 22, V4.1 sends only the positions and identities of
+images already in the live prefix. Both ranks verify that prefix before
+using it.
 For GLM MTP, enable `--mtp` on both. For DeepSeek DSpark, both need the
 matching support model and DSpark options. This includes V4.1.
 
