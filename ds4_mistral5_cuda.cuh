@@ -968,11 +968,18 @@ __global__ __launch_bounds__(128) void expert_mx_wmma(float *out, const float *x
                     f -= (float)part;
                 }
             }
+            // Columns 16 apart share the same packed MXFP4 bytes and scale.
+            // Have each lane load both nibbles for four adjacent columns.
+            const unsigned c = (tid % 4) * 4;
 #pragma unroll
-            for (unsigned r = tid / 8; r < 64; r += 16) {
-                const float4 b = value4<39>(base + r * stride, k + col, nullptr, nullptr);
+            for (unsigned r = tid / 4; r < 64; r += 32) {
 #pragma unroll
-                for (unsigned i = 0; i < 4; i++) w[r][col+i] = (__bf16)((const float *)&b)[i];
+                for (unsigned half = 0; half < 2; half++) {
+                    const unsigned off = c + 16 * half;
+                    const float4 b = value4<39>(base + r * stride, k + off, nullptr, nullptr);
+#pragma unroll
+                    for (unsigned i = 0; i < 4; i++) w[r][off+i] = (__bf16)((const float *)&b)[i];
+                }
             }
             __syncthreads();
 #pragma unroll
