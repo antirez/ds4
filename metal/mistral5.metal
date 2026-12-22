@@ -1206,7 +1206,50 @@ static inline float2 m5_mxfp4_dot2(device const char *row0, device const char *r
     return float2(simd_sum(a0), has_row1 ? simd_sum(a1) : 0.0f);
 }
 
-/* Grid: (ceil(ff_exp / 8), top_k, n_tokens); threadsPerThreadgroup = (32, 4, 1) */
+/* The nibble values of ds4_metal_mxfp4_values are exact in half. The smaller
+ * table lets the decode kernels below keep up with memory. */
+static constant half m5_mxfp4_values_h[16] = {
+     0.0h,  0.5h,  1.0h,  1.5h,  2.0h,  3.0h,  4.0h,  6.0h,
+    -0.0h, -0.5h, -1.0h, -1.5h, -2.0h, -3.0h, -4.0h, -6.0h,
+};
+
+static inline float4 m5_mxfp4_unpack(ushort4 q) {
+    return float4(half4(m5_mxfp4_values_h[q.x], m5_mxfp4_values_h[q.y],
+                        m5_mxfp4_values_h[q.z], m5_mxfp4_values_h[q.w]));
+}
+
+/* MXFP4 (type 39) dot products of four consecutive rows with one vector.
+ * Each 17-byte block encodes 32 weights: b[0] = E8M0 scale, b[1..16] = 16 nibble bytes
+ * (low nibbles -> elements 0..15, high nibbles -> elements 16..31).
+ * 4 lanes per block (8 blocks/iter/simdgroup); each lane loads 4 bytes = 8 weights per
+ * row and 2 aligned float4 activation vectors ONCE for the four rows.
+ * There is no per-row branch: it would keep the compiler from sharing the loop. */
+static inline float4 m5_mxfp4_dot4(device const char *w, uint64_t row_bytes,
+                                   device const float *x, uint in_dim, ushort tiisg) {
+    const uint nb = in_dim >> 5;
+    const uint it = (uint)(tiisg & 3u); /* 0..3: 4 bytes = 8 weights per block */
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (uint ib = (uint)(tiisg >> 2); ib < nb; ib += 8u) {
+        device const float *xb = x + (ib << 5) + (it << 2);
+        const float4 xlo = *(device const float4 *)(xb);
+        const float4 xhi = *(device const float4 *)(xb + 16u);
+        FOR_UNROLL (uint r = 0; r < 4u; r++) {
+            device const uchar *b = (device const uchar *)(w + r * row_bytes) + ib * 17u;
+            const float d = ds4_metal_e8m0_to_f32(b[0]);
+            const ushort4 q = ushort4(uchar4(*(device const packed_uchar4 *)(b + 1u + (it << 2))));
+            const float4 lo = m5_mxfp4_unpack(q & 0xfu);
+            const float4 hi = m5_mxfp4_unpack(q >> 4u);
+            const float s = xlo.x * lo.x + xlo.y * lo.y + xlo.z * lo.z + xlo.w * lo.w +
+                            xhi.x * hi.x + xhi.y * hi.y + xhi.z * hi.z + xhi.w * hi.w;
+            acc[r] = fma(d, s, acc[r]);
+        }
+    }
+    return float4(simd_sum(acc[0]), simd_sum(acc[1]), simd_sum(acc[2]), simd_sum(acc[3]));
+}
+
+/* Rows are a multiple of 4.
+ * Grid: (ceil(ff_exp / 16), top_k, n_tokens); threadsPerThreadgroup = (32, 4, 1) */
 kernel void kernel_m5_moe_up_sqrelu_mxfp4(
         constant ds4_metal_args_m5_moe_up & args,
         device const float   *latent,   /* [T][LD] */
@@ -1216,25 +1259,24 @@ kernel void kernel_m5_moe_up_sqrelu_mxfp4(
         uint3  tgpig [[threadgroup_position_in_grid]],
         ushort tiisg [[thread_index_in_simdgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]]) {
-    const uint row0 = (tgpig.x * 4u + (uint)sgitg) * 2u;
+    const uint row0 = (tgpig.x * 4u + (uint)sgitg) * 4u;
     const uint k = tgpig.y;
     const uint t = tgpig.z;
     if (row0 >= args.ff_exp || k >= args.top_k || t >= args.n_tokens) return;
-    const bool has1 = (row0 + 1u) < args.ff_exp;
 
     const int32_t ei = top_idx[(uint64_t)t * args.top_k + k];
     if (ei < 0) return;
-    const uint e = (uint)ei;
-    device const char  *wbase = w_up + (uint64_t)e * args.exp_bytes + (uint64_t)row0 * args.row_bytes;
-    device const float *xt    = latent + (uint64_t)t * args.latent_dim;
-    const float2 v = m5_mxfp4_dot2(wbase, wbase + args.row_bytes, has1, xt, args.latent_dim, tiisg);
-    if (tiisg == 0) {
-        const uint64_t out_off = ((uint64_t)t * args.top_k + k) * args.ff_exp + row0;
-        h_out[out_off] = m5_sqrelu_val(v.x, args.clamp_scale);
-        if (has1) h_out[out_off + 1u] = m5_sqrelu_val(v.y, args.clamp_scale);
+    device const char  *w  = w_up + (uint64_t)ei * args.exp_bytes + (uint64_t)row0 * args.row_bytes;
+    device const float *xt = latent + (uint64_t)t * args.latent_dim;
+    const float4 v = m5_mxfp4_dot4(w, args.row_bytes, xt, args.latent_dim, tiisg);
+    if (tiisg < 4) {
+        h_out[((uint64_t)t * args.top_k + k) * args.ff_exp + row0 + tiisg] =
+            m5_sqrelu_val(v[tiisg], args.clamp_scale);
     }
 }
 
+/* Rows are a multiple of 4.
+ * Grid: (latent_dim / 4, n_tokens, 1); threadsPerThreadgroup = (32, top_k, 1) */
 kernel void kernel_m5_moe_down_accum_mxfp4(
         constant ds4_metal_args_m5_moe_down & args,
         device const float   *h_in,    /* [T][K][FE] */
@@ -1245,31 +1287,28 @@ kernel void kernel_m5_moe_down_accum_mxfp4(
         uint2  tgpig [[threadgroup_position_in_grid]],
         ushort tiisg [[thread_index_in_simdgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]]) {
-    const uint row0 = tgpig.x * 2u, t = tgpig.y;
+    const uint row0 = tgpig.x * 4u, t = tgpig.y;
     if (row0 >= args.latent_dim || t >= args.n_tokens) return;
-    const bool has1 = row0 + 1u < args.latent_dim;
 
     /* Assign a SIMD group to each selected expert. Keep the final weighted
      * sum in router order, including for SSD slots and skipped TP experts. */
-    threadgroup float2 values[16];
-    const uint tk = t * args.top_k + sgitg;
-    const int ei = top_idx[tk];
-    float2 y = 0;
+    threadgroup float4 values[16];
+    const uint tk = t * args.top_k;
+    const int ei = top_idx[tk + sgitg];
+    float4 y = 0;
     if (ei >= 0) {
         device const char *w = w_dn + (uint64_t)ei * args.exp_bytes + (uint64_t)row0 * args.row_bytes;
-        device const float *h = h_in + (uint64_t)tk * args.ff_exp;
-        y = m5_mxfp4_dot2(w, w + args.row_bytes, has1, h, args.ff_exp, tiisg);
+        device const float *h = h_in + (uint64_t)(tk + sgitg) * args.ff_exp;
+        y = m5_mxfp4_dot4(w, args.row_bytes, h, args.ff_exp, tiisg);
     }
     if (tiisg == 0) values[sgitg] = y;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sgitg == 0 && tiisg == 0) {
-        float2 acc = 0;
+    if (sgitg == 0 && tiisg < 4) {
+        float acc = 0;
         for (uint k = 0; k < args.top_k; k++) {
-            if (top_idx[tk+k] >= 0) acc = fma(float2(top_w[tk+k]), values[k], acc);
+            if (top_idx[tk + k] >= 0) acc = fma(top_w[tk + k], values[k][tiisg], acc);
         }
-        const uint64_t out_off = (uint64_t)t * args.latent_dim + row0;
-        out[out_off] = acc.x;
-        if (has1) out[out_off + 1u] = acc.y;
+        out[(uint64_t)t * args.latent_dim + row0 + tiisg] = acc;
     }
 }
 
