@@ -67558,12 +67558,14 @@ int ds4_session_restore_rewind_point(ds4_session *s,
     else (void)ds4_gpu_synchronize();
     if (!ok) {
         g->valid = false;
+        s->checkpoint_valid = false;
         return 1;
     }
     if (p->logits && s->logits && g->logits &&
         !ds4_gpu_tensor_write(g->logits, 0, p->logits,
                               (uint64_t)DS4_N_VOCAB * sizeof(float))) {
         g->valid = false;
+        s->checkpoint_valid = false;
         return 1;
     }
     g->pos = p->pos;
@@ -67593,7 +67595,12 @@ int ds4_session_restore_rewind_point(ds4_session *s,
     if (p->logits && s->logits)
         memcpy(s->logits, p->logits, (size_t)DS4_N_VOCAB * sizeof(float));
     ds41_index_bf16_restore(g, p->pos);
-    return ds4_gpu_synchronize() == 0;
+    if (ds4_gpu_synchronize() != 0) {
+        g->valid = false;
+        s->checkpoint_valid = false;
+        return 1;
+    }
+    return 0;
 }
 #else
 struct ds4_rewind_point { int unused; };
