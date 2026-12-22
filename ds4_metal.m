@@ -11748,6 +11748,50 @@ int ds4_gpu_warm_command_queue(void) {
     return 1;
 }
 
+/* The first command that uses a large buffer waits until the driver has mapped
+ * all of it: about 2 s for a filled 25 GiB expert pool on an M4 Pro, and the
+ * mapping of a buffer that no command uses does not last. A residency set on
+ * the queue keeps it, and keeps the memory wired. Release the returned set
+ * before the tensors. NULL (older macOS, or an error) leaves the lazy mapping. */
+void *ds4_gpu_resident_set_create(ds4_gpu_tensor *const *tensors, uint32_t n) {
+    if (!g_queue || !n || getenv("DS4_METAL_NO_RESIDENCY")) return NULL;
+#if TARGET_OS_OSX
+    if (@available(macOS 15.0, *)) {
+        MTLResidencySetDescriptor *desc = [[MTLResidencySetDescriptor alloc] init];
+        desc.label = @"ds4_resident_tensors";
+        desc.initialCapacity = n;
+        NSError *error = nil;
+        id<MTLResidencySet> set = [g_device newResidencySetWithDescriptor:desc error:&error];
+        if (!set) return NULL;
+        for (uint32_t i = 0; i < n; i++) [set addAllocation:ds4_gpu_tensor_buffer(tensors[i])];
+        [set commit];
+        return (__bridge_retained void *)set;
+    }
+#endif
+    return NULL;
+}
+
+/* Turning it on maps the tensors before returning: use a helper thread. */
+void ds4_gpu_resident_set_enable(void *handle, bool on) {
+#if TARGET_OS_OSX
+    if (@available(macOS 15.0, *)) {
+        id<MTLResidencySet> set = (__bridge id<MTLResidencySet>)handle;
+        if (on) {
+            [g_queue addResidencySet:set];
+            [set requestResidency];
+        } else {
+            [g_queue removeResidencySet:set];
+            [set endResidency];
+        }
+    }
+#endif
+    (void)handle; (void)on;
+}
+
+void ds4_gpu_resident_set_free(void *handle) {
+    if (handle) CFRelease(handle);
+}
+
 /* Main-queue idle keepalive.  Measured on M5 Max (macOS 26): once the
  * engine's command queue has been idle for about 3 s, the next command
  * buffer on it starts 600-800 ms late (the driver drops and rebuilds the

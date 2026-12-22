@@ -1937,6 +1937,9 @@ static int ds4_expert_hotlist_sort_cmp(const void *a, const void *b) {
 
 #include "ds4_streaming_hotlist.inc"
 #include "ds4_streaming_hotlist_glm52.inc"
+#ifdef __APPLE__
+#include "ds4_streaming_hotlist_mistral5.inc"
+#endif
 
 static void ds4_json_write_string(FILE *fp, const char *s) {
     fputc('"', fp);
@@ -64999,6 +65002,9 @@ typedef struct {
     int32_t         ssd_lru_head;   /* MRU slot */
     int32_t         ssd_lru_tail;   /* LRU victim slot */
     uint32_t        ssd_free_next;  /* next never-used slot index */
+    uint32_t        ssd_free_end;   /* end of the never-used slots: the preload takes them from here */
+    struct m5_ssd_preload *ssd_preload;
+    struct m5_ssd_map *ssd_map;
     int32_t        *ssd_layer_slot; /* [n_blocks * n_experts] -> slot or -1 */
     int32_t        *ssd_top_idx_host;
     int32_t        *ssd_slots_host;
@@ -74692,8 +74698,17 @@ static bool m5_mixer_input(ds4_m5_gpu_graph *g, const ds4_model *m,
     return true;
 }
 
+#ifdef __APPLE__
+static void m5_ssd_preload_free(ds4_m5_gpu_graph *g);
+static void m5_ssd_map_free(ds4_m5_gpu_graph *g);
+#endif
+
 static void m5_graph_free(ds4_m5_gpu_graph *g) {
     if (!g) return;
+#ifdef __APPLE__
+    m5_ssd_preload_free(g); /* its readers write to the expert pools */
+    m5_ssd_map_free(g);
+#endif
     ds4_gpu_decode_graphs_invalidate();
     if (g->ssd_streaming && getenv("DS4_M5_PROFILE")) {
         fprintf(stderr, "ds4: m5 ssd profile: hits=%llu misses=%llu (hit_rate=%.1f%%) wait_ms=%.1f io_ms=%.1f "
@@ -74967,7 +74982,7 @@ static void m5_ssd_ahead_start(ds4_m5_gpu_graph *g, m5_ssd_ahead *a,
     const int32_t *map = g->ssd_layer_slot + (size_t)il * ne;
     bool seen[DS4_MAX_EXPERT] = {0};
 #ifdef __APPLE__
-    uint32_t unused = g->ssd_free_next;
+    uint32_t unused = g->ssd_free_next; /* the preload is held */
     int32_t tail = g->ssd_lru_tail;
     a->up = ds4_gpu_tensor_contents(g->ssd_up_pool);
     a->dn = ds4_gpu_tensor_contents(g->ssd_dn_pool);
@@ -74985,7 +75000,7 @@ static void m5_ssd_ahead_start(ds4_m5_gpu_graph *g, m5_ssd_ahead *a,
         seen[e] = true;
         int32_t slot = -1;
 #ifdef __APPLE__
-        if (unused < g->ssd_n_slots) {
+        if (unused < g->ssd_free_end) {
             slot = unused++;
         } else {
             /* Don't overwrite a current GPU input or a next-layer hit. */
@@ -75026,7 +75041,8 @@ static void m5_ssd_ahead_finish(ds4_m5_gpu_graph *g, m5_ssd_ahead *a, uint32_t n
         const uint32_t e = a->jobs[i].expert;
         const int32_t old = g->ssd_slot_key[s];
         if (old >= 0) g->ssd_layer_slot[(size_t)(old >> 16) * ne + (old & 0xffff)] = -1;
-        if ((uint32_t)s == g->ssd_free_next) {
+        /* Past the free range, the same index is a preloaded slot in the LRU. */
+        if ((uint32_t)s == g->ssd_free_next && g->ssd_free_next < g->ssd_free_end) {
             g->ssd_free_next++;
             m5_ssd_lru_insert_head(g, s);
         }
@@ -75246,6 +75262,229 @@ static bool m5_ssd_decode(ds4_m5_gpu_graph *g, const ds4_layer_weights *l,
     return ok;
 }
 
+#ifdef __APPLE__
+/* Fill the never-used slots with popular experts while the session is idle
+ * or decoding, so that a first short conversation does not start cold.
+ *
+ * Reader threads take slots from the end of the free range, which no GPU
+ * command and no lookup can reach. Only the inference thread publishes a
+ * finished slot, at the cold end of the LRU: a preloaded expert never
+ * evicts one that was actually used. `mu` covers the free range, the lookup
+ * table and this struct. Readers start nothing new while the inference
+ * thread reads a missing expert, or while a long batch runs its own
+ * read-ahead over the same free slots. */
+typedef struct m5_ssd_preload {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    pthread_t       threads[4];
+    uint32_t        n_threads;
+    ds4_m5_gpu_graph *g;
+    const uint16_t (*list)[2];     /* {layer, expert}, most popular first */
+    uint32_t        count, next;
+    uint32_t        reading;       /* reads in flight */
+    uint32_t        n_done, n_published;
+    bool            stop, held, demand;
+    uint8_t        *up, *dn;
+    uint64_t        up_base[DS4_MAX_LAYER], dn_base[DS4_MAX_LAYER];
+    struct { int32_t slot, key; } done[]; /* [count] */
+} m5_ssd_preload;
+
+static void *m5_ssd_preload_worker(void *arg) {
+    m5_ssd_preload *p = arg;
+    ds4_m5_gpu_graph *g = p->g;
+    const uint64_t u = g->ssd_up_exp_bytes, d = g->ssd_dn_exp_bytes;
+    pthread_mutex_lock(&p->mu);
+    while (!p->stop) {
+        if (p->held || p->demand) {
+            pthread_cond_wait(&p->cv, &p->mu);
+            continue;
+        }
+        while (p->next < p->count &&
+               g->ssd_layer_slot[(size_t)p->list[p->next][0] * DS4_N_EXPERT + p->list[p->next][1]] >= 0)
+            p->next++;
+        if (p->next == p->count || g->ssd_free_next >= g->ssd_free_end) break;
+        const uint32_t il = p->list[p->next][0], e = p->list[p->next][1];
+        p->next++;
+        const uint64_t slot = --g->ssd_free_end;
+        p->reading++;
+        pthread_mutex_unlock(&p->mu);
+        const bool ok = m5_ssd_pread_exact(g->ssd_fd, p->up + slot * u, u, p->up_base[il] + e * u) &&
+                        m5_ssd_pread_exact(g->ssd_fd, p->dn + slot * d, d, p->dn_base[il] + e * d);
+        pthread_mutex_lock(&p->mu);
+        p->done[p->n_done].slot = (int32_t)slot;
+        p->done[p->n_done++].key = ok ? (int32_t)((il << 16) | e) : -1;
+        if (--p->reading == 0) pthread_cond_broadcast(&p->cv);
+    }
+    pthread_mutex_unlock(&p->mu);
+    return NULL;
+}
+
+/* Call with `mu` held. A slot whose read failed, or whose expert was needed
+ * and read in the meantime, goes to the cold end empty and is reused first. */
+static void m5_ssd_preload_publish(m5_ssd_preload *p) {
+    ds4_m5_gpu_graph *g = p->g;
+    for (; p->n_published < p->n_done; p->n_published++) {
+        const int32_t slot = p->done[p->n_published].slot;
+        int32_t key = p->done[p->n_published].key;
+        if (key >= 0) {
+            int32_t *map = &g->ssd_layer_slot[(size_t)(key >> 16) * DS4_N_EXPERT + (key & 0xffff)];
+            if (*map >= 0) key = -1;
+            else *map = slot;
+        }
+        g->ssd_slot_key[slot] = key;
+        g->ssd_slot_lru[slot] = 0;
+        m5_ssd_lru_insert_head(g, slot);
+        m5_ssd_lru_demote(g, slot);
+    }
+}
+
+/* Publish what is ready. With `hold`, first stop and drain the readers, for
+ * a batch with its own read-ahead. The next batch lets them go on. */
+static void m5_ssd_preload_hold(ds4_m5_gpu_graph *g, bool hold) {
+    m5_ssd_preload *p = g->ssd_preload;
+    if (!p) return;
+    pthread_mutex_lock(&p->mu);
+    p->held = hold;
+    if (hold) while (p->reading) pthread_cond_wait(&p->cv, &p->mu);
+    else pthread_cond_broadcast(&p->cv);
+    m5_ssd_preload_publish(p);
+    pthread_mutex_unlock(&p->mu);
+}
+
+static void m5_ssd_preload_free(ds4_m5_gpu_graph *g) {
+    m5_ssd_preload *p = g->ssd_preload;
+    if (!p) return;
+    pthread_mutex_lock(&p->mu);
+    p->stop = true;
+    pthread_cond_broadcast(&p->cv);
+    pthread_mutex_unlock(&p->mu);
+    for (uint32_t i = 0; i < p->n_threads; i++) pthread_join(p->threads[i], NULL);
+    pthread_mutex_destroy(&p->mu);
+    pthread_cond_destroy(&p->cv);
+    free(p);
+    g->ssd_preload = NULL;
+}
+
+/* Map the pools for the GPU off the inference thread. Otherwise the first
+ * prompt waits for it, for longer the fuller the pools are. Mapped pools are
+ * wired memory: keep them between the turns of a conversation, but give them
+ * back once the session has been idle for a while. The next batch works
+ * either way and maps them again. DS4_M5_SSD_RESIDENT_S sets the idle time,
+ * 0 leaves everything to the driver. */
+typedef struct m5_ssd_map {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    pthread_t       thread;
+    void           *set;
+    double          last_use_ms, idle_ms;
+    bool            enabled, stop;
+} m5_ssd_map;
+
+static void *m5_ssd_map_worker(void *arg) {
+    m5_ssd_map *p = arg;
+    pthread_mutex_lock(&p->mu);
+    while (!p->stop) {
+        const double left = p->last_use_ms + p->idle_ms - m5_now_ms();
+        if (p->enabled != (left > 0)) {
+            const bool on = p->enabled = left > 0;
+            pthread_mutex_unlock(&p->mu);
+            ds4_gpu_resident_set_enable(p->set, on);
+            pthread_mutex_lock(&p->mu);
+        } else if (!p->enabled) {
+            pthread_cond_wait(&p->cv, &p->mu);
+        } else {
+            struct timespec ts = {.tv_sec = (time_t)(left / 1000.0) + 1};
+            pthread_cond_timedwait_relative_np(&p->cv, &p->mu, &ts);
+        }
+    }
+    pthread_mutex_unlock(&p->mu);
+    if (p->enabled) ds4_gpu_resident_set_enable(p->set, false);
+    return NULL;
+}
+
+static void m5_ssd_map_touch(ds4_m5_gpu_graph *g) {
+    m5_ssd_map *p = g->ssd_map;
+    if (!p) return;
+    pthread_mutex_lock(&p->mu);
+    p->last_use_ms = m5_now_ms();
+    if (!p->enabled) pthread_cond_signal(&p->cv);
+    pthread_mutex_unlock(&p->mu);
+}
+
+static void m5_ssd_map_start(ds4_m5_gpu_graph *g) {
+    const char *v = getenv("DS4_M5_SSD_RESIDENT_S");
+    const double idle_s = v && *v ? atof(v) : 300.0;
+    if (!(idle_s > 0)) return;
+    m5_ssd_map *p = calloc(1, sizeof(*p));
+    if (!p) return;
+    p->set = ds4_gpu_resident_set_create((ds4_gpu_tensor *const[]){g->ssd_up_pool, g->ssd_dn_pool}, 2);
+    p->idle_ms = idle_s * 1000.0;
+    p->last_use_ms = m5_now_ms();
+    pthread_mutex_init(&p->mu, NULL);
+    pthread_cond_init(&p->cv, NULL);
+    if (!p->set || pthread_create(&p->thread, NULL, m5_ssd_map_worker, p)) {
+        ds4_gpu_resident_set_free(p->set);
+        free(p);
+        return;
+    }
+    g->ssd_map = p;
+}
+
+static void m5_ssd_map_free(ds4_m5_gpu_graph *g) {
+    m5_ssd_map *p = g->ssd_map;
+    if (!p) return;
+    pthread_mutex_lock(&p->mu);
+    p->stop = true;
+    pthread_cond_signal(&p->cv);
+    pthread_mutex_unlock(&p->mu);
+    pthread_join(p->thread, NULL);
+    ds4_gpu_resident_set_free(p->set);
+    pthread_mutex_destroy(&p->mu);
+    pthread_cond_destroy(&p->cv);
+    free(p);
+    g->ssd_map = NULL;
+}
+
+/* The routes do not depend on the quantization, so one list serves every
+ * Nano GGUF. Other variants fill the cache on demand. A cache under two
+ * layers has no room to hold experts for later. */
+static void m5_ssd_preload_start(ds4_m5_gpu_graph *g, const ds4_weights *w, uint32_t limit) {
+    if (!g->ssd_streaming || !g->ssd_direct_ptr || g->tp_world > 1 ||
+        DS4_MODEL_VARIANT != DS4_VARIANT_MISTRAL5_NANO || g->ssd_n_slots < 2 * DS4_N_EXPERT) return;
+    uint32_t count = ds4_default_streaming_hotlist_mistral5_nano_count;
+    if (count > g->ssd_n_slots) count = g->ssd_n_slots;
+    if (limit && count > limit) count = limit;
+    m5_ssd_preload *p = calloc(1, sizeof(*p) + (size_t)count * sizeof(p->done[0]));
+    if (!p) return;
+    p->g = g;
+    p->list = ds4_default_streaming_hotlist_mistral5_nano;
+    p->count = count;
+    p->up = ds4_gpu_tensor_contents(g->ssd_up_pool);
+    p->dn = ds4_gpu_tensor_contents(g->ssd_dn_pool);
+    bool ok = p->up && p->dn;
+    for (uint32_t i = 0; i < count && ok; i++)
+        ok = p->list[i][0] < g_ds4_m5.n_blocks && ds4_m5_is_moe(p->list[i][0]) && p->list[i][1] < DS4_N_EXPERT;
+    if (!ok) {
+        free(p);
+        return;
+    }
+    for (uint32_t il = 0; il < g_ds4_m5.n_blocks; il++) {
+        if (!ds4_m5_is_moe(il)) continue;
+        p->up_base[il] = w->layer[il].ffn_up_exps->abs_offset;
+        p->dn_base[il] = w->layer[il].ffn_down_exps->abs_offset;
+    }
+    pthread_mutex_init(&p->mu, NULL);
+    pthread_cond_init(&p->cv, NULL);
+    g->ssd_preload = p;
+    for (uint32_t i = 0; i < sizeof(p->threads) / sizeof(p->threads[0]); i++) {
+        if (pthread_create(&p->threads[p->n_threads], NULL, m5_ssd_preload_worker, p) == 0)
+            p->n_threads++;
+    }
+    fprintf(stderr, "ds4: Mistral 5 SSD: loading up to %u popular experts in the background "
+                    "(--ssd-streaming-cold skips this)\n", count);
+}
+#endif
+
 /* Populate GPU LRU expert cache slots for layer `il` given `top_idx[T*K]`,
  * then upload the slot indices into `g->ssd_slots_gpu`.
  * `top_idx` must already be populated in `g->ssd_top_idx_host` before calling. */
@@ -75265,6 +75504,13 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
     const int32_t *top_idx = g->ssd_top_idx_host;
     int32_t *slots = g->ssd_slots_host;
 
+#ifdef __APPLE__
+    m5_ssd_preload *const pre = g->ssd_preload;
+    if (pre) {
+        pthread_mutex_lock(&pre->mu);
+        m5_ssd_preload_publish(pre);
+    }
+#endif
     /* Pin any already-cached experts needed by this chunk first so LRU eviction
      * cannot evict a peer expert in the same chunk. */
     const uint64_t pin_mark = ++g->ssd_clock;
@@ -75306,7 +75552,7 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
         }
         /* Pick free slot or oldest unpinned LRU tail in O(1) amortized */
         int32_t victim = -1;
-        if (g->ssd_free_next < g->ssd_n_slots) {
+        if (g->ssd_free_next < g->ssd_free_end) {
             victim = (int32_t)(g->ssd_free_next++);
             m5_ssd_lru_insert_head(g, victim);
         } else {
@@ -75338,6 +75584,12 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
     }
 
     if (ok && T >= 64) m5_ssd_retain_hot(g, layer_map, counts, NE);
+#ifdef __APPLE__
+    if (pre) {
+        pre->demand = n_miss != 0;
+        pthread_mutex_unlock(&pre->mu);
+    }
+#endif
     if (ok && n_miss && T == 1 && up_done && g->tp_world <= 1 && K <= DS4_MAX_EXPERT_USED) {
         ok = m5_ssd_decode(g, l, misses, n_miss);
         *up_done = ok;
@@ -75378,6 +75630,13 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
 #endif
     }
 
+#ifdef __APPLE__
+    if (pre && n_miss) {
+        pthread_mutex_lock(&pre->mu);
+        pre->demand = false;
+        pthread_cond_broadcast(&pre->cv);
+    }
+#endif
     /* A failed or partial read must never become a hit after a retry.
      * Dropping the lookup is enough. An orphaned slot is reclaimed by LRU. */
     if (!ok) {
@@ -75386,6 +75645,9 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
             g->ssd_slot_key[misses[i].victim] = -1;
         }
     }
+#ifdef __APPLE__
+    if (pre && n_miss) pthread_mutex_unlock(&pre->mu);
+#endif
     if (misses != miss_stack) free(misses);
 
     if (ok && !(up_done && *up_done)) {
@@ -75584,6 +75846,7 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
         g->ssd_lru_head     = -1;
         g->ssd_lru_tail     = -1;
         g->ssd_free_next    = 0;
+        g->ssd_free_end     = g->ssd_n_slots;
         const size_t n_ssd_layers = (size_t)g_ds4_m5.n_blocks + (DS4_N_NEXTN_PREDICT > 0 ? 1u : 0u);
         g->ssd_layer_slot   = xmalloc(n_ssd_layers * NE * sizeof(int32_t));
         g->ssd_top_idx_host = xmalloc((size_t)T * K * sizeof(int32_t));
@@ -75844,14 +76107,21 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
     /* Even a short prompt faults in many experts with an empty cache.
      * On a follow-up, avoid extra reads for a handful of tokens. A large
      * warm cache usually covers almost all routes in a small addition. */
+#ifdef __APPLE__
+    m5_ssd_map_touch(g);
+    m5_ssd_preload_hold(g, false);
+#endif
     uint32_t min_ahead = 64;
-    if (!g->ssd_free_next) min_ahead = 8;
+    if (!g->ssd_free_next && g->ssd_lru_head < 0) min_ahead = 8;
     else if (g->ssd_keep_per_layer >= 3 * NE / 4) min_ahead = 512;
     const uint32_t sample = T < 256 ? T : 256;
     m5_ssd_ahead *ahead = NULL;
     if (g->ssd_streaming && T >= min_ahead && g->tp_world <= 1 && g->ssd_n_slots >= 2 * NE &&
         NE <= DS4_MAX_EXPERT && E >= K && FE >= K)
         ahead = m5_ssd_ahead_new(g, sample * K);
+#ifdef __APPLE__
+    if (ahead) m5_ssd_preload_hold(g, true);
+#endif
     for (uint32_t il = 0; il < g_ds4_m5.n_blocks && ok; il++) {
         const ds4_layer_weights *l = &w->layer[il];
         uint32_t next = il + 1;
@@ -82118,6 +82388,11 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
             s->m5_graph.tp_out = e->tp.out_views;
             s->m5_graph.tp_in = e->tp.in_views;
         }
+#ifdef __APPLE__
+        if (s->m5_graph.ssd_streaming) m5_ssd_map_start(&s->m5_graph);
+        if (!e->ssd_streaming_cold)
+            m5_ssd_preload_start(&s->m5_graph, &e->weights, e->ssd_streaming_preload_experts);
+#endif
         s->prefill_cap = (int)s->m5_graph.cap_tokens;
         s->logits = xmalloc((size_t)DS4_N_VOCAB * sizeof(float));
         s->sample_probs = xmalloc((size_t)DS4_N_VOCAB * sizeof(float));

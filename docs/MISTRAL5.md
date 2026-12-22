@@ -409,6 +409,28 @@ down matrices. We add the results in the original router order.
 Launching each expert separately as soon as it arrived gave us about
 the same speed as these two groups.
 
+On Metal, Nano also starts loading popular experts as soon as the session
+is ready, instead of starting every conversation with an empty cache. The
+list comes from the routes of 48 chat prompts. We only write to free slots,
+a loaded expert never evicts one the model has used, and the reads stop
+while a prompt or a missing expert needs the SSD. We map the expert pool
+for the GPU at the same time, because the first command to touch it
+otherwise waits about two seconds. The pool stays mapped, and wired, until
+the session has been idle for five minutes (`DS4_M5_SSD_RESIDENT_S`).
+
+On an M4 Pro with 48 GB, Nano Q4_K-MXFP4 and four prompts that are not in
+the list, sent to `ds4-server` 10 seconds after it started:
+
+| | `--ssd-streaming-cold` | default |
+|---|---:|---:|
+| First token, s | 2.23 | 0.89 |
+| First 100 tokens, tokens/s | 25.2 | 32.2 |
+| 400 tokens, tokens/s | 31.2 | 33.6 |
+
+The replies were identical. `--ssd-streaming-preload-experts N` loads only
+the first N, and `--ssd-streaming-cold` none. Either way the pool is mapped
+early, which both columns include.
+
 ### How much did this help?
 
 We used Flash with calibrated IQ2_XXS up and Q2_K down (10,240 slots,
