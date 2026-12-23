@@ -55443,8 +55443,10 @@ int ds4_gpu_m5_dsa_select_tensor(
     qwen4_bind s[4] = {b[3], {0}, {0}, b[4]};
     if (!qwen4_bind_tensor(&s[1], g_m5_dsa_state, state_bytes, "m5 dsa state") ||
         !qwen4_bind_tensor(&s[2], g_m5_dsa_counts, count_bytes, "m5 dsa counts")) return 0;
-    const uint32_t groups = (width + 4095u) / 4096u < M5_DSA_SPLIT_GROUPS
-        ? (width + 4095u) / 4096u : M5_DSA_SPLIT_GROUPS;
+    uint32_t groups = (width + 4095u) / 4096u;
+    if (groups > M5_DSA_SPLIT_GROUPS) groups = M5_DSA_SPLIT_GROUPS;
+    /* At 16K keys, four groups per decode row leave M5 Max and Ultra mostly idle. */
+    if (n_tokens <= 2 && split_rows > 2 && groups < 64u) groups = 64u;
     const MTLSize grid = MTLSizeMake(groups, n_tokens, 1), tg = MTLSizeMake(256, 1, 1);
     struct { uint32_t n_tokens, pos0, idx_heads, idx_head_dim, top_k, shift; } pass = {
         n_tokens, pos0, idx_heads, idx_head_dim, top_k, 24
