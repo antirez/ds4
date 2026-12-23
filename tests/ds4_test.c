@@ -5066,9 +5066,8 @@ static void test_metal_router_simd_finalize_exact(void) {
     free(model_raw);
 }
 
-static void test_metal_m5_flash_gate(void) {
-    /* An incomplete final tile and a second stripe in three SIMD groups. */
-    enum { T = 131, E = 5632, NE = 512 };
+static void test_metal_m5_gate(int E, int T) {
+    enum { NE = 512 };
     const size_t bytes = (size_t)E * NE * sizeof(float);
     void *model = NULL;
     TEST_ASSERT(posix_memalign(&model, (size_t)getpagesize(), bytes) == 0);
@@ -5391,7 +5390,13 @@ static void test_metal_kernel_group(void) {
     test_metal_hc_rms_scale_project_f16_exact();
     test_metal_router_simd_finalize_exact();
     test_metal_router_weights_batch_exact();
-    test_metal_m5_flash_gate();
+    /* Check the dispatch boundaries and incomplete final tiles on both routers. */
+    test_metal_m5_gate(3072, 31);
+    test_metal_m5_gate(3072, 32);
+    test_metal_m5_gate(3072, 35);
+    test_metal_m5_gate(5632, 127);
+    test_metal_m5_gate(5632, 128);
+    test_metal_m5_gate(5632, 131);
 #endif
 }
 

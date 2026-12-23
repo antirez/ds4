@@ -879,6 +879,7 @@ static int g_metal4_queue_supported;
 static int g_metal4_neural_accelerators_hint;
 static int g_metal4_tensor_api_enabled;
 static int g_metal4_tensor_api_compile_supported;
+static bool g_m5_simd_tuning;
 static char g_metal_device_name[128];
 static int ds4_gpu_model_map_log_enabled(void);
 static int ds4_gpu_stream_expert_cache_note_expert_size(
@@ -9317,6 +9318,11 @@ int ds4_gpu_init(void) {
             return 0;
         }
 
+        // Mistral 5 uses 32-lane SIMD groups and SIMD-group matrices, available
+        // from Apple GPU family 7 on Macs independently of Metal 4 TensorOps.
+        g_m5_simd_tuning = [g_device supportsFamily:MTLGPUFamilyApple7] &&
+            g_get_rows_f32_pipeline.threadExecutionWidth == 32 &&
+            ds4_gpu_env_bool("DS4_METAL_DISABLE_MISTRAL5_TUNING") != 1;
         g_initialized = 1;
     }
 
@@ -12319,6 +12325,7 @@ void ds4_gpu_cleanup(void) {
         g_library = nil;
         g_queue = nil;
         g_device = nil;
+        g_m5_simd_tuning = false;
         g_initialized = 0;
     }
 }
@@ -55396,8 +55403,8 @@ int ds4_gpu_m5_dsa_select_tensor(
     // per tile changes. The Flash index and KV buffers also live on the GPU
     // when the routed experts are streamed.
     const bool flash = idx_heads == 8u && !ds4_gpu_tp_world_is_two();
-    const bool tiled = (flash || (idx_heads == 4u && !g_ssd_streaming_mode)) &&
-                       idx_head_dim == 128u && top_k == 2048u && ds4_gpu_device_name_contains("M1 Max");
+    const bool tiled = g_m5_simd_tuning && (flash || (idx_heads == 4u && !g_ssd_streaming_mode)) &&
+                       idx_head_dim == 128u && top_k == 2048u;
     const bool decode = tiled && n_tokens <= 2u && pos0 >= top_k;
     const uint32_t nq = flash ? 8u : 16u;
     if (decode) {
@@ -55473,8 +55480,8 @@ int ds4_gpu_m5_attn_nope_mqa_tensor(
                m5_dispatch(M5_K_ATTN_MERGE, &parts, sizeof(parts), merge, 2,
                            MTLSizeMake(n_heads * n_tokens, 1, 1), MTLSizeMake(256, 1, 1));
     }
-    if (head_dim == 256 && n_kv_heads == 1 && n_tokens >= 32 && dsa_top_k == 2048 &&
-        ((n_heads == 32 && !ds4_gpu_tp_world_is_two()) || (n_heads == 16 && !g_ssd_streaming_mode)) && ds4_gpu_device_name_contains("M1 Max"))
+    if (g_m5_simd_tuning && head_dim == 256 && n_kv_heads == 1 && n_tokens >= 32 && dsa_top_k == 2048 &&
+        ((n_heads == 32 && !ds4_gpu_tp_world_is_two()) || (n_heads == 16 && !g_ssd_streaming_mode)))
         return m5_dispatch(M5_K_ATTN_QUAD, &args, sizeof(args), b, 5,
                            MTLSizeMake(n_heads / 4, n_tokens, 1), MTLSizeMake(256, 1, 1));
     if (head_dim == 256 && n_kv_heads == 1 && n_heads % 2 == 0 && n_tokens >= 32)
@@ -55505,8 +55512,8 @@ int ds4_gpu_m5_moe_router_tensor(
                        MTLSizeMake(n_tokens, 1, 1), MTLSizeMake(32, 1, 1));
 }
 
-int ds4_gpu_m5_nano_m1_max(void) {
-    return !g_ssd_streaming_mode && ds4_gpu_device_name_contains("M1 Max");
+int ds4_gpu_m5_nano_tuning(void) {
+    return g_m5_simd_tuning && !g_ssd_streaming_mode;
 }
 
 static int m5_expert_mm(
@@ -55523,12 +55530,12 @@ static int m5_expert_mm(
     // expert. Split long route lists across the GPU, even if a single
     // expert receives every token. Empty groups return before loading weights.
     const bool split_down = !up && !pool && type == 10u && rows == 768u && cols == 4096u &&
-        tokens >= 256u && tokens <= 2048u && ds4_gpu_device_name_contains("M1 Max");
+        tokens >= 256u && tokens <= 2048u && g_m5_simd_tuning;
     // With an explicit larger prefill chunk, four tiles serialize
     // the busiest experts. Give the wider up projection fewer tiles
     // per expert, since it already has 128 independent row groups.
     const bool large = tokens > 2048u && pairs <= 65535u && top_k == 10u && ne == 512u &&
-        !pool && !g_ssd_streaming_mode && ds4_gpu_device_name_contains("M1 Max");
+        !pool && ds4_gpu_m5_nano_tuning();
     const bool large_up = large && up && type == 39u && rows == 4096u && cols == 768u;
     const bool large_down = large && !up && type == 10u && rows == 768u && cols == 4096u;
     const uint32_t tiles = large_up ? (tokens + 511u) / 512u :
@@ -55570,7 +55577,7 @@ static int m5_expert_mm(
     }
     if (tokens >= 8u && tokens < 64u && !pool && top_k == 10u && ne == 512u &&
         ((up && type == 39u && cols == 768u && rows == 4096u) ||
-         (!up && type == 10u && cols == 4096u && rows == 768u)) && ds4_gpu_m5_nano_m1_max()) {
+         (!up && type == 10u && cols == 4096u && rows == 768u)) && ds4_gpu_m5_nano_tuning()) {
         // A job holds at most two routes to the same expert. Reuse the
         // descriptors in the down projection, after the 512 expert counts.
         if (ds4_gpu_tensor_bytes(counts) < (ne + 1u + pairs) * sizeof(int32_t)) return 0;
@@ -55609,9 +55616,8 @@ int ds4_gpu_m5_nano_pair_tensor(
                         512, 512, 2048, 10, 4096, 768, false, 0, true);
 }
 
-int ds4_gpu_m5_flash_m1_max(void) {
-    return !g_batch_encoder_concurrent && !ds4_gpu_tp_world_is_two() &&
-           ds4_gpu_device_name_contains("M1 Max");
+int ds4_gpu_m5_flash_tuning(void) {
+    return g_m5_simd_tuning && !g_batch_encoder_concurrent && !ds4_gpu_tp_world_is_two();
 }
 
 // The transposed intermediate is private to this pair. Keep the final
@@ -55761,17 +55767,19 @@ int ds4_gpu_m5_dense_gemv_tensor(
     const bool flash_q8 = in_dim == 5632u || out_dim == 5632u;
     const uint32_t max_dim = flash_q8 ? 22528u : 12288u;
     const bool full_q8 = n_tokens == 2048u || (flash_q8 && (n_tokens == 4096u || n_tokens == 6144u));
-    if (weight_type == 8u && (!full_q8 || !in_dim || !out_dim || in_dim % 32u ||
+    // The shared Q8 path already uses TensorOps for aligned projections.
+    if (weight_type == 8u && (!full_q8 || !g_m5_simd_tuning || !in_dim || !out_dim || in_dim % 32u ||
         out_dim % 16u || in_dim > max_dim || out_dim > max_dim ||
         g_batch_encoder_concurrent || (g_ssd_streaming_mode && !flash_q8) || ds4_gpu_tp_world_is_two() ||
-        !ds4_gpu_device_name_contains("M1 Max") || ds4_gpu_env_bool("DS4_QWEN4_Q8_PREFILL_UNPACK") == 1 ||
+        (ds4_gpu_mpp_available() && in_dim % 64u == 0 && out_dim % 64u == 0) ||
+        ds4_gpu_env_bool("DS4_QWEN4_Q8_PREFILL_UNPACK") == 1 ||
         ds4_gpu_env_bool("DS4_METAL_Q8_PREFILL_PROFILE") == 1)) {
         return ds4_gpu_qwen4_matmul_q8_0_tensor(out, model_map, model_size, w_offset, in_dim, out_dim, x, n_tokens);
     }
     if (weight_type == 0u) {
-        const bool nano = in_dim == 3072u && ds4_gpu_device_name_contains("M1 Max");
-        const bool flash = in_dim == 5632u && n_tokens >= 128u && ds4_gpu_device_name_contains("M5 Ultra");
-        if ((!nano && !flash) || out_dim != 512u || n_tokens < 32u ||
+        const bool nano = in_dim == 3072u && n_tokens >= 32u;
+        const bool flash = in_dim == 5632u && n_tokens >= 128u;
+        if (!g_m5_simd_tuning || (!nano && !flash) || out_dim != 512u ||
             g_ssd_streaming_mode || ds4_gpu_tp_world_is_two())
             return ds4_gpu_matmul_f32_tensor(out, model_map, model_size, w_offset, in_dim, out_dim, x, n_tokens);
     }

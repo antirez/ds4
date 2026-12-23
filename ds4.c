@@ -75703,7 +75703,7 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
 #ifdef __APPLE__
         if (!tensor_parallel && E == 5632u && LD == 1536u && FE == 7168u && NE == 512u &&
             g->ssd_up_exp_bytes == LD * FE / 32u * 17u && g->ssd_dn_exp_bytes == g->ssd_up_exp_bytes &&
-            g->ssd_n_slots >= NE && ds4_gpu_m5_flash_m1_max())
+            g->ssd_n_slots >= NE && ds4_gpu_m5_flash_tuning())
             g->ssd_freq = xcalloc(n_ssd_layers * NE, sizeof(*g->ssd_freq));
 #endif
         g->ssd_top_idx_host = xmalloc((size_t)T * K * sizeof(int32_t));
@@ -76126,7 +76126,7 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
              * for a full block. Both preserve the original route order. */
             const bool nano = ((T >= 8u && T < 64u) || T == 2048u) && !g->ssd_streaming &&
                 up == DS4_TENSOR_MXFP4 && down == DS4_TENSOR_Q2_K && LD == 768 && FE == 4096 &&
-                K == 10 && NE == 512 && ds4_gpu_m5_nano_m1_max();
+                K == 10 && NE == 512 && ds4_gpu_m5_nano_tuning();
             const uint32_t min_group = nano && T < 64u ? 8u : 64u;
 #else
             const uint32_t min_group = 96;
@@ -76156,7 +76156,7 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                 } else if ((T == 2048u || T == 4096u || T == 6144u) &&
                            LD == 1536u && FE == 7168u && NE == 512u && K == 10u &&
                            up == DS4_TENSOR_MXFP4 && down == DS4_TENSOR_MXFP4 &&
-                           ds4_gpu_m5_flash_m1_max()) {
+                           ds4_gpu_m5_flash_tuning()) {
                     ok = ok && ds4_gpu_m5_flash_pair_tensor(part, g->moe_h, g->latent,
                             lists, counts, ids, g->ssd_up_pool, g->ssd_dn_pool, nw, T,
                             m->map, m->size, l->ffn_up_exps->abs_offset,

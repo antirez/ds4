@@ -637,7 +637,7 @@ kernel void kernel_m5_dsa_scores_mm(
     }
 }
 
-// M1 Max: 2x2 SIMD groups, each evaluating 32 query heads x 32 keys.
+// 2x2 SIMD groups, each evaluating 32 query heads x 32 keys.
 template<uint H>
 kernel void kernel_m5_dsa_scores_tiled(
         constant ds4_metal_args_m5_dsa_select &a,

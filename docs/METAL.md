@@ -22,6 +22,13 @@ The same build supports M3 and M5 Macs. Hardware-specific fast paths are
 selected automatically; no environment variable is needed to enable them.
 Leave other GPU and memory-heavy applications idle when comparing performance.
 
+Mistral 5 Nano and Flash select their tuned kernels on Apple Silicon by GPU
+capability. The exact kernels depend on batch size, quantization and whether
+experts are streamed. Aligned Q8 projections still use TensorOps when available.
+For an A/B test, set `DS4_METAL_DISABLE_MISTRAL5_TUNING=1` before starting
+the process to disable the device-specific kernels and Flash expert cache
+tuning. Keep the model, prompt and prefill chunk size the same in both runs.
+
 ## Choose a model
 
 | Memory | Starting point |
