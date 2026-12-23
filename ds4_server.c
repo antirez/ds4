@@ -8729,6 +8729,16 @@ static const char *responses_status_for_finish(const char *finish) {
     return "completed";
 }
 
+static void append_responses_status_details(buf *b, const char *status) {
+    if (!strcmp(status, "failed")) {
+        buf_puts(b, ",\"error\":{\"code\":\"server_error\","
+                    "\"message\":\"generation failed\"}");
+    } else if (!strcmp(status, "incomplete")) {
+        /* Responses clients use this exact reason to recognize truncation. */
+        buf_puts(b, ",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}");
+    }
+}
+
 static void append_responses_usage_json(buf *b, const request *r,
                                         int input_tokens, int output_tokens) {
     int cached_tokens = r ? r->cache_read_tokens : 0;
@@ -8750,26 +8760,17 @@ static bool responses_sse_completed(int fd, const request *r,
                                     const char *finish,
                                     int prompt_tokens, int completion_tokens,
                                     long created_at) {
-    /* Codex routes terminal behaviour off the event type, not response.status.
-     * Decide here so clients see response.failed / response.incomplete instead
-     * of a "completed" wrapper marked failed in a sub-field. */
-    const char *event_type = "response.completed";
-    if (finish && !strcmp(finish, "error")) event_type = "response.failed";
-    else if (finish && !strcmp(finish, "length")) event_type = "response.incomplete";
+    /* Clients may dispatch on the event type alone. Derive it from the
+     * response status so the two always agree. */
     const char *status = responses_status_for_finish(finish);
 
     buf b = {0};
     buf_printf(&b,
-        "{\"type\":\"%s\",\"response\":{\"id\":\"%s\","
+        "{\"type\":\"response.%s\",\"response\":{\"id\":\"%s\","
         "\"object\":\"response\",\"created_at\":%ld,\"status\":\"%s\",\"model\":",
-        event_type, st->response_id, created_at, status);
+        status, st->response_id, created_at, status);
     json_escape(&b, r->model);
-    if (!strcmp(event_type, "response.failed")) {
-        buf_puts(&b, ",\"error\":{\"code\":\"server_error\","
-                     "\"message\":\"generation failed\"}");
-    } else if (!strcmp(event_type, "response.incomplete")) {
-        buf_puts(&b, ",\"incomplete_details\":{\"reason\":\"max_tokens\"}");
-    }
+    append_responses_status_details(&b, status);
     const char *item_status = responses_item_status_for_finish(finish);
     buf_puts(&b, ",\"output\":[");
     bool wrote = false;
@@ -9041,12 +9042,7 @@ static bool responses_final_response(int fd, bool enable_cors,
         "\"model\":",
         response_id, now, status);
     json_escape(&b, r->model);
-    if (finish && !strcmp(finish, "error")) {
-        buf_puts(&b, ",\"error\":{\"code\":\"server_error\","
-                     "\"message\":\"generation failed\"}");
-    } else if (finish && !strcmp(finish, "length")) {
-        buf_puts(&b, ",\"incomplete_details\":{\"reason\":\"max_tokens\"}");
-    }
+    append_responses_status_details(&b, status);
     buf_puts(&b, ",\"output\":[");
     bool wrote = false;
     if (reasoning && reasoning[0] && r->reasoning_summary_emit) {
@@ -17863,61 +17859,66 @@ static void test_qwen_stream_split_reasoning_close(void) {
     }
 }
 
-static void test_responses_usage_reports_cache_details(void) {
+static void test_responses_final_status_and_usage(void) {
     request r;
     request_init(&r, REQ_CHAT, 128);
     r.api = API_RESPONSES;
     r.cache_read_tokens = 7;
     r.cache_write_tokens = 3;
 
-    int sv[2];
-    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
-    if (sv[0] < 0 || sv[1] < 0) {
-        request_free(&r);
-        return;
+    const struct {
+        const char *finish, *status, *event;
+    } cases[] = {
+        {"stop",   "completed",  "response.completed"},
+        {"length", "incomplete", "response.incomplete"},
+        {"error",  "failed",     "response.failed"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        for (int stream = 0; stream <= 1; stream++) {
+            int sv[2];
+            int rc = socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+            TEST_ASSERT(rc == 0);
+            if (rc != 0) continue;
+
+            r.stream = stream;
+            if (stream) {
+                responses_stream st;
+                responses_stream_init(&r, &st);
+                TEST_ASSERT(responses_sse_completed(sv[0], &r, &st, NULL, NULL,
+                                                    cases[i].finish, 10, 2, 1234));
+                responses_stream_free(&st);
+            } else {
+                TEST_ASSERT(responses_final_response(sv[0], false, &r, "resp_usage",
+                                                     NULL, NULL, NULL, cases[i].finish, 10, 2));
+            }
+            shutdown(sv[0], SHUT_WR);
+            char *out = read_socket_text(sv[1]);
+            char field[64];
+            if (stream) {
+                snprintf(field, sizeof(field), "\"type\":\"%s\"", cases[i].event);
+                TEST_ASSERT(strstr(out, field) != NULL);
+            }
+            snprintf(field, sizeof(field), "\"status\":\"%s\"", cases[i].status);
+            TEST_ASSERT(strstr(out, field) != NULL);
+            if (!strcmp(cases[i].finish, "length")) {
+                TEST_ASSERT(strstr(out, "\"incomplete_details\":{\"reason\":\"max_output_tokens\"}") != NULL);
+            } else {
+                TEST_ASSERT(strstr(out, "\"incomplete_details\"") == NULL);
+            }
+            TEST_ASSERT((strstr(out, "\"error\":{\"code\":\"server_error\"") != NULL) ==
+                        !strcmp(cases[i].finish, "error"));
+            TEST_ASSERT(strstr(out, "\"usage\":{\"input_tokens\":10") != NULL);
+            TEST_ASSERT(strstr(out, "\"input_tokens_details\":{") != NULL);
+            TEST_ASSERT(strstr(out, "\"cached_tokens\":7") != NULL);
+            TEST_ASSERT(strstr(out, "\"cache_write_tokens\":3") != NULL);
+            TEST_ASSERT(strstr(out, "\"output_tokens\":2") != NULL);
+            TEST_ASSERT(strstr(out, "\"total_tokens\":12") != NULL);
+
+            free(out);
+            close(sv[0]);
+            close(sv[1]);
+        }
     }
-
-    TEST_ASSERT(responses_final_response(sv[0], false, &r, "resp_usage", "OK", NULL, NULL,
-                                         "stop", 10, 2));
-    shutdown(sv[0], SHUT_WR);
-    char *out = read_socket_text(sv[1]);
-
-    TEST_ASSERT(strstr(out, "\"usage\":{\"input_tokens\":10") != NULL);
-    TEST_ASSERT(strstr(out, "\"input_tokens_details\":{") != NULL);
-    TEST_ASSERT(strstr(out, "\"cached_tokens\":7") != NULL);
-    TEST_ASSERT(strstr(out, "\"cache_write_tokens\":3") != NULL);
-    TEST_ASSERT(strstr(out, "\"output_tokens\":2") != NULL);
-    TEST_ASSERT(strstr(out, "\"total_tokens\":12") != NULL);
-
-    free(out);
-    close(sv[0]);
-    close(sv[1]);
-
-    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
-    if (sv[0] < 0 || sv[1] < 0) {
-        request_free(&r);
-        return;
-    }
-
-    responses_stream st;
-    responses_stream_init(&r, &st);
-    TEST_ASSERT(responses_sse_completed(sv[0], &r, &st, NULL, NULL,
-                                        "stop", 10, 2, 1234));
-    shutdown(sv[0], SHUT_WR);
-    out = read_socket_text(sv[1]);
-
-    TEST_ASSERT(strstr(out, "\"type\":\"response.completed\"") != NULL);
-    TEST_ASSERT(strstr(out, "\"usage\":{\"input_tokens\":10") != NULL);
-    TEST_ASSERT(strstr(out, "\"input_tokens_details\":{") != NULL);
-    TEST_ASSERT(strstr(out, "\"cached_tokens\":7") != NULL);
-    TEST_ASSERT(strstr(out, "\"cache_write_tokens\":3") != NULL);
-    TEST_ASSERT(strstr(out, "\"output_tokens\":2") != NULL);
-    TEST_ASSERT(strstr(out, "\"total_tokens\":12") != NULL);
-
-    free(out);
-    responses_stream_free(&st);
-    close(sv[0]);
-    close(sv[1]);
     request_free(&r);
 }
 
@@ -23405,7 +23406,7 @@ static void ds4_server_unit_tests_run(void) {
     test_openai_qwen_tool_stream_sends_answer_before_finish();
     test_qwen_stream_split_reasoning_close();
     test_openai_stream_usage_reports_cache_details();
-    test_responses_usage_reports_cache_details();
+    test_responses_final_status_and_usage();
     test_openai_chat_stream_splits_reasoning_without_tools();
     test_openai_tool_stream_sends_partial_arguments();
     test_openai_glm_tool_stream_suppresses_raw_tool_call();
