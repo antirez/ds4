@@ -305,6 +305,24 @@ static void test_bpe_adjacent_merges(void) {
     bpe_emit_piece(&v, piece, &ids);
     assert(ids.len == 9 && ids.v[8] == 1);
     for (int i = 0; i < 8; i++) assert(ids.v[i] == 5);
+
+    /* A new pair can outrank the remaining equal-rank merges on either side. */
+    table_free(&v.merge_rank);
+    table_init(&v.merge_rank, 4);
+    table_put(&v.merge_rank, (ds4_str){"b aa", 4}, 0);
+    table_put(&v.merge_rank, (ds4_str){"aa a", 4}, 1);
+    table_put(&v.merge_rank, (ds4_str){"a a", 3}, 2);
+    table_put(&v.token_to_id, (ds4_str){"aa", 2}, 6);
+    table_put(&v.token_to_id, (ds4_str){"aaa", 3}, 7);
+    table_put(&v.token_to_id, (ds4_str){"baa", 3}, 8);
+    v.tiktoken_bpe = false;
+    ids.len = 0;
+    char run[65];
+    memset(run, 'a', sizeof(run));
+    run[32] = 'b';
+    bpe_emit_piece(&v, (ds4_str){run, sizeof(run)}, &ids);
+    assert(ids.len == 22 && ids.v[10] == 6 && ids.v[11] == 8);
+    for (int i = 0; i < 10; i++) assert(ids.v[i] == 7 && ids.v[12 + i] == 7);
     token_vec_free(&ids);
     table_free(&v.token_to_id);
     table_free(&v.merge_rank);
@@ -321,7 +339,7 @@ static void test_text_observations(void) {
     table_init(&v->merge_rank, 0);
     for (int i = 0; i < 256; i++) {
         char *p = bytes[i];
-        utf8_put(&p, gpt2_byte_to_codepoint((uint8_t)i));
+        gpt2_put(&p, (uint8_t)i);
         v->token[i] = (ds4_str){bytes[i], (uint64_t)(p - bytes[i])};
         table_put(&v->token_to_id, v->token[i], i);
     }

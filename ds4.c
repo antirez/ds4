@@ -46467,39 +46467,18 @@ static bool cpu_load_directional_steering(ds4_engine *e) {
     return true;
 }
 
-static void utf8_put(char **p, uint32_t cp) {
-    if (cp <= 0x7f) {
-        *(*p)++ = (char)cp;
-    } else if (cp <= 0x7ff) {
-        *(*p)++ = (char)(0xc0 | (cp >> 6));
-        *(*p)++ = (char)(0x80 | (cp & 0x3f));
-    } else if (cp <= 0xffff) {
-        *(*p)++ = (char)(0xe0 | (cp >> 12));
-        *(*p)++ = (char)(0x80 | ((cp >> 6) & 0x3f));
-        *(*p)++ = (char)(0x80 | (cp & 0x3f));
-    } else {
-        *(*p)++ = (char)(0xf0 | (cp >> 18));
-        *(*p)++ = (char)(0x80 | ((cp >> 12) & 0x3f));
-        *(*p)++ = (char)(0x80 | ((cp >> 6) & 0x3f));
-        *(*p)++ = (char)(0x80 | (cp & 0x3f));
+static void gpt2_put(char **p, uint8_t b) {
+    if (b >= 33 && b <= 126) {
+        *(*p)++ = (char)b;
+        return;
     }
-}
-
-static uint32_t gpt2_byte_to_codepoint(uint8_t b) {
-    if (b <= 32) return 256u + b;
-    if ((b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174)) {
-        return b;
-    }
-
-    uint32_t n = 0;
-    for (uint32_t x = 0; x < 256; x++) {
-        if ((x >= 33 && x <= 126) || (x >= 161 && x <= 172) || (x >= 174)) {
-            continue;
-        }
-        if (x == b) return 256 + n;
-        n++;
-    }
-    return b;
+    /* GPT-2 assigns the excluded bytes consecutive codepoints starting at 256. */
+    uint32_t cp = b;
+    if (b <= 32) cp = 256u + b;
+    else if (b <= 160) cp = 256u + 33 + (b - 127);
+    else if (b == 173) cp = 256u + 33 + 34;
+    *(*p)++ = (char)(0xc0 | (cp >> 6));
+    *(*p)++ = (char)(0x80 | (cp & 0x3f));
 }
 
 static int utf8_len_from_first_byte(uint8_t c) {
@@ -46511,31 +46490,85 @@ static int utf8_len_from_first_byte(uint8_t c) {
 }
 
 /* Adjacent symbols remain contiguous in the encoded piece after every merge. */
-static int bpe_rank(const ds4_vocab *vocab, const ds4_str *a, const ds4_str *b) {
-    int rank = -1;
-    if (vocab->tiktoken_bpe) {
-        table_get(&vocab->token_to_id, a->ptr, a->len + b->len, &rank);
-        return rank >= vocab->tiktoken_bpe_min_id && rank < vocab->tiktoken_bpe_max_id ? rank : -1;
+static inline int bpe_rank(const ds4_vocab *vocab, const ds4_str *a, const ds4_str *b, char *pair) {
+    const str_i32_table *table = &vocab->token_to_id;
+    const char *key = a->ptr;
+    uint64_t len = a->len + b->len;
+    if (!vocab->tiktoken_bpe) {
+        memcpy(pair, a->ptr, a->len);
+        pair[a->len] = ' ';
+        memcpy(pair + a->len + 1, b->ptr, b->len);
+        key = pair;
+        len++;
+        table = &vocab->merge_rank;
     }
-
-    const uint64_t len = a->len + 1 + b->len;
-    char stack[512];
-    char *buf = len <= sizeof(stack) ? stack : xmalloc((size_t)len);
-    memcpy(buf, a->ptr, a->len);
-    buf[a->len] = ' ';
-    memcpy(buf + a->len + 1, b->ptr, b->len);
-    table_get(&vocab->merge_rank, buf, len, &rank);
-    if (buf != stack) free(buf);
+    int rank;
+    if (!table_get(table, key, len, &rank) || rank < 0) return INT32_MAX;
+    if (vocab->tiktoken_bpe &&
+        (rank < vocab->tiktoken_bpe_min_id || rank >= vocab->tiktoken_bpe_max_id)) return INT32_MAX;
     return rank;
+}
+
+static int bpe_child_min(const int *tree, size_t i) {
+    const int a = tree[2 * i], b = tree[2 * i + 1];
+    return a < b ? a : b;
+}
+
+static void bpe_set_rank(int *tree, size_t i, int rank) {
+    while (tree[i] != rank) {
+        tree[i] = rank;
+        if (i == 1) break;
+        i /= 2;
+        rank = bpe_child_min(tree, i);
+    }
+}
+
+/* Each leaf ranks the pair starting at its original position. Follow the
+ * leftmost minimum, then update only pairs touching the merged symbol. */
+static size_t bpe_merge_long(const ds4_vocab *vocab, ds4_str *sym, size_t n, char *pair) {
+    struct link { size_t prev, next; };
+    const size_t base = next_pow2(n);
+    struct link *links = xcalloc(n, sizeof(*links));
+    int *tree = xcalloc(2 * base, sizeof(*tree));
+    for (size_t i = 0; i < n; i++) {
+        links[i] = (struct link){ i ? i - 1 : 0, i + 1 };
+        tree[base + i] = i + 1 < n ? bpe_rank(vocab, &sym[i], &sym[i + 1], pair) : INT32_MAX;
+    }
+    for (size_t i = n; i < base; i++) tree[base + i] = INT32_MAX;
+    for (size_t i = base - 1; i; i--) tree[i] = bpe_child_min(tree, i);
+
+    while (tree[1] != INT32_MAX) {
+        size_t i = 1;
+        while (i < base) i = 2 * i + (tree[2 * i] != tree[i]);
+        i -= base;
+        const size_t j = links[i].next, next = links[j].next;
+        sym[i].len += sym[j].len;
+        links[i].next = next;
+        if (next < n) links[next].prev = i;
+        bpe_set_rank(tree, base + j, INT32_MAX);
+        bpe_set_rank(tree, base + i, next < n ? bpe_rank(vocab, &sym[i], &sym[next], pair) : INT32_MAX);
+        if (i) {
+            const size_t prev = links[i].prev;
+            bpe_set_rank(tree, base + prev, bpe_rank(vocab, &sym[prev], &sym[i], pair));
+        }
+    }
+    size_t count = 0;
+    for (size_t i = 0; i < n; i = links[i].next) sym[count++] = sym[i];
+    free(tree);
+    free(links);
+    return count;
 }
 
 /* Each input byte maps to one GPT-2 codepoint of at most two UTF-8 bytes. */
 static void bpe_emit_piece(const ds4_vocab *vocab, ds4_str raw_piece, token_vec *out) {
-    char bytes[64];
-    char *encoded = raw_piece.len <= sizeof(bytes) / 2 ? bytes : xcalloc(raw_piece.len, 2);
+    /* Explicit merge keys need a second copy of at most one piece plus a space. */
+    enum { LOCAL = 32 };
+    char bytes[4 * LOCAL + 1];
+    char *encoded = raw_piece.len <= LOCAL ? bytes :
+        xcalloc(raw_piece.len + 1, vocab->tiktoken_bpe ? 2 : 4);
     char *p = encoded;
     for (uint64_t i = 0; i < raw_piece.len; i++) {
-        utf8_put(&p, gpt2_byte_to_codepoint((uint8_t)raw_piece.ptr[i]));
+        gpt2_put(&p, (uint8_t)raw_piece.ptr[i]);
     }
     const uint64_t encoded_len = (uint64_t)(p - encoded);
     if (vocab->tiktoken_bpe) {
@@ -46548,29 +46581,35 @@ static void bpe_emit_piece(const ds4_vocab *vocab, ds4_str raw_piece, token_vec 
         }
     }
 
-    ds4_str local[32];
-    ds4_str *sym = raw_piece.len <= 32 ? local : xcalloc(raw_piece.len, sizeof(*sym));
+    ds4_str local[LOCAL];
+    ds4_str *sym = raw_piece.len <= LOCAL ? local : xcalloc(raw_piece.len, sizeof(*sym));
     size_t n_sym = 0;
     for (uint64_t off = 0; off < encoded_len;) {
-        const int n = utf8_len_from_first_byte((uint8_t)encoded[off]);
+        const int n = (uint8_t)encoded[off] < 128 ? 1 : 2;
         sym[n_sym++] = (ds4_str){ encoded + off, (uint64_t)n };
         off += (uint64_t)n;
     }
 
-    for (;;) {
-        size_t best = n_sym;
-        int best_rank = INT32_MAX;
-        for (size_t i = 0; i + 1 < n_sym; i++) {
-            int rank = bpe_rank(vocab, &sym[i], &sym[i + 1]);
-            if (rank >= 0 && rank < best_rank) {
-                best_rank = rank;
-                best = i;
+    if (sym != local) {
+        n_sym = bpe_merge_long(vocab, sym, n_sym, p);
+    } else {
+        /* The whole-piece lookup already ruled out the last tiktoken merge. */
+        const size_t stop = vocab->tiktoken_bpe ? 2 : 1;
+        while (n_sym > stop) {
+            size_t best = n_sym;
+            int best_rank = INT32_MAX;
+            for (size_t i = 0; i + 1 < n_sym; i++) {
+                int rank = bpe_rank(vocab, &sym[i], &sym[i + 1], p);
+                if (rank < best_rank) {
+                    best_rank = rank;
+                    best = i;
+                }
             }
+            if (best == n_sym) break;
+            sym[best].len += sym[best + 1].len;
+            memmove(sym + best + 1, sym + best + 2, (n_sym - best - 2) * sizeof(*sym));
+            n_sym--;
         }
-        if (best == n_sym) break;
-        sym[best].len += sym[best + 1].len;
-        memmove(sym + best + 1, sym + best + 2, (n_sym - best - 2) * sizeof(*sym));
-        n_sym--;
     }
 
     for (size_t i = 0; i < n_sym; i++) {
