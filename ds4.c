@@ -65038,6 +65038,8 @@ typedef struct {
     ds4_gpu_tensor *mtp_snap_gdp_k_hist[DS4_MAX_LAYER];
     ds4_gpu_tensor *mtp_snap_gdp_v_hist[DS4_MAX_LAYER];
     bool            mtp_state_swapped;
+    bool            mtp_pair_valid;
+    uint32_t        mtp_pair_first_pos;
     uint32_t        mtp_h_rows;
 } ds4_m5_gpu_graph;
 
@@ -68051,6 +68053,7 @@ static int mistral5_session_load_payload(ds4_session *s, FILE *fp, const uint32_
     }
     uint8_t *buf = gpu_ok ? xmalloc(DS4_SESSION_IO_CHUNK) : NULL;
     ds4_m5_gpu_graph *g = &s->m5_graph;
+    g->mtp_pair_valid = false;
 #endif
     mistral5_ref_state *st = &s->m5_state;
     const uint64_t qk_dim = (uint64_t)g_ds4_m5.gdp_qk_head * g_ds4_m5.gdp_qk_head_dim;
@@ -75403,6 +75406,7 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
 
 static void m5_graph_reset(ds4_m5_gpu_graph *g) {
     if (!g) return;
+    g->mtp_pair_valid = false;
     const uint64_t qk_dim = (uint64_t)g_ds4_m5.gdp_qk_head * g_ds4_m5.gdp_qk_head_dim;
     const uint64_t v_dim = (uint64_t)g_ds4_m5.gdp_v_head * g_ds4_m5.gdp_v_head_dim;
     const uint64_t nh = g_ds4_m5.gdp_num_householder;
@@ -75746,6 +75750,7 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
     if (!g || n_tokens == 0 || n_tokens > g->cap_tokens || g->pos + n_tokens > g->ctx_cap) return false;
     if (all_logits && n_tokens > g->logit_rows_cap) return false;
 
+    g->mtp_pair_valid = false;
     const char *calib = n_tokens > 2 ? getenv("DS4_M5_CALIBRATE_DIR") : NULL;
     const uint32_t T = n_tokens;
     const uint32_t pos0 = g->pos;
@@ -76124,9 +76129,7 @@ static bool m5_graph_forward_tokens(ds4_m5_gpu_graph *g, const ds4_model *m, con
     return m5_graph_forward_tokens_ex(g, m, w, tokens, n_tokens, all_logits, logits_out, NULL);
 }
 
-/* Verification saves each recurrent buffer after token zero. On rejection
- * make those buffers live and reuse the discarded ones for the next snapshot.
- * There is no reason to copy a whole model's recurrent state back on the GPU. */
+/* Rejection and one-token rewind both keep the first verifier row. */
 static void m5_swap_state(ds4_gpu_tensor **live, ds4_gpu_tensor **saved) {
     ds4_gpu_tensor *tmp = *live;
     *live = *saved;
@@ -76142,6 +76145,9 @@ static void m5_graph_snap_restore(ds4_m5_gpu_graph *g) {
         m5_swap_state(&g->gdp_v_hist[il], &g->mtp_snap_gdp_v_hist[il]);
     }
     g->mtp_state_swapped = !g->mtp_state_swapped;
+    g->pos--;
+    g->mtp_h_rows = 1u;
+    g->mtp_pair_valid = false;
 }
 
 static bool m5_graph_mtp_predict_ex(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
@@ -94582,6 +94588,13 @@ static int ds4_session_m5_spec_cycle(ds4_session *s, int first_token, float temp
          * When MTP has its own Attention KV cache, advance mtp_kv by 1 for the
          * accepted intermediate (draft, h_pos) pair so MTP stays causally synced. */
         s->m5_mtp_accepted++;
+#ifdef DS4_HAS_MISTRAL5_GPU
+        if (use_gpu) {
+            /* The predictor has its own cursor. Only the second update is speculative on rewind. */
+            s->m5_graph.mtp_pair_first_pos = s->m5_graph.mtp_pos;
+            s->m5_graph.mtp_pair_valid = true;
+        }
+#endif
         if (w->m5_mtp_attn_q) {
             if (use_cpu) {
                 mistral5_ref_mtp_predict(m, w, &s->m5_state, s->m5_state.last_h_prev, draft, NULL);
@@ -94617,8 +94630,6 @@ static int ds4_session_m5_spec_cycle(ds4_session *s, int first_token, float temp
     }
 #ifdef DS4_HAS_MISTRAL5_GPU
     else if (use_gpu) {
-        s->m5_graph.pos = pos + 1u;
-        s->m5_graph.mtp_h_rows = 1u;
         m5_graph_snap_restore(&s->m5_graph);
         if (gpu_greedy) {
             s->m5_argmax_tok = (int)verify_argmax[0];
@@ -95820,6 +95831,23 @@ bool ds4_session_rewind_speculative(ds4_session *s, int pos) {
     (void)s; (void)pos;
     return false;
 #else
+#ifdef DS4_HAS_MISTRAL5_GPU
+    if (s && s->m5_graph_ready) {
+        ds4_m5_gpu_graph *g = &s->m5_graph;
+        if (!s->checkpoint_valid || !g->mtp_pair_valid ||
+            g->pos != (uint32_t)s->checkpoint.len || pos != s->checkpoint.len - 1)
+            return false;
+        if (!ds4_gpu_tensor_read(g->logits, 0, s->logits, (uint64_t)DS4_N_VOCAB * sizeof(float))) {
+            s->checkpoint_valid = false;
+            return false;
+        }
+        m5_graph_snap_restore(g);
+        g->mtp_pos = g->mtp_pair_first_pos;
+        s->m5_argmax_valid = false;
+        s->checkpoint.len = pos;
+        return true;
+    }
+#endif
 #ifdef DS4_HAS_DEEPSEEK41_GPU
     if (s && ds4_session_is_ds41(s)) {
         ds41_gpu_graph *g = &s->ds41_graph;
