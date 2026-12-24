@@ -122,6 +122,13 @@ the live token prefix, then compatible rendered-text prefixes from disk, and
 prefills the new suffix. With multiple slots, each slot has its own live state;
 disk is the additional persistence layer, not the only way to retain sessions.
 
+For Mistral 5 on Metal, `--mistral5-live-checkpoints` lets edited OpenAI
+Chat and Completions prompts reuse the first or last full prefill chunk.
+The server keeps both points in memory while their token prefixes remain
+live. Flash uses about 64 MiB per point. The option is off by default.
+It requires one resident session without disk KV, SSD streaming, batching
+or distributed inference. Image requests cannot reuse these checkpoints.
+
 TP cache loading rebuilds the saved token prefix on both ranks. It is not an
 instantaneous restoration of both GPUs. Pipeline loading redistributes the
 saved layer state over its route.

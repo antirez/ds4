@@ -178,6 +178,69 @@ static void test_prompt_prefix_qwen_turn_close(void) {
     ds4_tokens_free(&tokens);
 }
 
+static void test_mistral5_live_checkpoints(void) {
+    if (test_model_backend() != DS4_BACKEND_METAL) return;
+    ds4_engine_options opt = {
+        .model_path = test_model_path(), .backend = DS4_BACKEND_METAL,
+        .prefill_chunk = 32, .glm_mtp = test_env_bool("DS4_TEST_GLM_MTP"),
+    };
+    ds4_engine *e = NULL;
+    TEST_ASSERT(ds4_engine_open(&e, &opt) == 0);
+    if (!e) return;
+    if (!ds4_engine_is_mistral5(e)) {
+        puts("mistral5-live-checkpoints: Mistral 5 model required, skipped");
+        ds4_engine_close(e);
+        return;
+    }
+    ds4_session *live = NULL, *cold = NULL;
+    char err[192] = {0};
+    ds4_tokens p = {0};
+    ds4_chat_begin(e, &p);
+    while (p.len < 100) ds4_tokenize_text(e, " red green blue", &p);
+    p.len = 100;
+    TEST_ASSERT(ds4_session_create(&live, e, 256) == 0);
+    TEST_ASSERT(ds4_session_create(&cold, e, 256) == 0);
+    if (!live || !cold) goto done;
+    TEST_ASSERT(ds4_session_enable_mistral5_checkpoints(live));
+    TEST_ASSERT(ds4_session_sync(live, &p, err, sizeof(err)) == 0);
+    TEST_ASSERT(ds4_session_mistral5_checkpoint(live, 31) == 0);
+    TEST_ASSERT(ds4_session_mistral5_checkpoint(live, 95) == 32);
+    TEST_ASSERT(ds4_session_mistral5_checkpoint(live, 96) == 96);
+
+    const int vocab = ds4_engine_vocab_size(e);
+    float *got = xmalloc((size_t)vocab * sizeof(float));
+    float *want = xmalloc((size_t)vocab * sizeof(float));
+    for (int pos = 96; pos >= 32; pos -= 64) {
+        ds4_session_rewind(live, pos);
+        TEST_ASSERT(ds4_session_checkpoint_valid(live) && ds4_session_pos(live) == pos);
+        TEST_ASSERT(ds4_session_mistral5_checkpoint(live, 100) == pos);
+        ds4_tokens prefix = p;
+        prefix.len = pos;
+        ds4_session_invalidate(cold);
+        TEST_ASSERT(ds4_session_sync(cold, &prefix, err, sizeof(err)) == 0);
+        TEST_ASSERT(ds4_session_mistral5_checkpoint(cold, pos) == 0);
+        TEST_ASSERT(ds4_session_copy_logits(live, got, vocab) == vocab);
+        TEST_ASSERT(ds4_session_copy_logits(cold, want, vocab) == vocab);
+        TEST_ASSERT(!memcmp(got, want, (size_t)vocab * sizeof(float)));
+        p.v[pos] = p.v[0];
+        TEST_ASSERT(ds4_session_sync(live, &p, err, sizeof(err)) == 0);
+        ds4_session_invalidate(cold);
+        TEST_ASSERT(ds4_session_sync(cold, &p, err, sizeof(err)) == 0);
+        TEST_ASSERT(ds4_session_copy_logits(live, got, vocab) == vocab);
+        TEST_ASSERT(ds4_session_copy_logits(cold, want, vocab) == vocab);
+        TEST_ASSERT(!memcmp(got, want, (size_t)vocab * sizeof(float)));
+    }
+    free(got);
+    free(want);
+    ds4_session_invalidate(live);
+    TEST_ASSERT(ds4_session_mistral5_checkpoint(live, 100) == 0);
+done:
+    ds4_tokens_free(&p);
+    ds4_session_free(live);
+    ds4_session_free(cold);
+    ds4_engine_close(e);
+}
+
 static void test_mistral5_pair_rewind(void) {
     if (!test_env_bool("DS4_TEST_GLM_MTP") || test_model_backend() == DS4_BACKEND_CPU) {
         puts("mistral5-pair-rewind: requires a GPU and DS4_TEST_GLM_MTP=1, skipped");
@@ -7402,6 +7465,7 @@ static const ds4_test_entry test_entries[] = {
     {"--session-snapshot", "session-snapshot", "session snapshot and recurrent-state round trip", test_session_snapshot_roundtrip},
     {"--session-rewind", "session-rewind", "Qwen3.8 rewind by snapshot restore and by replay", test_session_rewind_replay},
     {"--mistral5-pair-rewind", "mistral5-pair-rewind", "keep the first token of an accepted Mistral 5 GPU pair", test_mistral5_pair_rewind},
+    {"--mistral5-live-checkpoints", "mistral5-live-checkpoints", "compare edited Mistral 5 prompts with cold Metal prefill", test_mistral5_live_checkpoints},
     {"--prompt-prefix-qwen", "prompt-prefix-qwen", "Qwen prefix import closes each turn once", test_prompt_prefix_qwen_turn_close},
     {"--session-rewind-resample", "session-rewind-resample", "exact-sampling tool-boundary resample rewind restores the block-start state", test_session_rewind_resample_boundary},
     {"--long-context", "long-context", "long-context story fact-recall regression", test_long_story_fact_recall},
