@@ -24,6 +24,7 @@ from pathlib import Path
 
 MODEL_PROFILES = {
     "deepseek-v4-flash": (43, 4096),
+    "deepseek-v4.1-flash": (40, 5120),
     "glm-5.3-flash": (45, 4096),
     "qwen3.8-flash-next": (48, 2560),
 }
@@ -65,6 +66,7 @@ def run_capture(
     n_layer: int,
     n_embd: int,
     work: Path,
+    ssd_streaming: bool = False,
 ) -> list[list[float]]:
     """Run ds4 once and return the last prompt-row dump for every layer."""
     prompt_path = work / "prompt.txt"
@@ -72,6 +74,9 @@ def run_capture(
     dump_prefix = work / "dump"
 
     env = os.environ.copy()
+    # Fit the activations of the production ROCm kernels. Diagnostic
+    # captures otherwise select a different set of kernels on this backend.
+    env["DS4_ROCM_GRAPH_DUMP_NONINVASIVE"] = "1"
     env["DS4_METAL_GRAPH_DUMP_PREFIX"] = str(dump_prefix)
     env["DS4_METAL_GRAPH_DUMP_NAME"] = component
     env["DS4_METAL_GRAPH_DUMP_POS"] = "0"
@@ -85,6 +90,8 @@ def run_capture(
         "-n", "1",
         "--prefill-chunk", str(max(ctx, 1024)),
     ]
+    if ssd_streaming:
+        cmd.append("--ssd-streaming")
     if system:
         cmd += ["--system", system]
     cmd.append("--think" if think else "--nothink")
@@ -134,6 +141,8 @@ def main() -> None:
     ap.add_argument("--component", default="ffn_out",
                     choices=("ffn_out", "attn_out"),
                     help="runtime-editable activation stream at the profile's embedding width")
+    ap.add_argument("--ssd-streaming", action="store_true",
+                    help="stream experts from SSD during capture")
     ap.add_argument("--think", action="store_true",
                     help="capture after <think>; default captures direct answers")
     ap.add_argument("--pair-normalize", action="store_true",
@@ -142,6 +151,8 @@ def main() -> None:
                     help="do not remove the component parallel to the control mean")
     args = ap.parse_args()
 
+    if args.profile == "deepseek-v4.1-flash" and args.component != "ffn_out":
+        ap.error("DeepSeek V4.1 captures the post-FFN residual only")
     ds4 = Path(args.ds4).resolve()
     model_arg = Path(args.model)
     model = model_arg.resolve()
@@ -165,9 +176,9 @@ def main() -> None:
             gw.mkdir()
             bw.mkdir()
             good_rows = run_capture(ds4, model, good, args.system, args.think,
-                                    args.ctx, args.component, n_layer, n_embd, gw)
+                                    args.ctx, args.component, n_layer, n_embd, gw, args.ssd_streaming)
             bad_rows = run_capture(ds4, model, bad, args.system, args.think,
-                                   args.ctx, args.component, n_layer, n_embd, bw)
+                                   args.ctx, args.component, n_layer, n_embd, bw, args.ssd_streaming)
             add_rows(good_sum, good_rows, n_layer)
             add_rows(bad_sum, bad_rows, n_layer)
             if args.pair_normalize:

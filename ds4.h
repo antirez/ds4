@@ -63,6 +63,19 @@ typedef struct {
 typedef struct ds4_engine ds4_engine;
 typedef struct ds4_session ds4_session;
 
+typedef struct {
+    float temperature, top_p, min_p, presence_penalty;
+    int top_k;
+    bool temperature_set, top_p_set, min_p_set, presence_penalty_set, top_k_set;
+} ds4_sampling_options;
+
+void ds4_apply_qwen4_sampling_defaults(ds4_engine *e, ds4_think_mode mode,
+                                       ds4_sampling_options *options);
+/* Start a new assistant completion, then record only tokens actually emitted.
+ * Prompt tokens, cached history and rejected drafts do not count as output. */
+void ds4_session_begin_sampling(ds4_session *s, float presence_penalty);
+void ds4_session_note_output(ds4_session *s, int token);
+
 typedef void (*ds4_session_progress_fn)(void *ud, const char *event, int current, int total);
 typedef bool (*ds4_session_cancel_fn)(void *ud);
 
@@ -158,6 +171,7 @@ typedef struct {
     bool dspark_exact_sampling;
     bool dspark_confidence_threshold_set;
     bool cuda_tensor_parallel;
+    bool ngrams_in_ram;  /* Preload the original Qwen BF16 table into host memory. */
     bool ssd_streaming;
     bool ssd_streaming_cold;
     bool ssd_streaming_full_layers_set;
@@ -308,7 +322,11 @@ int ds4_engine_model_id(ds4_engine *e);
 bool ds4_engine_is_glm_dsa(ds4_engine *e);
 bool ds4_engine_is_glm53(ds4_engine *e);
 bool ds4_engine_is_qwen4(ds4_engine *e);
+bool ds4_engine_is_qwen4_35b(ds4_engine *e);
+bool ds4_engine_is_mistral5(ds4_engine *e);
+const char *ds4_engine_mistral5_model_id(ds4_engine *e);
 /* Qwen3.8 reasoning-effort system instruction for a think mode (NULL when none) */
+const char *ds4_mistral5_settings(ds4_think_mode mode);
 const char *ds4_qwen4_reasoning_effort_text(ds4_think_mode mode);
 const char *ds4_backend_name(ds4_backend backend);
 bool ds4_think_mode_enabled(ds4_think_mode mode);
@@ -493,6 +511,9 @@ int ds4_sample_logits(const float *logits, int n_vocab, float temperature,
                       int top_k, float top_p, float min_p, uint64_t *rng);
 int ds4_session_sample(ds4_session *s, float temperature, int top_k, float top_p, float min_p, uint64_t *rng);
 #ifdef DS4_TEST_HOOKS
+/* Teacher-force a V4.1 verification block, returning logits after each token. */
+int ds4_test_ds41_verify_tokens(ds4_session *s, const int *tokens, int count,
+                                float *logits, char *err, size_t errlen);
 int ds4_test_sample_logits(const float *logits, uint32_t n_vocab,
                            float temperature, int top_k,
                            float top_p, float min_p, uint64_t *rng,
@@ -532,6 +553,8 @@ int ds4_session_set_logits(ds4_session *s, const float *logits, int n);
  * used by the TP worker right after session create (no-op on CPU/GLM). */
 void ds4_session_gpu_warmup(ds4_session *s);
 int ds4_session_eval(ds4_session *s, int token, char *err, size_t errlen);
+bool ds4_session_can_eval_argmax(const ds4_session *s);
+int ds4_session_eval_argmax(ds4_session *s, int token, char *err, size_t errlen);
 
 typedef struct {
     ds4_session *session;
@@ -580,14 +603,28 @@ int ds4_session_eval_speculative(ds4_session *s, int first_token,
                                  char *err, size_t errlen);
 /* TP worker side of a mirrored speculative-verify block: run its half of the
  * batch verify for KV side effects, then obey the leader's commit frame
- * (keep, or roll back and replay). Only called from ds4_tp_worker_run. */
+ * (keep, or roll back and replay). flags are the VERIFY frame's
+ * DS4_TP_VERIFY_* bits. Only called from ds4_tp_worker_run. */
 int ds4_session_tp_spec_cycle(ds4_session *s, const int *drafts, int draft_n,
-                              char *err, size_t errlen);
+                              uint32_t flags, char *err, size_t errlen);
 int ds4_session_glm_tp_spec_cycle(ds4_session *s, int token, int limit,
                                  char *err, size_t errlen);
+/* TP worker side of a lockstep DSpark DRAFT/MAINTAIN frame (mode is a
+ * DS4_TP_DSPARK_* value).  Only called from ds4_tp_worker_run. */
+int ds4_session_tp_dspark_draft(ds4_session *s, int token, int pos,
+                                uint32_t mode, char *err, size_t errlen);
+/* Internal TP restore: no collectives and no logits exchange. Return 0 after
+ * restoring a recent verifier prefix, 1 if unavailable, -1 on copy failure.
+ * Logits are valid only at the block start; otherwise replay before sampling. */
+int ds4_session_restore_speculative_prefix(ds4_session *s, int pos);
 void ds4_session_invalidate(ds4_session *s);
-/* Keep the token prefix, restoring recurrent state where possible. Otherwise
- * the checkpoint becomes invalid: sync the retained prefix before eval.
+/* Try a recent speculative rewind, including valid next-token logits. False
+ * means the caller must use ordinary rewind/sync before continuing; a failed
+ * restore may have invalidated the checkpoint. */
+bool ds4_session_rewind_speculative(ds4_session *s, int pos);
+/* Keep the token prefix, restoring recurrent state where possible. This may
+ * copy GPU state and replay a bounded speculative suffix on both TP ranks.
+ * Otherwise the checkpoint becomes invalid: sync the retained prefix before eval.
  * Callers retaining images must use sync_multimodal for that rebuild. */
 void ds4_session_rewind(ds4_session *s, int pos);
 int ds4_session_pos(ds4_session *s);

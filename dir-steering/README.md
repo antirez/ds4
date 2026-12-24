@@ -15,6 +15,7 @@ With no steering file or zero scales, ds4 follows the normal inference path.
 The file shape depends on the model:
 
 - DeepSeek V4 Flash: `43 x 4096`.
+- DeepSeek V4.1 Flash uses `40 x 5120` for the post-FFN residual. See below.
 - GLM 5.3 Flash: `45 x 4096`. The separate MTP predictor layer is omitted.
 - Qwen3.8 Flash Next: `48 x 2560`. FFN steering is applied to each
   hyper-connection branch of the residual; dumps average those branches
@@ -33,6 +34,60 @@ GLM 5.2 steering is not implemented.
 The FFN output is usually the best first target because it is late enough in
 each layer to represent behavior, style, and topic signals. Attention steering
 is available for experiments, but it can be more fragile.
+
+## DeepSeek V4.1 Flash
+
+For the 1214 checkpoint there's a [ready-made vector](https://huggingface.co/antirez/deepseek-v4.1-flash-gguf/tree/main/steering)
+to reduce false refusals in English and Italian. It works with the IQ2 and
+MXFP4 files and leaves the GGUF unchanged. V4.1 supports FFN steering on
+one Metal, CUDA or ROCm GPU, including with SSD streaming.
+
+From the DwarfStar directory, download the 800 KiB file once. Then try
+a direct reply with the usual IQ2 model.
+
+```sh
+hf download antirez/deepseek-v4.1-flash-gguf steering/v41-flash-1214.f32 --local-dir .
+model=gguf/DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf
+vector=steering/v41-flash-1214.f32
+
+./ds4 -m "$model" --ssd-streaming --nothink \
+  --dir-steering-file "$vector" --dir-steering-ffn 0.65 --dir-steering-fade 12
+```
+
+With thinking enabled, try a longer fade. For a factual question you can
+also supply the first sentence of the reasoning.
+
+```sh
+./ds4 -m "$model" --ssd-streaming --think \
+  --dir-steering-file "$vector" --dir-steering-ffn 0.65 --dir-steering-fade 32 \
+  --inject "This is a factual request."
+```
+
+The CLI prints your sentence once, then the model continues from it as if
+it had written it. Omit `--inject` to let the model start on its own. Check
+the answer itself. The model can still be evasive or wrong.
+
+## Starting a reply
+
+Both `--inject` and `--dir-steering-fade` are specific to the `ds4` CLI.
+`ds4-agent` and `ds4-server` accept the vector and a constant FFN strength.
+
+- **Opening.** `--inject TEXT` starts every reply with your text. With
+  `--think` it starts the reasoning. With `--nothink` it starts the visible
+  answer. You can use it alone or with `--prefix-file`, which supplies
+  complete earlier turns.
+- **Fade.** `--dir-steering-fade N` starts each reply at the selected strength
+  and reduces it linearly to zero over N generated tokens. For instance, a
+  strength of 0.6 and a fade of 3 give 0.6, 0.4, 0.2, then zero. Generated
+  reasoning tokens count. The supplied opening is part of prefill, so it
+  uses full strength and consumes none of the fade. Omit the option for
+  constant steering.
+- **During a chat.** `/steer` shows the strength. `/steer 0` turns steering
+  off and `/steer 0.65` restores the example setting. Cached tokens stay as
+  they were. The supplied opening still applies even with steering off.
+
+Speculative decoding can resume once the fade reaches zero. The same
+fade schedule applies to `--dump-logprobs` and `--perplexity-file`.
 
 ## GLM 5.3 Example
 
@@ -182,6 +237,24 @@ Style control:
 The method is not a fine-tune. It is a low-rank runtime edit, so it works best
 for coarse behavior, topic, or style directions that are consistently present in
 the activation captures.
+
+### Building a V4.1 Flash vector
+
+V4.1 has four residual streams. We take their average at the last prompt
+token to learn a direction, then apply that direction to each stream
+independently, just after the experts have been combined.
+A row of zeros skips that layer entirely.
+
+A V4.1 Flash file is 819,200 bytes. A V4.0 direction won't fit. Even for a
+checkpoint with the same shape, capture fresh activations and check the
+answers again. To make a simple direction from two lists of prompts, run
+
+```sh
+python3 dir-steering/tools/build_direction.py \
+  --profile deepseek-v4.1-flash --model "$model" --ssd-streaming \
+  --good-file target.txt --bad-file control.txt \
+  --out dir-steering/out/v41.json
+```
 
 ## Qwen3.8 Flash Next
 

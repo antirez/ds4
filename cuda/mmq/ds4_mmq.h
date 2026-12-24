@@ -277,6 +277,21 @@ int ds4_mmq_mxfp4_moe(
     int             n_expert_used,
     cudaStream_t    stream);
 
+// As above, with a known upper bound on the rows assigned to one expert.
+// Only the launch grid is shortened. The activation and output layouts stay the same.
+int ds4_mmq_mxfp4_moe_bounded(
+    const void    * W,
+    const float   * X_f32,
+    const int32_t * ids,
+    float         * out_f32,
+    int             M,
+    int             K,
+    int             n_tokens,
+    int             n_experts,
+    int             n_expert_used,
+    int             rows_per_expert,
+    cudaStream_t    stream);
+
 // Paired MoE entries. Compute gate AND up over the same activation in a
 // single call so the Q8_1 quantize of X (and the mm_ids_helper bookkeeping)
 // happens once instead of twice. Both weights must be the same quant type
@@ -708,6 +723,23 @@ int ds4_mmq_mxfp4_moe_down_sum6_vec(
     int             n_expert_used,
     cudaStream_t    stream);
 
+/* Generalized routed-expert down + weighted sum across n_expert_used slots
+ * (weights may be NULL for unweighted sum). Supports arbitrary n_expert_used
+ * with specialized fast paths for top_k=4, 6, 8 and high-occupancy small tiles
+ * for narrow latent dims (e.g. Mistral 5 Nano LD=512 / Flash LD=1024). */
+int ds4_mmq_mxfp4_moe_down_sum_vec(
+    const void    * W,
+    const float   * X_f32,
+    const int32_t * ids,
+    const float   * weights,
+    float         * out_f32,
+    int             M,
+    int             K,
+    int             n_tokens,
+    int             n_experts,
+    int             n_expert_used,
+    cudaStream_t    stream);
+
 // Fused gate+up+SwiGLU vector entries for routed MoE with top_k=6. These use
 // canonical Q8_1 activation quantization and compute weighted mid directly:
 //
@@ -858,6 +890,17 @@ int ds4_mmq_q4_K_moe_pair_raw_vec(
     int             n_experts,
     int             n_expert_used,
     cudaStream_t    stream);
+
+// Project a common input into several Q8_0 matrices. The temporary
+// Q8_1 activation is prepared once and stays live through the last product.
+typedef struct {
+    const void *w;
+    float *out;
+    int rows;
+} ds4_mmq_projection;
+
+int ds4_mmq_q8_0_project(const ds4_mmq_projection *proj, int count,
+                         const float *x, int n, int k, cudaStream_t stream);
 
 // Dense vector matmul entry (Step 6). Same shape semantics as
 // ds4_mmq_q8_0_dense but routed through mmvq for batch counts that

@@ -1,5 +1,6 @@
 #include "ds4_mmq.h"
 
+#include <cuda.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -71,21 +72,27 @@ bool close_enough(const std::vector<float> &got,
                   const std::vector<float> &expected,
                   float abs_tol,
                   float rel_tol,
-                  const char *label) {
+                  const char *label,
+                  double rms_tol = 0.0) {
     float worst = 0.0f;
     size_t worst_i = 0;
     int failures = 0;
+    double error2 = 0, reference2 = 0;
     for (size_t i = 0; i < got.size(); i++) {
         const float diff = std::fabs(got[i] - expected[i]);
         const float limit = abs_tol + rel_tol * std::fabs(expected[i]);
+        error2 += (double)diff * diff;
+        reference2 += (double)expected[i] * expected[i];
         if (diff > worst) {
             worst = diff;
             worst_i = i;
         }
         if (!std::isfinite(got[i]) || diff > limit) failures++;
     }
-    std::fprintf(stderr, "%s: max_abs=%g at=%zu failures=%d/%zu: %s\n",
-                 label, worst, worst_i, failures, got.size(),
+    const double relative_rms = std::sqrt(error2 / std::max(reference2, 1e-30));
+    if (rms_tol > 0 && (!std::isfinite(relative_rms) || relative_rms > rms_tol)) failures++;
+    std::fprintf(stderr, "%s: max_abs=%g at=%zu relative_rms=%g failures=%d/%zu: %s\n",
+                 label, worst, worst_i, relative_rms, failures, got.size(),
                  failures == 0 ? "PASS" : "FAIL");
     if (failures != 0) {
         const size_t shown = std::min<size_t>(got.size(), 8);
@@ -97,23 +104,14 @@ bool close_enough(const std::vector<float> &got,
     return failures == 0;
 }
 
-bool test_dense_and_moe() {
-    constexpr int M = 64;
-    constexpr int N = 4;
-    constexpr int K = 512;
-    constexpr int n_tokens = 4;
+bool test_dense_and_moe(int M, int N, int K) {
+    const int n_tokens = N;
     constexpr int n_experts = 8;
     constexpr int n_used = 6;
     std::mt19937 rng(0x4d584650u);
     std::uniform_real_distribution<float> activation(-1.0f, 1.0f);
-    cudaDeviceProp device = {};
-    if (!cuda_ok(cudaGetDeviceProperties(&device, 0),
-                 "read CUDA device properties")) {
-        return false;
-    }
-    const bool native_fp4 = device.major >= 12;
-    const float mmq_abs_tol = native_fp4 ? 8.0f : 1.0f;
-    const float mmq_rel_tol = native_fp4 ? 0.08f : 0.02f;
+    const float mmq_abs_tol = 1.0f, mmq_rel_tol = 0.02f;
+    std::fprintf(stderr, "MXFP4 shape M=%d N=%d K=%d\n", M, N, K);
 
     std::vector<block_mxfp4_test> dense_blocks((size_t)M * K / QK);
     fill_blocks(dense_blocks, rng);
@@ -160,19 +158,11 @@ bool test_dense_and_moe() {
     cudaMemcpyAsync(dense_got.data(), d_out,
                     dense_got.size() * sizeof(float),
                     cudaMemcpyDeviceToHost, stream);
-    cudaStreamSynchronize(stream);
+    if (!cuda_ok(cudaStreamSynchronize(stream), "dense MMQ")) return false;
     const bool dense_ok = rc == 0 &&
         close_enough(dense_got, dense_ref, mmq_abs_tol, mmq_rel_tol,
-                     "MXFP4 dense MMQ");
+                     "MXFP4 dense MMQ", 0.01);
     bool ok = dense_ok;
-    if (native_fp4) {
-        const int guard_rc = ds4_mmq_mxfp4_dense(
-            d_weights, d_x, d_out, M, N, K / 2, stream);
-        const bool guard_ok = guard_rc != 0;
-        std::fprintf(stderr, "MXFP4 Blackwell K-tile guard: %s\n",
-                     guard_ok ? "PASS" : "FAIL");
-        ok = ok && guard_ok;
-    }
     cudaFree(d_weights);
     cudaFree(d_x);
     cudaFree(d_out);
@@ -195,7 +185,7 @@ bool test_dense_and_moe() {
     std::vector<int32_t> ids((size_t)n_tokens * n_used);
     for (int token = 0; token < n_tokens; token++) {
         for (int slot = 0; slot < n_used; slot++) {
-            ids[(size_t)token * n_used + slot] = (token + slot) % n_experts;
+            ids[(size_t)token * n_used + slot] = (token + slot + 2) % n_experts;
         }
     }
     std::vector<float> moe_ref((size_t)n_tokens * n_used * M, 0.0f);
@@ -230,10 +220,10 @@ bool test_dense_and_moe() {
     std::vector<float> moe_got(moe_ref.size());
     cudaMemcpyAsync(moe_got.data(), d_out, moe_got.size() * sizeof(float),
                     cudaMemcpyDeviceToHost, stream);
-    cudaStreamSynchronize(stream);
+    if (!cuda_ok(cudaStreamSynchronize(stream), "routed MMQ")) return false;
     const bool moe_mmq_ok = rc == 0 &&
         close_enough(moe_got, moe_ref, mmq_abs_tol, mmq_rel_tol,
-                     "MXFP4 routed MMQ");
+                     "MXFP4 routed MMQ", 0.01);
     ok = ok && moe_mmq_ok;
 
     rc = ds4_mmq_mxfp4_moe_vec(d_weights, d_x, d_ids, d_out,
@@ -242,7 +232,7 @@ bool test_dense_and_moe() {
     cudaMemcpyAsync(moe_vec_got.data(), d_out,
                     moe_vec_got.size() * sizeof(float),
                     cudaMemcpyDeviceToHost, stream);
-    cudaStreamSynchronize(stream);
+    if (!cuda_ok(cudaStreamSynchronize(stream), "routed MMVQ")) return false;
     const bool moe_vec_ok = rc == 0 &&
         close_enough(moe_vec_got, moe_ref, 1.0f, 0.02f,
                      "MXFP4 routed MMVQ");
@@ -252,6 +242,50 @@ bool test_dense_and_moe() {
     cudaFree(d_ids);
     cudaFree(d_out);
     cudaStreamDestroy(stream);
+    return ok;
+}
+
+// Empty experts, a busy expert spanning many tiles, and partial tiles.
+// Exercise both widths used by the bounded Mistral product and the
+// flattened down projection, where each input row has just one route.
+bool test_bounded_routes(int tokens, int used) {
+    constexpr int M = 128, K = 256, NE = 39;
+    const int pairs = tokens * used;
+    std::mt19937 rng(42);
+    std::vector<block_mxfp4_test> blocks(NE * M * K / QK);
+    fill_blocks(blocks, rng);
+    std::vector<float> x(tokens * K), ref(pairs * M), got(pairs * M);
+    std::vector<int> ids(pairs);
+    for (float &v : x) v = std::uniform_real_distribution<float>(-1, 1)(rng);
+    for (int t = 0; t < tokens; t++) {
+        for (int j = 0; j < used; j++) {
+            ids[t * used + j] = j == 0 && t % 3 ? NE - 1 : (t * 13 + j) % (NE - 3);
+        }
+    }
+    block_mxfp4_test *w = nullptr;
+    float *in = nullptr, *out = nullptr;
+    int *sel = nullptr;
+    bool ok = cuda_ok(cudaMalloc(&w, blocks.size() * sizeof(*w)), "bounded weights") &&
+              cuda_ok(cudaMalloc(&in, x.size() * sizeof(float)), "bounded inputs") &&
+              cuda_ok(cudaMalloc(&out, got.size() * sizeof(float)), "bounded outputs") &&
+              cuda_ok(cudaMalloc(&sel, ids.size() * sizeof(int)), "bounded routes") &&
+              cuda_ok(cudaMemcpy(w, blocks.data(), blocks.size() * sizeof(*w), cudaMemcpyHostToDevice), "copy weights") &&
+              cuda_ok(cudaMemcpy(in, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice), "copy inputs") &&
+              cuda_ok(cudaMemcpy(sel, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice), "copy routes");
+    if (ok) {
+        const size_t bytes = got.size() * sizeof(float);
+        ok = ds4_mmq_mxfp4_moe(w, in, sel, out, M, K, tokens, NE, used, nullptr) == 0 &&
+             cuda_ok(cudaMemcpy(ref.data(), out, bytes, cudaMemcpyDeviceToHost), "reference result") &&
+             cuda_ok(cudaMemset(out, 0xff, bytes), "clear result") &&
+             ds4_mmq_mxfp4_moe_bounded(w, in, sel, out, M, K, tokens, NE, used, tokens, nullptr) == 0 &&
+             cuda_ok(cudaMemcpy(got.data(), out, bytes, cudaMemcpyDeviceToHost), "bounded result") &&
+             got == ref;
+    }
+    cudaFree(w);
+    cudaFree(in);
+    cudaFree(out);
+    cudaFree(sel);
+    std::fprintf(stderr, "MXFP4 bounded routes %d x %d: %s\n", tokens, used, ok ? "PASS" : "FAIL");
     return ok;
 }
 
@@ -325,7 +359,7 @@ bool test_fused_decode() {
                     up_out.size() * sizeof(float), cudaMemcpyDeviceToHost, stream);
     cudaMemcpyAsync(mid.data(), d_mid,
                     mid.size() * sizeof(float), cudaMemcpyDeviceToHost, stream);
-    cudaStreamSynchronize(stream);
+    if (!cuda_ok(cudaStreamSynchronize(stream), "fused gate/up")) return false;
     std::vector<float> mid_ref(mid.size());
     for (int slot = 0; slot < n_used; slot++) {
         for (int row = 0; row < mid_dim; row++) {
@@ -350,7 +384,7 @@ bool test_fused_decode() {
                     cudaMemcpyDeviceToHost, stream);
     cudaMemcpyAsync(out.data(), d_out, out.size() * sizeof(float),
                     cudaMemcpyDeviceToHost, stream);
-    cudaStreamSynchronize(stream);
+    if (!cuda_ok(cudaStreamSynchronize(stream), "fused down")) return false;
     std::vector<float> out_ref(out_dim, 0.0f);
     for (int slot = 0; slot < n_used; slot++) {
         for (int row = 0; row < out_dim; row++) {
@@ -376,6 +410,74 @@ bool test_fused_decode() {
     return ok;
 }
 
+// Reserve the address range of a large SSD cache, but back only the
+// selected expert with memory. Flash uses 344,064 MXFP4 blocks per matrix.
+// The two slots catch both signed and unsigned 32-bit block addressing.
+bool test_large_cache(int slot) {
+    int vmm = 0;
+    if (cuDeviceGetAttribute(&vmm, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, 0) != CUDA_SUCCESS || !vmm) {
+        std::fprintf(stderr, "MXFP4 large cache skipped (no CUDA VMM)\n");
+        return true;
+    }
+    constexpr int M = 7168, K = 1536, T = 16;
+    constexpr size_t bytes = (size_t)M * K / QK * sizeof(block_mxfp4_test);
+    CUmemAllocationProp prop{};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location = {CU_MEM_LOCATION_TYPE_DEVICE, 0};
+    CUmemAccessDesc access{prop.location, CU_MEM_ACCESS_FLAGS_PROT_READWRITE};
+    CUmemGenericAllocationHandle handle;
+    CUdeviceptr base;
+    size_t gran;
+    if (cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS) return false;
+    const size_t start = (size_t)slot * bytes;
+    const size_t page = start / gran * gran;
+    const size_t span = (start + bytes + gran - 1) / gran * gran;
+    if (cuMemAddressReserve(&base, span, 0, 0, 0) != CUDA_SUCCESS ||
+        cuMemCreate(&handle, span - page, &prop, 0) != CUDA_SUCCESS ||
+        cuMemMap(base + page, span - page, 0, handle, 0) != CUDA_SUCCESS ||
+        cuMemSetAccess(base + page, span - page, &access, 1) != CUDA_SUCCESS) return false;
+
+    // Unit weights and inputs make every output K, modulo the Q8_1 scale.
+    std::vector<block_mxfp4_test> w(M * K / QK);
+    for (auto &b : w) {
+        b.e = 127;
+        std::memset(b.qs, 0x22, sizeof(b.qs));
+    }
+    std::vector<float> x(T * K, 1), out(T * M);
+    std::vector<int32_t> ids(T, slot);
+    float *dx, *dy;
+    int32_t *di;
+    if (!cuda_ok(cudaMalloc(&dx, T*K*sizeof(float)), "cache input") ||
+        !cuda_ok(cudaMalloc(&dy, T*M*sizeof(float)), "cache output") ||
+        !cuda_ok(cudaMalloc(&di, T*sizeof(int32_t)), "cache ids") ||
+        !cuda_ok(cudaMemcpy((void *)(base + start), w.data(), bytes, cudaMemcpyHostToDevice), "cache weights") ||
+        !cuda_ok(cudaMemcpy(dx, x.data(), T*K*sizeof(float), cudaMemcpyHostToDevice), "cache input") ||
+        !cuda_ok(cudaMemcpy(di, ids.data(), T*sizeof(int32_t), cudaMemcpyHostToDevice), "cache ids")) return false;
+    auto check = [&](int rc, int n) {
+        if (rc || !cuda_ok(cudaMemcpy(out.data(), dy, n*M*sizeof(float), cudaMemcpyDeviceToHost), "cache result")) return false;
+        for (int i = 0; i < n*M; ++i) if (!(std::fabs(out[i] - K) < 1.f)) return false;
+        return cuda_ok(cudaMemset(dy, 0, T*M*sizeof(float)), "clear output");
+    };
+    const void *pool = (const void *)base;
+    bool ok = true;
+    for (int n : {1, 4}) {
+        ok = ok && check(ds4_mmq_mxfp4_moe_vec(pool, dx, di, dy, M, K, n, slot+1, 1, nullptr), n);
+    }
+    ok = ok && check(ds4_mmq_mxfp4_moe_down_sum_vec(pool, dx, di, nullptr, dy, M, K, 1, slot+1, 1, nullptr), 1);
+    // A conservative upper bound also exercises the ordinary grid fallback.
+    for (int bound : {T, 8192}) {
+        ok = ok && check(ds4_mmq_mxfp4_moe_bounded(pool, dx, di, dy, M, K, T, slot+1, 1, bound, nullptr), T);
+    }
+    cudaFree(dx);
+    cudaFree(dy);
+    cudaFree(di);
+    cuMemUnmap(base + page, span - page);
+    cuMemRelease(handle);
+    cuMemAddressFree(base, span);
+    std::fprintf(stderr, "MXFP4 cache slot %d: %s\n", slot, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -383,9 +485,17 @@ int main() {
         std::fprintf(stderr, "ds4_mmq_init failed\n");
         return 1;
     }
-    const bool matrix_ok = test_dense_and_moe();
+    bool matrix_ok = true;
+    const int shapes[][3] = {{64, 4, 512}, {63, 1, 256}, {65, 6, 768},
+                             {17, 129, 512}, {64, 6, 4096}, {17, 2048, 256},
+                             {192, 9, 768}, {4160, 1, 256}};
+    for (const auto &shape : shapes) {
+        matrix_ok = test_dense_and_moe(shape[0], shape[1], shape[2]) && matrix_ok;
+    }
     const bool decode_ok = test_fused_decode();
-    const bool ok = matrix_ok && decode_ok;
+    const bool routes_ok = test_bounded_routes(129, 10) && test_bounded_routes(1025, 10) &&
+                           test_bounded_routes(1031, 1);
+    const bool ok = matrix_ok && decode_ok && routes_ok && test_large_cache(6400) && test_large_cache(12800);
     std::fprintf(stderr, "MXFP4 CUDA parity: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
