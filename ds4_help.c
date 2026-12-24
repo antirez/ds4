@@ -423,8 +423,8 @@ static void print_eval_specific(FILE *fp, const help_colors *c) {
     opt(fp, c, "--trace FILE", "Write questions, outputs, and grading decisions.");
     opt(fp, c, "--regrade-trace FILE", "Regrade a prior trace without loading the model.");
     opt(fp, c, "--soft-limit-reply-budget N", "Soft close thinking near the end of reply budget. Default: 1024");
-    opt(fp, c, "--hard-limit-reply-budget N", "Force </think> with N tokens left. Default: 512");
-    opt(fp, c, "--soft-limit-think-close-rank N", "Soft-close when </think> is in top N tokens. Default: 3");
+    opt(fp, c, "--hard-limit-reply-budget N", "End reasoning with N tokens left. Default: 512");
+    opt(fp, c, "--soft-limit-think-close-rank N", "End reasoning when its closing token is in the top N. Default: 3");
     opt(fp, c, "--pause-ms N", "Pause after each result in the TTY UI. Default: 350");
     opt(fp, c, "--plain", "Disable split-screen ANSI UI.");
     opt(fp, c, "--self-test-extractors", "Run answer-extractor self-tests and exit.");

@@ -2985,10 +2985,17 @@ static bool mc_letter_is_negated(const char *start, const char *letter) {
     return false;
 }
 
+/* Regrading a saved trace has no engine to identify the chat template. */
+static const char *visible_answer(const char *generated) {
+    const char *close = strstr(generated, "</think>");
+    const char *mistral = strstr(generated, "[/THINK]");
+    if (mistral && (!close || mistral < close)) return mistral + strlen("[/THINK]");
+    return close ? close + strlen("</think>") : generated;
+}
+
 static char find_answer_letter(const char *generated, int nchoices) {
     if (nchoices <= 0) return '?';
-    const char *visible = strstr(generated, "</think>");
-    visible = visible ? visible + 8 : generated;
+    const char *visible = visible_answer(generated);
     char max_answer = (char)('A' + nchoices - 1);
 
     char *answer = find_last_answer_marker(visible);
@@ -3061,8 +3068,7 @@ static bool scan_first_integer(const char *start, const char *end,
 static void find_integer_answer(const char *generated, char *dst, size_t dstlen) {
     if (dstlen == 0) return;
     snprintf(dst, dstlen, "?");
-    const char *visible = strstr(generated, "</think>");
-    visible = visible ? visible + 8 : generated;
+    const char *visible = visible_answer(generated);
 
     char *answer = find_last_answer_marker(visible);
     if (answer) {
@@ -3141,8 +3147,7 @@ static void normalize_compsec_line_spec(const char *p, const char *end,
 static void find_compsec_answer(const char *generated, char *dst, size_t dstlen) {
     if (dstlen == 0) return;
     snprintf(dst, dstlen, "?");
-    const char *visible = strstr(generated, "</think>");
-    visible = visible ? visible + 8 : generated;
+    const char *visible = visible_answer(generated);
 
     char *answer = find_last_answer_marker(visible);
     if (answer) {
@@ -3291,8 +3296,7 @@ static void find_payload_answer(const eval_case *tc, const char *generated,
                                 char *dst, size_t dstlen) {
     if (dstlen == 0) return;
     snprintf(dst, dstlen, "?");
-    const char *visible = strstr(generated, "</think>");
-    visible = visible ? visible + 8 : generated;
+    const char *visible = visible_answer(generated);
     const char *payload = answer_payload(visible);
     if (!payload) return;
 
@@ -3357,7 +3361,7 @@ static bool find_case_answer_strict(const eval_case *tc, const char *generated,
     }
     memcpy(line, start, len);
     line[len] = '\0';
-    if (!answer_payload(line)) {
+    if (!answer_payload(visible_answer(line))) {
         free(line);
         return false;
     }
@@ -3884,6 +3888,12 @@ static int run_extractor_self_tests(void) {
     failed += extractor_strict_self_test_case(
         "multiple-choice strict final line",
         &mc, "</think>Option H is tempting.\nAnswer: F", true, "F");
+    failed += extractor_strict_self_test_case(
+        "Mistral answer marker inside reasoning is not a final answer",
+        &mc, "Answer: A[/THINK]Option F", false, NULL);
+    failed += extractor_self_test_case(
+        "Mistral regrade ignores choices inside reasoning",
+        &mc, "Answer: A[/THINK]The answer is F.", "F");
 
     const eval_case integer = {
         .source = "AIME2025",
@@ -4245,12 +4255,23 @@ static eval_run_result run_one_case(ds4_engine *engine, ds4_session *session,
     ui->phase_start_sec = now_sec();
     ui->speed_tps = 0.0;
     byte_buf raw = {0};
-    bool plain_in_think = ds4_think_mode_enabled(think_mode);
+    const bool mistral = ds4_engine_is_mistral5(engine);
     bool generation_in_think = ds4_think_mode_enabled(think_mode);
     eval_think_close_info think_close = {0};
     ds4_tokens think_close_tokens = {0};
-    if (generation_in_think) ds4_tokenize_text(engine, "</think>", &think_close_tokens);
-    if (!tty && plain_in_think) plain_set_thinking_style(use_plain_color);
+    if (generation_in_think) {
+        /* Tekken reserves [/THINK] for rendered chat. Plain text would
+         * spend the answer budget spelling out the marker. */
+        if (mistral) {
+            ds4_tokenize_rendered_chat(engine, "[/THINK]", &think_close_tokens);
+            if (think_close_tokens.len != 1 ||
+                !ds4_token_is_thinking_control(engine, think_close_tokens.v[0]))
+                think_close_tokens.len = 0;
+        } else {
+            ds4_tokenize_text(engine, "</think>", &think_close_tokens);
+        }
+        if (!tty) plain_set_thinking_style(use_plain_color);
+    }
     tui_refresh(ui, "thinking");
 
     double t0 = ui->phase_start_sec;
@@ -4330,10 +4351,10 @@ static eval_run_result run_one_case(ds4_engine *engine, ds4_session *session,
         int token = -1;
         eval_think_close_kind close_kind = EVAL_THINK_CLOSE_NONE;
 
-        /* Benchmarks usually cap generation length, but DeepSeek can spend the
-         * entire budget in <think>.  This controller only acts while the model is
-         * still in thinking mode.  The soft limit is conservative: it accepts the
-         * model's own desire to end thinking when </think> is already near the
+        /* Benchmarks usually cap generation length, but a model can spend the
+         * entire budget reasoning. This controller only acts while the model is
+         * still in thinking mode. The soft limit is conservative: it accepts the
+         * model's own desire to end thinking when the closing token is near the
          * top of the distribution.  The hard limit is a uniform benchmark rule:
          * leave a fixed answer reserve instead of failing a case because all
          * tokens were spent before the visible answer could start. */
@@ -4389,8 +4410,11 @@ static eval_run_result run_one_case(ds4_engine *engine, ds4_session *session,
         ui->generated++;
         ui->generated_tokens[idx] = ui->generated;
         tui_run_clock_tick(ui);
-        if (generation_in_think && raw.v && strstr(raw.v, "</think>")) {
+        const bool mistral_control = mistral && ds4_token_is_thinking_control(engine, token);
+        const bool mistral_close = mistral_control && !strcmp(text, "[/THINK]");
+        if (generation_in_think && (mistral ? mistral_close : raw.v && strstr(raw.v, "</think>"))) {
             generation_in_think = false;
+            if (!tty) plain_reset_color(use_plain_color);
             if (think_close.kind == EVAL_THINK_CLOSE_NONE) {
                 think_close.kind = EVAL_THINK_CLOSE_NATURAL;
                 think_close.token_index = ui->generated;
@@ -4402,13 +4426,16 @@ static eval_run_result run_one_case(ds4_engine *engine, ds4_session *session,
         ui->speed_tps = elapsed > 0.001 ? (double)ui->generated / elapsed : 0.0;
 
         if (tty) {
-            stream_append_token_text(ui, text, len, false);
+            if (!mistral) {
+                stream_append_token_text(ui, text, len, false);
+            } else if (mistral_control) {
+                ui->in_think = !mistral_close;
+                if (!ui->in_think) stream_append_visible(ui, "\n", 1);
+            } else {
+                stream_append_visible(ui, text, len);
+            }
             tui_refresh(ui, ui->in_think ? "thinking" : "answer");
         } else {
-            if (plain_in_think && strstr(raw.v ? raw.v : "", "</think>")) {
-                plain_in_think = false;
-                plain_reset_color(use_plain_color);
-            }
             fwrite(text, 1, len, stdout);
             fflush(stdout);
         }
