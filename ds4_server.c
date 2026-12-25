@@ -5769,6 +5769,12 @@ bad:
     return false;
 }
 
+static double now_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
 static long long wall_ms(void) {
     struct timeval tv;
     gettimeofday(&tv, NULL);
@@ -7077,6 +7083,14 @@ static bool sse_headers(int fd, bool enable_cors) {
     return ok;
 }
 
+/* SSE comments keep the HTTP body active without creating an event. */
+static bool sse_keepalive(int fd, double *last_write, double now, const char *comment) {
+    if (now - *last_write < 5.0) return true;
+    if (!send_all(fd, comment, strlen(comment))) return false;
+    *last_write = now;
+    return true;
+}
+
 static bool sse_error_event(int fd, const request *r, const char *msg) {
     const char *message = msg && msg[0] ? msg : "internal server error";
     buf b = {0};
@@ -8315,6 +8329,7 @@ typedef struct {
     int message_index;     /* output_index of the assistant message item */
     int next_output_index; /* monotonic counter for upcoming output items */
     int sequence;          /* monotonic per-event sequence_number Codex consumes */
+    double last_write;
 } responses_stream;
 
 static void responses_stream_init(const request *r, responses_stream *st) {
@@ -8366,6 +8381,7 @@ static bool responses_sse_emit_event(int fd, responses_stream *st, const char *b
     }
     buf_puts(&b, "\n\n");
     bool ok = send_all(fd, b.ptr, b.len);
+    if (ok) st->last_write = now_sec();
     buf_free(&b);
     return ok;
 }
@@ -8829,6 +8845,11 @@ static bool responses_sse_stream_update(int fd, const request *r,
                                         const char *raw, size_t raw_len,
                                         bool final) {
     if (!st->active || !raw) return true;
+
+    /* A single tool call can take minutes to finish. While its arguments
+     * or unrequested reasoning are hidden, clients still need body bytes. */
+    if (!final && !sse_keepalive(fd, &st->last_write, now_sec(), ": keepalive\n\n"))
+        return false;
 
     /* The client only sees reasoning if it explicitly opted in via
      * reasoning.summary. Otherwise we still need to walk past <think>...</think>
@@ -9954,12 +9975,6 @@ static bool anthropic_sse_finish_live(int fd, server *s, const request *r, const
 
     if (!anthropic_sse_tool_blocks_live(fd, r, id, st, calls)) return false;
     return anthropic_sse_stop_live(fd, finish, completion_tokens);
-}
-
-static double now_sec(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
 static pthread_mutex_t server_log_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -12659,15 +12674,9 @@ static void server_prefill_keepalive(server_prefill_progress *p, double now) {
                 job_mark_cancelled(p->request_job);
                 return;
             }
-        } else if (now - p->last_keepalive >= 5.0) {
-            static const char ka[] = ": prefill\n\n";
-            if (send_all(p->fd, ka, sizeof(ka) - 1)) {
-                p->last_keepalive = now;
-            } else {
-                p->stream_failed = true;
-                job_mark_cancelled(p->request_job);
-                return;
-            }
+        } else if (!sse_keepalive(p->fd, &p->last_keepalive, now, ": prefill\n\n")) {
+            p->stream_failed = true;
+            job_mark_cancelled(p->request_job);
         }
     }
 }
@@ -17857,6 +17866,48 @@ static void test_qwen_stream_split_reasoning_close(void) {
         request_free(&r);
         close(sv[0]); close(sv[1]);
     }
+}
+
+static void test_responses_keepalive(void) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) {
+        TEST_ASSERT(false);
+        return;
+    }
+    request r;
+    request_init(&r, REQ_CHAT, 128);
+    r.api = API_RESPONSES;
+    r.model_syntax = SERVER_MODEL_SYNTAX_DEEPSEEK41;
+    r.stream = r.has_tools = true;
+    responses_stream st;
+    responses_stream_init(&r, &st);
+    st.active = true;
+    TEST_ASSERT(responses_sse_created(sv[0], &r, &st, 1234));
+
+    /* Advance through two idle intervals without sleeping. Neither hidden
+     * reasoning nor a partial tool call should reach the client. */
+    const char *reasoning = "private reasoning";
+    const char *tool = "private reasoning</think>\n\n" DS41_TOOL_CALLS_START
+                       "\n" DS41_INVOKE_START " name=\"write\">";
+    st.last_write -= 6;
+    TEST_ASSERT(responses_sse_stream_update(sv[0], &r, &st, reasoning, strlen(reasoning), false));
+    TEST_ASSERT(responses_sse_stream_update(sv[0], &r, &st, tool, strlen(tool), false));
+    TEST_ASSERT(st.mode == RESP_STREAM_SUPPRESS);
+    st.last_write -= 6;
+    TEST_ASSERT(responses_sse_stream_update(sv[0], &r, &st, tool, strlen(tool), false));
+    TEST_ASSERT(st.sequence == 1);
+    shutdown(sv[0], SHUT_WR);
+    char *out = read_socket_text(sv[1]);
+    const char *end = strstr(out, "\n\n");
+    TEST_ASSERT(end && !strcmp(end + 2, ": keepalive\n\n: keepalive\n\n"));
+
+    st.last_write -= 6;
+    TEST_ASSERT(!responses_sse_stream_update(-1, &r, &st, tool, strlen(tool), false));
+    free(out);
+    responses_stream_free(&st);
+    request_free(&r);
+    close(sv[0]);
+    close(sv[1]);
 }
 
 static void test_responses_final_status_and_usage(void) {
@@ -23406,6 +23457,7 @@ static void ds4_server_unit_tests_run(void) {
     test_openai_qwen_tool_stream_sends_answer_before_finish();
     test_qwen_stream_split_reasoning_close();
     test_openai_stream_usage_reports_cache_details();
+    test_responses_keepalive();
     test_responses_final_status_and_usage();
     test_openai_chat_stream_splits_reasoning_without_tools();
     test_openai_tool_stream_sends_partial_arguments();
