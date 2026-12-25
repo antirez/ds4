@@ -45,6 +45,14 @@ returned separately from visible text in each API's native form. Standard
 sampling and output-budget fields are supported; explicit request parameters
 take precedence over defaults.
 
+With DeepSeek, `/v1/responses` streams function arguments as the model
+writes them. A client can show a long file write immediately by appending
+each `response.function_call_arguments.delta` to the item with the matching
+`output_index`. Wait for a completed `response.output_item.done` before
+running the tool. A truncated call can have deltas and never finish.
+The server also sends an SSE comment every five seconds during quiet
+stretches of generation, for instance when reasoning is hidden.
+
 The default sampling settings are temperature 1, top-p 1, and min-p 0.05.
 For DeepSeek, thinking is on by default. `reasoning_effort=max` selects Think
 Max only with sufficient context; otherwise it falls back to normal thinking.
