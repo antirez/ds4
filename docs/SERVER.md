@@ -28,9 +28,19 @@ relative runtime files such as Metal kernels can be found.
 | `POST /v1/responses` | Responses-style requests and continuations |
 | `POST /v1/completions` | Text completions |
 | `POST /v1/messages` | Anthropic-style messages |
+| `POST /tokenize` | Encode `content` to token ids |
+| `POST /detokenize` | Decode token ids to `content` |
 
 The Flash and PRO names accepted by the model endpoints are compatibility
 aliases, not separate loaded models. The GGUF passed at startup selects the model.
+
+`POST /tokenize` takes `"content"` (string) and optional booleans `"add_special"`
+(prepend BOS when the vocabulary has one) and `"with_pieces"` (also return each
+token's decoded bytes). With `"with_pieces": true`, each `"pieces"` entry is a
+JSON string when the token piece is valid UTF-8, or an array of unsigned byte
+values (0..255) when the piece is raw or partial UTF-8 bytes. `POST /detokenize`
+takes `"tokens"` (array of non-negative ids in range), joins the decoded token
+bytes, and returns JSON-escaped `"content"`. Both are 400 on invalid JSON.
 
 `GET /v1/models` and `GET /v1/models/{id}` include `architecture.input_modalities` and `architecture.output_modalities`. Input modalities are `["text", "image"]` when the loaded engine has vision enabled, otherwise `["text"]`; output modalities are always `["text"]`. Compatibility aliases report the same loaded-engine capabilities.
 
