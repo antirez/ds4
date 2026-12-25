@@ -15358,6 +15358,84 @@ static long content_length(const char *h, size_t n) {
     return 0;
 }
 
+/* 1 for a chunked body, 0 for a Content-Length body, -1 for ambiguous or
+ * unsupported framing. */
+static int chunked_framing(const char *h, size_t n) {
+    const char *p = memchr(h, '\n', n), *end = h + n;
+    int chunked = 0, lengths = 0;
+    while (p && ++p < end) {
+        const char *line = p;
+        p = memchr(line, '\n', (size_t)(end - line));
+        const char *eol = p ? p : end;
+        const char *colon = memchr(line, ':', (size_t)(eol - line));
+        if (!colon || colon == line) continue;
+        if (colon[-1] == ' ' || colon[-1] == '\t') return -1;
+        size_t name = (size_t)(colon - line);
+        if (name == 14 && !strncasecmp(line, "Content-Length", 14)) lengths++;
+        if (name != 17 || strncasecmp(line, "Transfer-Encoding", 17)) continue;
+        const char *v = colon + 1;
+        while (v < eol && isspace((unsigned char)*v)) v++;
+        while (eol > v && isspace((unsigned char)eol[-1])) eol--;
+        if (chunked++ || eol - v != 7 || strncasecmp(v, "chunked", 7)) return -1;
+    }
+    return chunked && lengths ? -1 : chunked;
+}
+
+static bool recv_more(int fd, buf *b, size_t max_len) {
+    char tmp[8192];
+    ssize_t n;
+    do n = recv(fd, tmp, sizeof(tmp), 0); while (n < 0 && errno == EINTR);
+    if (n <= 0 || b->len + (size_t)n > max_len) return false;
+    buf_append(b, tmp, (size_t)n);
+    return true;
+}
+
+/* Find the CRLF line at 'pos'. On success *eol is the index of its CR. */
+static bool recv_line(int fd, buf *b, size_t pos, size_t max_len, size_t *eol) {
+    size_t i = pos;
+    for (;;) {
+        while (i < b->len && b->ptr[i] != '\n') i++;
+        if (i < b->len) break;
+        if (!recv_more(fd, b, max_len)) return false;
+    }
+    if (i == pos || b->ptr[i - 1] != '\r') return false;
+    *eol = i - 1;
+    return true;
+}
+
+/* Decode a chunked body in place at 'start'. Extensions and trailers are
+ * ignored. The encoded body, not only the decoded one, is bounded. */
+static bool read_chunked_body(int fd, buf *b, size_t start, size_t max_body, long *body_len) {
+    const size_t max_len = start + max_body;
+    size_t src = start, dst = start, eol;
+    for (;;) {
+        if (!recv_line(fd, b, src, max_len, &eol)) return false;
+        size_t size = 0, i = src;
+        for (; i < eol && isxdigit((unsigned char)b->ptr[i]); i++) {
+            int c = tolower((unsigned char)b->ptr[i]);
+            size = size * 16 + (size_t)(c <= '9' ? c - '0' : c - 'a' + 10);
+            if (size > max_body) return false;
+        }
+        if (i == src || (i < eol && !strchr("; \t", b->ptr[i]))) return false;
+        src = eol + 2;
+        if (size == 0) break;
+        while (b->len < src + size + 2)
+            if (!recv_more(fd, b, max_len)) return false;
+        if (memcmp(b->ptr + src + size, "\r\n", 2)) return false;
+        memmove(b->ptr + dst, b->ptr + src, size);
+        dst += size;
+        src += size + 2;
+    }
+    bool last;
+    do {
+        if (!recv_line(fd, b, src, max_len, &eol)) return false;
+        last = eol == src;
+        src = eol + 2;
+    } while (!last);
+    *body_len = (long)(dst - start);
+    return true;
+}
+
 static bool read_http_request(int fd, http_request *r) {
     buf b = {0};
     ssize_t hend = -1;
@@ -15386,6 +15464,9 @@ static bool read_http_request(int fd, http_request *r) {
     if (q) *q = '\0';
 
     long clen = content_length(b.ptr, (size_t)hend);
+    int chunked = chunked_framing(b.ptr, (size_t)hend);
+    if (chunked < 0) goto fail;
+    if (chunked && !read_chunked_body(fd, &b, (size_t)hend, max_body, &clen)) goto fail;
     if (clen < 0 || (size_t)clen > max_body) goto fail;
     while (b.len < (size_t)hend + (size_t)clen) {
         char tmp[8192];
@@ -23178,6 +23259,40 @@ static void test_openai_inline_image_content(void) {
     buf_free(&json);
 }
 
+static bool chunked_test_request(const char *headers, const char *body, const char *want) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return false;
+    buf raw = {0};
+    buf_printf(&raw, "POST /v1/chat/completions HTTP/1.1\r\n%s\r\n%s", headers, body);
+    bool sent = write(sv[1], raw.ptr, raw.len) == (ssize_t)raw.len;
+    shutdown(sv[1], SHUT_WR);
+    http_request r = {0};
+    bool ok = read_http_request(sv[0], &r);
+    bool match = sent && (want ? ok && !strcmp(r.body, want) : !ok);
+    free(r.body);
+    buf_free(&raw);
+    close(sv[0]);
+    close(sv[1]);
+    return match;
+}
+
+static void test_http_chunked_request_body(void) {
+    const char *te = "Transfer-Encoding: chunked\r\n";
+    TEST_ASSERT(chunked_test_request(te, "4\r\nWiki\r\nA;x=y\r\n0123456789\r\n0\r\n\r\n",
+                                     "Wiki0123456789"));
+    TEST_ASSERT(chunked_test_request(te, "2\r\n{}\r\n0\r\nTrailer: x\r\n\r\n", "{}"));
+    TEST_ASSERT(chunked_test_request("Content-Length: 2\r\n", "{}", "{}"));
+    TEST_ASSERT(chunked_test_request(te, "2\r\n{}\r\n", NULL));            /* truncated */
+    TEST_ASSERT(chunked_test_request(te, "2\r\n{}XX0\r\n\r\n", NULL));      /* no CRLF after data */
+    TEST_ASSERT(chunked_test_request(te, "zz\r\n{}\r\n0\r\n\r\n", NULL));
+    TEST_ASSERT(chunked_test_request(te, "fffffffffffffffff\r\n", NULL));
+    TEST_ASSERT(chunked_test_request("Transfer-Encoding: gzip, chunked\r\n", "0\r\n\r\n", NULL));
+    TEST_ASSERT(chunked_test_request("Content-Length: 0\r\nTransfer-Encoding: chunked\r\n",
+                                     "0\r\n\r\n", NULL));
+    TEST_ASSERT(chunked_test_request("Content-Length : 0\r\nTransfer-Encoding: chunked\r\n",
+                                     "0\r\n\r\n", NULL));
+}
+
 static void test_http_image_paths_and_urls_are_rejected(void) {
     const char *cases[] = {
         "[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\","
@@ -23686,6 +23801,7 @@ static void ds4_server_unit_tests_run(void) {
     test_thinking_canonical_non_thinking_mode_noop();
     test_openai_inline_image_content();
     test_http_image_paths_and_urls_are_rejected();
+    test_http_chunked_request_body();
     test_anthropic_inline_image_content();
     test_responses_inline_image_content();
     test_tool_separator_whitespace_is_not_content();
