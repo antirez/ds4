@@ -625,6 +625,8 @@ def test_tokenizer_and_generation(tmp: str) -> None:
     output = data.split(b"MODEL_OUTPUT_BEGIN bytes=", 1)[1].split(b"\n", 1)[1]
     output = output.split(b"\nMODEL_OUTPUT_END", 1)[0]
     assert output.count(b"[/THINK]") == 1 and not output.endswith(b"[/THINK]"), output
+    offset = output.index(b"[/THINK]") + len(b"[/THINK]")
+    assert f"visible_offset: {offset}\n".encode() in data, data
     print("[PASS] ds4-eval reserves answer tokens after [/THINK]")
 
 
