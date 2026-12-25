@@ -106,6 +106,7 @@ typedef struct {
     unsigned prefill_label;
     double prefill_tps;
     int generated;
+    bool compact_thinking;
     double gen_tps;
     bool greedy_sampling;
     int ctx_used;
@@ -7091,6 +7092,7 @@ static bool agent_parse_bool_default(const char *s, bool def) {
 #define AGENT_COMPACT_TAIL_DIVISOR 10
 #define AGENT_COMPACT_TAIL_CAP_TOKENS 50000
 #define AGENT_COMPACT_SUMMARY_MAX_TOKENS 4096
+#define AGENT_COMPACT_THINK_MAX_TOKENS 4096
 
 typedef struct {
     size_t start;
@@ -10314,6 +10316,26 @@ static int agent_compact_summary_budget(int ctx) {
     return budget;
 }
 
+/* Mistral can open a thinking block even with DS4_THINK_NONE. Feed it to
+ * the temporary session, but only copy and charge ordinary summary tokens.
+ * Match control IDs so quoted tag spellings in source code remain text. */
+typedef struct {
+    int think_start, think_end;
+    int visible, hidden;
+    bool thinking;
+} agent_compact_output;
+
+static bool agent_compact_keep_token(agent_compact_output *out, int token) {
+    if (token == out->think_start) out->thinking = true;
+    if (out->thinking || token == out->think_end) {
+        if (token == out->think_end) out->thinking = false;
+        out->hidden++;
+        return false;
+    }
+    out->visible++;
+    return true;
+}
+
 static int agent_compact_reserve_tokens(agent_worker *w) {
     char *text = agent_compact_make_prompt("context pressure before continuing the current task");
     ds4_tokens tokens = {0};
@@ -10425,10 +10447,14 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     free(prompt_text);
     ds4_chat_append_assistant_prefix(w->engine, &summary_suffix, DS4_THINK_NONE);
     const int ctx = agent_worker_effective_ctx_size(w);
+    const bool mistral = ds4_engine_is_mistral5(w->engine);
     int summary_budget = agent_compact_summary_budget(ctx);
+    /* Mistral starts with [THINK] even for a direct reply. Leave room for
+     * an empty pair rather than forcing an unrelated first token. */
+    int prefix_limit = ctx - summary_suffix.len - summary_budget - 1;
+    if (mistral) prefix_limit -= 2;
     int summary_bottom = bottom;
-    if (summary_bottom > ctx - summary_suffix.len - summary_budget - 1)
-        summary_bottom = ctx - summary_suffix.len - summary_budget - 1;
+    if (summary_bottom > prefix_limit) summary_bottom = prefix_limit;
     summary_bottom = agent_compact_image_boundary(w->images, w->image_count,
                         ds4_engine_is_glm_dsa(w->engine), summary_bottom);
     if (summary_bottom <= sys.len) {
@@ -10454,6 +10480,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
 
     pthread_mutex_lock(&w->mu);
     w->status.state = AGENT_WORKER_COMPACTING;
+    w->status.compact_thinking = false;
     w->progress_direct = false;
     w->progress_started_at = now_sec();
     w->status.prefill_done = 0;
@@ -10473,7 +10500,15 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
         if (interactive) agent_publish(w, "\x1b[0m\n", 5);
         return false;
     }
-    int summary_max = summary_room < summary_budget ? summary_room : summary_budget;
+    /* A restored session may have just enough room for the summary itself.
+     * Let reasoning use only spare context, including its closing marker. */
+    int think_budget = summary_room - summary_budget;
+    if (think_budget > AGENT_COMPACT_THINK_MAX_TOKENS)
+        think_budget = AGENT_COMPACT_THINK_MAX_TOKENS;
+    agent_compact_output out = {
+        .think_start = agent_special_token_id(w->engine, mistral ? "[THINK]" : "<think>"),
+        .think_end = agent_special_token_id(w->engine, mistral ? "[/THINK]" : "</think>"),
+    };
 
     ds4_session_set_progress(w->session, worker_progress_cb, w);
     ds4_session_set_display_progress(w->session, worker_progress_cb, w);
@@ -10514,9 +10549,11 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
      * cannot accidentally continue from the private compaction exchange. */
     agent_buf summary = {0};
     char eval_err[160] = {0};
-    int dsml_id = agent_special_token_id(w->engine, "｜DSML｜");
+    agent_tool_syntax syntax = agent_tool_syntax_for_engine(w->engine);
+    bool dsml = syntax == AGENT_TOOL_SYNTAX_DSML || syntax == AGENT_TOOL_SYNTAX_DSML41;
+    int tool_id = agent_special_token_id(w->engine, dsml ? "｜DSML｜" : agent_tool_start(syntax));
     double t0 = now_sec();
-    for (int i = 0; i < summary_max; i++) {
+    while (out.visible < summary_budget && out.visible + out.hidden < summary_room) {
         if (worker_should_interrupt(w)) {
             snprintf(err, err_len, "interrupted");
             ds4_session_invalidate(w->session);
@@ -10529,12 +10566,18 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
             worker_clear_interrupt(w);
             return false;
         }
-        int token = ds4_session_argmax(w->session);
-        if (ds4_token_is_stop_for_think_mode(w->engine,
-                                             token,
-                                             DS4_THINK_NONE) ||
-            token == dsml_id) {
-            if (token == dsml_id && summary.len && summary.ptr[summary.len - 1] == '<') {
+        /* Reserve the last reasoning slot for a close. Don't allow another
+         * block unless both its opening and closing markers will fit. */
+        int left = think_budget - out.hidden;
+        int token;
+        if (out.thinking && left == 1) token = out.think_end;
+        else if (left < 2 || out.think_end < 0)
+            token = ds4_session_argmax_excluding(w->session, out.think_start);
+        else token = ds4_session_argmax(w->session);
+        if (ds4_token_is_stop(w->engine, token) || token == tool_id ||
+            (token == out.think_end && !out.thinking)) {
+            if (dsml && token == tool_id && !out.thinking &&
+                summary.len && summary.ptr[summary.len - 1] == '<') {
                 summary.ptr[--summary.len] = '\0';
             }
             agent_trace(w, "compaction summary stopped before control token id=%d", token);
@@ -10550,24 +10593,29 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
             return false;
         }
 
-        size_t text_len = 0;
-        char *text = ds4_token_text(w->engine, token, &text_len);
-        agent_buf_append(&summary, text, text_len);
-        if (interactive) agent_publish(w, text, text_len);
-        free(text);
+        if (agent_compact_keep_token(&out, token)) {
+            size_t text_len = 0;
+            char *text = ds4_token_text(w->engine, token, &text_len);
+            agent_buf_append(&summary, text, text_len);
+            if (interactive) agent_publish(w, text, text_len);
+            free(text);
+        }
 
         double dt = now_sec() - t0;
         pthread_mutex_lock(&w->mu);
-        w->status.generated = i + 1;
-        w->status.gen_tps = dt > 0.0 ? (double)(i + 1) / dt : 0.0;
+        w->status.compact_thinking = out.thinking;
+        w->status.generated = out.thinking ? out.hidden : out.visible;
+        w->status.gen_tps = dt > 0.0 ? (out.visible + out.hidden) / dt : 0.0;
         w->status.greedy_sampling = false;
         agent_wake_locked(w);
         pthread_mutex_unlock(&w->mu);
     }
+    agent_trace(w, "compaction tokens summary=%d thinking=%d budget=%d",
+                out.visible, out.hidden, summary_budget);
     if (interactive) agent_publish(w, "\x1b[0m\n", 5);
     ds4_tokens_free(&prompt);
 
-    if (!summary.ptr || !summary.ptr[0]) {
+    if (!agent_span_has_nonspace(summary.ptr, summary.len)) {
         snprintf(err, err_len, "compaction summary was empty");
         ds4_session_invalidate(w->session);
         ds4_tokens_free(&sys);
@@ -10599,12 +10647,10 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
      * partial word or code line. A synthetic user request to "continue" can
      * make the model skip the unfinished fragment or start a different task. */
     if (open_assistant && tail_start > *open_assistant) {
-        int think_start = agent_special_token_id(w->engine, "<think>");
-        int think_end = agent_special_token_id(w->engine, "</think>");
         bool in_think = false;
         for (int i = *open_assistant; i < tail_start; i++) {
-            if (w->transcript.v[i] == think_start) in_think = true;
-            if (w->transcript.v[i] == think_end) in_think = false;
+            if (w->transcript.v[i] == out.think_start) in_think = true;
+            if (w->transcript.v[i] == out.think_end) in_think = false;
         }
         resumed_start = compacted.len;
         ds4_chat_append_assistant_prefix(w->engine, &compacted,
@@ -12160,8 +12206,9 @@ static void build_status_text(const agent_status *st, char *buf, size_t len) {
                  st->greedy_sampling ? " ❄️" : "", st->gen_tps, power);
         break;
     case AGENT_WORKER_COMPACTING:
-        snprintf(buf, len, "ctx %s/%s | COMPACTING summary %d tokens %.1f t/s%s",
-                 used, total_ctx, st->generated, st->gen_tps, power);
+        snprintf(buf, len, "ctx %s/%s | COMPACTING %s %d tokens %.1f t/s%s",
+                 used, total_ctx, st->compact_thinking ? "thinking" : "summary",
+                 st->generated, st->gen_tps, power);
         break;
     case AGENT_WORKER_DRAINING:
         snprintf(buf, len, "ctx %s/%s | stopping after distributed cluster drains%s",

@@ -941,6 +941,31 @@ static void test_observation_error_is_not_context_exhaustion(void) {
     ds4_tokens_free(&worker.transcript);
 }
 
+static void test_compaction_thinking(void) {
+    enum { OPEN = 256, CLOSE = 257 };
+    agent_compact_output out = {.think_start = OPEN, .think_end = CLOSE};
+    int budget = agent_compact_summary_budget(4096);
+
+    /* A whole summary's worth of reasoning must leave the budget intact. */
+    AGENT_TEST_ASSERT(!agent_compact_keep_token(&out, OPEN));
+    for (int i = 0; i < budget; i++)
+        AGENT_TEST_ASSERT(!agent_compact_keep_token(&out, 'x'));
+    AGENT_TEST_ASSERT(out.thinking && out.visible == 0);
+    AGENT_TEST_ASSERT(!agent_compact_keep_token(&out, CLOSE));
+    AGENT_TEST_ASSERT(!out.thinking && out.hidden == budget + 2);
+
+    /* Only native controls open a block. Literal text and summary tokens on
+     * either side of a second block must survive. */
+    int tokens[] = {'[', 'T', 'H', 'I', 'N', 'K', ']', OPEN, 'x', CLOSE, '!'};
+    char text[sizeof(tokens) / sizeof(tokens[0]) + 1] = {0};
+    int n = 0;
+    for (size_t i = 0; i < sizeof(tokens) / sizeof(tokens[0]); i++) {
+        if (agent_compact_keep_token(&out, tokens[i])) text[n++] = (char)tokens[i];
+    }
+    AGENT_TEST_ASSERT(!strcmp(text, "[THINK]!"));
+    AGENT_TEST_ASSERT(out.visible == n && out.hidden == budget + 5);
+}
+
 static void test_compaction_boundaries(void) {
     agent_dsml_parser parser = {.state = AGENT_DSML_SEARCH};
     agent_stream_renderer stream = {.parser = &parser};
@@ -1238,6 +1263,7 @@ int main(int argc, char **argv) {
     ds4_agent_unit_tests_run();
     test_v41_tool_syntax();
     test_qwen_tool_syntax();
+    test_compaction_thinking();
     test_compaction_boundaries();
     test_observation_error_is_not_context_exhaustion();
     test_atomic_file_tools();
