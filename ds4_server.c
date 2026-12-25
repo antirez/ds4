@@ -44,7 +44,8 @@
 static volatile sig_atomic_t g_stop_requested = 0;
 static volatile sig_atomic_t g_listen_fd = -1;
 
-#define DS4_SERVER_IO_TIMEOUT_SEC 10
+#define DS4_SERVER_RECV_TIMEOUT_SEC 60
+#define DS4_SERVER_SEND_TIMEOUT_SEC 10
 #define DS4_SERVER_SEND_STALL_TIMEOUT_MS 2000
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -6989,6 +6990,7 @@ static bool http_response(int fd, bool enable_cors, int code, const char *type, 
                          code == 204 ? "No Content" :
                          code == 400 ? "Bad Request" :
                          code == 404 ? "Not Found" :
+                         code == 408 ? "Request Timeout" :
                          code == 409 ? "Conflict" :
                          code == 500 ? "Internal Server Error" : "Error";
     const size_t body_len = body ? strlen(body) : 0;
@@ -7014,7 +7016,7 @@ static bool http_error(int fd, bool enable_cors, int code, const char *msg) {
     buf b = {0};
     buf_puts(&b, "{\"error\":{\"message\":");
     json_escape(&b, msg);
-    buf_puts(&b, ",\"type\":\"invalid_request_error\"}}\n");
+    buf_printf(&b, ",\"type\":\"%s\"}}\n", code == 408 ? "request_timeout" : "invalid_request_error");
     bool ok = http_response(fd, enable_cors, code, "application/json", b.ptr);
     buf_free(&b);
     return ok;
@@ -15358,17 +15360,20 @@ static long content_length(const char *h, size_t n) {
     return 0;
 }
 
-static bool read_http_request(int fd, http_request *r) {
+/* Return zero on success or the HTTP error to send before queuing any work. */
+static int read_http_request(int fd, http_request *r) {
     buf b = {0};
     ssize_t hend = -1;
+    ssize_t n;
+    int error = 400;
     const size_t max_header = 64 * 1024;
     const size_t max_body = 64 * 1024 * 1024;
 
     while (hend < 0 && b.len < max_header) {
         char tmp[4096];
-        ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
+        n = recv(fd, tmp, sizeof(tmp), 0);
         if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) goto fail;
+        if (n <= 0) goto read_failed;
         buf_append(&b, tmp, (size_t)n);
         hend = header_end(b.ptr, b.len);
     }
@@ -15389,9 +15394,9 @@ static bool read_http_request(int fd, http_request *r) {
     if (clen < 0 || (size_t)clen > max_body) goto fail;
     while (b.len < (size_t)hend + (size_t)clen) {
         char tmp[8192];
-        ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
+        n = recv(fd, tmp, sizeof(tmp), 0);
         if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) goto fail;
+        if (n <= 0) goto read_failed;
         buf_append(&b, tmp, (size_t)n);
     }
 
@@ -15400,10 +15405,18 @@ static bool read_http_request(int fd, http_request *r) {
     memcpy(r->body, b.ptr + hend, r->body_len);
     r->body[r->body_len] = '\0';
     buf_free(&b);
-    return true;
+    return 0;
+read_failed:
+    /* The socket is still blocking. An idle upload can be retried safely,
+     * while a malformed request or an early EOF remains a client error. */
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT)) {
+        error = 408;
+        if (b.len) server_log(DS4_LOG_DEFAULT,
+                              "ds4-server: request timed out after %zu bytes", b.len);
+    }
 fail:
     buf_free(&b);
-    return false;
+    return error;
 }
 
 typedef struct {
@@ -15607,8 +15620,10 @@ static void *client_main(void *arg) {
     free(ca);
 
     http_request hr = {0};
-    if (!read_http_request(fd, &hr)) {
-        http_error(fd, s->enable_cors, 400, "bad HTTP request");
+    int status = read_http_request(fd, &hr);
+    if (status) {
+        http_error(fd, s->enable_cors, status,
+                   status == 408 ? "request timed out" : "bad HTTP request");
         goto done;
     }
 
@@ -15725,10 +15740,11 @@ static int listen_on(const char *host, int port) {
 }
 
 static void configure_client_socket(int fd) {
-    struct timeval tv;
-    tv.tv_sec = DS4_SERVER_IO_TIMEOUT_SEC;
-    tv.tv_usec = 0;
+    /* Uploads can pause during Wi-Fi handovers. Keep slow readers on the
+     * shorter send timeout so they don't hold up responses. */
+    struct timeval tv = {.tv_sec = DS4_SERVER_RECV_TIMEOUT_SEC};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    tv.tv_sec = DS4_SERVER_SEND_TIMEOUT_SEC;
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 
@@ -21695,6 +21711,51 @@ static void test_live_prefix_rewind_target(void) {
     TEST_ASSERT(live_prefix_rewind_target(true, 17, 1, 1) == -1);
 }
 
+static void test_http_request_read_errors(void) {
+    /* Exercise the wire response before any request can reach inference. */
+    const char *body = "POST /v1/responses HTTP/1.1\r\nContent-Length: 2\r\n\r\n{";
+    const struct {
+        const char *input;
+        bool eof;
+        int status;
+    } cases[] = {
+        {"POST /v1/responses HTTP/1.1\r\n", false, 408},
+        {body, false, 408},
+        {body, true, 400},
+        {"bad\r\n\r\n", false, 400},
+        {"POST / HTTP/1.1\r\nContent-Length: 67108865\r\n\r\n", false, 400},
+        {"OPTIONS /v1/responses HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}", false, 204},
+    };
+    server s = {0};
+    pthread_mutex_init(&s.mu, NULL);
+    pthread_cond_init(&s.clients_cv, NULL);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        int sv[2] = {-1, -1};
+        TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        if (sv[0] < 0 || sv[1] < 0) break;
+        struct timeval tv = {.tv_usec = 20000};
+        TEST_ASSERT(setsockopt(sv[0], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0);
+        TEST_ASSERT(send_all(sv[1], cases[i].input, strlen(cases[i].input)));
+        if (cases[i].eof) shutdown(sv[1], SHUT_WR);
+
+        client_arg *ca = xmalloc(sizeof(*ca));
+        *ca = (client_arg){.srv = &s, .fd = sv[0]};
+        client_main(ca);
+        char *out = read_socket_text(sv[1]);
+        int status = 0;
+        TEST_ASSERT(sscanf(out, "HTTP/1.1 %d", &status) == 1 && status == cases[i].status);
+        if (cases[i].status == 408) {
+            TEST_ASSERT(strstr(out, "408 Request Timeout") != NULL);
+            TEST_ASSERT(strstr(out, "request timed out") != NULL);
+            TEST_ASSERT(strstr(out, "\"type\":\"request_timeout\"") != NULL);
+        }
+        free(out);
+        close(sv[1]);
+    }
+    pthread_cond_destroy(&s.clients_cv);
+    pthread_mutex_destroy(&s.mu);
+}
+
 static void test_client_socket_nonblocking_flag(void) {
     int sv[2] = {-1, -1};
     TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
@@ -23701,6 +23762,7 @@ static void ds4_server_unit_tests_run(void) {
     test_model_metadata_clamps_completion_to_context();
     test_model_metadata_reports_modalities();
     test_live_prefix_rewind_target();
+    test_http_request_read_errors();
     test_client_socket_nonblocking_flag();
     test_client_disconnect_probe();
     test_vision_prefill_keepalive();
