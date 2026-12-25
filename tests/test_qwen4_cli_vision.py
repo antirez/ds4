@@ -2,7 +2,7 @@
 """Model-backed regression test for Qwen CLI image turns and follow-up text.
 
 Run with uv run tests/test_qwen4_cli_vision.py --model MAIN
---vision MMPROJ --image FIRST.png --image SECOND.png. Tests ordinary and MTP
+[--vision MMPROJ] --image FIRST.png --image SECOND.png. Tests ordinary and MTP
 decode. Use two different images to exercise image changes in one conversation.
 """
 
@@ -17,7 +17,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", default="./ds4")
     parser.add_argument("--model", required=True)
-    parser.add_argument("--vision", required=True)
+    parser.add_argument("--vision", help="separate encoder for models without built-in vision")
     parser.add_argument("--image", action="append", required=True)
     parser.add_argument("--out-dir")
     args = parser.parse_args()
@@ -34,8 +34,10 @@ def main():
         for path in images
     ) + "/quit\n"
     base = [str(pathlib.Path(args.binary).resolve()), "-m", args.model,
-            "--vision", args.vision, "--ctx", "8192",
+            "--ctx", "8192",
             "--temp", "0", "--nothink", "-n", "180"]
+    if args.vision:
+        base += ["--vision", args.vision]
     print(f"Logs: {out}", flush=True)
     for mode, extra in [("ordinary", []), ("mtp", ["--mtp"])]:
         result = subprocess.run(base + extra, input=commands, text=True,

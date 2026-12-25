@@ -58,7 +58,7 @@ and uses a different draft graph from V4 Flash. Do not interchange the files.
 See [conversion](../gguf-tools/README.md#convert-v41-dspark) to build it.
 
 ```sh
-./ds4 -m gguf/DeepSeek-V4.1-Flash-Q2.gguf \
+./ds4 -m gguf/DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf \
   --ssd-streaming --dspark \
   --mtp-model gguf/DeepSeek-V4.1-Flash-DSpark.gguf
 ```
@@ -89,9 +89,24 @@ GLM's draft block is already in its main GGUF:
 The current GLM cycle commits up to two tokens. No external support file is
 needed, and ordinary decode remains the default.
 
+## Qwen4-35B-A3B
+
+The main GGUF includes the predictor. Add `--mtp` to use it on Metal,
+CUDA or ROCm.
+
+```sh
+./ds4 -m gguf/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf --mtp
+```
+
+Qwen4-35B automatically uses exact sampling at non-zero temperature. The
+predictor usually looks at the first 98,304 vocabulary entries, saving
+about 600 MB of memory traffic per draft. The main model still considers
+every token. The [Qwen4 guide](QWEN4_35B.md#generation-with-mtp) explains
+how this adapts to the text and how to measure the difference.
+
 ## Qwen3.8: built-in MTP
 
-Both Qwen downloads include MTP and native BF16 n-grams in the main GGUF:
+Both Qwen3.8 downloads include MTP and native BF16 n-grams in the main GGUF.
 
 ```sh
 ./download_model.sh qwen38-q4k
@@ -101,6 +116,45 @@ Both Qwen downloads include MTP and native BF16 n-grams in the main GGUF:
 Ordinary decode uses the same file with `--mtp` omitted. For non-zero
 temperature, add `--mtp-exact-sampling` to preserve the target sampling
 distribution. See [Qwen setup](QWEN38_FLASH_NEXT.md) for Metal and CUDA.
+
+For the Q2 model with Metal SSD streaming:
+
+```sh
+./ds4 --metal -m gguf/Qwen3.8-Flash-Next-Q2.gguf \
+  --ssd-streaming --ctx 4096 --prefill-chunk 128 \
+  --mtp-timing --temp 0 --nothink -n 100 \
+  -p "narrami la storia di roma"
+```
+
+`--mtp-timing` enables MTP and reports verification cycles and first-draft
+acceptance. Measure generation throughput against the same command without
+that option: speculative decoding can lose time when too few proposals are
+accepted, especially when loading the predictor's experts from SSD.
+
+Qwen's [official model configuration](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/config.json)
+contains one MTP layer with no dedicated token embeddings. The same layer
+can be called repeatedly to propose multiple tokens; the number of MTP
+layers is not the draft length. The
+[official blog](https://www.alibabacloud.com/blog/qwen3-8-flash-next-a-new-architecture-towardsultimate-cost-efficiency_603501)
+describes training this module over multiple steps and using QSA in it.
+These weights are already included in the GGUF; no separate draft model is
+needed.
+
+With SSD streaming, prompt prefill prepares the predictor's K/V and indexer
+cache from the trunk hidden states and the next prompt token by default. It skips the predictor's
+attention output, MoE and vocabulary head, so this preparation does not
+stream predictor experts from SSD. The final hidden row is retained until
+the actual next token is known. Snapshot restore and speculative rollback
+retain that row too. This costs 40 KiB per row for this model, at most
+160 KiB including the three verifier snapshots. Qwen payload version 3
+stores the initialized prefix and retained row. Version 2 checkpoints and
+plain checkpoints restore their target state directly. When MTP is enabled
+without a saved predictor tail, the engine replays the saved tokens once
+before continuing. With resident weights, prefill skips historical predictor
+projections and initializes those cache rows to zero. MTP and target
+verification remain enabled. Preparing the full history can improve draft
+acceptance for long generations. Use `DS4_QWEN4_MTP_PREFILL=on` to enable
+it for resident weights too. [Qwen MTP settings](QWEN38_FLASH_NEXT.md)
 
 The cycle drafts one token ahead by default and engages a **second, chained
 draft** (one extra nextn-layer step conditioned on the predictor's own

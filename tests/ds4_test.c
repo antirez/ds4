@@ -5,6 +5,7 @@
 #ifndef DS4_NO_GPU
 #include "../ds4_gpu.h"
 #include "../ds4_image.h"
+#include "../ds4_prompt_prefix.h"
 #include <math.h>
 
 bool ds4_test_dspark_cache_window_crop(void);
@@ -149,6 +150,34 @@ static void test_close_engine(bool quality) {
     *slot = NULL;
 }
 
+/* Qwen3.8: an imported prefix closes each turn exactly once.  The chat
+ * renderer already ends a Qwen turn with <|im_end|>, which is also the EOS. */
+static void test_prompt_prefix_qwen_turn_close(void) {
+    ds4_engine *engine = test_get_engine(false);
+    if (!engine) return;
+    if (!ds4_engine_is_qwen4(engine)) {
+        puts("prompt-prefix-qwen: Qwen model required, skipped");
+        return;
+    }
+    char user[] = "What is 2+3?";
+    char assistant[] = "2 + 3 equals 5.";
+    ds4_prompt_prefix_turn turns[] = {
+        {DS4_PROMPT_PREFIX_USER, user},
+        {DS4_PROMPT_PREFIX_ASSISTANT, assistant},
+    };
+    ds4_prompt_prefix prefix = {turns, 2};
+    ds4_tokens tokens = {0};
+    ds4_prompt_prefix_append(engine, &tokens, &prefix);
+    const int eos = ds4_token_eos(engine);
+    int closes = 0;
+    for (int i = 0; i < tokens.len; i++) {
+        if (tokens.v[i] == eos) closes++;
+    }
+    TEST_ASSERT(closes == 2);
+    TEST_ASSERT(tokens.len > 0 && tokens.v[tokens.len - 1] != eos);
+    ds4_tokens_free(&tokens);
+}
+
 /* Qwen3.8 rewind: one token back restores the verify snapshot, anything else
  * resets the recurrent state and replays the kept tokens on the next eval;
  * both must land on the logits a fresh session produces for the same tokens. */
@@ -164,6 +193,7 @@ static void test_session_rewind_replay(void) {
     char err[192] = {0};
     ds4_token_score got[8], want[8];
     const bool mtp = test_env_bool("DS4_TEST_GLM_MTP");
+    char *saved_force = test_save_env("DS4_QWEN4_SPEC_FORCE_ACCEPT");
     if (mtp) setenv("DS4_QWEN4_SPEC_FORCE_ACCEPT", "1", 1);
 
     ds4_chat_begin(engine, &prompt);
@@ -175,8 +205,8 @@ static void test_session_rewind_replay(void) {
     TEST_ASSERT(ds4_session_sync(live, &prompt, err, sizeof(err)) == 0);
     for (int i = 0; i < prompt.len; i++) ds4_tokens_push(&replay, prompt.v[i]);
 
-    /* three greedy steps; under MTP the first cycle seeds a draft and the
-     * forced-accept cycles after it commit token pairs */
+    /* Three greedy steps; prepared MTP prefixes can verify immediately,
+     * and forced acceptance ensures the final cycle commits a token pair. */
     int last_n = 1;
     for (int step = 0; step < 3; step++) {
         const int first = ds4_session_argmax(live);
@@ -251,6 +281,7 @@ cleanup:
     ds4_tokens_free(&prompt);
     ds4_session_free(fresh);
     ds4_session_free(live);
+    test_restore_env("DS4_QWEN4_SPEC_FORCE_ACCEPT", saved_force);
 }
 
 /* Issue #8 regression: the server rewinds a verified block to its start and
@@ -463,7 +494,7 @@ static void test_qwen_restore_reused_session(void) {
         int accepted[2];
         int n = ds4_session_eval_speculative_argmax(live, ds4_session_argmax(live),
                                                    2, -1, accepted, 2, err, sizeof(err));
-        TEST_ASSERT(n == (step == 0 ? 1 : 2));
+        TEST_ASSERT(step == 0 ? n >= 1 && n <= 2 : n == 2);
         if (n < 1) goto cleanup;
     }
     const ds4_tokens *tokens = ds4_session_tokens(live);
@@ -6910,9 +6941,10 @@ static bool test_generate_chat_turn(ds4_engine *engine, ds4_session *session,
     dsml_decode_tracker_init(&tracker);
     tracker.model_syntax = r->model_syntax;
 
+    ds4_session_begin_sampling(session, r->sampling.presence_penalty);
     for (int i = 0; i < r->max_tokens; i++) {
-        int token = ds4_session_sample(session, r->temperature, r->top_k,
-                                       r->top_p, r->min_p, &rng);
+        int token = ds4_session_sample(session, r->sampling.temperature, r->sampling.top_k,
+                                       r->sampling.top_p, r->sampling.min_p, &rng);
         if (ds4_token_is_stop_for_think_mode(engine, token, r->think_mode)) {
             finish = "stop";
             break;
@@ -6923,6 +6955,7 @@ static bool test_generate_chat_turn(ds4_engine *engine, ds4_session *session,
             break;
         }
 
+        ds4_session_note_output(session, token);
         size_t piece_len = 0;
         char *piece = ds4_token_text(engine, token, &piece_len);
         buf_append(&text, piece, piece_len);
@@ -7327,6 +7360,7 @@ static const ds4_test_entry test_entries[] = {
     {"--qwen4-restore-reuse", "qwen4-restore-reuse", "Qwen restore discards old verifier state and rejects truncated payloads", test_qwen_restore_reused_session},
     {"--session-snapshot", "session-snapshot", "session snapshot and recurrent-state round trip", test_session_snapshot_roundtrip},
     {"--session-rewind", "session-rewind", "Qwen3.8 rewind by snapshot restore and by replay", test_session_rewind_replay},
+    {"--prompt-prefix-qwen", "prompt-prefix-qwen", "Qwen prefix import closes each turn once", test_prompt_prefix_qwen_turn_close},
     {"--session-rewind-resample", "session-rewind-resample", "exact-sampling tool-boundary resample rewind restores the block-start state", test_session_rewind_resample_boundary},
     {"--long-context", "long-context", "long-context story fact-recall regression", test_long_story_fact_recall},
     {"--tool-call-quality", "tool-call-quality", "model tool call and post-result stop regression", test_tool_call_quality},
@@ -7399,6 +7433,11 @@ static void test_run_entry(const ds4_test_entry *entry) {
     int before = test_failures;
     fprintf(stderr, "%s:\n", entry->name);
     entry->fn();
+#ifndef DS4_NO_GPU
+    /* Each test owns its engines. Later tests may open a differently configured
+     * engine directly, which must not collide with this test's instance lock. */
+    test_close_engines();
+#endif
     fprintf(stderr, "%s: ", entry->name);
     ds4_log(stderr,
             test_failures == before ? DS4_LOG_OK : DS4_LOG_ERROR,

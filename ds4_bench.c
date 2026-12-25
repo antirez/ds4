@@ -64,6 +64,7 @@ typedef struct {
     ds4_tp_options tp;
     bool warm_weights;
     bool quality;
+    bool ngrams_in_ram;
     bool ssd_streaming;
     bool ssd_streaming_cold;
     bool ssd_streaming_full_layers_set;
@@ -328,6 +329,8 @@ static bench_config parse_options(int argc, char **argv) {
             c.backend = DS4_BACKEND_CPU;
         } else if (!strcmp(arg, "--quality")) {
             c.quality = true;
+        } else if (!strcmp(arg, "--ngrams-in-ram")) {
+            c.ngrams_in_ram = true;
         } else if (!strcmp(arg, "--ssd-streaming")) {
             c.ssd_streaming = true;
         } else if (!strcmp(arg, "--ssd-streaming-cold")) {
@@ -664,6 +667,7 @@ int main(int argc, char **argv) {
         .dspark_confidence_threshold = cfg.dspark_confidence_threshold,
         .dspark_confidence_threshold_set = cfg.dspark_confidence_threshold_set,
         .cuda_tensor_parallel = cfg.cuda_tensor_parallel,
+        .ngrams_in_ram = cfg.ngrams_in_ram,
         .ssd_streaming = cfg.ssd_streaming,
         .ssd_streaming_cold = cfg.ssd_streaming_cold,
         .ssd_streaming_full_layers_set = cfg.ssd_streaming_full_layers_set,
@@ -964,6 +968,25 @@ int main(int argc, char **argv) {
             }
 #endif
             const double token_t1 = bench_now_sec();
+            /* Diagnostic: DS4_BENCH_DECODE_LOGITS_HASH prints an FNV-1a hash of
+             * every decode step's full logits, to compare arms bit for bit. */
+            if (!speculative && getenv("DS4_BENCH_DECODE_LOGITS_HASH")) {
+                const int vocab = ds4_engine_vocab_size(engine);
+                float *lg = vocab > 0 ? malloc((size_t)vocab * sizeof(lg[0])) : NULL;
+                if (lg && ds4_session_copy_logits(session, lg, vocab) == vocab) {
+                    uint64_t h = 1469598103934665603ull;
+                    const unsigned char *b = (const unsigned char *)lg;
+                    for (size_t k = 0; k < (size_t)vocab * sizeof(lg[0]); k++) h = (h ^ b[k]) * 1099511628211ull;
+                    fprintf(stderr, "ds4-bench: decode-hash frontier=%d step=%d %016llx\n",
+                            frontier, gen_done, (unsigned long long)h);
+                    const char *dump = getenv("DS4_BENCH_DECODE_LOGITS_DUMP");
+                    if (dump) {
+                        FILE *fp = fopen(dump, "ab");
+                        if (fp) { fwrite(lg, sizeof(lg[0]), (size_t)vocab, fp); fclose(fp); }
+                    }
+                }
+                free(lg);
+            }
             int cycle_tokens = 0;
             for (int j = 0; j < ntok && gen_done < cfg.gen_tokens; j++) {
                 if (toks[j] == eos) {

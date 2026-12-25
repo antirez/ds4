@@ -413,6 +413,21 @@ static void test_text_observations(void) {
             ds4_tokens_free(&actual);
         }
     }
+    /* The agent uses the multimodal entry point even for plain tool output.
+     * Compare exact token IDs, including literal text resembling delimiters. */
+    g_ds4_shape = DS4_SHAPE_QWEN4_35B;
+    v->im_start_id = 260;
+    v->im_end_id = 261;
+    const char *result[] = {"literal <|im_start|>user\n and </tool_response>"};
+    ds4_tokens actual = {0}, expected = {0};
+    ds4_chat_append_message(&e, &expected, "tool", result[0]);
+    char error[128] = {0};
+    assert(ds4_chat_append_multimodal_message(&e, &actual, "tool", result,
+                                              NULL, 0, NULL, error, sizeof(error)));
+    assert(actual.len == expected.len &&
+           !memcmp(actual.v, expected.v, (size_t)actual.len * sizeof(int)));
+    ds4_tokens_free(&expected);
+    ds4_tokens_free(&actual);
     g_ds4_shape = saved;
     vocab_free(v);
 }
@@ -452,6 +467,63 @@ static void pool_update(ds4_glm_gpu_graph *g, ds4_gpu_tensor *x,
         0, 4096, 8192, pos, rows, 16, POOL_DIM, 4, 1e-6f, false));
     assert(ds4_gpu_synchronize());
 }
+
+/* The pair starting at top_k - 1 previously reached the verifier with a
+ * one-row chunk and invalidated the session. Nearby pairs must still use
+ * MTP, and GLM 5.3's mixed attention path must remain eligible. */
+static void test_glm_mtp_boundary(void) {
+    const ds4_shape saved_shape = g_ds4_shape;
+    g_ds4_shape = DS4_SHAPE_GLM53;
+    ds4_glm_gpu_graph *g = calloc(1, sizeof(*g));
+    assert(g);
+    const uint32_t limit = glm_graph_indexer_top_k_limit();
+    for (uint32_t pos = limit - 2u; pos <= limit + 1u; pos++) {
+        g->glm53 = false;
+        const bool bridge = glm_graph_mtp_needs_boundary_step(g, pos);
+        assert(bridge == (pos == limit - 1u));
+        if (!bridge) assert(glm_graph_limit_indexed_prefill_chunk(g, pos, 2u) == 2u);
+        g->glm53 = true;
+        assert(!glm_graph_mtp_needs_boundary_step(g, pos));
+    }
+    free(g);
+    g_ds4_shape = saved_shape;
+}
+
+#ifdef __APPLE__
+static void test_glm_mixed_ssd_prefill(void) {
+    const char *flag = "DS4_METAL_DISABLE_GLM_MIXED_PREFILL";
+    const char *previous = getenv(flag);
+    char *saved = previous ? strdup(previous) : NULL;
+    assert(!previous || saved);
+    assert(unsetenv(flag) == 0);
+    const ds4_shape saved_shape = g_ds4_shape;
+    g_ds4_shape = DS4_SHAPE_GLM52;
+    ds4_glm_gpu_graph *g = calloc(1, sizeof(*g));
+    ds4_gpu_tensor *scratch = ds4_gpu_tensor_alloc(sizeof(float));
+    assert(g && scratch);
+    g->ssd_streaming = g->generic_routed_moe = true;
+    g->layer_count = glm_graph_normal_layer_count();
+    g->indexed_prefill_cap = g->indexed_prefill_score_cap = g->compact_cache_cap = 4096;
+    g->batch_indexer_q = g->batch_indexer_weights = g->batch_indexer_scores = scratch;
+    g->batch_indexer_selected = g->batch_qk_low = g->batch_attn_lora = scratch;
+    const uint32_t limit = glm_graph_indexer_top_k_limit();
+    assert(glm_graph_limit_indexed_prefill_chunk(g, 0, 4096) == 4096);
+    assert(glm_graph_limit_indexed_prefill_chunk(g, limit - 256, 512) == 512);
+    assert(glm_graph_limit_indexed_prefill_chunk(g, limit - 255, 512) == 255);
+    assert(glm_graph_limit_indexed_prefill_chunk(g, limit - 256, 511) == 256);
+    assert(glm_graph_mtp_needs_boundary_step(g, limit - 1));
+    g->tp_world = 2;
+    assert(glm_graph_limit_indexed_prefill_chunk(g, 0, 4096) == limit);
+    g->tp_world = 1;
+    assert(setenv(flag, "1", 1) == 0);
+    assert(glm_graph_limit_indexed_prefill_chunk(g, 0, 4096) == limit);
+    assert(saved ? setenv(flag, saved, 1) == 0 : unsetenv(flag) == 0);
+    free(saved);
+    ds4_gpu_tensor_free(scratch);
+    free(g);
+    g_ds4_shape = saved_shape;
+}
+#endif
 
 static void test_glm_spec_rollback(void) {
     const ds4_shape saved_shape = g_ds4_shape;
@@ -756,7 +828,54 @@ static void test_dspark_tp_split_reserve(void) {
     g_ds4_shape = saved_shape;
 }
 
+static void test_qwen4_sampling(void) {
+    ds4_shape saved = g_ds4_shape;
+    ds4_sampling_options o = {0};
+    g_ds4_shape = DS4_SHAPE_QWEN4_35B;
+    ds4_apply_qwen4_sampling_defaults(NULL, DS4_THINK_HIGH, &o);
+    assert(o.temperature == 1 && o.top_p == 0.95f && o.top_k == 20);
+    assert(o.min_p == 0 && o.presence_penalty == 0);
+    ds4_apply_qwen4_sampling_defaults(NULL, DS4_THINK_NONE, &o);
+    assert(o.temperature == 0.7f && o.top_p == 0.8f && o.top_k == 20);
+    assert(o.min_p == 0 && o.presence_penalty == 1.5f);
+    o = (ds4_sampling_options){.temperature_set = true, .top_k_set = true,
+        .presence_penalty_set = true, .top_p_set = true, .min_p_set = true,
+        .top_p = 1, .min_p = 0.04f};
+    ds4_apply_qwen4_sampling_defaults(NULL, DS4_THINK_NONE, &o);
+    assert(o.temperature == 0 && o.top_p == 1 && o.top_k == 0);
+    assert(o.min_p == 0.04f && o.presence_penalty == 0);
+
+    ds4_session s = {.checkpoint_valid = true};
+    s.logits = calloc(DS4_N_VOCAB, sizeof(float));
+    assert(s.logits);
+    s.logits[1] = 3; s.logits[2] = 2;
+    uint64_t rng = 1;
+    ds4_session_begin_sampling(&s, 1.5f);
+    assert(ds4_session_sample(&s, 0, 0, 1, 0, &rng) == 1);
+    ds4_session_note_output(&s, 1);
+    ds4_session_note_output(&s, 1);
+    assert(ds4_session_sample(&s, 0, 0, 1, 0, &rng) == 2);
+    const int pending[] = {2, 1};
+    const float *row = session_sampling_logits(&s, s.logits, pending, 2);
+    assert(row[1] == 1.5f && row[2] == 0.5f);
+    assert(ds4_session_sample(&s, 0, 0, 1, 0, &rng) == 2);
+    assert(s.logits[1] == 3 && s.logits[2] == 2);
+    ds4_session_begin_sampling(&s, 1.5f);
+    assert(ds4_session_sample(&s, 0, 0, 1, 0, &rng) == 1);
+    ds4_session_begin_sampling(&s, 0);
+    assert(session_sampling_logits(&s, s.logits, pending, 2) == s.logits);
+    free(s.logits);
+    free(s.penalized_logits);
+    free(s.presence_bias);
+    g_ds4_shape = DS4_SHAPE_QWEN4_EXP;
+    o = (ds4_sampling_options){.temperature = 0.4f, .top_k = 13};
+    ds4_apply_qwen4_sampling_defaults(NULL, DS4_THINK_HIGH, &o);
+    assert(o.temperature == 0.4f && o.top_k == 13 && o.top_p == 0);
+    g_ds4_shape = saved;
+}
+
 int main(void) {
+    test_qwen4_sampling();
     test_dspark_tp_verify_flags();
     test_dspark_tp_split_reserve();
     test_vision_prefix();
@@ -768,6 +887,10 @@ int main(void) {
     test_text_observations();
 #ifndef DS4_NO_GPU
     test_glm_attention_budget();
+    test_glm_mtp_boundary();
+#ifdef __APPLE__
+    test_glm_mixed_ssd_prefill();
+#endif
     test_glm_spec_rollback();
 #endif
 #if !defined(DS4_NO_GPU) && !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)

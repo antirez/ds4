@@ -66,6 +66,20 @@ void ds4q_quantize_init(ds4q_type type);
 size_t ds4q_quantize_chunk(ds4q_type type, const float *src, void *dst,
                            int64_t start, int64_t nrows, int64_t ncols,
                            const float *imatrix);
+/* IQ2_XXS with per-column squared weight sums for one FP32 expert. */
+size_t ds4q_iq2_expert(const float *src, void *dst, int64_t nrows, int64_t ncols);
+/* Refine a packed IQ2_XXS or Q2_K up projection against four scaled
+ * principal components of its latent input. pc is [4][cols]. */
+bool ds4q_mistral5_refine(ds4q_type type, const float *src, void *dst,
+                          int rows, int cols, const float *pc);
+/* Multi-threaded row-streaming quantization directly from raw F32 (0), F16 (1), or BF16 (2). */
+size_t ds4q_quantize_raw_mt(ds4q_type dst_type, int src_fmt, const void *src, void *dst,
+                            int64_t nrows, int64_t ncols, int n_threads);
+/* Multi-threaded conversion from OCP packed MXFP4 (adjacent nibble pairs + UE8M0 scales)
+ * into any supported GGUF target type; repacks losslessly when dst_type == DS4Q_TYPE_MXFP4. */
+size_t ds4q_repack_mxfp4_raw_mt(ds4q_type dst_type, const uint8_t *codes,
+                                const uint8_t *scales, void *dst,
+                                int64_t nrows, int64_t ncols, int n_threads);
 
 float ds4q_f16_to_f32(uint16_t bits);
 float ds4q_bf16_to_f32(uint16_t bits);
