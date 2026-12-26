@@ -74052,8 +74052,16 @@ typedef struct {
 
 static void *m5_vis_mm_worker(void *arg) {
     m5_vis_mm_task *t = (m5_vis_mm_task *)arg;
+    const float *weights = t->w->type == DS4_TENSOR_F32 ? tensor_data(t->vm, t->w) : NULL;
     for (uint32_t i = t->tid; i < t->n_tok; i += t->n_threads) {
-        qwen4_ref_matvec(t->vm, t->w, t->x + (size_t)i * t->in_dim, t->y + (size_t)i * t->out_dim);
+        const float *x = t->x + (size_t)i * t->in_dim;
+        float *y = t->y + (size_t)i * t->out_dim;
+        if (weights) {
+            matvec_f32_ctx ctx = {.data = weights, .x = x, .out = y, .in_dim = t->in_dim};
+            matvec_f32_worker(&ctx, 0, t->out_dim);
+        } else {
+            qwen4_ref_matvec(t->vm, t->w, x, y);
+        }
     }
     return NULL;
 }
@@ -74064,15 +74072,9 @@ static void m5_vis_mm_mt(const ds4_model *vm, const ds4_tensor *w,
     const uint32_t out_dim = (uint32_t)(w->ndim >= 2 ? w->dim[1] : 1u);
     uint32_t nt = 8u;
     if (n_tok < nt) nt = n_tok;
-    if (nt <= 1u) {
-        for (uint32_t i = 0; i < n_tok; i++) {
-            qwen4_ref_matvec(vm, w, x + (size_t)i * in_dim, y + (size_t)i * out_dim);
-        }
-        return;
-    }
-    pthread_t th[16];
-    m5_vis_mm_task tasks[16];
-    if (nt > 16u) nt = 16u;
+    if (!nt) return;
+    pthread_t th[8];
+    m5_vis_mm_task tasks[8];
     for (uint32_t k = 0; k < nt; k++) {
         tasks[k].vm = vm; tasks[k].w = w; tasks[k].x = x; tasks[k].y = y;
         tasks[k].n_tok = n_tok; tasks[k].in_dim = in_dim; tasks[k].out_dim = out_dim;
@@ -74092,9 +74094,6 @@ static inline float m5_vis_gelu(float x, bool tanh_approx) {
 }
 
 #ifdef DS4_HAS_MISTRAL5_GPU
-/* Keep the whole stack on device. The patch extractor and final spatial
- * merge are shared with the CPU reference. Only one residual stream crosses
- * the device boundary in each direction. */
 static bool m5_vis_bf16(const ds4_mistral5_vision_weights *vw) {
     if (vw->head_dim != 128) return false;
     for (uint32_t i = 0; i < vw->n_layers; i++) {
@@ -74109,8 +74108,19 @@ static bool m5_vis_bf16(const ds4_mistral5_vision_weights *vw) {
     return true;
 }
 
+#ifdef __APPLE__
+static bool m5_vis_metal_projector(const ds4_mistral5_vision_weights *vw) {
+    /* Both projection outputs fit the four patch rows freed by each merge. */
+    return vw->spatial_merge_size == 2 && vw->proj_dim <= 4ull * vw->dim &&
+           !vw->proj0_b && !vw->proj2_b &&
+           vw->patch_merger->type == DS4_TENSOR_BF16 &&
+           vw->proj0_w->type == DS4_TENSOR_BF16 && vw->proj2_w->type == DS4_TENSOR_BF16;
+}
+#endif
+
 static bool m5_vis_gpu(const ds4_model *vm, const ds4_mistral5_vision_weights *vw,
-                       float *h, const float *cs, const float *sn, uint32_t rows) {
+                       float *h, const float *cs, const float *sn, uint32_t rows,
+                       uint32_t width, float **projected) {
     const uint64_t n = (uint64_t)rows * vw->dim;
     const uint64_t ff = (uint64_t)rows * vw->ff_dim;
     const uint64_t rot = (uint64_t)rows * 64;
@@ -74128,8 +74138,13 @@ static bool m5_vis_gpu(const ds4_model *vm, const ds4_mistral5_vision_weights *v
         ds4_gpu_tensor_write(x, 0, h, n * sizeof(float)) &&
         ds4_gpu_tensor_write(cosine, 0, cs, rot * sizeof(float)) &&
         ds4_gpu_tensor_write(sine, 0, sn, rot * sizeof(float));
+    uint32_t batch = 1;
+#ifdef __APPLE__
+    /* Amortize Metal waits on small grids. Large grids already have long attention passes. */
+    if (rows <= 2048) batch = 6;
+#endif
     for (uint32_t i = 0; ok && i < vw->n_layers; i++) {
-        if (!ds4_gpu_begin_commands()) { ok = false; break; }
+        if (i % batch == 0 && !ds4_gpu_begin_commands()) { ok = false; break; }
 #define M5_VIS_MM(dst, src, field) \
         ds4_gpu_glm53_matmul_bf16(dst, vm->map, vm->size, vw->layer[i].field->abs_offset, \
                                   vw->layer[i].field->dim[0], vw->layer[i].field->dim[1], src, rows)
@@ -74144,9 +74159,35 @@ static bool m5_vis_gpu(const ds4_model *vm, const ds4_mistral5_vision_weights *v
              ds4_gpu_swiglu_tensor(gate, gate, up, ff, 0.0f, 1.0f) &&
              M5_VIS_MM(q, gate, ffn_down) && ds4_gpu_add_tensor(x, x, q, n);
 #undef M5_VIS_MM
-        if (!ds4_gpu_end_commands()) ok = false;
+        if (!ok || i + 1 == vw->n_layers || (i + 1) % batch == 0) {
+            if (!ds4_gpu_end_commands()) ok = false;
+        }
     }
-    if (ok) ok = ds4_gpu_tensor_read(x, 0, h, n * sizeof(float));
+#ifdef __APPLE__
+    if (ok && m5_vis_metal_projector(vw)) {
+        const uint32_t merged = rows / 4u;
+        ok = ds4_gpu_begin_commands();
+        if (ok) {
+            if (vw->pre_proj_norm)
+                ok = ds4_gpu_m5_rmsnorm_tensor(x, x, vm->map, vm->size,
+                        vw->pre_proj_norm->abs_offset, rows, vw->dim, 0, vw->norm_eps);
+            ok = ok && ds4_gpu_m5_vision_project(x, norm, vm->map, vm->size,
+                    vw->patch_merger->abs_offset, vw->proj0_w->abs_offset, vw->proj2_w->abs_offset,
+                    width, merged, vw->dim, vw->proj_dim, vw->gelu_tanh);
+            if (!ds4_gpu_end_commands()) ok = false;
+        }
+        if (ok) {
+            size_t bytes = (size_t)merged * vw->proj_dim * sizeof(float);
+            float *out = xmalloc(bytes);
+            ok = ds4_gpu_tensor_read(x, 0, out, bytes);
+            if (ok) *projected = out;
+            else free(out);
+        }
+    }
+#else
+    (void)width;
+#endif
+    if (ok && !*projected) ok = ds4_gpu_tensor_read(x, 0, h, n * sizeof(float));
     ds4_gpu_tensor_free(x);
     ds4_gpu_tensor_free(norm);
     ds4_gpu_tensor_free(q);
@@ -74374,9 +74415,10 @@ static int mistral5_vision_encode_image(
 
     /* 5. Bidirectional attention and SwiGLU. Keep the CPU reference for
      * small fixtures, CPU inference and non-BF16 encoders. */
+    float *p2 = NULL;
 #ifdef DS4_HAS_MISTRAL5_GPU
     if (gpu && m5_vis_bf16(vw)) {
-        if (!m5_vis_gpu(vm, vw, h, rope_cos, rope_sin, Np)) {
+        if (!m5_vis_gpu(vm, vw, h, rope_cos, rope_sin, Np, Wp, &p2)) {
             free(rope_sin); free(rope_cos); free(h);
             if (err && err_cap) snprintf(err, err_cap, "Mistral 5 vision GPU forward failed");
             return 0;
@@ -74389,6 +74431,10 @@ static int mistral5_vision_encode_image(
         m5_vis_cpu(vm, vw, h, rope_cos, rope_sin, Np);
     }
     free(rope_sin); free(rope_cos);
+    if (p2) {
+        free(h);
+        goto projection_ready;
+    }
 
     /* 6. Optional pre_mm_projector_norm */
     if (vw->pre_proj_norm) {
@@ -74433,9 +74479,11 @@ static int mistral5_vision_encode_image(
             row[d] = m5_vis_gelu(v, vw->gelu_tanh);
         }
     }
-    float *p2 = xmalloc((size_t)Nm * E * sizeof(float));
+    p2 = xmalloc((size_t)Nm * E * sizeof(float));
     m5_vis_mm_mt(vm, vw->proj2_w, p0, p2, Nm);
     free(p0);
+
+projection_ready:
     if (vw->proj2_b) {
         const float *b2 = qwen4_ref_f32(vm, vw->proj2_b);
         for (uint32_t i = 0; i < Nm; i++) {

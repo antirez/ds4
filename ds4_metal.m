@@ -55079,6 +55079,8 @@ enum {
     M5_K_TP_FILTER,
     M5_K_VIS_ROTATE,
     M5_K_VIS_ATTEND,
+    M5_K_VIS_MERGE,
+    M5_K_VIS_GELU,
     M5_K_COUNT
 };
 
@@ -55110,6 +55112,8 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_tp_filter_experts",
     "kernel_m5_vis_rotate",
     "kernel_m5_vis_attend",
+    "kernel_m5_vis_merge",
+    "kernel_m5_vis_gelu",
 };
 
 static id<MTLComputePipelineState> g_m5_pipelines[M5_K_COUNT];
@@ -55144,6 +55148,27 @@ static int m5_dispatch(int kernel, const void *args, size_t args_len,
         ds4_gpu_end_compute_encoder(cb, enc);
         return ds4_gpu_finish_command_buffer(cb, owned, m5_kernel_names[kernel]);
     }
+}
+
+int ds4_gpu_m5_vision_project(
+        ds4_gpu_tensor *x, ds4_gpu_tensor *tmp, const void *map, uint64_t size,
+        uint64_t merger, uint64_t proj0, uint64_t proj2, uint32_t width,
+        uint32_t rows, uint32_t dim, uint32_t out_dim, bool gelu_tanh) {
+    const uint64_t n = (uint64_t)rows * 4u * dim;
+    if (!width || width % 2u || !rows || rows % (width / 2u) ||
+        !dim || n > UINT32_MAX || !out_dim || out_dim > 4u * dim) return 0;
+    const uint32_t shape[] = {width, dim};
+    const uint32_t act[] = {rows * out_dim, gelu_tanh};
+    qwen4_bind b[2];
+    return qwen4_vis_t(&b[0], x, n, "m5 patches") &&
+           qwen4_vis_t(&b[1], tmp, n, "m5 merged patches") &&
+           m5_dispatch(M5_K_VIS_MERGE, shape, sizeof(shape), b, 2,
+                       MTLSizeMake((dim + 255u) / 256u, rows, 1), MTLSizeMake(256, 1, 1)) &&
+           ds4_gpu_glm53_matmul_bf16(x, map, size, merger, 4u * dim, dim, tmp, rows) &&
+           ds4_gpu_glm53_matmul_bf16(tmp, map, size, proj0, dim, out_dim, x, rows) &&
+           m5_dispatch(M5_K_VIS_GELU, act, sizeof(act), &b[1], 1,
+                       MTLSizeMake((act[0] + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1)) &&
+           ds4_gpu_glm53_matmul_bf16(x, map, size, proj2, out_dim, out_dim, tmp, rows);
 }
 
 int ds4_gpu_m5_vision_attention_tensor(
