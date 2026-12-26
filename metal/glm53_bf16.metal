@@ -129,15 +129,17 @@ void glm53_dequantize_bf16(
     reg = (type4x4)values;
 }
 
+/* The tiles stay in F32. A half cannot hold every activation: the last
+ * SwiGLU of the Mistral 5 image encoder goes above 65504. */
 typedef decltype(kernel_mul_mm<
-        half, half4x4, simdgroup_half8x8,
-        half, half2x4, simdgroup_half8x8,
+        float, float4x4, simdgroup_float8x8,
+        float, float2x4, simdgroup_float8x8,
         glm53_bf16_block16, 1, glm53_dequantize_bf16,
         float, float4x4, float, float2x4>) glm53_mul_mm_bf16_t;
 
 template [[host_name("kernel_glm53_mul_mm_bf16_f32")]]
 kernel glm53_mul_mm_bf16_t kernel_mul_mm<
-        half, half4x4, simdgroup_half8x8,
-        half, half2x4, simdgroup_half8x8,
+        float, float4x4, simdgroup_float8x8,
+        float, float2x4, simdgroup_float8x8,
         glm53_bf16_block16, 1, glm53_dequantize_bf16,
-        half, half4x4, float, float2x4>;
+        float, float4x4, float, float2x4>;
