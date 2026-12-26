@@ -55386,8 +55386,9 @@ int ds4_gpu_m5_attn_nope_mqa_tensor(
         merge[1] = b[4];
         if (!qwen4_bind_tensor(&b[4], scratch, bytes, "m5 attn parts")) return 0;
         merge[0] = b[4];
-        return m5_dispatch(M5_K_ATTN_NOPE_MQA, &args, sizeof(args), b, 5,
-                           MTLSizeMake(n_heads, n_tokens, parts), MTLSizeMake(256, 1, 1)) &&
+        const bool pair = n_kv_heads == 1 && n_heads % 2 == 0;
+        return m5_dispatch(pair ? M5_K_ATTN_PAIR : M5_K_ATTN_NOPE_MQA, &args, sizeof(args), b, 5,
+                           MTLSizeMake(pair ? n_heads / 2 : n_heads, n_tokens, parts), MTLSizeMake(256, 1, 1)) &&
                m5_dispatch(M5_K_ATTN_MERGE, &parts, sizeof(parts), merge, 2,
                            MTLSizeMake(n_heads * n_tokens, 1, 1), MTLSizeMake(256, 1, 1));
     }
