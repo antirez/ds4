@@ -3956,6 +3956,12 @@ int ds4_gpu_m5_dsa_select_tensor(
         ds4_gpu_tensor *sel, ds4_gpu_tensor *scores,
         const ds4_gpu_tensor *qi, const ds4_gpu_tensor *wi, const ds4_gpu_tensor *idx_k,
         uint32_t n_tokens, uint32_t pos0, uint32_t idx_heads, uint32_t idx_head_dim, uint32_t top_k);
+#ifdef DS4_ROCM_BUILD
+int ds4_gpu_m5_flash_select_panel(
+        ds4_gpu_tensor *sel, ds4_gpu_tensor *scores,
+        const ds4_gpu_tensor *qi, const ds4_gpu_tensor *wi, const ds4_gpu_tensor *idx_k,
+        uint32_t n_tokens, uint32_t pos0, uint32_t idx_heads, uint32_t idx_head_dim, uint32_t top_k);
+#endif
 /* During decode the DSA scores are dead after top-k. Reuse that space
  * for partial softmaxes when available. */
 int ds4_gpu_m5_attn_nope_mqa_tensor(
@@ -4007,6 +4013,30 @@ int ds4_gpu_m5_project_q8_tensor(
         const void *map, uint64_t size, const uint64_t *offsets, const uint32_t *rows,
         uint32_t count, uint32_t tokens, uint32_t cols);
 #endif
+#ifdef DS4_ROCM_BUILD
+/* 1 enqueued, 0 unsupported, -1 invalid input or launch failure. */
+int ds4_gpu_m5_flash_project_q8_tensor(
+        ds4_gpu_tensor *const *out, const ds4_gpu_tensor *x, const void *map, uint64_t size,
+        const uint64_t *offsets, const uint32_t *rows, uint32_t n, uint32_t T, uint32_t K);
+int ds4_gpu_m5_flash_mass_tensor(ds4_gpu_tensor *arg, const ds4_gpu_tensor *scores);
+int ds4_gpu_m5_flash_pair_norm_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *emb, const ds4_gpu_tensor *hidden,
+        const ds4_gpu_tensor *previous, uint32_t previous_rows,
+        const void *map, uint64_t size, uint64_t enorm, uint64_t hnorm,
+        uint32_t rows, uint32_t dim, float eps);
+/* 1 completed, 0 use separate projections, -1 failed. */
+int ds4_gpu_m5_flash_try_prefill_pair(
+        ds4_gpu_tensor *part, ds4_gpu_tensor *hidden, const ds4_gpu_tensor *latent,
+        const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts,
+        const void *map, uint64_t size, uint64_t up_off, uint64_t dn_off, uint32_t T, float clamp);
+int ds4_gpu_m5_flash_q2_group(
+        ds4_gpu_tensor *out, ds4_gpu_tensor *h, ds4_gpu_tensor *part, ds4_gpu_tensor *groups,
+        const ds4_gpu_tensor *latent, const ds4_gpu_tensor *idx, const ds4_gpu_tensor *wt,
+        const void *map, uint64_t size, uint64_t up_off, uint64_t dn_off, uint32_t T, float clamp);
+int ds4_gpu_m5_flash_draft_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+        const void *model_map, uint64_t model_size, uint64_t w_offset, int wide_mtp, int greedy);
+#endif
+
 int ds4_gpu_m5_dense_gemv_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         const void *model_map, uint64_t model_size, uint64_t w_offset, uint32_t weight_type,
