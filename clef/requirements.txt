@@ -1,0 +1,7 @@
+numpy>=1.26
+huggingface-hub>=0.25
+requests>=2
+regex
+safetensors>=0.4
+tiktoken>=0.7
+torch>=2.6
