@@ -506,12 +506,13 @@ void kernel_mul_mv_q8_0_f32_impl(
         args, src0, src1, dst, shmem, tgpig, tiisg, sgitg, (constant ds4_metal_args_mv_rope *)nullptr);
 }
 
-/* Short V4.1 Q8 projections have only five or nine eight-block K tiles.
+/* Short Q8 projections have only a few eight-block K tiles: five or nine
+ * for V4.1, four for the V4 Flash q_b (K=1024).
  * Map a whole output row to one physical SIMD group while retaining the four
  * logical accumulators and both reductions of the NSG=4 reference kernel.
  * All physical groups then execute the last K tile, without a cross-group
  * barrier. */
-template<short NB, bool ROUND_IN>
+template<short NB, bool ROUND_IN, bool ROUND_OUT = true>
 static inline float ds4_q8_short_value(
         constant ds4_metal_args_mul_mv &args,
         device const char *weights, device const char *input,
@@ -536,7 +537,7 @@ static inline float ds4_q8_short_value(
     FOR_UNROLL (short i = 0; i < 4; ++i) partial[i] = simd_sum(partial[i]);
     const float slot = lane < 4 ? partial[lane] : 0.f;
     const float value = simd_sum(slot);
-    return ds4_bf16_round(value);
+    return ROUND_OUT ? ds4_bf16_round(value) : value;
 }
 
 // One simdgroup group per activation row, each running the single-row
@@ -854,6 +855,23 @@ kernel void kernel_mul_mv_q8_0_f32(
         ushort tiisg[[thread_index_in_simdgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
     kernel_mul_mv_q8_0_f32_plain_impl<N_R0_Q8_0, constant ds4_metal_args_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
+}
+
+// K=1024 with NSG=4 leaves one eight-block tile per simdgroup, so the
+// two-row kernel spends most of its time in the cross-group reduction.
+// Four rows per threadgroup, one per simdgroup, with the same sums as
+// kernel_mul_mv_q8_0_f32 (see ds4_q8_short_value). Needs ne01 % 4 == 0.
+[[host_name("kernel_mul_mv_q8_0_f32_k1024")]]
+kernel void kernel_mul_mv_q8_0_f32_k1024(
+        constant ds4_metal_args_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const float value = ds4_q8_short_value<32, false, false>(args, src0, src1, tgpig, tiisg, sgitg);
+    if (tiisg == 0) ((device float *) dst)[tgpig.x*4u + sgitg] = value;
 }
 
 // Four output rows reuse each activation load. The K walk, eight-term
