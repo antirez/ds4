@@ -373,6 +373,17 @@ int main(void) {
                  "top-p");
     compare_case(logits, scratch, semantic_n, 0.8f, 64, 0.9f, 0.05f,
                  "top-k");
+    /* A late winner after tied blocks must survive SIMD pruning and
+     * a partial final block. Equal logits retain the earlier token IDs. */
+    float block_logits[67] = {0};
+    block_logits[63] = 1.0f;
+    block_logits[66] = 2.0f;
+    compare_case(block_logits, scratch, 67, 1.0f, 20, 1.0f, 0.0f,
+                 "top-k-block-ties-and-tail");
+    /* A NaN must not hide a valid candidate in the same block. */
+    block_logits[48] = NAN;
+    compare_case(block_logits, scratch, 67, 1.0f, 20, 1.0f, 0.0f,
+                 "top-k-block-nan");
     CHECK(unsetenv("DS4_CPU_DISABLE_UNROLLED_ARGMAX") == 0,
           "select unrolled argmax default");
     compare_case(logits, scratch, semantic_n, 0.0f, 0, 1.0f, 0.05f,
