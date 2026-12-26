@@ -4,6 +4,7 @@
 #include "ds4_tp.h"
 #include "ds4_help.h"
 #include "ds4_prompt_prefix.h"
+#include "ds4_transcript.h"
 #include "linenoise.h"
 
 /* ds4 CLI.
@@ -384,6 +385,7 @@ typedef struct {
     bool last_output_newline;
     char pending[16];
     size_t pending_len;
+    ds4_transcript_text *reply;
 } token_printer;
 
 static bool bytes_has_prefix(const char *p, size_t n, const char *prefix) {
@@ -412,6 +414,7 @@ static void token_printer_write_char(token_printer *p, char c) {
     }
     fputc((unsigned char)c, p->fp);
     p->last_output_newline = c == '\n';
+    if (p->reply) ds4_transcript_text_append(p->reply, &c, 1);
 }
 
 static void token_printer_process(token_printer *p, const char *text, size_t len, bool finish) {
@@ -485,6 +488,7 @@ static void token_printer_write_text(token_printer *p, const char *text, size_t 
     } else if (len) {
         fwrite(text, 1, len, p->fp);
         p->last_output_newline = text[len - 1] == '\n';
+        if (p->reply) ds4_transcript_text_append(p->reply, text, len);
     }
 }
 
@@ -1372,11 +1376,7 @@ static int run_generation(ds4_engine *engine, const cli_config *cfg) {
 }
 
 static char *trim_inplace(char *s) {
-    while (*s && isspace((unsigned char)*s)) s++;
-    char *end = s + strlen(s);
-    while (end > s && isspace((unsigned char)end[-1])) end--;
-    *end = '\0';
-    return s;
+    return ds4_transcript_trim(s);
 }
 
 static void print_repl_help(void) {
@@ -1389,6 +1389,9 @@ static void print_repl_help(void) {
     puts("  /power N       Set GPU duty cycle percentage, 1..100.");
     puts("  /steer F       Set FFN steering for subsequent tokens; no value shows it.");
     puts("  /read FILE     Submit a text file, PNG, or JPEG.");
+    puts("  /save FILE     Write a readable SYSTEM:/USER:/ASSISTANT: transcript.");
+    puts("                 Human-readable export, not token-for-token replay;");
+    puts("                 saved assistant text can include reasoning.");
     puts("  /quit, /exit   Leave the prompt.");
     puts("  Ctrl+C         Stop generation and return to the prompt.");
 }
@@ -1429,6 +1432,8 @@ typedef struct {
     int think_prefix_pos;
     int think_prefix_tokens;
     bool initial_system_text;
+    ds4_transcript log;
+    ds4_transcript_text reply;
 } repl_chat;
 
 static void repl_chat_free(repl_chat *chat);
@@ -1538,9 +1543,34 @@ static int repl_chat_create_session(ds4_engine *engine, repl_chat *chat, int ctx
     return 0;
 }
 
+static void repl_chat_save_turn(repl_chat *chat, const char *user_text,
+                                const ds4_vision_embedding *image) {
+    const char *user = user_text ? user_text : "";
+    if (image && !user[0]) user = "[image]";
+    ds4_transcript_add(&chat->log, DS4_TRANSCRIPT_USER, user);
+    ds4_transcript_add(&chat->log, DS4_TRANSCRIPT_ASSISTANT,
+                       chat->reply.ptr ? chat->reply.ptr : "");
+    ds4_transcript_text_reset(&chat->reply);
+}
+
 static int repl_chat_init(ds4_engine *engine, repl_chat *chat, const cli_config *cfg) {
     memset(chat, 0, sizeof(*chat));
     chat->initial_system_text = cfg->gen.system && cfg->gen.system[0];
+    if (chat->initial_system_text &&
+        ds4_transcript_set_system(&chat->log, cfg->gen.system) != 0) {
+        fprintf(stderr, "ds4: out of memory recording the system prompt\n");
+        return 1;
+    }
+    for (size_t i = 0; i < cfg->gen.prefix.count; i++) {
+        const ds4_prompt_prefix_turn *turn = &cfg->gen.prefix.turns[i];
+        ds4_transcript_role role = turn->role == DS4_PROMPT_PREFIX_ASSISTANT
+            ? DS4_TRANSCRIPT_ASSISTANT : DS4_TRANSCRIPT_USER;
+        if (ds4_transcript_add(&chat->log, role, turn->content) != 0) {
+            fprintf(stderr, "ds4: out of memory recording prefix turns\n");
+            ds4_transcript_free(&chat->log);
+            return 1;
+        }
+    }
     ds4_chat_begin(engine, &chat->transcript);
     const bool mistral = ds4_engine_is_mistral5(engine);
     if (mistral && chat->initial_system_text)
@@ -1553,6 +1583,7 @@ static int repl_chat_init(ds4_engine *engine, repl_chat *chat, const cli_config 
     ds4_prompt_prefix_append(engine, &chat->transcript, &cfg->gen.prefix);
     if (repl_chat_create_session(engine, chat, cfg->gen.ctx_size) != 0) {
         ds4_tokens_free(&chat->transcript);
+        ds4_transcript_free(&chat->log);
         return 1;
     }
     if (cfg->gen.prefix.count == 0) return 0;
@@ -1592,6 +1623,8 @@ static void repl_chat_free(repl_chat *chat) {
     ds4_tokens_free(&chat->transcript);
     repl_chat_trim_images(chat, 0);
     free(chat->images);
+    ds4_transcript_free(&chat->log);
+    ds4_transcript_text_free(&chat->reply);
     memset(chat, 0, sizeof(*chat));
 }
 
@@ -1620,6 +1653,7 @@ static int chat_generate(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
     ds4_think_mode think_mode = ds4_think_mode_for_context(cfg->gen.think_mode,
                                                            chat->ctx_size);
     if (!repl_chat_apply_think_prefix(engine, chat, think_mode)) return 1;
+    ds4_transcript_text_reset(&chat->reply);
     const int rollback_len = chat->transcript.len;
     const size_t rollback_images = chat->image_count;
     if (image) {
@@ -1685,6 +1719,7 @@ static int chat_generate(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
         .in_think = ds4_think_mode_enabled(think_mode),
         .use_color = isatty(fileno(stdout)) != 0,
         .last_output_newline = true,
+        .reply = &chat->reply,
     };
 
     print_injection(&printer, cfg->gen.inject);
@@ -1736,6 +1771,8 @@ static int chat_generate(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
             cli_dist_busy_set(cfg, false);
             if (ntok < 0) {
                 fprintf(stderr, "ds4: decode failed: %s\n", err);
+                token_printer_finish(&printer);
+                repl_chat_save_turn(chat, user_text, image);
                 return 1;
             }
         } else {
@@ -1763,6 +1800,8 @@ static int chat_generate(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
             if (eval_rc != 0) {
                 fprintf(stderr, "ds4: decode failed: %s\n", err);
                 ds4_session_invalidate(chat->session);
+                token_printer_finish(&printer);
+                repl_chat_save_turn(chat, user_text, image);
                 return 1;
             }
             if (generated >= max_tokens) break;
@@ -1795,8 +1834,11 @@ static int chat_generate(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
         chat->transcript.len = rollback_len;
         repl_chat_trim_images(chat, rollback_images);
         ds4_session_invalidate(chat->session);
-    } else if (repl_chat_assistant_turn_uses_eos(engine)) {
-        ds4_tokens_push(&chat->transcript, ds4_token_eos(engine));
+        ds4_transcript_text_reset(&chat->reply);
+    } else {
+        if (repl_chat_assistant_turn_uses_eos(engine))
+            ds4_tokens_push(&chat->transcript, ds4_token_eos(engine));
+        repl_chat_save_turn(chat, user_text, image);
     }
 
     const double prefill_s = t_prefill1 - t_prefill0;
@@ -1952,6 +1994,20 @@ static int run_repl(ds4_engine *engine, cli_config *cfg) {
         } else if (!strcmp(cmd, "/quit") || !strcmp(cmd, "/exit")) {
             linenoiseFree(line);
             break;
+        } else if (!strncmp(cmd, "/save", 5) && (cmd[5] == '\0' || isspace((unsigned char)cmd[5]))) {
+            char *path = trim_inplace(cmd + 5);
+            if (!path[0]) {
+                fprintf(stderr, "Usage: /save <file>\n");
+            } else {
+                char save_err[256] = {0};
+                if (ds4_transcript_save(&chat.log, path, save_err, sizeof(save_err)) != 0) {
+                    fprintf(stderr, "ds4: %s\n", save_err);
+                } else {
+                    size_t n = ds4_transcript_message_count(&chat.log);
+                    printf("Saved %zu message%s to %s.\n",
+                           n, n == 1 ? "" : "s", path);
+                }
+            }
         } else if (!strncmp(cmd, "/read", 5) && (cmd[5] == '\0' || isspace((unsigned char)cmd[5]))) {
             char *path = trim_inplace(cmd + 5);
             if (!path[0]) {

@@ -40,6 +40,7 @@ before changing the default downloads.
 - `ds4.c`: model loading, tokenizer, CPU reference code, Metal graph scheduling,
   sessions, disk-cache payload serialization.
 - `ds4_cli.c`: command line, linenoise REPL, interactive transcript handling.
+- `ds4_transcript.c`: REPL `/save FILE` text history and SYSTEM:/USER:/ASSISTANT: formatting.
 - `ds4_server.c`: OpenAI/Anthropic compatible HTTP API, worker queue, streaming,
   tool-call mapping, disk KV cache policy.
 - `ds4_metal.m`: Objective-C Metal runtime and kernel wrappers.
