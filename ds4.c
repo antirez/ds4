@@ -46468,52 +46468,18 @@ static bool cpu_load_directional_steering(ds4_engine *e) {
     return true;
 }
 
-static void utf8_put(char **p, uint32_t cp) {
-    if (cp <= 0x7f) {
-        *(*p)++ = (char)cp;
-    } else if (cp <= 0x7ff) {
-        *(*p)++ = (char)(0xc0 | (cp >> 6));
-        *(*p)++ = (char)(0x80 | (cp & 0x3f));
-    } else if (cp <= 0xffff) {
-        *(*p)++ = (char)(0xe0 | (cp >> 12));
-        *(*p)++ = (char)(0x80 | ((cp >> 6) & 0x3f));
-        *(*p)++ = (char)(0x80 | (cp & 0x3f));
-    } else {
-        *(*p)++ = (char)(0xf0 | (cp >> 18));
-        *(*p)++ = (char)(0x80 | ((cp >> 12) & 0x3f));
-        *(*p)++ = (char)(0x80 | ((cp >> 6) & 0x3f));
-        *(*p)++ = (char)(0x80 | (cp & 0x3f));
+static void gpt2_put(char **p, uint8_t b) {
+    if (b >= 33 && b <= 126) {
+        *(*p)++ = (char)b;
+        return;
     }
-}
-
-static uint32_t gpt2_byte_to_codepoint(uint8_t b) {
-    if ((b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174)) {
-        return b;
-    }
-
-    uint32_t n = 0;
-    for (uint32_t x = 0; x < 256; x++) {
-        if ((x >= 33 && x <= 126) || (x >= 161 && x <= 172) || (x >= 174)) {
-            continue;
-        }
-        if (x == b) return 256 + n;
-        n++;
-    }
-    return b;
-}
-
-/* GPT-2 byte-level BPE first maps raw bytes to printable Unicode codepoints
- * so merges can operate on UTF-8 strings without losing byte identity. */
-static char *byte_encode(ds4_str in, uint64_t *out_len) {
-    char *out = xmalloc((size_t)in.len * 4 + 1);
-    char *p = out;
-
-    for (uint64_t i = 0; i < in.len; i++) {
-        utf8_put(&p, gpt2_byte_to_codepoint((uint8_t)in.ptr[i]));
-    }
-    *p = '\0';
-    *out_len = (uint64_t)(p - out);
-    return out;
+    /* GPT-2 assigns the excluded bytes consecutive codepoints starting at 256. */
+    uint32_t cp = b;
+    if (b <= 32) cp = 256u + b;
+    else if (b <= 160) cp = 256u + 33 + (b - 127);
+    else if (b == 173) cp = 256u + 33 + 34;
+    *(*p)++ = (char)(0xc0 | (cp >> 6));
+    *(*p)++ = (char)(0x80 | (cp & 0x3f));
 }
 
 static int utf8_len_from_first_byte(uint8_t c) {
@@ -46524,98 +46490,130 @@ static int utf8_len_from_first_byte(uint8_t c) {
     return 1;
 }
 
-typedef struct {
-    char *ptr;
-    uint64_t len;
-} owned_str;
-
-static owned_str owned_copy(const char *ptr, uint64_t len) {
-    owned_str s;
-    s.ptr = xmalloc((size_t)len);
-    memcpy(s.ptr, ptr, (size_t)len);
-    s.len = len;
-    return s;
-}
-
-/* Look up the merge rank for two adjacent BPE symbols. */
-static int bpe_rank(const ds4_vocab *vocab, const owned_str *a, const owned_str *b) {
-    const size_t gap = vocab->tiktoken_bpe ? 0u : 1u;
-    uint64_t len = a->len + gap + b->len;
-    char stack[512];
-    char *buf = len <= sizeof(stack) ? stack : xmalloc((size_t)len);
-    memcpy(buf, a->ptr, a->len);
-    if (gap) buf[a->len] = ' ';
-    memcpy(buf + a->len + gap, b->ptr, b->len);
-    int rank = -1;
-    table_get(vocab->tiktoken_bpe ? &vocab->token_to_id : &vocab->merge_rank, buf, len, &rank);
-    if (vocab->tiktoken_bpe &&
-        (rank < vocab->tiktoken_bpe_min_id || rank >= vocab->tiktoken_bpe_max_id)) {
-        rank = -1;
+/* Adjacent symbols remain contiguous in the encoded piece after every merge. */
+static inline int bpe_rank(const ds4_vocab *vocab, const ds4_str *a, const ds4_str *b, char *pair) {
+    const str_i32_table *table = &vocab->token_to_id;
+    const char *key = a->ptr;
+    uint64_t len = a->len + b->len;
+    if (!vocab->tiktoken_bpe) {
+        memcpy(pair, a->ptr, a->len);
+        pair[a->len] = ' ';
+        memcpy(pair + a->len + 1, b->ptr, b->len);
+        key = pair;
+        len++;
+        table = &vocab->merge_rank;
     }
-    if (buf != stack) free(buf);
+    int rank;
+    if (!table_get(table, key, len, &rank) || rank < 0) return INT32_MAX;
+    if (vocab->tiktoken_bpe &&
+        (rank < vocab->tiktoken_bpe_min_id || rank >= vocab->tiktoken_bpe_max_id)) return INT32_MAX;
     return rank;
 }
 
-/* Apply byte-level BPE to one regex-like pre-tokenized piece and emit token ids. */
+static int bpe_child_min(const int *tree, size_t i) {
+    const int a = tree[2 * i], b = tree[2 * i + 1];
+    return a < b ? a : b;
+}
+
+static void bpe_set_rank(int *tree, size_t i, int rank) {
+    while (tree[i] != rank) {
+        tree[i] = rank;
+        if (i == 1) break;
+        i /= 2;
+        rank = bpe_child_min(tree, i);
+    }
+}
+
+/* Each leaf ranks the pair starting at its original position. Follow the
+ * leftmost minimum, then update only pairs touching the merged symbol. */
+static size_t bpe_merge_long(const ds4_vocab *vocab, ds4_str *sym, size_t n, char *pair) {
+    struct link { size_t prev, next; };
+    const size_t base = next_pow2(n);
+    struct link *links = xcalloc(n, sizeof(*links));
+    int *tree = xcalloc(2 * base, sizeof(*tree));
+    for (size_t i = 0; i < n; i++) {
+        links[i] = (struct link){ i ? i - 1 : 0, i + 1 };
+        tree[base + i] = i + 1 < n ? bpe_rank(vocab, &sym[i], &sym[i + 1], pair) : INT32_MAX;
+    }
+    for (size_t i = n; i < base; i++) tree[base + i] = INT32_MAX;
+    for (size_t i = base - 1; i; i--) tree[i] = bpe_child_min(tree, i);
+
+    while (tree[1] != INT32_MAX) {
+        size_t i = 1;
+        while (i < base) i = 2 * i + (tree[2 * i] != tree[i]);
+        i -= base;
+        const size_t j = links[i].next, next = links[j].next;
+        sym[i].len += sym[j].len;
+        links[i].next = next;
+        if (next < n) links[next].prev = i;
+        bpe_set_rank(tree, base + j, INT32_MAX);
+        bpe_set_rank(tree, base + i, next < n ? bpe_rank(vocab, &sym[i], &sym[next], pair) : INT32_MAX);
+        if (i) {
+            const size_t prev = links[i].prev;
+            bpe_set_rank(tree, base + prev, bpe_rank(vocab, &sym[prev], &sym[i], pair));
+        }
+    }
+    size_t count = 0;
+    for (size_t i = 0; i < n; i = links[i].next) sym[count++] = sym[i];
+    free(tree);
+    free(links);
+    return count;
+}
+
+/* Each input byte maps to one GPT-2 codepoint of at most two UTF-8 bytes. */
 static void bpe_emit_piece(const ds4_vocab *vocab, ds4_str raw_piece, token_vec *out) {
-    uint64_t encoded_len = 0;
-    char *encoded = byte_encode(raw_piece, &encoded_len);
+    /* Explicit merge keys need a second copy of at most one piece plus a space. */
+    enum { LOCAL = 32 };
+    char bytes[4 * LOCAL + 1];
+    char *encoded = raw_piece.len <= LOCAL ? bytes :
+        xcalloc(raw_piece.len + 1, vocab->tiktoken_bpe ? 2 : 4);
+    char *p = encoded;
+    for (uint64_t i = 0; i < raw_piece.len; i++) {
+        gpt2_put(&p, (uint8_t)raw_piece.ptr[i]);
+    }
+    const uint64_t encoded_len = (uint64_t)(p - encoded);
     if (vocab->tiktoken_bpe) {
         int id = -1;
         if (table_get(&vocab->token_to_id, encoded, encoded_len, &id) &&
             id >= vocab->tiktoken_bpe_min_id && id < vocab->tiktoken_bpe_max_id) {
             token_vec_push(out, id);
-            free(encoded);
+            if (encoded != bytes) free(encoded);
             return;
         }
     }
 
-    int n_sym = 0;
-    int cap_sym = 32;
-    owned_str *sym = xcalloc((size_t)cap_sym, sizeof(sym[0]));
-
+    ds4_str local[LOCAL];
+    ds4_str *sym = raw_piece.len <= LOCAL ? local : xcalloc(raw_piece.len, sizeof(*sym));
+    size_t n_sym = 0;
     for (uint64_t off = 0; off < encoded_len;) {
-        int n = utf8_len_from_first_byte((uint8_t)encoded[off]);
-        if (off + (uint64_t)n > encoded_len) n = 1;
-        if (n_sym == cap_sym) {
-            cap_sym *= 2;
-            sym = xrealloc(sym, (size_t)cap_sym * sizeof(sym[0]));
-        }
-        sym[n_sym++] = owned_copy(encoded + off, (uint64_t)n);
+        const int n = (uint8_t)encoded[off] < 128 ? 1 : 2;
+        sym[n_sym++] = (ds4_str){ encoded + off, (uint64_t)n };
         off += (uint64_t)n;
     }
 
-    for (;;) {
-        int best_i = -1;
-        int best_rank = INT32_MAX;
-
-        for (int i = 0; i + 1 < n_sym; i++) {
-            int rank = bpe_rank(vocab, &sym[i], &sym[i + 1]);
-            if (rank >= 0 && rank < best_rank) {
-                best_rank = rank;
-                best_i = i;
+    if (sym != local) {
+        n_sym = bpe_merge_long(vocab, sym, n_sym, p);
+    } else {
+        /* The whole-piece lookup already ruled out the last tiktoken merge. */
+        const size_t stop = vocab->tiktoken_bpe ? 2 : 1;
+        while (n_sym > stop) {
+            size_t best = n_sym;
+            int best_rank = INT32_MAX;
+            for (size_t i = 0; i + 1 < n_sym; i++) {
+                int rank = bpe_rank(vocab, &sym[i], &sym[i + 1], p);
+                if (rank < best_rank) {
+                    best_rank = rank;
+                    best = i;
+                }
             }
+            if (best == n_sym) break;
+            sym[best].len += sym[best + 1].len;
+            memmove(sym + best + 1, sym + best + 2, (n_sym - best - 2) * sizeof(*sym));
+            n_sym--;
         }
-
-        if (best_i < 0) break;
-
-        owned_str merged;
-        merged.len = sym[best_i].len + sym[best_i + 1].len;
-        merged.ptr = xmalloc((size_t)merged.len);
-        memcpy(merged.ptr, sym[best_i].ptr, (size_t)sym[best_i].len);
-        memcpy(merged.ptr + sym[best_i].len, sym[best_i + 1].ptr, (size_t)sym[best_i + 1].len);
-
-        free(sym[best_i].ptr);
-        free(sym[best_i + 1].ptr);
-        sym[best_i] = merged;
-
-        for (int j = best_i + 1; j + 1 < n_sym; j++) {
-            sym[j] = sym[j + 1];
-        }
-        n_sym--;
     }
 
-    for (int i = 0; i < n_sym; i++) {
+    for (size_t i = 0; i < n_sym; i++) {
         int token = -1;
         if (table_get(&vocab->token_to_id, sym[i].ptr, sym[i].len, &token)) {
             token_vec_push(out, token);
@@ -46626,11 +46624,9 @@ static void bpe_emit_piece(const ds4_vocab *vocab, ds4_str raw_piece, token_vec 
                 }
             }
         }
-        free(sym[i].ptr);
     }
-
-    free(sym);
-    free(encoded);
+    if (sym != local) free(sym);
+    if (encoded != bytes) free(encoded);
 }
 
 static uint64_t next_utf8_char(const char *s, uint64_t len, uint64_t pos) {
@@ -46962,6 +46958,12 @@ static void bpe_tokenize_text_glm4(const ds4_vocab *vocab, const char *text, tok
 #include "ds4_qwen4_unicode.inc"
 
 static bool qwen4_urange_has(const ds4_qwen4_urange *r, size_t n, uint32_t cp) {
+    /* The ASCII entries occupy at most the first two ranges in each table. */
+    if (cp < 128) {
+        for (size_t i = 0; i < n && r[i].lo <= cp; i++)
+            if (cp <= r[i].hi) return true;
+        return false;
+    }
     size_t lo = 0, hi = n;
     while (lo < hi) {
         const size_t mid = (lo + hi) / 2;
