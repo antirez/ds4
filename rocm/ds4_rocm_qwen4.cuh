@@ -1309,19 +1309,22 @@ static int dense_half_product(float *out, const __half *w, const __half *x,
         char revision[128] = {};
         if (hipblasLtGetVersion(g_hipblaslt, &version) == HIPBLAS_STATUS_SUCCESS &&
             hipblasLtGetGitRevision(g_hipblaslt, revision) == HIPBLAS_STATUS_SUCCESS &&
-            version == 100401 && !strcmp(revision, "8d1ae90e")) {
+            version == 100401 && (!strcmp(revision, "8d1ae90e") || !strcmp(revision, "39d8d603"))) {
+            // ROCm 10.1 ships the same 1.4.1 library at revision 39d8d603 with
+            // the solution table shifted: its MT96x96x32 WMMA kernel is 2542.
+            const int lt_index = !strcmp(revision, "39d8d603") ? 2542 : 2539;
             // Long WMMA accumulation failed the independent FP32 projection
             // bound. Sum shorter K segments; retain the original row strides.
             const unsigned segment = K > 4096 ? 1024 : K;
             const unsigned tail = K % segment ? K % segment : segment;
-            if (hipblaslt_gemm_plan_get(M,T,segment,label,HIP_R_32F,2539,stride,K) &&
-                hipblaslt_gemm_plan_get(M,T,tail,label,HIP_R_32F,2539,stride,K)) {
+            if (hipblaslt_gemm_plan_get(M,T,segment,label,HIP_R_32F,lt_index,stride,K) &&
+                hipblaslt_gemm_plan_get(M,T,tail,label,HIP_R_32F,lt_index,stride,K)) {
                 // Preflight every layout before writing any output: fallback
                 // must not consume a partially accumulated product.
                 for (unsigned k = 0; k < K; k += segment) {
                     const unsigned n = std::min(segment,K-k);
                     cuda_hipblaslt_gemm_plan *p = hipblaslt_gemm_plan_get(
-                        M,T,n,label,HIP_R_32F,2539,stride,K);
+                        M,T,n,label,HIP_R_32F,lt_index,stride,K);
                     const float add = k ? 1.0f : beta;
                     if (!p || !hipblaslt_ok(hipblasLtMatmul(g_hipblaslt,p->desc,
                         &alpha,w+k,p->a_desc,x+k,p->b_desc,&add,
