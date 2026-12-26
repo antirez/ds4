@@ -1235,6 +1235,66 @@ kernel void kernel_m5_moe_up_sqrelu_mxfp4(
     }
 }
 
+/* One thread per block of 32 columns. A zero of either sign contributes nothing. */
+kernel void kernel_m5_moe_up_order(
+        constant uint2 &shape, device const uchar *down, device ushort *order,
+        uint e [[threadgroup_position_in_grid]], uint block [[thread_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint rows = shape.x, cols = shape.y, stride = cols / 32 * 17;
+    uint mask = 0;
+    if (block < cols / 32) {
+        device const uchar *b = down + (ulong)e * rows * stride + block * 17;
+        uchar codes[16] = {};
+        for (uint r = 0; r < rows; r++, b += stride) {
+            for (uint i = 0; i < 16; i++) codes[i] |= b[1 + i];
+        }
+        for (uint i = 0; i < 16; i++) {
+            if (codes[i] & 7) mask |= 1u << i;
+            if (codes[i] & 112) mask |= 1u << (i + 16);
+        }
+    }
+    threadgroup uint counts[8];
+    const uint live = popcount(mask);
+    uint first = simd_prefix_exclusive_sum(live);
+    const uint n = simd_sum(live);
+    if (!lane) counts[sg] = n;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (block >= cols / 32) return;
+    for (uint i = 0; i < sg; i++) first += counts[i];
+    uint last = cols - (block * 32 - first);
+    device ushort *dst = order + e * cols;
+    for (uint i = 0; i < 32; i++) {
+        const ushort row = block * 32 + i;
+        if (mask & (1u << i)) dst[first++] = row;
+        else dst[--last] = row | 0x8000;
+    }
+}
+
+kernel void kernel_m5_moe_up_sparse(
+        constant ds4_metal_args_m5_moe_up &a,
+        device const float *latent, device const int *ids, device const char *up,
+        device float *out, device const ushort *order,
+        uint3 group [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint slot = group.z * a.top_k + group.y;
+    const int e = ids[slot];
+    if (e < 0) return;
+    const uint i = group.x * 8 + sg * 2;
+    const ushort2 pair = ((device const ushort2 *)(order + e * a.ff_exp))[i / 2];
+    const uint r0 = pair.x & 0x7fff, r1 = pair.y & 0x7fff;
+    float2 v = 0;
+    if (pair.x < 0x8000) {
+        device const char *w = up + (ulong)e * a.exp_bytes;
+        v = m5_mxfp4_dot2(w + r0 * a.row_bytes, w + r1 * a.row_bytes, pair.y < 0x8000,
+                           latent + group.z * a.latent_dim, a.latent_dim, lane);
+    }
+    if (!lane) {
+        device float *h = out + slot * a.ff_exp;
+        h[r0] = m5_sqrelu_val(v.x, a.clamp_scale);
+        h[r1] = m5_sqrelu_val(v.y, a.clamp_scale);
+    }
+}
+
 kernel void kernel_m5_moe_down_accum_mxfp4(
         constant ds4_metal_args_m5_moe_down & args,
         device const float   *h_in,    /* [T][K][FE] */

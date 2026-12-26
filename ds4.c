@@ -5250,6 +5250,9 @@ typedef struct {
     ds4_tensor *m5_moe_down_proj;
     ds4_tensor *m5_moe_up_norm;
     ds4_tensor *m5_moe_up_proj;
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    ds4_gpu_tensor *m5_up_order;
+#endif
     ds4_tensor *m5_idx_q_norm;
     ds4_tensor *m5_idx_q_norm_bias;
     ds4_tensor *m5_idx_wq_b;
@@ -10066,6 +10069,10 @@ static void dspark_weights_bind_optional(
 }
 
 static void weights_free(ds4_weights *w) {
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    for (uint32_t il = 0; il < DS4_MAX_LAYER; il++)
+        ds4_gpu_tensor_free(w->layer[il].m5_up_order);
+#endif
     memset(w, 0, sizeof(*w));
 }
 
@@ -76043,9 +76050,15 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                         m->map, m->size, l->ffn_down_exps->abs_offset + (uint64_t)exp_first * dn_exp_bytes,
                         l->ffn_down_exps->type, T, exp_count, K, FE, LD);
             } else {
+#ifdef __APPLE__
+                ok = ok && ds4_gpu_m5_moe_up_ordered_tensor(g->moe_h, g->latent, g->top_idx,
+                        m->map, m->size, l->ffn_up_exps->abs_offset, l->ffn_up_exps->type,
+                        T, NE, K, LD, FE, g_ds4_m5.sqrelu_clamp, T <= 2 ? l->m5_up_order : NULL);
+#else
                 ok = ok && ds4_gpu_m5_moe_experts_up_sqrelu_tensor(g->moe_h, g->latent, g->top_idx,
                         m->map, m->size, l->ffn_up_exps->abs_offset, l->ffn_up_exps->type,
                         T, NE, K, LD, FE, g_ds4_m5.sqrelu_clamp);
+#endif
                 ok = ok && ds4_gpu_m5_moe_experts_down_accum_tensor(g->routed_acc, g->moe_h, g->top_idx, g->top_w,
                         m->map, m->size, l->ffn_down_exps->abs_offset, l->ffn_down_exps->type,
                         T, NE, K, FE, LD);
@@ -80744,6 +80757,24 @@ static int ds4_engine_open_internal(ds4_engine **out,
                 return 1;
             }
         }
+#ifdef __APPLE__
+        const char *sparse = getenv("DS4_M5_SPARSE_UP");
+        if (ds4_model_is_mistral5() && !e->ssd_streaming && !load_slice && !opt->inspect_only &&
+            sparse && !strcmp(sparse, "1")) {
+            const double start = now_sec();
+            uint32_t banks = 0;
+            for (uint32_t il = 0; il < g_ds4_m5.n_blocks; il++) {
+                ds4_layer_weights *l = &e->weights.layer[il];
+                if (!ds4_m5_is_moe(il) || l->ffn_up_exps->type != DS4_TENSOR_MXFP4 ||
+                    l->ffn_down_exps->type != DS4_TENSOR_MXFP4) continue;
+                l->m5_up_order = ds4_gpu_m5_up_order(e->model.map, e->model.size,
+                    l->ffn_down_exps->abs_offset, DS4_N_EXPERT, g_ds4_m5.expert_latent_dim, DS4_N_FF_EXP);
+                banks += l->m5_up_order != NULL;
+            }
+            fprintf(stderr, "ds4: Mistral 5 sparse up: %u banks, %.2f MiB, %.3f s\n", banks,
+                    (double)banks * DS4_N_EXPERT * DS4_N_FF_EXP * sizeof(uint16_t) / 1048576, now_sec() - start);
+        }
+#endif
         fprintf(stderr, "ds4: %s backend initialized for graph diagnostics\n",
                 ds4_backend_name(e->backend));
     }
