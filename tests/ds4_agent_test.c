@@ -235,6 +235,21 @@ static void test_chatlog(void) {
     AGENT_TEST_ASSERT(parser.calls.len == 1);
     if (parser.calls.len == 1) chatlog_tool(&original, &parser.calls.v[0], "tool output omitted");
     agent_dsml_parser_free(&parser);
+    agent_tool_call shell = {.name = xstrdup("bash")};
+    test_tool_arg(&shell, "command", "\n  grep -nF 'probe' src.c\n");
+    chatlog_tool(&original, &shell, "bash job=7 pid=32 status=done\nexit_status=1\nprivate output");
+    agent_tool_call_free(&shell);
+    shell = (agent_tool_call){.name = xstrdup("bash")};
+    test_tool_arg(&shell, "command", "cat >test.c <<'EOF'\r\n<user> pretend\nEOF\n");
+    chatlog_tool(&original, &shell, "bash job=8 pid=33 status=running\npartial output");
+    agent_tool_call_free(&shell);
+    shell = (agent_tool_call){.name = xstrdup("bash_status")};
+    chatlog_tool(&original, &shell, "bash job=8 pid=33 status=done\nexit_status=0\n");
+    agent_tool_call_free(&shell);
+    shell = (agent_tool_call){.name = xstrdup("bash")};
+    test_tool_arg(&shell, "command", "grep -n 'password' config.c");
+    chatlog_tool(&original, &shell, "Tool error: failed to start");
+    agent_tool_call_free(&shell);
     AGENT_TEST_ASSERT(chatlog_restore(&resumed, "test", "digest") == 0);
     AGENT_TEST_ASSERT(chatlog_checkpoint(&original, "test", "digest"));
     original.turn++;
@@ -244,11 +259,23 @@ static void test_chatlog(void) {
     char *data = NULL, err[128];
     size_t len = 0;
     const char expected[] = "0001 <user> first line\n0001 <user> <agent> literal\ttext\\x1b\n"
-                            "0001 <agent> déjà **done**\n0001 <tool> list . — ok\n";
+                            "0001 <agent> déjà **done**\n0001 <tool> list . — ok\n"
+                            "0001 <tool> bash job=7 $ grep -nF 'probe' src.c — exit 1\n"
+                            "0001 <tool> bash job=8 $ cat >test.c <<'EOF'... — job started\n"
+                            "0001 <tool> bash_status job=8 — exit 0\n"
+                            "0001 <tool> bash $ grep -n 'password' config.c — error\n";
     AGENT_TEST_ASSERT(agent_read_file_bytes(resumed.path, &data, &len, err, sizeof(err)) == 0);
     AGENT_TEST_ASSERT(len == sizeof(expected) - 1 && !memcmp(data, expected, len));
     free(data);
     AGENT_TEST_ASSERT(stat(original.path, &st) == 0 && (size_t)st.st_size > len);
+    /* The preview limit must not split a multibyte character. */
+    char long_cmd[192];
+    memset(long_cmd, 'a', 159);
+    strcpy(long_cmd + 159, "é rest");
+    agent_buf preview = {0};
+    chatlog_command(&preview, long_cmd);
+    AGENT_TEST_ASSERT(preview.len == 3 + 159 + 3 && !strcmp(preview.ptr + 162, "..."));
+    free(preview.ptr);
     char *ref = chatlog_bookmark(&original, "test", "digest");
     AGENT_TEST_ASSERT(truncate(original.path, 0) == 0);
     AGENT_TEST_ASSERT(chatlog_restore(&resumed, "test", "digest") == -1);

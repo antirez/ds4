@@ -10012,6 +10012,23 @@ static char *agent_execute_tool_call(agent_worker *w, const agent_tool_call *cal
     }
 }
 
+/* One searchable line per call, even for a long script. Keep the command
+ * that introduces a heredoc, never its body. */
+static void chatlog_command(agent_buf *msg, const char *cmd) {
+    if (!cmd) return;
+    while (isspace((unsigned char)*cmd)) cmd++;
+    size_t n = strcspn(cmd, "\r\n");
+    if (!n) return;
+    if (n > 160) {
+        n = 160;
+        while (n && ((unsigned char)cmd[n] & 0xc0) == 0x80) n--;
+    }
+    agent_buf_puts(msg, " $ ");
+    agent_buf_append(msg, cmd, n);
+    cmd += n;
+    if (cmd[strspn(cmd, " \t\r\n")]) agent_buf_puts(msg, "...");
+}
+
 /* Record the outcome, never the command output (which may itself be log text). */
 static void chatlog_tool(agent_chatlog *log, const agent_tool_call *call, const char *result) {
     if (!log->fp) return;
@@ -10019,7 +10036,9 @@ static void chatlog_tool(agent_chatlog *log, const agent_tool_call *call, const 
     const char *path = agent_tool_arg_value(call, "path");
     const char *status = !strncmp(result, "Tool error:", 11) ? "error" : "ok";
     char exit_status[48];
-    if (!strncmp(result, "bash job=", 9)) {
+    int job = 0;
+    if (streq_any(name, "bash", "bash_status", "bash_stop", NULL) &&
+        sscanf(result, "bash job=%d", &job) == 1) {
         const char *line = strchr(result, '\n');
         int code;
         if (line && sscanf(line + 1, "exit_status=%d", &code) == 1) {
@@ -10029,7 +10048,14 @@ static void chatlog_tool(agent_chatlog *log, const agent_tool_call *call, const 
     }
     agent_buf msg = {0};
     agent_buf_append(&msg, name, strcspn(name, "\r\n"));
-    if (path && *path) {
+    if (job > 0) {
+        char label[32];
+        snprintf(label, sizeof(label), " job=%d", job);
+        agent_buf_puts(&msg, label);
+    }
+    if (!strcmp(name, "bash")) {
+        chatlog_command(&msg, agent_tool_arg_value(call, "command"));
+    } else if (path && *path) {
         agent_buf_puts(&msg, " ");
         agent_buf_append(&msg, path, strcspn(path, "\r\n"));
     }
