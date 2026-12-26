@@ -5603,7 +5603,7 @@ static int agent_web_confirm(void *privdata, const char *message,
     agent_worker *w = privdata;
     if (!w || w->cfg->non_interactive) {
         snprintf(err, err_len,
-                 "visible Chrome browser startup requires interactive approval");
+                 "visible browser startup requires interactive approval");
         return 0;
     }
 
@@ -5613,7 +5613,7 @@ static int agent_web_confirm(void *privdata, const char *message,
     w->web_approval_result = false;
     w->web_approval_error[0] = '\0';
     snprintf(w->web_approval_message, sizeof(w->web_approval_message),
-             "%s", message ? message : "Start visible Chrome browser? (y/n) ");
+             "%s", message ? message : "Start visible browser? (y/n) ");
     agent_wake_locked(w);
     while (!w->stop && !w->interrupt && !w->web_approval_answered)
         pthread_cond_wait(&w->cond, &w->mu);
@@ -5627,7 +5627,7 @@ static int agent_web_confirm(void *privdata, const char *message,
     if (!ok) {
         snprintf(err, err_len, "%s",
                  w->web_approval_error[0] ? w->web_approval_error :
-                 "user denied Chrome browser start");
+                 "user denied browser start");
     }
     pthread_mutex_unlock(&w->mu);
     return ok ? 1 : 0;
@@ -5663,7 +5663,7 @@ static void worker_answer_web_approval(agent_worker *w, bool allow,
     if (!allow)
         snprintf(w->web_approval_error, sizeof(w->web_approval_error),
                  "%s", deny_error && deny_error[0] ? deny_error :
-                 "user denied Chrome browser start");
+                 "user denied browser start");
     pthread_cond_signal(&w->cond);
     agent_wake_locked(w);
     pthread_mutex_unlock(&w->mu);
@@ -13996,7 +13996,7 @@ static int run_agent(ds4_engine *engine, agent_config *cfg) {
                                                 &approval_opts,
                                                 &approval_timed_out);
             worker_answer_web_approval(&worker, allow,
-                approval_timed_out ? "Chrome browser start approval timed out" : NULL);
+                approval_timed_out ? "browser start approval timed out" : NULL);
             worker_get_status(&worker, &st);
             build_prompt_text(&st, prompt, sizeof(prompt));
             int restart_cols = editor.edit.cols > 0 ? (int)editor.edit.cols : 80;
