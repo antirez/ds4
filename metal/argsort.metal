@@ -153,6 +153,90 @@ template [[host_name("kernel_argsort_f32_i32_desc")]] kernel argsort_t kernel_ar
 template [[host_name("kernel_argsort_f32_i32_desc_causal")]] kernel argsort_t kernel_argsort_f32_i32<DS4_SORT_ORDER_DESC, true>;
 template [[host_name("kernel_argsort_f32_i32_desc_causal_shuffle")]] kernel argsort_t kernel_argsort_f32_i32<DS4_SORT_ORDER_DESC, true, true>;
 
+// Descending 1024-wide causal block sort, with scores carried alongside
+// their indices across SIMD groups. Full blocks need no padding checks.
+template<bool full>
+inline void ds4_causal_sort_lanes(thread int & index, thread float & score,
+                                 int col, int size, int first_delta, int width) {
+    for (int j = first_delta; j > 0; j /= 2) {
+        const int other = simd_shuffle_xor(index, j);
+        const float value = simd_shuffle_xor(score, j);
+        const bool first = ((col & size) == 0) == ((col & j) == 0);
+        const bool exchange = full ?
+            ((first ? score : value) < (first ? value : score)) :
+            (first ? (index >= width || (other < width && score < value)) :
+                     (other >= width || (index < width && score > value)));
+        index = exchange ? other : index;
+        score = exchange ? value : score;
+    }
+}
+
+template<bool full>
+inline int ds4_causal_sort_prefix(device const float * src, threadgroup int * indices,
+                                  threadgroup float * scores, int base, int col, int width) {
+    int index = base + col;
+    float score = full || index < width ? src[index] : 0.0f;
+    for (int size = 2; size <= 32; size *= 2)
+        ds4_causal_sort_lanes<full>(index, score, col, size, size / 2, width);
+
+    for (int size = 64; size <= 1024; size *= 2) {
+        indices[col] = index;
+        scores[col] = score;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int j = size / 2; j >= 32; j /= 2) {
+            // After the final j=512 comparison, every remaining XOR partner
+            // for a retained lane is in the same half.
+            if ((col & j) == 0 && (size < 1024 || col < 512)) {
+                const int other = col ^ j;
+                const int left = indices[col];
+                const int right = indices[other];
+                const float lhs = scores[col];
+                const float rhs = scores[other];
+                const bool descending = (col & size) == 0;
+                const bool exchange = full ?
+                    ((descending ? lhs : rhs) < (descending ? rhs : lhs)) :
+                    (descending ? (left >= width || (right < width && lhs < rhs)) :
+                                  (right >= width || (left < width && lhs > rhs)));
+                if (exchange) {
+                    indices[col] = right;
+                    indices[other] = left;
+                    scores[col] = rhs;
+                    scores[other] = lhs;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (size == 1024 && col >= 512) return -1;
+        index = indices[col];
+        score = scores[col];
+        if (size < 1024) threadgroup_barrier(mem_flags::mem_threadgroup);
+        ds4_causal_sort_lanes<full>(index, score, col, size, 16, width);
+    }
+    return index;
+}
+
+kernel void kernel_argsort_f32_i32_desc_causal_half(
+        constant ds4_metal_args_argsort & args,
+        device const char * src0,
+        device int32_t * dst,
+        threadgroup int32_t * indices [[threadgroup(0)]],
+        uint3 group [[threadgroup_position_in_grid]],
+        ushort3 tid [[thread_position_in_threadgroup]]) {
+    const int col = tid.x;
+    const int row = group.x % args.ne01;
+    const int block = group.x / args.ne01;
+    const int base = block * 1024;
+    const int width = min(args.ne00, int((args.causal_start + uint(row) + 1u) / args.causal_ratio));
+    if (base >= width) return;
+    device const float * src = (device const float *)(src0 + args.nb01 * row);
+    threadgroup float * scores = (threadgroup float *)(indices + 1024);
+    const int index = width - base >= 1024 ?
+        ds4_causal_sort_prefix<true>(src, indices, scores, base, col, width) :
+        ds4_causal_sort_prefix<false>(src, indices, scores, base, col, width);
+    if (col < 512 && col < width - base)
+        dst[uint64_t(args.ne0) * row + block * 512 + col] = index;
+}
+
 typedef void (argsort_merge_t)(
         constant   ds4_metal_args_argsort_merge & args,
         device const char    * src0,
