@@ -32,6 +32,8 @@ parser.add_argument("--dspark", type=Path)
 parser.add_argument("--output", type=Path, required=True)
 parser.add_argument("--interrupt-only", action="store_true",
                     help="check generation interruption and same-session tool recovery")
+parser.add_argument("--long-tool-only", action="store_true",
+                    help="force a context boundary inside a write (use --ctx 8192 without --think)")
 args = parser.parse_args()
 root = args.binary.resolve().parent
 out = args.output.resolve()
@@ -153,6 +155,43 @@ try:
     wait(lambda: "tokens label=initial_system_prompt" in tr() and idle(), "ready", 240)
     syslen = int(re.search(r"tokens label=initial_system_prompt start=0 len=(\d+)", tr())[1])
     print("system tokens", syslen, flush=True)
+    if args.long_tool_only:
+        # Keep the second prompt below the soft limit but leave too little
+        # room for the first write. A retry or a second write is a failure.
+        turn("Ignore the padding and reply only OK. No tools. <padding>" +
+             " okay" * (int(args.ctx * 0.73) - syslen - 110) +
+             "</padding> End. Reply only OK.", "write-fill")
+        request = ("Use the write tool once to create proof.txt in the current directory. "
+                   "Write 175 lines, starting with 'row 001 | ok' then 'row 002 | ok' and "
+                   "ending with 'row 175 | ok', without quotes. Number every line consecutively "
+                   "with three digits. Include the last newline. Do not use any other tool or "
+                   "scripts. Then reply only DONE.")
+        if args.interrupt_only:
+            start = len(tr())
+            send(request)
+            wait(lambda: "compaction summary prefix=" in tr()[start:], "mid-write compaction")
+            os.write(master, b"\x03")
+            wait(idle, "write interrupted", 60)
+            assert not (project / "proof.txt").exists()
+            turn("Cancel the earlier write permanently. Use bash to run exactly: "
+                 "printf CANCEL_RECOVERED > recovery.txt. Then reply only OK.", "after-cancel")
+            assert (project / "recovery.txt").read_text() == "CANCEL_RECOVERED"
+            assert not (project / "proof.txt").exists()
+            log = next((home / ".ds4/chatlogs").glob("chat-*")).read_text()
+            assert "<event> [Tool call interrupted before execution.]" in log
+            print("PASS: cancelled write and same-session tool recovery", flush=True)
+            sys.exit(0)
+        turn(request, "write")
+        part = (out / "write.trace").read_text()
+        assert part.count("resumed tool call after") == 1
+        assert "partial_tool=1" not in part
+        assert re.findall(r"dsml done calls=(\d+)", part) == ["1"]
+        assert all(int(n) + int(carried) <= args.tokens for n, carried in
+                   re.findall(r"generation finished tool_round=\d+ generated=(\d+) carried=(\d+)", part))
+        assert (project / "proof.txt").read_bytes() == b"".join(
+            f"row {i:03d} | ok\n".encode() for i in range(1, 176))
+        print("PASS: one complete write across compaction", flush=True)
+        sys.exit(0)
     if args.interrupt_only:
         start = len(tr())
         send("Without calling tools, write 500 complete C functions named value_0 through "

@@ -993,6 +993,18 @@ static void test_compaction_thinking(void) {
     AGENT_TEST_ASSERT(out.visible == n && out.hidden == budget + 5);
 }
 
+static void test_tool_headroom(void) {
+    /* At 102667 tokens the old 85% threshold let the agent start a
+     * 24k-token call after a 14k-token one, then throw it away. */
+    int ctx = 131072, remaining = ctx - 102667;
+    AGENT_TEST_ASSERT(agent_tool_headroom(ctx, 14282, INT_MAX, 4500) > remaining);
+    AGENT_TEST_ASSERT(agent_tool_headroom(ctx, 100, INT_MAX, 4500) == 4700);
+    AGENT_TEST_ASSERT(agent_tool_headroom(ctx, 14282, 512, 4500) == 5012);
+    AGENT_TEST_ASSERT(agent_tool_headroom(ctx, INT_MAX, INT_MAX, 4500) == ctx / 4);
+    AGENT_TEST_ASSERT(agent_tool_headroom(4096, 2000, INT_MAX, 1100) == 1100);
+    AGENT_TEST_ASSERT(agent_tool_headroom(ctx, 0, INT_MAX, 4500) == 4500);
+}
+
 static void test_compaction_boundaries(void) {
     agent_dsml_parser parser = {.state = AGENT_DSML_SEARCH};
     agent_stream_renderer stream = {.parser = &parser};
@@ -1321,6 +1333,7 @@ int main(int argc, char **argv) {
     test_qwen_tool_syntax();
     test_compaction_thinking();
     test_compaction_boundaries();
+    test_tool_headroom();
     test_observation_error_is_not_context_exhaustion();
     test_atomic_file_tools();
     test_streaming_file_tools();

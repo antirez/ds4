@@ -10236,10 +10236,17 @@ static char *agent_bash_jobs_compaction_observation(agent_worker *w) {
  * the active KV usable while avoiding unbounded transcript growth.
  */
 
-/* Decide when to compact before an ordinary turn or before appending a large
- * tool result.  The fixed free-token threshold is capped proportionally for
- * smaller contexts so tests with tiny contexts still compact rather than fail. */
-static bool agent_worker_should_compact(agent_worker *w) {
+/* Large writes often come in bursts. Leave room for twice the longest
+ * recent tool round, including reasoning. Cap this precaution at a quarter
+ * of the window and respect smaller explicit generation limits. */
+static int agent_tool_headroom(int ctx, int longest, int limit, int reserve) {
+    int room = ctx / 4 - reserve;
+    if (room <= 0) return reserve;
+    if (room > limit) room = limit;
+    return reserve + (longest > room / 2 ? room : 2 * longest);
+}
+
+static bool agent_worker_should_compact(agent_worker *w, int longest_tool) {
     int ctx = agent_worker_effective_ctx_size(w);
     int used = w->transcript.len;
     if (ctx <= 0 || used <= 0) return false;
@@ -10247,7 +10254,8 @@ static bool agent_worker_should_compact(agent_worker *w) {
     int free_threshold = AGENT_COMPACT_MIN_FREE_TOKENS;
     int proportional = ctx / 8;
     if (free_threshold > proportional) free_threshold = proportional;
-    int reserve = agent_compact_reserve_tokens(w) + 128;
+    int reserve = agent_tool_headroom(ctx, longest_tool, w->cfg->gen.n_predict,
+                                      agent_compact_reserve_tokens(w) + 128);
     if (free_threshold < reserve) free_threshold = reserve;
     return ctx - used <= free_threshold;
 }
@@ -10462,8 +10470,8 @@ static int agent_compact_chatml_fragment(agent_worker *w, const agent_chat_heade
 }
 
 static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
-                                  int *open_assistant,
-                                  char *err, size_t err_len) {
+                                            int *open_assistant, bool keep_call,
+                                            char *err, size_t err_len) {
     const int bottom = w->transcript.len;
     if (bottom <= 0) return true;
 
@@ -10474,10 +10482,25 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
         return true;
     }
 
-    /* The model may be in the middle of a word. Keep the private summary
-     * and progress display out of redirected assistant output. */
-    const bool interactive = !w->cfg->non_interactive;
-    if (!interactive) fprintf(stderr, "ds4-agent: compacting context\n");
+    /* A live parser still owns the unfinished tool call. Summarize only
+     * completed messages and append the entire open turn byte for byte.
+     * Skip this rescue if the prefix is too short to free useful space. */
+    const int ctx = agent_worker_effective_ctx_size(w);
+    const int summary_budget = agent_compact_summary_budget(ctx);
+    const int tail_budget = agent_compact_tail_budget(ctx);
+    ds4_tokens history = w->transcript;
+    if (keep_call) {
+        history.len = *open_assistant;
+        if (history.len <= sys.len + summary_budget + 2 * tail_budget + 256) {
+            ds4_tokens_free(&sys);
+            return true;
+        }
+    }
+
+    /* Leave the cursor and syntax highlighting alone inside a tool call.
+     * Its progress is still visible in the status bar. */
+    const bool interactive = !w->cfg->non_interactive && !keep_call;
+    if (w->cfg->non_interactive) fprintf(stderr, "ds4-agent: compacting context\n");
     if (interactive) agent_publishf(w,
         "\n\x1b[1;95mCOMPACTING\x1b[0m %s: summarizing durable task state\n",
         reason && reason[0] ? reason : "context");
@@ -10487,14 +10510,12 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     ds4_chat_append_message(w->engine, &summary_suffix, "user", prompt_text);
     free(prompt_text);
     ds4_chat_append_assistant_prefix(w->engine, &summary_suffix, DS4_THINK_NONE);
-    const int ctx = agent_worker_effective_ctx_size(w);
     const bool mistral = ds4_engine_is_mistral5(w->engine);
-    int summary_budget = agent_compact_summary_budget(ctx);
     /* Mistral starts with [THINK] even for a direct reply. Leave room for
      * an empty pair rather than forcing an unrelated first token. */
     int prefix_limit = ctx - summary_suffix.len - summary_budget - 1;
     if (mistral) prefix_limit -= 2;
-    int summary_bottom = bottom;
+    int summary_bottom = history.len;
     if (summary_bottom > prefix_limit) summary_bottom = prefix_limit;
     summary_bottom = agent_compact_image_boundary(w->images, w->image_count,
                         ds4_engine_is_glm_dsa(w->engine), summary_bottom);
@@ -10666,8 +10687,8 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
 
     agent_trace_text(w, "compaction-summary", summary.ptr, summary.len);
     agent_chat_headers headers = agent_get_chat_headers(w->engine);
-    int tail_start = agent_compact_tail_boundary(&w->transcript, sys.len, summary_bottom,
-                                                 agent_compact_tail_budget(ctx), &headers);
+    int tail_start = agent_compact_tail_boundary(&history, sys.len, summary_bottom,
+                                                 tail_budget, &headers);
     tail_start = agent_compact_image_boundary(w->images, w->image_count,
                     ds4_engine_is_glm_dsa(w->engine), tail_start);
     ds4_tokens compacted = {0};
@@ -10805,13 +10826,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
 
 static bool agent_worker_compact(agent_worker *w, const char *reason,
                                   char *err, size_t err_len) {
-    return agent_worker_compact_transcript(w, reason, NULL, err, err_len);
-}
-
-static bool agent_worker_compact_if_needed(agent_worker *w, const char *reason,
-                                           char *err, size_t err_len) {
-    if (!agent_worker_should_compact(w)) return true;
-    return agent_worker_compact(w, reason, err, err_len);
+    return agent_worker_compact_transcript(w, reason, NULL, false, err, err_len);
 }
 
 static bool agent_worker_append_user(agent_worker *w, const char *text,
@@ -11005,8 +11020,8 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
     pthread_mutex_unlock(&w->mu);
 
     char compact_err[160] = {0};
-    if (!agent_worker_compact_if_needed(w, "soft limit before user turn",
-                                        compact_err, sizeof(compact_err)))
+    if (agent_worker_should_compact(w, 0) &&
+        !agent_worker_compact(w, "soft limit before user turn", compact_err, sizeof(compact_err)))
     {
         if (agent_err_is_interrupted(compact_err)) {
             worker_clear_interrupt(w);
@@ -11055,28 +11070,29 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
      * real stopping conditions.  The transcript is the single source of truth:
      * after a DSML stanza completes we terminate that assistant message, append
      * the tool result as a tool message, then ask the model to continue. */
-    int carried_generation = 0;
+    int carried_generation = 0, longest_tool = 0;
     bool resume_assistant = false, resume_in_think = false;
     int resume_start = 0;
     for (int tool_round = 0; ; tool_round++) {
-        if (!resume_assistant &&
-            !agent_worker_compact_if_needed(w, "soft limit before assistant continuation",
-                                            compact_err, sizeof(compact_err)))
-        {
-            if (agent_err_is_interrupted(compact_err)) {
-                worker_clear_interrupt(w);
-                agent_set_status(w, AGENT_WORKER_IDLE);
-                return 0;
+        if (!resume_assistant && agent_worker_should_compact(w, longest_tool)) {
+            if (!agent_worker_compact(w, "soft limit before assistant continuation",
+                                      compact_err, sizeof(compact_err))) {
+                if (agent_err_is_interrupted(compact_err)) {
+                    worker_clear_interrupt(w);
+                    agent_set_status(w, AGENT_WORKER_IDLE);
+                    return 0;
+                }
+                agent_set_error(w, compact_err[0] ? compact_err : "context compaction failed");
+                return 1;
             }
-            agent_set_error(w, compact_err[0] ? compact_err : "context compaction failed");
-            return 1;
+            longest_tool = 0;
         }
         if (!resume_assistant) {
             ds4_session_begin_sampling(w->session, cfg->gen.sampling.presence_penalty);
             agent_worker_maybe_append_system_prompt_reminder(w);
             agent_worker_append_hints_context(w);
         }
-        const int assistant_start = resume_assistant ? resume_start : w->transcript.len;
+        int assistant_start = resume_assistant ? resume_start : w->transcript.len;
         if (!resume_assistant)
             ds4_chat_append_assistant_prefix(w->engine, &w->transcript, think_mode);
 
@@ -11179,6 +11195,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         bool model_stopped = false;
         int generated = 0;
         int compaction_lookahead = 0;
+        bool rescued_call = false;
         double t0 = now_sec();
         pthread_mutex_lock(&w->mu);
         w->status.state = AGENT_WORKER_GENERATING;
@@ -11333,7 +11350,49 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                 }
             }
             if (stop_block) break;
-            if (restart_sampling) continue;
+            if (restart_sampling && generated < max_tokens) continue;
+            /* An unexpectedly long call can still reach the reserve. Keep
+             * the live parser, renderer and sampling state across one
+             * rebuild between decode blocks. Never extend --tokens. */
+            if (context_limited && generated == max_tokens && !rescued_call &&
+                stream.dsml_active && !stream.dsml_ignored && !worker_should_interrupt(w)) {
+                int before = w->transcript.len;
+                double start = now_sec();
+                if (!agent_worker_compact_transcript(w, "make room for an unfinished tool call",
+                                                    &assistant_start, true, err, sizeof(err))) {
+                    /* Close this turn without leaving an open tool or two
+                     * consecutive user messages on the next request. */
+                    const char *event = "[Tool call interrupted before execution.]";
+                    w->transcript.len = assistant_start;
+                    ds4_session_invalidate(w->session);
+                    ds4_chat_append_assistant_prefix(w->engine, &w->transcript, DS4_THINK_NONE);
+                    ds4_tokenize_text(w->engine, event, &w->transcript);
+                    agent_worker_append_assistant_turn_end(w);
+                    agent_tool_viz_finish(&stream, "[tool call interrupted]\n");
+                    renderer_finish(&renderer);
+                    chatlog_record(&w->chatlog, "event", event, strlen(event));
+                    agent_dsml_parser_free(&dsml);
+                    if (agent_err_is_interrupted(err)) {
+                        worker_clear_interrupt(w);
+                        agent_set_status(w, AGENT_WORKER_IDLE);
+                        return 0;
+                    }
+                    agent_set_error(w, err);
+                    return 1;
+                }
+                int gained = before - w->transcript.len;
+                if (gained > 0) {
+                    rescued_call = true;
+                    t0 += now_sec() - start;
+                    max_tokens += gained;
+                    int limit = cfg->gen.n_predict - carried_generation;
+                    context_limited = max_tokens < limit;
+                    if (!context_limited) max_tokens = limit;
+                    agent_set_status(w, AGENT_WORKER_GENERATING);
+                    worker_set_greedy_sampling(w, status_greedy_sampling);
+                    agent_trace(w, "resumed tool call after %d tokens, freed %d", generated, gained);
+                }
+            }
             /* Resolve a split tool/thinking delimiter before rebuilding the
              * parser. Use at most half of the reserved 64-token safety margin,
              * and never extend the user's output limit. */
@@ -11381,6 +11440,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         }
         if (compact) {
             carried_generation += generated;
+            longest_tool = 0;
             if (partial_tool) {
                 /* No tool from this unfinished round has run. Remove the
                  * partial arguments before asking the model to retry. */
@@ -11392,7 +11452,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                         generated, partial_tool);
             int open_assistant = assistant_start;
             if (!agent_worker_compact_transcript(w, "generation reached compaction reserve",
-                                       partial_tool ? NULL : &open_assistant,
+                                       partial_tool ? NULL : &open_assistant, false,
                                        compact_err, sizeof(compact_err))) {
                 if (agent_err_is_interrupted(compact_err)) {
                     worker_clear_interrupt(w);
@@ -11511,6 +11571,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                 agent_set_error(w, compact_err[0] ? compact_err : "context compaction failed");
                 return 1;
             }
+            longest_tool = 0;
             fits = agent_tool_observation_fits(w, &observation, result_reserve,
                                                 &projected_tokens, append_err, sizeof(append_err));
             if (fits < 0) goto observation_error;
@@ -11542,6 +11603,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             goto observation_error;
         agent_tool_observation_free(&observation);
         agent_dsml_parser_free(&dsml);
+        if (got_tool && generated > longest_tool) longest_tool = generated;
         carried_generation = 0;
 
         char *queued_user = worker_request_queued_user_drain(w);

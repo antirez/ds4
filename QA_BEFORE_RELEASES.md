@@ -1215,6 +1215,11 @@ The agent is the most stateful component.  Test it manually, not only by build.
   Repeat with `--think --tokens 3000`, GLM `--mtp`, and DeepSeek
   `--dspark MATCHING_SUPPORT.gguf`. Summaries must record unfinished work,
   not invent its solution; validate the resulting code independently.
+- Run the same script with `--long-tool-only --ctx 8192 --tokens 3000`
+  on DeepSeek or Qwen. It forces compaction during a write and checks that
+  the agent finishes one call and writes all 175 numbered lines exactly once.
+  Repeat with `--interrupt-only` as well to cancel during compaction. Check
+  that the file is absent and the next request can still run a command.
 - Restore an already full session saved by the previous release and continue a
   coding task. Summary generation must have reserved space or summarize a
   bounded prefix while retaining every unsummarized token. Cancel compaction
