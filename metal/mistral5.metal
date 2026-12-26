@@ -32,8 +32,13 @@ static inline float m5_logsigmoid(float x) {
 }
 
 static inline float m5_sqrelu_val(float v, float clamp_scale) {
-    if (clamp_scale > 0.0f) v = clamp_scale * tanh(v / clamp_scale);
-    return v > 0.0f ? v * v : 0.0f;
+    if (!(v > 0.0f)) return 0.0f;
+    if (clamp_scale > 0.0f) {
+        // Float tanh rounds to 1 by 10. Metal's fast tanh can overflow above 42.
+        const float x = min(v / clamp_scale, 10.0f);
+        v = clamp_scale * min(tanh(x), 1.0f);
+    }
+    return v * v;
 }
 
 static inline float m5_dequant_elem(device const char *row, uint weight_type, uint idx) {
@@ -951,48 +956,43 @@ kernel void kernel_m5_moe_router(
 
     // One SIMD group per token. Keep at most 16 candidates per lane
     // and break ties with the smaller expert index, as on CPU.
-    float score[16];
+    uint score[16];
     for (uint i = 0; i < 16; i++) {
         const uint e = i * 32u + lane;
         if (e < NE) {
             const float v = lt[e];
-            score[i] = (args.bias_logit ? v : m5_sigmoid(v)) + biases[e];
-        } else score[i] = -INFINITY;
+            const uint bits = as_type<uint>((args.bias_logit ? v : m5_sigmoid(v)) + biases[e]);
+            // Reserve 0 for removed entries and 1 for NaNs. Both zeros tie, and -inf remains selectable.
+            const uint mag = bits & 0x7fffffffu;
+            score[i] = mag > 0x7f800000u ? 1u :
+                (bits >> 31 ? 0x80000000u - mag : 0x80000000u + mag);
+        } else score[i] = 0;
     }
-    uint idx[16];
+    uint idx = 0;
     for (uint k = 0; k < K; k++) {
-        float best = -INFINITY;
+        uint best = 0;
+        for (uint i = 0; i < 16; i++) best = max(best, score[i]);
+        const uint peak = simd_max(best);
         uint id = UINT_MAX;
         for (uint i = 0; i < 16; i++) {
-            if (score[i] > best) { best = score[i]; id = i * 32u + lane; }
+            if (score[i] == peak) id = min(id, i * 32u + lane);
         }
-        const float peak = simd_max(best);
-        const uint winner = simd_min(best == peak ? id : UINT_MAX);
-        idx[k] = winner;
+        const uint winner = simd_min(id);
+        if (lane == k) idx = winner;
         for (uint i = 0; i < 16; i++) {
-            if (i * 32u + lane == winner) score[i] = -INFINITY;
+            if (i * 32u + lane == winner) score[i] = 0;
         }
     }
-    if (lane != 0) return;
 
-    float ls[16];
-    float mx = -3.402823466e+38f;
-    for (uint k = 0; k < K; k++) {
-        ls[k] = m5_logsigmoid(lt[idx[k]]);
-        if (ls[k] > mx) mx = ls[k];
-    }
+    // Evaluate all selected logits together, then add weights in router order.
+    const float ls = lane < K ? m5_logsigmoid(lt[idx]) : -INFINITY;
+    const float weight = exp(ls - simd_max(ls));
     float denom = 0.0f;
-    for (uint k = 0; k < K; k++) {
-        ls[k] = exp(ls[k] - mx);
-        denom += ls[k];
-    }
-
-    device int32_t *it = top_idx + (uint64_t)t * K;
-    device float   *wt = top_w   + (uint64_t)t * K;
-    const float mult = args.routed_scale / denom;
-    for (uint k = 0; k < K; k++) {
-        it[k] = (int32_t)idx[k];
-        wt[k] = ls[k] * mult;
+    for (ushort k = 0; k < K; k++) denom += simd_shuffle(weight, k);
+    if (lane < K) {
+        const uint64_t slot = (uint64_t)t * K + lane;
+        top_idx[slot] = idx;
+        top_w[slot] = weight * (args.routed_scale / denom);
     }
 }
 
