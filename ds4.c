@@ -74654,7 +74654,7 @@ static bool m5_graph_dense_mm(ds4_gpu_tensor *out, const ds4_model *m, const ds4
 static bool m5_mixer_input(ds4_m5_gpu_graph *g, const ds4_model *m,
                            const ds4_layer_weights *l, uint32_t T) {
     const bool gdp = l->m5_gdp_q != NULL;
-    const uint32_t n = gdp ? 6 : 3;
+    uint32_t n = gdp ? 6 : 3;
     ds4_gpu_tensor *out[] = {g->q_buf, g->k_buf, g->v_buf, g->dec_buf, g->beta_buf, g->gate_buf};
     const ds4_tensor *w[] = {gdp ? l->m5_gdp_q : l->attn_q, gdp ? l->m5_gdp_k : l->attn_k,
                              gdp ? l->m5_gdp_v : l->attn_v, l->m5_gdp_decay, l->m5_gdp_beta, l->m5_gdp_gate};
@@ -74672,6 +74672,12 @@ static bool m5_mixer_input(ds4_m5_gpu_graph *g, const ds4_model *m,
             int rc = ds4_gpu_m5_project_q8_tensor(out, g->normed, m->map, m->size, offs, rows, n, T, w[0]->dim[0]);
             if (rc) return rc > 0;
         }
+    }
+#elif defined(__APPLE__)
+    /* Pair V with the index key, which also reads the normalized mixer input. */
+    if (!gdp && g_ds4_m5.dsa_n_head) {
+        out[n] = g->idx_ki_raw;
+        w[n++] = l->m5_idx_wk;
     }
 #endif
     for (uint32_t i = 0; i < n; i++) {
@@ -75942,15 +75948,21 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                         T, DS4_N_HEAD_KV * DS4_N_HEAD_DIM, pos0);
                 if (g_ds4_m5.dsa_n_head > 0) {
                     const uint32_t ih = g_ds4_m5.dsa_n_head, id = g_ds4_m5.dsa_head_dim;
-                    ok = ok && ds4_gpu_m5_layernorm_tensor(g->idx_qin, g->normed, m->map, m->size,
-                            l->m5_idx_q_norm->abs_offset, l->m5_idx_q_norm_bias->abs_offset, T, E, 0, 1e-6f);
-                    ok = ok && m5_graph_dense_mm(g->idx_qi, m, l->m5_idx_wq_b, g->idx_qin, T);
+#ifndef __APPLE__
                     ok = ok && m5_graph_dense_mm(g->idx_ki_raw, m, l->m5_idx_wk, g->normed, T);
+#endif
                     ok = ok && ds4_gpu_m5_layernorm_tensor(g->idx_k[il], g->idx_ki_raw, m->map, m->size,
                             l->m5_idx_k_norm->abs_offset, l->m5_idx_k_norm_bias->abs_offset, T, id,
                             use_dpos ? UINT32_MAX : pos0, 1e-6f);
-                    ok = ok && m5_graph_dense_mm(g->idx_wi, m, l->m5_idx_weights, g->normed, T);
-                    ok = ok && m5_select_keys(g, il, T, pos0, ih, id);
+                    /* Later sparse rows need every key. Captured graphs can replay
+                     * at positions beyond the dense prefix. */
+                    if (use_dpos || pos0 + T > g_ds4_m5.dsa_top_k) {
+                        ok = ok && ds4_gpu_m5_layernorm_tensor(g->idx_qin, g->normed, m->map, m->size,
+                                l->m5_idx_q_norm->abs_offset, l->m5_idx_q_norm_bias->abs_offset, T, E, 0, 1e-6f);
+                        ok = ok && m5_graph_dense_mm(g->idx_qi, m, l->m5_idx_wq_b, g->idx_qin, T);
+                        ok = ok && m5_graph_dense_mm(g->idx_wi, m, l->m5_idx_weights, g->normed, T);
+                        ok = ok && m5_select_keys(g, il, T, pos0, ih, id);
+                    }
                 }
                 ok = ok && ds4_gpu_m5_attn_nope_mqa_tensor(g->o_buf, g->idx_scores, g->q_buf, g->kv_k[il], g->kv_v[il],
                         g_ds4_m5.dsa_n_head > 0 ? g->idx_sel : NULL,
@@ -76228,7 +76240,7 @@ static bool m5_graph_mtp_predict_ex(ds4_m5_gpu_graph *g, const ds4_model *m, con
                           1, id, use_dpos ? UINT32_MAX : mpos, 1e-6f);
         }
         if (ok && want_head) {
-            if (has_mtp_dsa) {
+            if (has_mtp_dsa && (use_dpos || mpos + 1u > g_ds4_m5.dsa_top_k)) {
                 const uint32_t ih = g_ds4_m5.dsa_n_head, id = g_ds4_m5.dsa_head_dim;
                 ok = ok && ds4_gpu_m5_layernorm_tensor(g->idx_qin, g->normed, m->map, m->size,
                               w->m5_mtp_idx_q_norm->abs_offset, w->m5_mtp_idx_q_norm_bias->abs_offset,
