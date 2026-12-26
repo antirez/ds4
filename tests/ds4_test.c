@@ -178,6 +178,108 @@ static void test_prompt_prefix_qwen_turn_close(void) {
     ds4_tokens_free(&tokens);
 }
 
+static void test_mistral5_live_checkpoints(void) {
+    if (test_model_backend() != DS4_BACKEND_METAL) return;
+    ds4_engine_options opt = {
+        .model_path = test_model_path(), .backend = DS4_BACKEND_METAL,
+        .prefill_chunk = 32, .glm_mtp = test_env_bool("DS4_TEST_GLM_MTP"),
+    };
+    ds4_engine *e = NULL;
+    TEST_ASSERT(ds4_engine_open(&e, &opt) == 0);
+    if (!e) return;
+    if (!ds4_engine_is_mistral5(e)) {
+        puts("mistral5-live-checkpoints: Mistral 5 model required, skipped");
+        ds4_engine_close(e);
+        return;
+    }
+    ds4_session *live = NULL, *cold = NULL;
+    char err[192] = {0};
+    ds4_tokens p = {0};
+    ds4_chat_begin(e, &p);
+    while (p.len < 100) ds4_tokenize_text(e, " red green blue", &p);
+    p.len = 100;
+    TEST_ASSERT(ds4_session_create(&live, e, 256) == 0);
+    TEST_ASSERT(ds4_session_create(&cold, e, 256) == 0);
+    if (!live || !cold) goto done;
+    TEST_ASSERT(ds4_session_enable_mistral5_checkpoints(live));
+    TEST_ASSERT(ds4_session_sync(live, &p, err, sizeof(err)) == 0);
+    TEST_ASSERT(ds4_session_mistral5_checkpoint(live, 31) == 0);
+    TEST_ASSERT(ds4_session_mistral5_checkpoint(live, 95) == 32);
+    TEST_ASSERT(ds4_session_mistral5_checkpoint(live, 96) == 96);
+
+    const int vocab = ds4_engine_vocab_size(e);
+    float *got = xmalloc((size_t)vocab * sizeof(float));
+    float *want = xmalloc((size_t)vocab * sizeof(float));
+    for (int pos = 96; pos >= 32; pos -= 64) {
+        ds4_session_rewind(live, pos);
+        TEST_ASSERT(ds4_session_checkpoint_valid(live) && ds4_session_pos(live) == pos);
+        TEST_ASSERT(ds4_session_mistral5_checkpoint(live, 100) == pos);
+        ds4_tokens prefix = p;
+        prefix.len = pos;
+        ds4_session_invalidate(cold);
+        TEST_ASSERT(ds4_session_sync(cold, &prefix, err, sizeof(err)) == 0);
+        TEST_ASSERT(ds4_session_mistral5_checkpoint(cold, pos) == 0);
+        TEST_ASSERT(ds4_session_copy_logits(live, got, vocab) == vocab);
+        TEST_ASSERT(ds4_session_copy_logits(cold, want, vocab) == vocab);
+        TEST_ASSERT(!memcmp(got, want, (size_t)vocab * sizeof(float)));
+        p.v[pos] = p.v[0];
+        TEST_ASSERT(ds4_session_sync(live, &p, err, sizeof(err)) == 0);
+        ds4_session_invalidate(cold);
+        TEST_ASSERT(ds4_session_sync(cold, &p, err, sizeof(err)) == 0);
+        TEST_ASSERT(ds4_session_copy_logits(live, got, vocab) == vocab);
+        TEST_ASSERT(ds4_session_copy_logits(cold, want, vocab) == vocab);
+        TEST_ASSERT(!memcmp(got, want, (size_t)vocab * sizeof(float)));
+    }
+    free(got);
+    free(want);
+    ds4_session_invalidate(live);
+    TEST_ASSERT(ds4_session_mistral5_checkpoint(live, 100) == 0);
+done:
+    ds4_tokens_free(&p);
+    ds4_session_free(live);
+    ds4_session_free(cold);
+    ds4_engine_close(e);
+}
+
+static void test_mistral5_pair_rewind(void) {
+    if (!test_env_bool("DS4_TEST_GLM_MTP") || test_model_backend() == DS4_BACKEND_CPU) {
+        puts("mistral5-pair-rewind: requires a GPU and DS4_TEST_GLM_MTP=1, skipped");
+        return;
+    }
+    ds4_engine *e = test_get_engine(false);
+    if (!e || !ds4_engine_is_mistral5(e)) {
+        puts("mistral5-pair-rewind: Mistral 5 model required, skipped");
+        return;
+    }
+    ds4_session *s = NULL;
+    ds4_tokens prompt = {0};
+    char err[192] = {0};
+    ds4_encode_chat_prompt(e, NULL, "Count from one to fifty, one number per line.", DS4_THINK_NONE, &prompt);
+    TEST_ASSERT(ds4_session_create(&s, e, 1024) == 0);
+    if (!s) goto done;
+    TEST_ASSERT(ds4_session_sync(s, &prompt, err, sizeof(err)) == 0);
+    int pair[2], n = 0;
+    for (int i = 0; i < 64; i++) {
+        n = ds4_session_eval_speculative_argmax(s, ds4_session_argmax(s), 2,
+                                              ds4_token_eos(e), pair, 2, err, sizeof(err));
+        if (n != 1) break;
+    }
+    TEST_ASSERT(n == 2);
+    if (n != 2) goto done;
+
+    int end = ds4_session_pos(s);
+    TEST_ASSERT(!ds4_session_rewind_speculative(s, end - 2));
+    ds4_session_rewind(s, end - 1);
+    TEST_ASSERT(ds4_session_checkpoint_valid(s) && ds4_session_pos(s) == end - 1);
+    TEST_ASSERT(ds4_session_argmax(s) == pair[1]);
+    TEST_ASSERT(!ds4_session_rewind_speculative(s, end - 2));
+    TEST_ASSERT(ds4_session_eval(s, pair[1], err, sizeof(err)) == 0);
+    TEST_ASSERT(!ds4_session_rewind_speculative(s, end - 1));
+done:
+    ds4_session_free(s);
+    ds4_tokens_free(&prompt);
+}
+
 /* Qwen3.8 rewind: one token back restores the verify snapshot, anything else
  * resets the recurrent state and replays the kept tokens on the next eval;
  * both must land on the logits a fresh session produces for the same tokens. */
@@ -7355,11 +7457,15 @@ typedef struct {
 } ds4_test_entry;
 
 static const ds4_test_entry test_entries[] = {
+    /* Server fixtures need the default model shape before an engine selects another family. */
+    {"--server", "server", "server parser/rendering/cache unit tests", test_server_unit_group},
 #ifndef DS4_NO_GPU
     {"--qwen4-prefill-checkpoints", "qwen4-prefill-checkpoints", "Qwen chunk checkpoints restore matching logits and state", test_qwen_prefill_checkpoints},
     {"--qwen4-restore-reuse", "qwen4-restore-reuse", "Qwen restore discards old verifier state and rejects truncated payloads", test_qwen_restore_reused_session},
     {"--session-snapshot", "session-snapshot", "session snapshot and recurrent-state round trip", test_session_snapshot_roundtrip},
     {"--session-rewind", "session-rewind", "Qwen3.8 rewind by snapshot restore and by replay", test_session_rewind_replay},
+    {"--mistral5-pair-rewind", "mistral5-pair-rewind", "keep the first token of an accepted Mistral 5 GPU pair", test_mistral5_pair_rewind},
+    {"--mistral5-live-checkpoints", "mistral5-live-checkpoints", "compare edited Mistral 5 prompts with cold Metal prefill", test_mistral5_live_checkpoints},
     {"--prompt-prefix-qwen", "prompt-prefix-qwen", "Qwen prefix import closes each turn once", test_prompt_prefix_qwen_turn_close},
     {"--session-rewind-resample", "session-rewind-resample", "exact-sampling tool-boundary resample rewind restores the block-start state", test_session_rewind_resample_boundary},
     {"--long-context", "long-context", "long-context story fact-recall regression", test_long_story_fact_recall},
@@ -7376,7 +7482,6 @@ static const ds4_test_entry test_entries[] = {
     {"--mtp-verify-depth", "mtp-verify-depth", "MTP speculative verify commits autoregressive-identical tokens at draft depth > 2", test_mtp_verify_depth},
     {"--dspark-verify-depth", "dspark-verify-depth", "DSpark speculative verify commits autoregressive-identical tokens at draft depth > 2", test_dspark_verify_depth},
 #endif
-    {"--server", "server", "server parser/rendering/cache unit tests", test_server_unit_group},
 };
 
 static void test_print_help(const char *prog) {

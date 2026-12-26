@@ -632,6 +632,10 @@ void ds4_session_invalidate(ds4_session *s);
  * means the caller must use ordinary rewind/sync before continuing; a failed
  * restore may have invalidated the checkpoint. */
 bool ds4_session_rewind_speculative(ds4_session *s, int pos);
+/* Resident Metal only. Keep the first and latest complete text prefill chunks.
+ * Pass the common token count to the query and rewind to its nonzero result. */
+bool ds4_session_enable_mistral5_checkpoints(ds4_session *s);
+int ds4_session_mistral5_checkpoint(const ds4_session *s, int common);
 /* Keep the token prefix, restoring recurrent state where possible. This may
  * copy GPU state and replay a bounded speculative suffix on both TP ranks.
  * Otherwise the checkpoint becomes invalid: sync the retained prefix before eval.
