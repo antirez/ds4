@@ -5272,6 +5272,137 @@ static void test_metal_router_weights_batch_exact(void) {
 }
 #endif
 
+#if defined(__APPLE__)
+static int test_cmp_i64_desc(const void *a, const void *b) {
+    const int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+
+/* Repeated integer keys create exact ties, including zeros. Check both
+ * sides of the causal boundary and partial query and key tiles. */
+static void test_metal_m5_dsa_exact(void) {
+    enum { ID = 128, K = 2048, PATTERNS = 61 };
+    const uint32_t cases[][3] = {
+        {1, 20000, 8}, {2, 20000, 8}, {1, 9000, 8}, {2, 70001, 8}, {1, 20000, 4},
+        {2, 262143, 8}, {2, 262144, 8}, {2, 262145, 4},
+        {128, 16387, 4}, {128, 16401, 8}, {129, 16401, 8}, {3, 131075, 8},
+        {32, 65536, 4}, {32, 65537, 8}, {33, 65537, 8},
+        {63, 32767, 8}, {64, 32768, 4}, {64, 65537, 8}, {65, 65537, 8},
+        {16, 32767, 4}, {16, 32768, 4}, {16, 131072, 8}, {17, 131073, 8},
+        {1, 16383, 4}, {2, 16384, 8}, {2, 16385, 4}, {1, 258048, 8}, {2, 258049, 4},
+    };
+    for (uint32_t c = 0; c < sizeof(cases) / sizeof(*cases); c++) {
+        const uint32_t T = cases[c][0], width = cases[c][1], IH = cases[c][2], pos0 = width - T;
+        ds4_gpu_tensor *qi = ds4_gpu_tensor_alloc((uint64_t)T * IH * ID * sizeof(float));
+        ds4_gpu_tensor *wi = ds4_gpu_tensor_alloc((uint64_t)T * IH * sizeof(float));
+        ds4_gpu_tensor *keys = ds4_gpu_tensor_alloc((uint64_t)width * ID * sizeof(float));
+        ds4_gpu_tensor *scores = ds4_gpu_tensor_alloc((uint64_t)T * width * sizeof(float));
+        ds4_gpu_tensor *sel = ds4_gpu_tensor_alloc((uint64_t)T * K * sizeof(int32_t));
+        int64_t *exact = malloc((size_t)width * sizeof(int64_t));
+        int64_t *sorted = malloc((size_t)width * sizeof(int64_t));
+        int32_t *want = malloc(K * sizeof(int32_t));
+        TEST_ASSERT(qi && wi && keys && scores && sel && exact && sorted && want);
+        if (qi && wi && keys && scores && sel && exact && sorted && want) {
+            float *q = ds4_gpu_tensor_contents(qi), *w = ds4_gpu_tensor_contents(wi);
+            float *k = ds4_gpu_tensor_contents(keys);
+            for (uint32_t i = 0; i < T * IH * ID; i++) q[i] = (float)((i * 7u + c) % 5u) - 2.0f;
+            for (uint32_t i = 0; i < T * IH; i++) w[i] = (float)(1u + i % 3u);
+            for (uint32_t j = 0; j < width; j++) {
+                const uint32_t p = (j * 2654435761u) % PATTERNS;
+                for (uint32_t d = 0; d < ID; d++)
+                    k[(uint64_t)j * ID + d] = p < PATTERNS / 2 ? 0.0f : (float)((p * 31u + d * 17u) % 5u) - 2.0f;
+            }
+            TEST_ASSERT(ds4_gpu_m5_dsa_select_tensor(sel, scores, qi, wi, keys, T, pos0, IH, ID, K));
+            TEST_ASSERT(ds4_gpu_synchronize());
+            const float *got_score = ds4_gpu_tensor_contents(scores);
+            const int32_t *got = ds4_gpu_tensor_contents(sel);
+            uint32_t score_bad = 0, sel_bad = 0;
+            for (uint32_t t = 0; t < T; t++) {
+                const uint32_t n = pos0 + t + 1;
+                int64_t pattern_scores[PATTERNS];
+                for (uint32_t p = 0; p < PATTERNS; p++) {
+                    int64_t s = 0;
+                    for (uint32_t h = 0; h < IH; h++) {
+                        int64_t dot = 0;
+                        for (uint32_t d = 0; d < ID; d++) {
+                            int key = p < PATTERNS / 2 ? 0 : (int)((p * 31u + d * 17u) % 5u) - 2;
+                            dot += (int64_t)q[(t * IH + h) * ID + d] * key;
+                        }
+                        s += (int64_t)w[t * IH + h] * (dot > 0 ? dot : 0);
+                    }
+                    pattern_scores[p] = s;
+                }
+                for (uint32_t j = 0; j < n; j++) {
+                    const int64_t s = pattern_scores[(j * 2654435761u) % PATTERNS];
+                    exact[j] = sorted[j] = s;
+                    const float ref = (float)s / sqrtf((float)(IH * ID));
+                    score_bad += fabsf(got_score[(uint64_t)t * width + j] - ref) > 1e-6f * fmaxf(1.0f, ref);
+                }
+                qsort(sorted, n, sizeof(*sorted), test_cmp_i64_desc);
+                const int64_t threshold = sorted[K - 1];
+                uint32_t above = 0, ties = 0;
+                for (uint32_t j = 0; j < n; j++) above += exact[j] > threshold;
+                for (uint32_t j = 0, i = 0; j < n; j++) {
+                    if (exact[j] > threshold) want[i++] = (int32_t)j;
+                    else if (exact[j] == threshold && ties < K - above) want[above + ties++] = (int32_t)j;
+                }
+                sel_bad += memcmp(got + (uint64_t)t * K, want, K * sizeof(int32_t)) != 0;
+            }
+            if (score_bad || sel_bad)
+                fprintf(stderr, "ds4-test: M5 DSA rows=%u keys=%u heads=%u score mismatches=%u selection mismatches=%u\n",
+                        T, width, IH, score_bad, sel_bad);
+            TEST_ASSERT(score_bad == 0 && sel_bad == 0);
+        }
+        free(want);
+        free(sorted);
+        free(exact);
+        ds4_gpu_tensor_free(sel);
+        ds4_gpu_tensor_free(scores);
+        ds4_gpu_tensor_free(keys);
+        ds4_gpu_tensor_free(wi);
+        ds4_gpu_tensor_free(qi);
+    }
+}
+
+static void test_metal_m5_dsa_cutoff(void) {
+    /* Stay above the split limit. The last three prefixes put 3071, 3072
+     * and 3073 keys in one cutoff bin, differing only in the low ten bits. */
+    enum { T = 65, WIDTH = 524289, IH = 8, ID = 128, K = 2048, START = WIDTH - 3073 };
+    ds4_gpu_tensor *qi = ds4_gpu_tensor_alloc(T * IH * ID * sizeof(float));
+    ds4_gpu_tensor *wi = ds4_gpu_tensor_alloc(T * IH * sizeof(float));
+    ds4_gpu_tensor *keys = ds4_gpu_tensor_alloc(WIDTH * ID * sizeof(float));
+    ds4_gpu_tensor *scores = ds4_gpu_tensor_alloc(T * WIDTH * sizeof(float));
+    ds4_gpu_tensor *sel = ds4_gpu_tensor_alloc(T * K * sizeof(int32_t));
+    TEST_ASSERT(qi && wi && keys && scores && sel);
+    if (qi && wi && keys && scores && sel) {
+        float *q = ds4_gpu_tensor_contents(qi), *w = ds4_gpu_tensor_contents(wi);
+        float *k = ds4_gpu_tensor_contents(keys);
+        memset(q, 0, T * IH * ID * sizeof(float));
+        memset(w, 0, T * IH * sizeof(float));
+        memset(k, 0, WIDTH * ID * sizeof(float));
+        for (uint32_t t = 0; t < T; t++) q[t * IH * ID] = w[t * IH] = 1.0f;
+        for (uint32_t j = START; j < WIDTH; j++) k[j * ID] = 0x1p23f + (float)((j - START) / 4);
+        TEST_ASSERT(ds4_gpu_m5_dsa_select_tensor(sel, scores, qi, wi, keys, T, WIDTH - T, IH, ID, K));
+        TEST_ASSERT(ds4_gpu_synchronize());
+        const int32_t *got = ds4_gpu_tensor_contents(sel);
+        for (uint32_t t = 0; t < T; t++) {
+            const uint32_t end = WIDTH - T + t + 1;
+            const uint32_t tie = START + (end - K - START) / 4 * 4;
+            int32_t want[K];
+            uint32_t i = 0;
+            for (uint32_t j = tie + 4; j < end; j++) want[i++] = (int32_t)j;
+            for (uint32_t j = tie; i < K; j++) want[i++] = (int32_t)j;
+            TEST_ASSERT(memcmp(got + t * K, want, sizeof(want)) == 0);
+        }
+    }
+    ds4_gpu_tensor_free(sel);
+    ds4_gpu_tensor_free(scores);
+    ds4_gpu_tensor_free(keys);
+    ds4_gpu_tensor_free(wi);
+    ds4_gpu_tensor_free(qi);
+}
+#endif
+
 static void test_metal_kernel_group(void) {
     test_metal_f16_matvec_fast_nr0_4();
     test_metal_f16_prefill_matmul();
@@ -5281,6 +5412,8 @@ static void test_metal_kernel_group(void) {
     test_dspark_cache_window_crop();
     test_metal_q8_0_decode_pair_exact();
 #if defined(__APPLE__)
+    test_metal_m5_dsa_exact();
+    test_metal_m5_dsa_cutoff();
     test_metal_f16_compressor_pair_state_store_exact();
     test_metal_compressor_ape_add_exact();
     test_metal_compressor_ratio4_pack_exact();
