@@ -64834,15 +64834,53 @@ static void ds4_release_instance_lock(void) {
 /* Refuse to start a second ds4 process.  The model can map tens of GiB, so a
  * stale accidental second run is more dangerous than a normal CLI error. */
 static void ds4_acquire_instance_lock(void) {
+    char default_path[1040];
     const char *path = getenv("DS4_LOCK_FILE");
-    if (!path || !path[0]) path = "/tmp/ds4.lock";
+    if (!path || !path[0]) {
+        const char *rt = getenv("TMPDIR");
+        if (!rt || !rt[0]) rt = getenv("XDG_RUNTIME_DIR");
+        if (rt && rt[0]) {
+            size_t rlen = strlen(rt);
+            while (rlen > 1 && rt[rlen - 1] == '/') rlen--;
+            int n = snprintf(default_path, sizeof(default_path), "%.*s/ds4.lock",
+                             (int)rlen, rt);
+            if (n > 0 && (size_t)n < sizeof(default_path)) path = default_path;
+        } else {
+            const char *home = getenv("HOME");
+            if (home && home[0]) {
+                char dir[1000];
+                int dn = snprintf(dir, sizeof(dir), "%s/.ds4", home);
+                if (dn > 0 && (size_t)dn < sizeof(dir) &&
+                    (mkdir(dir, 0700) == 0 || errno == EEXIST))
+                {
+                    struct stat dst;
+                    if (lstat(dir, &dst) == 0 && S_ISDIR(dst.st_mode) &&
+                        dst.st_uid == geteuid() && (dst.st_mode & 0022) == 0)
+                    {
+                        snprintf(default_path, sizeof(default_path), "%s/ds4.lock", dir);
+                        path = default_path;
+                    }
+                }
+            }
+            if (!path || !path[0]) {
+                snprintf(default_path, sizeof(default_path), "/tmp/ds4-%lu.lock",
+                         (unsigned long)geteuid());
+                path = default_path;
+            }
+        }
+    }
 
-    const int fd = open(path, O_RDWR | O_CREAT, 0600);
+    const int fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) {
         fprintf(stderr, "ds4: failed to open lock file %s: %s\n", path, strerror(errno));
         exit(2);
     }
-    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid()) {
+        fprintf(stderr, "ds4: unsafe lock file %s (not a user-owned regular file)\n", path);
+        close(fd);
+        exit(2);
+    }
 
     if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
         if (errno == EWOULDBLOCK) {

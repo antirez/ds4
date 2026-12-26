@@ -6353,6 +6353,8 @@ static const char *agent_history_tail_start(const char *p, const char *end,
     return agent_history_skip_utf8_continuation(start, end);
 }
 
+static char *agent_terminal_safe_text(const char *text, size_t len);
+
 static void agent_history_publish_limited(agent_worker *w, const char *p,
                                           const char *end, int max_lines,
                                           size_t max_bytes) {
@@ -6362,8 +6364,12 @@ static void agent_history_publish_limited(agent_worker *w, const char *p,
     if (truncated)
         agent_publish(w, "\n... earlier history truncated; showing tail ...\n",
                       strlen("\n... earlier history truncated; showing tail ...\n"));
-    agent_publish(w, start, (size_t)(end - start));
-    if (end > start && end[-1] != '\n') agent_publish(w, "\n", 1);
+    size_t span = (size_t)(end - start);
+    char *safe = agent_terminal_safe_text(start, span);
+    size_t safe_len = strlen(safe);
+    agent_publish(w, safe, safe_len);
+    if (safe_len && safe[safe_len - 1] != '\n') agent_publish(w, "\n", 1);
+    free(safe);
 }
 
 static void agent_history_render_assistant(agent_worker *w, agent_chatlog *log,
