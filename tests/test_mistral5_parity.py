@@ -608,6 +608,27 @@ def test_tokenizer_and_generation(tmp: str) -> None:
     assert p_gen.returncode == 0
     print(f"[PASS] live_cpu_generation: produced {len(p_gen.stdout.strip())} bytes cleanly")
 
+    # Three tokens remain at the hard limit. Tekken closes reasoning in one
+    # token, while the literal text </think> would exhaust the budget.
+    trace = os.path.join(tmp, "eval.trace")
+    p = subprocess.run(
+        [os.path.join(REPO_ROOT, "ds4-eval"), "--cpu", "-m", gguf_path, "--plain",
+         "--questions", "1", "--tokens", "12", "--temp", "0", "--trace", trace,
+         "--soft-limit-reply-budget", "3", "--hard-limit-reply-budget", "3"],
+        env={**os.environ, **lock_env}, capture_output=True,
+    )
+    # The synthetic model normally fails the question (exit 1).
+    assert p.returncode in (0, 1), p.stderr
+    with open(trace, "rb") as fp:
+        data = fp.read()
+    assert b"think_close: hard_forced\n" in data, data
+    output = data.split(b"MODEL_OUTPUT_BEGIN bytes=", 1)[1].split(b"\n", 1)[1]
+    output = output.split(b"\nMODEL_OUTPUT_END", 1)[0]
+    assert output.count(b"[/THINK]") == 1 and not output.endswith(b"[/THINK]"), output
+    offset = output.index(b"[/THINK]") + len(b"[/THINK]")
+    assert f"visible_offset: {offset}\n".encode() in data, data
+    print("[PASS] ds4-eval reserves answer tokens after [/THINK]")
+
 
 def detect_gpu_flag() -> str | None:
     if sys.platform == "darwin":

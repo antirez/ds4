@@ -1222,6 +1222,7 @@ typedef struct {
     int token_index;
     int remaining_budget;
     int rank;
+    size_t visible_offset;
 } eval_think_close_info;
 
 typedef struct {
@@ -2709,9 +2710,8 @@ static void eval_warn_context_budget(const eval_config *cfg, int max_prompt_toke
     }
 }
 
-static void trace_write_block(FILE *trace, const char *label, const char *text) {
+static void trace_write_block(FILE *trace, const char *label, const char *text, size_t len) {
     if (!trace) return;
-    size_t len = text ? strlen(text) : 0;
     /* Counted blocks make regrading robust against model output that happens
      * to contain trace-looking delimiters or embedded CASE headers. */
     fprintf(trace, "%s_BEGIN bytes=%zu\n", label, len);
@@ -2815,7 +2815,7 @@ static void trace_write_case(FILE *trace,
                              const char *error,
                              const char *system_prompt,
                              const char *question_prompt,
-                             const char *model_output,
+                             const byte_buf *model_output,
                              ds4_think_mode effective_think_mode,
                              int prompt_tokens,
                              int generated_tokens,
@@ -2864,6 +2864,7 @@ static void trace_write_case(FILE *trace,
             cfg->sampling.top_k,
             cfg->sampling.presence_penalty,
             ds4_think_mode_name(effective_think_mode));
+    fprintf(trace, "visible_offset: %zu\n", think_close ? think_close->visible_offset : 0);
     if (think_close && think_close->kind != EVAL_THINK_CLOSE_NONE) {
         fprintf(trace,
                 "think_close: %s\n"
@@ -2887,9 +2888,11 @@ static void trace_write_case(FILE *trace,
     }
     fprintf(trace, "answer_kind: %s\n",
             eval_answer_kind_name(eval_case_answer_kind(tc)));
-    trace_write_block(trace, "SYSTEM_PROMPT", system_prompt);
-    trace_write_block(trace, "QUESTION_PROMPT", question_prompt);
-    trace_write_block(trace, "MODEL_OUTPUT", model_output);
+    trace_write_block(trace, "SYSTEM_PROMPT", system_prompt, system_prompt ? strlen(system_prompt) : 0);
+    trace_write_block(trace, "QUESTION_PROMPT", question_prompt, question_prompt ? strlen(question_prompt) : 0);
+    /* A zero byte in reasoning must not truncate the block before visible_offset. */
+    trace_write_block(trace, "MODEL_OUTPUT", model_output ? model_output->v : NULL,
+                      model_output ? model_output->len : 0);
     fputc('\n', trace);
     fflush(trace);
 }
@@ -2985,10 +2988,9 @@ static bool mc_letter_is_negated(const char *start, const char *letter) {
     return false;
 }
 
-static char find_answer_letter(const char *generated, int nchoices) {
+/* Extractors receive only the visible reply. It can quote either delimiter. */
+static char find_answer_letter(const char *visible, int nchoices) {
     if (nchoices <= 0) return '?';
-    const char *visible = strstr(generated, "</think>");
-    visible = visible ? visible + 8 : generated;
     char max_answer = (char)('A' + nchoices - 1);
 
     char *answer = find_last_answer_marker(visible);
@@ -3058,11 +3060,9 @@ static bool scan_first_integer(const char *start, const char *end,
     return false;
 }
 
-static void find_integer_answer(const char *generated, char *dst, size_t dstlen) {
+static void find_integer_answer(const char *visible, char *dst, size_t dstlen) {
     if (dstlen == 0) return;
     snprintf(dst, dstlen, "?");
-    const char *visible = strstr(generated, "</think>");
-    visible = visible ? visible + 8 : generated;
 
     char *answer = find_last_answer_marker(visible);
     if (answer) {
@@ -3138,11 +3138,9 @@ static void normalize_compsec_line_spec(const char *p, const char *end,
     if (n == 0) snprintf(dst, dstlen, "?");
 }
 
-static void find_compsec_answer(const char *generated, char *dst, size_t dstlen) {
+static void find_compsec_answer(const char *visible, char *dst, size_t dstlen) {
     if (dstlen == 0) return;
     snprintf(dst, dstlen, "?");
-    const char *visible = strstr(generated, "</think>");
-    visible = visible ? visible + 8 : generated;
 
     char *answer = find_last_answer_marker(visible);
     if (answer) {
@@ -3153,7 +3151,7 @@ static void find_compsec_answer(const char *generated, char *dst, size_t dstlen)
         normalize_compsec_line_spec(answer, end, dst, dstlen);
         if (strcmp(dst, "?") != 0) return;
     }
-    find_integer_answer(generated, dst, dstlen);
+    find_integer_answer(visible, dst, dstlen);
 }
 
 static bool parse_line_spec(const char *spec, bool *set, size_t setlen) {
@@ -3287,12 +3285,10 @@ static void normalize_rational_answer(const char *src, char *dst, size_t dstlen)
     dst[n] = '\0';
 }
 
-static void find_payload_answer(const eval_case *tc, const char *generated,
+static void find_payload_answer(const eval_case *tc, const char *visible,
                                 char *dst, size_t dstlen) {
     if (dstlen == 0) return;
     snprintf(dst, dstlen, "?");
-    const char *visible = strstr(generated, "</think>");
-    visible = visible ? visible + 8 : generated;
     const char *payload = answer_payload(visible);
     if (!payload) return;
 
@@ -3474,7 +3470,7 @@ static const char *trace_skip_counted_block(const char *line,
     /*
      * Trace regrading must scan metadata lines without being confused by model
      * output.  Prefer the byte count written by trace_write_block(); the older
-     * delimiter-only parser is still accepted in trace_copy_model_output for
+     * delimiter-only parser is still accepted in trace_copy_visible_output for
      * compatibility with existing trace files.
      */
     const char *begin = bounded_strstr(line, line_end, "_BEGIN bytes=");
@@ -3530,8 +3526,8 @@ static const char *trace_find_next_case(const char *start, const char *end) {
     return NULL;
 }
 
-static const char *trace_find_block_begin(const char *start, const char *end,
-                                          const char *label) {
+static const char *trace_find_line(const char *start, const char *end,
+                                   const char *label) {
     size_t label_len = strlen(label);
     const char *p = start;
     while (p < end) {
@@ -3588,8 +3584,8 @@ static const eval_case *find_eval_case_by_source_id(const char *source,
     return NULL;
 }
 
-static char *trace_copy_model_output(const char *case_start, const char *case_end) {
-    const char *begin = trace_find_block_begin(case_start, case_end, "MODEL_OUTPUT_BEGIN");
+static char *trace_copy_visible_output(const char *case_start, const char *case_end) {
+    const char *begin = trace_find_line(case_start, case_end, "MODEL_OUTPUT_BEGIN");
     if (!begin) return NULL;
     const char *line_end = memchr(begin, '\n', (size_t)(case_end - begin));
     if (!line_end) return NULL;
@@ -3615,13 +3611,37 @@ static char *trace_copy_model_output(const char *case_start, const char *case_en
         len = (size_t)(finish - content);
     }
 
-    char *out = malloc(len + 1);
+    /* A saved byte offset is authoritative, including zero for --nothink.
+     * Never look for metadata inside the generated text or counted prompts. */
+    const char *field = trace_find_line(case_start, begin, "visible_offset:");
+    size_t offset = 0;
+    if (field) {
+        const char *value = field + strlen("visible_offset:");
+        while (*value == ' ' || *value == '\t') value++;
+        if (!isdigit((unsigned char)*value)) return NULL;
+        char *endptr = NULL;
+        errno = 0;
+        unsigned long long parsed = strtoull(value, &endptr, 10);
+        if (*endptr == '\r') endptr++;
+        if (errno || parsed > len || *endptr != '\n') return NULL;
+        offset = (size_t)parsed;
+    } else if (!trace_find_line(case_start, begin, "think_mode_effective: none")) {
+        /* Text-only traces cannot distinguish a control from a quotation. */
+        const char *close = bounded_strstr(content, content + len, "</think>");
+        const char *mistral = bounded_strstr(content, content + len, "[/THINK]");
+        if (mistral && (!close || mistral < close))
+            offset = (size_t)(mistral - content) + strlen("[/THINK]");
+        else if (close)
+            offset = (size_t)(close - content) + strlen("</think>");
+    }
+
+    char *out = malloc(len - offset + 1);
     if (!out) {
         fprintf(stderr, "ds4-eval: out of memory\n");
         return NULL;
     }
-    memcpy(out, content, len);
-    out[len] = '\0';
+    memcpy(out, content + offset, len - offset);
+    out[len - offset] = '\0';
     return out;
 }
 
@@ -3697,9 +3717,9 @@ static int regrade_trace_file(const char *path) {
             continue;
         }
 
-        char *model_output = trace_copy_model_output(case_start, case_end);
+        char *model_output = trace_copy_visible_output(case_start, case_end);
         if (!model_output) {
-            fprintf(stderr, "ds4-eval: trace case %d is missing MODEL_OUTPUT block: %s/%s\n",
+            fprintf(stderr, "ds4-eval: trace case %d has invalid MODEL_OUTPUT or visible_offset: %s/%s\n",
                     total, source, id);
             parse_errors++;
             continue;
@@ -3771,6 +3791,7 @@ static int extractor_strict_self_test_case(const char *name, const eval_case *tc
 static int trace_copy_self_test_case(void) {
     const char *prompt_output =
         "Prompt text may mention\n"
+        "visible_offset: 9999\n"
         "MODEL_OUTPUT_BEGIN without being the model block.\n";
     const char *model_output =
         "</think>Trace payload may mention\n"
@@ -3808,14 +3829,33 @@ static int trace_copy_self_test_case(void) {
         return 1;
     }
 
-    char *copied = trace_copy_model_output(first, second);
-    if (!copied || strcmp(copied, model_output) != 0) {
+    char *copied = trace_copy_visible_output(first, second);
+    if (!copied || strcmp(copied, model_output + strlen("</think>")) != 0) {
         fprintf(stderr, "ds4-eval: trace self-test failed: MODEL_OUTPUT byte copy\n");
         free(copied);
         return 1;
     }
     free(copied);
     return 0;
+}
+
+static int trace_answer_self_test_case(const eval_case *tc, const char *hidden,
+                                       const char *expected, bool complete) {
+    char trace[512];
+    int n = snprintf(trace, sizeof(trace),
+                     "visible_offset: %zu\nMODEL_OUTPUT_BEGIN bytes=%zu\n%s%s\nMODEL_OUTPUT_END\n",
+                     strlen(hidden), strlen(hidden) + strlen(expected), hidden, expected);
+    if (n < 0 || (size_t)n >= sizeof(trace)) return 1;
+    char *visible = trace_copy_visible_output(trace, trace + n);
+    if (!visible || strcmp(visible, expected)) {
+        fprintf(stderr, "ds4-eval: wrong visible reply for %s%s\n", hidden, expected);
+        free(visible);
+        return 1;
+    }
+    int failed = extractor_strict_self_test_case(trace, tc, visible, complete, tc->answer);
+    failed += extractor_self_test_case(trace, tc, visible, tc->answer);
+    free(visible);
+    return failed;
 }
 
 static int regrade_status_self_test_case(void) {
@@ -3884,6 +3924,16 @@ static int run_extractor_self_tests(void) {
     failed += extractor_strict_self_test_case(
         "multiple-choice strict final line",
         &mc, "</think>Option H is tempting.\nAnswer: F", true, "F");
+    failed += trace_answer_self_test_case(&mc, "Answer: A[/THINK]",
+        "The answer is F.", false);
+    failed += trace_answer_self_test_case(&mc, "",
+        "Answer: F. The token [/THINK] closes reasoning.", true);
+    failed += trace_answer_self_test_case(&mc, "Answer: A[/THINK]",
+        "\nAnswer: F. The literal [/THINK] is not option H.", true);
+    failed += trace_answer_self_test_case(&mc, "Example [/THINK] Answer: A</think>",
+        "Option F", false);
+    failed += trace_answer_self_test_case(&mc, "I considered the string </think>. Answer: A[/THINK]",
+        "Option F", false);
 
     const eval_case integer = {
         .source = "AIME2025",
@@ -4139,7 +4189,7 @@ static eval_run_result run_one_case(ds4_engine *engine, ds4_session *session,
         ui->status[idx] = EVAL_SKIPPED;
         tui_refresh(ui, "idle");
         trace_write_case(trace, cfg, tc, idx, ui->ncases, "SKIPPED",
-                         "prompt does not fit context", system, question, "",
+                         "prompt does not fit context", system, question, NULL,
                          think_mode, prompt.len, 0, generation_budget, 0.0, "?", NULL);
         if (!tty) {
             printf("\n[%d/%d] SKIPPED %s/%s prompt=%d ctx=%d\n",
@@ -4160,7 +4210,7 @@ static eval_run_result run_one_case(ds4_engine *engine, ds4_session *session,
         ui->status[idx] = EVAL_SKIPPED;
         tui_refresh(ui, "idle");
         trace_write_case(trace, cfg, tc, idx, ui->ncases, "SKIPPED",
-                         "prompt leaves no generation room", system, question, "",
+                         "prompt leaves no generation room", system, question, NULL,
                          think_mode, prompt.len, 0, generation_limit, 0.0, "?", NULL);
         if (!tty) {
             printf("\n[%d/%d] SKIPPED %s/%s prompt=%d ctx=%d\n",
@@ -4204,7 +4254,7 @@ static eval_run_result run_one_case(ds4_engine *engine, ds4_session *session,
         tui_run_clock_stop(ui);
         fprintf(stderr, "ds4-eval: prefill failed for %s: %s\n", tc->id, err);
         trace_write_case(trace, cfg, tc, idx, ui->ncases, "ERROR", err,
-                         system, question, "", think_mode, prompt.len, 0,
+                         system, question, NULL, think_mode, prompt.len, 0,
                          generation_limit, 0.0, "?", NULL);
         free(question);
         ds4_tokens_free(&prompt);
@@ -4224,7 +4274,7 @@ static eval_run_result run_one_case(ds4_engine *engine, ds4_session *session,
         tui_run_clock_stop(ui);
         tui_refresh(ui, "idle");
         trace_write_case(trace, cfg, tc, idx, ui->ncases, "STOPPED", NULL,
-                         system, question, "", think_mode, prompt_tokens, 0,
+                         system, question, NULL, think_mode, prompt_tokens, 0,
                          generation_limit, 0.0, "?", NULL);
         free(question);
         return EVAL_RUN_QUIT;
@@ -4234,7 +4284,7 @@ static eval_run_result run_one_case(ds4_engine *engine, ds4_session *session,
         tui_run_clock_stop(ui);
         tui_refresh(ui, "idle");
         trace_write_case(trace, cfg, tc, idx, ui->ncases, "SWITCHED", NULL,
-                         system, question, "", think_mode, prompt_tokens, 0,
+                         system, question, NULL, think_mode, prompt_tokens, 0,
                          generation_limit, 0.0, "?", NULL);
         free(question);
         return EVAL_RUN_SWITCH;
@@ -4245,12 +4295,23 @@ static eval_run_result run_one_case(ds4_engine *engine, ds4_session *session,
     ui->phase_start_sec = now_sec();
     ui->speed_tps = 0.0;
     byte_buf raw = {0};
-    bool plain_in_think = ds4_think_mode_enabled(think_mode);
+    const bool mistral = ds4_engine_is_mistral5(engine);
     bool generation_in_think = ds4_think_mode_enabled(think_mode);
     eval_think_close_info think_close = {0};
     ds4_tokens think_close_tokens = {0};
-    if (generation_in_think) ds4_tokenize_text(engine, "</think>", &think_close_tokens);
-    if (!tty && plain_in_think) plain_set_thinking_style(use_plain_color);
+    if (generation_in_think) {
+        /* Tekken reserves [/THINK] for rendered chat. Plain text would
+         * spend the answer budget spelling out the marker. */
+        if (mistral) {
+            ds4_tokenize_rendered_chat(engine, "[/THINK]", &think_close_tokens);
+            if (think_close_tokens.len != 1 ||
+                !ds4_token_is_thinking_control(engine, think_close_tokens.v[0]))
+                think_close_tokens.len = 0;
+        } else {
+            ds4_tokenize_text(engine, "</think>", &think_close_tokens);
+        }
+        if (!tty) plain_set_thinking_style(use_plain_color);
+    }
     tui_refresh(ui, "thinking");
 
     double t0 = ui->phase_start_sec;
@@ -4264,7 +4325,7 @@ static eval_run_result run_one_case(ds4_engine *engine, ds4_session *session,
                 tui_run_clock_stop(ui);
                 tui_refresh(ui, "idle");
                 trace_write_case(trace, cfg, tc, idx, ui->ncases, "STOPPED", NULL,
-                                 system, question, raw.v ? raw.v : "", think_mode,
+                                 system, question, &raw, think_mode,
                                  prompt_tokens, ui->generated, generation_limit,
                                  now_sec() - t0, "?",
                                  &think_close);
@@ -4279,7 +4340,7 @@ static eval_run_result run_one_case(ds4_engine *engine, ds4_session *session,
                 tui_run_clock_stop(ui);
                 tui_refresh(ui, "idle");
                 trace_write_case(trace, cfg, tc, idx, ui->ncases, "SWITCHED", NULL,
-                                 system, question, raw.v ? raw.v : "", think_mode,
+                                 system, question, &raw, think_mode,
                                  prompt_tokens, ui->generated, generation_limit,
                                  now_sec() - t0, "?",
                                  &think_close);
@@ -4299,7 +4360,7 @@ static eval_run_result run_one_case(ds4_engine *engine, ds4_session *session,
                 tui_run_clock_stop(ui);
                 tui_refresh(ui, "idle");
                 trace_write_case(trace, cfg, tc, idx, ui->ncases, "STOPPED", NULL,
-                                 system, question, raw.v ? raw.v : "", think_mode,
+                                 system, question, &raw, think_mode,
                                  prompt_tokens, ui->generated, generation_limit,
                                  now_sec() - t0, "?",
                                  &think_close);
@@ -4314,7 +4375,7 @@ static eval_run_result run_one_case(ds4_engine *engine, ds4_session *session,
                 tui_run_clock_stop(ui);
                 tui_refresh(ui, "idle");
                 trace_write_case(trace, cfg, tc, idx, ui->ncases, "SWITCHED", NULL,
-                                 system, question, raw.v ? raw.v : "", think_mode,
+                                 system, question, &raw, think_mode,
                                  prompt_tokens, ui->generated, generation_limit,
                                  now_sec() - t0, "?",
                                  &think_close);
@@ -4330,10 +4391,10 @@ static eval_run_result run_one_case(ds4_engine *engine, ds4_session *session,
         int token = -1;
         eval_think_close_kind close_kind = EVAL_THINK_CLOSE_NONE;
 
-        /* Benchmarks usually cap generation length, but DeepSeek can spend the
-         * entire budget in <think>.  This controller only acts while the model is
-         * still in thinking mode.  The soft limit is conservative: it accepts the
-         * model's own desire to end thinking when </think> is already near the
+        /* Benchmarks usually cap generation length, but a model can spend the
+         * entire budget reasoning. This controller only acts while the model is
+         * still in thinking mode. The soft limit is conservative: it accepts the
+         * model's own desire to end thinking when the closing token is near the
          * top of the distribution.  The hard limit is a uniform benchmark rule:
          * leave a fixed answer reserve instead of failing a case because all
          * tokens were spent before the visible answer could start. */
@@ -4372,7 +4433,7 @@ static eval_run_result run_one_case(ds4_engine *engine, ds4_session *session,
             tui_run_clock_stop(ui);
             fprintf(stderr, "ds4-eval: decode failed for %s: %s\n", tc->id, err);
             trace_write_case(trace, cfg, tc, idx, ui->ncases, "ERROR", err,
-                             system, question, raw.v ? raw.v : "", think_mode,
+                             system, question, &raw, think_mode,
                              prompt_tokens, ui->generated, generation_limit,
                              now_sec() - t0, "?",
                              &think_close);
@@ -4389,8 +4450,17 @@ static eval_run_result run_one_case(ds4_engine *engine, ds4_session *session,
         ui->generated++;
         ui->generated_tokens[idx] = ui->generated;
         tui_run_clock_tick(ui);
-        if (generation_in_think && raw.v && strstr(raw.v, "</think>")) {
+        const bool mistral_control = mistral && ds4_token_is_thinking_control(engine, token);
+        const bool mistral_close = mistral_control && !strcmp(text, "[/THINK]");
+        /* Until a close arrives, all generated bytes are reasoning. With
+         * --nothink the offset stays zero, even for quoted control text. */
+        const char *close = generation_in_think && !mistral && raw.v
+                          ? strstr(raw.v, "</think>") : NULL;
+        if (generation_in_think) think_close.visible_offset = raw.len;
+        if (generation_in_think && (mistral_close || close)) {
+            if (close) think_close.visible_offset = (size_t)(close - raw.v) + strlen("</think>");
             generation_in_think = false;
+            if (!tty) plain_reset_color(use_plain_color);
             if (think_close.kind == EVAL_THINK_CLOSE_NONE) {
                 think_close.kind = EVAL_THINK_CLOSE_NATURAL;
                 think_close.token_index = ui->generated;
@@ -4402,13 +4472,16 @@ static eval_run_result run_one_case(ds4_engine *engine, ds4_session *session,
         ui->speed_tps = elapsed > 0.001 ? (double)ui->generated / elapsed : 0.0;
 
         if (tty) {
-            stream_append_token_text(ui, text, len, false);
+            if (!mistral) {
+                stream_append_token_text(ui, text, len, false);
+            } else if (mistral_control) {
+                ui->in_think = !mistral_close;
+                if (!ui->in_think) stream_append_visible(ui, "\n", 1);
+            } else {
+                stream_append_visible(ui, text, len);
+            }
             tui_refresh(ui, ui->in_think ? "thinking" : "answer");
         } else {
-            if (plain_in_think && strstr(raw.v ? raw.v : "", "</think>")) {
-                plain_in_think = false;
-                plain_reset_color(use_plain_color);
-            }
             fwrite(text, 1, len, stdout);
             fflush(stdout);
         }
@@ -4423,8 +4496,8 @@ static eval_run_result run_one_case(ds4_engine *engine, ds4_session *session,
     }
 
     char got[EVAL_ANSWER_MAX];
-    bool complete = find_case_answer_strict(tc, raw.v ? raw.v : "",
-                                            got, sizeof(got));
+    const char *visible = raw.v ? raw.v + think_close.visible_offset : "";
+    bool complete = find_case_answer_strict(tc, visible, got, sizeof(got));
     snprintf(ui->guess[idx], EVAL_ANSWER_MAX, "%s", got);
     bool pass = complete && answer_matches(tc, got);
     ui->status[idx] = !complete ? EVAL_INCOMPLETE :
@@ -4436,7 +4509,7 @@ static eval_run_result run_one_case(ds4_engine *engine, ds4_session *session,
                               (pass ? "PASSED" : "FAILED");
     tui_refresh(ui, !complete ? "incomplete" : (pass ? "passed" : "failed"));
     trace_write_case(trace, cfg, tc, idx, ui->ncases, result_name, NULL,
-                     system, question, raw.v ? raw.v : "", think_mode, prompt_tokens,
+                     system, question, &raw, think_mode, prompt_tokens,
                      ui->generated, generation_limit, sec, got, &think_close);
 
     if (!tty) {
