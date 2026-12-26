@@ -1111,6 +1111,8 @@ static bool ds4_model_is_glm53(void) {
 }
 
 static uint32_t directional_steering_layer_count(void) {
+    /* Mistral's predictor is separate from block_count. */
+    if (DS4_MODEL_VARIANT == DS4_VARIANT_MISTRAL5_NANO) return DS4_N_LAYER;
     if (DS4_N_LAYER <= DS4_N_NEXTN_PREDICT) return 0;
     return DS4_N_LAYER - DS4_N_NEXTN_PREDICT;
 }
@@ -65040,6 +65042,9 @@ typedef struct {
     ds4_gpu_tensor *mtp_snap_gdp_v_hist[DS4_MAX_LAYER];
     bool            mtp_state_swapped;
     uint32_t        mtp_h_rows;
+    ds4_gpu_tensor *steer_dirs;
+    float           steer_ffn_scale;
+    bool            steer_layer[DS4_MAX_LAYER];
 } ds4_m5_gpu_graph;
 
 static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
@@ -74695,6 +74700,7 @@ static bool m5_mixer_input(ds4_m5_gpu_graph *g, const ds4_model *m,
 
 static void m5_graph_free(ds4_m5_gpu_graph *g) {
     if (!g) return;
+    ds4_gpu_tensor_free(g->steer_dirs);
     ds4_gpu_decode_graphs_invalidate();
     if (g->ssd_streaming && getenv("DS4_M5_PROFILE")) {
         fprintf(stderr, "ds4: m5 ssd profile: hits=%llu misses=%llu (hit_rate=%.1f%%) wait_ms=%.1f io_ms=%.1f "
@@ -75798,7 +75804,11 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
         if (!ok) return false;
     }
 
-    const bool try_decode_graph = (!has_vision_in_chunk && !g->ssd_streaming && g->tp_world <= 1u &&
+    /* Capture can flush commands, which must not happen inside a decode graph. */
+    const bool dump_ffn = DS4_MODEL_VARIANT == DS4_VARIANT_MISTRAL5_NANO &&
+                          pos0 == 0 && metal_graph_debug_get_config()->prefix != NULL;
+    const bool try_decode_graph = (!dump_ffn && !g->steer_dirs &&
+                                   !has_vision_in_chunk && !g->ssd_streaming && g->tp_world <= 1u &&
                                    ((T == 1u && !all_logits) || (T == 2u && all_logits)) &&
                                    ds4_gpu_decode_graphs_supported());
     ds4_decode_graph_key dg_key;
@@ -76059,6 +76069,13 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
             ok = ok && ds4_gpu_m5_wr_write_tensor(g->R, g->u, g->u_sh, m->map, m->size,
                     l->m5_ffn_write->abs_offset, l->m5_ffn_retain->abs_offset, T, E, WR, max_forget);
         }
+        /* Capture the unmodified wide residual, then project each stream
+         * independently. Mixer-only blocks also end at this boundary. */
+        if (ok && dump_ffn)
+            graph_dump_last_ffn(g->R, il, T);
+        if (ok && g->steer_dirs && g->steer_layer[il])
+            ok = ds4_gpu_directional_steering_project_tensor(
+                g->R, g->steer_dirs, il, E, T * WR, g->steer_ffn_scale) != 0;
     }
 
     m5_ssd_ahead_finish(g, ahead, 0); /* Also drain on a failed GPU command. */
@@ -79478,6 +79495,18 @@ static int ds4_engine_open_internal(ds4_engine **out,
             return 1;
         }
     }
+    if (ds4_model_is_mistral5() && e->directional_steering_file &&
+        (DS4_MODEL_VARIANT != DS4_VARIANT_MISTRAL5_NANO ||
+         e->backend != DS4_BACKEND_METAL || !opt->mistral5_cli_steering ||
+         opt->tp.role != DS4_TP_NONE || opt->distributed.role != DS4_DISTRIBUTED_NONE ||
+         load_slice || opt->first_token_test || opt->metal_graph_test ||
+         opt->ssd_streaming || opt->glm_mtp || e->mtp_draft_tokens > 1 ||
+         e->directional_steering_attn_scale != 0.0f)) {
+        fprintf(stderr, "ds4: Mistral 5 Nano supports FFN steering only in one-shot Metal CLI generation without SSD streaming or drafting\n");
+        ds4_engine_close(e);
+        *out = NULL;
+        return 1;
+    }
     bool embedded_vision = false;
     if (ds4_model_is_mistral5()) {
         embedded_vision = model_take_mistral5_vision(&e->vision_model, &e->model);
@@ -82154,6 +82183,14 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
             fprintf(stderr, "ds4: retrying Mistral 5 allocation with a %u-token prefill batch\n", cap);
         }
         s->m5_graph_ready = true;
+        if (e->directional_steering_file && e->directional_steering_ffn_scale != 0.0f) {
+            ds4_m5_gpu_graph *g = &s->m5_graph;
+            if (!graph_load_steering(&g->steer_dirs, e->directional_steering_file, g->steer_layer)) {
+                ds4_session_free(s);
+                return 1;
+            }
+            g->steer_ffn_scale = e->directional_steering_ffn_scale;
+        }
         if (e->tp.active) {
             s->m5_graph.tp_world = 2u;
             s->m5_graph.tp_rank = (uint32_t)e->tp.rank;

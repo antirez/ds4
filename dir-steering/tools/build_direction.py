@@ -27,6 +27,7 @@ MODEL_PROFILES = {
     "deepseek-v4.1-flash": (40, 5120),
     "glm-5.3-flash": (45, 4096),
     "qwen3.8-flash-next": (48, 2560),
+    "mistral-5-nano": (44, 3072),
 }
 
 
@@ -105,6 +106,9 @@ def run_capture(
     for layer in range(n_layer):
         path = work / f"dump_{component}-{layer}_pos0.bin"
         data = array.array("f")
+        if not path.is_file():
+            raise RuntimeError(f"missing activation dump for {component} layer {layer}; "
+                               "check the DS4 build, backend and model profile")
         with path.open("rb") as f:
             data.fromfile(f, path.stat().st_size // 4)
         if len(data) < n_embd or len(data) % n_embd != 0:
@@ -153,6 +157,9 @@ def main() -> None:
 
     if args.profile == "deepseek-v4.1-flash" and args.component != "ffn_out":
         ap.error("DeepSeek V4.1 captures the post-FFN residual only")
+    if args.profile == "mistral-5-nano":
+        if args.component != "ffn_out" or args.ssd_streaming:
+            ap.error("Mistral 5 Nano requires post-FFN capture on Metal without SSD streaming")
     ds4 = Path(args.ds4).resolve()
     model_arg = Path(args.model)
     model = model_arg.resolve()
