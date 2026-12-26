@@ -99,6 +99,13 @@ int ds4_gpu_pack_slot_rows_f32_tensor(
         uint32_t                n_slots,
         uint32_t                slot_cap);
 
+#ifdef __APPLE__
+/* Keep large tensors mapped for the GPU, and wired, while enabled. Enabling
+ * blocks until they are mapped. Disable and free the set before the tensors. */
+void *ds4_gpu_resident_set_create(ds4_gpu_tensor *const *tensors, uint32_t n);
+void ds4_gpu_resident_set_enable(void *set, bool on);
+void ds4_gpu_resident_set_free(void *set);
+#endif
 int ds4_gpu_begin_commands(void);
 int ds4_gpu_flush_encoder(void);
 int ds4_gpu_flush_commands(void);
