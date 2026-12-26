@@ -45,11 +45,22 @@ static void tensor(FILE *fp, const char *name, uint32_t type,
     put32(fp, type); put64(fp, offset);
 }
 
-static int run_fixture(int bad_layout) {
+static int run_fixture(int layout) {
     enum { ALIGN = 16384 };
+    const long page_l = sysconf(_SC_PAGESIZE);
+    assert(page_l > 0);
+    const uint64_t page = (uint64_t)page_l;
     const uint32_t rows = (1u << 24) + 3;
     const uint64_t table_bytes = (uint64_t)rows * DS4_ENGRAM_ROW_BYTES;
-    const uint64_t first = 2 * ALIGN + (bad_layout ? 32 : 0);
+    const uint64_t resident_end = ALIGN + 64;
+    const uint64_t page_end = align_up(resident_end, page);
+    /* Valid aligned/gapped tables, resident overlap, then tables sharing the
+     * resident tail's host page at exact boundary and with a small gap. */
+    const uint64_t first = layout == 0 ? page_end :
+        layout == 1 ? page_end + ALIGN + 32 :
+        layout == 2 ? ALIGN + 32 :
+        layout == 3 ? resident_end : resident_end + 64;
+    const uint64_t expected_size = first >= page_end ? page_end : first;
     const uint64_t second = align_up(first + table_bytes, ALIGN);
     const uint64_t file_size = second + table_bytes;
     char path[] = "/tmp/ds41-gguf.XXXXXX";
@@ -70,7 +81,7 @@ static int run_fixture(int bad_layout) {
     memset(row, 56, DS4_ENGRAM_DIM);
     memset(row + DS4_ENGRAM_DIM, 127, DS4_ENGRAM_ROW_BYTES - DS4_ENGRAM_DIM);
     assert(pwrite(fd, row, sizeof(row), (off_t)(second + table_bytes - sizeof(row))) == sizeof(row));
-    if (bad_layout) {
+    if (layout == 2) {
         pid_t pid = fork();
         assert(pid >= 0);
         if (pid == 0) {
@@ -85,11 +96,15 @@ static int run_fixture(int bad_layout) {
     } else for (int shared = 0; shared < 2; shared++) {
         ds4_model m;
         model_open(&m, path, shared != 0, false);
-        assert(m.file_size == file_size && m.size == first);
+        assert(m.file_size == file_size && m.size == expected_size);
         assert(m.max_tensor_bytes == 64);
+#ifdef __APPLE__
         char resident;
-        assert(mincore((void *)m.map, ALIGN, &resident) == 0);
-        check_unmapped(m.map + first, ALIGN);
+#else
+        unsigned char resident;
+#endif
+        assert(mincore((void *)m.map, (size_t)page, &resident) == 0);
+        check_unmapped(m.map + page_end, (size_t)page);
         const ds4_tensor *t = model_find_tensor(&m, "blk.14.engram_embd.weight");
         assert(t && t->abs_offset == second && t->bytes == table_bytes);
         assert(*(const float *)tensor_data(&m, model_find_tensor(&m, "test.weight")) == 0);
@@ -116,7 +131,8 @@ static void check_model_layout(const char *path) {
     weights_bind(&w, &m, false, 0, UINT32_MAX, true, false);
     assert(weights_layers_bound(&w, 0, UINT32_MAX));
     assert(weights_have_output_head(&w) && !w.output_hc_fn);
-    check_unmapped(m.map + m.size, 16384);
+    check_unmapped(m.map + align_up(m.size, (uint64_t)sysconf(_SC_PAGESIZE)),
+                   (size_t)sysconf(_SC_PAGESIZE));
     ds4_model_map_span_vec all = {0}, dense = {0};
     for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
         assert((w.layer[il].attn_compressor_kv != NULL) == ds41_kv_source(il));
@@ -142,6 +158,10 @@ int main(int argc, char **argv) {
     assert(argc == 1);
     run_fixture(0);
     run_fixture(1);
+    run_fixture(2);
+    run_fixture(3);
+    run_fixture(4);
+    printf("host page size: %ld\n", sysconf(_SC_PAGESIZE));
     puts("V4.1 disk-only GGUF extent: PASS");
     return 0;
 }
