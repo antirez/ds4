@@ -591,8 +591,7 @@ static void stop_list_clear(stop_list *stops);
 static bool id_list_contains(const stop_list *ids, const char *id);
 static void id_list_push_unique(stop_list *ids, const char *id);
 static void id_list_free(stop_list *ids);
-static bool responses_live_has_call_id(server *s, const char *id);
-static bool anthropic_live_has_call_id(server *s, const char *id);
+static bool live_tool_has_call_id(server *s, api_style api, const char *id);
 static stop_list live_tool_call_order(server *s, api_style api, const stop_list *ids);
 
 typedef struct {
@@ -4030,7 +4029,7 @@ static bool responses_validate_tool_outputs(server *s, const chat_msgs *msgs,
         chat_msg_collect_tool_call_ids(m, &ids);
         for (int j = 0; j < ids.len; j++) {
             const char *id = ids.v[j];
-            const bool live_known = responses_live_has_call_id(s, id);
+            const bool live_known = live_tool_has_call_id(s, API_RESPONSES, id);
             void *found = id && id[0]
                 ? raxFind(by_call_id, (unsigned char *)id, strlen(id)) : raxNotFound;
             const chat_msg *prior = found == raxNotFound ? NULL : (const chat_msg *)found;
@@ -4136,7 +4135,7 @@ static bool anthropic_validate_tool_results(server *s, const chat_msgs *msgs,
         chat_msg_collect_tool_call_ids(m, &ids);
         for (int j = 0; j < ids.len; j++) {
             const char *id = ids.v[j];
-            const bool live_known = anthropic_live_has_call_id(s, id);
+            const bool live_known = live_tool_has_call_id(s, API_ANTHROPIC, id);
             void *found = id && id[0]
                 ? raxFind(by_call_id, (unsigned char *)id, strlen(id)) : raxNotFound;
             const chat_msg *prior = found == raxNotFound ? NULL : (const chat_msg *)found;
@@ -10225,6 +10224,28 @@ struct server_slot {
     char *live_text;
     size_t live_text_len;
     int live_text_pos;              /* checkpoint.len at render time; 0 = stale */
+    /* Parent checkpoint of the current live frontier.  The current live may
+     * be an ephemeral branch (side-channel, recap, suggestion); keeping its
+     * parent lets the next request that returns to the main prefix rewind
+     * without re-prefilling the whole conversation. */
+    bool base_valid;
+    int base_pos;
+    char *base_text;
+    size_t base_text_len;
+    ds4_rewind_point *base_point;
+    ds4_vision_prefix *base_vision;
+    /* While true the current live is an unconfirmed branch: normal continued
+     * and cold stores are suppressed.  A following request that continues
+     * the branch confirms it and stores the previous frontier first. */
+    bool branch_uncommitted;
+    bool branch_store_override;
+    /* Set when the current request exited through a cancellation path.  A
+     * cancelled request is kept in memory for the next request's probe, but
+     * must not be persisted as the slot's shutdown frontier. */
+    bool last_job_cancelled;
+    live_tool_state base_responses_live;
+    live_tool_state base_anthropic_live;
+    visible_live_state base_thinking_live;
 
     job *assigned;
     job *running;
@@ -10715,6 +10736,31 @@ static void visible_live_free(visible_live_state *st) {
     memset(st, 0, sizeof(*st));
 }
 
+static void live_tool_state_copy(live_tool_state *dst,
+                                 const live_tool_state *src) {
+    if (dst == src) return;
+    live_tool_state_free(dst);
+    dst->valid = src->valid;
+    dst->live_tokens = src->live_tokens;
+    dst->visible_text = src->visible_text ? xstrdup(src->visible_text) : NULL;
+    dst->visible_len = src->visible_len;
+    dst->images = src->images;
+    for (int i = 0; i < src->call_ids.len; i++)
+        id_list_push_unique(&dst->call_ids, src->call_ids.v[i]);
+}
+
+static void visible_live_copy(visible_live_state *dst,
+                              const visible_live_state *src) {
+    if (dst == src) return;
+    visible_live_free(dst);
+    dst->valid = src->valid;
+    dst->live_tokens = src->live_tokens;
+    dst->visible_text = src->visible_text ? xstrdup(src->visible_text) : NULL;
+    dst->visible_len = src->visible_len;
+    dst->images = src->images;
+    dst->token_text_disk_key = src->token_text_disk_key;
+}
+
 static void thinking_live_clear(server *s, server_slot *slot) {
     if (!s || !slot) return;
     pthread_mutex_lock(&s->tool_mu);
@@ -10785,66 +10831,90 @@ static void anthropic_live_clear(server *s, server_slot *slot) {
     pthread_mutex_unlock(&s->tool_mu);
 }
 
+/* A cancelled request leaves its partial live frontier and the parent base in
+ * place: the next request's probe decides whether to reuse the live prefix,
+ * return to the base, or miss.  Only protocol bindings are cleared here. */
 static void request_live_state_clear(server *s, server_slot *slot) {
+    if (!slot) return;
+    slot->last_job_cancelled = true;
     responses_live_clear(s, slot);
     anthropic_live_clear(s, slot);
     thinking_live_clear(s, slot);
+    /* A request cancelled after restoring the base but before advancing it
+     * leaves live == base.  The parent's protocol bindings are still valid
+     * for that exact frontier; promote them back to live so a following
+     * tool-output continuation does not see a missing live binding. */
+    if (s && slot->base_valid && slot->session &&
+        ds4_session_checkpoint_valid(slot->session) &&
+        ds4_session_pos(slot->session) == slot->base_pos) {
+        pthread_mutex_lock(&s->tool_mu);
+        live_tool_state_copy(&slot->responses_live, &slot->base_responses_live);
+        live_tool_state_copy(&slot->anthropic_live, &slot->base_anthropic_live);
+        visible_live_copy(&slot->thinking_live, &slot->base_thinking_live);
+        pthread_mutex_unlock(&s->tool_mu);
+    }
 }
 
-static bool responses_live_has_call_id(server *s, const char *id) {
+static const live_tool_state *slot_tool_binding(const server_slot *slot,
+                                                api_style api, bool base) {
+    if (api == API_RESPONSES)
+        return base ? &slot->base_responses_live : &slot->responses_live;
+    if (api == API_ANTHROPIC)
+        return base ? &slot->base_anthropic_live : &slot->anthropic_live;
+    return NULL;
+}
+
+static bool live_tool_has_call_id(server *s, api_style api, const char *id) {
     if (!s || !id || !id[0]) return false;
     pthread_mutex_lock(&s->tool_mu);
     bool found = false;
     for (int i = 0; i < s->slot_count && !found; i++) {
-        found = s->slots[i].responses_live.valid &&
-                id_list_contains(&s->slots[i].responses_live.call_ids, id);
+        const server_slot *slot = &s->slots[i];
+        for (int base = 0; base <= slot->base_valid && !found; base++) {
+            const live_tool_state *st = slot_tool_binding(slot, api, base);
+            found = st && st->valid && id_list_contains(&st->call_ids, id);
+        }
     }
     pthread_mutex_unlock(&s->tool_mu);
     return found;
 }
 
-static bool anthropic_live_has_call_id(server *s, const char *id) {
-    if (!s || !id || !id[0]) return false;
-    pthread_mutex_lock(&s->tool_mu);
-    bool found = false;
-    for (int i = 0; i < s->slot_count && !found; i++) {
-        found = s->slots[i].anthropic_live.valid &&
-                id_list_contains(&s->slots[i].anthropic_live.call_ids, id);
-    }
-    pthread_mutex_unlock(&s->tool_mu);
-    return found;
+static bool live_tool_ids_match(const live_tool_state *live, const stop_list *ids) {
+    if (!live || !live->valid || live->call_ids.len != ids->len) return false;
+    for (int i = 0; i < ids->len; i++)
+        if (!id_list_contains(&live->call_ids, ids->v[i])) return false;
+    return true;
 }
 
 static stop_list live_tool_call_order(server *s, api_style api, const stop_list *ids) {
     stop_list order = {0};
-    if (!s || !ids || !ids->len || (api != API_RESPONSES && api != API_ANTHROPIC)) return order;
+    if (!s || !ids || !ids->len) return order;
     pthread_mutex_lock(&s->tool_mu);
-    for (int i = 0; i < s->slot_count; i++) {
-        const live_tool_state *live = api == API_RESPONSES ?
-            &s->slots[i].responses_live : &s->slots[i].anthropic_live;
-        if (!live->valid || live->call_ids.len != ids->len) continue;
-        bool match = true;
-        for (int j = 0; j < ids->len && match; j++)
-            match = id_list_contains(&live->call_ids, ids->v[j]);
-        if (!match) continue;
-        for (int j = 0; j < live->call_ids.len; j++)
-            id_list_push_unique(&order, live->call_ids.v[j]);
-        break;
+    for (int i = 0; i < s->slot_count && !order.len; i++) {
+        const server_slot *slot = &s->slots[i];
+        for (int base = 0; base <= slot->base_valid; base++) {
+            const live_tool_state *live = slot_tool_binding(slot, api, base);
+            if (!live_tool_ids_match(live, ids)) continue;
+            for (int j = 0; j < live->call_ids.len; j++)
+                id_list_push_unique(&order, live->call_ids.v[j]);
+            break;
+        }
     }
     pthread_mutex_unlock(&s->tool_mu);
     return order;
 }
 
+static bool live_tool_state_matches_request_locked(const live_tool_state *live,
+                                                   const stop_list *ids,
+                                                   int live_tokens) {
+    return live && live->live_tokens == live_tokens && live_tool_ids_match(live, ids);
+}
+
 static bool responses_live_matches_request_locked(server_slot *slot,
                                                   const stop_list *ids,
                                                   int live_tokens) {
-    bool ok = slot->responses_live.valid &&
-              slot->responses_live.live_tokens == live_tokens &&
-              slot->responses_live.call_ids.len == ids->len;
-    for (int i = 0; ok && i < ids->len; i++) {
-        ok = id_list_contains(&slot->responses_live.call_ids, ids->v[i]);
-    }
-    return ok;
+    return live_tool_state_matches_request_locked(&slot->responses_live,
+                                                  ids, live_tokens);
 }
 
 static bool responses_live_matches_request(server *s, server_slot *slot,
@@ -10860,13 +10930,8 @@ static bool responses_live_matches_request(server *s, server_slot *slot,
 static bool anthropic_live_matches_request_locked(server_slot *slot,
                                                   const stop_list *ids,
                                                   int live_tokens) {
-    bool ok = slot->anthropic_live.valid &&
-              slot->anthropic_live.live_tokens == live_tokens &&
-              slot->anthropic_live.call_ids.len == ids->len;
-    for (int i = 0; ok && i < ids->len; i++) {
-        ok = id_list_contains(&slot->anthropic_live.call_ids, ids->v[i]);
-    }
-    return ok;
+    return live_tool_state_matches_request_locked(&slot->anthropic_live,
+                                                  ids, live_tokens);
 }
 
 static bool tool_memory_has_id(server *s, const char *id) {
@@ -11500,6 +11565,7 @@ static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
                                             uint8_t cache_text_ext,
                                             const char *cache_text_key) {
     if (!s || !slot) return false;
+    if (slot->branch_uncommitted && !slot->branch_store_override) return false;
     char err[160] = {0};
     ds4_kvstore_trailer_hooks hooks = kv_cache_tool_map_hooks(s, NULL);
     pthread_mutex_lock(&s->inference_mu);
@@ -11510,6 +11576,11 @@ static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
      * checkpoint_image_count covers completed sessions. */
     if (ds4_session_has_vision_state(slot->session)) {
         pthread_mutex_unlock(&s->inference_mu);
+        if (reason &&
+            (!strcmp(reason, "shutdown") || !strcmp(reason, "evict")))
+            server_log(DS4_LOG_KVCACHE,
+                       "ds4-server: kv cache skipped tokens=%d reason=%s because vision session is not persisted",
+                       store_len, reason);
         return false;
     }
     pthread_mutex_lock(&s->kv_mu);
@@ -11522,6 +11593,11 @@ static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
                                                   &hooks, err, sizeof(err));
     pthread_mutex_unlock(&s->kv_mu);
     pthread_mutex_unlock(&s->inference_mu);
+    if (!ok) {
+        server_log(DS4_LOG_KVCACHE,
+                   "ds4-server: kv cache store failed tokens=%d reason=%s: %s",
+                   store_len, reason, err[0] ? err : "unknown");
+    }
     return ok;
 }
 
@@ -11532,11 +11608,11 @@ static bool kv_cache_store_live_prefix(server *s, server_slot *slot,
                                            NULL, 0, NULL);
 }
 
-static void kv_cache_store_current(server *s, server_slot *slot,
+static bool kv_cache_store_current(server *s, server_slot *slot,
                                    const char *reason) {
-    if (!s || !slot) return;
+    if (!s || !slot) return false;
     const ds4_tokens *tokens = ds4_session_tokens(slot->session);
-    if (!tokens) return;
+    if (!tokens) return false;
 
     char *visible_text = NULL;
     uint8_t visible_ext = 0;
@@ -11567,13 +11643,16 @@ static void kv_cache_store_current(server *s, server_slot *slot,
      * key that payload by the visible protocol transcript, not by rendering the
      * hidden sampled tokens.  On load, DS4 restores the hidden KV payload and
      * tokenizes only the visible suffix that follows this key. */
+    bool ok;
     if (visible_text) {
-        kv_cache_store_live_prefix_text(s, slot, tokens, tokens->len, reason,
-                                        visible_text, visible_ext, visible_key);
+        ok = kv_cache_store_live_prefix_text(s, slot, tokens, tokens->len,
+                                             reason, visible_text, visible_ext,
+                                             visible_key);
         free(visible_text);
     } else {
-        kv_cache_store_live_prefix(s, slot, tokens, tokens->len, reason);
+        ok = kv_cache_store_live_prefix(s, slot, tokens, tokens->len, reason);
     }
+    return ok;
 }
 
 #ifdef DS4_SERVER_TEST
@@ -11641,6 +11720,7 @@ static void kv_cache_discard_failed_disk_entry(server *s, server_slot *slot,
 
 static void kv_cache_maybe_store_continued(server *s, server_slot *slot) {
     if (!s || !slot) return;
+    if (slot->branch_uncommitted && !slot->branch_store_override) return;
     kv_disk_cache *kc = &s->kv;
     const ds4_tokens *tokens = ds4_session_tokens(slot->session);
     if (!tokens) return;
@@ -11810,6 +11890,173 @@ static bool build_live_prompt_suffix(server *s, server_slot *slot,
 static int live_prefix_rewind_target(bool backend_can_rewind,
                                      int old_pos, int prompt_len, int common);
 
+static bool slot_skip_shutdown_store(const server_slot *slot) {
+    return slot && slot->last_job_cancelled;
+}
+
+static void slot_base_clear(server *s, server_slot *slot) {
+    if (!slot) return;
+    ds4_rewind_point *point = NULL;
+    ds4_vision_prefix *vision = NULL;
+    char *text = NULL;
+    live_tool_state responses = {0};
+    live_tool_state anthropic = {0};
+    visible_live_state thinking = {0};
+    if (s) pthread_mutex_lock(&s->tool_mu);
+    text = slot->base_text;
+    slot->base_text = NULL;
+    slot->base_text_len = 0;
+    slot->base_pos = 0;
+    point = slot->base_point;
+    slot->base_point = NULL;
+    vision = slot->base_vision;
+    slot->base_vision = NULL;
+    slot->base_valid = false;
+    slot->branch_uncommitted = false;
+    slot->branch_store_override = false;
+    responses = slot->base_responses_live;
+    memset(&slot->base_responses_live, 0, sizeof(slot->base_responses_live));
+    anthropic = slot->base_anthropic_live;
+    memset(&slot->base_anthropic_live, 0, sizeof(slot->base_anthropic_live));
+    thinking = slot->base_thinking_live;
+    memset(&slot->base_thinking_live, 0, sizeof(slot->base_thinking_live));
+    if (s) pthread_mutex_unlock(&s->tool_mu);
+    free(text);
+    ds4_rewind_point_free(point);
+    ds4_vision_prefix_free(vision);
+    live_tool_state_free(&responses);
+    live_tool_state_free(&anthropic);
+    visible_live_free(&thinking);
+}
+
+/* Snapshot the current live frontier as the parent of the next branch.  A
+ * backend without a compact rewind point simply leaves base_valid false and
+ * keeps the old single-frontier behavior. */
+static bool slot_base_save(server *s, server_slot *slot) {
+    if (!s || !slot || !slot->session || !slot->live_text ||
+        slot->live_text_pos <= 0 ||
+        slot->live_text_pos != ds4_session_pos(slot->session))
+        return false;
+    ds4_rewind_point *point = NULL;
+    ds4_vision_prefix *vision = NULL;
+    pthread_mutex_lock(&s->inference_mu);
+    const int rc = ds4_session_save_rewind_point(slot->session, &point);
+    pthread_mutex_unlock(&s->inference_mu);
+    if (rc == 0) vision = ds4_session_save_vision_prefix(slot->session);
+    if (rc != 0 || !point || !vision) {
+        ds4_rewind_point_free(point);
+        ds4_vision_prefix_free(vision);
+        return false;
+    }
+    char *text = slot->live_text;
+    const size_t text_len = slot->live_text_len;
+    const int pos = slot->live_text_pos;
+    slot->live_text = NULL;
+    slot->live_text_len = 0;
+    slot->live_text_pos = 0;
+    slot_base_clear(s, slot);
+    slot->base_point = point;
+    slot->base_vision = vision;
+    slot->base_pos = pos;
+    slot->base_text = text;
+    slot->base_text_len = text_len;
+    pthread_mutex_lock(&s->tool_mu);
+    live_tool_state_copy(&slot->base_responses_live, &slot->responses_live);
+    live_tool_state_copy(&slot->base_anthropic_live, &slot->anthropic_live);
+    visible_live_copy(&slot->base_thinking_live, &slot->thinking_live);
+    slot->base_valid = true;
+    slot->branch_uncommitted = true;
+    pthread_mutex_unlock(&s->tool_mu);
+    return true;
+}
+
+static bool slot_base_restore(server *s, server_slot *slot) {
+    if (!s || !slot || !slot->base_valid || !slot->base_point) return false;
+    pthread_mutex_lock(&s->inference_mu);
+    const int rc = ds4_session_restore_rewind_point(slot->session,
+                                                    slot->base_point);
+    pthread_mutex_unlock(&s->inference_mu);
+    if (rc != 0) return false;
+    const size_t base_len = slot->base_text ? slot->base_text_len : 0;
+    free(slot->live_text);
+    slot->live_text = xstrndup(slot->base_text ? slot->base_text : "",
+                               base_len);
+    slot->live_text_len = base_len;
+    slot->live_text_pos = slot->base_pos;
+    pthread_mutex_lock(&s->tool_mu);
+    live_tool_state_copy(&slot->responses_live, &slot->base_responses_live);
+    live_tool_state_copy(&slot->anthropic_live, &slot->base_anthropic_live);
+    visible_live_copy(&slot->thinking_live, &slot->base_thinking_live);
+    pthread_mutex_unlock(&s->tool_mu);
+    return true;
+}
+
+#define BASE_VISION_MARKER_LEN 36
+
+static bool base_vision_marker_at(const char *p, size_t avail) {
+    if (avail < BASE_VISION_MARKER_LEN) return false;
+    if (memcmp(p, "\036" "DS4_IMAGE_", 11) != 0) return false;
+    for (size_t i = 11; i < 35; i++)
+        if (!isxdigit((unsigned char)p[i])) return false;
+    return p[35] == '\x1f';
+}
+
+/* The checkpoint renderer folds image spans to the same 36-byte marker with
+ * a zero nonce.  Request text keeps a per-request nonce, so a plain byte
+ * compare would reject every image-bearing base prefix. */
+static bool base_vision_marker_prefix_match(const char *text, size_t text_len,
+                                            const char *prefix,
+                                            size_t prefix_len) {
+    if (prefix_len > text_len) return false;
+    size_t i = 0;
+    while (i < prefix_len) {
+        const char *marker = memchr(prefix + i, '\036', prefix_len - i);
+        size_t run = marker ? (size_t)(marker - (prefix + i)) : prefix_len - i;
+        if (run > 0) {
+            if (memcmp(text + i, prefix + i, run) != 0) return false;
+            i += run;
+        }
+        if (i >= prefix_len) break;
+        if (i + BASE_VISION_MARKER_LEN > prefix_len) return false;
+        if (memcmp(prefix + i,
+                   "\036" "DS4_IMAGE_000000000000000000000000\x1f",
+                   BASE_VISION_MARKER_LEN) != 0)
+            return false;
+        if (i + BASE_VISION_MARKER_LEN > text_len ||
+            !base_vision_marker_at(text + i, text_len - i))
+            return false;
+        i += BASE_VISION_MARKER_LEN;
+    }
+    return true;
+}
+
+static bool base_vision_suffix_resolvable(const request *req,
+                                          const char *suffix,
+                                          size_t prefix_images) {
+    if (!suffix || !req || prefix_images > req->image_count) return false;
+    size_t next = prefix_images;
+    const char *p = suffix;
+    for (;;) {
+        const char *hit = strchr(p, '\036');
+        if (!hit) break;
+        p = hit;
+        if (strncmp(p, "\036" "DS4_IMAGE_", 11) != 0) {
+            p++;
+            continue;
+        }
+        if (!base_vision_marker_at(p, strnlen(p, BASE_VISION_MARKER_LEN)))
+            return false;
+        if (next >= req->image_count || !req->image_markers) return false;
+        const char *expected = req->image_markers[next];
+        if (!expected || strlen(expected) != BASE_VISION_MARKER_LEN ||
+            memcmp(p, expected, BASE_VISION_MARKER_LEN) != 0)
+            return false;
+        next++;
+        p += BASE_VISION_MARKER_LEN;
+    }
+    return next == req->image_count;
+}
+
 typedef enum {
     REUSE_NONE = 0,
     REUSE_RESPONSES_VISIBLE,
@@ -11819,6 +12066,12 @@ typedef enum {
     REUSE_MEMORY_TOKEN,
     REUSE_THINKING_VISIBLE,
     REUSE_MEMORY_TEXT,
+    REUSE_BASE_MEMORY_TOKEN,
+    REUSE_BASE_MEMORY_TEXT,
+    REUSE_BASE_RESPONSES_TOOL_OUTPUT,
+    REUSE_BASE_RESPONSES_VISIBLE,
+    REUSE_BASE_ANTHROPIC_TOOL_OUTPUT,
+    REUSE_BASE_THINKING_VISIBLE,
 } slot_reuse_kind;
 
 typedef struct {
@@ -11845,120 +12098,223 @@ static slot_reuse slot_probe_reuse_locked(server *s, server_slot *slot,
      * and re-validates at materialization, turning mismatches into a safe
      * miss. Baking the check into the probe keeps routing and execution in
      * agreement and stops image-mismatched requests from evicting good
-     * checkpoints. */
-    if (!ds4_session_vision_fingerprint_prefix_matches(slot->session,
-                                                       req->images,
-                                                       req->image_count))
-        return pr;
+     * checkpoints.  A branch may carry extra images that the parent does
+     * not have, so the base tiers check the saved parent prefix instead. */
+    const bool live_vision_ok =
+        ds4_session_vision_fingerprint_prefix_matches(slot->session,
+                                                      req->images,
+                                                      req->image_count);
+    const bool base_vision_ok =
+        slot->base_valid && slot->base_vision &&
+        ds4_vision_prefix_matches(slot->base_vision,
+                                  req->images, req->image_count);
     const char *ptext = req->prompt_text;
     const size_t plen = ptext ? strlen(ptext) : 0;
-
-    /* Visible tiers use upstream 81a7658 normalization: image markers carry
-     * request-local nonces, so the remembered visible transcript is stored
-     * with markers masked to \036 (visible_prompt_key) plus byte offsets.
-     * Compare in that normalized space and require image-offset prefix
-     * match; raw memcmp would miss whenever nonces differ.  Normalization
-     * preserves byte offsets, so suffix_off applies to the raw prompt_text. */
-    if (req->api == API_RESPONSES && ptext) {
-        visible_image_key vimages;
-        char *vkey = visible_prompt_key(req, ptext, &vimages);
-        if (vkey) {
-            size_t vlen = strlen(vkey);
-            bool ok = slot->responses_live.valid &&
-                      slot->responses_live.live_tokens == live_pos &&
-                      slot->responses_live.visible_text &&
-                      slot->responses_live.visible_len < vlen &&
-                      visible_image_prefix_matches(&vimages,
-                          &slot->responses_live.images,
-                          slot->responses_live.visible_len) &&
-                      byte_prefix_match(vkey, vlen,
-                          slot->responses_live.visible_text,
-                          slot->responses_live.visible_len);
-            if (ok) {
-                pr.kind = REUSE_RESPONSES_VISIBLE;
-                pr.reuse_tokens = live_pos;
-                pr.suffix_off = slot->responses_live.visible_len;
+    if (live_vision_ok) {
+        /* Visible tiers use upstream 81a7658 normalization: image markers carry
+         * request-local nonces, so the remembered visible transcript is stored
+         * with markers masked to \036 (visible_prompt_key) plus byte offsets.
+         * Compare in that normalized space and require image-offset prefix
+         * match; raw memcmp would miss whenever nonces differ.  Normalization
+         * preserves byte offsets, so suffix_off applies to the raw
+         * prompt_text. */
+        if (req->api == API_RESPONSES && ptext) {
+            visible_image_key vimages;
+            char *vkey = visible_prompt_key(req, ptext, &vimages);
+            if (vkey) {
+                size_t vlen = strlen(vkey);
+                bool ok = slot->responses_live.valid &&
+                          slot->responses_live.live_tokens == live_pos &&
+                          slot->responses_live.visible_text &&
+                          slot->responses_live.visible_len < vlen &&
+                          visible_image_prefix_matches(&vimages,
+                              &slot->responses_live.images,
+                              slot->responses_live.visible_len) &&
+                          byte_prefix_match(vkey, vlen,
+                              slot->responses_live.visible_text,
+                              slot->responses_live.visible_len);
+                if (ok) {
+                    pr.kind = REUSE_RESPONSES_VISIBLE;
+                    pr.reuse_tokens = live_pos;
+                    pr.suffix_off = slot->responses_live.visible_len;
+                    free(vkey);
+                    return pr;
+                }
                 free(vkey);
-                return pr;
             }
-            free(vkey);
+        }
+
+        if (req->api == API_RESPONSES && req->responses_live_suffix_text &&
+            req->responses_live_call_ids.len > 0 &&
+            responses_live_matches_request_locked(slot,
+                                                  &req->responses_live_call_ids,
+                                                  live_pos))
+        {
+            pr.kind = REUSE_RESPONSES_TOOL_OUTPUT;
+            pr.reuse_tokens = live_pos;
+            pr.matched_ids = req->responses_live_call_ids.len;
+            return pr;
+        }
+
+        if (req->api == API_ANTHROPIC && req->anthropic_live_suffix_text &&
+            req->anthropic_live_call_ids.len > 0 &&
+            anthropic_live_matches_request_locked(slot,
+                                                  &req->anthropic_live_call_ids,
+                                                  live_pos))
+        {
+            pr.kind = REUSE_ANTHROPIC_TOOL_OUTPUT;
+            pr.reuse_tokens = live_pos;
+            pr.matched_ids = req->anthropic_live_call_ids.len;
+            return pr;
+        }
+
+        const int common =
+            ds4_session_common_prefix(slot->session, &req->prompt);
+        const bool token_image_prefix = ds4_session_vision_prefix_matches(
+            slot->session, req->images, req->image_count);
+        const int rewind_to = live_prefix_rewind_target(
+            ds4_engine_is_glm_dsa(s->engine), live_pos,
+            req->prompt.len, common);
+        if (rewind_to >= 0 && token_image_prefix) {
+            pr.kind = REUSE_MEMORY_REWIND;
+            pr.reuse_tokens = rewind_to;
+            return pr;
+        }
+        if (common == live_pos && req->prompt.len >= live_pos &&
+            token_image_prefix) {
+            pr.kind = REUSE_MEMORY_TOKEN;
+            pr.reuse_tokens = common;
+            return pr;
+        }
+
+        if (req->kind == REQ_CHAT && req->api != API_RESPONSES && ptext) {
+            visible_image_key vimages;
+            char *vkey = visible_prompt_key(req, ptext, &vimages);
+            if (vkey) {
+                size_t vlen = strlen(vkey);
+                bool ok = slot->thinking_live.valid &&
+                          slot->thinking_live.live_tokens == live_pos &&
+                          slot->thinking_live.visible_text &&
+                          slot->thinking_live.visible_len < vlen &&
+                          visible_image_prefix_matches(&vimages,
+                              &slot->thinking_live.images,
+                              slot->thinking_live.visible_len) &&
+                          byte_prefix_match(vkey, vlen,
+                              slot->thinking_live.visible_text,
+                              slot->thinking_live.visible_len);
+                if (ok) {
+                    pr.kind = REUSE_THINKING_VISIBLE;
+                    pr.reuse_tokens = live_pos;
+                    pr.suffix_off = slot->thinking_live.visible_len;
+                    free(vkey);
+                    return pr;
+                }
+                free(vkey);
+            }
+        }
+
+        if (ptext && slot->live_text && slot->live_text_pos == live_pos &&
+            slot->live_text_len <= plen &&
+            byte_prefix_match(ptext, plen, slot->live_text,
+                              slot->live_text_len))
+        {
+            pr.kind = REUSE_MEMORY_TEXT;
+            pr.reuse_tokens = live_pos;
+            pr.suffix_off = slot->live_text_len;
+            return pr;
         }
     }
 
-    if (req->api == API_RESPONSES && req->responses_live_suffix_text &&
-        req->responses_live_call_ids.len > 0 &&
-        responses_live_matches_request_locked(slot,
-                                              &req->responses_live_call_ids,
-                                              live_pos))
-    {
-        pr.kind = REUSE_RESPONSES_TOOL_OUTPUT;
-        pr.reuse_tokens = live_pos;
-        pr.matched_ids = req->responses_live_call_ids.len;
-        return pr;
-    }
-
-    if (req->api == API_ANTHROPIC && req->anthropic_live_suffix_text &&
-        req->anthropic_live_call_ids.len > 0 &&
-        anthropic_live_matches_request_locked(slot,
-                                              &req->anthropic_live_call_ids,
-                                              live_pos))
-    {
-        pr.kind = REUSE_ANTHROPIC_TOOL_OUTPUT;
-        pr.reuse_tokens = live_pos;
-        pr.matched_ids = req->anthropic_live_call_ids.len;
-        return pr;
-    }
-
-    const int common = ds4_session_common_prefix(slot->session, &req->prompt);
-    const bool token_image_prefix = ds4_session_vision_prefix_matches(
-        slot->session, req->images, req->image_count);
-    const int rewind_to = live_prefix_rewind_target(
-        ds4_engine_is_glm_dsa(s->engine), live_pos, req->prompt.len, common);
-    if (rewind_to >= 0 && token_image_prefix) {
-        pr.kind = REUSE_MEMORY_REWIND;
-        pr.reuse_tokens = rewind_to;
-        return pr;
-    }
-    if (common == live_pos && req->prompt.len >= live_pos && token_image_prefix) {
-        pr.kind = REUSE_MEMORY_TOKEN;
-        pr.reuse_tokens = common;
-        return pr;
-    }
-
-    if (req->kind == REQ_CHAT && req->api != API_RESPONSES && ptext) {
-        visible_image_key vimages;
-        char *vkey = visible_prompt_key(req, ptext, &vimages);
-        if (vkey) {
-            size_t vlen = strlen(vkey);
-            bool ok = slot->thinking_live.valid &&
-                      slot->thinking_live.live_tokens == live_pos &&
-                      slot->thinking_live.visible_text &&
-                      slot->thinking_live.visible_len < vlen &&
-                      visible_image_prefix_matches(&vimages,
-                          &slot->thinking_live.images,
-                          slot->thinking_live.visible_len) &&
-                      byte_prefix_match(vkey, vlen,
-                          slot->thinking_live.visible_text,
-                          slot->thinking_live.visible_len);
-            if (ok) {
-                pr.kind = REUSE_THINKING_VISIBLE;
-                pr.reuse_tokens = live_pos;
-                pr.suffix_off = slot->thinking_live.visible_len;
-                free(vkey);
-                return pr;
-            }
-            free(vkey);
+    /* The current live is a branch whose parent is still available.  A
+     * request that shares exactly the parent token prefix (or the parent's
+     * rendered text) is returning to the main conversation; rewind before
+     * materialization so only the new suffix is prefilled. */
+    if (slot->base_valid && slot->base_point && base_vision_ok &&
+        slot->base_pos > 0 && slot->base_pos < live_pos) {
+        if (req->api == API_RESPONSES && req->responses_live_suffix_text &&
+            req->responses_live_call_ids.len > 0 &&
+            live_tool_state_matches_request_locked(
+                &slot->base_responses_live,
+                &req->responses_live_call_ids, slot->base_pos)) {
+            pr.kind = REUSE_BASE_RESPONSES_TOOL_OUTPUT;
+            pr.reuse_tokens = slot->base_pos;
+            pr.matched_ids = req->responses_live_call_ids.len;
+            return pr;
         }
-    }
-
-    if (ptext && slot->live_text && slot->live_text_pos == live_pos &&
-        slot->live_text_len <= plen &&
-        byte_prefix_match(ptext, plen, slot->live_text, slot->live_text_len))
-    {
-        pr.kind = REUSE_MEMORY_TEXT;
-        pr.reuse_tokens = live_pos;
-        pr.suffix_off = slot->live_text_len;
-        return pr;
+        if (req->api == API_ANTHROPIC && req->anthropic_live_suffix_text &&
+            req->anthropic_live_call_ids.len > 0 &&
+            live_tool_state_matches_request_locked(
+                &slot->base_anthropic_live,
+                &req->anthropic_live_call_ids, slot->base_pos)) {
+            pr.kind = REUSE_BASE_ANTHROPIC_TOOL_OUTPUT;
+            pr.reuse_tokens = slot->base_pos;
+            pr.matched_ids = req->anthropic_live_call_ids.len;
+            return pr;
+        }
+        if (req->api == API_RESPONSES && ptext &&
+            slot->base_responses_live.valid &&
+            slot->base_responses_live.live_tokens == slot->base_pos &&
+            slot->base_responses_live.visible_text) {
+            visible_image_key vimages;
+            char *vkey = visible_prompt_key(req, ptext, &vimages);
+            if (vkey) {
+                const size_t vlen = strlen(vkey);
+                const size_t old_len = slot->base_responses_live.visible_len;
+                const bool ok = old_len < vlen &&
+                    visible_image_prefix_matches(&vimages,
+                        &slot->base_responses_live.images, old_len) &&
+                    byte_prefix_match(vkey, vlen,
+                        slot->base_responses_live.visible_text, old_len);
+                free(vkey);
+                if (ok) {
+                    pr.kind = REUSE_BASE_RESPONSES_VISIBLE;
+                    pr.reuse_tokens = slot->base_pos;
+                    pr.suffix_off = old_len;
+                    return pr;
+                }
+            }
+        }
+        if (req->kind == REQ_CHAT && req->api != API_RESPONSES && ptext &&
+            slot->base_thinking_live.valid &&
+            slot->base_thinking_live.live_tokens == slot->base_pos &&
+            slot->base_thinking_live.visible_text) {
+            visible_image_key vimages;
+            char *vkey = visible_prompt_key(req, ptext, &vimages);
+            if (vkey) {
+                const size_t vlen = strlen(vkey);
+                const size_t old_len = slot->base_thinking_live.visible_len;
+                const bool ok = old_len < vlen &&
+                    visible_image_prefix_matches(&vimages,
+                        &slot->base_thinking_live.images, old_len) &&
+                    byte_prefix_match(vkey, vlen,
+                        slot->base_thinking_live.visible_text, old_len);
+                free(vkey);
+                if (ok) {
+                    pr.kind = REUSE_BASE_THINKING_VISIBLE;
+                    pr.reuse_tokens = slot->base_pos;
+                    pr.suffix_off = old_len;
+                    return pr;
+                }
+            }
+        }
+        const int common =
+            ds4_session_common_prefix(slot->session, &req->prompt);
+        if (common >= slot->base_pos && req->prompt.len >= slot->base_pos) {
+            pr.kind = REUSE_BASE_MEMORY_TOKEN;
+            pr.reuse_tokens = slot->base_pos;
+            return pr;
+        }
+        if (ptext && slot->base_text && slot->base_text_len <= plen &&
+            base_vision_marker_prefix_match(ptext, plen, slot->base_text,
+                                            slot->base_text_len) &&
+            base_vision_suffix_resolvable(
+                req, ptext + slot->base_text_len,
+                ds4_vision_prefix_image_count(slot->base_vision))) {
+            pr.kind = REUSE_BASE_MEMORY_TEXT;
+            pr.reuse_tokens = slot->base_pos;
+            pr.suffix_off = slot->base_text_len;
+            return pr;
+        }
     }
 
     return pr;
@@ -13751,10 +14107,38 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             s->engine, ds4_session_tokens(slot->session), j->req.prompt_text, reuse.suffix_off);
     }
 
+    /* Keep the current live frontier as the parent before this request
+     * extends it.  If the request later turns out to be an ephemeral branch,
+     * the next request that returns to the parent rewinds here.  Base-tier
+     * reuse already has its parent and restores it below. */
+    const bool reuse_base =
+        reuse.kind == REUSE_BASE_MEMORY_TOKEN ||
+        reuse.kind == REUSE_BASE_MEMORY_TEXT ||
+        reuse.kind == REUSE_BASE_RESPONSES_TOOL_OUTPUT ||
+        reuse.kind == REUSE_BASE_RESPONSES_VISIBLE ||
+        reuse.kind == REUSE_BASE_ANTHROPIC_TOOL_OUTPUT ||
+        reuse.kind == REUSE_BASE_THINKING_VISIBLE;
+    if (!reuse_base && reuse.kind != REUSE_NONE && slot->branch_uncommitted) {
+        /* The previous branch is confirmed by this continuation.  Promote it
+         * to the new parent; the periodic continued store persists the
+         * frontier without rewriting the whole KV cache on every request. */
+        slot->branch_store_override = true;
+        kv_cache_maybe_store_continued(s, slot);
+        slot->branch_store_override = false;
+    }
+    const bool branch_rewrites_base =
+        reuse.kind == REUSE_MEMORY_REWIND && reuse.reuse_tokens < old_pos;
+    if (reuse.kind == REUSE_NONE || branch_rewrites_base) {
+        slot_base_clear(s, slot);
+    } else if (!reuse_base) {
+        if (!slot_base_save(s, slot)) slot_base_clear(s, slot);
+    }
+
     if (responses_protocol &&
         j->req.responses_requires_live_tool_state &&
         reuse.kind != REUSE_RESPONSES_VISIBLE &&
-        reuse.kind != REUSE_RESPONSES_TOOL_OUTPUT)
+        reuse.kind != REUSE_RESPONSES_TOOL_OUTPUT &&
+        reuse.kind != REUSE_BASE_RESPONSES_TOOL_OUTPUT)
     {
         /* The parser saw a valid live call_id, but by worker execution time the
          * live frontier no longer matches.  Since the request did not replay
@@ -13767,7 +14151,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     }
     if (j->req.api == API_ANTHROPIC &&
         j->req.anthropic_requires_live_tool_state &&
-        reuse.kind != REUSE_ANTHROPIC_TOOL_OUTPUT)
+        reuse.kind != REUSE_ANTHROPIC_TOOL_OUTPUT &&
+        reuse.kind != REUSE_BASE_ANTHROPIC_TOOL_OUTPUT)
     {
         ds4_tokens_free(&effective_prompt);
         http_error(j->fd, s->enable_cors, 409,
@@ -13884,6 +14269,99 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         cache_source = "memory-text";
         prompt_for_sync = &effective_prompt;
         break;
+    case REUSE_BASE_MEMORY_TOKEN:
+        if (!slot_base_restore(s, slot)) {
+            cached = 0;
+            cache_source = "none";
+            slot_base_clear(s, slot);
+            break;
+        }
+        live_materialized = true;
+        cache_source = "base-memory-token";
+        slot->branch_uncommitted = true;
+        break;
+    case REUSE_BASE_MEMORY_TEXT:
+        if (!slot_base_restore(s, slot) ||
+            !build_live_prompt_suffix(s, slot, &j->req,
+                j->req.prompt_text + reuse.suffix_off, &effective_prompt)) {
+            cached = 0;
+            cache_source = "none";
+            slot_base_clear(s, slot);
+            break;
+        }
+        live_materialized = true;
+        cache_source = "base-memory-text";
+        slot->branch_uncommitted = true;
+        prompt_for_sync = &effective_prompt;
+        break;
+    case REUSE_BASE_RESPONSES_TOOL_OUTPUT:
+        if (!slot_base_restore(s, slot) ||
+            !build_live_prompt_suffix(s, slot, &j->req,
+                j->req.responses_live_suffix_text, &effective_prompt)) {
+            cached = 0;
+            cache_source = "none";
+            slot_base_clear(s, slot);
+            break;
+        }
+        live_materialized = true;
+        cache_source = "base-responses-tool-output";
+        slot->branch_uncommitted = true;
+        responses_live_continuation = true;
+        responses_live_match = "tool-output-ids";
+        responses_live_match_ids = reuse.matched_ids;
+        prompt_for_sync = &effective_prompt;
+        break;
+    case REUSE_BASE_ANTHROPIC_TOOL_OUTPUT:
+        if (!slot_base_restore(s, slot) ||
+            !build_live_prompt_suffix(s, slot, &j->req,
+                j->req.anthropic_live_suffix_text, &effective_prompt)) {
+            cached = 0;
+            cache_source = "none";
+            slot_base_clear(s, slot);
+            break;
+        }
+        live_materialized = true;
+        cache_source = "base-anthropic-tool-output";
+        slot->branch_uncommitted = true;
+        anthropic_live_continuation = true;
+        anthropic_live_match_ids = reuse.matched_ids;
+        prompt_for_sync = &effective_prompt;
+        break;
+    case REUSE_BASE_RESPONSES_VISIBLE:
+        if (!slot_base_restore(s, slot) ||
+            !build_live_prompt_suffix(s, slot, &j->req,
+                j->req.prompt_text + reuse.suffix_off, &effective_prompt)) {
+            cached = 0;
+            cache_source = "none";
+            slot_base_clear(s, slot);
+            break;
+        }
+        live_materialized = true;
+        cache_source = "base-responses-visible";
+        slot->branch_uncommitted = true;
+        responses_live_continuation = true;
+        responses_live_match = "visible-prefix";
+        if (responses_live_matches_request(s, slot,
+                                           &j->req.responses_live_call_ids,
+                                           reuse.reuse_tokens))
+            responses_live_match_ids = j->req.responses_live_call_ids.len;
+        prompt_for_sync = &effective_prompt;
+        break;
+    case REUSE_BASE_THINKING_VISIBLE:
+        if (!slot_base_restore(s, slot) ||
+            !build_live_prompt_suffix(s, slot, &j->req,
+                j->req.prompt_text + reuse.suffix_off, &effective_prompt)) {
+            cached = 0;
+            cache_source = "none";
+            slot_base_clear(s, slot);
+            break;
+        }
+        live_materialized = true;
+        cache_source = "base-thinking-visible";
+        slot->branch_uncommitted = true;
+        thinking_live_continuation = true;
+        prompt_for_sync = &effective_prompt;
+        break;
     case REUSE_NONE:
     default:
         cached = 0;
@@ -13922,7 +14400,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         /* Loading a disk snapshot replaces the live Metal session.  Persist the
          * current checkpoint first, otherwise a cache hit for an older prefix
          * would silently discard the newer conversation state. */
-        kv_cache_store_current(s, slot, "evict");
+        (void)kv_cache_store_current(s, slot, "evict");
     }
     if (!multimodal && cached == 0) {
         disk_cached = kv_cache_try_load(s, slot, &j->req, &effective_prompt,
@@ -15062,6 +15540,7 @@ decode_again:
                        now_sec() - t0);
         }
     }
+    slot->last_job_cancelled = false;
     free(parsed_content);
     free(parsed_reasoning);
     tool_calls_free(&parsed_calls);
@@ -15108,13 +15587,17 @@ static int job_required_slot_locked(server *s, const job *j) {
     for (int i = 0; i < s->slot_count; i++) {
         server_slot *slot = &s->slots[i];
         if (r->responses_requires_live_tool_state &&
-            live_state_contains_all(&slot->responses_live,
-                                    &r->responses_live_call_ids)) {
+            (live_state_contains_all(&slot->responses_live,
+                                     &r->responses_live_call_ids) ||
+             live_state_contains_all(&slot->base_responses_live,
+                                     &r->responses_live_call_ids))) {
             return i;
         }
         if (r->anthropic_requires_live_tool_state &&
-            live_state_contains_all(&slot->anthropic_live,
-                                    &r->anthropic_live_call_ids)) {
+            (live_state_contains_all(&slot->anthropic_live,
+                                     &r->anthropic_live_call_ids) ||
+             live_state_contains_all(&slot->base_anthropic_live,
+                                     &r->anthropic_live_call_ids))) {
             return i;
         }
     }
@@ -15859,6 +16342,7 @@ static void server_close_resources(server *s) {
         live_tool_state_free(&slot->responses_live);
         live_tool_state_free(&slot->anthropic_live);
         visible_live_free(&slot->thinking_live);
+        slot_base_clear(s, slot);
         free(slot->live_text);
         if (slot->session) ds4_session_free(slot->session);
     }
@@ -16471,10 +16955,23 @@ int main(int argc, char **argv) {
         server_slot *slot = &s.slots[i];
         const ds4_tokens *tokens = ds4_session_tokens(slot->session);
         if (!tokens || tokens->len < s.kv.opt.min_tokens) continue;
+        if (slot_skip_shutdown_store(slot)) {
+            server_log(DS4_LOG_KVCACHE,
+                       "ds4-server: skipping cancelled branch before shutdown slot=%d tokens=%d base=%d",
+                       i, tokens->len, slot->base_pos);
+            continue;
+        }
         server_log(DS4_LOG_KVCACHE,
                    "ds4-server: persisting resident KV cache before shutdown slot=%d tokens=%d",
                    i, tokens->len);
-        kv_cache_store_current(&s, slot, "shutdown");
+        slot->branch_store_override = true;
+        bool stored = kv_cache_store_current(&s, slot, "shutdown");
+        slot->branch_store_override = false;
+        if (!stored) {
+            server_log(DS4_LOG_KVCACHE,
+                       "ds4-server: failed to persist resident KV cache before shutdown slot=%d tokens=%d",
+                       i, tokens->len);
+        }
     }
     server_close_resources(&s);
     return 0;
@@ -16622,6 +17119,75 @@ static void test_slot_probe_and_routing_scores(void) {
     TEST_ASSERT(slot_probe_reuse_locked(&s, &tslot, &txt.req).kind ==
                 REUSE_NONE);
 
+    /* 5. Base/branch probe: the current live is a branch whose parent is
+     *    still available.  A request returning to the parent token prefix or
+     *    rendered text selects the base tier instead of missing. */
+    tslot.live_text_pos = 3;
+    int dummy_point = 0;
+    tslot.base_valid = true;
+    tslot.base_pos = 2;
+    tslot.base_text = (char *)"hel";
+    tslot.base_text_len = 3;
+    tslot.base_point = (ds4_rewind_point *)&dummy_point;
+    ds4_vision_prefix *base_vision =
+        ds4_session_save_vision_prefix(tslot.session);
+    TEST_ASSERT(base_vision != NULL);
+    tslot.base_vision = base_vision;
+    job base_tok = {0};
+    ds4_tokens_push(&base_tok.req.prompt, 5);
+    ds4_tokens_push(&base_tok.req.prompt, 6);
+    ds4_tokens_push(&base_tok.req.prompt, 999);
+    base_tok.req.prompt_text = (char *)"helXYZ";
+    pr = slot_probe_reuse_locked(&s, &tslot, &base_tok.req);
+    TEST_ASSERT(pr.kind == REUSE_BASE_MEMORY_TOKEN);
+    TEST_ASSERT(pr.reuse_tokens == 2);
+    job base_txt = {0};
+    ds4_tokens_push(&base_txt.req.prompt, 99);
+    ds4_tokens_push(&base_txt.req.prompt, 98);
+    ds4_tokens_push(&base_txt.req.prompt, 97);
+    base_txt.req.prompt_text = (char *)"helXYZ";
+    pr = slot_probe_reuse_locked(&s, &tslot, &base_txt.req);
+    TEST_ASSERT(pr.kind == REUSE_BASE_MEMORY_TEXT);
+    TEST_ASSERT(pr.reuse_tokens == 2);
+    TEST_ASSERT(pr.suffix_off == 3);
+
+    /* 6. A branch may add images; returning to the parent must still use
+     *    the parent's vision prefix, not the branch's image prefix. */
+    ds4_vision_span base_img = {0}, live_imgs[2] = {0};
+    base_img.token_start = 1;
+    base_img.embedding.token_count = 2;
+    base_img.embedding.fingerprint[0] = 1;
+    live_imgs[0] = base_img;
+    live_imgs[1].token_start = 4;
+    live_imgs[1].embedding.token_count = 2;
+    live_imgs[1].embedding.fingerprint[0] = 2;
+    ds4_session_set_test_images(tslot.session, live_imgs, 2);
+    int base_toks[2] = {5, 6};
+    ds4_session *base_session = ds4_session_new_test_checkpoint(base_toks, 2);
+    ds4_session_set_test_images(base_session, &base_img, 1);
+    ds4_vision_prefix_free(tslot.base_vision);
+    tslot.base_vision = ds4_session_save_vision_prefix(base_session);
+    TEST_ASSERT(tslot.base_vision != NULL);
+    base_tok.req.image_count = 1;
+    base_tok.req.images = &base_img;
+    pr = slot_probe_reuse_locked(&s, &tslot, &base_tok.req);
+    TEST_ASSERT(pr.kind == REUSE_BASE_MEMORY_TOKEN);
+    TEST_ASSERT(pr.reuse_tokens == 2);
+    ds4_vision_span wrong_img = base_img;
+    wrong_img.embedding.fingerprint[0] = 9;
+    base_tok.req.images = &wrong_img;
+    TEST_ASSERT(slot_probe_reuse_locked(&s, &tslot, &base_tok.req).kind ==
+                REUSE_NONE);
+    ds4_vision_prefix_free(tslot.base_vision);
+    tslot.base_vision = NULL;
+    ds4_session_free_test_checkpoint(base_session);
+    tslot.base_valid = false;
+    tslot.base_point = NULL;
+    tslot.base_text = NULL;
+    tslot.base_text_len = 0;
+    ds4_tokens_free(&base_tok.req.prompt);
+    ds4_tokens_free(&base_txt.req.prompt);
+
     ds4_session_free_test_checkpoint(tslot.session);
     ds4_session_free_test_checkpoint(slots[0].session);
     ds4_session_free_test_checkpoint(slots[1].session);
@@ -16629,6 +17195,251 @@ static void test_slot_probe_and_routing_scores(void) {
     ds4_tokens_free(&sub.req.prompt);
     ds4_tokens_free(&ext.req.prompt);
     ds4_tokens_free(&txt.req.prompt);
+}
+
+static void test_base_vision_marker_prefix_match(void) {
+    const char *req = "abc\036DS4_IMAGE_0123456789abcdef01234567\037xyz";
+    const char *base = "abc\036DS4_IMAGE_000000000000000000000000\037";
+    TEST_ASSERT(base_vision_marker_prefix_match(req, strlen(req), base,
+                                                 strlen(base)));
+    const char *bad = "abd\036DS4_IMAGE_0123456789abcdef01234567\037xyz";
+    TEST_ASSERT(!base_vision_marker_prefix_match(bad, strlen(bad),
+                                                 base, strlen(base)));
+    TEST_ASSERT(base_vision_marker_prefix_match("plain", 5, "pla", 3));
+}
+
+static void test_base_vision_text_probe(void) {
+    server s = {0};
+    server_slot tslot = {0};
+    s.slots = &tslot;
+    s.slot_count = 1;
+    ds4_vision_span img = {0};
+    img.token_start = 1;
+    img.embedding.token_count = 2;
+    img.embedding.fingerprint[0] = 1;
+    int live_toks[4] = {5, 6, 7, 9};
+    int base_toks[3] = {5, 6, 7};
+    tslot.session = ds4_session_new_test_checkpoint(live_toks, 4);
+    ds4_session_set_test_images(tslot.session, &img, 1);
+    ds4_session *base_session =
+        ds4_session_new_test_checkpoint(base_toks, 3);
+    ds4_session_set_test_images(base_session, &img, 1);
+
+    const char *nonce = "\036DS4_IMAGE_0123456789abcdef01234567\037";
+    const char *zero = "\036DS4_IMAGE_000000000000000000000000\037";
+    char base_text[128], req_text[128], live_text[128];
+    snprintf(base_text, sizeof(base_text), "ab%s", zero);
+    snprintf(req_text, sizeof(req_text), "ab%sxyz", nonce);
+    snprintf(live_text, sizeof(live_text), "ab%sBRANCH", nonce);
+    tslot.live_text = xstrdup(live_text);
+    tslot.live_text_len = strlen(live_text);
+    tslot.live_text_pos = 4;
+    int dummy_point = 0;
+    tslot.base_valid = true;
+    tslot.base_pos = 3;
+    tslot.base_point = (ds4_rewind_point *)&dummy_point;
+    tslot.base_vision = ds4_session_save_vision_prefix(base_session);
+    TEST_ASSERT(tslot.base_vision != NULL);
+    tslot.base_text = xstrdup(base_text);
+    tslot.base_text_len = strlen(base_text);
+
+    /* Live is a text-only branch over the vision base: same image, extra
+     * branch text.  Returning to the main conversation must hit the base
+     * text tier across the request marker nonce. */
+    job j = {0};
+    ds4_tokens_push(&j.req.prompt, 5);
+    ds4_tokens_push(&j.req.prompt, 6);
+    ds4_tokens_push(&j.req.prompt, 8);
+    ds4_tokens_push(&j.req.prompt, 10);
+    j.req.prompt_text = xstrdup(req_text);
+    j.req.image_count = 1;
+    j.req.images = calloc(1, sizeof(*j.req.images));
+    j.req.images[0] = img;
+    j.req.image_markers = calloc(1, sizeof(*j.req.image_markers));
+    snprintf(j.req.image_markers[0], sizeof(j.req.image_markers[0]),
+             "%s", nonce);
+    slot_reuse pr = slot_probe_reuse_locked(&s, &tslot, &j.req);
+    TEST_ASSERT(pr.kind == REUSE_BASE_MEMORY_TEXT);
+    TEST_ASSERT(pr.reuse_tokens == 3);
+    TEST_ASSERT(pr.suffix_off == strlen(base_text));
+    request_free(&j.req);
+
+    job jtok = {0};
+    ds4_tokens_push(&jtok.req.prompt, 5);
+    ds4_tokens_push(&jtok.req.prompt, 6);
+    ds4_tokens_push(&jtok.req.prompt, 7);
+    ds4_tokens_push(&jtok.req.prompt, 8);
+    jtok.req.prompt_text = xstrdup(req_text);
+    jtok.req.image_count = 1;
+    jtok.req.images = calloc(1, sizeof(*jtok.req.images));
+    jtok.req.images[0] = img;
+    jtok.req.image_markers = calloc(1, sizeof(*jtok.req.image_markers));
+    snprintf(jtok.req.image_markers[0], sizeof(jtok.req.image_markers[0]),
+             "%s", nonce);
+    pr = slot_probe_reuse_locked(&s, &tslot, &jtok.req);
+    TEST_ASSERT(pr.kind == REUSE_BASE_MEMORY_TOKEN);
+    TEST_ASSERT(pr.reuse_tokens == 3);
+    request_free(&jtok.req);
+    free(tslot.live_text);
+    free(tslot.base_text);
+    ds4_vision_prefix_free(tslot.base_vision);
+    ds4_session_free_test_checkpoint(base_session);
+    ds4_session_free_test_checkpoint(tslot.session);
+}
+
+static void test_branch_cancel_semantics(void) {
+    server s = {0};
+    server_slot slot = {0};
+    pthread_mutex_init(&s.tool_mu, NULL);
+
+    int toks[4] = {1, 2, 3, 4};
+    slot.session = ds4_session_new_test_checkpoint(toks, 4);
+    slot.base_valid = true;
+    slot.base_pos = 3;
+    slot.base_text = xstrdup("base");
+    slot.base_text_len = 4;
+    slot.branch_uncommitted = true;
+    slot.last_job_cancelled = false;
+
+    request_live_state_clear(&s, &slot);
+    TEST_ASSERT(slot.last_job_cancelled);
+    TEST_ASSERT(slot.base_valid);
+    TEST_ASSERT(slot.base_pos == 3);
+    TEST_ASSERT(slot.base_text != NULL);
+    TEST_ASSERT(slot.branch_uncommitted);
+    TEST_ASSERT(!slot.responses_live.valid);
+    TEST_ASSERT(!slot.anthropic_live.valid);
+    TEST_ASSERT(!slot.thinking_live.valid);
+    TEST_ASSERT(slot_skip_shutdown_store(&slot));
+
+    slot_base_clear(NULL, &slot);
+    TEST_ASSERT(slot_skip_shutdown_store(&slot));
+    slot.last_job_cancelled = false;
+    TEST_ASSERT(!slot_skip_shutdown_store(&slot));
+
+    ds4_session_free_test_checkpoint(slot.session);
+    pthread_mutex_destroy(&s.tool_mu);
+}
+
+static void test_branch_cancel_promotes_base_protocol(void) {
+    server s = {0};
+    server_slot slot = {0};
+    pthread_mutex_init(&s.tool_mu, NULL);
+
+    int toks[3] = {1, 2, 3};
+    slot.session = ds4_session_new_test_checkpoint(toks, 3);
+    slot.base_valid = true;
+    slot.base_pos = 3;
+    slot.base_text = xstrdup("base");
+    slot.base_text_len = 4;
+    slot.branch_uncommitted = true;
+    slot.base_responses_live.valid = true;
+    slot.base_responses_live.live_tokens = 3;
+    slot.base_anthropic_live.valid = true;
+    slot.base_anthropic_live.live_tokens = 3;
+    slot.base_thinking_live.valid = true;
+    slot.base_thinking_live.live_tokens = 3;
+
+    request_live_state_clear(&s, &slot);
+    TEST_ASSERT(slot.last_job_cancelled);
+    TEST_ASSERT(slot.base_valid);
+    TEST_ASSERT(slot.responses_live.valid);
+    TEST_ASSERT(slot.responses_live.live_tokens == 3);
+    TEST_ASSERT(slot.anthropic_live.valid);
+    TEST_ASSERT(slot.thinking_live.valid);
+
+    responses_live_clear(&s, &slot);
+    anthropic_live_clear(&s, &slot);
+    thinking_live_clear(&s, &slot);
+    slot_base_clear(NULL, &slot);
+    ds4_session_free_test_checkpoint(slot.session);
+    pthread_mutex_destroy(&s.tool_mu);
+}
+
+static void test_branch_store_semantics(void) {
+    server s = {0};
+    server_slot slot = {0};
+    ds4_tokens tokens = {0};
+
+    slot.branch_uncommitted = true;
+    slot.branch_store_override = false;
+    TEST_ASSERT(!kv_cache_store_live_prefix_text(
+        &s, &slot, &tokens, 1, "continued", NULL, 0, NULL));
+
+    slot.base_valid = true;
+    slot.base_text = xstrdup("base");
+    slot.base_text_len = 4;
+    slot.base_pos = 3;
+    slot.branch_store_override = true;
+    slot_base_clear(NULL, &slot);
+    TEST_ASSERT(!slot.base_valid);
+    TEST_ASSERT(slot.base_text == NULL);
+    TEST_ASSERT(slot.base_pos == 0);
+    TEST_ASSERT(!slot.branch_uncommitted);
+    TEST_ASSERT(!slot.branch_store_override);
+}
+
+static void test_base_tool_output_probe(void) {
+    server s = {0};
+    server_slot tslot = {0};
+    s.slots = &tslot;
+    s.slot_count = 1;
+    int toks[3] = {5, 6, 7};
+    tslot.session = ds4_session_new_test_checkpoint(toks, 3);
+    int dummy_point = 0;
+    tslot.base_valid = true;
+    tslot.base_pos = 2;
+    tslot.base_point = (ds4_rewind_point *)&dummy_point;
+
+    ds4_vision_span base_img = {0};
+    base_img.token_start = 1;
+    base_img.embedding.token_count = 2;
+    base_img.embedding.fingerprint[0] = 1;
+    int base_toks[2] = {5, 6};
+    ds4_session *base_session = ds4_session_new_test_checkpoint(base_toks, 2);
+    ds4_session_set_test_images(base_session, &base_img, 1);
+    tslot.base_vision = ds4_session_save_vision_prefix(base_session);
+    TEST_ASSERT(tslot.base_vision != NULL);
+
+    tslot.base_responses_live.valid = true;
+    tslot.base_responses_live.live_tokens = 2;
+    id_list_push_unique(&tslot.base_responses_live.call_ids, "call-base");
+    job base_tool = {0};
+    base_tool.req.api = API_RESPONSES;
+    base_tool.req.responses_live_suffix_text = xstrdup("tool result");
+    base_tool.req.image_count = 1;
+    base_tool.req.images = calloc(1, sizeof(*base_tool.req.images));
+    base_tool.req.images[0] = base_img;
+    id_list_push_unique(&base_tool.req.responses_live_call_ids, "call-base");
+    slot_reuse pr = slot_probe_reuse_locked(&s, &tslot, &base_tool.req);
+    TEST_ASSERT(pr.kind == REUSE_BASE_RESPONSES_TOOL_OUTPUT);
+    TEST_ASSERT(pr.reuse_tokens == 2);
+    TEST_ASSERT(pr.matched_ids == 1);
+
+    request_free(&base_tool.req);
+    live_tool_state_free(&tslot.base_responses_live);
+
+    tslot.base_anthropic_live.valid = true;
+    tslot.base_anthropic_live.live_tokens = 2;
+    id_list_push_unique(&tslot.base_anthropic_live.call_ids, "toolu-base");
+    job base_anthropic = {0};
+    base_anthropic.req.api = API_ANTHROPIC;
+    base_anthropic.req.anthropic_live_suffix_text = xstrdup("tool result");
+    base_anthropic.req.image_count = 1;
+    base_anthropic.req.images = calloc(1, sizeof(*base_anthropic.req.images));
+    base_anthropic.req.images[0] = base_img;
+    id_list_push_unique(&base_anthropic.req.anthropic_live_call_ids,
+                        "toolu-base");
+    pr = slot_probe_reuse_locked(&s, &tslot, &base_anthropic.req);
+    TEST_ASSERT(pr.kind == REUSE_BASE_ANTHROPIC_TOOL_OUTPUT);
+    TEST_ASSERT(pr.reuse_tokens == 2);
+    TEST_ASSERT(pr.matched_ids == 1);
+    request_free(&base_anthropic.req);
+    live_tool_state_free(&tslot.base_anthropic_live);
+
+    ds4_vision_prefix_free(tslot.base_vision);
+    ds4_session_free_test_checkpoint(base_session);
+    ds4_session_free_test_checkpoint(tslot.session);
 }
 
 /* Staleness tiers: a resident checkpoint idle past SLOT_STALE_AFTER_SEC is
@@ -17091,6 +17902,25 @@ static void test_batched_live_continuation_slot_binding(void) {
 
     slots[2].anthropic_live.valid = false;
     TEST_ASSERT(job_required_slot_locked(&s, &j) == -1);
+
+    job jb = {0};
+    jb.req.responses_requires_live_tool_state = true;
+    id_list_push_unique(&jb.req.responses_live_call_ids, "call-base-1");
+    slots[1].base_responses_live.valid = true;
+    id_list_push_unique(&slots[1].base_responses_live.call_ids, "call-base-1");
+    TEST_ASSERT(job_required_slot_locked(&s, &jb) == 1);
+
+    job jba = {0};
+    jba.req.anthropic_requires_live_tool_state = true;
+    id_list_push_unique(&jba.req.anthropic_live_call_ids, "toolu-base-2");
+    slots[2].base_anthropic_live.valid = true;
+    id_list_push_unique(&slots[2].base_anthropic_live.call_ids,
+                        "toolu-base-2");
+    TEST_ASSERT(job_required_slot_locked(&s, &jba) == 2);
+    request_free(&jba.req);
+    live_tool_state_free(&slots[2].base_anthropic_live);
+    request_free(&jb.req);
+    live_tool_state_free(&slots[1].base_responses_live);
     request_free(&j.req);
     live_tool_state_free(&slots[1].responses_live);
     live_tool_state_free(&slots[2].anthropic_live);
@@ -20832,6 +21662,55 @@ static void test_responses_live_tail_renders_tool_outputs_only(void) {
     request_free(&r);
 }
 
+static void test_parent_tool_results(void) {
+    server s = {0};
+    server_slot slot;
+    test_server_bind_slot(&s, &slot);
+    pthread_mutex_init(&s.tool_mu, NULL);
+    slot.base_valid = true;
+    id_list_push_unique(&slot.base_responses_live.call_ids, "first");
+    id_list_push_unique(&slot.base_responses_live.call_ids, "second");
+    slot.base_responses_live.valid = true;
+    chat_msgs msgs = {0};
+    chat_msgs_push(&msgs, (chat_msg){.role = xstrdup("tool"),
+                                     .tool_call_id = xstrdup("second"),
+                                     .content = xstrdup("value-B")});
+    chat_msgs_push(&msgs, (chat_msg){.role = xstrdup("tool"),
+                                     .tool_call_id = xstrdup("first"),
+                                     .content = xstrdup("value-A")});
+    char err[160] = {0};
+    bool required = false;
+    TEST_ASSERT(responses_validate_tool_outputs(&s, &msgs, DS4_THINK_NONE,
+                                                &required, NULL, err,
+                                                sizeof(err)));
+    TEST_ASSERT(required);
+    request r = {.api = API_RESPONSES, .model_syntax = SERVER_MODEL_SYNTAX_DEEPSEEK41};
+    responses_prepare_live_continuation(&s, &r, &msgs);
+    const char *a = r.responses_live_suffix_text ? strstr(r.responses_live_suffix_text, "value-A") : NULL;
+    const char *b = r.responses_live_suffix_text ? strstr(r.responses_live_suffix_text, "value-B") : NULL;
+    TEST_ASSERT(a && b && a < b);
+    request_free(&r);
+    slot.base_valid = false;
+    TEST_ASSERT(!responses_validate_tool_outputs(&s, &msgs, DS4_THINK_NONE,
+                                                 NULL, NULL, err,
+                                                 sizeof(err)));
+    chat_msgs_free(&msgs);
+
+    chat_msg user = {.role = xstrdup("user"), .content = xstrdup("<tool_result>value-A</tool_result>")};
+    chat_msg_add_tool_call_id(&user, "first");
+    chat_msgs_push(&msgs, user);
+    slot.base_valid = true;
+    TEST_ASSERT(!anthropic_validate_tool_results(&s, &msgs, NULL, err, sizeof(err)));
+    slot.base_anthropic_live.valid = true;
+    id_list_push_unique(&slot.base_anthropic_live.call_ids, "first");
+    TEST_ASSERT(anthropic_validate_tool_results(&s, &msgs, &required, err, sizeof(err)));
+    TEST_ASSERT(required);
+    chat_msgs_free(&msgs);
+    live_tool_state_free(&slot.base_responses_live);
+    live_tool_state_free(&slot.base_anthropic_live);
+    pthread_mutex_destroy(&s.tool_mu);
+}
+
 static void test_responses_tool_output_id_validation(void) {
     server s = {0};
     server_slot slot;
@@ -23632,6 +24511,13 @@ static void ds4_server_unit_tests_run(void) {
     test_batched_live_continuation_slot_binding();
     test_live_continuation_contract();
     test_slot_probe_and_routing_scores();
+    test_base_tool_output_probe();
+    test_parent_tool_results();
+    test_branch_cancel_semantics();
+    test_branch_cancel_promotes_base_protocol();
+    test_branch_store_semantics();
+    test_base_vision_marker_prefix_match();
+    test_base_vision_text_probe();
     test_slot_probe_live_state_tiers();
     test_slot_probe_vision_tiers();
     test_slot_routing_staleness_tiers();
