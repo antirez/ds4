@@ -2541,3 +2541,870 @@ extern "C" int ds4_gpu_qwen4_attn_decode_tensor(ds4_gpu_tensor *out, const ds4_g
         (const float *)partial->ptr, (const float *)gate->ptr, H, D, splits);
     return launched();
 }
+#include <algorithm>
+
+/* ------------------------------------------------------------------------
+ * Qwen4 SSD streaming of routed experts on CUDA: the CUDA counterpart of the
+ * Metal ds4_gpu_qwen4_moe_stream_tensor, used with --ssd-streaming when the
+ * routed experts do not fit in VRAM.
+ *
+ * Non-routed weights are loaded at startup through the SSD streaming static
+ * spans.  Routed experts live in a VRAM cache of three contiguous arenas
+ * (gate, up, down) indexed by slot.  The routed expert tensors of each layer
+ * are page-locked in place (cudaHostRegister, read-only) on first use, so a
+ * miss is a single DMA from the model mapping, i.e. from the Linux page cache.
+ *
+ * Decode, zero-copy (default; DS4_QWEN4_ZC=0 falls back to the path below):
+ * a VRAM table holds, for every (layer, expert), the address of its weights:
+ * a cache slot when resident, else the device-mapped model, which the kernel
+ * reads over PCIe.  One kernel resolves the router's choice through the table
+ * and counts uses, so a layer needs no host work and no synchronization.
+ * Once per token, after the last layer is queued, the host reads the counters
+ * and promotes the hottest non-resident experts into slots on a side stream.
+ *
+ * Decode, host path (DS4_QWEN4_ZC=0, and the few-row calls of MTP
+ * verification): the router selection is read back with one stream
+ * synchronization, misses are copied into slots (frequency + LRU eviction),
+ * and the unchanged resident moe_mv kernels run with the arenas as expert
+ * tensors.
+ * Prefill keeps a compact copy of the distinct experts of each call, since its
+ * expert lists are bounded to 512 entries.
+ *
+ * Every (token, expert) row reads the same weight bytes with the same
+ * arithmetic as the resident path, so greedy output is unchanged.
+ * ---------------------------------------------------------------------- */
+#if !defined(DS4_ROCM_BUILD)
+#include <unordered_map>
+#include <vector>
+#include <climits>
+#include <unistd.h>
+#include <cstdio>
+
+namespace qwen4_stream_cuda {
+static uint64_t g_gb = 0, g_db = 0, g_sb = 0;          /* gate/up, down, slot bytes */
+static uint32_t g_n = 0;                                /* slots in VRAM */
+static char *g_ag = NULL, *g_au = NULL, *g_ad = NULL;   /* arenas */
+static bool g_init = false;
+static std::vector<int64_t> g_key;
+static std::vector<uint64_t> g_tick;
+static std::unordered_map<int64_t, uint32_t> g_map;
+static uint64_t g_clock = 0;
+enum { RING = 16 };
+static char *g_pin[RING];
+static cudaEvent_t g_ev[RING];
+static bool g_ev_used[RING];
+static int g_ring = 0;
+static bool g_ring_ok = false;
+static char *g_cg = NULL, *g_cu = NULL, *g_cd = NULL;   /* compact (prefill / fallback) */
+static uint32_t g_ccap = 0;
+static int *g_dsel = NULL; static uint64_t g_dsel_n = 0;
+static int *g_dlists = NULL; static uint64_t g_dlists_n = 0;
+static int *g_dcounts = NULL; static uint64_t g_dcounts_n = 0;
+/* Frequency-aware eviction.  g_freq counts accesses per expert key
+ * (cached or not), halved every g_n * 8 accesses so old popularity fades.
+ * The victim is the unprotected slot with the lowest count, oldest first. */
+static std::vector<uint32_t> g_freq;
+static uint64_t g_since_age = 0;
+/* Pinned host buffers for the selection read-back and the remapped upload. */
+static int *g_hsel = NULL; static uint64_t g_hsel_n = 0;
+static int *g_hsel2 = NULL; static uint64_t g_hsel2_n = 0;
+/* Flat key -> slot table for keys below TBL (layer * 512 + expert), so
+ * the hot path does no hashing; the hash map keeps any larger key. */
+enum { TBL = 128 * 512, MAXIDS = 64, SAMPLE = 96 };
+static std::vector<int32_t> g_flat;
+static uint64_t g_rng = 0x9E3779B97F4A7C15ull;
+static cudaStream_t g_ps = NULL;       /* side stream for promotions */
+/* Zero-copy decode state (see the header). */
+struct ZEnt { const char *p[3]; };
+struct ZUpd { int32_t key; int32_t pad; ZEnt v; };
+static int g_zc = -1;
+static ZEnt *g_dtab = NULL;               /* TBL entries, VRAM */
+static uint32_t *g_dcnt = NULL;           /* TBL use counters, VRAM */
+static uint32_t *g_hcnt = NULL;           /* pinned snapshot */
+static std::vector<uint32_t> g_prevcnt;
+static const char **g_dA = NULL, **g_dB = NULL;   /* per-call pointer lists */
+static std::vector<uint8_t> g_zlayer;     /* table filled for layer */
+static std::vector<ZEnt> g_zhost;         /* per layer: device-mapped address of expert 0 */
+static std::vector<ZUpd> g_upd_s, g_upd_p;     /* pending table writes: main / side stream */
+enum { UPD_CAP = 8192 };
+static ZUpd *g_hupd[4] = { NULL, NULL, NULL, NULL };
+static ZUpd *g_dupd[4] = { NULL, NULL, NULL, NULL };
+static cudaEvent_t g_upd_ev[4];
+static bool g_upd_used[4] = { false, false, false, false };
+static int g_upd_ring = 0;
+static cudaEvent_t g_cnt_ev = NULL, g_zv_ev = NULL, g_zd_ev = NULL;
+static bool g_cnt_pending = false, g_zd_pending = false;
+static uint32_t g_last_layer = UINT32_MAX;
+static bool g_zlate_on = false;     /* maintenance runs right after the last layer is queued */
+static uint32_t g_zmaxl = 0;
+static const int ZPROMOTE = 48;     /* experts promoted per token */
+
+static bool grow_pinned(int **p, uint64_t *have, uint64_t n) {
+    if (*have >= n) return true;
+    if (*p) (void)cudaFreeHost(*p);
+    *p = NULL; *have = 0;
+    const uint64_t cap = n < 4096 ? 4096 : n;
+    if (cudaHostAlloc((void **)p, cap * sizeof(int), cudaHostAllocDefault) != cudaSuccess) {
+        (void)cudaGetLastError(); *p = NULL; return false;
+    }
+    *have = cap;
+    return true;
+}
+
+static inline void touch_freq(int64_t key) {
+    if ((uint64_t)key >= g_freq.size()) g_freq.resize(((uint64_t)key / 512 + 1) * 512, 0);
+    if (g_freq[key] < UINT32_MAX) g_freq[key]++;
+    if (g_n && ++g_since_age >= (uint64_t)g_n * 8) {
+        g_since_age = 0;
+        for (auto &f : g_freq) f >>= 1;
+    }
+}
+
+static bool grow_buf(void **p, uint64_t *have, uint64_t need) {
+    if (*have >= need) return true;
+    if (*p) (void)cudaFree(*p);
+    *p = NULL; *have = 0;
+    if (cudaMalloc(p, need) != cudaSuccess) { (void)cudaGetLastError(); *p = NULL; return false; }
+    *have = need;
+    return true;
+}
+
+static void release_all(void) {
+    if (g_ag) (void)cudaFree(g_ag);
+    if (g_au) (void)cudaFree(g_au);
+    if (g_ad) (void)cudaFree(g_ad);
+    g_ag = g_au = g_ad = NULL; g_n = 0;
+    g_key.clear(); g_tick.clear(); g_map.clear(); g_flat.clear();
+    for (int r = 0; r < RING; r++) {
+        if (g_ev_used[r]) (void)cudaEventSynchronize(g_ev[r]);
+        if (g_ring_ok) { (void)cudaFreeHost(g_pin[r]); (void)cudaEventDestroy(g_ev[r]); }
+        g_pin[r] = NULL; g_ev_used[r] = false;
+    }
+    g_ring_ok = false; g_init = false;
+}
+
+static void init(uint64_t gb, uint64_t db) {
+    g_gb = gb; g_db = db; g_sb = 2 * gb + db;
+    size_t f = 0, t = 0;
+    if (cudaMemGetInfo(&f, &t) != cudaSuccess) { (void)cudaGetLastError(); f = 0; }
+    /* Leave room for prefill's compact copy (up to a full layer) and slack. */
+    uint64_t reserve = (uint64_t)768 << 20;   /* 0.75 GiB: prefill's compact copy is at most ~0.43 GiB */
+    {
+        const char *r = getenv("DS4_QWEN4_CUDA_RESERVE_GB");
+        if (r && r[0]) reserve = (uint64_t)(strtod(r, NULL) * 1073741824.0);
+    }
+    uint64_t n = f > reserve ? (f - reserve) / g_sb : 0;
+    const char *cap_env = getenv("DS4_QWEN4_CUDA_CACHE_GB");
+    if (cap_env && cap_env[0]) {
+        const uint64_t cap = (uint64_t)(strtod(cap_env, NULL) * 1073741824.0) / g_sb;
+        if (cap < n) n = cap;
+    }
+    while (n >= 64) {
+        void *a = NULL, *b = NULL, *c = NULL;
+        if (cudaMalloc(&a, n * gb) == cudaSuccess && cudaMalloc(&b, n * gb) == cudaSuccess &&
+            cudaMalloc(&c, n * db) == cudaSuccess) {
+            g_ag = (char *)a; g_au = (char *)b; g_ad = (char *)c;
+            break;
+        }
+        (void)cudaGetLastError();
+        if (a) (void)cudaFree(a);
+        if (b) (void)cudaFree(b);
+        if (c) (void)cudaFree(c);
+        n = n * 7 / 8;
+    }
+    g_n = g_ag ? (uint32_t)n : 0;
+    g_key.assign(g_n, -1);
+    g_tick.assign(g_n, 0);
+    g_ring_ok = true;
+    for (int r = 0; r < RING && g_ring_ok; r++) {
+        g_ev_used[r] = false;
+        if (cudaHostAlloc((void **)&g_pin[r], g_sb, cudaHostAllocDefault) != cudaSuccess ||
+            cudaEventCreateWithFlags(&g_ev[r], cudaEventDisableTiming) != cudaSuccess) {
+            (void)cudaGetLastError();
+            for (int q = 0; q < r; q++) { (void)cudaFreeHost(g_pin[q]); (void)cudaEventDestroy(g_ev[q]); }
+            g_ring_ok = false;
+        }
+    }
+    g_init = true;
+    fprintf(stderr, "ds4: Qwen CUDA SSD streaming: %u experts cached in VRAM (%.2f GiB, %.2f MiB each), "
+                    "%s staging\n", g_n, (double)g_n * g_sb / 1073741824.0, (double)g_sb / 1048576.0,
+            g_ring_ok ? "pinned" : "pageable");
+}
+
+/* The routed expert tensors of each layer (gate, up, down) are page-locked
+ * in place with cudaHostRegister on first use, so a miss is one DMA straight
+ * from the model mapping, with no host copy.  Only whole pages inside each
+ * tensor are registered; an expert touching an unregistered edge, or a layer
+ * whose registration failed, uses the staged copy. */
+struct LReg { const char *b[3]; const char *e[3]; bool tried; const char *d[3]; };   /* d: device address */
+static std::vector<LReg> g_reg;
+static uint32_t g_cur_layer = 0;
+
+static void ensure_reg(uint32_t layer, const char *const base[3], const uint64_t len[3]) {
+    if (layer >= g_reg.size()) g_reg.resize(layer + 1, LReg{ { NULL, NULL, NULL }, { NULL, NULL, NULL }, false, { NULL, NULL, NULL } });
+    LReg &r = g_reg[layer];
+    if (r.tried) return;
+    r.tried = true;
+    long ps = sysconf(_SC_PAGESIZE);
+    const uintptr_t pg = ps > 0 ? (uintptr_t)ps : 4096;
+    for (int m = 0; m < 3; m++) {
+        const uintptr_t a = ((uintptr_t)base[m] + pg - 1) & ~(pg - 1);
+        const uintptr_t z = ((uintptr_t)base[m] + len[m]) & ~(pg - 1);
+        if (z <= a) continue;
+        if (cudaHostRegister((void *)a, (size_t)(z - a), cudaHostRegisterReadOnly | cudaHostRegisterMapped) == cudaSuccess) {
+            r.b[m] = (const char *)a; r.e[m] = (const char *)z;
+            /* Device address of the same pages, for zero-copy reads. */
+            void *dp = NULL;
+            if (cudaHostGetDevicePointer(&dp, (void *)a, 0) == cudaSuccess) r.d[m] = (const char *)dp;
+            else (void)cudaGetLastError();
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
+}
+
+static inline bool covered(int m, const char *p, uint64_t n) {
+    if (g_cur_layer >= g_reg.size()) return false;
+    const LReg &r = g_reg[g_cur_layer];
+    return r.b[m] && p >= r.b[m] && p + n <= r.e[m];
+}
+
+/* Copy one expert from the model mapping into gate/up/down destinations. */
+static bool load(char *dg, char *du, char *dd, const char *sg, const char *su, const char *sd, cudaStream_t s) {
+    if (covered(0, sg, g_gb) && covered(1, su, g_gb) && covered(2, sd, g_db)) {
+        if (cudaMemcpyAsync(dg, sg, g_gb, cudaMemcpyHostToDevice, s) != cudaSuccess ||
+            cudaMemcpyAsync(du, su, g_gb, cudaMemcpyHostToDevice, s) != cudaSuccess ||
+            cudaMemcpyAsync(dd, sd, g_db, cudaMemcpyHostToDevice, s) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+        return true;
+    }
+    if (g_ring_ok) {
+        const int r = g_ring;
+        g_ring = (g_ring + 1) % RING;
+        if (g_ev_used[r] && cudaEventSynchronize(g_ev[r]) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+        char *p = g_pin[r];
+        memcpy(p, sg, g_gb);
+        memcpy(p + g_gb, su, g_gb);
+        memcpy(p + 2 * g_gb, sd, g_db);
+        if (cudaMemcpyAsync(dg, p, g_gb, cudaMemcpyHostToDevice, s) != cudaSuccess ||
+            cudaMemcpyAsync(du, p + g_gb, g_gb, cudaMemcpyHostToDevice, s) != cudaSuccess ||
+            cudaMemcpyAsync(dd, p + 2 * g_gb, g_db, cudaMemcpyHostToDevice, s) != cudaSuccess ||
+            cudaEventRecord(g_ev[r], s) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+        g_ev_used[r] = true;
+        return true;
+    }
+    if (cudaMemcpyAsync(dg, sg, g_gb, cudaMemcpyHostToDevice, s) != cudaSuccess ||
+        cudaMemcpyAsync(du, su, g_gb, cudaMemcpyHostToDevice, s) != cudaSuccess ||
+        cudaMemcpyAsync(dd, sd, g_db, cudaMemcpyHostToDevice, s) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+    return true;
+}
+
+/* Slot holding `key`, or -1. */
+static inline int64_t find_slot(int64_t key) {
+    if (key >= 0 && key < TBL) return g_flat.empty() ? -1 : g_flat[key];
+    auto it = g_map.find(key);
+    return it == g_map.end() ? -1 : (int64_t)it->second;
+}
+static inline void zc_note(int64_t key, int32_t v);
+static std::vector<uint8_t> g_zpin;   /* slots that must stay: expert not readable in place */
+static inline bool zc_pinned(uint32_t i) { return i < g_zpin.size() && g_zpin[i]; }
+static inline void set_slot(int64_t key, int32_t v) {
+    if (key >= 0 && key < TBL) {
+        if (g_flat.empty()) g_flat.assign(TBL, -1);
+        g_flat[key] = v;
+        zc_note(key, v);
+    } else if (v < 0) {
+        g_map.erase(key);
+    } else {
+        g_map[key] = (uint32_t)v;
+    }
+}
+
+/* Slot of `key`, loading it on a miss.  With `protect`, slots used since
+ * `call_start` (this call) are never evicted.  UINT32_MAX: no slot. */
+static uint32_t slot_for(int64_t key, const char *sg, const char *su, const char *sd,
+                         cudaStream_t s, uint64_t call_start, bool protect, bool *ok) {
+    touch_freq(key);
+    {
+        const int64_t f = find_slot(key);
+        if (f >= 0) {
+            g_tick[f] = ++g_clock;
+            return (uint32_t)f;
+        }
+    }
+    if (!g_n) return UINT32_MAX;
+    uint32_t v = UINT32_MAX;
+    if (protect && g_n > 4u * SAMPLE) {
+        /* Approximate LFU: best of SAMPLE random unprotected slots
+         * (empty slots first); a full scan only if the sample finds none. */
+        uint32_t bf = UINT32_MAX;
+        uint64_t bt = UINT64_MAX;
+        for (int k = 0; k < SAMPLE; k++) {
+            g_rng ^= g_rng << 13; g_rng ^= g_rng >> 7; g_rng ^= g_rng << 17;
+            const uint32_t i = (uint32_t)(g_rng % g_n);
+            if (g_tick[i] >= call_start || zc_pinned(i)) continue;
+            const int64_t kk = g_key[i];
+            if (kk < 0) { v = i; break; }
+            const uint32_t f = (uint64_t)kk < g_freq.size() ? g_freq[kk] : 0;
+            if (f < bf || (f == bf && g_tick[i] < bt)) { bf = f; bt = g_tick[i]; v = i; }
+        }
+    }
+    if (v == UINT32_MAX) {
+        /* Lowest frequency first, then least recently used.  Empty slots win. */
+        uint32_t bf = UINT32_MAX;
+        uint64_t bt = UINT64_MAX;
+        for (uint32_t i = 0; i < g_n; i++) {
+            if ((protect && g_tick[i] >= call_start) || zc_pinned(i)) continue;
+            const int64_t k = g_key[i];
+            if (k < 0) { v = i; break; }
+            const uint32_t f = (uint64_t)k < g_freq.size() ? g_freq[k] : 0;
+            if (f < bf || (f == bf && g_tick[i] < bt)) { bf = f; bt = g_tick[i]; v = i; }
+        }
+    }
+    if (v == UINT32_MAX) return UINT32_MAX;
+    if (g_key[v] >= 0) set_slot(g_key[v], -1);
+    g_key[v] = -1;
+    if (!load(g_ag + (uint64_t)v * g_gb, g_au + (uint64_t)v * g_gb, g_ad + (uint64_t)v * g_db, sg, su, sd, s)) {
+        *ok = false;
+        return UINT32_MAX;
+    }
+    g_key[v] = key; g_tick[v] = ++g_clock; set_slot(key, (int32_t)v);
+    return v;
+}
+
+/* Victim for a promotion: same policy as slot_for, never a slot used since `thr`. */
+static uint32_t sampled_victim(uint64_t thr) {
+    uint32_t v = UINT32_MAX, bf = UINT32_MAX;
+    uint64_t bt = UINT64_MAX;
+    for (int k = 0; k < SAMPLE; k++) {
+        g_rng ^= g_rng << 13; g_rng ^= g_rng >> 7; g_rng ^= g_rng << 17;
+        const uint32_t i = (uint32_t)(g_rng % g_n);
+        if (g_tick[i] >= thr || zc_pinned(i)) continue;
+        const int64_t kk = g_key[i];
+        if (kk < 0) return i;
+        const uint32_t f = (uint64_t)kk < g_freq.size() ? g_freq[kk] : 0;
+        if (f < bf || (f == bf && g_tick[i] < bt)) { bf = f; bt = g_tick[i]; v = i; }
+    }
+    return v;
+}
+
+/* ---- zero-copy decode ---- */
+static inline ZEnt zc_value(int64_t key, int32_t v) {
+    ZEnt z;
+    if (v >= 0) {
+        z.p[0] = g_ag + (uint64_t)v * g_gb; z.p[1] = g_au + (uint64_t)v * g_gb; z.p[2] = g_ad + (uint64_t)v * g_db;
+    } else {
+        const uint64_t l = (uint64_t)key / 512, e = (uint64_t)key % 512;
+        const ZEnt &h = g_zhost[l];
+        z.p[0] = h.p[0] + e * g_gb; z.p[1] = h.p[1] + e * g_gb; z.p[2] = h.p[2] + e * g_db;
+    }
+    return z;
+}
+static bool g_zc_side = false;   /* set while choosing promotions: their writes go to the side stream */
+static inline void zc_note(int64_t key, int32_t v) {
+    if (g_zc != 1) return;
+    const uint64_t l = (uint64_t)key / 512;
+    if (l >= g_zlayer.size() || !g_zlayer[l]) return;
+    ZUpd u; u.key = (int32_t)key; u.pad = 0; u.v = zc_value(key, v);
+    if (g_zc_side && v >= 0) g_upd_p.push_back(u); else g_upd_s.push_back(u);
+}
+
+__global__ void zc_scatter(const ZUpd *u, int n, ZEnt *tab) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) tab[u[i].key] = u[i].v;
+}
+
+__global__ void zc_resolve(const int *sel, int n, int layer_key, const ZEnt *tab, uint32_t *cnt,
+                           const char **A, const char **B) {
+    const int i = threadIdx.x;
+    if (i >= n) return;
+    const int k = layer_key + sel[i];
+    atomicAdd(&cnt[k], 1u);
+    const ZEnt z = tab[k];
+    A[2 * i] = z.p[0]; A[2 * i + 1] = z.p[1];
+    B[2 * i] = z.p[2]; B[2 * i + 1] = NULL;
+}
+
+static bool zc_flush(std::vector<ZUpd> &q, cudaStream_t st) {
+    /* A prefill call may load an expert into a slot and evict it again, so
+     * one batch can hold several writes for the same key.  zc_scatter writes
+     * in parallel: keep only the last write of each key. */
+    if (q.size() > 1) {
+        static std::vector<uint32_t> seen;
+        static uint32_t gen = 0;
+        if (seen.size() != (size_t)TBL) seen.assign(TBL, 0);
+        if (++gen == 0) { std::fill(seen.begin(), seen.end(), 0u); gen = 1; }
+        size_t w = q.size();
+        for (size_t i = q.size(); i-- > 0;) {
+            const uint32_t k = (uint32_t)q[i].key;
+            if (seen[k] == gen) continue;
+            seen[k] = gen;
+            q[--w] = q[i];
+        }
+        q.erase(q.begin(), q.begin() + (std::ptrdiff_t)w);
+    }
+    size_t off = 0;
+    while (off < q.size()) {
+        const int r = g_upd_ring;
+        g_upd_ring = (g_upd_ring + 1) & 3;
+        if (g_upd_used[r] && cudaEventSynchronize(g_upd_ev[r]) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+        const size_t n = q.size() - off < (size_t)UPD_CAP ? q.size() - off : (size_t)UPD_CAP;
+        memcpy(g_hupd[r], q.data() + off, n * sizeof(ZUpd));
+        if (cudaMemcpyAsync(g_dupd[r], g_hupd[r], n * sizeof(ZUpd), cudaMemcpyHostToDevice, st) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+        zc_scatter<<<(unsigned)((n + 255) / 256), 256, 0, st>>>(g_dupd[r], (int)n, g_dtab);
+        if (cudaGetLastError() != cudaSuccess || cudaEventRecord(g_upd_ev[r], st) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+        g_upd_used[r] = true;
+        off += n;
+    }
+    q.clear();
+    return true;
+}
+
+static bool zc_init(void) {
+    if (g_zc >= 0) return g_zc == 1;
+    const char *e = getenv("DS4_QWEN4_ZC");
+    g_zc = (e && e[0] == '0') ? 0 : 1;   /* DS4_QWEN4_ZC=0 disables */
+    if (g_zc) {
+        bool ok = cudaMalloc((void **)&g_dtab, (size_t)TBL * sizeof(ZEnt)) == cudaSuccess &&
+                  cudaMalloc((void **)&g_dcnt, (size_t)TBL * sizeof(uint32_t)) == cudaSuccess &&
+                  cudaMemset(g_dcnt, 0, (size_t)TBL * sizeof(uint32_t)) == cudaSuccess &&
+                  cudaHostAlloc((void **)&g_hcnt, (size_t)TBL * sizeof(uint32_t), cudaHostAllocDefault) == cudaSuccess &&
+                  cudaMalloc((void **)&g_dA, 2 * MAXIDS * sizeof(char *)) == cudaSuccess &&
+                  cudaMalloc((void **)&g_dB, 2 * MAXIDS * sizeof(char *)) == cudaSuccess &&
+                  cudaEventCreateWithFlags(&g_cnt_ev, cudaEventDisableTiming) == cudaSuccess &&
+                  cudaEventCreateWithFlags(&g_zv_ev, cudaEventDisableTiming) == cudaSuccess &&
+                  cudaEventCreateWithFlags(&g_zd_ev, cudaEventDisableTiming) == cudaSuccess;
+        for (int r = 0; ok && r < 4; r++)
+            ok = cudaHostAlloc((void **)&g_hupd[r], UPD_CAP * sizeof(ZUpd), cudaHostAllocDefault) == cudaSuccess &&
+                 cudaMalloc((void **)&g_dupd[r], UPD_CAP * sizeof(ZUpd)) == cudaSuccess &&
+                 cudaEventCreateWithFlags(&g_upd_ev[r], cudaEventDisableTiming) == cudaSuccess;
+        if (ok && !g_ps) ok = cudaStreamCreateWithFlags(&g_ps, cudaStreamNonBlocking) == cudaSuccess;
+        if (!ok) { (void)cudaGetLastError(); g_zc = 0; }
+        g_prevcnt.assign(TBL, 0);
+    }
+    return g_zc == 1;
+}
+
+/* Can layer use zero-copy?  Marks it; zc_layer_fill writes its table entries
+ * (slot address if resident, else the mapped model). */
+static bool zc_layer(uint32_t layer) {
+    if (layer < g_zlayer.size() && g_zlayer[layer]) return true;
+    if (layer >= g_reg.size()) return false;
+    const LReg &r = g_reg[layer];
+    if (!r.d[0] || !r.d[1] || !r.d[2] || (uint64_t)(layer + 1) * 512 > TBL) return false;
+    if (g_zlayer.size() <= layer) { g_zlayer.resize(layer + 1, 0); g_zhost.resize(layer + 1); }
+    g_zlayer[layer] = 1;
+    return true;
+}
+static bool zc_layer_fill(uint32_t layer, const char *const base[3], uint64_t NE, cudaStream_t st) {
+    const LReg &r = g_reg[layer];
+    ZEnt &h = g_zhost[layer];
+    for (int m = 0; m < 3; m++) h.p[m] = r.d[m] + (base[m] - r.b[m]);
+    if (g_zpin.size() != g_n) g_zpin.assign(g_n, 0);
+    /* Experts that straddle the registered page range cannot be read in place:
+     * keep them resident for good. */
+    for (uint64_t e = 0; e < NE; e++) {
+        const char *pg = base[0] + e * g_gb, *pu = base[1] + e * g_gb, *pd = base[2] + e * g_db;
+        const bool in = pg >= r.b[0] && pg + g_gb <= r.e[0] && pu >= r.b[1] && pu + g_gb <= r.e[1] &&
+                        pd >= r.b[2] && pd + g_db <= r.e[2];
+        if (in) continue;
+        bool ok = true;
+        g_cur_layer = layer;
+        const uint32_t v = slot_for((int64_t)layer * 512 + (int64_t)e, pg, pu, pd, st, g_clock + 1, true, &ok);
+        if (!ok || v == UINT32_MAX) { g_zlayer[layer] = 0; return false; }
+        g_zpin[v] = 1;
+    }
+    for (uint64_t e = 0; e < NE; e++) {
+        const int64_t key = (int64_t)layer * 512 + (int64_t)e;
+        const int64_t v = find_slot(key);
+        ZUpd u; u.key = (int32_t)key; u.pad = 0; u.v = zc_value(key, (int32_t)v);
+        g_upd_s.push_back(u);
+    }
+    if (!zc_flush(g_upd_s, st)) { g_zlayer[layer] = 0; return false; }
+    return true;
+}
+
+/* Once per token, off the critical path: counters -> frequencies -> promotions. */
+static bool zc_maintain(cudaStream_t s) {
+    if (g_cnt_pending && cudaEventQuery(g_cnt_ev) == cudaSuccess) {
+        g_cnt_pending = false;
+        static std::vector<int64_t> cand;
+        cand.clear();
+        const size_t nk = g_zlayer.size() * 512;
+        for (size_t k = 0; k < nk; k++) {
+            if (!g_zlayer[k / 512]) continue;
+            const uint32_t d = g_hcnt[k] - g_prevcnt[k];
+            if (!d) continue;
+            g_prevcnt[k] = g_hcnt[k];
+            for (uint32_t j = 0; j < d; j++) touch_freq((int64_t)k);
+            const int64_t v = find_slot((int64_t)k);
+            if (v >= 0) g_tick[v] = ++g_clock;
+            else cand.push_back((int64_t)k);
+        }
+        if (!cand.empty() && (!g_zd_pending || cudaEventQuery(g_zd_ev) == cudaSuccess)) {
+            g_zd_pending = false;
+            std::sort(cand.begin(), cand.end(), [](int64_t a, int64_t b) {
+                const uint32_t fa = (uint64_t)a < g_freq.size() ? g_freq[a] : 0, fb = (uint64_t)b < g_freq.size() ? g_freq[b] : 0;
+                return fa > fb;
+            });
+            const uint64_t thr = g_clock + 1;
+            struct Cp { uint32_t v; int64_t key; };
+            static std::vector<Cp> cps;
+            cps.clear();
+            g_zc_side = true;
+            for (size_t i = 0; i < cand.size() && (int)cps.size() < ZPROMOTE; i++) {
+                const int64_t key = cand[i];
+                const uint32_t fk = (uint64_t)key < g_freq.size() ? g_freq[key] : 0;
+                const uint32_t v = sampled_victim(thr);
+                if (v == UINT32_MAX) break;
+                if (g_key[v] >= 0) {
+                    const int64_t ok2 = g_key[v];
+                    const uint32_t fv = (uint64_t)ok2 < g_freq.size() ? g_freq[ok2] : 0;
+                    if (fv >= fk) continue;          /* the resident one is hotter */
+                    set_slot(ok2, -1);               /* table -> mapped model, on the main stream */
+                }
+                g_key[v] = key; g_tick[v] = ++g_clock;
+                cps.push_back({ v, key });
+            }
+            g_zc_side = false;
+            if (!cps.empty()) {
+                /* Victims leave the table on the main stream first: once that is
+                 * done no later kernel can read their slots. */
+                if (!zc_flush(g_upd_s, s) || cudaEventRecord(g_zv_ev, s) != cudaSuccess ||
+                    cudaStreamWaitEvent(g_ps, g_zv_ev, 0) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+                for (const Cp &c : cps) {
+                    const uint64_t l = (uint64_t)c.key / 512, e = (uint64_t)c.key % 512;
+                    const LReg &r = g_reg[l];
+                    const ZEnt &h = g_zhost[l];
+                    /* Host address of the expert: the device-mapped base translated back. */
+                    const char *sg = r.b[0] + (h.p[0] - r.d[0]) + e * g_gb;
+                    const char *su = r.b[1] + (h.p[1] - r.d[1]) + e * g_gb;
+                    const char *sd = r.b[2] + (h.p[2] - r.d[2]) + e * g_db;
+                    if (cudaMemcpyAsync(g_ag + (uint64_t)c.v * g_gb, sg, g_gb, cudaMemcpyHostToDevice, g_ps) != cudaSuccess ||
+                        cudaMemcpyAsync(g_au + (uint64_t)c.v * g_gb, su, g_gb, cudaMemcpyHostToDevice, g_ps) != cudaSuccess ||
+                        cudaMemcpyAsync(g_ad + (uint64_t)c.v * g_db, sd, g_db, cudaMemcpyHostToDevice, g_ps) != cudaSuccess) {
+                        (void)cudaGetLastError(); return false;
+                    }
+                    g_zc_side = true;
+                    set_slot(c.key, (int32_t)c.v);   /* table -> slot, on the side stream after the copy */
+                    g_zc_side = false;
+                }
+                if (!zc_flush(g_upd_p, g_ps) || cudaEventRecord(g_zd_ev, g_ps) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+                (void)cudaStreamQuery(g_ps);
+                g_zd_pending = true;
+            }
+        }
+    }
+    if (!g_upd_s.empty() && !zc_flush(g_upd_s, s)) return false;
+    if (!g_cnt_pending) {
+        if (cudaMemcpyAsync(g_hcnt, g_dcnt, g_zlayer.size() * 512 * sizeof(uint32_t), cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+            cudaEventRecord(g_cnt_ev, s) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+        g_cnt_pending = true;
+    }
+    return true;
+}
+
+} // namespace qwen4_stream_cuda
+
+namespace qwen4_cuda {
+/* moe_mv with the routed expert's weights taken from a per-slot pointer
+ * list (VRAM slot or device-mapped host memory).  Same arithmetic as moe_mv. */
+template<unsigned TYPE, bool DOWN, bool BF16_SHARED = false>
+__global__ void moe_mvp(float *out, const float *x, const char *const *P,
+        const char *sh0, const char *sh1, unsigned shared_type, unsigned NS, unsigned K, unsigned M,
+        uint64_t rb, uint64_t srb) {
+    if (BF16_SHARED) shared_type = 30;
+    const unsigned row = blockIdx.x * 4 + threadIdx.x / 32, slot = blockIdx.y, t = blockIdx.z;
+    __shared__ uint64_t grid_table[TYPE == 16 ? 256 : 1];
+    __shared__ uint8_t sign_table[TYPE == 16 ? 128 : 1];
+    if (TYPE == 16) {
+        for (unsigned i = threadIdx.x; i < 256; i += blockDim.x) grid_table[i] = cuda_iq2xxs_grid[i];
+        for (unsigned i = threadIdx.x; i < 128; i += blockDim.x) sign_table[i] = cuda_ksigns_iq2xs[i];
+        __syncthreads();
+    }
+    if (row >= M) return;
+    const bool shared = slot == NS;
+    const unsigned stride = NS + (shared_type != UINT_MAX);
+    const uint64_t pair = (uint64_t)t * stride + slot;
+    const float *xt = x + (DOWN ? pair : t) * K;
+    float a = 0, b = 0;
+    if (shared) {
+        for (unsigned i = threadIdx.x & 31; i < K; i += 32) {
+            const float av = scalar(sh0 + row * srb, i, shared_type);
+            if (BF16_SHARED && !DOWN) a += __fmul_rn(av, xt[i]);
+            else a += av * xt[i];
+            if (!DOWN) b += scalar(sh1 + row * srb, i, shared_type) * xt[i];
+        }
+        a = sum(a); b = sum(b);
+    } else {
+        const uint64_t idx = (uint64_t)t * NS + slot;
+        const char *w0 = P[2 * idx], *w1 = P[2 * idx + 1];
+        if (w0) {
+            const uint64_t off = (uint64_t)row * rb;
+            if ((TYPE == 16 || TYPE == 10 || TYPE == 12 || TYPE == 39) && !((uintptr_t)xt&15)) {
+                for (unsigned i = (threadIdx.x&31)*4; i < K; i += 128) {
+                    const float4 xv = *(const float4 *)(xt+i);
+                    const float4 av = value4<TYPE>(w0+off,i,grid_table,sign_table);
+                    a += av.x*xv.x; a += av.y*xv.y; a += av.z*xv.z; a += av.w*xv.w;
+                    if (!DOWN) {
+                        const float4 bv = value4<TYPE>(w1+off,i,grid_table,sign_table);
+                        b += bv.x*xv.x; b += bv.y*xv.y; b += bv.z*xv.z; b += bv.w*xv.w;
+                    }
+                }
+                a = sum(a); b = sum(b);
+            } else {
+                a = dot<TYPE>(w0+off,xt,K,grid_table,sign_table);
+                if (!DOWN) b = dot<TYPE>(w1+off,xt,K,grid_table,sign_table);
+            }
+        }
+    }
+    if (!(threadIdx.x & 31)) out[pair * M + row] = DOWN ? a : silu(a) * b;
+}
+
+static int moe_mvp_dispatch(float *out, const float *x, const char *const *P,
+        const char *s0, const char *s1, unsigned type, unsigned st, unsigned T, unsigned NS, unsigned K, unsigned M,
+        bool down, cudaStream_t cs) {
+    const uint64_t rb = expert_row_bytes(type, K), srb = row_bytes(st, K);
+    const dim3 grid((M + 3) / 4, NS + (st != UINT_MAX), T);
+#define QWEN_MOEP_CALL(TYPE, BF16) \
+    if (down) moe_mvp<TYPE, true, BF16><<<grid,128,0,cs>>>(out,x,P,s0,s1,st,NS,K,M,rb,srb); \
+    else moe_mvp<TYPE, false, BF16><<<grid,128,0,cs>>>(out,x,P,s0,s1,st,NS,K,M,rb,srb)
+#define QWEN_MOEP(TYPE) case TYPE: QWEN_MOEP_CALL(TYPE, false); break
+    switch (type) {
+    QWEN_MOEP(0); QWEN_MOEP(1); QWEN_MOEP(2); QWEN_MOEP(8); QWEN_MOEP(10);
+    case 12:
+        if (st == 30) { QWEN_MOEP_CALL(12, true); }
+        else { QWEN_MOEP_CALL(12, false); }
+        break;
+    QWEN_MOEP(16); QWEN_MOEP(30); QWEN_MOEP(39);
+    default: return 0;
+    }
+#undef QWEN_MOEP
+#undef QWEN_MOEP_CALL
+    return cuda_ok(cudaGetLastError(), "Qwen zero-copy expert matvec");
+}
+} // namespace qwen4_cuda
+
+extern "C" int ds4_gpu_qwen4_cuda_vram_info(uint64_t *free_bytes, uint64_t *total_bytes) {
+    size_t f = 0, t = 0;
+    if (cudaMemGetInfo(&f, &t) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+    if (free_bytes) *free_bytes = (uint64_t)f;
+    if (total_bytes) *total_bytes = (uint64_t)t;
+    return 1;
+}
+
+extern "C" int ds4_gpu_qwen4_moe_stream_tensor(
+        ds4_gpu_tensor *mid, ds4_gpu_tensor *part, const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *selected, const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts,
+        const ds4_gpu_stream_expert_table *table,
+        uint32_t gate_type, uint32_t down_type, uint32_t n_tokens, uint32_t n_slots,
+        uint32_t in_dim, uint32_t ff_dim, uint32_t list_cap,
+        uint64_t shared_gate_offset, uint64_t shared_up_offset, uint64_t shared_down_offset,
+        uint32_t shared_type, uint32_t shared_down_type) {
+    using namespace qwen4_cuda;
+    namespace qs = qwen4_stream_cuda;
+    const bool mm = lists != NULL;
+    const bool shared = shared_type != UINT32_MAX;
+    const unsigned T = n_tokens, NS = n_slots, K = in_dim, M = ff_dim;
+    if (!table || !table->model_map || !T || !NS || !K || !M ||
+        table->n_total_expert == 0 || table->n_total_expert > 512 || NS > table->n_total_expert ||
+        mm != (counts != NULL) || (mm && (shared || list_cap < T)) ||
+        shared != (shared_down_type != UINT32_MAX) || (uint64_t)T * NS > INT_MAX) return 0;
+    const unsigned NO = NS + (shared ? 1u : 0u);
+    if (!tensor(mid, (uint64_t)T * NO * M * 4) || !tensor(part, (uint64_t)T * NO * K * 4) ||
+        !tensor(x, (uint64_t)T * K * 4) || !tensor(selected, (uint64_t)T * NS * 4)) return 0;
+    const uint64_t gb = expert_row_bytes(gate_type, K) * M;
+    const uint64_t db = expert_row_bytes(down_type, M) * K;
+    if (!gb || !db || gb != table->gate_expert_bytes || db != table->down_expert_bytes) {
+        fprintf(stderr, "ds4: Qwen CUDA streaming: expert size mismatch (gate %llu/%llu, down %llu/%llu)\n",
+                (unsigned long long)gb, (unsigned long long)table->gate_expert_bytes,
+                (unsigned long long)db, (unsigned long long)table->down_expert_bytes);
+        return 0;
+    }
+    const uint64_t NE = table->n_total_expert;
+    const uint64_t msize = table->model_size;
+    if (table->gate_offset > msize || gb * NE > msize - table->gate_offset ||
+        table->up_offset > msize || gb * NE > msize - table->up_offset ||
+        table->down_offset > msize || db * NE > msize - table->down_offset) return 0;
+
+    cudaStream_t s = cuda_decode_stream();
+    if (!qs::g_init || qs::g_gb != gb || qs::g_db != db) {
+        /* One slot size per model: Qwen routed layers share one expert shape. */
+        if (!cuda_ok(cudaStreamSynchronize(s), "Qwen stream init sync")) return 0;
+        if (qs::g_init) qs::release_all();
+        qs::init(gb, db);
+    }
+    /* Shared expert weights, resident like the other non-routed tensors
+     * (only decode passes them). */
+    const char *sg = NULL, *su = NULL, *sw = NULL;
+    if (shared) {
+        sg = weight(table->model_map, msize, shared_gate_offset, row_bytes(shared_type, K) * M);
+        su = weight(table->model_map, msize, shared_up_offset, row_bytes(shared_type, K) * M);
+        sw = weight(table->model_map, msize, shared_down_offset, row_bytes(shared_down_type, M) * K);
+        if (!sg || !su || !sw) return 0;
+    }
+    const uint64_t n_ids = (uint64_t)T * NS;
+    if (T == 1 && !mm && n_ids <= qs::MAXIDS && qs::g_n > 0 && qs::zc_init()) {
+        const char *zmap = (const char *)table->model_map;
+        const char *const zbase[3] = { zmap + table->gate_offset, zmap + table->up_offset, zmap + table->down_offset };
+        const uint64_t zlen[3] = { gb * NE, gb * NE, db * NE };
+        qs::ensure_reg(table->layer, zbase, zlen);
+        const bool fresh = !(table->layer < qs::g_zlayer.size() && qs::g_zlayer[table->layer]);
+        if (qs::zc_layer(table->layer) && (!fresh || qs::zc_layer_fill(table->layer, zbase, NE, s))) {
+            /* First token: maintenance at the start of the next one, until the
+             * last layer is known; from then on right after it is queued. */
+            if (table->layer <= qs::g_last_layer) {
+                const bool was = qs::g_zlate_on;
+                if (!was && qs::g_last_layer != UINT32_MAX) { qs::g_zmaxl = qs::g_last_layer; qs::g_zlate_on = true; }
+                if (!was && !qs::zc_maintain(s)) return 0;
+            }
+            qs::g_last_layer = table->layer;
+            qs::zc_resolve<<<1, qs::MAXIDS, 0, s>>>((const int *)selected->ptr, (int)n_ids, (int)(table->layer * 512),
+                                                    qs::g_dtab, qs::g_dcnt, qs::g_dA, qs::g_dB);
+            if (!launched()) return 0;
+            const int zret = moe_mvp_dispatch((float *)mid->ptr, (const float *)x->ptr, qs::g_dA, sg, su, gate_type,
+                                              shared ? shared_type : UINT_MAX, T, NS, K, M, false, s) &&
+                             moe_mvp_dispatch((float *)part->ptr, (const float *)mid->ptr, qs::g_dB, sw, NULL, down_type,
+                                              shared ? shared_down_type : UINT_MAX, T, NS, M, K, true, s);
+            /* Last layer queued: counters -> frequencies -> promotions now, while
+             * the GPU still has this layer and the output head to run. */
+            if (zret && qs::g_zlate_on && table->layer == qs::g_zmaxl && !qs::zc_maintain(s)) return 0;
+            return zret;
+        }
+    }
+    /* The host path below changes slots on this stream; promotions in
+     * flight on the side stream must land first, and table writes follow. */
+    if (qs::g_zc == 1 && qs::g_zd_pending && !cuda_ok(cudaStreamWaitEvent(s, qs::g_zd_ev, 0), "Qwen zero-copy promotion wait")) return 0;
+    /* The selection is queued behind the router on the stream and read into
+     * pinned memory: one synchronization covers both. */
+    const bool pin_ok = qs::grow_pinned(&qs::g_hsel, &qs::g_hsel_n, n_ids) &&
+                        qs::grow_pinned(&qs::g_hsel2, &qs::g_hsel2_n, n_ids);
+    std::vector<int> ids_v;
+    int *ids;
+    if (pin_ok) {
+        ids = qs::g_hsel;
+        if (!cuda_ok(cudaMemcpyAsync(ids, selected->ptr, n_ids * sizeof(int), cudaMemcpyDeviceToHost, s),
+                     "Qwen stream read selection")) return 0;
+        if (!cuda_ok(cudaStreamSynchronize(s), "Qwen stream router sync")) return 0;
+    } else {
+        ids_v.resize(n_ids);
+        ids = ids_v.data();
+        if (!cuda_ok(cudaStreamSynchronize(s), "Qwen stream router sync")) return 0;
+        if (!cuda_ok(cudaMemcpy(ids, selected->ptr, n_ids * sizeof(int), cudaMemcpyDeviceToHost),
+                     "Qwen stream read selection")) return 0;
+    }
+    int remap[512];
+    for (int i = 0; i < 512; i++) remap[i] = -1;
+    static std::vector<int> uniq;
+    uniq.clear();
+    for (uint64_t i = 0; i < n_ids; i++) {
+        const int e = ids[i];
+        if (e < 0 || (uint64_t)e >= NE) {
+            fprintf(stderr, "ds4: Qwen CUDA streaming: invalid expert id %d\n", e);
+            return 0;
+        }
+        if (remap[e] < 0) { remap[e] = (int)uniq.size(); uniq.push_back(e); }
+    }
+    const uint32_t U = (uint32_t)uniq.size();
+    const char *map = (const char *)table->model_map;
+    const int64_t layer_key = (int64_t)table->layer * 512;
+    {
+        const char *const base[3] = { map + table->gate_offset, map + table->up_offset, map + table->down_offset };
+        const uint64_t len[3] = { gb * NE, gb * NE, db * NE };
+        qs::g_cur_layer = table->layer;
+        qs::ensure_reg(table->layer, base, len);
+    }
+    const uint64_t call_start = qs::g_clock + 1;
+    bool ok = true;
+    /* Pinned when possible: the async upload then really runs async.  The
+     * next call synchronizes the stream before reusing the buffer. */
+    std::vector<int> sel2_v;
+    int *sel2 = qs::g_hsel2;
+    if (!pin_ok) { sel2_v.resize(n_ids); sel2 = sel2_v.data(); }
+    int ret = 0;
+
+    /* Decode: kernels read the cache arenas in place. */
+    bool in_place = !mm && qs::g_n >= U;
+    if (in_place) {
+        static std::vector<uint32_t> slot;
+        slot.resize(U);
+        for (uint32_t k = 0; ok && in_place && k < U; k++) {
+            const uint64_t e = (uint64_t)uniq[k];
+            slot[k] = qs::slot_for(layer_key + (int64_t)e, map + table->gate_offset + e * gb,
+                                   map + table->up_offset + e * gb, map + table->down_offset + e * db,
+                                   s, call_start, true, &ok);
+            if (slot[k] == UINT32_MAX) in_place = false;
+        }
+        if (!ok) return 0;
+        if (in_place) {
+            for (uint64_t i = 0; i < n_ids; i++) sel2[i] = (int)slot[remap[ids[i]]];
+            if (!qs::grow_buf((void **)&qs::g_dsel, &qs::g_dsel_n, n_ids * sizeof(int)) ||
+                !cuda_ok(cudaMemcpyAsync(qs::g_dsel, sel2, n_ids * sizeof(int), cudaMemcpyHostToDevice, s),
+                         "Qwen stream remapped selection")) return 0;
+            ret = moe_mv_dispatch((float *)mid->ptr, (const float *)x->ptr, qs::g_dsel, qs::g_ag, qs::g_au,
+                                  sg, su, gate_type, shared ? shared_type : UINT_MAX, qs::g_n, T, NS, K, M, false) &&
+                  moe_mv_dispatch((float *)part->ptr, (const float *)mid->ptr, qs::g_dsel, qs::g_ad, NULL,
+                                  sw, NULL, down_type, shared ? shared_down_type : UINT_MAX, qs::g_n, T, NS, M, K, true);
+            goto done;
+        }
+    }
+    /* Prefill (expert lists) or no room: compact copy of the U experts. */
+    {
+        if (U > qs::g_ccap) {
+            if (qs::g_cg) { (void)cudaFree(qs::g_cg); (void)cudaFree(qs::g_cu); (void)cudaFree(qs::g_cd); }
+            qs::g_cg = qs::g_cu = qs::g_cd = NULL; qs::g_ccap = 0;
+            const uint32_t cap = U < 16u ? 16u : U;
+            uint64_t hg = 0, hu = 0, hd = 0;
+            if (!qs::grow_buf((void **)&qs::g_cg, &hg, gb * cap) || !qs::grow_buf((void **)&qs::g_cu, &hu, gb * cap) ||
+                !qs::grow_buf((void **)&qs::g_cd, &hd, db * cap)) {
+                fprintf(stderr, "ds4: Qwen CUDA streaming: cannot allocate %.2f GiB expert staging\n",
+                        (double)(2 * gb + db) * cap / 1073741824.0);
+                return 0;
+            }
+            qs::g_ccap = cap;
+        }
+        for (uint32_t k = 0; ok && k < U; k++) {
+            const uint64_t e = (uint64_t)uniq[k];
+            const char *src_g = map + table->gate_offset + e * gb;
+            const char *src_u = map + table->up_offset + e * gb;
+            const char *src_d = map + table->down_offset + e * db;
+            /* Copies into the compact buffer are queued before any later
+             * overwrite of the same slot, so eviction inside the call is safe. */
+            const uint32_t v = qs::slot_for(layer_key + (int64_t)e, src_g, src_u, src_d, s, call_start, false, &ok);
+            if (!ok) break;
+            cudaError_t err;
+            if (v != UINT32_MAX) {
+                err = cudaMemcpyAsync(qs::g_cg + k * gb, qs::g_ag + (uint64_t)v * gb, gb, cudaMemcpyDeviceToDevice, s);
+                if (err == cudaSuccess) err = cudaMemcpyAsync(qs::g_cu + k * gb, qs::g_au + (uint64_t)v * gb, gb, cudaMemcpyDeviceToDevice, s);
+                if (err == cudaSuccess) err = cudaMemcpyAsync(qs::g_cd + k * db, qs::g_ad + (uint64_t)v * db, db, cudaMemcpyDeviceToDevice, s);
+            } else {
+                err = qs::load(qs::g_cg + k * gb, qs::g_cu + k * gb, qs::g_cd + k * db, src_g, src_u, src_d, s)
+                      ? cudaSuccess : cudaErrorUnknown;
+            }
+            ok = cuda_ok(err, "Qwen stream expert copy");
+        }
+        if (!ok) return 0;
+        for (uint64_t i = 0; i < n_ids; i++) sel2[i] = remap[ids[i]];
+        if (!qs::grow_buf((void **)&qs::g_dsel, &qs::g_dsel_n, n_ids * sizeof(int)) ||
+            !cuda_ok(cudaMemcpyAsync(qs::g_dsel, sel2, n_ids * sizeof(int), cudaMemcpyHostToDevice, s),
+                     "Qwen stream remapped selection")) return 0;
+        if (mm) {
+            if (!qs::grow_buf((void **)&qs::g_dlists, &qs::g_dlists_n, (uint64_t)U * list_cap * sizeof(int)) ||
+                !qs::grow_buf((void **)&qs::g_dcounts, &qs::g_dcounts_n, (uint64_t)U * sizeof(int))) return 0;
+            expert_lists<<<1, 256, 0, s>>>(qs::g_dlists, qs::g_dcounts, qs::g_dsel, T * NS, U, list_cap);
+            if (!launched()) return 0;
+            ret = matrix_dispatch((float *)mid->ptr, (const float *)x->ptr, qs::g_cg, qs::g_cu,
+                                  qs::g_dlists, qs::g_dcounts, gate_type, U, T, NS, NS, K, M, list_cap, false) &&
+                  matrix_dispatch((float *)part->ptr, (const float *)mid->ptr, qs::g_cd, NULL,
+                                  qs::g_dlists, qs::g_dcounts, down_type, U, T, NS, NS, M, K, list_cap, true);
+        } else {
+            ret = moe_mv_dispatch((float *)mid->ptr, (const float *)x->ptr, qs::g_dsel, qs::g_cg, qs::g_cu,
+                                  sg, su, gate_type, shared ? shared_type : UINT_MAX, U, T, NS, K, M, false) &&
+                  moe_mv_dispatch((float *)part->ptr, (const float *)mid->ptr, qs::g_dsel, qs::g_cd, NULL,
+                                  sw, NULL, down_type, shared ? shared_down_type : UINT_MAX, U, T, NS, M, K, true);
+        }
+    }
+done:
+    if (qs::g_zc == 1 && !qs::g_upd_s.empty() && !qs::zc_flush(qs::g_upd_s, s)) return 0;
+    return ret;
+}
+#endif /* !DS4_ROCM_BUILD */

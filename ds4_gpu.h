@@ -3857,7 +3857,7 @@ int ds4_gpu_qwen4_moe_mm_down_tensor(
  * The call completes the router before reading IDs and preserves command-batch
  * ownership. Cache overflow and off-size layers use explicit owned SSD reads,
  * never mapped routed weights. Returns zero on invalid input or I/O failure. */
-#ifdef __APPLE__
+#if defined(__APPLE__) || !defined(DS4_ROCM_BUILD)
 int ds4_gpu_qwen4_moe_stream_tensor(
         ds4_gpu_tensor *mid, ds4_gpu_tensor *part, const ds4_gpu_tensor *x,
         const ds4_gpu_tensor *selected, const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts,
