@@ -55037,6 +55037,8 @@ enum {
     M5_K_EXPERT_MM,
     M5_K_MOE_UP_SQRELU,
     M5_K_MOE_DOWN_ACCUM,
+    M5_K_MOE_UP_MXFP4_R4,
+    M5_K_MOE_DOWN_MXFP4_R4,
     M5_K_MOE_UP_MXFP4,
     M5_K_MOE_DOWN_MXFP4,
     M5_K_DENSE_GEMV,
@@ -55068,6 +55070,8 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_expert_mm",
     "kernel_m5_moe_experts_up_sqrelu",
     "kernel_m5_moe_experts_down_accum",
+    "kernel_m5_moe_up_sqrelu_mxfp4_r4",
+    "kernel_m5_moe_down_accum_mxfp4_r4",
     "kernel_m5_moe_up_sqrelu_mxfp4",
     "kernel_m5_moe_down_accum_mxfp4",
     "kernel_m5_dense_gemv",
@@ -55447,6 +55451,17 @@ int ds4_gpu_m5_expert_mm_tensor(
                        MTLSizeMake(rows / 32u, ne, tiles), MTLSizeMake(128, 1, 1));
 }
 
+/* Four-row decode kernels where they measured faster. DS4_M5_EXPERT_ROWS4=0
+ * or 1 overrides the choice. */
+static bool m5_expert_rows4(uint32_t rows) {
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("DS4_M5_EXPERT_ROWS4");
+        on = v && *v ? v[0] != '0' : ds4_gpu_device_name_contains("M4");
+    }
+    return on && rows % 4u == 0;
+}
+
 int ds4_gpu_m5_moe_experts_up_sqrelu_tensor(
         ds4_gpu_tensor *h_out, const ds4_gpu_tensor *latent, const ds4_gpu_tensor *top_idx,
         const void *model_map, uint64_t model_size, uint64_t w_up_offset, uint32_t weight_type,
@@ -55470,6 +55485,9 @@ int ds4_gpu_m5_moe_experts_up_sqrelu_tensor(
         return 0;
     }
     if (weight_type == 39u && (latent_dim & 31u) == 0u) {
+        if (m5_expert_rows4(ff_exp))
+            return m5_dispatch(M5_K_MOE_UP_MXFP4_R4, &args, sizeof(args), b, 4,
+                               MTLSizeMake((ff_exp + 15u) / 16u, top_k, n_tokens), MTLSizeMake(32, 4, 1));
         return m5_dispatch(M5_K_MOE_UP_MXFP4, &args, sizeof(args), b, 4,
                            MTLSizeMake((ff_exp + 7u) / 8u, top_k, n_tokens), MTLSizeMake(32, 4, 1));
     }
@@ -55501,6 +55519,9 @@ int ds4_gpu_m5_moe_experts_down_accum_tensor(
     }
     if (weight_type == 39u && (ff_exp & 31u) == 0u) {
         if (!top_k || top_k > 16u) return 0;
+        if (m5_expert_rows4(latent_dim))
+            return m5_dispatch(M5_K_MOE_DOWN_MXFP4_R4, &args, sizeof(args), b, 5,
+                               MTLSizeMake(latent_dim / 4u, n_tokens, 1), MTLSizeMake(32, top_k, 1));
         return m5_dispatch(M5_K_MOE_DOWN_MXFP4, &args, sizeof(args), b, 5,
                            MTLSizeMake((latent_dim + 1u) / 2u, n_tokens, 1), MTLSizeMake(32, top_k, 1));
     }
@@ -55532,6 +55553,9 @@ int ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(
         return 0;
     }
     if (weight_type == 39u && (latent_dim & 31u) == 0u) {
+        if (m5_expert_rows4(ff_exp))
+            return m5_dispatch(M5_K_MOE_UP_MXFP4_R4, &args, sizeof(args), b, 4,
+                               MTLSizeMake((ff_exp + 15u) / 16u, top_k, n_tokens), MTLSizeMake(32, 4, 1));
         return m5_dispatch(M5_K_MOE_UP_MXFP4, &args, sizeof(args), b, 4,
                            MTLSizeMake((ff_exp + 7u) / 8u, top_k, n_tokens), MTLSizeMake(32, 4, 1));
     }
@@ -55564,6 +55588,9 @@ int ds4_gpu_m5_moe_experts_down_accum_buf_tensor(
     }
     if (weight_type == 39u && (ff_exp & 31u) == 0u) {
         if (!top_k || top_k > 16u) return 0;
+        if (m5_expert_rows4(latent_dim))
+            return m5_dispatch(M5_K_MOE_DOWN_MXFP4_R4, &args, sizeof(args), b, 5,
+                               MTLSizeMake(latent_dim / 4u, n_tokens, 1), MTLSizeMake(32, top_k, 1));
         return m5_dispatch(M5_K_MOE_DOWN_MXFP4, &args, sizeof(args), b, 5,
                            MTLSizeMake((latent_dim + 1u) / 2u, n_tokens, 1), MTLSizeMake(32, top_k, 1));
     }

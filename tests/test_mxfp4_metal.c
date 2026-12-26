@@ -59,6 +59,97 @@ static float dot_mxfp4(const block_mxfp4 *row, const float *x) {
     return sum;
 }
 
+/* Mistral 5 decode experts: each row's dot against a double-precision
+ * reference, for one and two tokens, with a skipped route (-1). The row
+ * widths leave a partial last stride in the up projection (96 = 3 blocks). */
+static double m5_row_dot(const uint8_t *row, const float *x, uint32_t n) {
+    double sum = 0.0;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint8_t *b = row + i / 32u * 17u;
+        const uint8_t q = b[1u + i % 16u];
+        sum += (double)e8m0_to_f32(b[0]) * mxfp4_values[i % 32u < 16u ? q & 15u : q >> 4u] * x[i];
+    }
+    return sum;
+}
+
+static int test_m5_decode_experts(void) {
+    enum { SLOTS = 5, K = 3, T = 2, LD = 96, FE = 288 };
+    const uint64_t up_row = LD / 32 * 17, dn_row = FE / 32 * 17;
+    const uint64_t up_bytes = SLOTS * FE * up_row, dn_bytes = SLOTS * LD * dn_row;
+    const int32_t slots[T * K] = { 4, -1, 2, 0, 3, 1 };
+    const float weights[T * K] = { 0.5f, 9.0f, 0.3f, 0.2f, 0.7f, 0.1f };
+    const float clamp = 16.0f;
+    const float UNTOUCHED = -12345.0f; /* not NAN: the build uses fast math */
+    float latent[T * LD], h[T * K * FE], out[T * LD];
+    double h_ref[T * K * FE] = {0}, out_ref[T * LD] = {0};
+    uint8_t *up = malloc(up_bytes), *dn = malloc(dn_bytes);
+    int ok = up && dn;
+    uint32_t seed = 1;
+    for (int m = 0; ok && m < 2; m++) {
+        uint8_t *w = m ? dn : up;
+        for (uint64_t i = 0; i < (m ? dn_bytes : up_bytes); i++) {
+            seed = seed * 1664525u + 1013904223u;
+            w[i] = i % 17u ? (uint8_t)(seed >> 24) : (uint8_t)(121u + (seed >> 24) % 5u);
+        }
+    }
+    for (uint32_t i = 0; i < T * LD; i++) latent[i] = (float)((int)(i * 37u % 101u) - 50) / 80.0f;
+
+    ds4_gpu_tensor *gu = ds4_gpu_tensor_alloc(up_bytes), *gd = ds4_gpu_tensor_alloc(dn_bytes);
+    ds4_gpu_tensor *gl = ds4_gpu_tensor_alloc(sizeof(latent)), *gh = ds4_gpu_tensor_alloc(sizeof(h));
+    ds4_gpu_tensor *gs = ds4_gpu_tensor_alloc(sizeof(slots)), *gw = ds4_gpu_tensor_alloc(sizeof(weights));
+    ds4_gpu_tensor *go = ds4_gpu_tensor_alloc(sizeof(out));
+    ok = ok && gu && gd && gl && gh && gs && gw && go &&
+         ds4_gpu_tensor_write(gu, 0, up, up_bytes) && ds4_gpu_tensor_write(gd, 0, dn, dn_bytes) &&
+         ds4_gpu_tensor_write(gl, 0, latent, sizeof(latent)) &&
+         ds4_gpu_tensor_write(gs, 0, slots, sizeof(slots)) &&
+         ds4_gpu_tensor_write(gw, 0, weights, sizeof(weights));
+    for (uint32_t tokens = 1; ok && tokens <= T; tokens++) {
+        /* A skipped route must neither be written nor added. */
+        for (uint32_t i = 0; i < T * K * FE; i++) h[i] = UNTOUCHED;
+        for (uint32_t i = 0; i < T * LD; i++) out[i] = UNTOUCHED;
+        ok = ds4_gpu_tensor_write(gh, 0, h, sizeof(h)) && ds4_gpu_tensor_write(go, 0, out, sizeof(out)) &&
+             ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(gh, gl, gs, gu, MXFP4_TYPE,
+                     tokens, SLOTS, K, 1, LD, FE, clamp) &&
+             ds4_gpu_m5_moe_experts_down_accum_buf_tensor(go, gh, gs, gw, gd, MXFP4_TYPE,
+                     tokens, SLOTS, K, 1, FE, LD) &&
+             ds4_gpu_tensor_read(gh, 0, h, sizeof(h)) && ds4_gpu_tensor_read(go, 0, out, sizeof(out));
+        double worst_h = 0.0, worst_out = 0.0;
+        for (uint32_t t = 0; ok && t < T; t++) {
+            for (uint32_t d = 0; d < LD; d++) out_ref[t * LD + d] = 0.0;
+            for (uint32_t k = 0; k < K; k++) {
+                const uint32_t p = t * K + k;
+                const int32_t e = slots[p];
+                for (uint32_t r = 0; r < FE; r++) {
+                    if (t >= tokens || e < 0) { ok = ok && h[p * FE + r] == UNTOUCHED; continue; }
+                    double v = m5_row_dot(up + (e * FE + r) * up_row, latent + t * LD, LD);
+                    v = clamp * tanh(v / clamp);
+                    h_ref[p * FE + r] = v > 0.0 ? v * v : 0.0;
+                    const double err = fabs(h[p * FE + r] - h_ref[p * FE + r]) / (1.0 + h_ref[p * FE + r]);
+                    ok = ok && isfinite(h[p * FE + r]);
+                    if (err > worst_h) worst_h = err;
+                }
+                /* Use the GPU activations, to judge the two kernels apart. */
+                for (uint32_t d = 0; t < tokens && e >= 0 && d < LD; d++)
+                    out_ref[t * LD + d] += weights[p] *
+                        m5_row_dot(dn + (e * LD + d) * dn_row, h + p * FE, FE);
+            }
+            for (uint32_t d = 0; d < LD; d++) {
+                if (t >= tokens) { ok = ok && out[t * LD + d] == UNTOUCHED; continue; }
+                const double err = fabs(out[t * LD + d] - out_ref[t * LD + d]) / (1.0 + fabs(out_ref[t * LD + d]));
+                ok = ok && isfinite(out[t * LD + d]);
+                if (err > worst_out) worst_out = err;
+            }
+        }
+        fprintf(stderr, "MXFP4 Metal m5 decode experts tokens=%u up=%g down=%g\n", tokens, worst_h, worst_out);
+        ok = ok && worst_h < 2e-5 && worst_out < 2e-5;
+    }
+    ds4_gpu_tensor_free(gu); ds4_gpu_tensor_free(gd); ds4_gpu_tensor_free(gl); ds4_gpu_tensor_free(gh);
+    ds4_gpu_tensor_free(gs); ds4_gpu_tensor_free(gw); ds4_gpu_tensor_free(go);
+    free(up); free(dn);
+    if (!ok) fprintf(stderr, "MXFP4 Metal m5 decode experts FAILED\n");
+    return ok;
+}
+
 static void fill_matrix(block_mxfp4 *matrix, uint32_t salt) {
     const uint32_t blocks_per_row = DIM / QK_MXFP4;
     for (uint32_t expert = 0; expert < N_TOTAL_EXPERT; expert++) {
@@ -774,6 +865,7 @@ int main(void) {
     ds4_gpu_tensor_free(weights_tensor);
     ds4_gpu_tensor_free(selected_tensor);
     ds4_gpu_tensor_free(x_tensor);
+    if (!test_m5_decode_experts()) ok = 0;
     ds4_gpu_cleanup();
     free(out_fast);
     free(experts_fast);
