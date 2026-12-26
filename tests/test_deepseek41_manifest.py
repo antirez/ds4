@@ -66,6 +66,18 @@ def check(hf_dir, headers, checker, fixture=None):
         print((result.stdout or result.stderr).strip())
 
     run(plan, records, True)
+    # The trellis encodings leave every tensor offset unchanged. A stray
+    # Q2_K type would make the GPU read code bits as an ordinary Q2_K block.
+    sys.path.insert(0, str(ROOT / "gguf-tools" / "ds41-fit"))
+    from pack import TQ2, TQ2_5
+    trellis = copy.deepcopy(plan)
+    for t in trellis:
+        if t.is_expert:
+            t.qtype = TQ2_5 if t.expert_part == "down" else TQ2
+    run(trellis, records, True)
+    down = next(i for i,t in enumerate(plan) if t.expert_part == "down")
+    trellis[down] = plan[down]
+    run(trellis, records, False)
     # Equal element count but transposed Engram projection must not be accepted.
     bad = copy.deepcopy(plan)
     item = next(t for t in bad if t.name == "blk.1.engram_kv.weight")

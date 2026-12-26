@@ -1527,7 +1527,7 @@ the long sparse-boundary tests; neither substitutes for the other.
 - Run `deepseek41_vision.py` with `--validate FILE --verify-payload` against
   that snapshot. Check the matching and mismatched pairs on Metal as described
   below. Publish one dated encoder per checkpoint alongside the language files.
-  Q2 and MXFP4 from the same checkpoint share it.
+  TQ2, Q2 and MXFP4 from the same checkpoint share it.
 - Update `ds41f-vision` with the default language downloads. Keep older encoders
   available for every release we still serve, including Q4. Update filenames,
   sizes and SHA-256 values in `download_model.sh` and `tests/test_model_download.py`,
@@ -1547,9 +1547,10 @@ the long sparse-boundary tests; neither substitutes for the other.
   the V4.1 manifest tests and the official RoPE/quantization primitive checks.
   Run `make test-download-model` to check verified downloads, damaged files,
   partial transfers and the default model link. Check the published artifacts
-  using `ds41f-q2`, `ds41f-q4` and `ds41f-mxfp4` on a runtime host. Q4 comes
-  in two transport parts: check interrupted assembly, insufficient disk space,
-  corrupt parts and the final complete-file checksum before opening the model.
+  using `ds41f-tq2`, `ds41f-q2` and `ds41f-mxfp4` on a runtime host.
+  For TQ2 verify the unchanged layout against Q2 before applying fitted scales.
+  Compare the final GGUF with the scale fit evaluated in memory. For MXFP4
+  test interrupted assembly and the final checksum before opening the model.
 - On Metal, check each [V4.1 encoder](docs/MODELS.md#deepseek-v41-flash)
   with `./ds4 --inspect -m MODEL --vision ENCODER`. Require a matching pair
   to load and a different release to fail. With SSD streaming, ask the model

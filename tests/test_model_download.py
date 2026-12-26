@@ -11,11 +11,10 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 Q2 = "DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf"
-Q4 = "DeepSeek-V4.1-Flash-Q4.gguf"
+TQ2 = "DeepSeek-V4.1-Flash-1214-TQ2-TQ2_5-layer.gguf"
 MX_BASE = "DeepSeek-V4.1-Flash-1214-MXFP4-experts"
 MX = MX_BASE + ".gguf"
 MX_SHARDS = [f"{MX_BASE}-{i:05d}-of-00009.gguf" for i in range(1, 10)]
-PART1, PART2 = Q4 + ".part1", Q4 + ".part2"
 VISION = "DeepSeek-V4.1-Flash-1214-Vision.gguf"
 VISION_1017 = "DeepSeek-V4.1-Flash-1017-Vision.gguf"
 VISION_ORIGINAL = "DeepSeek-V4.1-Flash-Vision.gguf"
@@ -24,13 +23,9 @@ VISION_TARGETS = {
     "ds41f-vision-1017": VISION_1017,
     "ds41f-vision-original": VISION_ORIGINAL,
 }
-QWEN_Q2 = "Qwen3.8-Flash-Next-Q2.gguf"
-QWEN_Q4 = "Qwen3.8-Flash-Next-Q4.gguf"
 QWEN4_35B_Q4 = "Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf"
 QWEN4_35B_BF16 = "Qwen4-35B-A3B-BF16.gguf"
 QWEN_TARGETS = {
-    "qwen38-q2": QWEN_Q2,
-    "qwen38-q4k": QWEN_Q4,
     "qwen4-35b-q4k": QWEN4_35B_Q4,
     "qwen4-35b-bf16": QWEN4_35B_BF16,
 }
@@ -38,18 +33,22 @@ MISTRAL5_TARGETS = {
     "mistral5-nano-best": "NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf",
     "mistral5-nano-balanced": "NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-Q2_K.gguf",
     "mistral5-nano-compact": "NemoChonk-Nano-95B-A7B-Preview-Q8_0-Q2_K.gguf",
+    "mistral5-nano-tq2": "NemoChonk-Nano-95B-A7B-Preview-Q8_0-TQ2-TQ2_5-block.gguf",
     "mistral5-nano-smallest": "NemoChonk-Nano-95B-A7B-Preview-Q8_0-IQ2_XXS-Q2_K.gguf",
     "mistral5-flash-best": "NemoChonk-Flash-422B-A24B-Preview-Q8_0-MXFP4.gguf",
     "mistral5-flash-balanced": "NemoChonk-Flash-422B-A24B-Preview-Q8_0-Q2_K.gguf",
+    "mistral5-flash-tq2": "NemoChonk-Flash-422B-A24B-Preview-Q8_0-TQ2-TQ2_5-layer.gguf",
     "mistral5-flash-smallest": "NemoChonk-Flash-422B-A24B-Preview-Q8_0-IQ2_XXS-Q2_K.gguf",
 }
 ARTIFACTS = {
     MISTRAL5_TARGETS["mistral5-nano-best"]: (58510837120, "e48b54426894d4eb86e13927a19609d6bfef94aacf197681c86a90a049e66d6b"),
     MISTRAL5_TARGETS["mistral5-nano-balanced"]: (49023321472, "e935991be58f1984d767266063a83bf953249ddfc07d1a5d473ca23afb7dd42a"),
     MISTRAL5_TARGETS["mistral5-nano-compact"]: (39535805824, "24db6b0a66070b27be69cdd73a6a8604e86de53a7bc2af3f26129d45223ba2b2"),
+    MISTRAL5_TARGETS["mistral5-nano-tq2"]: (36251665792, "f7a93bd187730be9dc06eb809030b7d6fa70901f02431083f95b95ebf1770101"),
     MISTRAL5_TARGETS["mistral5-nano-smallest"]: (36251665792, "9c5a7cecf1d1e9fa289a086d7d9408991cb4bfe457b981a2d6983582dfe2d6cb"),
     MISTRAL5_TARGETS["mistral5-flash-best"]: (243008308608, "2014790432c82d61df1ee5089be0dfc91ac8685097d6c4e8cdfa54726241b519"),
     MISTRAL5_TARGETS["mistral5-flash-balanced"]: (158274979200, "83381daff64de58265787abe2f41cb5ce6aac0e5bd5daba342931fcb008ea470"),
+    MISTRAL5_TARGETS["mistral5-flash-tq2"]: (143609595264, "95aef41ac83616e5e6bc51611539b3a4a114448b9f9ac4dbfef3e16db35a45c2"),
     MISTRAL5_TARGETS["mistral5-flash-smallest"]: (143609595264, "82751e3a9b1fb5b5f7520e633ebb6ec414adb2e40539d7017aecdfc0e2b7e5f6"),
     MX: (501609136128, "07a977bdf3306897096716567312682c7fa89a4592b65e292c78a4dce2b08a0e"),
     MX_SHARDS[0]: (49353784352, "1eefdc99f71994d1b45ac300e8e882aa026fb01bf74d0964ff4e5c0248d258e1"),
@@ -61,14 +60,10 @@ ARTIFACTS = {
     MX_SHARDS[6]: (2406482112, "3b31c3b5537efcb02e5f54d3bd509a8adef25f2fad9e17ae6d4c57a7aca4cc06"),
     MX_SHARDS[7]: (101377628544, "e239ba18b632586f592f41509d9e0ae2714481d08b54a9192fb64857dc72f622"),
     MX_SHARDS[8]: (101380404256, "80f47e952b96c8e62f8c7baeac35f292fc1c506a4775d259c82ec2e6b43c03c5"),
-    QWEN_Q2: (147207127040, "b1b93fa69aca5f187b0fb813aca8f3ec1beb5cf8cf0bd38cf041b93e0b6ccac9"),
-    QWEN_Q4: (177280286720, "680944460a8cbe93ba8b6d7b6107213ffb7e22320bd913000e563ca0a0f25a8a"),
     QWEN4_35B_Q4: (66253568128, "9f4ec1d7a5d00d838ff14ba914076367dd5fa9e58bcb502d0b958de1673ba956"),
     QWEN4_35B_BF16: (113716312192, "deff0ff86733e9eb9e30b289eb2a499733318d1aed88dd5a696f495584d7ded6"),
+    TQ2: (365713686528, "a8ce7e7d6ab056009e96484cee428f2c68c8d871e47a31b7bbba447aff1947b4"),
     Q2: (365713686528, "72090daaef7e4337a7a2800cb9cc5a4293feadac97215a7bae8746ee4bc474c9"),
-    Q4: (518596067328, "a5e2e2c3ada4b2e98d9f9e4b50f6d9c2a12c2c96f5da165c07e13aff9264984e"),
-    PART1: (480000000000, "6442b1f9224079662c02003c0ef9ef6be6e2aff509510f681dab9e6cc41df246"),
-    PART2: (38596067328, "7c3e10646c918eeaffbc39305a75ec96117450262c61454ff194cef00d7617f0"),
     VISION: (970555552, "3e31d657b6c4a45ecabc46a836abaaa32b8ef0700e6d467f3f5de04ffe968ee8"),
     VISION_1017: (970555552, "861f1097e8686111fa23dc4a6bf139fd0c4cc114db2f1b4090a267f7683c0dbf"),
     VISION_ORIGINAL: (970555552, "cc283f032b3e8b8d78aeb5fccaa14e97b859b0c53aae3cd6bffa690ddf0e9e15"),
@@ -129,8 +124,6 @@ def payload(name):
         return name.encode() + ENCODER
     if name in MX_PAYLOADS:
         return MX_PAYLOADS[name]
-    if name == Q4:
-        return payload(PART1) + payload(PART2)
     return (name + "\n").encode()
 
 
@@ -147,7 +140,7 @@ class DownloadTests(unittest.TestCase):
         text = (ROOT / "download_model.sh").read_text()
         for name, (size, sha) in ARTIFACTS.items():
             data = payload(name)
-            # The three vision files have the same size but different contents.
+            # Each pair of two-bit files has the same size but different contents.
             identity = f"expected_bytes={size}\n            expected_sha={sha}"
             fixture = f"expected_bytes={len(data)}\n            expected_sha={hashlib.sha256(data).hexdigest()}"
             self.assertIn(identity, text)
@@ -174,8 +167,6 @@ elif args[2].startswith('NemoChonk-Nano-'):
     assert args[1] == 'antirez/mistral-5-nano-gguf'
 elif args[2].startswith('NemoChonk-Flash-'):
     assert args[1] == 'antirez/mistral-5-flash-gguf'
-elif args[2].startswith('Qwen3.8-'):
-    assert args[1] == 'antirez/qwen3.8-flash-next-gguf'
 else:
     assert args[1] == 'antirez/deepseek-v4.1-flash-gguf'
 if os.environ.get('FAIL_DOWNLOAD') or os.environ.get('FAIL_FILE') == args[2]:
@@ -191,6 +182,11 @@ payloads = PAYLOADS
 import os
 import sys
 args = sys.argv[1:]
+if args[-1].startswith('https://huggingface.co/antirez/deepseek-v4-gguf/resolve/main/'):
+    assert args[args.index('-C') + 1] == '-'
+    with open(args[args.index('-o') + 1], 'w') as f:
+        f.write(args[-1])
+    sys.exit(0)
 base = 'https://huggingface.co/antirez/qwen4-35b-a3b-gguf/resolve/main/'
 assert args[-1].startswith(base)
 length = len(args[-1][len(base):])
@@ -216,25 +212,21 @@ sys.stdout.buffer.write(b'x' * len(encoder) if os.environ.get('BAD_RANGE') else 
         return result.stdout + result.stderr
 
     def test_quants_vision_and_existing(self):
-        self.assertIn("Verifying SHA-256", self.run_download("ds41f-q2"))
         link = self.root / "ds4flash.gguf"
-        self.assertEqual(link.resolve(), self.out / Q2)
-        self.assertIn("Already downloaded", self.run_download("ds41f-q2"))
-        self.assertIn("Verifying SHA-256", self.run_download("ds41f-q4"))
-        self.assertEqual(link.resolve(), self.out / Q4)
-        self.assertEqual((self.out / Q4).read_bytes(), payload(Q4))
-        for name in (PART1, PART2, Q4 + ".assembling"):
-            self.assertFalse((self.out / name).exists())
-        self.assertIn("Already downloaded", self.run_download("ds41f-q4"))
+        for target, name in (("ds41f-q2", Q2), ("ds41f-tq2", TQ2)):
+            self.assertIn("Verifying SHA-256", self.run_download(target))
+            self.assertEqual(link.resolve(), self.out / name)
+            self.assertEqual(link.read_bytes(), payload(name))
+            self.assertIn("Already downloaded", self.run_download(target))
         for target, name in VISION_TARGETS.items():
-            with self.subTest(target=target):
-                self.assertIn("Verifying SHA-256", self.run_download(target))
-                self.assertEqual((self.out / name).read_bytes(), payload(name))
-                self.assertEqual(link.resolve(), self.out / Q4)
+            self.assertIn("Verifying SHA-256", self.run_download(target))
+            self.assertEqual((self.out / name).read_bytes(), payload(name))
+            self.assertEqual(link.resolve(), self.out / TQ2)
+        self.assertEqual((self.out / Q2).read_bytes(), payload(Q2))
 
     def test_truncated_and_corrupt_artifacts(self):
         self.out.mkdir()
-        for target, name in (("ds41f-q2", Q2), ("ds41f-q4", Q4), ("ds41f-mxfp4", MX),
+        for target, name in (("ds41f-q2", Q2), ("ds41f-tq2", TQ2), ("ds41f-mxfp4", MX),
                              *VISION_TARGETS.items(), *QWEN_TARGETS.items(), *MISTRAL5_TARGETS.items()):
             with self.subTest(target=target):
                 path = self.out / name
@@ -277,8 +269,6 @@ sys.stdout.buffer.write(b'x' * len(encoder) if os.environ.get('BAD_RANGE') else 
             self.assertEqual((self.root / "ds4flash.gguf").resolve(), self.out / name)
             self.assertEqual((self.out / name).read_bytes(), payload(name))
         self.assertEqual({p.name for p in self.out.iterdir()}, set(QWEN_TARGETS.values()))
-        self.assertIn("Already downloaded", self.run_download("qwen38-iq2"))
-        self.assertEqual((self.root / "ds4flash.gguf").resolve(), self.out / QWEN_Q2)
         self.assertNotIn("--ple", help_text)
 
     def test_qwen4_upgrade_only_fetches_encoder(self):
@@ -329,9 +319,18 @@ sys.stdout.buffer.write(b'x' * len(encoder) if os.environ.get('BAD_RANGE') else 
     def test_failure_does_not_replace_link(self):
         self.run_download("ds41f-q2")
         self.env["FAIL_DOWNLOAD"] = "1"
-        self.run_download("ds41f-q4", ok=False)
+        self.run_download("ds41f-tq2", ok=False)
         self.run_download("ds41f-vision", ok=False)
         self.assertEqual((self.root / "ds4flash.gguf").resolve(), self.out / Q2)
+
+    def test_flash_curl_downloads(self):
+        link = self.root / "ds4flash.gguf"
+        for target in ("ds4f-q2", "ds4f-q2-q4", "ds4f-q4"):
+            self.assertIn("Downloading", self.run_download(target))
+            self.assertTrue(link.read_text().endswith("/" + link.resolve().name))
+        previous = link.resolve()
+        self.assertIn("DSpark support downloaded", self.run_download("ds4f-dspark"))
+        self.assertEqual(link.resolve(), previous)
 
     def test_partial_requires_explicit_cleanup(self):
         self.out.mkdir()
@@ -339,66 +338,32 @@ sys.stdout.buffer.write(b'x' * len(encoder) if os.environ.get('BAD_RANGE') else 
         self.assertIn("cannot resume", self.run_download("ds41f-q2", ok=False))
         self.assertFalse((self.root / "ds4flash.gguf").exists())
 
-    def test_q4_resumes_interrupted_assembly(self):
-        self.run_download("ds41f-q2")
-        self.env["FAIL_DOWNLOAD"] = "1"
-        pending = self.out / (Q4 + ".assembling")
-        for tail in (b"", payload(PART2)[:7], payload(PART2)):
-            with self.subTest(tail=len(tail)):
-                pending.write_bytes(payload(PART1) + tail)
-                (self.out / PART2).write_bytes(payload(PART2))
-                self.run_download("ds41f-q4")
-                self.assertEqual((self.out / Q4).read_bytes(), payload(Q4))
-                self.assertFalse(pending.exists())
-                self.assertFalse((self.out / PART2).exists())
-                (self.out / Q4).unlink()
-
-    def test_q4_rejects_corrupt_parts_and_assembly(self):
-        self.run_download("ds41f-q2")
-        link = self.root / "ds4flash.gguf"
-        for name in (PART1, PART2):
-            with self.subTest(part=name):
-                for other in (PART1, PART2):
-                    (self.out / other).write_bytes(payload(other))
-                (self.out / name).write_bytes(b"x" * len(payload(name)))
-                self.assertIn("Checksum mismatch", self.run_download("ds41f-q4", ok=False))
-                self.assertEqual(link.resolve(), self.out / Q2)
-                self.assertFalse((self.out / Q4).exists())
-        (self.out / PART1).unlink()
-        (self.out / PART2).write_bytes(payload(PART2))
-        pending = self.out / (Q4 + ".assembling")
-        pending.write_bytes(b"x" * len(payload(PART1)))
-        self.env["FAIL_DOWNLOAD"] = "1"
-        self.assertIn("Checksum mismatch", self.run_download("ds41f-q4", ok=False))
-        self.assertEqual(link.resolve(), self.out / Q2)
-        self.assertFalse((self.out / Q4).exists())
-        self.assertTrue(pending.exists())
-
-    def test_q4_no_space_preserves_resumable_parts(self):
-        self.run_download("ds41f-q2")
-        for name in (PART1, PART2):
-            (self.out / name).write_bytes(payload(name))
-        (self.bin / "sitecustomize.py").write_text(
-            "import shutil\nfrom collections import namedtuple\n"
-            "shutil.disk_usage = lambda _: namedtuple('usage', 'total used free')(1, 1, 0)\n")
-        self.env["PYTHONPATH"] = str(self.bin)
-        self.assertIn("Not enough disk space", self.run_download("ds41f-q4", ok=False))
-        self.assertEqual((self.out / (Q4 + ".assembling")).read_bytes(), payload(PART1))
-        self.assertEqual((self.out / PART2).read_bytes(), payload(PART2))
-        self.assertEqual((self.root / "ds4flash.gguf").resolve(), self.out / Q2)
-        del self.env["PYTHONPATH"]
-        self.env["FAIL_DOWNLOAD"] = "1"
-        self.run_download("ds41f-q4")
-        self.assertEqual((self.out / Q4).read_bytes(), payload(Q4))
+    def test_missing_hf_explains_what_to_do(self):
+        # A first-time install, even on a developer machine that already has hf.
+        for command in ("sh", "dirname", "mkdir"):
+            (self.bin / command).symlink_to(shutil.which(command))
+        (self.bin / "hf").unlink()
+        self.env["PATH"] = str(self.bin)
+        msg = self.run_download("ds41f-tq2", ok=False)
+        self.assertIn("ds41f-tq2 requires hf", msg)
+        self.assertIn("python3 -m pip install -U huggingface_hub hf_xet", msg)
+        self.assertFalse((self.root / "ds4flash.gguf").is_symlink())
 
     def test_help_and_invalid_target(self):
         help_text = self.run_download("--help")
         self.assertIn("ds41f-q2", help_text)
-        self.assertIn("ds41f-q4", help_text)
+        self.assertIn("ds41f-tq2", help_text)
         self.assertIn("ds41f-mxfp4", help_text)
         for target in VISION_TARGETS:
             self.assertIn(target, help_text)
-        self.assertIn("Unknown model", self.run_download("nonexistent", ok=False))
+        for target in ("nonexistent", "pro-q2-imatrix", "pro-q4-split",
+                       "pro-q4-layers00-30", "pro-q4-layers31-output", "ds41f-q4",
+                       "glm-unsloth-q4", "glm-antirez-iq2xxs", "glm-antirez-q2",
+                       "glm-antirez-q4", "qwen38-q4k", "qwen38-iq2", "qwen38-q2",
+                       "qwen38-vision"):
+            with self.subTest(target=target):
+                self.assertNotIn(target, help_text)
+                self.assertIn("Unknown model", self.run_download(target, ok=False))
         self.assertFalse(self.out.exists())
 
     def test_mxfp4_merges_and_verifies_all_shards(self):

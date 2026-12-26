@@ -106,11 +106,10 @@ how this adapts to the text and how to measure the difference.
 
 ## Qwen3.8: built-in MTP
 
-Both Qwen3.8 downloads include MTP and native BF16 n-grams in the main GGUF.
+Existing Qwen3.8 Q2 and Q4 files include MTP and native BF16 n-grams in the main GGUF.
 
 ```sh
-./download_model.sh qwen38-q4k
-./ds4 --mtp
+./ds4 -m gguf/Qwen3.8-Flash-Next-Q4.gguf --mtp
 ```
 
 Ordinary decode uses the same file with `--mtp` omitted. For non-zero

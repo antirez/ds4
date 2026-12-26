@@ -1691,6 +1691,18 @@ static int ds4_gpu_scratch_needs_cpu_access(const char *label) {
 /* Set by the engine for DeepSeek V4.1 before the model is mapped: its model views and weights built at load are
  * read-only to the GPU, so they skip hazard tracking, as DS4_METAL_MODEL_UNTRACKED=1 does for any model. */
 static int g_model_untracked_default;
+/* Compile the mixed block decoder only for a trellis model. All original
+ * kernels retain their previous specialization and pipeline cache keys. */
+static bool g_trellis;
+int ds4_gpu_set_trellis(bool enabled) {
+    if (g_initialized && g_trellis != enabled) {
+        fprintf(stderr, "ds4: changing the Metal weight format requires a fresh library\n");
+        return 0;
+    }
+    g_trellis = enabled;
+    return 1;
+}
+
 void ds4_gpu_set_model_untracked_default(int on) { g_model_untracked_default = on != 0; }
 
 static MTLResourceOptions ds4_gpu_model_resource_options(void) {
@@ -4894,6 +4906,7 @@ static NSString *ds4_gpu_full_source(void) {
         @[@"DS4_METAL_GLM53_VISION_SOURCE", @"metal/glm53_vision.metal"],
         @[@"DS4_METAL_DEEPSEEK4_VISION_SOURCE", @"metal/deepseek4_vision.metal"],
         @[@"DS4_METAL_GLM53_KDA_SOURCE",  @"metal/glm53_kda.metal"],
+        @[@"DS4_METAL_TRELLIS_SOURCE",   @"metal/trellis.h"],
         @[@"DS4_METAL_MOE_SOURCE",        @"metal/moe.metal"],
         @[@"DS4_METAL_DSV4_HC_SOURCE",    @"metal/dsv4_hc.metal"],
         @[@"DS4_METAL_UNARY_SOURCE",      @"metal/unary.metal"],
@@ -4923,6 +4936,7 @@ static NSString *ds4_gpu_full_source(void) {
     NSString *dir = [[[NSBundle mainBundle] executablePath] stringByDeletingLastPathComponent];
     NSMutableString *source = [NSMutableString stringWithString:base];
     for (NSArray<NSString *> *spec in required_sources) {
+        if (!g_trellis && [spec[1] isEqualToString:@"metal/trellis.h"]) continue;
         const char *override_path = getenv([spec[0] UTF8String]);
         NSMutableArray<NSString *> *paths = [NSMutableArray array];
         if (override_path && override_path[0]) {
@@ -12320,6 +12334,7 @@ void ds4_gpu_cleanup(void) {
         g_queue = nil;
         g_device = nil;
         g_initialized = 0;
+        g_trellis = false;
     }
 }
 
@@ -13982,6 +13997,10 @@ fail:
     return NULL;
 }
 
+#ifdef DS4_QUANT_LAB
+#include "gguf-tools/ds41-fit/trellis.inc"
+#endif
+
 int ds4_gpu_stream_layers_advance(ds4_gpu_stream_layers *s,
                                   uint32_t layer, const ds4_gpu_stream_expert_table *next) {
     const double t0 = s->profile ? ds4_gpu_now_ms() : 0;
@@ -13999,6 +14018,9 @@ int ds4_gpu_stream_layers_advance(ds4_gpu_stream_layers *s,
         fprintf(stderr, "ds4: Metal failed to load SSD layer %u\n", layer);
         return 0;
     }
+#ifdef DS4_QUANT_LAB
+    lab_encode_layer(s, layer);
+#endif
     for (unsigned j = 0; j < 3; j++) {
         g_model_views[s->base + j] = (ds4_gpu_model_view){
             .buffer = ds4_gpu_tensor_buffer(s->slot[layer % 2][j]),
@@ -33387,8 +33409,8 @@ static uint32_t ds4_gpu_routed_mv_nr0(uint32_t type) {
     case DS4_METAL_TENSOR_Q8_K:    return 2;
     case DS4_METAL_TENSOR_Q4_K:    return 2;
     case DS4_METAL_TENSOR_MXFP4:   return 2;
-    case DS4_METAL_TENSOR_Q2_K:
-    case DS4_METAL_TENSOR_IQ2_XXS: return 4;
+    case DS4_METAL_TENSOR_Q2_K:    return 4;
+    case DS4_METAL_TENSOR_IQ2_XXS: return g_trellis ? 1 : 4;
     default:                       return 0;
     }
 }
@@ -42734,6 +42756,12 @@ int ds4_gpu_routed_moe_one_tensor(
         const ds4_gpu_tensor *add_in,
         uint32_t                layer_index,
         bool                    force_resident) {
+    /* Same row strides, staging and expert addresses. */
+    if (gate_type == 128 && down_type == 129) {
+        if (!g_trellis) return 0;
+        gate_type = DS4_METAL_TENSOR_IQ2_XXS;
+        down_type = DS4_METAL_TENSOR_Q2_K;
+    }
     BOOL parallel_ffn_scope
         __attribute__((cleanup(ds4_gpu_parallel_ffn_scope_cleanup))) =
             g_parallel_q8_pending;
@@ -45432,6 +45460,12 @@ int ds4_gpu_routed_moe_batch_tensor(
         uint32_t                n_tokens,
         bool                   *mid_is_f16,
         bool                    force_resident) {
+    /* Same row strides, staging and expert addresses. */
+    if (gate_type == 128 && down_type == 129) {
+        if (!g_trellis) return 0;
+        gate_type = DS4_METAL_TENSOR_IQ2_XXS;
+        down_type = DS4_METAL_TENSOR_Q2_K;
+    }
     if (!g_initialized && !ds4_gpu_init()) return 0;
     /* TP sharding (see ds4_gpu_routed_moe_one_tensor): bind from the owned
      * expert range and rebase ids in the kernels. */
@@ -52087,6 +52121,8 @@ static int qwen4_hc_kernel(uint32_t weight_type, int k16, int k32, int kq8, int 
 
 static uint32_t qwen4_expert_row_bytes(uint32_t weight_type, uint32_t in_dim) {
     if (in_dim == 0 || (in_dim % 32u) != 0) return 0;
+    if (g_trellis && weight_type == 128u) weight_type = 16u;
+    if (g_trellis && weight_type == 129u) weight_type = 10u;
     switch (weight_type) {
     case 8u:  return (in_dim / 32u) * 34u;   /* q8_0 */
     case 12u: return (in_dim % 256u) ? 0u : (in_dim / 256u) * 144u;   /* q4_K */

@@ -4,15 +4,15 @@
 
 DwarfStar is not a general GGUF runner. Use the download targets below: other
 GGUFs may have unsupported tensor layouts, metadata, or quantization mixes.
-Run `./download_model.sh --help` for filenames and all available targets.
+Run `./download_model.sh --help` for all available targets.
 
-Main-model downloads update `ds4flash.gguf`. Encoders, draft models, packaged
-FP8 weights, and split PRO pieces do not. Pass `-m FILE` to avoid depending on
-which model was downloaded last.
+Downloading a language model updates `ds4flash.gguf`. Encoders, draft models
+and the GLM FP8 archive leave that link alone. Use `-m FILE` to select a
+specific GGUF.
 
-Some downloads require the Hugging Face CLI; the script prints installation
-instructions when needed. Authentication is optional for public weights;
-your cached Hugging Face token or `HF_TOKEN` is used when present.
+Public downloads work without a token. If the script asks for `hf`, install it
+with `python3 -m pip install -U huggingface_hub hf_xet` and repeat the same
+command. The script uses `HF_TOKEN` or your cached Hugging Face login if present.
 
 ## DeepSeek V4
 
@@ -22,8 +22,6 @@ your cached Hugging Face token or `HF_TOKEN` is used when present.
 | `ds4f-q2-q4` | Mostly Q2, with the last six routed-expert layers at Q4; needs more memory |
 | `ds4f-q4` | Flash 0731 Q4; larger-memory or distributed systems |
 | `ds4f-mxfp4` | Native MXFP4 routed experts; larger-memory or distributed systems |
-| `pro-q2-imatrix` | PRO 0813; 512 GB resident target, or SSD streaming |
-| `pro-q4-split` | Both PRO Q4 pieces for pipeline execution |
 
 ```sh
 ./download_model.sh ds4f-q2
@@ -53,12 +51,16 @@ are not interchangeable with it.
 
 | Target | File size | Main weights |
 | --- | ---: | ---: |
+| `ds41f-tq2` | 341 GiB | 152 GiB |
 | `ds41f-q2` | 341 GiB | 152 GiB |
-| `ds41f-q4` | 483 GiB | 294 GiB |
 | `ds41f-mxfp4` | 467 GiB | 278 GiB |
 
-Q2 and Q4 use imatrix-calibrated routed experts; MXFP4 uses OCP MXFP4 routed
-experts with higher-precision attention, shared experts and output weights.
+All three use the 1214 checkpoint. For a two-bit model on one machine
+or two Macs I would choose TQ2. It scored better than our original Q2 in the
+[same space](../gguf-tools/ds41-fit/README.md). MXFP4 keeps DeepSeek's
+original routed experts. The attention, shared experts and output weights
+are the same across these files.
+
 All include 189 GiB of Engram tables. Engram rows are read directly from the
 file as needed in every mode, never loaded as a resident table. Keep the GGUF
 on a fast local SSD.
@@ -66,8 +68,8 @@ on a fast local SSD.
 On one 128 GB Mac, use SSD streaming. Leave the expert cache budget automatic:
 
 ```sh
-./download_model.sh ds41f-q2
-./ds4 -m gguf/DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf \
+./download_model.sh ds41f-tq2
+./ds4 -m gguf/DeepSeek-V4.1-Flash-1214-TQ2-TQ2_5-layer.gguf \
   --ssd-streaming --ctx 32768
 ```
 
@@ -77,18 +79,12 @@ On a DGX Spark, add `--cuda`; see the [Spark guide](DGX_SPARK.md#deepseek-v41-fl
 with 0 disabling thinking. `/think 25` changes it in the CLI or native agent.
 `--think` selects 75 and `--think-max` selects 100.
 
-For two 128 GB Macs or Sparks, follow the [TP/RDMA setup](DISTRIBUTED.md), passing this
-GGUF with `-m` on both ranks and omitting `--ssd-streaming`. Each rank holds
+For two 128 GB Macs download `ds41f-tq2` on both hosts. For two Sparks
+use `ds41f-q2`. Follow the [TP/RDMA setup](DISTRIBUTED.md), passing the
+same file with `-m` on both ranks and omitting `--ssd-streaming`. Each rank holds
 about 81 GiB of main weights, plus context and runtime buffers. Both machines
 need the complete GGUF on disk. A 256 GB or larger Mac can instead hold all
 main weights; full residency has been tested on an M3 Ultra with 512 GB.
-
-Q4 needs SSD streaming on smaller Macs, or a 512 GB Mac for full residency.
-It does not fit resident TP across two 128 GB Macs. Download it with
-`./download_model.sh ds41f-q4` and select `gguf/DeepSeek-V4.1-Flash-Q4.gguf`.
-The download comes in two parts; the script joins and verifies them automatically.
-Allow another 37 GiB of free disk space while joining. Rerun the command to resume an
-interrupted download or join.
 
 Use the same script for MXFP4.
 
@@ -104,7 +100,7 @@ whole-file checksum before updating `ds4flash.gguf`. The shard files are kept,
 so allow about **935 GiB** for shards plus the merged output. Free space is
 checked before downloading. Rerun the same command to resume downloads or an
 interrupted merge; existing files and the previous default model are preserved
-if verification fails. Q2 and MXFP4 use the 1214 checkpoint. Q4 is unchanged.
+if verification fails.
 
 Large SSD prefills process layers in wide batches. Metal overlaps computation
 with the next layer's reads; CUDA stages experts into its bounded device cache.
@@ -119,31 +115,28 @@ decode rows; CUDA network TP currently serves sessions in order.
 separate V4.1 support GGUF and currently requires one host. Pipeline execution
 is not implemented for V4.1; vision requires Metal.
 
-Scalar, batched and tensor-parallel execution are not numerically identical.
-Q4 batched prefill shows a small probability-score loss on the short official
-continuation test, with unchanged overall top-token agreement. See the
-[QA results](../QA_BEFORE_RELEASES.md#17-deepseek-v41-flash) for details
-and remaining differences.
+See [QA results](../QA_BEFORE_RELEASES.md#17-deepseek-v41-flash)
+for differences between scalar, batched and tensor-parallel execution.
 
 For images on Metal, pick the encoder by the date in the language GGUF's
-filename. Q2 and MXFP4 from the same release use the same 0.90 GiB encoder.
+filename. All three 1214 files use the same 0.90 GiB encoder.
 If you already have the language GGUF, you only need to download the encoder.
 
 | Language GGUF | Download command | File to pass with `--vision` |
 | --- | --- | --- |
-| 1214 Q2 or MXFP4 | `./download_model.sh ds41f-vision` | `gguf/DeepSeek-V4.1-Flash-1214-Vision.gguf` |
+| 1214 TQ2, Q2 or MXFP4 | `./download_model.sh ds41f-vision` | `gguf/DeepSeek-V4.1-Flash-1214-Vision.gguf` |
 | 1017 Q2 or MXFP4 | `./download_model.sh ds41f-vision-1017` | `gguf/DeepSeek-V4.1-Flash-1017-Vision.gguf` |
 | Original release, including Q4 | `./download_model.sh ds41f-vision-original` | `gguf/DeepSeek-V4.1-Flash-Vision.gguf` |
 
-For example, with the current Q2 download, run
+For example, with TQ2 on one Mac, run
 
 ```sh
 ./download_model.sh ds41f-vision
-./ds4-agent -m gguf/DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf \
+./ds4-agent -m gguf/DeepSeek-V4.1-Flash-1214-TQ2-TQ2_5-layer.gguf \
   --ssd-streaming --vision gguf/DeepSeek-V4.1-Flash-1214-Vision.gguf
 ```
 
-Vision works with SSD streaming, full residency and two-Mac TP. Pass the encoder
+For two-Mac TP use the original Q2 file. Pass the encoder
 on both TP ranks. Use `/read image.png` in `ds4`, `view_image` in `ds4-agent`,
 or the [server image API](SERVER.md#images). V4 Flash vision encoders do not
 work with V4.1. See [conversion](../gguf-tools/README.md#convert-deepseek-v41-flash)
@@ -151,30 +144,8 @@ to build the GGUFs from safetensors.
 
 ## Qwen3.8 Flash Next
 
-`./download_model.sh qwen38-q2` downloads one **137.10 GiB** GGUF: 41.73 GiB
-of main/MTP weights and 95.37 GiB of original BF16 n-grams kept on disk.
-Its gate/up experts use IQ2_XXS; down experts use Q2_K with 640 logical inputs
-padded to 768 in the weight file. It replaces the larger MXFP4-down IQ2 release.
-For 64 GB Macs, start at 8K context with a 1,024-token prefill chunk; runtime
-allocations add to the main weights, but the n-gram table is not mapped or
-preloaded. Keep the GGUF on a fast local SSD.
-The larger `qwen38-q4k` target uses 165.11 GiB on disk and 69.74 GiB for
-resident weights, before runtime buffers.
-This model runs on Metal and single-GPU CUDA, including DGX Spark.
-The script links `ds4flash.gguf` to the combined GGUF:
-
-```sh
-./ds4 --ctx 8192 --prefill-chunk 1024
-```
-
-Add `--mtp` for speculation; no second file is needed.
-See [Qwen setup](QWEN38_FLASH_NEXT.md)
-for memory, conversion, vision, and sampling details.
-
-Vision uses a separate encoder. `./download_model.sh qwen38-vision` downloads
-llama.cpp's Q8_0 mmproj from
-[ggml-org/Qwen3.8-Flash-Next-GGUF](https://huggingface.co/ggml-org/Qwen3.8-Flash-Next-GGUF);
-pass it at runtime with `--vision`.
+For existing GGUFs see the [Qwen3.8 setup and vision notes](QWEN38_FLASH_NEXT.md).
+For a new download we recommend Qwen4.
 
 ## Qwen4-35B-A3B
 
@@ -226,9 +197,7 @@ Full GLM 5.3 Q2 is about 197 GiB. Use a sufficiently large machine or streaming:
 ./ds4 --ssd-streaming
 ```
 
-GLM 5.2 downloads are `glm-antirez-iq2xxs`, `glm-antirez-q2`,
-`glm-antirez-q4`, and the 11-shard `glm-unsloth-q4`. They are much larger
-than GLM 5.3 Flash; choose memory capacity before choosing the quantization.
+The downloader offers the current 5.3 models. Existing GLM 5.2 files still work.
 
 GLM runs on Metal, CUDA and ROCm. The routed paths include IQ2_XXS, Q2_K, and
 Q4_K, with additional mixed layouts supported by the tested GGUFs. Two-Mac
@@ -262,7 +231,7 @@ anything. For instance, on a 64 GB Mac I would run
 ```
 
 Pick one GGUF from [Nano](https://huggingface.co/antirez/mistral-5-nano-gguf)
-or [Flash](https://huggingface.co/antirez/mistral-5-flash-gguf). All seven
+or [Flash](https://huggingface.co/antirez/mistral-5-flash-gguf). All nine
 include Q8_0 dense projections, MTP and the model's BF16 image encoder.
 Even `best` uses Q8_0 for the dense weights. It keeps both routed expert
 matrices in Mistral's original MXFP4.
@@ -272,15 +241,22 @@ matrices in Mistral's original MXFP4.
 | `mistral5-nano-best` | 54.49 GiB | MXFP4 | MXFP4 |
 | `mistral5-nano-balanced` | 45.66 GiB | MXFP4 | Q2_K |
 | `mistral5-nano-compact` | 36.82 GiB | Q2_K | Q2_K |
+| `mistral5-nano-tq2` | 33.76 GiB | TQ2 | TQ2_5 |
 | `mistral5-nano-smallest` | 33.76 GiB | IQ2_XXS | Q2_K |
 | `mistral5-flash-best` | 226.32 GiB | MXFP4 | MXFP4 |
 | `mistral5-flash-balanced` | 147.41 GiB | Q2_K | Q2_K |
+| `mistral5-flash-tq2` | 133.75 GiB | TQ2 | TQ2_5 |
 | `mistral5-flash-smallest` | 133.75 GiB | IQ2_XXS | Q2_K |
+
+For the smallest size on either model pick `-tq2` with a current build of
+DwarfStar. It improved on the original `-smallest` file at the same size
+in our [quality tests](../gguf-tools/ds41-fit/README.md). We kept
+`-smallest` for older builds. Both files include the predictor and vision.
 
 Allow extra space for the context and working buffers. Even the smallest
 Flash needs SSD streaming on a single 128 GB machine. I would start with
 `mistral5-flash-balanced` there. It saves 79 GiB over `best`. If you want
-to keep more experts in RAM, `smallest` saves another 14 GiB.
+to keep more experts in RAM, `mistral5-flash-tq2` saves another 14 GiB.
 
 On Nano I would try `--mtp` first. The predictor is in the same file.
 On the [short code test](MISTRAL5.md#generating-text-with-nano) we got
@@ -370,31 +346,8 @@ already present. Vision Experimental has its own [DSpark drafter](SPECULATIVE_DE
 
 ### GLM 5.3 Flash
 
-The text GGUF stays the same. Download and add the encoder explicitly:
-
-```sh
-./download_model.sh glm53-vision
-./ds4 -m gguf/GLM-5.3-Flash-Q2.gguf \
-  --vision gguf/GLM-5.3-Flash-Vision-Encoder.gguf
-```
-
-Use `/read image.png` in `ds4`, or start `ds4-agent` with the same `--vision`
-argument to enable `view_image`. Agent sessions containing images cannot yet
-be saved with `/save`.
-
-For two-Mac TP, pass the same encoder on both ranks. The coordinator encodes
-the image and sends the projected visual tokens to the worker.
-For HTTP image formats and limits, see [serving](SERVER.md#images).
-
-### Qwen3.8 Flash Next
-
-The text GGUF stays the same. Download and add the encoder explicitly:
-
-```sh
-./download_model.sh qwen38-vision
-./ds4 --mtp \
-  --vision gguf/mmproj-Qwen3.8-Flash-Next-Q8_0.gguf
-```
+For an existing Qwen3.8 file, pass its matching encoder with
+`--vision gguf/mmproj-Qwen3.8-Flash-Next-Q8_0.gguf`.
 
 The encoder is llama.cpp's Q8_0 mmproj conversion of the model's Qwen3-VL
 tower. Use `/read image.png` in `ds4` or `image_url` parts over HTTP; see
