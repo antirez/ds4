@@ -290,6 +290,55 @@ static void test_m5_mtp_rewind(void) {
     g_ds4_shape = shape;
 }
 
+#ifdef DS4_HAS_MISTRAL5_GPU
+/* Greedy verification normally keeps both score rows on the device. */
+static void test_m5_greedy_scores(void) {
+    const ds4_shape saved = g_ds4_shape;
+    g_ds4_shape = DS4_SHAPE_MISTRAL5_MINI;
+    assert(ds4_gpu_init());
+    ds4_engine e = {.backend = DS4_BACKEND_METAL};
+    ds4_session *s = xcalloc(1, sizeof(*s));
+    s->engine = &e;
+    s->ctx_size = 16;
+    const size_t bytes = DS4_N_VOCAB * sizeof(float);
+    s->logits = xcalloc(1, bytes);
+    s->sample_probs = xcalloc(1, bytes);
+    s->m5_graph_ready = true;
+    s->m5_graph.logits = ds4_gpu_tensor_alloc(2 * bytes);
+    float *scores = xcalloc(2, bytes);
+    scores[11] = 100;
+    scores[DS4_N_VOCAB + 12] = 100;
+    assert(ds4_gpu_tensor_write(s->m5_graph.logits, 0, scores, 2 * bytes));
+    ds4_tokens_push(&s->checkpoint, 1);
+    ds4_tokens_push(&s->checkpoint, 2);
+    s->checkpoint_valid = true;
+    s->m5_graph.pos = s->m5_graph.mtp_h_rows = 2;
+    s->m5_argmax_valid = true;
+    s->m5_argmax_tok = 12;
+    s->m5_rewind_end = 2;
+    s->m5_rewind_gpu = true;
+    uint64_t rng = 42;
+    assert(ds4_session_sample(s, 0, 0, 1, 0, &rng) == 12);
+    assert(ds4_session_sample(s, 1, 1, 1, 0, &rng) == 12);
+    assert(ds4_session_rewind_speculative(s, 1));
+    assert(ds4_session_argmax(s) == 11);
+
+    /* A sync with no new tokens must not expose stale host scores. */
+    s->logits[11] = 0;
+    s->m5_argmax_valid = true;
+    s->m5_argmax_tok = 11;
+    char err[128];
+    assert(!ds4_session_sync(s, &s->checkpoint, err, sizeof(err)));
+    assert(ds4_session_argmax(s) == 11);
+    assert(ds4_session_copy_logits(s, scores, DS4_N_VOCAB) == (int)DS4_N_VOCAB);
+    assert(scores[11] == 100);
+    free(scores);
+    ds4_session_free(s);
+    ds4_gpu_cleanup();
+    g_ds4_shape = saved;
+}
+#endif
+
 static void test_snapshot_bytes(void) {
     const ds4_shape saved_shape = g_ds4_shape;
     const uint32_t saved_ratio = g_ds4_compress_ratios[0];
@@ -943,6 +992,9 @@ int main(void) {
     test_vision_fingerprint_prefix();
     test_rewind();
     test_m5_mtp_rewind();
+#ifdef DS4_HAS_MISTRAL5_GPU
+    test_m5_greedy_scores();
+#endif
     test_session_memory();
     test_payload_tokens();
     test_snapshot_bytes();

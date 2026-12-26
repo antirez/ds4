@@ -65115,6 +65115,7 @@ struct ds4_session {
     int m5_argmax_tok;
     float *m5_verify_logits;
     int m5_rewind_end;             /* End of the last accepted pair, or zero. */
+    bool m5_rewind_gpu;            /* First row is only on the GPU. */
     uint32_t m5_rewind_mtp_pos;   /* Predictor KV length after its first token. */
     uint64_t m5_mtp_cycles;
     uint64_t m5_mtp_accepted;
@@ -67944,6 +67945,23 @@ static uint64_t mistral5_payload_tensor_bytes(uint32_t rows) {
     return total;
 }
 
+/* Greedy decode downloads only the winning token. Fetch its score row once
+ * if a caller switches to sampling, inspects the scores or takes a snapshot.
+ * The first row of an accepted pair stays available for a later rewind. */
+static bool m5_ensure_logits(ds4_session *s) {
+#ifdef DS4_HAS_MISTRAL5_GPU
+    if (s->m5_argmax_valid) {
+        const uint64_t bytes = (uint64_t)DS4_N_VOCAB * sizeof(float);
+        const uint64_t off = s->m5_graph.mtp_h_rows == 2 ? bytes : 0;
+        if (!ds4_gpu_tensor_read(s->m5_graph.logits, off, s->logits, bytes)) return false;
+        s->m5_argmax_valid = false;
+    }
+#else
+    (void)s;
+#endif
+    return true;
+}
+
 static int mistral5_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) {
     const bool cpu_ok = s->m5_state_ready;
 #ifdef DS4_HAS_MISTRAL5_GPU
@@ -67960,15 +67978,9 @@ static int mistral5_session_save_payload(ds4_session *s, FILE *fp, char *err, si
         payload_set_err(err, errlen, "failed to synchronize accelerator before Mistral 5 snapshot");
         return 1;
     }
-    /* Greedy decode leaves only the winning ID on the host. A restored
-     * session needs the full distribution at the end of the kept prefix. */
-    if (gpu_ok && s->m5_argmax_valid) {
-        const uint64_t bytes = (uint64_t)DS4_N_VOCAB * sizeof(float);
-        const uint64_t off = s->m5_graph.mtp_h_rows == 2 ? bytes : 0;
-        if (!ds4_gpu_tensor_read(s->m5_graph.logits, off, s->logits, bytes)) {
-            payload_set_err(err, errlen, "failed to read Mistral 5 checkpoint logits");
-            return 1;
-        }
+    if (gpu_ok && !m5_ensure_logits(s)) {
+        payload_set_err(err, errlen, "failed to read Mistral 5 checkpoint logits");
+        return 1;
     }
 #endif
     const uint32_t rows = (uint32_t)s->checkpoint.len;
@@ -85253,13 +85265,13 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             snprintf(err, errlen, "Mistral 5 GPU graph is not initialized");
             return 1;
         }
-        s->m5_argmax_valid = false;
         if (!s->checkpoint_valid || s->m5_graph.pos != (uint32_t)s->checkpoint.len ||
             !ds4_tokens_starts_with(prompt, &s->checkpoint)) {
             m5_graph_reset(&s->m5_graph);
             s->checkpoint.len = 0;
             s->checkpoint_valid = false;
         }
+        if (s->checkpoint.len != prompt->len) s->m5_argmax_valid = false;
         s->m5_graph.vis_spans = s->sync_images;
         s->m5_graph.vis_span_count = s->sync_image_count;
         for (int i = s->checkpoint.len; i < prompt->len;) {
@@ -86347,6 +86359,7 @@ int ds4_session_argmax(ds4_session *s) {
 
 int ds4_session_argmax_excluding(ds4_session *s, int excluded_id) {
     if (!s || !s->checkpoint_valid || !s->logits) return -1;
+    if (!m5_ensure_logits(s)) return -1;
     if (getenv("DS4_CPU_DISABLE_UNROLLED_ARGMAX") == NULL) {
         return argmax_f32_excluding_unrolled8(
                 s->logits, DS4_N_VOCAB, excluded_id);
@@ -86367,6 +86380,7 @@ int ds4_session_argmax_excluding(ds4_session *s, int excluded_id) {
 int ds4_session_argmax_ignoring_eos(ds4_session *s,
                                     ds4_think_mode think_mode) {
     if (!s || !s->checkpoint_valid || !s->logits) return -1;
+    if (!m5_ensure_logits(s)) return -1;
     const float *logits = session_sampling_logits(s, s->logits, NULL, 0);
     int best = -1;
     float best_logit = DS4_NEG_INF;
@@ -86400,6 +86414,7 @@ int ds4_session_sample(ds4_session *s, float temperature, int top_k, float top_p
     if (temperature <= 0.0f && s->presence_penalty == 0.0f && s->m5_argmax_valid) {
         return s->m5_argmax_tok;
     }
+    if (!m5_ensure_logits(s)) return -1;
     return sample_top_p_min_p(session_sampling_logits(s, s->logits, NULL, 0),
                               DS4_N_VOCAB, temperature, top_k,
                               top_p, min_p, rng, s->sample_probs);
@@ -86407,6 +86422,7 @@ int ds4_session_sample(ds4_session *s, float temperature, int top_k, float top_p
 
 int ds4_session_top_logprobs(ds4_session *s, ds4_token_score *out, int k) {
     if (!s || !out || k <= 0) return 0;
+    if (!m5_ensure_logits(s)) return 0;
     if (k > (int)DS4_N_VOCAB) k = (int)DS4_N_VOCAB;
     for (int i = 0; i < k; i++) {
         out[i].id = -1;
@@ -86444,6 +86460,7 @@ int ds4_session_top_logprobs(ds4_session *s, ds4_token_score *out, int k) {
 
 int ds4_session_token_logprob(ds4_session *s, int token, ds4_token_score *out) {
     if (!s || !out || token < 0 || token >= (int)DS4_N_VOCAB) return 0;
+    if (!m5_ensure_logits(s)) return 0;
 
     float max_logit = DS4_NEG_INF;
     for (uint32_t i = 0; i < DS4_N_VOCAB; i++) {
@@ -86466,12 +86483,14 @@ int ds4_session_token_logprob(ds4_session *s, int token, ds4_token_score *out) {
 
 int ds4_session_copy_logits(ds4_session *s, float *out, int cap) {
     if (!s || !out || cap < (int)DS4_N_VOCAB) return 0;
+    if (!m5_ensure_logits(s)) return 0;
     memcpy(out, s->logits, (size_t)DS4_N_VOCAB * sizeof(out[0]));
     return (int)DS4_N_VOCAB;
 }
 
 int ds4_session_set_logits(ds4_session *s, const float *logits, int n) {
     if (!s || !logits || n != (int)DS4_N_VOCAB) return 1;
+    s->m5_argmax_valid = false;
     memcpy(s->logits, logits, (size_t)DS4_N_VOCAB * sizeof(s->logits[0]));
     return 0;
 }
@@ -94860,6 +94879,7 @@ static int ds4_session_m5_spec_cycle(ds4_session *s, int first_token, float temp
         token_vec_push(&s->checkpoint, first_token);
         token_vec_push(&s->checkpoint, draft);
         s->m5_rewind_end = s->checkpoint.len;
+        s->m5_rewind_gpu = gpu_greedy;
         s->checkpoint_valid = true;
         accepted[0] = first_token;
         accepted[1] = draft;
@@ -96064,7 +96084,7 @@ bool ds4_session_rewind_speculative(ds4_session *s, int pos) {
          * row on demand so the caller can resume with any sampler. */
         const size_t bytes = (size_t)DS4_N_VOCAB * sizeof(float);
 #ifdef DS4_HAS_MISTRAL5_GPU
-        if (s->m5_argmax_valid) {
+        if (s->m5_rewind_gpu) {
             if (!ds4_gpu_tensor_read(s->m5_graph.logits, 0, s->logits, bytes)) return false;
             s->m5_argmax_valid = false;
         } else
