@@ -122,6 +122,16 @@ void ds4_kvstore_entry_free(ds4_kvstore_entry *e);
 char *ds4_kvstore_render_tokens_text(ds4_engine *engine,
                                      const ds4_tokens *tokens,
                                      size_t *out_len);
+/* Same, but folds each vision span into the 36-byte "\036DS4_IMAGE_" marker
+ * the request renderer uses, so text prefixes stay comparable across images.
+ * spans are the checkpoint's recorded image ranges: without them adjacent
+ * bare-pad images have no separator and collapse into one marker. */
+char *ds4_kvstore_render_tokens_text_vision_folded(
+        ds4_engine *engine,
+        const ds4_tokens *tokens,
+        const ds4_image_token_span *spans,
+        size_t span_count,
+        size_t *out_len);
 bool ds4_kvstore_byte_prefix_match(const char *text, size_t text_len,
                                    const char *prefix, size_t prefix_len);
 size_t ds4_kvstore_visible_suffix_offset(ds4_engine *engine, const ds4_tokens *kv,
