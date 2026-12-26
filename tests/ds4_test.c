@@ -536,6 +536,63 @@ cleanup:
     test_restore_env("DS4_QWEN4_SPEC_FORCE_ACCEPT", saved_force);
 }
 
+#ifdef __APPLE__
+static int test_m5_kv_growth(const char *path) {
+    enum { PREFIX = 8192, CTX = PREFIX + 8 };
+    ds4_engine_options opt = {.model_path = path, .backend = DS4_BACKEND_METAL,
+                              .context_size = CTX, .prefill_chunk = 256};
+    ds4_engine *e = NULL;
+    ds4_session *live = NULL, *restored = NULL;
+    char err[256] = {0};
+    int ids[PREFIX];
+    for (int i = 0; i < PREFIX; i++) ids[i] = 65 + (i * 13 + i / 7) % 97;
+    ds4_tokens prompt = {.v = ids, .len = PREFIX, .cap = PREFIX};
+    FILE *fp = tmpfile();
+    float *logits = NULL;
+
+    TEST_ASSERT(fp != NULL);
+    TEST_ASSERT(ds4_engine_open(&e, &opt) == 0);
+    if (test_failures) goto done;
+    const int vocab = ds4_engine_vocab_size(e);
+    logits = malloc(2u * vocab * sizeof(float));
+    TEST_ASSERT(logits != NULL);
+    TEST_ASSERT(ds4_session_create(&live, e, CTX) == 0);
+    TEST_ASSERT(ds4_session_create(&restored, e, CTX) == 0);
+    if (test_failures) goto done;
+
+    /* Grow once on decode and once by loading the resulting checkpoint. */
+    TEST_ASSERT(ds4_session_sync(live, &prompt, err, sizeof(err)) == 0);
+    TEST_ASSERT(ds4_session_eval(live, 72, err, sizeof(err)) == 0);
+    TEST_ASSERT(ds4_session_save_payload(live, fp, err, sizeof(err)) == 0);
+    const off_t bytes = ftello(fp);
+    TEST_ASSERT(bytes > 0);
+    if (test_failures) goto done;
+    rewind(fp);
+    TEST_ASSERT(ds4_session_load_payload(restored, fp, (uint64_t)bytes, err, sizeof(err)) == 0);
+    TEST_ASSERT(ds4_session_pos(restored) == PREFIX + 1);
+    if (test_failures) goto done;
+
+    /* Replay into the already grown buffers so a bad copy cannot affect both sides. */
+    ds4_session_invalidate(live);
+    TEST_ASSERT(ds4_session_sync(live, &prompt, err, sizeof(err)) == 0);
+    for (int tok = 72; tok <= 74 && !test_failures; tok++) {
+        TEST_ASSERT(ds4_session_eval(live, tok, err, sizeof(err)) == 0);
+        if (tok != 72) TEST_ASSERT(ds4_session_eval(restored, tok, err, sizeof(err)) == 0);
+        TEST_ASSERT(ds4_session_copy_logits(live, logits, vocab) == vocab);
+        TEST_ASSERT(ds4_session_copy_logits(restored, logits + vocab, vocab) == vocab);
+        TEST_ASSERT(!memcmp(logits, logits + vocab, vocab * sizeof(float)));
+    }
+done:
+    if (test_failures) fprintf(stderr, "Mistral 5 KV growth: %s\n", err);
+    if (fp) fclose(fp);
+    free(logits);
+    ds4_session_free(restored);
+    ds4_session_free(live);
+    ds4_engine_close(e);
+    return test_failures != 0;
+}
+#endif
+
 static void test_session_snapshot_roundtrip(void) {
     ds4_engine *engine = test_get_engine(false);
     if (!engine) return;
@@ -5009,6 +5066,41 @@ static void test_metal_router_simd_finalize_exact(void) {
     free(model_raw);
 }
 
+static void test_metal_m5_gate(int E, int T) {
+    enum { NE = 512 };
+    const size_t bytes = (size_t)E * NE * sizeof(float);
+    void *model = NULL;
+    TEST_ASSERT(posix_memalign(&model, (size_t)getpagesize(), bytes) == 0);
+    if (!model) return;
+    ds4_gpu_tensor *x = ds4_gpu_tensor_alloc(T * E * sizeof(float));
+    ds4_gpu_tensor *ref = ds4_gpu_tensor_alloc(T * NE * sizeof(float));
+    ds4_gpu_tensor *out = ds4_gpu_tensor_alloc((T + 1) * NE * sizeof(float));
+    TEST_ASSERT(x && ref && out);
+    if (x && ref && out) {
+        float *input = ds4_gpu_tensor_contents(x);
+        float *weights = model;
+        uint32_t seed = 109;
+        for (int i = 0; i < (NE + T) * E; i++) {
+            seed = seed * 1664525u + 1013904223u;
+            float value = ((int)(seed >> 12) - 524288) / 524288.0f;
+            if (i < NE * E) weights[i] = value;
+            else input[i - NE * E] = value;
+        }
+        float *got = ds4_gpu_tensor_contents(out);
+        for (int j = 0; j < NE; j++) got[T * NE + j] = 1e20f;
+        TEST_ASSERT(ds4_gpu_set_model_map(model, bytes));
+        TEST_ASSERT(ds4_gpu_matmul_f32_tensor(ref, model, bytes, 0, E, NE, x, T));
+        TEST_ASSERT(ds4_gpu_m5_dense_gemv_tensor(out, x, model, bytes, 0, 0, T, E, NE));
+        TEST_ASSERT(ds4_gpu_synchronize());
+        TEST_ASSERT(!memcmp(got, ds4_gpu_tensor_contents(ref), T * NE * sizeof(float)));
+        for (int j = 0; j < NE; j++) TEST_ASSERT(got[T * NE + j] == 1e20f);
+    }
+    ds4_gpu_tensor_free(out);
+    ds4_gpu_tensor_free(ref);
+    ds4_gpu_tensor_free(x);
+    free(model);
+}
+
 static void test_metal_router_weights_batch_exact(void) {
     typedef struct {
         const char *name;
@@ -5298,6 +5390,13 @@ static void test_metal_kernel_group(void) {
     test_metal_hc_rms_scale_project_f16_exact();
     test_metal_router_simd_finalize_exact();
     test_metal_router_weights_batch_exact();
+    /* Check the dispatch boundaries and incomplete final tiles on both routers. */
+    test_metal_m5_gate(3072, 31);
+    test_metal_m5_gate(3072, 32);
+    test_metal_m5_gate(3072, 35);
+    test_metal_m5_gate(5632, 127);
+    test_metal_m5_gate(5632, 128);
+    test_metal_m5_gate(5632, 131);
 #endif
 }
 
@@ -7464,6 +7563,9 @@ int main(int argc, char **argv) {
         free(text); chat_msgs_free(&msgs);
         return 0;
     }
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    if (argc == 3 && !strcmp(argv[1], "--mistral5-kv-growth")) return test_m5_kv_growth(argv[2]);
+#endif
     bool run_all = argc == 1;
     bool selected[sizeof(test_entries) / sizeof(test_entries[0])] = {0};
 

@@ -974,6 +974,22 @@ def _http_json(url: str, body: dict | None = None) -> dict:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
+def test_metal_kv_growth(tmp: str) -> None:
+    if detect_gpu_flag() != "--metal":
+        return
+    cfg = m5c.mini_config(with_dsa=True)
+    cfg["context_length"] = 8200
+    w = m5c.GGUFWriter()
+    m5c.write_mistral5_metadata(w, cfg, *m5c.build_synthetic_tekken_tokens())
+    for name, (shape, data, _) in m5c.make_synthetic_weights(cfg).items():
+        w.add_tensor(name, shape, m5c.QTYPE_F32, data.tobytes())
+    path = os.path.join(tmp, "kv-growth.gguf")
+    w.write(path)
+    run([os.path.join(REPO_ROOT, "ds4_test"), "--mistral5-kv-growth", path],
+        env={"DS4_LOCK_FILE": os.path.join(tmp, "ds4.lock")})
+    print("[PASS] Mistral 5 Metal KV growth and restore at 8,193 tokens match replay")
+
+
 def test_server_and_snapshot_roundtrip(tmp: str) -> None:
     """Verify ds4-server /v1/models, /v1/chat/completions, and KV snapshot save/restore
     across server restarts for Mistral 5 Mini."""
@@ -1387,6 +1403,7 @@ def main() -> None:
         test_metal_vs_cpu_parity(tmp)
         test_metal_ssd_streaming_parity(tmp)
         test_ssd_read_ahead(tmp)
+        test_metal_kv_growth(tmp)
         test_server_and_snapshot_roundtrip(tmp)
         test_mtp_speculative_parity(tmp)
         test_vision_multimodal_parity(tmp)
