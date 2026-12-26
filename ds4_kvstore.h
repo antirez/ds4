@@ -16,6 +16,8 @@
 #define DS4_KVSTORE_EXT_RESPONSES_VISIBLE (1u << 1)
 #define DS4_KVSTORE_EXT_THINKING_VISIBLE  (1u << 2)
 #define DS4_KVSTORE_EXT_SESSION_TITLE     (1u << 3)
+#define DS4_KVSTORE_EXT_VISIBLE_KEY_MASK \
+    (DS4_KVSTORE_EXT_RESPONSES_VISIBLE | DS4_KVSTORE_EXT_THINKING_VISIBLE)
 
 typedef enum {
     DS4_KVSTORE_REASON_UNKNOWN   = 0,
@@ -84,6 +86,7 @@ typedef struct {
     size_t text_len;
     uint8_t model_id;
     uint8_t quant_bits;
+    uint8_t ext_flags;
     uint32_t ctx_size;
     bool reject_different_quant;
 } ds4_kvstore_eviction_context;
