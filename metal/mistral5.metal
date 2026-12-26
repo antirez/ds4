@@ -788,6 +788,61 @@ kernel void kernel_m5_attn_pair(
     out[row + 256 + tid] = val.y / total.y;
 }
 
+/* kernel_m5_attn_pair for four adjacent query heads: each K/V row is read
+ * once for four heads. Every head runs the same operations in the same order
+ * as in kernel_m5_attn_pair (float4 lanes instead of float2), so results are
+ * identical. The partials are merged in two 16 KiB passes (heads 0-1, 2-3). */
+kernel void kernel_m5_attn_quad(
+        constant ds4_metal_args_m5_attn &a,
+        device const float *q, device const float *kv_k, device const float *kv_v,
+        device const int *sel, device float *out,
+        uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint t = group.y, h = 4 * group.x;
+    const uint count = a.pos0 + t + 1, lane = tid % 32, sg = tid / 32;
+    const bool sparse = a.dsa_top_k && count > a.dsa_top_k;
+    const uint n = sparse ? a.dsa_top_k : count;
+    const uint row = (t * a.n_heads + h) * 256;
+    float4 query[8], acc[8] = {};
+    for (uint i = 0; i < 8; i++) {
+        const uint p = row + 32 * i + lane;
+        query[i] = float4(q[p], q[p+256], q[p+512], q[p+768]) * (1.0f / 16);
+    }
+    float4 peak = -INFINITY, den = 0;
+    for (uint s = sg; s < n; s += 8) {
+        const uint j = sparse ? (uint)sel[t * a.dsa_top_k + s] : s;
+        const uint base = j * 256 + lane;
+        float4 prod = 0;
+        for (uint i = 0; i < 8; i++) prod += query[i] * kv_k[base + 32*i];
+        const float4 score = simd_sum(prod);
+        const float4 next = max(peak, score);
+        const float4 alpha = exp(peak - next), beta = exp(score - next);
+        for (uint i = 0; i < 8; i++) acc[i] = acc[i] * alpha + beta * kv_v[base + 32*i];
+        den = den * alpha + beta;
+        peak = next;
+    }
+    threadgroup float2 part[8][256], high[8], weight[8];
+    for (uint half_ = 0; half_ < 2; half_++) {
+        if (!lane) {
+            high[sg] = half_ ? peak.zw : peak.xy;
+            weight[sg] = half_ ? den.zw : den.xy;
+        }
+        for (uint i = 0; i < 8; i++) part[sg][32*i + lane] = half_ ? acc[i].zw : acc[i].xy;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float2 m = high[0];
+        for (uint i = 1; i < 8; i++) m = max(m, high[i]);
+        float2 total = 0, val = 0;
+        for (uint i = 0; i < 8; i++) {
+            const float2 f = exp(high[i] - m);
+            total += f * weight[i];
+            val += f * part[i][tid];
+        }
+        const uint orow = row + half_ * 512;
+        out[orow + tid] = val.x / total.x;
+        out[orow + 256 + tid] = val.y / total.y;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 /* One threadgroup per (head h, token t).
  * Online softmax over causal (or DSA-selected) keys. */
 // Merge the unnormalized partials from independent walks over the keys.
@@ -927,6 +982,145 @@ kernel void kernel_m5_attn_nope_mqa(
     }
 }
 
+/* F32 matrix-vector product for several activation rows at once. For each
+ * row it repeats kernel_mul_mv_t_t_4 (NR0 = 2) exactly: the same lane walk
+ * over 32-value blocks, the same partial sums, simd_sum and cross-group
+ * reduction, so results are bit-identical. The weights of a block are read
+ * once for M5_MVT rows instead of once per row.
+ * Grid: (ceil(ne01 / 2), ceil(n_tok / M5_MVT)); threads (32, nsg). */
+#define M5_MVT 8u
+struct ds4_metal_args_m5_mvt {
+    uint32_t ne00;
+    uint32_t ne01;
+    uint32_t n_tok;
+    uint32_t nsg;
+    uint64_t nb01;
+};
+
+kernel void kernel_m5_mul_mv_f32_4_tok(
+        constant ds4_metal_args_m5_mvt & args,
+        device const char  *src0,
+        device const float *src1,
+        device float       *dst,
+        uint2  tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float shmem[2 * 32];
+    const short NSG = (short)args.nsg;
+    constexpr short NW = 32, NB = 32, NF = 16, NF4 = 4;
+    const int nb = (int)args.ne00 / NB;
+    const int r0 = (int)tgpig.x * 2;
+    const uint t0 = tgpig.y * M5_MVT;
+    const uint nt = t0 < args.n_tok ? min(M5_MVT, args.n_tok - t0) : 0u;
+
+    device const float  *ax [2];
+    device const float4 *ax4[2];
+    for (short row = 0; row < 2; ++row) {
+        ax [row] = (device const float  *)(src0 + (uint64_t)(r0 + row) * args.nb01);
+        ax4[row] = (device const float4 *)(src0 + (uint64_t)(r0 + row) * args.nb01);
+    }
+    float sumf[M5_MVT][2];
+    for (uint t = 0; t < M5_MVT; ++t) { sumf[t][0] = 0.f; sumf[t][1] = 0.f; }
+
+    const short ix = tiisg / (NW / NF);
+    const short il = tiisg % (NW / NF);
+    const int ib0 = sgitg * NF + ix;
+
+    for (int ib = ib0; ib < nb; ib += NSG * NF) {
+        /* Load this block of both weight rows once for all activation rows. */
+        float4 xw[2][NF4];
+        for (short row = 0; row < 2; ++row) {
+            device const float4 *xb4 = ax4[row] + (ib * NB + il * NF) / 4;
+            for (short i = 0; i < NF4; ++i) xw[row][i] = xb4[i];
+        }
+        for (uint t = 0; t < nt; ++t) {
+            device const float4 *yb4 = (device const float4 *)(src1 + (uint64_t)(t0 + t) * args.ne00)
+                                       + (ib * NB + il * NF) / 4;
+            float4 yl4[NF4];
+            for (short i = 0; i < NF4; ++i) yl4[i] = yb4[i];
+            for (short row = 0; row < 2; ++row) {
+                float sumq = 0.f;
+                for (short i = 0; i < NF4; ++i) sumq += dot(float4(xw[row][i]), float4(yl4[i]));
+                sumf[t][row] += sumq;
+            }
+        }
+    }
+    for (int i = nb * NB + sgitg * NW + tiisg; i < (int)args.ne00; i += NW * NSG) {
+        for (uint t = 0; t < nt; ++t) {
+            device const float *y = src1 + (uint64_t)(t0 + t) * args.ne00;
+            for (short row = 0; row < 2; ++row) sumf[t][row] += ax[row][i] * y[i];
+        }
+    }
+
+    /* helper_mv_reduce_and_write<2>, once per activation row. */
+    for (uint t = 0; t < nt; ++t) {
+        float s[2];
+        for (short row = 0; row < 2; ++row) {
+            if (sgitg == 0) shmem[NW * row + tiisg] = 0.0f;
+            s[row] = simd_sum(sumf[t][row]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (short row = 0; row < 2; ++row) {
+            if (tiisg == 0) shmem[NW * row + sgitg] = s[row];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        device float *dst_t = dst + (uint64_t)(t0 + t) * args.ne01;
+        for (short row = 0; row < 2 && r0 + row < (int)args.ne01; ++row) {
+            const float tot = simd_sum(shmem[NW * row + tiisg]);
+            if (tiisg == 0 && sgitg == 0) dst_t[r0 + row] = tot;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+/* The same product for widths that are a multiple of 512, four weight rows by
+ * eight activation rows per threadgroup. Each lane owns one half of one 32-value
+ * block, as above. It walks that half four values at a time, so it holds only
+ * the operands of one step and reads them once for all 32 products. One SIMD
+ * group per 512 columns; the last simd_sum adds them in the original order.
+ * Grid: (ne01 / 4, ceil(n_tok / 8)); threads (32, ne00 / 512). */
+kernel void kernel_m5_mul_mv_f32_4_tok_r4(
+        constant ds4_metal_args_m5_mvt & args,
+        device const float *src0,
+        device const float *src1,
+        device float       *dst,
+        uint2  tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint R = 4, P = M5_MVT;
+    threadgroup float part[8][P * R];
+    const uint r0 = tgpig.x * R, t0 = tgpig.y * P;
+    if (t0 >= args.n_tok || r0 >= args.ne01) return;
+    const uint nt = min(P, args.n_tok - t0);
+    const uint col = (sgitg * 16u + tiisg / 2u) * 32u + (tiisg % 2u) * 16u;
+    device const float4 *w[R], *y[P];
+    FOR_UNROLL (uint r = 0; r < R; r++)
+        w[r] = (device const float4 *)(src0 + (uint64_t)(r0 + r) * args.ne00 + col);
+    /* A short last tile repeats its last row and drops the copies below. */
+    FOR_UNROLL (uint t = 0; t < P; t++)
+        y[t] = (device const float4 *)(src1 + (uint64_t)(t0 + min(t, nt - 1u)) * args.ne00 + col);
+
+    float sum[P][R];
+    FOR_UNROLL (uint t = 0; t < P; t++) FOR_UNROLL (uint r = 0; r < R; r++) sum[t][r] = 0.0f;
+    FOR_UNROLL (uint i = 0; i < 4; i++) {
+        float4 wi[R], yi[P];
+        FOR_UNROLL (uint r = 0; r < R; r++) wi[r] = w[r][i];
+        FOR_UNROLL (uint t = 0; t < P; t++) yi[t] = y[t][i];
+        FOR_UNROLL (uint t = 0; t < P; t++) FOR_UNROLL (uint r = 0; r < R; r++) sum[t][r] += dot(wi[r], yi[t]);
+    }
+    FOR_UNROLL (uint t = 0; t < P; t++) {
+        FOR_UNROLL (uint r = 0; r < R; r++) {
+            const float v = simd_sum(sum[t][r]);
+            if (tiisg == 0) part[sgitg][t * R + r] = v;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint k = sgitg; k < nt * R; k += args.nsg) {
+        const float v = simd_sum(tiisg < args.nsg ? part[tiisg][k] : 0.0f);
+        if (tiisg == 0) dst[(uint64_t)(t0 + k / R) * args.ne01 + r0 + k % R] = v;
+    }
+}
+
 /* --- 9. Latent Shortcut MoE Router -------------------------------------- */
 
 struct ds4_metal_args_m5_router {
@@ -1061,13 +1255,227 @@ kernel void kernel_m5_expert_mm(
     device const int *list = lists + e * a.tokens;
     const uint slot = a.streamed ? uint(slots[list[0]]) : e;
     device const char *w = weights + ((uint64_t)slot * a.rows + row + tid / 4) * a.stride;
-    threadgroup float A[32 * 32], B[32 * 32], C[32 * 32];
+    // The output transpose (C) reuses B: the K loop ends with a barrier and
+    // B is reloaded only after the next tile's barrier. 8 KiB per group.
+    threadgroup float A[32 * 32], B[32 * 32];
+    threadgroup float *C = B;
     // Small groups would waste most of a 32-route product. Use the
     // narrower variants for lightly used experts even in large batches.
     if (n <= 8) m5_expert_tile<8>(a, x, w, list, out, n, row, group, tid, sg, A, B, C);
     else if (n <= 16) m5_expert_tile<16>(a, x, w, list, out, n, row, group, tid, sg, A, B, C);
     else m5_expert_tile<32>(a, x, w, list, out, n, row, group, tid, sg, A, B, C);
 }
+
+/* m5_expert_tile for R expert rows per threadgroup (4 * R threads), so R
+ * rows share each staged block of routes. Each output gets the same 8x8
+ * multiply-accumulate sequence over K as m5_expert_tile, so results are
+ * identical. The output transpose reuses A after the K loop. */
+template<uint N, uint R>
+static inline void m5_expert_tile_r(
+        constant m5_mm_args &a, device const float *x, device const char *w,
+        device const int *list, device float *out, uint n, uint row,
+        uint3 group, ushort tid, ushort sg, threadgroup float *A,
+        threadgroup float *B) {
+    constexpr uint TPG = 4 * R;
+    constexpr uint eb = N * 32 / TPG;   // route floats each thread stages per K block
+    constexpr uint tb = 32 / eb;        // threads per staged route
+    constexpr uint ec = N / 4;          // outputs per thread
+    constexpr uint tc = R / ec;         // threads per output route
+    threadgroup float *C = A;
+    for (uint first = group.z * N; first < n; first += N * a.tiles) {
+        const uint item_b = first + tid / tb;
+        const uint pair_b = item_b < n ? uint(list[item_b]) : 0;
+        const uint src_b = a.up ? pair_b / a.top_k : pair_b;
+        simdgroup_float8x8 acc[N / 8];
+        for (uint j = 0; j < N / 8; j++) acc[j] = make_filled_simdgroup_matrix<float, 8, 8>(0);
+        for (uint b = 0; b < a.cols / 32u; b++) {
+            qwen4_mm_stage8(w, b, tid % 4, a.type, A + tid * 8);
+            if (eb == 1) {
+                B[tid] = x[(uint64_t)src_b * a.cols + 32u * b + (tid % tb)];
+            } else {
+                for (uint j = 0; j < eb; j += 2)
+                    *(threadgroup float2 *)(B + eb * tid + j) = *(device const float2 *)
+                        (x + (uint64_t)src_b * a.cols + 32u * b + eb * (tid % tb) + j);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint k = 0; k < 32; k += 8) {
+                simdgroup_float8x8 l, r;
+                simdgroup_load(l, A + sg * 256u + k, 32, 0, false);
+                for (uint j = 0; j < N / 8; j++) {
+                    simdgroup_load(r, B + 256 * j + k, 32, 0, true);
+                    simdgroup_multiply_accumulate(acc[j], l, r, acc[j]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (uint j = 0; j < N / 8; j++) simdgroup_store(acc[j], C + 8 * R * j + sg * 8, R, 0, true);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint item_c = first + tid / tc;
+        if (item_c < n) {
+            const uint pair_c = uint(list[item_c]);
+            for (uint i = 0; i < ec; i++) {
+                float y = C[ec * tid + i];
+                out[(uint64_t)pair_c * a.rows + row + ec * (tid % tc) + i] =
+                    a.up ? m5_sqrelu_val(y, a.clamp_scale) : y;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+#ifndef M5_EXPERT_N64_MIN
+#define M5_EXPERT_N64_MIN 32u
+#endif
+
+/* kernel_m5_expert_mm with 64 rows per threadgroup: 256 threads. */
+kernel void kernel_m5_expert_mm64(
+        constant m5_mm_args &a,
+        device const float *x, device const int *lists, device const int *counts,
+        device const int *slots, device const char *weights, device float *out,
+        uint3 group [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint e = group.y, row = group.x * 64u;
+    const uint n = counts[e];
+    if (!n) return;
+    device const int *list = lists + e * a.tokens;
+    const uint slot = a.streamed ? uint(slots[list[0]]) : e;
+    device const char *w = weights + ((uint64_t)slot * a.rows + row + tid / 4) * a.stride;
+    /* A (64 rows x 32), then up to 64 routes x 32; the output transpose
+     * (routes x 64 rows) reuses the whole buffer after the K loop. */
+    threadgroup float AB[64 * 32 + 64 * 32];
+    threadgroup float *A = AB, *B = AB + 64 * 32;
+    if (n <= 8) m5_expert_tile_r<8, 64>(a, x, w, list, out, n, row, group, tid, sg, A, B);
+    else if (n <= 16) m5_expert_tile_r<16, 64>(a, x, w, list, out, n, row, group, tid, sg, A, B);
+    else if (n <= M5_EXPERT_N64_MIN) m5_expert_tile_r<32, 64>(a, x, w, list, out, n, row, group, tid, sg, A, B);
+    else m5_expert_tile_r<64, 64>(a, x, w, list, out, n, row, group, tid, sg, A, B);
+}
+
+/* The nibble values of ds4_metal_mxfp4_values are exact in half. */
+static constant half m5_mxfp4_mm_values[16] = {
+     0.0h,  0.5h,  1.0h,  1.5h,  2.0h,  3.0h,  4.0h,  6.0h,
+    -0.0h, -0.5h, -1.0h, -1.5h, -2.0h, -3.0h, -4.0h, -6.0h,
+};
+
+/* Two adjacent weights of a row, for each 8-column step k of a 32-column
+ * block. Same values and product order as qwen4_mm_stage8. */
+template<uint Q> struct m5_block_pairs;
+
+template<> struct m5_block_pairs<39> {
+    float scale;
+    uint4 q;
+    void load(device const char *row, uint b, uint col) {
+        device const uchar *p = (device const uchar *)row + 17u * b;
+        scale = ds4_metal_e8m0_to_f32(p[0]);
+        p += 1u + col;
+        q = uint4(p[0], p[1], p[8], p[9]);
+    }
+    float2 get(uint k) const {
+        const uint2 c = ((k & 1u) ? q.zw : q.xy) >> ((k >> 1) * 4u);
+        return scale * float2(half2(m5_mxfp4_mm_values[c.x & 15u], m5_mxfp4_mm_values[c.y & 15u]));
+    }
+};
+
+template<> struct m5_block_pairs<10> {
+    float2 ds, dm;
+    uint4 q[2];
+    uint shift;
+    void load(device const char *row, uint b, uint col) {
+        device const uchar *p = (device const uchar *)row + 84u * (b >> 3);
+        const float2 d = float2(*(device const half *)(p + 80), *(device const half *)(p + 82));
+        const uint2 sc = uint2(p[2u * (b & 7u)], p[2u * (b & 7u) + 1u]);
+        ds = d.x * float2(sc & 15u);
+        dm = d.y * float2(sc >> 4);
+        shift = (b & 3u) * 2u;
+        p += 16u + 32u * ((b >> 2) & 1u) + col;
+        q[0] = uint4(p[0], p[1], p[8], p[9]);
+        q[1] = uint4(p[16], p[17], p[24], p[25]);
+    }
+    float2 get(uint k) const {
+        const uint4 c = q[k >> 1];
+        return ds[k >> 1] * float2((((k & 1u) ? c.zw : c.xy) >> shift) & 3u) - dm[k >> 1];
+    }
+};
+
+/* Multiply 32 expert rows by N * 8 routes inside one SIMD group. Every operand
+ * is built in registers from device memory, so there is no threadgroup memory
+ * and no barrier. The 8x8 multiply-accumulates over K are those of
+ * m5_expert_tile. After GiorgioOppo's m5_mxfp4_reg16_tile (antirez/ds4#1465). */
+template<uint N, uint Q>
+static inline void m5_expert_reg_tile(
+        constant m5_mm_args &a, device const float *x, device const char *w,
+        device const int *list, device float *out, uint n, uint row,
+        uint first, short2 xy) {
+    constexpr uint M = 4;
+    simdgroup_float8x8 acc[M][N];
+    device const float *src[N][2];
+    uint pair[N][2];
+    bool live[N][2];
+    FOR_UNROLL (uint j = 0; j < N; j++) {
+        FOR_UNROLL (uint c = 0; c < 2; c++) {
+            const uint route = first + j * 8u + uint(xy.x) + c;
+            live[j][c] = route < n;
+            pair[j][c] = live[j][c] ? uint(list[route]) : 0u;
+            src[j][c] = x + (uint64_t)(a.up ? pair[j][c] / a.top_k : pair[j][c]) * a.cols + uint(xy.y);
+        }
+        FOR_UNROLL (uint i = 0; i < M; i++) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0);
+    }
+    for (uint b = 0; b < a.cols / 32u; b++) {
+        m5_block_pairs<Q> block[M];
+        FOR_UNROLL (uint i = 0; i < M; i++) block[i].load(w + i * 8u * a.stride, b, uint(xy.x));
+        FOR_UNROLL (uint k = 0; k < 4; k++) {
+            simdgroup_float8x8 r[N];
+            FOR_UNROLL (uint j = 0; j < N; j++) {
+                r[j].thread_elements()[0] = src[j][0][b * 32u + k * 8u];
+                r[j].thread_elements()[1] = src[j][1][b * 32u + k * 8u];
+            }
+            FOR_UNROLL (uint i = 0; i < M; i++) {
+                simdgroup_float8x8 l;
+                const float2 v = block[i].get(k);
+                l.thread_elements()[0] = v.x;
+                l.thread_elements()[1] = v.y;
+                FOR_UNROLL (uint j = 0; j < N; j++) simdgroup_multiply_accumulate(acc[i][j], l, r[j], acc[i][j]);
+            }
+        }
+    }
+    FOR_UNROLL (uint j = 0; j < N; j++) {
+        FOR_UNROLL (uint c = 0; c < 2; c++) {
+            if (!live[j][c]) continue;
+            device float *dst = out + (uint64_t)pair[j][c] * a.rows + row + uint(xy.y);
+            FOR_UNROLL (uint i = 0; i < M; i++) {
+                const float y = acc[i][j].thread_elements()[c];
+                dst[8u * i] = a.up ? m5_sqrelu_val(y, a.clamp_scale) : y;
+            }
+        }
+    }
+}
+
+/* Rows are a multiple of 32.
+ * Grid: (ceil(rows / 128), n_experts, tiles); threadsPerThreadgroup = (128, 1, 1) */
+template<uint Q>
+kernel void kernel_m5_expert_mm_reg(
+        constant m5_mm_args &a,
+        device const float *x, device const int *lists, device const int *counts,
+        device const int *slots, device const char *weights, device float *out,
+        uint3 group [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint e = group.y, row = (group.x * 4u + sg) * 32u;
+    const uint n = counts[e];
+    if (group.z * 16u >= n || row >= a.rows) return;
+    device const int *list = lists + e * a.tokens;
+    const uint slot = a.streamed ? uint(slots[list[0]]) : e;
+    const short2 xy = dsv41_mma_coord(lane);
+    device const char *w = weights + ((uint64_t)slot * a.rows + row + uint(xy.y)) * a.stride;
+    for (uint first = group.z * 16u; first < n; first += 16u * a.tiles) {
+        if (n - first <= 8) m5_expert_reg_tile<1, Q>(a, x, w, list, out, n, row, first, xy);
+        else m5_expert_reg_tile<2, Q>(a, x, w, list, out, n, row, first, xy);
+    }
+}
+
+typedef decltype(kernel_m5_expert_mm_reg<39>) m5_expert_mm_reg_fn;
+template [[host_name("kernel_m5_expert_mm_reg_mxfp4")]] kernel m5_expert_mm_reg_fn kernel_m5_expert_mm_reg<39>;
+template [[host_name("kernel_m5_expert_mm_reg_q2k")]] kernel m5_expert_mm_reg_fn kernel_m5_expert_mm_reg<10>;
 
 struct ds4_metal_args_m5_moe_up {
     uint32_t n_tokens;

@@ -81,6 +81,122 @@ static void fill_matrix(block_mxfp4 *matrix, uint32_t salt) {
     }
 }
 
+/* Mistral 5 grouped experts: MXFP4 and Q2_K products against a double-precision
+ * reference. Route counts cover empty, partial, full and split tiles. The rows
+ * do not fill the last threadgroup, and the slots map experts out of order. */
+static double m5_group_weight(const uint8_t *row, uint32_t type, uint32_t i) {
+    if (type == MXFP4_TYPE) {
+        const uint8_t *b = row + i / 32u * 17u;
+        const uint8_t q = b[1u + i % 16u];
+        return (double)e8m0_to_f32(b[0]) * mxfp4_values[i % 32u < 16u ? q & 15u : q >> 4u];
+    }
+    const uint8_t *b = row + i / 256u * 84u;
+    const uint32_t j = i % 256u;
+    const uint8_t sc = b[j / 16u];
+    const uint8_t q = (b[16u + j / 128u * 32u + j % 32u] >> (j % 128u / 32u * 2u)) & 3u;
+    /* The test blocks use d = 1/16 and dmin = 1/8. */
+    return (sc & 15u) * q / 16.0 - (sc >> 4u) / 8.0;
+}
+
+static int test_m5_grouped_experts(uint32_t type) {
+    enum { NE = 10, T = 300, K = 2, COLS = 256, ROWS = 160, PAIRS = T * K };
+    static const uint32_t want[NE] = { 0, 1, 7, 8, 9, 16, 17, 31, 211, 300 };
+    const uint32_t stride = type == MXFP4_TYPE ? COLS / 32 * 17 : COLS / 256 * 84;
+    const uint64_t bytes = (uint64_t)NE * ROWS * stride;
+    int32_t *lists = calloc(NE * T, sizeof(int32_t)), counts[NE] = {0}, slots[PAIRS];
+    uint8_t *w = malloc(bytes);
+    float *x = malloc(PAIRS * COLS * sizeof(float)), *out = malloc(PAIRS * ROWS * sizeof(float));
+    int ok = lists && w && x && out;
+    uint32_t seed = 7;
+    for (uint64_t i = 0; ok && i < bytes; i++) {
+        seed = seed * 1664525u + 1013904223u;
+        w[i] = (uint8_t)(seed >> 24);
+        if (type == MXFP4_TYPE) {
+            if (i % 17u == 0) w[i] = (uint8_t)(121u + w[i] % 5u);
+        } else if (i % 84u >= 80u) {
+            const uint16_t half[2] = { 0x2c00u, 0x3000u };
+            w[i] = ((const uint8_t *)half)[i % 84u - 80u];
+        }
+    }
+    /* Give every pair to one expert, in token order: the counts sum to PAIRS. */
+    uint32_t e = 0;
+    for (uint32_t p = 0; ok && p < PAIRS; p++) {
+        while (e < NE && (uint32_t)counts[e] == want[e]) e++;
+        slots[p] = (int32_t)((e * 7u + 3u) % NE);
+        lists[e * T + counts[e]++] = (int32_t)p;
+    }
+    for (uint32_t i = 0; ok && i < PAIRS * COLS; i++) x[i] = (float)((int)(i * 37u % 101u) - 50) / 80.0f;
+
+    ds4_gpu_tensor *gw = ds4_gpu_tensor_alloc(bytes), *gx = ds4_gpu_tensor_alloc(PAIRS * COLS * 4);
+    ds4_gpu_tensor *gl = ds4_gpu_tensor_alloc(NE * T * 4), *gc = ds4_gpu_tensor_alloc(sizeof(counts));
+    ds4_gpu_tensor *gs = ds4_gpu_tensor_alloc(sizeof(slots)), *go = ds4_gpu_tensor_alloc(PAIRS * ROWS * 4);
+    ok = ok && gw && gx && gl && gc && gs && go && ds4_gpu_tensor_write(gw, 0, w, bytes) &&
+         ds4_gpu_tensor_write(gx, 0, x, PAIRS * COLS * 4) && ds4_gpu_tensor_write(gl, 0, lists, NE * T * 4) &&
+         ds4_gpu_tensor_write(gc, 0, counts, sizeof(counts)) && ds4_gpu_tensor_write(gs, 0, slots, sizeof(slots));
+    for (int up = 0; ok && up < 2; up++) {
+        const float clamp = 16.0f;
+        double worst = 0.0;
+        ok = ds4_gpu_m5_expert_mm_tensor(go, gx, gl, gc, gs, gw, NULL, 0, 0, type, NE, NE, T, K,
+                                         COLS, ROWS, up, clamp) &&
+             ds4_gpu_tensor_read(go, 0, out, PAIRS * ROWS * 4);
+        for (uint32_t p = 0; ok && p < PAIRS; p++) {
+            const float *v = x + (uint64_t)(up ? p / K : p) * COLS;
+            for (uint32_t r = 0; r < ROWS; r++) {
+                const uint8_t *row = w + ((uint64_t)slots[p] * ROWS + r) * stride;
+                double y = 0.0;
+                for (uint32_t i = 0; i < COLS; i++) y += m5_group_weight(row, type, i) * v[i];
+                if (up) { y = clamp * tanh(y / clamp); y = y > 0.0 ? y * y : 0.0; }
+                const double err = fabs(out[(uint64_t)p * ROWS + r] - y) / (1.0 + fabs(y));
+                if (!(err <= worst)) worst = err;
+            }
+        }
+        fprintf(stderr, "MXFP4 Metal m5 grouped experts type=%u up=%d error=%g\n", type, up, worst);
+        ok = ok && worst < 2e-5;
+    }
+    ds4_gpu_tensor_free(gw); ds4_gpu_tensor_free(gx); ds4_gpu_tensor_free(gl);
+    ds4_gpu_tensor_free(gc); ds4_gpu_tensor_free(gs); ds4_gpu_tensor_free(go);
+    free(lists); free(w); free(x); free(out);
+    if (!ok) fprintf(stderr, "MXFP4 Metal m5 grouped experts FAILED\n");
+    return ok;
+}
+
+/* The batched router gate must repeat the one-row product bit for bit, or the
+ * chosen experts would depend on the prefill chunk. The last tile is short.
+ * Replaces the model map, so run it last. */
+static int test_m5_gate_rows(void) {
+    enum { IN = 3072, OUT = 12, T = 21 };
+    const uint64_t page = (uint64_t)getpagesize();
+    const uint64_t bytes = align_up((uint64_t)IN * OUT * sizeof(float), page);
+    void *map = NULL;
+    float *x = malloc(T * IN * sizeof(float)), *a = malloc(T * OUT * sizeof(float)), *b = malloc(T * OUT * sizeof(float));
+    int ok = posix_memalign(&map, (size_t)page, (size_t)bytes) == 0 && x && a && b;
+    uint32_t seed = 11;
+    for (uint32_t i = 0; ok && i < (OUT + T) * IN; i++) {
+        seed = seed * 1664525u + 1013904223u;
+        const float v = ((float)(seed >> 8) / 8388608.0f - 1.0f) * (i % 97u ? 1.0f : 50.0f);
+        if (i < OUT * IN) ((float *)map)[i] = v;
+        else x[i - OUT * IN] = v;
+    }
+    ds4_gpu_tensor *gx = ds4_gpu_tensor_alloc(T * IN * 4), *go = ds4_gpu_tensor_alloc(T * OUT * 4);
+    ok = ok && gx && go && ds4_gpu_set_model_map(map, bytes) && ds4_gpu_tensor_write(gx, 0, x, T * IN * 4) &&
+         ds4_gpu_m5_matmul_f32_tok_tensor(go, map, bytes, 0, IN, OUT, gx, T) &&
+         ds4_gpu_tensor_read(go, 0, a, T * OUT * 4);
+    for (uint32_t t = 0; ok && t < T; t++) {
+        ds4_gpu_tensor *vx = ds4_gpu_tensor_view(gx, (uint64_t)t * IN * 4, IN * 4);
+        ds4_gpu_tensor *vo = ds4_gpu_tensor_view(go, (uint64_t)t * OUT * 4, OUT * 4);
+        ok = vx && vo && ds4_gpu_matmul_f32_tensor(vo, map, bytes, 0, IN, OUT, vx, 1);
+        ds4_gpu_tensor_free(vx);
+        ds4_gpu_tensor_free(vo);
+    }
+    ok = ok && ds4_gpu_tensor_read(go, 0, b, T * OUT * 4) && memcmp(a, b, T * OUT * 4) == 0;
+    fprintf(stderr, "MXFP4 Metal m5 batched gate rows %s\n", ok ? "exact" : "FAILED");
+    ds4_gpu_tensor_free(gx);
+    ds4_gpu_tensor_free(go);
+    free(x); free(a); free(b);
+    /* The backend may still hold the map until cleanup. */
+    return ok;
+}
+
 static int compare_values(const char *name, const float *actual,
                           const float *expected, uint64_t count,
                           float tolerance) {
@@ -774,6 +890,8 @@ int main(void) {
     ds4_gpu_tensor_free(weights_tensor);
     ds4_gpu_tensor_free(selected_tensor);
     ds4_gpu_tensor_free(x_tensor);
+    if (!test_m5_grouped_experts(MXFP4_TYPE) || !test_m5_grouped_experts(10u)) ok = 0;
+    if (!test_m5_gate_rows()) ok = 0;
     ds4_gpu_cleanup();
     free(out_fast);
     free(experts_fast);
