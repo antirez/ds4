@@ -229,6 +229,55 @@ static void test_payload_tokens(void) {
     fclose(fp);
 }
 
+/* A tool call can finish on the first token of an accepted Mistral pair.
+ * The following tool result must extend that checkpoint directly. */
+static void test_m5_mtp_rewind(void) {
+    const ds4_shape shape = g_ds4_shape;
+    const ds4_mistral5_cfg cfg = g_ds4_m5;
+    g_ds4_shape = DS4_SHAPE_MISTRAL5_MINI;
+    g_ds4_shape.n_nextn_predict = 1;
+    g_ds4_m5 = (ds4_mistral5_cfg){
+        .n_blocks = 2, .block = {{.mixer = 'M'}, {.mixer = '*'}},
+        .gdp_v_head = 1, .gdp_qk_head = 1, .gdp_qk_head_dim = 2,
+        .gdp_v_head_dim = 2, .gdp_num_householder = 2, .gdp_conv_kernel = 3,
+    };
+    ds4_engine e = {.backend = DS4_BACKEND_CPU};
+    ds4_session *s = calloc(1, sizeof(*s));
+    assert(s);
+    s->engine = &e;
+    s->ctx_size = 16;
+    s->logits = xcalloc(DS4_N_VOCAB, sizeof(float));
+    s->m5_verify_logits = xcalloc(2 * DS4_N_VOCAB, sizeof(float));
+    s->m5_state_ready = true;
+    mistral5_ref_state *st = &s->m5_state;
+    mistral5_ref_state_init(st, s->ctx_size);
+    for (int i = 0; i < 9; i++) ds4_tokens_push(&s->checkpoint, i);
+    s->checkpoint_valid = true;
+    s->m5_rewind_end = 9;
+    s->m5_rewind_mtp_pos = 2;
+    st->mtp_pos = 3;
+    st->last_h_prev[0] = 4;
+    st->snap_gdp_state[0][0] = 5;
+    st->snap_gdp_k_hist[0][0] = 6;
+    s->m5_verify_logits[11] = 7;
+    s->logits[12] = 8;
+    assert(!ds4_session_rewind_speculative(s, 7));
+    assert(ds4_session_pos(s) == 9 && ds4_session_argmax(s) == 12);
+    ds4_session_rewind(s, 8);
+    assert(ds4_session_common_prefix(s, &s->checkpoint) == 8);
+    assert(st->mtp_pos == 2 && st->last_h[0] == 4);
+    assert(st->gdp_state[0][0] == 5 && st->gdp_k_hist[0][0] == 6);
+    assert(ds4_session_argmax(s) == 11);
+    /* A replacement at the same position must not revive the old pair. */
+    ds4_tokens_push(&s->checkpoint, 13);
+    assert(!ds4_session_rewind_speculative(s, 8));
+    ds4_session_rewind(s, 8);
+    assert(!ds4_session_checkpoint_valid(s));
+    ds4_session_free(s);
+    g_ds4_m5 = cfg;
+    g_ds4_shape = shape;
+}
+
 static void test_snapshot_bytes(void) {
     const ds4_shape saved_shape = g_ds4_shape;
     const uint32_t saved_ratio = g_ds4_compress_ratios[0];
@@ -881,6 +930,7 @@ int main(void) {
     test_vision_prefix();
     test_vision_fingerprint_prefix();
     test_rewind();
+    test_m5_mtp_rewind();
     test_session_memory();
     test_payload_tokens();
     test_snapshot_bytes();
