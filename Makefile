@@ -156,6 +156,25 @@ test-v41-ssd-pairs: ds4-bench
 	grep -q 'Metal V4.1 streaming pairs' "$$dir/progressive.log" || { echo "Progressive path was not exercised"; exit 1; }; \
 	test -s "$$dir/reference.bin" && cmp "$$dir/reference.bin" "$$dir/progressive.bin"
 
+# Compare every logit with the path that reads the routed ids back before the
+# routed experts run. A cold, small cache exercises hit and miss layers.
+.PHONY: test-v41-ssd-optimistic
+test-v41-ssd-optimistic: ds4-bench
+	@set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
+	for mode in reference optimistic; do \
+	    unset DS4_METAL_DISABLE_V41_OPTIMISTIC_MOE; \
+	    if test "$$mode" = reference; then export DS4_METAL_DISABLE_V41_OPTIMISTIC_MOE=1; fi; \
+	    DS4_METAL_STREAMING_EXPERT_SPLIT_PROFILE=1 DS4_BENCH_DECODE_LOGITS_HASH=1 \
+	    DS4_BENCH_DECODE_LOGITS_DUMP="$$dir/$$mode.bin" ./ds4-bench --metal -m "$(V41_GGUF)" \
+	        --ssd-streaming --ssd-streaming-cold --ssd-streaming-cache-experts 16GB \
+	        --ctx-start 64 --ctx-max 64 --gen-tokens 16 --teacher-forced-decode \
+	        --prompt-file speed-bench/promessi_sposi.txt \
+	        --csv "$$dir/$$mode.csv" 2>"$$dir/$$mode.log" || { cat "$$dir/$$mode.log"; exit 1; }; \
+	    test "$$(grep -c '^ds4-bench: decode-hash ' "$$dir/$$mode.log")" -eq 16; \
+	done; \
+	grep -q 'Metal V4.1 optimistic MoE' "$$dir/optimistic.log" || { echo "Optimistic path was not exercised"; exit 1; }; \
+	test -s "$$dir/reference.bin" && cmp "$$dir/reference.bin" "$$dir/optimistic.bin"
+
 tests/test_v41_indexer_score.o: tests/test_v41_indexer_score.c ds4_gpu.h
 	$(CC) $(CFLAGS) -I. -c -o $@ $<
 
