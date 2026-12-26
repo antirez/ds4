@@ -46047,6 +46047,14 @@ struct ds4_vocab {
     int arg_value_start_id;
     int arg_value_end_id;
     int dsml_id;
+    int ref_start_id;
+    int ref_end_id;
+    int box_start_id;
+    int box_end_id;
+    int point_start_id;
+    int point_end_id;
+    int polygon_start_id;
+    int polygon_end_id;
     int im_start_id;
     int im_end_id;
     int endoftext_id;
@@ -47340,6 +47348,14 @@ static void vocab_load(ds4_vocab *vocab, const ds4_model *model) {
     vocab->im_start_id = -1;
     vocab->im_end_id = -1;
     vocab->endoftext_id = -1;
+    vocab->ref_start_id = -1;
+    vocab->ref_end_id = -1;
+    vocab->box_start_id = -1;
+    vocab->box_end_id = -1;
+    vocab->point_start_id = -1;
+    vocab->point_end_id = -1;
+    vocab->polygon_start_id = -1;
+    vocab->polygon_end_id = -1;
     vocab->inst_start_id = -1;
     vocab->inst_end_id = -1;
     vocab->sys_start_id = -1;
@@ -47455,6 +47471,18 @@ static void vocab_load(ds4_vocab *vocab, const ds4_model *model) {
     vocab->arg_value_start_id = -1;
     vocab->arg_value_end_id = -1;
     vocab->dsml_id = vocab_lookup(vocab, "｜DSML｜");
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41) {
+        /* Visual grounding markers. The model emits them in replies, so a
+         * reply replayed in the next prompt must map back to the same ids. */
+        vocab->ref_start_id = vocab_lookup_optional(vocab, "<｜ref｜>");
+        vocab->ref_end_id = vocab_lookup_optional(vocab, "<｜/ref｜>");
+        vocab->box_start_id = vocab_lookup_optional(vocab, "<｜box｜>");
+        vocab->box_end_id = vocab_lookup_optional(vocab, "<｜/box｜>");
+        vocab->point_start_id = vocab_lookup_optional(vocab, "<｜point｜>");
+        vocab->point_end_id = vocab_lookup_optional(vocab, "<｜/point｜>");
+        vocab->polygon_start_id = vocab_lookup_optional(vocab, "<｜polygon｜>");
+        vocab->polygon_end_id = vocab_lookup_optional(vocab, "<｜/polygon｜>");
+    }
 }
 
 static void vocab_free(ds4_vocab *vocab) {
@@ -47721,6 +47749,14 @@ static bool special_token_at(const ds4_vocab *vocab, const char *p, int *token, 
         {"<arg_value>",            vocab->arg_value_start_id},
         {"</arg_value>",           vocab->arg_value_end_id},
         {"｜DSML｜",                vocab->dsml_id},
+        {"<｜ref｜>",              vocab->ref_start_id},
+        {"<｜/ref｜>",             vocab->ref_end_id},
+        {"<｜box｜>",              vocab->box_start_id},
+        {"<｜/box｜>",             vocab->box_end_id},
+        {"<｜point｜>",            vocab->point_start_id},
+        {"<｜/point｜>",           vocab->point_end_id},
+        {"<｜polygon｜>",          vocab->polygon_start_id},
+        {"<｜/polygon｜>",         vocab->polygon_end_id},
         {"<|im_start|>",           vocab->im_start_id},
         {"<|im_end|>",             vocab->im_end_id},
         {"<|endoftext|>",          vocab->endoftext_id},
