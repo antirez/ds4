@@ -74178,6 +74178,74 @@ static void m5_vis_cpu(const ds4_model *vm, const ds4_mistral5_vision_weights *v
     free(sc); free(fu); free(fg); free(tmp); free(O); free(Vbuf); free(Kbuf); free(Q); free(xn);
 }
 
+typedef struct {
+    uint32_t first, last;
+    float left, middle, right;
+} m5_vis_span;
+
+/* OpenCV INTER_AREA uses two taps on both axes if either axis grows. */
+static m5_vis_span m5_vis_area_span(uint32_t i, uint32_t src, uint32_t dst, bool grow) {
+    if (src == dst) return (m5_vis_span){i, i, 1, 0, 0};
+    if (grow) {
+        /* Preserve OpenCV's rounded reciprocal at pixel boundaries even under fast math. */
+        const volatile double zoom = (double)dst / src;
+        const volatile double scale = 1.0 / zoom;
+        const uint32_t first = (uint32_t)(i * scale);
+        float f = (float)((double)(i + 1) - (first + 1) * zoom);
+        f = f > 0 ? f - floorf(f) : 0;
+        if (first + 1 == src || !f) return (m5_vis_span){first, first, 1, 0, 0};
+        return (m5_vis_span){first, first + 1, 1 - f, 0, f};
+    }
+
+    /* Count overlapping source pixels in units of 1/dst. Ignore edges at most 0.001 pixels wide. */
+    const uint64_t start = (uint64_t)i * src, end = start + src;
+    const uint32_t first = start / dst, last = (end - 1) / dst;
+    const uint32_t left = dst - start % dst, right = (end - 1) % dst + 1;
+    return (m5_vis_span){first, last,
+                         1000u * left > dst ? (float)left / src : 0,
+                         (float)dst / src,
+                         1000u * right > dst ? (float)right / src : 0};
+}
+
+static float m5_vis_weight(m5_vis_span span, uint32_t pos) {
+    return pos == span.first ? span.left : pos == span.last ? span.right : span.middle;
+}
+
+static float *m5_vis_patches(const ds4_mistral5_vision_weights *vw, const ds4_image *image,
+                             uint32_t tw, uint32_t th) {
+    const uint32_t P = vw->patch_size;
+    const bool grow = tw > image->width || th > image->height;
+    m5_vis_span *cols = xmalloc((size_t)tw * sizeof(*cols));
+    for (uint32_t x = 0; x < tw; x++) cols[x] = m5_vis_area_span(x, image->width, tw, grow);
+
+    /* Write normalized RGB directly in [patch, channel, y, x] order. */
+    float *patches = xmalloc((size_t)3 * th * tw * sizeof(float));
+    for (uint32_t y = 0; y < th; y++) {
+        const m5_vis_span sy = m5_vis_area_span(y, image->height, th, grow);
+        for (uint32_t x = 0; x < tw; x++) {
+            const m5_vis_span sx = cols[x];
+            float rgb[3] = {0};
+            for (uint32_t j = sy.first; j <= sy.last; j++) {
+                const uint8_t *row = image->rgb + (size_t)j * image->width * 3;
+                float sum[3] = {0};
+                for (uint32_t i = sx.first; i <= sx.last; i++) {
+                    const float weight = m5_vis_weight(sx, i);
+                    for (uint32_t c = 0; c < 3; c++) sum[c] += weight * row[3 * i + c];
+                }
+                const float weight = m5_vis_weight(sy, j);
+                for (uint32_t c = 0; c < 3; c++) rgb[c] += weight * sum[c];
+            }
+            const size_t patch = (size_t)(y / P) * (tw / P) + x / P;
+            for (uint32_t c = 0; c < 3; c++) {
+                const float val = rgb[c] / 255.0f;
+                patches[((patch * 3 + c) * P + y % P) * P + x % P] = (val - vw->mean[c]) / vw->std[c];
+            }
+        }
+    }
+    free(cols);
+    return patches;
+}
+
 static int mistral5_vision_encode_image(
         const ds4_model                   *vm,
         const ds4_mistral5_vision_weights *vw,
@@ -74200,13 +74268,14 @@ static int mistral5_vision_encode_image(
     const uint32_t unit = P * S;
     uint32_t th = image->height, tw = image->width;
     const uint32_t max_side = vw->max_image_size;
+    /* mistral-common rounds scaled pixels to even at ties, then covers the full image. */
     if (th > max_side || tw > max_side) {
-        const double sc = (double)max_side / (double)(th > tw ? th : tw);
-        th = (uint32_t)lround((double)th * sc);
-        tw = (uint32_t)lround((double)tw * sc);
+        const volatile double ratio = (double)(th > tw ? th : tw) / max_side;
+        th = (uint32_t)nearbyint(th / ratio);
+        tw = (uint32_t)nearbyint(tw / ratio);
     }
-    th = ((th + unit / 2u) / unit) * unit;
-    tw = ((tw + unit / 2u) / unit) * unit;
+    th = ((th + unit - 1u) / unit) * unit;
+    tw = ((tw + unit - 1u) / unit) * unit;
     if (th < unit) th = unit;
     if (tw < unit) tw = unit;
     if (th > max_side) th = (max_side / unit) * unit;
@@ -74218,51 +74287,8 @@ static int mistral5_vision_encode_image(
     const uint32_t Nm = Hm * Wm;
     const uint32_t D = vw->dim, HD = vw->head_dim, E = vw->proj_dim;
 
-    /* 1. Bilinear resize + CLIP RGB normalization into CHW float buffer */
-    float *chw = xmalloc((size_t)3u * th * tw * sizeof(float));
-    for (uint32_t y = 0; y < th; y++) {
-        const double sy = ((double)y + 0.5) * (double)image->height / (double)th - 0.5;
-        int y0 = (int)floor(sy);
-        const double fy = sy - (double)y0;
-        int y1 = y0 + 1;
-        if (y0 < 0) y0 = 0;
-        if (y1 >= (int)image->height) y1 = (int)image->height - 1;
-        for (uint32_t x = 0; x < tw; x++) {
-            const double sx = ((double)x + 0.5) * (double)image->width / (double)tw - 0.5;
-            int x0 = (int)floor(sx);
-            const double fx = sx - (double)x0;
-            int x1 = x0 + 1;
-            if (x0 < 0) x0 = 0;
-            if (x1 >= (int)image->width) x1 = (int)image->width - 1;
-            const uint8_t *p00 = image->rgb + ((size_t)y0 * image->width + (size_t)x0) * 3u;
-            const uint8_t *p01 = image->rgb + ((size_t)y0 * image->width + (size_t)x1) * 3u;
-            const uint8_t *p10 = image->rgb + ((size_t)y1 * image->width + (size_t)x0) * 3u;
-            const uint8_t *p11 = image->rgb + ((size_t)y1 * image->width + (size_t)x1) * 3u;
-            for (uint32_t c = 0; c < 3u; c++) {
-                const double v0 = (double)p00[c] * (1.0 - fx) + (double)p01[c] * fx;
-                const double v1 = (double)p10[c] * (1.0 - fx) + (double)p11[c] * fx;
-                const float val = (float)((v0 * (1.0 - fy) + v1 * fy) / 255.0);
-                chw[((size_t)c * th + y) * tw + x] = (val - vw->mean[c]) / vw->std[c];
-            }
-        }
-    }
-
-    /* 2. Extract non-overlapping patches [Np, 3*P*P] in [C, py, px] order */
-    const uint32_t patch_dim = 3u * P * P;
-    float *patches = xmalloc((size_t)Np * patch_dim * sizeof(float));
-    for (uint32_t py = 0; py < Hp; py++) {
-        for (uint32_t px = 0; px < Wp; px++) {
-            float *dst = patches + ((size_t)py * Wp + px) * patch_dim;
-            uint32_t k = 0;
-            for (uint32_t c = 0; c < 3u; c++) {
-                for (uint32_t dy = 0; dy < P; dy++) {
-                    const float *row = chw + ((size_t)c * th + (py * P + dy)) * tw + (px * P);
-                    for (uint32_t dx = 0; dx < P; dx++) dst[k++] = row[dx];
-                }
-            }
-        }
-    }
-    free(chw);
+    /* 1-2. Resize, normalize and extract patches. */
+    float *patches = m5_vis_patches(vw, image, tw, th);
 
     /* 3. patch_conv + ln_pre */
     float *h = xmalloc((size_t)Np * D * sizeof(float));

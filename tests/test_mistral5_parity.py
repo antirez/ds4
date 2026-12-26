@@ -1140,19 +1140,23 @@ def test_vision_multimodal_parity(tmp: str) -> None:
             "--quant", vis_quant,
         ])
 
-        # 1. Verify --dump-tokens emits exact Pixtral 2D grid: [IMG]*3 [IMG_BREAK] [IMG]*3 [IMG_END]
-        p_tok = run(
-            [DS4_BIN, "--cpu", "-m", llm_gguf, "--vision", vis_gguf, "--image", img1,
-             "--dump-tokens", "-p", "Hi", "--nothink"],
-            env=lock_env,
-        )
-        m = re.search(r"\[([0-9,\s]+)\]", p_tok.stdout)
-        assert m, f"Missing token list in multimodal dump:\n{p_tok.stdout}"
-        ids = [int(x.strip()) for x in m.group(1).split(",") if x.strip()]
-        # 48x32 with patch=8, merge=2 => grid 3x2: [10, 10, 10, 12, 10, 10, 10, 13]
-        expected_grid = [10, 10, 10, 12, 10, 10, 10, 13]
-        found_grid = any(ids[i : i + len(expected_grid)] == expected_grid for i in range(len(ids)))
-        assert found_grid, f"Expected Pixtral grid {expected_grid} in tokens {ids}"
+        # mistral-common covers partial patches and rounds scaled pixel ties to even.
+        cases = [(48, 32, 3, 2)]
+        if vis_quant == "f32":
+            cases += [(33, 17, 3, 2), (128, 33, 4, 1), (1, 512, 1, 4)]
+        for width, height, cols, rows in cases:
+            path = img1
+            if (width, height) != (48, 32):
+                path = os.path.join(tmp, f"grid_{width}x{height}.png")
+                _write_rgb_png(path, width, height, "gradient")
+            dump = run([DS4_BIN, "--cpu", "-m", llm_gguf, "--vision", vis_gguf,
+                        "--image", path, "--dump-tokens", "-p", "Hi", "--nothink"], env=lock_env)
+            m = re.search(r"\[([0-9,\s]+)\]", dump.stdout)
+            assert m, f"Missing token list in multimodal dump:\n{dump.stdout}"
+            ids = [int(i) for i in m.group(1).split(",") if i.strip()]
+            grid = ([10] * cols + [12]) * rows
+            grid[-1] = 13
+            assert [i for i in ids if i in (10, 12, 13)] == grid, (width, height, ids)
 
         # 2. Verify multimodal generation CPU vs GPU vs GPU SSD streaming
         prompt = ["--image", img1, "-p", "Describe", "--nothink", "-n", "10",
