@@ -76234,10 +76234,13 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
 #ifdef __APPLE__
             /* Share loads across short batches or use paired products
              * for a full block. Both preserve the original route order. */
-            const bool nano = ((T >= 8u && T < 64u) || T == 2048u) && !g->ssd_streaming &&
+            // The two rows of an MTP verification often select the same
+            // expert. Reuse the short-batch products for those rows only.
+            const bool verify = all_logits && T == 2u;
+            const bool nano = (verify || (T >= 8u && T < 64u) || T == 2048u) && !g->ssd_streaming &&
                 up == DS4_TENSOR_MXFP4 && down == DS4_TENSOR_Q2_K && LD == 768 && FE == 4096 &&
                 K == 10 && NE == 512 && ds4_gpu_m5_nano_tuning();
-            const uint32_t min_group = nano && T < 64u ? 8u : 64u;
+            const uint32_t min_group = nano && T < 64u ? T : 64u;
 #else
             const uint32_t min_group = 96;
 #endif
@@ -76266,10 +76269,10 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
                             l->ffn_down_exps->abs_offset, g_ds4_m5.sqrelu_clamp);
                 } else if ((T == 2048u || T == 4096u || T == 6144u) &&
                            LD == 1536u && FE == 7168u && NE == 512u && K == 10u &&
-                           up == DS4_TENSOR_MXFP4 && down == DS4_TENSOR_MXFP4 &&
+                           up == down && (up == DS4_TENSOR_MXFP4 || up == DS4_TENSOR_Q2_K) &&
                            ds4_gpu_m5_flash_tuning()) {
                     ok = ok && ds4_gpu_m5_flash_pair_tensor(part, g->moe_h, g->latent,
-                            lists, counts, ids, g->ssd_up_pool, g->ssd_dn_pool, nw, T,
+                            lists, counts, ids, g->ssd_up_pool, g->ssd_dn_pool, nw, T, up,
                             m->map, m->size, l->ffn_up_exps->abs_offset,
                             l->ffn_down_exps->abs_offset, g_ds4_m5.sqrelu_clamp);
                 } else

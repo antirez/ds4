@@ -3978,14 +3978,15 @@ int ds4_gpu_m5_nano_pair_tensor(
         ds4_gpu_tensor *out, ds4_gpu_tensor *mid, const ds4_gpu_tensor *x,
         const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts, const ds4_gpu_tensor *ids,
         const void *map, uint64_t size, uint64_t up_offset, uint64_t down_offset, float clamp);
-/* Full Flash MXFP4 batch. With SSD streaming, ids holds the physical
+/* Full Flash MXFP4 or Q2_K batch. With SSD streaming, ids holds the physical
  * slot for each route. Both pools share that mapping. */
 int ds4_gpu_m5_flash_tuning(void);
 int ds4_gpu_m5_flash_pair_tensor(
         ds4_gpu_tensor *out, ds4_gpu_tensor *mid, const ds4_gpu_tensor *x,
         const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts, const ds4_gpu_tensor *ids,
         const ds4_gpu_tensor *up_pool, const ds4_gpu_tensor *down_pool, uint32_t n_weights,
-        uint32_t tokens, const void *map, uint64_t size, uint64_t up_offset, uint64_t down_offset, float clamp);
+        uint32_t tokens, uint32_t type, const void *map, uint64_t size,
+        uint64_t up_offset, uint64_t down_offset, float clamp);
 #endif
 
 /* Indexed expert product with a [token, route] output. The up projection

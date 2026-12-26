@@ -55094,11 +55094,15 @@ enum {
     M5_K_FLASH_JOBS,
     M5_K_FLASH_PANEL_UP,
     M5_K_FLASH_PANEL_DOWN,
+    M5_K_FLASH_Q2_UP,
+    M5_K_FLASH_Q2_DOWN,
     M5_K_EXPERT_MM,
     M5_K_EXPERT_MM_MXFP4,
     M5_K_EXPERT_MM_Q2K,
     M5_K_MOE_UP_SQRELU,
     M5_K_MOE_DOWN_ACCUM,
+    M5_K_Q2_UP,
+    M5_K_Q2_DOWN,
     M5_K_MOE_UP_MXFP4,
     M5_K_MOE_DOWN_MXFP4,
     M5_K_ROUTER_F32,
@@ -55148,11 +55152,15 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_flash_jobs",
     "kernel_m5_flash_panel_up",
     "kernel_m5_flash_panel_down",
+    "kernel_m5_flash_q2_up",
+    "kernel_m5_flash_q2_down",
     "kernel_m5_expert_mm",
     "kernel_m5_expert_mm_mxfp4",
     "kernel_m5_expert_mm_q2k",
     "kernel_m5_moe_experts_up_sqrelu",
     "kernel_m5_moe_experts_down_accum",
+    "kernel_m5_q2_up",
+    "kernel_m5_q2_down",
     "kernel_m5_moe_up_sqrelu_mxfp4",
     "kernel_m5_moe_down_accum_mxfp4",
     "kernel_m5_router_f32",
@@ -55601,9 +55609,11 @@ static int m5_expert_mm(
         if (cols == 7168u || rows == 7168u) {
             if (up && !m5_dispatch(M5_K_FLASH_JOBS, &ne, sizeof(ne), &b[2], 1,
                                    MTLSizeMake(1, 1, 1), MTLSizeMake(32, 1, 1))) return 0;
-            return m5_dispatch(up ? M5_K_FLASH_PANEL_UP : M5_K_FLASH_PANEL_DOWN,
-                               &args, sizeof(args), b, 6,
-                               MTLSizeMake(rows / (up ? 16u : 32u), limit, 1), MTLSizeMake(32, 1, 1));
+            const int kernel = type == 10u ? (up ? M5_K_FLASH_Q2_UP : M5_K_FLASH_Q2_DOWN)
+                                           : (up ? M5_K_FLASH_PANEL_UP : M5_K_FLASH_PANEL_DOWN);
+            const uint32_t tile = (type == 10u || up) ? 16u : 32u;
+            return m5_dispatch(kernel, &args, sizeof(args), b, 6,
+                               MTLSizeMake(rows / tile, limit, 1), MTLSizeMake(32, 1, 1));
         }
         if (up) {
             return m5_dispatch(M5_K_PANEL_JOBS, &ne, sizeof(ne), &b[2], 1,
@@ -55614,7 +55624,7 @@ static int m5_expert_mm(
         return m5_dispatch(M5_K_PANEL_DOWN, &args, sizeof(args), b, 6,
                            MTLSizeMake(rows / 32u, limit, 1), MTLSizeMake(128, 1, 1));
     }
-    if (tokens >= 8u && tokens < 64u && !pool && top_k == 10u && ne == 512u &&
+    if ((tokens == 2u || (tokens >= 8u && tokens < 64u)) && !pool && top_k == 10u && ne == 512u &&
         ((up && type == 39u && cols == 768u && rows == 4096u) ||
          (!up && type == 10u && cols == 4096u && rows == 768u)) && ds4_gpu_m5_nano_tuning()) {
         // A job holds at most two routes to the same expert. Reuse the
@@ -55665,12 +55675,13 @@ int ds4_gpu_m5_flash_pair_tensor(
         ds4_gpu_tensor *out, ds4_gpu_tensor *mid, const ds4_gpu_tensor *x,
         const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts, const ds4_gpu_tensor *ids,
         const ds4_gpu_tensor *up_pool, const ds4_gpu_tensor *down_pool, uint32_t n_weights,
-        uint32_t tokens, const void *map, uint64_t size, uint64_t up_offset, uint64_t down_offset, float clamp) {
-    if ((up_pool == NULL) != (down_pool == NULL)) return 0;
+        uint32_t tokens, uint32_t type, const void *map, uint64_t size,
+        uint64_t up_offset, uint64_t down_offset, float clamp) {
+    if ((up_pool == NULL) != (down_pool == NULL) || (type != 39u && type != 10u)) return 0;
     if (tokens != 2048u && tokens != 4096u && tokens != 6144u) return 0;
-    return m5_expert_mm(mid, x, lists, counts, ids, up_pool, map, size, up_offset, 39u,
+    return m5_expert_mm(mid, x, lists, counts, ids, up_pool, map, size, up_offset, type,
                         n_weights, 512, tokens, 10, 1536, 7168, true, clamp, true) &&
-           m5_expert_mm(out, mid, lists, counts, ids, down_pool, map, size, down_offset, 39u,
+           m5_expert_mm(out, mid, lists, counts, ids, down_pool, map, size, down_offset, type,
                         n_weights, 512, tokens, 10, 7168, 1536, false, 0, true);
 }
 
@@ -55699,6 +55710,11 @@ int ds4_gpu_m5_moe_experts_up_sqrelu_tensor(
     if (weight_type == 39u && (latent_dim & 31u) == 0u) {
         return m5_dispatch(M5_K_MOE_UP_MXFP4, &args, sizeof(args), b, 4,
                            MTLSizeMake((ff_exp + 7u) / 8u, top_k, n_tokens), MTLSizeMake(32, 4, 1));
+    }
+    if (weight_type == 10u && n_tokens == 1u && top_k == 10u &&
+        ff_exp == 7168u && latent_dim == 1536u && ds4_gpu_m5_flash_tuning()) {
+        return m5_dispatch(M5_K_Q2_UP, &args, sizeof(args), b, 4,
+                           MTLSizeMake(7168u / 8u, 10, 1), MTLSizeMake(32, 4, 1));
     }
     return m5_dispatch(M5_K_MOE_UP_SQRELU, &args, sizeof(args), b, 4,
                        MTLSizeMake((ff_exp + 3u) / 4u, top_k, n_tokens), MTLSizeMake(32, 4, 1));
@@ -55731,6 +55747,11 @@ int ds4_gpu_m5_moe_experts_down_accum_tensor(
         return m5_dispatch(M5_K_MOE_DOWN_MXFP4, &args, sizeof(args), b, 5,
                            MTLSizeMake((latent_dim + 1u) / 2u, n_tokens, 1), MTLSizeMake(32, top_k, 1));
     }
+    if (weight_type == 10u && n_tokens == 1u && top_k == 10u &&
+        ff_exp == 7168u && latent_dim == 1536u && ds4_gpu_m5_flash_tuning()) {
+        return m5_dispatch(M5_K_Q2_DOWN, &args, sizeof(args), b, 5,
+                           MTLSizeMake(1536u / 2u, 1, 1), MTLSizeMake(32, 10, 1));
+    }
     return m5_dispatch(M5_K_MOE_DOWN_ACCUM, &args, sizeof(args), b, 5,
                        MTLSizeMake((latent_dim + 3u) / 4u, n_tokens, 1), MTLSizeMake(32, 4, 1));
 }
@@ -55761,6 +55782,12 @@ int ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(
     if (weight_type == 39u && (latent_dim & 31u) == 0u) {
         return m5_dispatch(M5_K_MOE_UP_MXFP4, &args, sizeof(args), b, 4,
                            MTLSizeMake((ff_exp + 7u) / 8u, top_k, n_tokens), MTLSizeMake(32, 4, 1));
+    }
+    // A miss can split the ten routes into contiguous ready groups.
+    if (weight_type == 10u && n_tokens == 1u && top_k <= 10u &&
+        ff_exp == 7168u && latent_dim == 1536u && ds4_gpu_m5_flash_tuning()) {
+        return m5_dispatch(M5_K_Q2_UP, &args, sizeof(args), b, 4,
+                           MTLSizeMake(7168u / 8u, top_k, 1), MTLSizeMake(32, 4, 1));
     }
     return m5_dispatch(M5_K_MOE_UP_SQRELU, &args, sizeof(args), b, 4,
                        MTLSizeMake((ff_exp + 3u) / 4u, top_k, n_tokens), MTLSizeMake(32, 4, 1));
@@ -55793,6 +55820,11 @@ int ds4_gpu_m5_moe_experts_down_accum_buf_tensor(
         if (!top_k || top_k > 16u) return 0;
         return m5_dispatch(M5_K_MOE_DOWN_MXFP4, &args, sizeof(args), b, 5,
                            MTLSizeMake((latent_dim + 1u) / 2u, n_tokens, 1), MTLSizeMake(32, top_k, 1));
+    }
+    if (weight_type == 10u && n_tokens == 1u && top_k == 10u &&
+        ff_exp == 7168u && latent_dim == 1536u && ds4_gpu_m5_flash_tuning()) {
+        return m5_dispatch(M5_K_Q2_DOWN, &args, sizeof(args), b, 5,
+                           MTLSizeMake(1536u / 2u, 1, 1), MTLSizeMake(32, 10, 1));
     }
     return m5_dispatch(M5_K_MOE_DOWN_ACCUM, &args, sizeof(args), b, 5,
                        MTLSizeMake((latent_dim + 3u) / 4u, n_tokens, 1), MTLSizeMake(32, 4, 1));
