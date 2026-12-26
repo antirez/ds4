@@ -65073,6 +65073,7 @@ struct ds4_session {
 #ifdef DS4_HAS_MISTRAL5_GPU
     ds4_m5_gpu_graph m5_graph;
     bool m5_graph_ready;
+    bool m5_mtp_lookup;
 #endif
 #ifndef DS4_NO_GPU
 #ifdef DS4_HAS_DEEPSEEK41_GPU
@@ -82154,6 +82155,9 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
             fprintf(stderr, "ds4: retrying Mistral 5 allocation with a %u-token prefill batch\n", cap);
         }
         s->m5_graph_ready = true;
+        const char *lookup = getenv("DS4_M5_MTP_LOOKUP");
+        s->m5_mtp_lookup = e->backend == DS4_BACKEND_METAL && !e->ssd_streaming &&
+                           lookup && !strcmp(lookup, "1");
         if (e->tp.active) {
             s->m5_graph.tp_world = 2u;
             s->m5_graph.tp_rank = (uint32_t)e->tp.rank;
@@ -94538,6 +94542,25 @@ fail:
 }
 #endif
 
+#ifdef DS4_HAS_MISTRAL5_GPU
+/* The pending token ends the suffix. Scan newest first so ties prefer recent edits. */
+static int m5_lookup_draft(const ds4_tokens *history, int first_token) {
+    const int n = history->len;
+    int best = 7, draft = -1;
+    for (int end = n - 2; end >= best && n - end <= 8192; end--) {
+        if (history->v[end] != first_token) continue;
+        int len = 1;
+        while (len <= end && len < 64 && history->v[end - len] == history->v[n - len]) len++;
+        if (len > best) {
+            best = len;
+            draft = history->v[end + 1];
+            if (best == 64) break;
+        }
+    }
+    return draft;
+}
+#endif
+
 static int ds4_session_m5_spec_cycle(ds4_session *s, int first_token, float temperature,
                                      int top_k, float top_p, float min_p, uint64_t *rng,
                                      int *accepted, int accepted_cap,
@@ -94588,9 +94611,16 @@ static int ds4_session_m5_spec_cycle(ds4_session *s, int first_token, float temp
 #ifdef DS4_HAS_MISTRAL5_GPU
     else if (use_gpu) {
         const uint32_t h_row = s->m5_graph.mtp_h_rows - 1u;
-        int32_t draft_i32 = -1;
-        ok = m5_graph_mtp_predict_ex(&s->m5_graph, m, w, h_row, first_token, NULL, &draft_i32);
-        if (ok) draft = (int)draft_i32;
+        if (s->m5_mtp_lookup && temperature <= 0.0f && s->presence_penalty == 0.0f)
+            draft = m5_lookup_draft(&s->checkpoint, first_token);
+        if (draft >= 0 && (uint32_t)draft < V && !ds4_token_is_stop(e, draft)) {
+            /* Keep the predictor's KV in sync even when we skip its output head. */
+            if (w->m5_mtp_attn_q) ok = m5_graph_mtp_predict(&s->m5_graph, m, w, h_row, first_token, NULL);
+        } else {
+            int32_t draft_i32 = -1;
+            ok = m5_graph_mtp_predict_ex(&s->m5_graph, m, w, h_row, first_token, NULL, &draft_i32);
+            if (ok) draft = (int)draft_i32;
+        }
     }
 #endif
     if (!ok || draft < 0 || (uint32_t)draft >= V) {
