@@ -1410,8 +1410,8 @@ extern "C" void ds4_gpu_m5_set_decode_pos_tensor(const ds4_gpu_tensor *d_pos0) {
 extern "C" int ds4_gpu_m5_layernorm_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         const void *model_map, uint64_t model_size, uint64_t g_offset, uint64_t b_offset,
-        uint32_t n_tokens, uint32_t dim, uint32_t dst_row_offset, float eps) {
-    if (!n_tokens || !dim) return 0;
+        uint32_t n_tokens, uint32_t dim, uint32_t dst_row_offset, float eps, bool out_f16) {
+    if (out_f16 || !n_tokens || !dim) return 0;
     const bool use_dpos = (dst_row_offset == UINT32_MAX && m5_gpu::g_m5_d_pos0 != NULL);
     const uint64_t min_out = use_dpos ? ((uint64_t)n_tokens * dim * sizeof(float))
                                       : ((uint64_t)(dst_row_offset + n_tokens) * dim * sizeof(float));
@@ -1515,8 +1515,8 @@ extern "C" int ds4_gpu_m5_gdp_gated_rms_tensor(
 extern "C" int ds4_gpu_m5_kv_store_tensor(
         ds4_gpu_tensor *kv_k, ds4_gpu_tensor *kv_v,
         const ds4_gpu_tensor *k_in, const ds4_gpu_tensor *v_in,
-        uint32_t n_tokens, uint32_t kv_dim, uint32_t pos0) {
-    if (!n_tokens || !kv_dim) return 0;
+        uint32_t n_tokens, uint32_t kv_dim, uint32_t pos0, bool cache_f16) {
+    if (cache_f16 || !n_tokens || !kv_dim) return 0;
     if (!m5_gpu::has_bytes(kv_k, (uint64_t)(pos0 + n_tokens) * kv_dim * sizeof(float)) ||
         !m5_gpu::has_bytes(kv_v, (uint64_t)(pos0 + n_tokens) * kv_dim * sizeof(float)) ||
         !m5_gpu::has_bytes(k_in, (uint64_t)n_tokens * kv_dim * sizeof(float)) ||
@@ -1531,8 +1531,8 @@ extern "C" int ds4_gpu_m5_kv_store_tensor(
 extern "C" int ds4_gpu_m5_dsa_select_tensor(
         ds4_gpu_tensor *sel, ds4_gpu_tensor *scores,
         const ds4_gpu_tensor *qi, const ds4_gpu_tensor *wi, const ds4_gpu_tensor *idx_k,
-        uint32_t n_tokens, uint32_t pos0, uint32_t idx_heads, uint32_t idx_head_dim, uint32_t top_k) {
-    if (!n_tokens || !idx_heads || !idx_head_dim || !top_k) return 0;
+        uint32_t n_tokens, uint32_t pos0, uint32_t idx_heads, uint32_t idx_head_dim, uint32_t top_k, bool cache_f16) {
+    if (cache_f16 || !n_tokens || !idx_heads || !idx_head_dim || !top_k) return 0;
     const uint32_t max_seq = pos0 + n_tokens;
     const uint32_t stride = (uint32_t)(scores->bytes / (sizeof(float) * (uint64_t)n_tokens));
     if (stride < max_seq) return 0;
@@ -1579,8 +1579,8 @@ extern "C" int ds4_gpu_m5_attn_nope_mqa_tensor(
         ds4_gpu_tensor *out, ds4_gpu_tensor *scratch, const ds4_gpu_tensor *q,
         const ds4_gpu_tensor *kv_k, const ds4_gpu_tensor *kv_v, const ds4_gpu_tensor *sel,
         uint32_t n_tokens, uint32_t pos0, uint32_t n_heads, uint32_t n_kv_heads,
-        uint32_t head_dim, uint32_t dsa_top_k) {
-    if (!n_tokens || !n_heads || !n_kv_heads || !head_dim || head_dim > 256u) return 0;
+        uint32_t head_dim, uint32_t dsa_top_k, bool cache_f16) {
+    if (cache_f16 || !n_tokens || !n_heads || !n_kv_heads || !head_dim || head_dim > 256u) return 0;
     if (!m5_gpu::has_bytes(out, (uint64_t)n_tokens * n_heads * head_dim * sizeof(float)) ||
         !m5_gpu::has_bytes(q, (uint64_t)n_tokens * n_heads * head_dim * sizeof(float))) return 0;
     const bool paired = head_dim == 256 && n_kv_heads == 1 && n_heads % 2 == 0 && n_tokens >= 32;
