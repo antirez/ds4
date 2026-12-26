@@ -1340,21 +1340,42 @@ kernel void kernel_m5_vis_rotate(
     k[i] = float2(b.x*c - b.y*s, b.x*s + b.y*c);
 }
 
-kernel void kernel_m5_vis_attend(
+/* Share each key and value across queries without changing the reduction order. */
+template<uint N, uint Groups = 1>
+kernel void m5_vis_attend(
         constant uint2 &shape, device const float4 *q, device const float4 *k,
         device const float4 *v, device float4 *out,
-        uint2 tg [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
-    const uint i = (tg.x * shape.y + tg.y) * 32 + lane;
-    const float4 a = q[i];
-    float4 acc = 0.0f;
-    float mx = -INFINITY, den = 0;
-    for (uint j = 0; j < shape.x; j++) {
-        const uint b = (j * shape.y + tg.y) * 32 + lane;
-        const float score = simd_sum(dot(a, k[b])) * rsqrt(128.0f);
-        const float next = max(mx, score), old = exp(mx-next), prob = exp(score-next);
-        acc = acc*old + prob*v[b];
-        den = den*old + prob;
-        mx = next;
+        uint2 tg [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint first = (Groups == 1 ? tg.x : tg.x * Groups + sg) * N;
+    if (Groups > 1 && first >= shape.x) return;
+    const uint stride = shape.y * 32, base = tg.y * 32 + lane;
+    float4 query[N], acc[N] = {};
+    float mx[N], den[N] = {};
+    #pragma unroll
+    for (uint i = 0; i < N; i++) {
+        query[i] = q[min(first + i, shape.x - 1) * stride + base];
+        mx[i] = -INFINITY;
     }
-    out[i] = acc / den;
+    for (uint j = 0; j < shape.x; j++) {
+        const uint b = j * stride + base;
+        const float4 key = k[b], value = v[b];
+        #pragma unroll
+        for (uint i = 0; i < N; i++) {
+            const float score = simd_sum(dot(query[i], key)) * rsqrt(128.0f);
+            const float next = max(mx[i], score), old = exp(mx[i]-next), prob = exp(score-next);
+            acc[i] = acc[i]*old + prob*value;
+            den[i] = den[i]*old + prob;
+            mx[i] = next;
+        }
+    }
+    #pragma unroll
+    for (uint i = 0; i < N; i++) {
+        if (first + i < shape.x) out[(first + i) * stride + base] = acc[i] / den[i];
+    }
 }
+
+typedef decltype(m5_vis_attend<1>) m5_vis_attend_t;
+template [[host_name("kernel_m5_vis_attend")]] kernel m5_vis_attend_t m5_vis_attend<1>;
+template [[host_name("kernel_m5_vis_attend4")]] kernel m5_vis_attend_t m5_vis_attend<4>;
+template [[host_name("kernel_m5_vis_attend16")]] kernel m5_vis_attend_t m5_vis_attend<4, 4>;
