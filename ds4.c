@@ -74658,7 +74658,7 @@ static bool m5_mixer_input(ds4_m5_gpu_graph *g, const ds4_model *m,
     ds4_gpu_tensor *out[] = {g->q_buf, g->k_buf, g->v_buf, g->dec_buf, g->beta_buf, g->gate_buf};
     const ds4_tensor *w[] = {gdp ? l->m5_gdp_q : l->attn_q, gdp ? l->m5_gdp_k : l->attn_k,
                              gdp ? l->m5_gdp_v : l->attn_v, l->m5_gdp_decay, l->m5_gdp_beta, l->m5_gdp_gate};
-#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+#ifndef DS4_ROCM_BUILD
     if (T <= 2 && w[0]->type == DS4_TENSOR_Q8_0) {
         uint64_t offs[6];
         uint32_t rows[6];

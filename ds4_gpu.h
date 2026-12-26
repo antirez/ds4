@@ -4000,7 +4000,7 @@ int ds4_gpu_m5_moe_experts_down_accum_buf_tensor(
         const ds4_gpu_tensor *w_dn_pool, uint32_t weight_type,
         uint32_t n_tokens, uint32_t n_slots, uint32_t top_k, uint32_t max_rows,
         uint32_t ff_exp, uint32_t latent_dim);
-#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
+#if !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
 /* 1 for success, 0 to use individual products, -1 for a launch or shape error. */
 int ds4_gpu_m5_project_q8_tensor(
         ds4_gpu_tensor *const *out, const ds4_gpu_tensor *x,

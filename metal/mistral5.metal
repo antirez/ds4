@@ -1340,6 +1340,40 @@ kernel void kernel_m5_vis_rotate(
     k[i] = float2(b.x*c - b.y*s, b.x*s + b.y*c);
 }
 
+/* The host joins complete adjacent matrices. Each group keeps the original row reduction. */
+template<typename Args>
+static inline uint m5_projection(constant Args *args, uint tile, thread uint3 &group,
+                                 device const char *thread &weights) {
+    uint i = 0;
+    while (group.x >= uint(args[i].ne01) / tile) {
+        group.x -= uint(args[i].ne01) / tile;
+        weights += args[i].nb01 * args[i].ne01;
+        i++;
+    }
+    return i;
+}
+
+kernel void kernel_m5_project_q8(
+        constant ds4_metal_args_mul_mv *args, device const char *w, device const char *x,
+        device char *q, device char *k, device char *v, device char *decay, device char *beta, device char *gate,
+        threadgroup char *shared [[threadgroup(0)]], uint3 group [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint i = m5_projection(args, 2, group, w);
+    device char *out = i == 0 ? q : i == 1 ? k : i == 2 ? v : i == 3 ? decay : i == 4 ? beta : gate;
+    kernel_mul_mv_q8_0_f32_impl<2, constant ds4_metal_args_mul_mv &>(args[i], w, x, out, shared, group, lane, sg);
+}
+
+kernel void kernel_m5_project_q8_pair(
+        constant ds4_metal_args_mul_mv_ext *args, device const char *w, device const char *x,
+        device char *q, device char *k, device char *v, device char *decay, device char *beta, device char *gate,
+        uint3 group [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint tile = 32u * FC_mul_mv_nsg / FC_mul_mv_nxpsg;
+    const uint i = m5_projection(args, tile, group, w);
+    device char *out = i == 0 ? q : i == 1 ? k : i == 2 ? v : i == 3 ? decay : i == 4 ? beta : gate;
+    kernel_mul_mv_ext_q4_f32_impl<2, block_q8_0, 8, dequantize_q8_0_t4>(args[i], w, x, out, group, lane, sg);
+}
+
 kernel void kernel_m5_vis_attend(
         constant uint2 &shape, device const float4 *q, device const float4 *k,
         device const float4 *v, device float4 *out,

@@ -55399,6 +55399,68 @@ int ds4_gpu_m5_attn_nope_mqa_tensor(
                        MTLSizeMake(n_heads, n_tokens, 1), MTLSizeMake(tg, 1, 1));
 }
 
+int ds4_gpu_m5_project_q8_tensor(
+        ds4_gpu_tensor *const *out, const ds4_gpu_tensor *x,
+        const void *map, uint64_t size, const uint64_t *offsets, const uint32_t *rows,
+        uint32_t count, uint32_t tokens, uint32_t cols) {
+    if ((count != 3 && count != 6) || !tokens || tokens > 2 || !cols || cols % 256u ||
+        cols > INT32_MAX || g_quality_mode || !ds4_gpu_device_is_m5_apple_silicon()) return 0;
+
+    const bool pair = tokens == 2;
+    const ds4_gpu_mv_dispatch mv = ds4_gpu_make_q8_0_mv_dispatch();
+    const int16_t nsg = pair ? ds4_gpu_mv_ext_nsg() : mv.nsg;
+    const int16_t nx = pair ? ds4_gpu_mv_ext_nxpsg(cols, tokens) : 0;
+    const uint32_t tile = pair ? nsg * (32u / nx) : mv.nr0;
+    const uint64_t stride = (uint64_t)(cols / 32u) * 34u;
+    uint32_t total = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        if (!rows[i] || rows[i] > 65536u || rows[i] % tile ||
+            offsets[i] < offsets[0] || offsets[i] - offsets[0] != total * stride) return 0;
+        total += rows[i];
+    }
+    if (!ds4_gpu_model_views_cover_range(map, size, offsets[0], total * stride)) return 0;
+
+    @autoreleasepool {
+        qwen4_bind b[8];
+        if (!qwen4_bind_weight(&b[0], map, size, offsets[0], total * stride, "mixer weights") ||
+            !qwen4_bind_tensor(&b[1], x, (uint64_t)cols * tokens * sizeof(float), "mixer input")) return -1;
+        ds4_gpu_q8_0_matvec_args single[6];
+        ds4_gpu_mul_mv_ext_args two[6];
+        for (uint32_t i = 0; i < count; i++) {
+            if (!qwen4_bind_tensor(&b[2+i], out[i], rows[i] * tokens * sizeof(float), "mixer output")) return -1;
+            if (pair) {
+                two[i] = ds4_gpu_make_mv_ext_args(cols, rows[i], tokens, 34, stride);
+            } else {
+                single[i] = ds4_gpu_make_q8_0_mv_args(cols, rows[i]);
+                single[i].nr0 = mv.nr0;
+            }
+        }
+        id<MTLComputePipelineState> pipeline = pair ?
+            ds4_gpu_get_mul_mv_ext_pipeline("kernel_m5_project_q8_pair", nsg, nx) :
+            ds4_gpu_get_mul_mv_pipeline("kernel_m5_project_q8", nsg);
+        if (!pipeline) return 0;
+        int owned = 0;
+        id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
+        if (!cb) return -1;
+        id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
+        [enc setComputePipelineState:pipeline];
+        if (pair) {
+            [enc setBytes:two length:count * sizeof(*two) atIndex:0];
+        } else {
+            [enc setBytes:single length:count * sizeof(*single) atIndex:0];
+            [enc setThreadgroupMemoryLength:mv.smem atIndex:0];
+        }
+        /* Attention only uses Q, K and V. Bind a valid buffer for unused GDP arguments. */
+        for (unsigned i = 0; i < 8; i++) {
+            const unsigned j = i < count + 2 ? i : 2;
+            [enc setBuffer:b[j].buf offset:b[j].off atIndex:i + 1];
+        }
+        [enc dispatchThreadgroups:MTLSizeMake(total / tile, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, nsg, 1)];
+        ds4_gpu_end_compute_encoder(cb, enc);
+        return ds4_gpu_finish_command_buffer(cb, owned, "Mistral 5 Q8 projections") ? 1 : -1;
+    }
+}
+
 int ds4_gpu_m5_moe_router_tensor(
         ds4_gpu_tensor *top_idx, ds4_gpu_tensor *top_w, const ds4_gpu_tensor *logits,
         const void *model_map, uint64_t model_size, uint64_t bias_offset,
