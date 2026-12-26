@@ -31,6 +31,12 @@ static const char *weight_ptr(const void *map, uint64_t size, uint64_t off, uint
 }
 #endif
 
+static uint64_t expert_row_bytes(unsigned type, unsigned cols) {
+    if (type == 128 || type == 129)
+        return cols%256 ? 0 : (cols/256)*(type==128 ? 66u : 84u);
+    return row_bytes(type,cols);
+}
+
 static bool has_bytes(const ds4_gpu_tensor *t, uint64_t bytes) {
     return t && t->ptr && bytes <= t->bytes;
 }
@@ -1320,6 +1326,10 @@ struct LaunchMoeUp {
     float *h_out; const float *latent; const int32_t *top_idx; const char *W_up;
     uint32_t T, K, LD, FE; uint64_t row_stride, exp_stride; float clamp_scale;
     dim3 grid; cudaStream_t stream;
+    void trellis() const {
+        const ds4_tq::Matrix w = {W_up, NULL, NULL, exp_stride};
+        ds4_tq::mv<false,true><<<grid,128,0,stream>>>(h_out,w,w,latent,top_idx,NULL,LD,FE,K,clamp_scale);
+    }
     template<unsigned TYPE> void operator()() const {
         moe_up_sqrelu_kernel<TYPE><<<grid, 128, 0, stream>>>(
             h_out, latent, top_idx, W_up, T, K, LD, FE, row_stride, exp_stride, clamp_scale);
@@ -1330,6 +1340,10 @@ struct LaunchMoeDown {
     float *out; const float *h_in; const int32_t *top_idx; const float *top_w; const char *W_dn;
     uint32_t T, K, FE, LD; uint64_t row_stride, exp_stride;
     dim3 grid; cudaStream_t stream;
+    void trellis() const {
+        const ds4_tq::Matrix w = {W_dn, NULL, NULL, exp_stride};
+        ds4_tq::mv<true,true><<<grid,128,0,stream>>>(out,w,w,h_in,top_idx,top_w,FE,LD,K,0);
+    }
     template<unsigned TYPE> void operator()() const {
         moe_down_accum_kernel<TYPE><<<grid, 128, 0, stream>>>(
             out, h_in, top_idx, top_w, W_dn, T, K, FE, LD, row_stride, exp_stride);
@@ -1686,7 +1700,7 @@ extern "C" int ds4_gpu_m5_expert_mm_tensor(
         const void *map, uint64_t size, uint64_t offset, uint32_t type,
         uint32_t n_weights, uint32_t ne, uint32_t tokens, uint32_t top_k,
         uint32_t cols, uint32_t rows, bool up, float clamp) {
-    const uint64_t stride = m5_gpu::row_bytes(type, cols);
+    const uint64_t stride = m5_gpu::expert_row_bytes(type, cols);
     const uint64_t bytes = (uint64_t)n_weights * rows * stride;
     const uint64_t pairs = (uint64_t)tokens * top_k;
     if (!stride || !tokens || !top_k || !ne || cols % 128 || rows % 64 ||
@@ -1697,6 +1711,38 @@ extern "C" int ds4_gpu_m5_expert_mm_tensor(
         !m5_gpu::has_bytes(out, pairs * rows * 4)) return 0;
     const char *w = pool ? (const char *)pool->ptr : m5_gpu::weight_ptr(map, size, offset, bytes);
     if (!w) return 0;
+    if (type == 128 || type == 129) {
+        if (up != (type == 128) || rows%64 || cols%256) return 0;
+        const ds4_tq::Matrix matrix = {w, NULL, NULL, stride*rows};
+        if (g_quality_mode) {
+            /* The grouped caller reduces weighted rows itself. Produce one
+             * full-precision result per pair, even for the down projection. */
+            if (pairs > 65535) return 0;
+            const dim3 grid(rows/4, (unsigned)pairs);
+            auto dst = (float *)out->ptr;
+            auto src = (const float *)x->ptr;
+            auto selected = (const int *)ids->ptr;
+            if (up) ds4_tq::mv<false,true><<<grid,128,0,cuda_decode_stream()>>>(
+                dst,matrix,matrix,src,selected,NULL,cols,rows,top_k,clamp);
+            else ds4_tq::mv<true,true><<<grid,128,0,cuda_decode_stream()>>>(
+                dst,matrix,matrix,src,selected,NULL,cols,rows,1,0);
+            return m5_gpu::ok_launch("Mistral 5 trellis float experts");
+        }
+        const dim3 tiles(rows/64, ne, tokens >= 2048 ? 4 : tokens >= 512 ? 2 : 1);
+        const int *slots = pool ? (const int *)ids->ptr : NULL;
+#define M5_TRELLIS(PASS, N) ds4_tq::mm<ds4_tq::PASS,N><<<tiles,128,0,cuda_decode_stream()>>>( \
+        (float *)out->ptr, matrix, (const float *)x->ptr, NULL, NULL, (const int *)counts->ptr, \
+        (const int *)lists->ptr, tokens, cols, rows, top_k, clamp, slots)
+        if (pairs >= 24u * ne) {
+            if (up) M5_TRELLIS(SqUp,32);
+            else M5_TRELLIS(Down,32);
+        } else {
+            if (up) M5_TRELLIS(SqUp,16);
+            else M5_TRELLIS(Down,16);
+        }
+#undef M5_TRELLIS
+        return m5_gpu::ok_launch("Mistral 5 trellis experts");
+    }
 #ifdef __HIP_PLATFORM_AMD__
     if (type == 39 && ds4_rocm_is_gfx1151() && !g_quality_mode) {
         const dim3 tiles(rows / 64, ne, tokens >= 2048 ? 4 : tokens >= 512 ? 2 : 1);
@@ -1744,7 +1790,7 @@ extern "C" int ds4_gpu_m5_moe_experts_up_sqrelu_tensor(
         const void *model_map, uint64_t model_size, uint64_t w_up_offset, uint32_t weight_type,
         uint32_t n_tokens, uint32_t n_experts, uint32_t top_k,
         uint32_t latent_dim, uint32_t ff_exp, float clamp_scale) {
-    const uint64_t row_stride = m5_gpu::row_bytes(weight_type, latent_dim);
+    const uint64_t row_stride = m5_gpu::expert_row_bytes(weight_type, latent_dim);
     if (!row_stride || !n_tokens || !n_experts || !top_k || !ff_exp) return 0;
     const uint64_t exp_stride = (uint64_t)ff_exp * row_stride;
     const char *W = m5_gpu::weight_ptr(model_map, model_size, w_up_offset, (uint64_t)n_experts * exp_stride);
@@ -1767,6 +1813,7 @@ extern "C" int ds4_gpu_m5_moe_experts_up_sqrelu_tensor(
         n_tokens, top_k, latent_dim, ff_exp, row_stride, exp_stride, clamp_scale,
         dim3((ff_exp + 3u) / 4u, n_tokens * top_k), cuda_decode_stream()
     };
+    if (weight_type == 128) { fn.trellis(); return m5_gpu::ok_launch("Mistral 5 TQ2 up"); }
     return m5_gpu::dispatch_quant(weight_type, fn) && m5_gpu::ok_launch("Mistral 5 moe_up");
 }
 
@@ -1775,7 +1822,7 @@ extern "C" int ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(
         const ds4_gpu_tensor *w_up_pool, uint32_t weight_type,
         uint32_t n_tokens, uint32_t n_slots, uint32_t top_k, uint32_t max_rows,
         uint32_t latent_dim, uint32_t ff_exp, float clamp_scale) {
-    const uint64_t row_stride = m5_gpu::row_bytes(weight_type, latent_dim);
+    const uint64_t row_stride = m5_gpu::expert_row_bytes(weight_type, latent_dim);
     if (!row_stride || !n_tokens || !n_slots || !top_k || !ff_exp) return 0;
     const uint64_t exp_stride = (uint64_t)ff_exp * row_stride;
     if (!m5_gpu::has_bytes(w_up_pool, (uint64_t)n_slots * exp_stride)) return 0;
@@ -1799,6 +1846,7 @@ extern "C" int ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(
         n_tokens, top_k, latent_dim, ff_exp, row_stride, exp_stride, clamp_scale,
         dim3((ff_exp + 3u) / 4u, n_tokens * top_k), cuda_decode_stream()
     };
+    if (weight_type == 128) { fn.trellis(); return m5_gpu::ok_launch("Mistral 5 TQ2 up"); }
     return m5_gpu::dispatch_quant(weight_type, fn) && m5_gpu::ok_launch("Mistral 5 moe_up_buf");
 }
 
@@ -1808,7 +1856,7 @@ extern "C" int ds4_gpu_m5_moe_experts_down_accum_tensor(
         const void *model_map, uint64_t model_size, uint64_t w_dn_offset, uint32_t weight_type,
         uint32_t n_tokens, uint32_t n_experts, uint32_t top_k,
         uint32_t ff_exp, uint32_t latent_dim) {
-    const uint64_t row_stride = m5_gpu::row_bytes(weight_type, ff_exp);
+    const uint64_t row_stride = m5_gpu::expert_row_bytes(weight_type, ff_exp);
     if (!row_stride || !n_tokens || !n_experts || !top_k || !latent_dim) return 0;
     const uint64_t exp_stride = (uint64_t)latent_dim * row_stride;
     const char *W = m5_gpu::weight_ptr(model_map, model_size, w_dn_offset, (uint64_t)n_experts * exp_stride);
@@ -1833,6 +1881,7 @@ extern "C" int ds4_gpu_m5_moe_experts_down_accum_tensor(
         n_tokens, top_k, ff_exp, latent_dim, row_stride, exp_stride,
         dim3((latent_dim + 3u) / 4u, n_tokens), cuda_decode_stream()
     };
+    if (weight_type == 129) { fn.trellis(); return m5_gpu::ok_launch("Mistral 5 TQ2_5 down"); }
     return m5_gpu::dispatch_quant(weight_type, fn) && m5_gpu::ok_launch("Mistral 5 moe_down");
 }
 
@@ -1842,7 +1891,7 @@ extern "C" int ds4_gpu_m5_moe_experts_down_accum_buf_tensor(
         const ds4_gpu_tensor *w_dn_pool, uint32_t weight_type,
         uint32_t n_tokens, uint32_t n_slots, uint32_t top_k, uint32_t max_rows,
         uint32_t ff_exp, uint32_t latent_dim) {
-    const uint64_t row_stride = m5_gpu::row_bytes(weight_type, ff_exp);
+    const uint64_t row_stride = m5_gpu::expert_row_bytes(weight_type, ff_exp);
     if (!row_stride || !n_tokens || !n_slots || !top_k || !latent_dim) return 0;
     const uint64_t exp_stride = (uint64_t)latent_dim * row_stride;
     if (!m5_gpu::has_bytes(w_dn_pool, (uint64_t)n_slots * exp_stride)) return 0;
@@ -1867,6 +1916,7 @@ extern "C" int ds4_gpu_m5_moe_experts_down_accum_buf_tensor(
         n_tokens, top_k, ff_exp, latent_dim, row_stride, exp_stride,
         dim3((latent_dim + 3u) / 4u, n_tokens), cuda_decode_stream()
     };
+    if (weight_type == 129) { fn.trellis(); return m5_gpu::ok_launch("Mistral 5 TQ2_5 down"); }
     return m5_gpu::dispatch_quant(weight_type, fn) && m5_gpu::ok_launch("Mistral 5 moe_down_buf");
 }
 

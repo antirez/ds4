@@ -7,12 +7,9 @@ language models on consumer hardware (that is, hardware that people
 can actually own). To reach this goal, we are building
 a small native inference engine optimized first for
 **DeepSeek V4 Flash** (including the experimental vision model),
-**DeepSeek V4.1 Flash** (Metal, and text inference on CUDA),
-**[Mistral 5 Nano and Flash](docs/MODELS.md#mistral-5)** (text and vision on Metal, CUDA and ROCm),
-and additionally **GLM 5.2 and 5.3**, **GLM 5.3 Flash** and
-**DeepSeek V4 PRO**, and **Qwen3.8 Flash Next** (Metal, CUDA and ROCm on Strix Halo).
-If you want a smaller model that answers quickly, we also support
-**Qwen4-35B-A3B** for text and images on Metal, CUDA and ROCm.
+**DeepSeek V4.1 Flash**, **[Mistral 5 Nano and Flash](docs/MODELS.md#mistral-5)**,
+**GLM 5.3 and 5.3 Flash** and **Qwen4-35B-A3B**. You can still run existing
+DeepSeek V4 PRO, GLM 5.2 and Qwen3.8 Flash Next files.
 The code is self-contained and
 deliberately narrow, not a general GGUF runner: you need to use the
 GGUF files the project produces, that are part of the project
@@ -24,7 +21,7 @@ The repository also includes tools and data for GGUF, imatrix, quality, and spee
 
 ## Supported hardware
 
-* **Metal**, the primary target, on Macs with 64 GB (for Qwen Flash next) and 96 GB or more (for DeepSeek and GLM). Smaller machines can use SSD streaming. SSD streaming is also needed in order to run very large models such as full GLM 5.x (not Flash) on 128GB systems.
+* **Metal**, the primary target, on Macs with 64 GB (for Qwen4 or Mistral 5 Nano) and 96 GB or more (for DeepSeek and GLM). Smaller machines can use SSD streaming. SSD streaming is also needed in order to run very large models such as full GLM 5.x (not Flash) on 128GB systems.
 * **NVIDIA CUDA**, the DGX Spark is our main gaol. DwarfStar also supports multi-GPU systems that are not supported by other backends, for instance it can run DeepSeek v4 Flash on Ada Lovelace cards.
 * **ROCm** on Strix Halo systems such as the Framework Desktop.
 
@@ -40,13 +37,13 @@ workstations. A model may be removed when a better replacement arrives.
 
 * You can run a very capable models in your consumer hardware, a MacBook, a DGX Spark, or a Strix Halo for example. Even if you have not enough RAM, with SSD streaming, you can run it at a decent speed.
 * You can use multiple CUDA cards as a multi-user LLM server. Ada Lovelace, including L40S, is supported: newer models can run here even when their other inference implementations require newer GPUs. Our eight-L40S Flash setup has reached about 126 t/s aggregate generation with 16 sessions.
-* Using two 128 GB Macs connected with RDMA, you can run 4-bit DeepSeek Flash or GLM 5.3 Flash with tensor parallelism. Larger GLM 5.2 quants need larger machines, such as Mac Studios.
+* Using two 128 GB Macs connected with RDMA, you can run 4-bit DeepSeek Flash or GLM 5.3 Flash with tensor parallelism.
 * You can also use pipeline paralellism to glue together multiple systems to sum their RAM and run larger models.
 
 ## Motivations
 
 * Capable open-weight models now fit on high-end personal machines.
-* DeepSeek V4 Flash and PRO, GLM 5.2, tolerate aggressive routed-expert quantization.
+* DeepSeek V4 and V4.1 Flash tolerate aggressive routed-expert quantization.
 * Compressed KV caches and fast local SSDs make long contexts practical.
 * The idea of an inference system specialized for a few models.
 
@@ -66,6 +63,31 @@ Some source-level pieces are retained or adapted here under the MIT license: GGU
 quant layouts and tables, CPU quant/dot logic, and certain kernels. For this
 reason, and because we are genuinely grateful, we keep the GGML authors copyright
 notice in our `LICENSE` file.
+
+## Two-bit experts
+
+For DeepSeek V4.1 Flash and Mistral 5 Nano and Flash we tried the
+trellis quantization technique described by Liu Liu ([@liuliu](https://x.com/liuliu/status/2135233272477331671))
+in *LLM & Quantization*. Two bits per weight needn't limit you to four
+possible values. The bits used for the previous weights help select the
+value of the current one. When making the GGUF we pick the best sequence
+of codes for 16 weights at a time. At inference time the GPU can look up
+each weight independently.
+
+We keep the old encoding for any block where it does a better job.
+This gave us lower perplexity for exactly the same number of bytes.
+If you want the smallest file for one of these models,
+I would get the TQ2 version. Pick one of the following commands.
+
+```sh
+./download_model.sh ds41f-tq2
+./download_model.sh mistral5-nano-tq2
+./download_model.sh mistral5-flash-tq2
+```
+
+These files use two new DwarfStar tensor types, so rebuild before
+using them. The old GGUFs still work. For DeepSeek on two DGX Sparks
+use `ds41f-q2`. See the [recipe and measurements](gguf-tools/ds41-fit/README.md).
 
 ## Status
 
@@ -147,8 +169,10 @@ The agent can look up an earlier exchange with ordinary shell commands. For
 example, `grep -nF 'build failed' "$DS4_CHAT_LOG"` finds the original lines
 even after context compaction. The file lives under `~/.ds4/chatlogs/` and
 records each line of your messages and the agent's replies with a turn number
-and a speaker. Tool entries give the name, path when available, and outcome.
-Private reasoning and tool output are omitted.
+and a speaker. Tool entries include the name, path when available, and outcome.
+For shell commands you can also grep for the job number and up to 160 bytes
+of the first command line. Any credentials in that preview stay in the log
+in plain text. The log omits private reasoning and tool output.
 
 Each new chat gets its own file. When you resume a saved session, the new log
 starts with the history up to that save. For sessions saved by older versions,
@@ -176,12 +200,12 @@ the [client setup guide](docs/CLIENTS.md).
 
 [Models and vision](docs/MODELS.md) lists the supported downloads and memory
 requirements. DeepSeek Vision Experimental uses a different checkpoint from
-Flash 0731; GLM 5.3 Flash and Qwen3.8 Flash Next add vision to the same text
-model through a separate encoder.
+Flash 0731. GLM 5.3 Flash and DeepSeek V4.1 Flash use separate image encoders.
 
-DeepSeek V4.1 Flash text and vision run on Metal; text also runs on a DGX Spark.
-Q2 runs with SSD streaming on one 128 GB Mac or Spark, or resident across two
-Macs or two Sparks using RDMA. Q4 needs SSD streaming or a 512 GB Mac.
+DeepSeek V4.1 Flash runs on Metal, CUDA and ROCm. Use Metal for vision.
+For one 128 GB machine use `ds41f-tq2` with `--ssd-streaming`. With RDMA
+you can keep the experts resident on two Macs (`ds41f-tq2`) or two
+Sparks (`ds41f-q2`).
 Engram tables remain on disk in every mode, so use a fast
 local SSD. See the [model guide](docs/MODELS.md#deepseek-v41-flash) for downloads
 and setup.
@@ -193,23 +217,6 @@ For [Mistral 5](docs/MODELS.md#mistral-5), run `./download_model.sh mistral5`
 to compare the files before downloading anything. On a 128 GB machine
 I'd start with `./download_model.sh mistral5-nano-best`. On a 64 GB Mac
 I'd use `mistral5-nano-balanced`. Both have the image encoder built in.
-
-Qwen3.8's smaller Q2 release has **41.73 GiB** of main/MTP weights,
-with imatrix IQ2_XXS gate/up experts and padded Q2_K down projections.
-It is the starting option for 64 GB Macs.
-The GGUF also contains 95.37 GiB of original BF16 n-grams, read directly
-from disk rather than loaded into RAM. Keep it on a fast SSD. Start with 8K context:
-
-```sh
-./download_model.sh qwen38-q2
-./ds4 --ctx 8192 --prefill-chunk 1024
-```
-
-The download fetches one 137.10 GiB file and updates `ds4flash.gguf`.
-Add `--mtp` for speculative decoding. The larger
-`qwen38-q4k` target is also available. Download the optional vision encoder
-with `./download_model.sh qwen38-vision` and pass it with `--vision`.
-See [Qwen setup](docs/QWEN38_FLASH_NEXT.md) for details.
 
 In the Q4 version of **Qwen4-35B-A3B** only the routed experts are quantized.
 The n-gram table takes up 38 GiB of the 62 GiB GGUF, but you can leave it

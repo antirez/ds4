@@ -82,6 +82,85 @@ kernel void kernel_deepseek4_vision_qkv_rope(
             bias[2048u + (ulong)head * 64u + lane + 32u]));
 }
 
+static inline short2 dsv41_mma_coord(ushort lane); // dsv4_misc.metal
+
+/* Eight image queries per simdgroup. Stream 16 keys at a time, keeping
+ * Q, the online softmax state and the 64 output channels in registers.
+ * Both products and the running sums use FP32. */
+kernel void kernel_deepseek41_vision_attention(
+        constant glm53_vision_attention_args &args,
+        device const float *q, device const float *k, device const float *v,
+        device float *out, uint2 group [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    const short2 xy = dsv41_mma_coord(lane);
+    const uint row = group.x * 8 + xy.y, col = xy.x;
+    const uint head = group.y * 64;
+    const uint base = min(row, args.rows - 1) * 1024 + head + col;
+    simdgroup_float8x8 query[8], acc[8];
+    for (uint d = 0; d < 8; d++) {
+        query[d].thread_elements()[0] = q[base + d * 8];
+        query[d].thread_elements()[1] = q[base + d * 8 + 1];
+        acc[d] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    }
+    float maximum = -INFINITY, sum = 0;
+    for (uint start = 0; start < args.rows; start += 16) {
+        simdgroup_float8x8 p[2];
+        float m = maximum;
+        // Clamp the last partial tile's loads and mask the extra scores.
+        for (uint b = 0; b < 2; b++) {
+            const uint pos = start + b * 8;
+            p[b] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+            for (uint d = 0; d < 8; d++) {
+                simdgroup_float8x8 kt;
+                const uint off = head + d * 8 + xy.y;
+                kt.thread_elements()[0] = k[min(pos + col, args.rows - 1) * 1024 + off];
+                kt.thread_elements()[1] = k[min(pos + col + 1, args.rows - 1) * 1024 + off];
+                simdgroup_multiply_accumulate(p[b], query[d], kt, p[b]);
+            }
+            for (uint i = 0; i < 2; i++) {
+                const float s = pos + col + i < args.rows ?
+                    p[b].thread_elements()[i] * args.scale : -INFINITY;
+                p[b].thread_elements()[i] = s;
+                m = max(m, s);
+            }
+        }
+        // The four lanes sharing a row differ in bits 0 and 3.
+        m = max(m, simd_shuffle_xor(m, 1));
+        m = max(m, simd_shuffle_xor(m, 8));
+        const float old = exp(maximum - m);
+        float block = 0;
+        maximum = m;
+        for (uint b = 0; b < 2; b++) {
+            for (uint i = 0; i < 2; i++) {
+                const float w = exp(p[b].thread_elements()[i] - m);
+                p[b].thread_elements()[i] = w;
+                block += w;
+            }
+        }
+        block += simd_shuffle_xor(block, 1);
+        block += simd_shuffle_xor(block, 8);
+        sum = sum * old + block;
+        for (uint d = 0; d < 8; d++) {
+            acc[d].thread_elements()[0] *= old;
+            acc[d].thread_elements()[1] *= old;
+            for (uint b = 0; b < 2; b++) {
+                const uint pos = min(start + b * 8 + xy.y, args.rows - 1);
+                const uint off = pos * 1024 + head + d * 8 + col;
+                simdgroup_float8x8 value;
+                value.thread_elements()[0] = v[off];
+                value.thread_elements()[1] = v[off + 1];
+                simdgroup_multiply_accumulate(acc[d], p[b], value, acc[d]);
+            }
+        }
+    }
+    if (row < args.rows) {
+        for (uint d = 0; d < 8; d++) {
+            out[base + d * 8] = acc[d].thread_elements()[0] / sum;
+            out[base + d * 8 + 1] = acc[d].thread_elements()[1] / sum;
+        }
+    }
+}
+
 kernel void kernel_deepseek4_vision_round_bf16(
         constant deepseek4_vision_rows_args &args,
         device float                       *x,

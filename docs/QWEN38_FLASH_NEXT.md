@@ -6,21 +6,20 @@ Qwen3.8-Flash-Next uses the `qwen4exp` GGUF architecture and a dedicated
 Metal/CUDA/ROCm graph with gated delta-net, gated GQA, block-sparse attention,
 hyper-connections, n-gram embeddings, MoE, and MTP.
 
-## Download and run
+## Running existing files
+
+For new downloads see [Qwen4](QWEN4_35B.md). If you already have
+Qwen3.8, the main GGUF includes MTP and the original BF16 n-grams.
 
 ```sh
 make
-./download_model.sh qwen38-q2
-./ds4 --ctx 8192 --prefill-chunk 1024
+./ds4 -m gguf/Qwen3.8-Flash-Next-Q2.gguf --ctx 8192 --prefill-chunk 1024
 ```
 
-The download installs one GGUF containing the main model, MTP and original
-BF16 n-grams, and updates `ds4flash.gguf`:
-
-| Target | File size | Resident weights |
+| File | File size | Resident weights |
 | --- | ---: | ---: |
-| `qwen38-q2` | 137.10 GiB | 41.73 GiB |
-| `qwen38-q4k` | 165.11 GiB | 69.74 GiB |
+| `Qwen3.8-Flash-Next-Q2.gguf` | 137.10 GiB | 41.73 GiB |
+| `Qwen3.8-Flash-Next-Q4.gguf` | 165.11 GiB | 69.74 GiB |
 
 The 95.37 GiB n-gram table stays on disk. The runtime reads selected rows
 directly from the GGUF, without mapping or preloading the table. Keep the
@@ -290,8 +289,7 @@ Expanding an old quantized table to BF16 does not restore its lost precision.
 
 ## Vision
 
-Images go through the model's Qwen3-VL vision tower. Download the encoder
-with `./download_model.sh qwen38-vision`, then use
+Images go through the model's Qwen3-VL vision tower. Pass the matching encoder with
 `--vision gguf/mmproj-Qwen3.8-Flash-Next-Q8_0.gguf`. The CLI accepts
 `/read image.png`; the server accepts `image_url` parts. Each image is resized to
 multiples of 32 pixels within 64 to 1024 tokens (`DS4_QWEN4_IMAGE_MAX_TOKENS`

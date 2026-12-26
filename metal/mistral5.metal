@@ -1252,10 +1252,69 @@ kernel void kernel_m5_moe_router(
 
 /* --- 10. MoE Routed Experts (multi-quant via qwen4_row_dot) ------------- */
 
+static inline float m5_expert_dot(device const char *row, device const float *x,
+                                  uint type, uint cols, ushort lane) {
+#ifdef DS4_TRELLIS_H
+    float sum = 0;
+    if (type == 128) {
+        ds4_tq_mv<block_iq2_xxs,dequantize_iq2_xxs>((device const block_iq2_xxs *)row,
+            nullptr, x, lane, cols/256, 1, &sum, nullptr);
+        return simd_sum(sum)*0.25f;
+    }
+    if (type == 129) {
+        ds4_tq_mv<block_q2_K,dequantize_q2_K>((device const block_q2_K *)row,
+            nullptr, x, lane, cols/256, 1, &sum, nullptr);
+        return simd_sum(sum);
+    }
+#endif
+    return qwen4_row_dot(row, x, type, cols, lane);
+}
+
 struct m5_mm_args {
     uint tokens, top_k, cols, rows, type, stride, up, streamed, tiles;
     float clamp_scale;
 };
+
+#ifdef DS4_TRELLIS_H
+// The two lanes handling one code take opposite halves of its lookups.
+// Align the window to include the preceding symbols, with zero padding
+// for the first group. No exchange of history between lanes is necessary.
+static inline void m5_stage8(device const char *row, uint b, uint q, uint type, threadgroup float *dst) {
+    const uint tile = 2*(b%8) + q/2, first = (q%2)*8;
+    if (type == 128) {
+        device const block_iq2_xxs *w = (device const block_iq2_xxs *)row+b/8;
+        if (w->d < 0) {
+            uint bits = uint(w->qs[2*tile]) | (uint(w->qs[2*tile+1])<<16);
+            uint window = first ? bits>>12 : bits<<4;
+            #pragma unroll
+            for (uint j=0; j<8; ++j)
+                dst[j]=-float(w->d)*ds4_tq2[(first+j ? 4u : 0u) +
+                    (first+j ? ((window>>(2*j))&63u) : bits&3u)];
+            return;
+        }
+        type = 16;
+    } else if (type == 129) {
+        device const block_q2_K *w = (device const block_q2_K *)row+b/8;
+        if (w->d < 0) {
+            device const uint *p = (device const uint *)w+(tile*5)/4;
+            uint shift = (tile&3)*8;
+            uint lo = p[0]>>shift;
+            if (shift) lo |= p[1]<<(32-shift);
+            uint bits = first ? (lo>>17) | ((p[1]>>shift)<<15) : lo<<3;
+            float d = -float(tile<8 ? w->d : w->dmin);
+            #pragma unroll
+            for (uint j=0; j<8; j+=2) {
+                uint pair = bits>>(5*(j/2));
+                dst[j]=d*ds4_tq25[first+j ? 36u+(pair&31u) : lo&3u];
+                dst[j+1]=d*ds4_tq25[4u+((pair>>3)&31u)];
+            }
+            return;
+        }
+        type = 10;
+    }
+    qwen4_mm_stage8(row,b,q,type,dst);
+}
+#endif
 
 /* The four lanes that own a row supply two adjacent columns apiece.
  * Read the FP32 fragments directly in the same lane layout as the
@@ -1298,7 +1357,13 @@ static inline void m5_expert_tile(
     simdgroup_float8x8 acc[N / 8];
     for (uint j = 0; j < N / 8; j++) acc[j] = make_filled_simdgroup_matrix<float, 8, 8>(0);
     for (uint b = 0; b < a.cols / 32u; b++) {
-        if constexpr (!Q) qwen4_mm_stage8(w, b, tid % 4, a.type, A + tid * 8);
+        if constexpr (!Q) {
+#ifdef DS4_TRELLIS_H
+            m5_stage8(w, b, tid % 4, a.type, A + tid * 8);
+#else
+            qwen4_mm_stage8(w, b, tid % 4, a.type, A + tid * 8);
+#endif
+        }
         for (uint j = 0; j < elements; j += 2)
             *(threadgroup float2 *)(B + elements * tid + j) = *(device const float2 *)
                 (x + (uint64_t)src * a.cols + 32u * b + elements * (tid % threads) + j);
@@ -1700,7 +1765,7 @@ kernel void kernel_m5_moe_experts_up_sqrelu(
     const uint e = (uint)ei;
     device const char  *wrow = w_up + (uint64_t)e * args.exp_bytes + (uint64_t)row * args.row_bytes;
     device const float *xt   = latent + (uint64_t)t * args.latent_dim;
-    const float v = qwen4_row_dot(wrow, xt, args.weight_type, args.latent_dim, tiisg);
+    const float v = m5_expert_dot(wrow, xt, args.weight_type, args.latent_dim, tiisg);
     if (tiisg == 0) {
         h_out[((uint64_t)t * args.top_k + k) * args.ff_exp + row] = m5_sqrelu_val(v, args.clamp_scale);
     }
@@ -1740,7 +1805,7 @@ kernel void kernel_m5_moe_experts_down_accum(
         const float wk = top_w[(uint64_t)t * args.top_k + k];
         device const char  *wrow = w_dn + (uint64_t)e * args.exp_bytes + (uint64_t)row * args.row_bytes;
         device const float *ht   = h_in + ((uint64_t)t * args.top_k + k) * args.ff_exp;
-        const float y = qwen4_row_dot(wrow, ht, args.weight_type, args.ff_exp, tiisg);
+        const float y = m5_expert_dot(wrow, ht, args.weight_type, args.ff_exp, tiisg);
         acc += wk * y;
     }
     if (tiisg == 0) {

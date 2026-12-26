@@ -26029,6 +26029,8 @@ __global__ static void moe_copy_owned_pairs_kernel(
     local_weights[i] = owned ? weights[i] : 0.0f;
 }
 
+#include "ds4_trellis.cuh"
+
 static int routed_moe_launch(
         ds4_gpu_tensor *out,
         ds4_gpu_tensor *gate,
@@ -26076,7 +26078,10 @@ static int routed_moe_launch(
     const int q4k_path = (gate_type == 12u && down_type == 12u);
     const int iq2_path = (gate_type == 16u && down_type == 10u);
     const int mxfp4_path = (gate_type == 39u && down_type == 39u);
-    if (!q4k_path && !iq2_path && !mxfp4_path) return 0;
+    const bool tq_path = gate_type == 128u && down_type == 129u;
+    if (!q4k_path && !iq2_path && !mxfp4_path && !tq_path) return 0;
+    if (tq_path && (owned_filtered ||
+        (g_network_tp_rank >= 0 && !g_network_tp_sharding_suspended))) return 0;
 
     /* Resident support models must not use the target model's SSD cache. */
     const bool stream_model = g_ssd_streaming_mode && model_map == g_model_fd_host_base;
@@ -26565,6 +26570,30 @@ static int routed_moe_launch(
         cuda_resolve_weight_ptr(model_map, down_offset, down_bytes,
                                 logical_tier, "moe_down");
     if (!gate_w || !up_w || !down_w) return 0;
+
+    if (tq_path) {
+        const int *ids = (const int *)selected->ptr, *slots = NULL;
+        if (use_stream_selected_cache && n_tokens > 8u) {
+            /* The cache already produced a dense expert numbering. Copy
+             * just those indices, never the many gigabytes of weights. */
+            size_t count = g_stream_prefill_slots.size();
+            if (!count || g_stream_prefill_ids.size() != required_slot_count ||
+                count + required_slot_count > up->bytes / sizeof(int)) return 0;
+            int *map = (int *)up->ptr + up->bytes / sizeof(int) - count;
+            int *pairs = map - required_slot_count;
+            if (!cuda_ok(cudaMemcpy(map, g_stream_prefill_slots.data(), count*sizeof(int),
+                                    cudaMemcpyHostToDevice), "trellis slot map") ||
+                !cuda_ok(cudaMemcpy(pairs, g_stream_prefill_ids.data(), required_slot_count*sizeof(int),
+                                    cudaMemcpyHostToDevice), "trellis pairs")) return 0;
+            ids = pairs;
+            slots = map;
+            n_total_expert = (uint32_t)count;
+        }
+        return ds4_tq::run(out, gate, up, mid, down, x, ids, weights,
+            {gate_w, NULL, slots, gate_expert_bytes}, {up_w, NULL, slots, gate_expert_bytes},
+            {down_w, NULL, slots, down_expert_bytes}, n_tokens, n_total_expert, n_expert,
+            expert_in_dim, expert_mid_dim, out_dim, clamp, n_tokens == 1 ? cuda_decode_stream() : 0);
+    }
 
     /* V4.1's short TP prefills need scalar-row arithmetic. Keep existing
      * multi-GPU batching dispatch unchanged for other model geometries. */

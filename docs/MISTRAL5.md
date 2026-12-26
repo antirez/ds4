@@ -5,6 +5,12 @@ See [Models](MODELS.md#mistral-5) for the commands to convert and run
 and [Flash](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview).
 The measurements here apply to the December 2026 preview checkpoints.
 
+For the smallest downloads we now recommend `mistral5-nano-tq2` and
+`mistral5-flash-tq2`. They take exactly as much space as the IQ2_XXS and
+Q2_K files measured here. See [the trellis tests](../gguf-tools/ds41-fit/README.md)
+for perplexity and agreement with MXFP4. The IQ2_XXS numbers below refer
+to the original files.
+
 ## Where the bits matter
 
 The experts have two matrices. The first projects a small input up to a
@@ -48,7 +54,7 @@ python3 gguf-tools/mistral5_convert.py --src "$name" --quant q8_0 \
     --out "gguf/$name-Q8_0-Q2_K.gguf"
 ```
 
-For the smallest file use `--expert-quant iq2_xxs` and name the output
+For the original two-bit file use `--expert-quant iq2_xxs` and name the output
 `$name-Q8_0-IQ2_XXS-Q2_K.gguf`. You can reuse the same traces for both.
 A fresh prefill overwrites the previous traces. These are raw activations,
 one `.act` file per routed block. Keep them private and remove them when

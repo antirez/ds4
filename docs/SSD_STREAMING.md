@@ -41,9 +41,9 @@ Examples:
 ./download_model.sh glm53-q4
 ./ds4 --ssd-streaming --ctx 4096
 
-# PRO Q2 on a 128 GB Mac: usable for inspection, but slow.
-./download_model.sh pro-q2-imatrix
-./ds4 --ssd-streaming --ctx 32768 --nothink
+# V4.1 Flash on one 128 GB machine.
+./download_model.sh ds41f-tq2
+./ds4 --ssd-streaming --ctx 32768
 ```
 
 Generation is usually more sensitive to cache misses than prefill. A large
