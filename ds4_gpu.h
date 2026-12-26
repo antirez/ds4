@@ -347,6 +347,7 @@ void ds4_gpu_set_glm_model(bool enabled);
 void ds4_gpu_set_ssd_streaming(bool enabled);
 void ds4_gpu_set_glm_streaming_prefill_full_layer(bool enabled);
 #ifdef __APPLE__
+bool ds4_gpu_quality_enabled(void);
 int ds4_gpu_device_is_pre_m5_apple_silicon(void);
 /* M6 shares the M5 dispatch defaults and existing M5 rollback switches. */
 int ds4_gpu_device_is_m5_apple_silicon(void);

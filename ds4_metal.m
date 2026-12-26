@@ -4735,6 +4735,10 @@ void ds4_gpu_set_quality(bool quality) {
     g_quality_mode = quality ? 1 : 0;
 }
 
+bool ds4_gpu_quality_enabled(void) {
+    return g_quality_mode != 0;
+}
+
 void ds4_gpu_set_glm_model(bool enabled) {
     g_glm_model_mode = enabled ? 1 : 0;
 }
@@ -55379,17 +55383,31 @@ int ds4_gpu_m5_attn_nope_mqa_tensor(
         !qwen4_bind_tensor(&b[4], out, (uint64_t)n_tokens * n_heads * head_dim * sizeof(float), "m5 attn out")) {
         return 0;
     }
-    const uint32_t parts = 8;
-    const uint64_t bytes = (uint64_t)n_tokens * n_heads * parts * 258 * sizeof(float);
-    if (head_dim == 256 && n_tokens <= 2 && pos0 + n_tokens > 256 && scratch && ds4_gpu_tensor_bytes(scratch) >= bytes) {
-        qwen4_bind merge[2];
-        merge[1] = b[4];
-        if (!qwen4_bind_tensor(&b[4], scratch, bytes, "m5 attn parts")) return 0;
-        merge[0] = b[4];
-        return m5_dispatch(M5_K_ATTN_NOPE_MQA, &args, sizeof(args), b, 5,
-                           MTLSizeMake(n_heads, n_tokens, parts), MTLSizeMake(256, 1, 1)) &&
-               m5_dispatch(M5_K_ATTN_MERGE, &parts, sizeof(parts), merge, 2,
-                           MTLSizeMake(n_heads * n_tokens, 1, 1), MTLSizeMake(256, 1, 1));
+    if (head_dim == 256 && n_tokens <= 2 && pos0 + n_tokens > 256 && scratch) {
+        const uint32_t parts = 8;
+        const uint64_t row_bytes = (uint64_t)n_heads * parts * 258 * sizeof(float);
+        const uint64_t capacity = ds4_gpu_tensor_bytes(scratch);
+        /* A verify pair must use the same softmax reduction as two single steps. */
+        if (g_quality_mode && capacity >= row_bytes && capacity < n_tokens * row_bytes) args.n_tokens = 1;
+        if (capacity >= args.n_tokens * row_bytes) {
+            qwen4_bind merge[2];
+            merge[1] = b[4];
+            if (!qwen4_bind_tensor(&b[4], scratch, args.n_tokens * row_bytes, "m5 attn parts")) return 0;
+            merge[0] = b[4];
+            for (uint32_t row = 0; row < n_tokens; row += args.n_tokens) {
+                if (row) {
+                    args.pos0++;
+                    b[0].off += (uint64_t)n_heads * head_dim * sizeof(float);
+                    b[3].off += (uint64_t)dsa_top_k * sizeof(int32_t);
+                    merge[1].off += (uint64_t)n_heads * head_dim * sizeof(float);
+                }
+                if (!m5_dispatch(M5_K_ATTN_NOPE_MQA, &args, sizeof(args), b, 5,
+                                 MTLSizeMake(n_heads, args.n_tokens, parts), MTLSizeMake(256, 1, 1)) ||
+                    !m5_dispatch(M5_K_ATTN_MERGE, &parts, sizeof(parts), merge, 2,
+                                 MTLSizeMake(n_heads * args.n_tokens, 1, 1), MTLSizeMake(256, 1, 1))) return 0;
+            }
+            return 1;
+        }
     }
     if (head_dim == 256 && n_kv_heads == 1 && n_heads % 2 == 0 && n_tokens >= 32)
         return m5_dispatch(M5_K_ATTN_PAIR, &args, sizeof(args), b, 5,
