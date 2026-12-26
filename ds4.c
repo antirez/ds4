@@ -64951,6 +64951,7 @@ typedef struct {
     float *gdp_v_hist[DS4_MAX_LAYER];/* [ck-1, nh*v_dim] */
     float *last_h;                   /* [E] trunk readout for MTP */
     float *last_h_prev;              /* [E] previous trunk readout (for 2-token accept) */
+    bool last_h_valid;
     float *mtp_kv_k;                 /* [cap, kv_dim] MTP attention KV cache */
     float *mtp_kv_v;                 /* [cap, kv_dim] */
     float *mtp_idx_k;                /* [cap, dsa_head_dim] MTP DSA indexer key cache */
@@ -67491,6 +67492,7 @@ static int ds41_load_payload(ds4_session *s, FILE *fp, const uint32_t *h,
 #ifdef DS4_HAS_QWEN4_GPU
 static uint64_t qwen4_payload_tensor_bytes(uint32_t rows, uint32_t mtp_rows, bool tail);
 #endif
+static uint64_t mistral5_payload_tensor_bytes(uint32_t rows);
 
 uint64_t ds4_session_payload_bytes(ds4_session *s) {
     if (s && !s->distributed && ds4_session_is_qwen4(s)) {
@@ -67513,6 +67515,11 @@ uint64_t ds4_session_payload_bytes(ds4_session *s) {
     }
     if (!s || !s->checkpoint_valid) return 0;
     if (s->distributed) return 0;
+    if (ds4_model_is_mistral5()) {
+        const uint32_t rows = (uint32_t)s->checkpoint.len;
+        return (DS4_SESSION_PAYLOAD_U32_FIELDS + (uint64_t)rows) * sizeof(uint32_t) +
+               (uint64_t)DS4_N_VOCAB * sizeof(float) + mistral5_payload_tensor_bytes(rows);
+    }
 #ifdef DS4_HAS_DEEPSEEK41_GPU
     if (ds4_session_is_ds41(s)) {
         if (!s->ds41_graph_ready || !s->ds41_graph.valid ||
@@ -67953,6 +67960,16 @@ static int mistral5_session_save_payload(ds4_session *s, FILE *fp, char *err, si
         payload_set_err(err, errlen, "failed to synchronize accelerator before Mistral 5 snapshot");
         return 1;
     }
+    /* Greedy decode leaves only the winning ID on the host. A restored
+     * session needs the full distribution at the end of the kept prefix. */
+    if (gpu_ok && s->m5_argmax_valid) {
+        const uint64_t bytes = (uint64_t)DS4_N_VOCAB * sizeof(float);
+        const uint64_t off = s->m5_graph.mtp_h_rows == 2 ? bytes : 0;
+        if (!ds4_gpu_tensor_read(s->m5_graph.logits, off, s->logits, bytes)) {
+            payload_set_err(err, errlen, "failed to read Mistral 5 checkpoint logits");
+            return 1;
+        }
+    }
 #endif
     const uint32_t rows = (uint32_t)s->checkpoint.len;
     const uint32_t kv_dim = DS4_N_HEAD_KV * DS4_N_HEAD_DIM;
@@ -68166,8 +68183,18 @@ static int mistral5_session_load_payload(ds4_session *s, FILE *fp, const uint32_
         return 1;
     }
 #ifdef DS4_HAS_MISTRAL5_GPU
-    if (gpu_ok) g->pos = rows;
+    /* The payload contains the target state only. Resume drafting after
+     * the first fresh target readout, with an empty predictor cache. */
+    if (gpu_ok) {
+        g->pos = rows;
+        g->mtp_pos = 0;
+        g->mtp_h_rows = 0;
+    }
 #endif
+    if (cpu_ok) {
+        st->mtp_pos = 0;
+        st->last_h_valid = false;
+    }
     token_vec_free(&s->checkpoint);
     s->checkpoint = new_checkpoint;
     s->checkpoint_valid = true;
@@ -73579,6 +73606,7 @@ static void mistral5_ref_state_reset(mistral5_ref_state *st) {
         if (st->gdp_v_hist[il]) memset(st->gdp_v_hist[il], 0, (size_t)hist_t * nh * v_dim * sizeof(float));
     }
     if (st->last_h) memset(st->last_h, 0, DS4_N_EMBD * sizeof(float));
+    st->last_h_valid = false;
     if (st->last_h_prev) memset(st->last_h_prev, 0, DS4_N_EMBD * sizeof(float));
     if (st->mtp_kv_k) memset(st->mtp_kv_k, 0, (size_t)st->cap * kv_dim * sizeof(float));
     if (st->mtp_kv_v) memset(st->mtp_kv_v, 0, (size_t)st->cap * kv_dim * sizeof(float));
@@ -74525,7 +74553,10 @@ static void mistral5_ref_forward_token(const ds4_model *m, const ds4_weights *w,
         m5_wr_read(tmp, R, qwen4_ref_f32(m, w->output_wide_read), WR, E);
         qwen4_ref_rms(normed, tmp, qwen4_ref_f32(m, w->output_norm), E, DS4_RMS_EPS);
         if (st->last_h_prev && st->last_h) memcpy(st->last_h_prev, st->last_h, E * sizeof(float));
-        if (st->last_h) memcpy(st->last_h, normed, E * sizeof(float));
+        if (st->last_h) {
+            memcpy(st->last_h, normed, E * sizeof(float));
+            st->last_h_valid = true;
+        }
         if (logits) qwen4_ref_matvec(m, w->output, normed, logits);
     }
 
@@ -94729,7 +94760,7 @@ static int ds4_session_m5_spec_cycle(ds4_session *s, int first_token, float temp
 #endif
     bool can_spec = e->glm_mtp && DS4_N_NEXTN_PREDICT > 0 && accepted_cap >= 2 &&
                     pos > 0 && pos + 2u <= (uint32_t)s->ctx_size &&
-                    (use_cpu || use_gpu);
+                    ((use_cpu && s->m5_state.last_h_valid) || use_gpu);
 #ifdef DS4_HAS_MISTRAL5_GPU
     if (use_gpu && (s->m5_graph.cap_tokens < 2u || s->m5_graph.logit_rows_cap < 2u ||
                     s->m5_graph.mtp_h_rows == 0u || s->m5_graph.pos != pos)) {

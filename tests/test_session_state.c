@@ -268,6 +268,18 @@ static void test_m5_mtp_rewind(void) {
     assert(st->mtp_pos == 2 && st->last_h[0] == 4);
     assert(st->gdp_state[0][0] == 5 && st->gdp_k_hist[0][0] == 6);
     assert(ds4_session_argmax(s) == 11);
+    ds4_session_snapshot snap = {0};
+    char err[192] = {0};
+    st->kv_v[1][0] = 9;
+    assert(!ds4_session_save_snapshot(s, &snap, err, sizeof(err)));
+    st->kv_v[1][0] = 0;
+    st->gdp_state[0][0] = 0;
+    st->last_h_valid = true;
+    s->logits[11] = 0;
+    assert(!ds4_session_load_snapshot(s, &snap, err, sizeof(err)));
+    assert(st->kv_v[1][0] == 9 && st->gdp_state[0][0] == 5);
+    assert(!st->last_h_valid && st->mtp_pos == 0 && ds4_session_argmax(s) == 11);
+    ds4_session_snapshot_free(&snap);
     /* A replacement at the same position must not revive the old pair. */
     ds4_tokens_push(&s->checkpoint, 13);
     assert(!ds4_session_rewind_speculative(s, 8));
