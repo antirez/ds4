@@ -915,6 +915,31 @@ def test_ssd_read_ahead(tmp: str) -> None:
         assert max(abs(a - b) for a, b in zip(resident, streamed)) <= 1e-6
     print(f"[PASS] SSD read-ahead ({gpu}, 4 MoE layers, 32/33 slots, decode tail)")
 
+    if gpu == "--metal":
+        # Two full pairs plus a decode tail, with and without room for read-ahead.
+        full = "ABCDEFGH" * 8 + "IJKLMNOP" * 8 + "QRSTUVWX" * 8 + "YXWVUTSR" * 8 + "Z"
+        unequal = "ABCDEFGH" * 12 + "I" + "YXWVUTSR" * 9
+        # At 24 slots the unequal pair revisits experts retained by the first pair.
+        cases = [(64, 16, full), (64, 32, full), (97, 16, unequal),
+                 (97, 24, "QRSTUVWX" * 24 + "YZ" + unequal)]
+        for chunk, slots, prompt in cases:
+            args = [DS4_BIN, gpu, "-m", path, "--ssd-streaming", "--ssd-streaming-cache-experts", str(slots),
+                    "--raw", "-p", prompt, "--prefill-chunk", str(chunk), "--ctx", "512", "--temp", "0", "-n", "8"]
+            results = []
+            reads = []
+            for pair in ("0", "1"):
+                p = run(args, env={"DS4_LOCK_FILE": env["DS4_LOCK_FILE"], "DS4_CLI_FORCE_SESSION": "1",
+                                   "DS4_M5_PROFILE": "1", "DS4_M5_SSD_PAIR": pair}, binary=True)
+                results.append(p.stdout)
+                profile = re.search(rb"misses=(\d+).*prefetched=(\d+)", p.stderr)
+                assert profile, p.stderr
+                reads.append(sum(map(int, profile.groups())))
+            assert results[0] == results[1], results
+            if slots < 32:
+                assert reads[1] < reads[0], reads
+            print(f"[PASS] Metal SSD paired prefill: chunk {chunk}, {slots} slots, same generation with "
+                  f"{reads[1]} vs {reads[0]} expert reads")
+
 
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
