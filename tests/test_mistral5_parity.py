@@ -1372,6 +1372,70 @@ def test_tensor_parallel_parity(tmp: str) -> None:
         print(f"[PASS] tensor_parallel_parity ({gpu_flag}, {label}): 2-rank TCP TP == single-GPU ({len(l_out.strip())} bytes)")
 
 
+def test_mtp_ignore_eos_parity(tmp: str) -> None:
+    """Greedy GPU decoding with MTP keeps only the winning token on the host.
+    A request that filters the stop token must read the logits back, or it
+    chooses every token from an old distribution."""
+    gpu_flag = detect_gpu_flag()
+    if not gpu_flag or not os.path.exists(DS4_SERVER_BIN):
+        print("[SKIP] mtp_ignore_eos_parity (needs a GPU backend and ds4-server)")
+        return
+
+    gguf = os.path.join(tmp, "m5_mtp_f32_dsa.gguf")
+    if not os.path.exists(gguf):
+        run([sys.executable, CONVERTER, "--synthetic-mini", "--out", gguf, "--quant", "f32",
+             "--bias-space", "logit", "--with-dsa", "--with-mtp"])
+
+    def ask(extra_flags: list[str]) -> tuple[tuple[str, str, int], str]:
+        port = _free_port()
+        env = os.environ.copy()
+        env["DS4_LOCK_FILE"] = os.path.join(tmp, f"ds4_srv_{port}.lock")
+        with tempfile.TemporaryFile(mode="w+") as log:
+            proc = subprocess.Popen(
+                [DS4_SERVER_BIN, gpu_flag, "-m", gguf, "--host", "127.0.0.1", "--port", str(port),
+                 "--ctx", "128", *extra_flags],
+                stdout=log, stderr=log, env=env)
+            try:
+                base = f"http://127.0.0.1:{port}"
+                for _ in range(100):
+                    if proc.poll() is not None:
+                        log.seek(0)
+                        raise RuntimeError(f"ds4-server exited early ({proc.returncode}):\n{log.read()}")
+                    try:
+                        _http_json(f"{base}/v1/models")
+                        break
+                    except OSError:
+                        time.sleep(0.1)
+                else:
+                    raise RuntimeError("ds4-server did not become ready")
+                r = _http_json(f"{base}/v1/chat/completions", {
+                    "model": "mistral-5-mini-chat",
+                    "messages": [{"role": "user", "content": "Hello Mistral"}],
+                    "think": False,
+                    "temperature": 0.0,
+                    "max_tokens": 6,
+                    "ignore_eos": True,
+                })
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                log.seek(0)
+                output = log.read()
+        choice = r["choices"][0]
+        return (choice["message"]["content"], choice["finish_reason"], r["usage"]["completion_tokens"]), output
+
+    plain, _ = ask([])
+    with_mtp, mtp_output = ask(["--mtp-timing"])
+    assert plain[1:] == ("length", 6), f"unexpected reference: {plain!r}"
+    assert "Mistral 5 MTP stats: cycles=" in mtp_output, f"MTP did not run:\n{mtp_output}"
+    assert with_mtp == plain, f"{gpu_flag} MTP with ignore_eos: {with_mtp!r} != {plain!r}"
+    print(f"[PASS] mtp_ignore_eos_parity ({gpu_flag}): GPU+MTP==GPU with ignore_eos ({plain[2]} tokens)")
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="ds4_m5_test_") as tmp:
         seq8 = [1, 65, 66, 67, 68, 69, 70, 71]
@@ -1392,6 +1456,7 @@ def main() -> None:
         test_vision_multimodal_parity(tmp)
         test_invalid_vision_outputs(tmp)
         test_tensor_parallel_parity(tmp)
+        test_mtp_ignore_eos_parity(tmp)
     print("ALL MISTRAL 5 PARITY TESTS PASSED!")
 
 
