@@ -6135,6 +6135,8 @@ typedef enum {
  * ChatML spellings. A Qwen opening header includes the role and newline. */
 typedef struct {
     ds4_tokens header[AGENT_ROLE_COUNT];
+    ds4_tokens wrapped_tool;   /* Tool result immediately after a user header. */
+    ds4_tokens mistral_result_end;
 } agent_chat_headers;
 
 static agent_chat_headers agent_get_chat_headers(ds4_engine *engine) {
@@ -6144,14 +6146,20 @@ static agent_chat_headers agent_get_chat_headers(ds4_engine *engine) {
         ds4_tokenize_rendered_chat(engine, "<|im_start|>assistant\n", &h.header[AGENT_ROLE_ASSISTANT]);
         ds4_tokenize_rendered_chat(engine, "<|im_start|>tool\n", &h.header[AGENT_ROLE_TOOL]);
         ds4_tokenize_rendered_chat(engine, "<|im_start|>system\n", &h.header[AGENT_ROLE_SYSTEM]);
+        if (!ds4_engine_is_qwen4_35b(engine))
+            ds4_tokenize_text(engine, "<tool_response>\n", &h.wrapped_tool);
     } else {
         ds4_tokens_push(&h.header[AGENT_ROLE_USER], ds4_token_user(engine));
         ds4_tokens_push(&h.header[AGENT_ROLE_ASSISTANT], ds4_token_assistant(engine));
         if (ds4_engine_is_glm_dsa(engine)) {
             ds4_tokenize_rendered_chat(engine, "<|observation|>", &h.header[AGENT_ROLE_TOOL]);
             ds4_tokenize_rendered_chat(engine, "<|system|>", &h.header[AGENT_ROLE_SYSTEM]);
-        } else if (ds4_engine_is_deepseek41(engine)) {
-            ds4_tokenize_rendered_chat(engine, "<｜System｜>", &h.header[AGENT_ROLE_SYSTEM]);
+        } else if (ds4_engine_is_mistral5(engine)) {
+            ds4_tokenize_rendered_chat(engine, "[/TOOL_RESULTS]", &h.mistral_result_end);
+        } else {
+            ds4_tokenize_text(engine, "<tool_result>", &h.wrapped_tool);
+            if (ds4_engine_is_deepseek41(engine))
+                ds4_tokenize_rendered_chat(engine, "<｜System｜>", &h.header[AGENT_ROLE_SYSTEM]);
         }
     }
     ds4_tokens_push(&h.header[AGENT_ROLE_END], ds4_token_eos(engine));
@@ -6160,6 +6168,8 @@ static agent_chat_headers agent_get_chat_headers(ds4_engine *engine) {
 
 static void agent_free_chat_headers(agent_chat_headers *h) {
     for (int role = 0; role < AGENT_ROLE_COUNT; role++) ds4_tokens_free(&h->header[role]);
+    ds4_tokens_free(&h->wrapped_tool);
+    ds4_tokens_free(&h->mistral_result_end);
 }
 
 static bool agent_header_matches(const ds4_tokens *header, const int *at, int left) {
@@ -10224,30 +10234,49 @@ static int agent_special_token_id(ds4_engine *engine, const char *rendered) {
     return id;
 }
 
-static int agent_compact_tail_boundary(const ds4_tokens *tokens, int bottom,
-                                       int sys_len, int tail_budget, const ds4_tokens *user) {
-    int target = bottom - tail_budget;
-    if (target < sys_len) target = sys_len;
-
-    /* A slightly longer complete turn is preferable to losing the user's
-     * constraints and keeping only a fragment of our answer. */
-    int earliest = bottom - 2 * tail_budget;
-    if (earliest < sys_len) earliest = sys_len;
-    for (int i = bottom - 1; i >= earliest; i--) {
-        if (agent_header_matches(user, tokens->v + i, bottom - i)) return i;
-    }
-    return target;
+static bool agent_after_mistral_result(const agent_chat_headers *h, const ds4_tokens *t, int i) {
+    int n = h->mistral_result_end.len;
+    return n && i >= n && agent_header_matches(&h->mistral_result_end, t->v + i - n, n);
 }
 
-static int agent_compact_call_boundary(const ds4_tokens *tokens, int bottom, int sys_len,
-                                       int summary_bottom, int budget, int target,
-                                       const ds4_tokens *assistant) {
+/* Keep whole exchanges near the requested length. DeepSeek and older
+ * Qwen wrap tool results in user messages, so starting at the last user
+ * header can leave just the output of a command with no command at all.
+ * Never skip any of the suffix the summarizer didn't see. */
+static int agent_compact_tail_boundary(const ds4_tokens *tokens, int sys_len,
+                                       int summary_bottom, int budget,
+                                       const agent_chat_headers *h) {
+    int bottom = tokens->len;
+    int target = bottom - budget;
+    if (target < sys_len) target = sys_len;
+    if (target > summary_bottom) target = summary_bottom;
     int first = bottom - 2 * budget;
     if (first < sys_len) first = sys_len;
+
     int closest = target, distance = INT_MAX;
+    bool after_user = false;
     for (int i = first; i <= summary_bottom && i < bottom; i++) {
-        if (abs(i - target) < distance &&
-            agent_header_matches(assistant, tokens->v + i, bottom - i)) {
+        const int *at = tokens->v + i;
+        int left = bottom - i;
+        agent_role role = agent_role_at(h, at, left);
+        if (role == AGENT_ROLE_USER) {
+            int n = h->header[AGENT_ROLE_USER].len;
+            after_user = !agent_header_matches(&h->wrapped_tool, at + n, left - n);
+            if (!after_user) continue;
+        } else if (h->mistral_result_end.len) {
+            /* Mistral has no assistant header. [/INST] belongs to the
+             * prompt and the next call begins after [/TOOL_RESULTS]. */
+            if (!agent_after_mistral_result(h, tokens, i)) continue;
+        } else if (role == AGENT_ROLE_ASSISTANT) {
+            /* Keep the human request with its first answer when it fits. */
+            if (after_user) {
+                after_user = false;
+                continue;
+            }
+        } else {
+            continue;
+        }
+        if (abs(i - target) < distance) {
             closest = i;
             distance = abs(i - target);
         }
@@ -10255,24 +10284,10 @@ static int agent_compact_call_boundary(const ds4_tokens *tokens, int bottom, int
     return closest;
 }
 
-/* Prefer a complete recent user turn, with a bounded fragment as fallback. */
-static int agent_compact_tail_start(agent_worker *w, int bottom, int sys_len,
-                                    int summary_bottom, const agent_chat_headers *h) {
-    int tail_budget = agent_worker_effective_ctx_size(w) / AGENT_COMPACT_TAIL_DIVISOR;
-    if (tail_budget > AGENT_COMPACT_TAIL_CAP_TOKENS)
-        tail_budget = AGENT_COMPACT_TAIL_CAP_TOKENS;
-    if (tail_budget < 1) tail_budget = 1;
-    int start = agent_compact_tail_boundary(&w->transcript, bottom, sys_len, tail_budget,
-                                            &h->header[AGENT_ROLE_USER]);
-    if (start > summary_bottom) start = summary_bottom;
-    if (!ds4_engine_is_qwen4(w->engine) || start == bottom ||
-        agent_header_matches(&h->header[AGENT_ROLE_USER], w->transcript.v + start, bottom - start))
-        return start;
-
-    /* After many tool calls the human turn can be outside the window. Keep
-     * the nearest complete call and its result instead of splitting either. */
-    return agent_compact_call_boundary(&w->transcript, bottom, sys_len, summary_bottom,
-                                       tail_budget, start, &h->header[AGENT_ROLE_ASSISTANT]);
+static int agent_compact_tail_budget(int ctx) {
+    int budget = ctx / AGENT_COMPACT_TAIL_DIVISOR;
+    if (budget > AGENT_COMPACT_TAIL_CAP_TOKENS) budget = AGENT_COMPACT_TAIL_CAP_TOKENS;
+    return budget > 0 ? budget : 1;
 }
 
 static void agent_tokens_append_range(ds4_tokens *dst, const ds4_tokens *src,
@@ -10625,7 +10640,8 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
 
     agent_trace_text(w, "compaction-summary", summary.ptr, summary.len);
     agent_chat_headers headers = agent_get_chat_headers(w->engine);
-    int tail_start = agent_compact_tail_start(w, bottom, sys.len, summary_bottom, &headers);
+    int tail_start = agent_compact_tail_boundary(&w->transcript, sys.len, summary_bottom,
+                                                 agent_compact_tail_budget(ctx), &headers);
     tail_start = agent_compact_image_boundary(w->images, w->image_count,
                     ds4_engine_is_glm_dsa(w->engine), tail_start);
     ds4_tokens compacted = {0};
@@ -10658,6 +10674,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     } else if (tail_start < bottom && ds4_engine_is_qwen4(w->engine)) {
         tail_start = agent_compact_chatml_fragment(w, &headers, &compacted, tail_start, bottom);
     } else if (tail_start < bottom &&
+               !agent_after_mistral_result(&headers, &w->transcript, tail_start) &&
                w->transcript.v[tail_start] != ds4_token_user(w->engine) &&
                w->transcript.v[tail_start] != ds4_token_assistant(w->engine)) {
         ds4_chat_append_message(w->engine, &compacted, "user",
