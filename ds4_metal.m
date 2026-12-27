@@ -377,6 +377,7 @@ static id<MTLBlitCommandEncoder> ds4_gpu_blit_encoder(id<MTLCommandBuffer> cb, c
 
 static void ds4_gpu_parallel_ffn_reset_state(BOOL close_encoder);
 static NSMutableArray<id<MTLCommandBuffer>> *g_pending_cbs;
+static id<MTLCommandBuffer> g_mark_cb;
 static id<MTLSharedEvent> g_selected_readback_event;
 static uint64_t g_selected_readback_event_value;
 static id<MTLComputePipelineState> g_set_rows_f32_i32_pipeline;
@@ -1619,6 +1620,7 @@ static int ds4_gpu_wait_pending_command_buffers(const char *label) {
         if (!ds4_gpu_wait_command_buffer(pending, label)) ok = 0;
     }
     [g_pending_cbs removeAllObjects];
+    g_mark_cb = nil;
     ds4_gpu_stream_expert_cache_note_pending_completed();
     if (!ok) ds4_gpu_invalidate_zero_prefix_prefill_block_maps();
     return ok;
@@ -9777,6 +9779,61 @@ int ds4_gpu_flush_commands(void) {
     return 1;
 }
 
+/* Commit the current batch like ds4_gpu_flush_commands() and remember it, so
+ * the caller can keep queueing GPU work and later wait for just this batch. */
+int ds4_gpu_flush_commands_mark(void) {
+    if (!ds4_gpu_flush_commands()) return 0;
+    g_mark_cb = [g_pending_cbs lastObject];
+    return g_mark_cb != nil;
+}
+
+/* Wait for every pending batch up to and including the mark, so all GPU work
+ * queued before it (e.g. the previous layer's expert kernels reading the slot
+ * pools) is finished. Later batches keep running. */
+int ds4_gpu_wait_mark(void) {
+    id<MTLCommandBuffer> mark = g_mark_cb;
+    g_mark_cb = nil;
+    if (!mark) return 0;
+    int ok = 1;
+    for (id<MTLCommandBuffer> cb in g_pending_cbs) {
+        if (cb.status < MTLCommandBufferStatusCompleted &&
+            !ds4_gpu_wait_command_buffer(cb, "mark")) ok = 0;
+        else if (cb.status == MTLCommandBufferStatusError) ok = 0;
+        if (cb == mark) return ok;
+    }
+    return 0; /* mark no longer pending: caller lost track of the batch */
+}
+
+/* Mistral 5 decode: a section of independent dispatches in one concurrent
+ * encoder. Callers put ds4_gpu_m5_concurrent_barrier() between dependent
+ * groups, and functions that run dependent dispatches back to back call it
+ * between them. DS4_M5_CONCURRENT=0 keeps the serial encoder. Returns 0
+ * when no section was opened. */
+int ds4_gpu_m5_concurrent_begin(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("DS4_M5_CONCURRENT");
+        on = !(v && v[0] == '0');
+    }
+    if (!on || !g_batch_cb || g_batch_encoder_concurrent) return 0;
+    ds4_gpu_close_batch_encoder();
+    g_batch_encoder_concurrent = YES;
+    return 1;
+}
+
+void ds4_gpu_m5_concurrent_barrier(void) {
+    if (g_batch_encoder_concurrent && g_batch_enc &&
+        g_batch_enc.dispatchType == MTLDispatchTypeConcurrent) {
+        [g_batch_enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    }
+}
+
+void ds4_gpu_m5_concurrent_end(void) {
+    if (!g_batch_encoder_concurrent) return;
+    ds4_gpu_close_batch_encoder();
+    g_batch_encoder_concurrent = NO;
+}
+
 int ds4_gpu_commands_active(void) {
     return g_batch_cb != nil;
 }
@@ -12330,6 +12387,7 @@ void ds4_gpu_cleanup(void) {
         g_model_buffer_cache = nil;
         g_transient_buffers = nil;
         g_pending_cbs = nil;
+        g_mark_cb = nil;
         g_library = nil;
         g_queue = nil;
         g_device = nil;
@@ -55113,6 +55171,7 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
 };
 
 static id<MTLComputePipelineState> g_m5_pipelines[M5_K_COUNT];
+void ds4_gpu_m5_concurrent_barrier(void);
 
 static void m5_release_pipelines(void) {
     for (unsigned i = 0; i < M5_K_COUNT; i++) g_m5_pipelines[i] = nil;
@@ -55392,6 +55451,8 @@ int ds4_gpu_m5_dsa_select_tensor(
                          MTLSizeMake(128, 1, 1))) return 0;
     } else if (!m5_dispatch(M5_K_DSA_SCORES, &args, sizeof(args), b, 4,
                      MTLSizeMake((width + 7u) / 8u, n_tokens, 1), MTLSizeMake(256, 1, 1))) return 0;
+    /* Select reads the scores: inside a concurrent section order it after them. */
+    ds4_gpu_m5_concurrent_barrier();
     return m5_dispatch(M5_K_DSA_SELECT, &args, sizeof(args), b + 3, 2,
                        MTLSizeMake(n_tokens, 1, 1), MTLSizeMake(256, 1, 1));
 }
@@ -55422,9 +55483,11 @@ int ds4_gpu_m5_attn_nope_mqa_tensor(
         merge[1] = b[4];
         if (!qwen4_bind_tensor(&b[4], scratch, bytes, "m5 attn parts")) return 0;
         merge[0] = b[4];
-        return m5_dispatch(M5_K_ATTN_NOPE_MQA, &args, sizeof(args), b, 5,
-                           MTLSizeMake(n_heads, n_tokens, parts), MTLSizeMake(256, 1, 1)) &&
-               m5_dispatch(M5_K_ATTN_MERGE, &parts, sizeof(parts), merge, 2,
+        if (!m5_dispatch(M5_K_ATTN_NOPE_MQA, &args, sizeof(args), b, 5,
+                         MTLSizeMake(n_heads, n_tokens, parts), MTLSizeMake(256, 1, 1))) return 0;
+        /* The merge reads the parts: inside a concurrent section order it after them. */
+        ds4_gpu_m5_concurrent_barrier();
+        return m5_dispatch(M5_K_ATTN_MERGE, &parts, sizeof(parts), merge, 2,
                            MTLSizeMake(n_heads * n_tokens, 1, 1), MTLSizeMake(256, 1, 1));
     }
     if (head_dim == 256 && n_kv_heads == 1 && n_heads % 2 == 0 && n_tokens >= 32)
