@@ -86,6 +86,7 @@ typedef struct {
     const char *chdir_path;
     bool non_interactive;
     bool edit_upto;
+    bool loop_escaping;
 } agent_config;
 
 typedef enum {
@@ -658,6 +659,7 @@ static bool agent_slash_command_known(const char *cmd) {
            agent_slash_command_with_args(cmd, "/think") ||
            agent_slash_command_with_args(cmd, "/steer") ||
            agent_slash_command_with_args(cmd, "/hints") ||
+           agent_slash_command_with_args(cmd, "/loop-escaping") ||
            agent_slash_command_with_args(cmd, "/switch") ||
            agent_slash_command_with_args(cmd, "/del") ||
            agent_slash_command_with_args(cmd, "/strip") ||
@@ -731,6 +733,7 @@ static const char *need_arg(int *i, int argc, char **argv, const char *opt) {
 
 static agent_config parse_options(int argc, char **argv) {
     agent_config c = {
+        .loop_escaping = true,
         .engine = {
             .model_path = "ds4flash.gguf",
             .backend = default_backend(),
@@ -837,6 +840,8 @@ static agent_config parse_options(int argc, char **argv) {
             c.gen.raw_prompt = true;
         } else if (!strcmp(arg, "--edit-upto")) {
             c.edit_upto = true;
+        } else if (!strcmp(arg, "--no-loop-escaping")) {
+            c.loop_escaping = false;
         } else if (!strcmp(arg, "-sys") || !strcmp(arg, "--system")) {
             c.gen.system = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--trace")) {
@@ -1575,7 +1580,7 @@ static const char agent_hints_prompt[] =
     "without waiting for an answer. Later system notes may enable or disable "
     "hints; follow the latest setting.\n";
 
-static bool agent_parse_hints(const char *arg, bool *enabled) {
+static bool agent_parse_on_off(const char *arg, bool *enabled) {
     if (!strcmp(arg, "on")) *enabled = true;
     else if (!strcmp(arg, "off")) *enabled = false;
     else return false;
@@ -8581,11 +8586,11 @@ static void test_agent_terminal_wrap_output_is_deferred(void);
 
 static void test_agent_hints_state(void) {
     bool enabled = false;
-    AGENT_TEST_ASSERT(agent_parse_hints("on", &enabled) && enabled);
-    AGENT_TEST_ASSERT(agent_parse_hints("off", &enabled) && !enabled);
-    AGENT_TEST_ASSERT(!agent_parse_hints("", &enabled));
-    AGENT_TEST_ASSERT(!agent_parse_hints("toggle", &enabled));
-    AGENT_TEST_ASSERT(!agent_parse_hints("on off", &enabled));
+    AGENT_TEST_ASSERT(agent_parse_on_off("on", &enabled) && enabled);
+    AGENT_TEST_ASSERT(agent_parse_on_off("off", &enabled) && !enabled);
+    AGENT_TEST_ASSERT(!agent_parse_on_off("", &enabled));
+    AGENT_TEST_ASSERT(!agent_parse_on_off("toggle", &enabled));
+    AGENT_TEST_ASSERT(!agent_parse_on_off("on off", &enabled));
     AGENT_TEST_ASSERT(agent_slash_command_known("/hints on"));
     AGENT_TEST_ASSERT(!agent_slash_command_known("/hintson"));
 
@@ -10908,15 +10913,17 @@ static int worker_finish_generated_token(agent_worker *w,
     return 0;
 }
 
-static int worker_accept_generated_token(agent_worker *w,
-                                         int token,
-                                         int *generated,
-                                         double t0,
-                                         agent_stream_renderer *stream,
-                                         char *err,
-                                         size_t err_len) {
-    return worker_finish_generated_token(w, token, generated, t0, stream,
-                                         true, err, err_len);
+/* Forced tokens take the same path as sampled tokens, including the KV
+ * cache, sampling history, transcript and terminal. Check the budget first. */
+static int worker_accept_generated_tokens(agent_worker *w, const ds4_tokens *tokens,
+                                          int *generated, double t0,
+                                          agent_stream_renderer *stream,
+                                          char *err, size_t err_len) {
+    for (int i = 0; i < tokens->len; i++) {
+        if (worker_finish_generated_token(w, tokens->v[i], generated, t0, stream,
+                                          true, err, err_len) != 0) return 1;
+    }
+    return 0;
 }
 
 static int worker_force_generated_text(agent_worker *w,
@@ -10934,15 +10941,9 @@ static int worker_force_generated_text(agent_worker *w,
         ds4_tokens_free(&tokens);
         return 1;
     }
-    for (int i = 0; i < tokens.len && *generated < max_tokens; i++) {
-        if (worker_accept_generated_token(w, tokens.v[i], generated, t0,
-                                          stream, err, err_len) != 0) {
-            ds4_tokens_free(&tokens);
-            return 1;
-        }
-    }
+    int rc = worker_accept_generated_tokens(w, &tokens, generated, t0, stream, err, err_len);
     ds4_tokens_free(&tokens);
-    return 0;
+    return rc;
 }
 
 /* ============================================================================
@@ -11003,6 +11004,61 @@ static void worker_set_greedy_sampling(agent_worker *w, bool greedy) {
         agent_wake_locked(w);
     }
     pthread_mutex_unlock(&w->mu);
+}
+
+/* Check only the current thinking block. Three exact copies of a long
+ * passage, or at least 384 tokens of a short cycle, make a strong signal.
+ * Comparing the suffix with itself one period back also handles a cycle
+ * whose first or last copy is incomplete. */
+static int agent_thinking_period(const int *v, int n) {
+    if (n < 384) return 0;
+    for (int p = 1; p <= 2048 && p <= n/3; p++) {
+        if (v[n-1] != v[n-1-p]) continue;
+        int span = p*3 > 384 ? p*3 : 384;
+        if (!memcmp(v+n-span, v+n-span+p, (span-p)*sizeof(*v))) return p;
+    }
+    return 0;
+}
+
+/* A check that lands inside a marker or UTF-8 character must wait for the
+ * next safe boundary. Skipping a fixed number of tokens could land us on
+ * the same partial character on every iteration of the loop. */
+static bool agent_stream_can_escape_loop(const agent_stream_renderer *s) {
+    return s->in_think && !s->dsml_active && !s->pending_len &&
+           !s->dsml_start_len && !s->renderer->utf8_pending_len;
+}
+
+/* Return 1 after closing a loop, 0 to keep sampling, -1 on failure. */
+static int worker_break_thinking_loop(agent_worker *w, agent_stream_renderer *stream,
+                                      int start, int max_tokens, int *generated,
+                                      double t0, char *err, size_t err_len) {
+    if (start < 0 || start >= w->transcript.len) return 0;
+    pthread_mutex_lock(&w->mu);
+    bool enabled = w->cfg->loop_escaping;
+    pthread_mutex_unlock(&w->mu);
+    if (!enabled) return 0;
+
+    int period = agent_thinking_period(w->transcript.v + start, w->transcript.len - start);
+    if (!period) return 0;
+
+    /* Encode the sentence as text and the closing marker as one native
+     * control token. Leave room for the model to continue after both. */
+    bool mistral = stream->syntax == AGENT_TOOL_SYNTAX_MISTRAL5;
+    int close = agent_special_token_id(w->engine, mistral ? "[/THINK]" : "</think>");
+    if (!ds4_token_is_thinking_control(w->engine, close)) return 0;
+    ds4_tokens forced = {0};
+    ds4_tokenize_text(w->engine,
+        "\n\nWait, I'm stuck in a loop and I need to stop repeating myself immediately.", &forced);
+    ds4_tokens_push(&forced, close);
+    if (forced.len >= max_tokens - *generated) {
+        ds4_tokens_free(&forced);
+        return 0;
+    }
+    agent_trace(w, "thinking loop period=%d position=%d injecting=%d",
+                period, w->transcript.len, forced.len);
+    int rc = worker_accept_generated_tokens(w, &forced, generated, t0, stream, err, err_len);
+    ds4_tokens_free(&forced);
+    return rc ? -1 : 1;
 }
 
 /* Run one user turn until the assistant stops or returns a tool call.  Tool
@@ -11204,9 +11260,29 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         agent_wake_locked(w);
         pthread_mutex_unlock(&w->mu);
 
+        int thinking_start = in_think ? assistant_start : -1;
+        int next_loop_check = 0;
         bool status_greedy_sampling = false;
         while (generated < max_tokens && !worker_should_interrupt(w)) {
             worker_apply_pending_power(w);
+            /* Check between decode blocks. With MTP the whole block is
+             * already in the cache by the time we render its first token. */
+            if (thinking_start >= 0 && generated >= next_loop_check &&
+                agent_stream_can_escape_loop(&stream)) {
+                next_loop_check = generated + 32;
+                int rc = worker_break_thinking_loop(w, &stream, thinking_start,
+                                                     max_tokens, &generated, t0,
+                                                     err, sizeof(err));
+                if (rc < 0) {
+                    agent_dsml_parser_free(&dsml);
+                    agent_set_error(w, err);
+                    return 1;
+                }
+                if (rc > 0) {
+                    thinking_start = -1;
+                    continue;
+                }
+            }
             bool greedy_sampling = !sample_tool_syntax && agent_stream_wants_greedy_sampling(&stream);
             if (greedy_sampling != status_greedy_sampling) {
                 worker_set_greedy_sampling(w, greedy_sampling);
@@ -11304,6 +11380,8 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                     return 1;
                 }
 
+                if (ds4_token_is_thinking_control(w->engine, token))
+                    thinking_start = stream.in_think ? w->transcript.len : -1;
                 const bool next_greedy =
                     !sample_tool_syntax && agent_stream_wants_greedy_sampling(&stream);
                 if (next_greedy != status_greedy_sampling) {
@@ -13433,6 +13511,7 @@ static void runtime_help(void) {
     puts("  /history [N] Show N recent user turns from the current session.");
     puts("  /power N     Set GPU duty cycle percentage, 1..100.");
     puts("  /hints on|off Enable or disable brief programming hints; starts off.");
+    puts("  /loop-escaping [on|off]  Show or change automatic escape from thinking loops.");
     puts("  /steer [F]   Show or set FFN steering for subsequent tokens.");
     puts("  /new         Start a fresh session from the system prompt.");
     puts("  /quit, /exit Exit.");
@@ -14129,11 +14208,30 @@ static int run_agent(ds4_engine *engine, agent_config *cfg) {
                         pthread_mutex_unlock(&worker.mu);
                         if (busy) printf("thinking change scheduled after this turn\n");
                     }
+                } else if (agent_slash_command_with_args(cmd, "/loop-escaping")) {
+                    char *arg = cmd + strlen("/loop-escaping");
+                    while (*arg == ' ' || *arg == '\t') arg++;
+                    /* The user can change this mid-sentence. Give the
+                     * confirmation its own line before streaming resumes. */
+                    if (busy || had_output_line_open) putchar('\n');
+                    bool enabled;
+                    if (*arg && !agent_parse_on_off(arg, &enabled)) {
+                        printf("usage: /loop-escaping [on|off]\n");
+                    } else {
+                        pthread_mutex_lock(&worker.mu);
+                        if (*arg) worker.cfg->loop_escaping = enabled;
+                        enabled = worker.cfg->loop_escaping;
+                        pthread_mutex_unlock(&worker.mu);
+                        printf("loop escaping %s\n", enabled ? "on" : "off");
+                    }
+                    fflush(stdout);
+                    editor_save_output_cursor(&editor);
+                    was_below_output = false;
                 } else if (agent_slash_command_with_args(cmd, "/hints")) {
                     char *arg = cmd + strlen("/hints");
                     while (*arg == ' ' || *arg == '\t') arg++;
                     bool enabled;
-                    if (!agent_parse_hints(arg, &enabled)) {
+                    if (!agent_parse_on_off(arg, &enabled)) {
                         printf("usage: /hints on|off\n");
                     } else {
                         pthread_mutex_lock(&worker.mu);
