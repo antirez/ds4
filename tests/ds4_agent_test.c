@@ -1313,17 +1313,73 @@ static int test_full_context_save(const char *model) {
     return agent_test_failures ? 1 : 0;
 }
 
+static void test_thinking_period(void) {
+    int t[3*2048+32];
+    const int periods[] = {1, 13, 608, 2048};
+    for (size_t j = 0; j < sizeof(periods)/sizeof(periods[0]); j++) {
+        int p = periods[j];
+        int n = 3*p > 384 ? 3*p : 384;
+        for (int i = 0; i < n+31; i++) t[i] = i%p;
+        AGENT_TEST_ASSERT(!agent_thinking_period(t, n-1));
+        AGENT_TEST_ASSERT(agent_thinking_period(t, n) == p);
+        AGENT_TEST_ASSERT(agent_thinking_period(t+13, n+18) == p);
+        t[n-2] = -1;
+        AGENT_TEST_ASSERT(!agent_thinking_period(t, n));
+    }
+}
+
+static void test_thinking_loop_scope(void) {
+    int repeated[512] = {0}, generated = 0;
+    agent_config cfg = {0};
+    agent_worker w = {.cfg = &cfg, .mu = PTHREAD_MUTEX_INITIALIZER,
+                      .transcript = {.v = repeated, .len = 512}};
+    agent_token_renderer renderer = {0};
+    agent_stream_renderer s = {.renderer = &renderer, .in_think = true};
+    char err[128];
+    /* No engine is needed. Each case must return before tokenization. */
+    AGENT_TEST_ASSERT(!worker_break_thinking_loop(&w, &s, 0, 100, &generated, 0, err, sizeof(err)));
+    cfg.loop_escaping = true;
+    AGENT_TEST_ASSERT(!worker_break_thinking_loop(&w, &s, 256, 100, &generated, 0, err, sizeof(err)));
+    AGENT_TEST_ASSERT(generated == 0 && w.transcript.len == 512);
+    pthread_mutex_destroy(&w.mu);
+
+    AGENT_TEST_ASSERT(agent_stream_can_escape_loop(&s));
+    s.in_think = false;
+    AGENT_TEST_ASSERT(!agent_stream_can_escape_loop(&s));
+    s.in_think = true;
+    s.dsml_active = true;
+    AGENT_TEST_ASSERT(!agent_stream_can_escape_loop(&s));
+    s.dsml_active = false;
+    s.pending_len = 1;
+    AGENT_TEST_ASSERT(!agent_stream_can_escape_loop(&s));
+    s.pending_len = 0;
+    s.dsml_start_len = 1;
+    AGENT_TEST_ASSERT(!agent_stream_can_escape_loop(&s));
+    s.dsml_start_len = 0;
+    renderer.utf8_pending_len = 1;
+    AGENT_TEST_ASSERT(!agent_stream_can_escape_loop(&s));
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "--full-context-save")) return test_full_context_save(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "--think-fixture")) return test_v41_thinking(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "--terminal-driver")) return test_terminal_driver();
     if (argc == 3 && !strcmp(argv[1], "--terminal-fixtures")) test_output_dir = argv[2];
+    test_thinking_period();
+    test_thinking_loop_scope();
     char *options[] = {"ds4-agent", "--model", "qwen.gguf",
                     "--vision", "mmproj.gguf", "--non-interactive", "-p", "test"};
     agent_config cfg = parse_options((int)(sizeof(options) / sizeof(options[0])), options);
     AGENT_TEST_ASSERT(cfg.engine.vision_path && !strcmp(cfg.engine.vision_path, "mmproj.gguf"));
     AGENT_TEST_ASSERT(cfg.engine.model_path && !strcmp(cfg.engine.model_path, "qwen.gguf"));
     AGENT_TEST_ASSERT(cfg.gen.n_predict == 1000000);
+    AGENT_TEST_ASSERT(cfg.loop_escaping);
+    char *no_loop[] = {"ds4-agent", "--no-loop-escaping"};
+    AGENT_TEST_ASSERT(!parse_options(2, no_loop).loop_escaping);
+    AGENT_TEST_ASSERT(agent_slash_command_known("/loop-escaping"));
+    AGENT_TEST_ASSERT(agent_slash_command_known("/loop-escaping off"));
+    AGENT_TEST_ASSERT(agent_slash_command_known("/loop-escaping on"));
+    AGENT_TEST_ASSERT(!agent_slash_command_known("/loop-escapingx"));
     char *limited[] = {"ds4-agent", "--ctx", "4096", "-n", "17"};
     AGENT_TEST_ASSERT(parse_options(5, limited).gen.n_predict == 17);
     char *long_reply[] = {"ds4-agent", "--ctx", "4096", "--tokens", "123456"};
