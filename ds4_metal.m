@@ -879,6 +879,7 @@ static int g_metal4_queue_supported;
 static int g_metal4_neural_accelerators_hint;
 static int g_metal4_tensor_api_enabled;
 static int g_metal4_tensor_api_compile_supported;
+static bool g_m5_simd_tuning;
 static char g_metal_device_name[128];
 static int ds4_gpu_model_map_log_enabled(void);
 static int ds4_gpu_stream_expert_cache_note_expert_size(
@@ -9331,6 +9332,11 @@ int ds4_gpu_init(void) {
             return 0;
         }
 
+        // Mistral 5 uses 32-lane SIMD groups and SIMD-group matrices, available
+        // from Apple GPU family 7 on Macs independently of Metal 4 TensorOps.
+        g_m5_simd_tuning = [g_device supportsFamily:MTLGPUFamilyApple7] &&
+            g_get_rows_f32_pipeline.threadExecutionWidth == 32 &&
+            ds4_gpu_env_bool("DS4_METAL_DISABLE_MISTRAL5_TUNING") != 1;
         g_initialized = 1;
     }
 
@@ -12333,6 +12339,7 @@ void ds4_gpu_cleanup(void) {
         g_library = nil;
         g_queue = nil;
         g_device = nil;
+        g_m5_simd_tuning = false;
         g_initialized = 0;
         g_trellis = false;
     }
@@ -55065,16 +55072,43 @@ enum {
     M5_K_KV_STORE,
     M5_K_DSA_SCORES,
     M5_K_DSA_SCORES_MM,
+    M5_K_DSA_SCORES_MM_4X4,
+    M5_K_DSA_SCORES_MM_FLASH,
+    M5_K_DSA_SCORES_NANO,
+    M5_K_DSA_SCORES_FLASH,
+    M5_K_DSA_HIST,
+    M5_K_DSA_CUT,
+    M5_K_DSA_EMIT,
     M5_K_DSA_SELECT,
     M5_K_ATTN_NOPE_MQA,
     M5_K_ATTN_PAIR,
+    M5_K_ATTN_QUAD,
     M5_K_ATTN_MERGE,
     M5_K_MOE_ROUTER,
+    M5_K_SHORT_JOBS,
+    M5_K_SHORT_UP,
+    M5_K_SHORT_DOWN,
+    M5_K_PANEL_JOBS,
+    M5_K_PANEL_UP,
+    M5_K_PANEL_DOWN,
+    M5_K_FLASH_JOBS,
+    M5_K_FLASH_PANEL_UP,
+    M5_K_FLASH_PANEL_DOWN,
+    M5_K_FLASH_Q2_UP,
+    M5_K_FLASH_Q2_DOWN,
     M5_K_EXPERT_MM,
+    M5_K_EXPERT_MM_MXFP4,
+    M5_K_EXPERT_MM_Q2K,
     M5_K_MOE_UP_SQRELU,
     M5_K_MOE_DOWN_ACCUM,
+    M5_K_Q2_UP,
+    M5_K_Q2_DOWN,
     M5_K_MOE_UP_MXFP4,
     M5_K_MOE_DOWN_MXFP4,
+    M5_K_ROUTER_F32,
+    M5_K_FLASH_ROUTER_F32,
+    M5_K_Q8_PACK_X,
+    M5_K_Q8_BLOCK,
     M5_K_DENSE_GEMV,
     M5_K_TP_FILTER,
     M5_K_VIS_ROTATE,
@@ -55096,16 +55130,43 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_kv_store",
     "kernel_m5_dsa_scores",
     "kernel_m5_dsa_scores_mm",
+    "kernel_m5_dsa_scores_mm_4x4",
+    "kernel_m5_dsa_scores_mm_flash",
+    "kernel_m5_dsa_scores_nano",
+    "kernel_m5_dsa_scores_flash",
+    "kernel_m5_dsa_hist",
+    "kernel_m5_dsa_cut",
+    "kernel_m5_dsa_emit",
     "kernel_m5_dsa_select",
     "kernel_m5_attn_nope_mqa",
     "kernel_m5_attn_pair",
+    "kernel_m5_attn_quad",
     "kernel_m5_attn_merge",
     "kernel_m5_moe_router",
+    "kernel_m5_short_jobs",
+    "kernel_m5_short_up",
+    "kernel_m5_short_down",
+    "kernel_m5_panel_jobs",
+    "kernel_m5_panel_up",
+    "kernel_m5_panel_down",
+    "kernel_m5_flash_jobs",
+    "kernel_m5_flash_panel_up",
+    "kernel_m5_flash_panel_down",
+    "kernel_m5_flash_q2_up",
+    "kernel_m5_flash_q2_down",
     "kernel_m5_expert_mm",
+    "kernel_m5_expert_mm_mxfp4",
+    "kernel_m5_expert_mm_q2k",
     "kernel_m5_moe_experts_up_sqrelu",
     "kernel_m5_moe_experts_down_accum",
+    "kernel_m5_q2_up",
+    "kernel_m5_q2_down",
     "kernel_m5_moe_up_sqrelu_mxfp4",
     "kernel_m5_moe_down_accum_mxfp4",
+    "kernel_m5_router_f32",
+    "kernel_m5_flash_router_f32",
+    "kernel_m5_q8_pack_x",
+    "kernel_m5_q8_block",
     "kernel_m5_dense_gemv",
     "kernel_m5_tp_filter_experts",
     "kernel_m5_vis_rotate",
@@ -55385,13 +55446,52 @@ int ds4_gpu_m5_dsa_select_tensor(
     }
     const uint32_t width = pos0 + n_tokens;
     if (width <= top_k) return 1; /* dense causal attention ignores sel */
-    if (width >= 32 && n_tokens >= 8 && idx_head_dim == 128 && (idx_heads == 4 || idx_heads == 8)) {
+    // Flash and Nano share the 64-key tile. Only the number of queries
+    // per tile changes. The Flash index and KV buffers also live on the GPU
+    // when the routed experts are streamed.
+    const bool flash = idx_heads == 8u && !ds4_gpu_tp_world_is_two();
+    const bool tiled = g_m5_simd_tuning && (flash || (idx_heads == 4u && !g_ssd_streaming_mode)) &&
+                       idx_head_dim == 128u && top_k == 2048u;
+    const bool decode = tiled && n_tokens <= 2u && pos0 >= top_k;
+    const uint32_t nq = flash ? 8u : 16u;
+    if (decode) {
+        if (!m5_dispatch(flash ? M5_K_DSA_SCORES_FLASH : M5_K_DSA_SCORES_NANO, &args, sizeof(args), b, 4,
+                         MTLSizeMake((width + 7u) / 8u, 1, 1), MTLSizeMake(256, 1, 1))) return 0;
+    } else if (tiled && (flash ? (n_tokens >= 96u && width - top_k >= 96u) : n_tokens >= 16u)) {
+        if (!m5_dispatch(flash ? M5_K_DSA_SCORES_MM_FLASH : M5_K_DSA_SCORES_MM_4X4,
+                         &args, sizeof(args), b, 4,
+                         MTLSizeMake((width + 63) / 64, (n_tokens + nq - 1) / nq, 1),
+                         MTLSizeMake(128, 1, 1))) return 0;
+    } else if (width >= 32 && n_tokens >= 8 && idx_head_dim == 128 && (idx_heads == 4 || idx_heads == 8)) {
         const uint32_t nq = 32 / idx_heads;
         if (!m5_dispatch(M5_K_DSA_SCORES_MM, &args, sizeof(args), b, 4,
                          MTLSizeMake((width + 31) / 32, (n_tokens + nq - 1) / nq, 1),
                          MTLSizeMake(128, 1, 1))) return 0;
     } else if (!m5_dispatch(M5_K_DSA_SCORES, &args, sizeof(args), b, 4,
                      MTLSizeMake((width + 7u) / 8u, n_tokens, 1), MTLSizeMake(256, 1, 1))) return 0;
+    // The usual prefill workspace has room after one or two decode rows.
+    // Leave short prompts, concurrent encoders and tight buffers on the
+    // original path. No new allocation or CPU readback is needed.
+    if (decode && width >= 16384u && g_batch_cb && !g_batch_encoder_concurrent) {
+        const uint32_t blocks = 32u;
+        const uint64_t off = (uint64_t)n_tokens * width * sizeof(float);
+        const uint64_t bytes = (uint64_t)n_tokens * (2u + 257u * blocks) * sizeof(uint32_t);
+        if (ds4_gpu_tensor_bytes(scores) >= off + bytes) {
+            qwen4_bind split[3] = {b[3], b[3], b[4]};
+            split[1].off += off;
+            struct { uint32_t tokens, pos, k, blocks, shift; } step =
+                {n_tokens, pos0, top_k, blocks, 24u};
+            const MTLSize grid = MTLSizeMake(blocks, n_tokens, 1);
+            const MTLSize tg = MTLSizeMake(256, 1, 1);
+            for (int shift = 24; shift >= 0; shift -= 8) {
+                step.shift = (uint32_t)shift;
+                if (!m5_dispatch(M5_K_DSA_HIST, &step, sizeof(step), split, 2, grid, tg) ||
+                    !m5_dispatch(M5_K_DSA_CUT, &step, sizeof(step), split + 1, 1,
+                                 MTLSizeMake(n_tokens, 1, 1), tg)) return 0;
+            }
+            return m5_dispatch(M5_K_DSA_EMIT, &step, sizeof(step), split, 3, grid, tg);
+        }
+    }
     return m5_dispatch(M5_K_DSA_SELECT, &args, sizeof(args), b + 3, 2,
                        MTLSizeMake(n_tokens, 1, 1), MTLSizeMake(256, 1, 1));
 }
@@ -55427,6 +55527,10 @@ int ds4_gpu_m5_attn_nope_mqa_tensor(
                m5_dispatch(M5_K_ATTN_MERGE, &parts, sizeof(parts), merge, 2,
                            MTLSizeMake(n_heads * n_tokens, 1, 1), MTLSizeMake(256, 1, 1));
     }
+    if (g_m5_simd_tuning && head_dim == 256 && n_kv_heads == 1 && n_tokens >= 32 && dsa_top_k == 2048 &&
+        ((n_heads == 32 && !ds4_gpu_tp_world_is_two()) || (n_heads == 16 && !g_ssd_streaming_mode)))
+        return m5_dispatch(M5_K_ATTN_QUAD, &args, sizeof(args), b, 5,
+                           MTLSizeMake(n_heads / 4, n_tokens, 1), MTLSizeMake(256, 1, 1));
     if (head_dim == 256 && n_kv_heads == 1 && n_heads % 2 == 0 && n_tokens >= 32)
         return m5_dispatch(M5_K_ATTN_PAIR, &args, sizeof(args), b, 5,
                            MTLSizeMake(n_heads / 2, n_tokens, 1), MTLSizeMake(256, 1, 1));
@@ -55455,17 +55559,35 @@ int ds4_gpu_m5_moe_router_tensor(
                        MTLSizeMake(n_tokens, 1, 1), MTLSizeMake(32, 1, 1));
 }
 
-int ds4_gpu_m5_expert_mm_tensor(
+int ds4_gpu_m5_nano_tuning(void) {
+    return g_m5_simd_tuning && !g_ssd_streaming_mode;
+}
+
+static int m5_expert_mm(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts,
         const ds4_gpu_tensor *ids, const ds4_gpu_tensor *pool,
         const void *map, uint64_t size, uint64_t offset, uint32_t type,
         uint32_t n_weights, uint32_t ne, uint32_t tokens, uint32_t top_k,
-        uint32_t cols, uint32_t rows, bool up, float clamp) {
+        uint32_t cols, uint32_t rows, bool up, float clamp, bool panel) {
     const uint32_t stride = qwen4_expert_row_bytes(type, cols);
     const uint64_t bytes = (uint64_t)n_weights * rows * stride;
     const uint64_t pairs = (uint64_t)tokens * top_k;
-    const uint32_t tiles = tokens >= 2048 ? 4u : tokens >= 512 ? 2u : 1u;
+    // Nano's narrow Q2_K down projection has only 24 row groups per
+    // expert. Split long route lists across the GPU, even if a single
+    // expert receives every token. Empty groups return before loading weights.
+    const bool split_down = !up && !pool && type == 10u && rows == 768u && cols == 4096u &&
+        tokens >= 256u && tokens <= 2048u && g_m5_simd_tuning;
+    // With an explicit larger prefill chunk, four tiles serialize
+    // the busiest experts. Give the wider up projection fewer tiles
+    // per expert, since it already has 128 independent row groups.
+    const bool large = tokens > 2048u && pairs <= 65535u && top_k == 10u && ne == 512u &&
+        !pool && ds4_gpu_m5_nano_tuning();
+    const bool large_up = large && up && type == 39u && rows == 4096u && cols == 768u;
+    const bool large_down = large && !up && type == 10u && rows == 768u && cols == 4096u;
+    const uint32_t tiles = large_up ? (tokens + 511u) / 512u :
+                           (split_down || large_down) ? (tokens + 31u) / 32u :
+                           tokens >= 2048 ? 4u : tokens >= 512 ? 2u : 1u;
     struct {
         uint32_t tokens, top_k, cols, rows, type, stride, up, streamed, tiles;
         float clamp;
@@ -55479,8 +55601,88 @@ int ds4_gpu_m5_expert_mm_tensor(
         !(pool ? qwen4_bind_tensor(&b[4], pool, bytes, "m5 pool") :
                  qwen4_bind_weight(&b[4], map, size, offset, bytes, "m5 weights")) ||
         !qwen4_bind_tensor(&b[5], out, pairs * rows * 4, "m5 output")) return 0;
-    return m5_dispatch(M5_K_EXPERT_MM, &args, sizeof(args), b, 6,
-                       MTLSizeMake(rows / 32u, ne, tiles), MTLSizeMake(128, 1, 1));
+    if (panel) {
+        // Each expert can contribute at most one partial group. Keep
+        // descriptors after counts and reuse them across both dispatches.
+        const uint32_t limit = ne + (uint32_t)(pairs / 32u);
+        if (ds4_gpu_tensor_bytes(counts) < (ne + 1u + limit) * sizeof(int32_t)) return 0;
+        if (cols == 7168u || rows == 7168u) {
+            if (up && !m5_dispatch(M5_K_FLASH_JOBS, &ne, sizeof(ne), &b[2], 1,
+                                   MTLSizeMake(1, 1, 1), MTLSizeMake(32, 1, 1))) return 0;
+            const int kernel = type == 10u ? (up ? M5_K_FLASH_Q2_UP : M5_K_FLASH_Q2_DOWN)
+                                           : (up ? M5_K_FLASH_PANEL_UP : M5_K_FLASH_PANEL_DOWN);
+            const uint32_t tile = (type == 10u || up) ? 16u : 32u;
+            return m5_dispatch(kernel, &args, sizeof(args), b, 6,
+                               MTLSizeMake(rows / tile, limit, 1), MTLSizeMake(32, 1, 1));
+        }
+        if (up) {
+            return m5_dispatch(M5_K_PANEL_JOBS, &ne, sizeof(ne), &b[2], 1,
+                               MTLSizeMake(1, 1, 1), MTLSizeMake(32, 1, 1)) &&
+                   m5_dispatch(M5_K_PANEL_UP, &args, sizeof(args), b, 6,
+                               MTLSizeMake(rows / 16u, limit, 1), MTLSizeMake(32, 1, 1));
+        }
+        return m5_dispatch(M5_K_PANEL_DOWN, &args, sizeof(args), b, 6,
+                           MTLSizeMake(rows / 32u, limit, 1), MTLSizeMake(128, 1, 1));
+    }
+    if ((tokens == 2u || (tokens >= 8u && tokens < 64u)) && !pool && top_k == 10u && ne == 512u &&
+        ((up && type == 39u && cols == 768u && rows == 4096u) ||
+         (!up && type == 10u && cols == 4096u && rows == 768u)) && ds4_gpu_m5_nano_tuning()) {
+        // A job holds at most two routes to the same expert. Reuse the
+        // descriptors in the down projection, after the 512 expert counts.
+        if (ds4_gpu_tensor_bytes(counts) < (ne + 1u + pairs) * sizeof(int32_t)) return 0;
+        if (up && !m5_dispatch(M5_K_SHORT_JOBS, &args, sizeof(args), &b[1], 2,
+                               MTLSizeMake(1, 1, 1), MTLSizeMake(32, 1, 1))) return 0;
+        return m5_dispatch(up ? M5_K_SHORT_UP : M5_K_SHORT_DOWN, &args, sizeof(args), b, 6,
+                           MTLSizeMake(rows / 8u, pairs, 1), MTLSizeMake(128, 1, 1));
+    }
+    const int kernel = type == 39u ? M5_K_EXPERT_MM_MXFP4 :
+                       type == 10u ? M5_K_EXPERT_MM_Q2K : M5_K_EXPERT_MM;
+    // Schedule a given expert's route tiles together to reuse its weights.
+    return m5_dispatch(kernel, &args, sizeof(args), b, 6,
+                       MTLSizeMake(rows / 32u, tiles, ne), MTLSizeMake(128, 1, 1));
+}
+
+int ds4_gpu_m5_expert_mm_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts,
+        const ds4_gpu_tensor *ids, const ds4_gpu_tensor *pool,
+        const void *map, uint64_t size, uint64_t offset, uint32_t type,
+        uint32_t n_weights, uint32_t ne, uint32_t tokens, uint32_t top_k,
+        uint32_t cols, uint32_t rows, bool up, float clamp) {
+    return m5_expert_mm(out, x, lists, counts, ids, pool, map, size, offset, type,
+                        n_weights, ne, tokens, top_k, cols, rows, up, clamp, false);
+}
+
+// Keep the producer and consumer together. Only complete panels change
+// layout. Both kernels use the same lists until the final route reduction.
+int ds4_gpu_m5_nano_pair_tensor(
+        ds4_gpu_tensor *out, ds4_gpu_tensor *mid, const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts, const ds4_gpu_tensor *ids,
+        const void *map, uint64_t size, uint64_t up_offset, uint64_t down_offset, float clamp) {
+    return m5_expert_mm(mid, x, lists, counts, ids, NULL, map, size, up_offset, 39u,
+                        512, 512, 2048, 10, 768, 4096, true, clamp, true) &&
+           m5_expert_mm(out, mid, lists, counts, ids, NULL, map, size, down_offset, 10u,
+                        512, 512, 2048, 10, 4096, 768, false, 0, true);
+}
+
+int ds4_gpu_m5_flash_tuning(void) {
+    return g_m5_simd_tuning && !g_batch_encoder_concurrent && !ds4_gpu_tp_world_is_two();
+}
+
+// The transposed intermediate is private to this pair. Keep the final
+// reduction in the original route order even when the weights use SSD slots.
+int ds4_gpu_m5_flash_pair_tensor(
+        ds4_gpu_tensor *out, ds4_gpu_tensor *mid, const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts, const ds4_gpu_tensor *ids,
+        const ds4_gpu_tensor *up_pool, const ds4_gpu_tensor *down_pool, uint32_t n_weights,
+        uint32_t tokens, uint32_t type, const void *map, uint64_t size,
+        uint64_t up_offset, uint64_t down_offset, float clamp) {
+    if ((up_pool == NULL) != (down_pool == NULL) || (type != 39u && type != 10u)) return 0;
+    if (tokens != 2048u && tokens != 4096u && tokens != 6144u) return 0;
+    return m5_expert_mm(mid, x, lists, counts, ids, up_pool, map, size, up_offset, type,
+                        n_weights, 512, tokens, 10, 1536, 7168, true, clamp, true) &&
+           m5_expert_mm(out, mid, lists, counts, ids, down_pool, map, size, down_offset, type,
+                        n_weights, 512, tokens, 10, 7168, 1536, false, 0, true);
 }
 
 int ds4_gpu_m5_moe_experts_up_sqrelu_tensor(
@@ -55508,6 +55710,11 @@ int ds4_gpu_m5_moe_experts_up_sqrelu_tensor(
     if (weight_type == 39u && (latent_dim & 31u) == 0u) {
         return m5_dispatch(M5_K_MOE_UP_MXFP4, &args, sizeof(args), b, 4,
                            MTLSizeMake((ff_exp + 7u) / 8u, top_k, n_tokens), MTLSizeMake(32, 4, 1));
+    }
+    if (weight_type == 10u && n_tokens == 1u && top_k == 10u &&
+        ff_exp == 7168u && latent_dim == 1536u && ds4_gpu_m5_flash_tuning()) {
+        return m5_dispatch(M5_K_Q2_UP, &args, sizeof(args), b, 4,
+                           MTLSizeMake(7168u / 8u, 10, 1), MTLSizeMake(32, 4, 1));
     }
     return m5_dispatch(M5_K_MOE_UP_SQRELU, &args, sizeof(args), b, 4,
                        MTLSizeMake((ff_exp + 3u) / 4u, top_k, n_tokens), MTLSizeMake(32, 4, 1));
@@ -55540,6 +55747,11 @@ int ds4_gpu_m5_moe_experts_down_accum_tensor(
         return m5_dispatch(M5_K_MOE_DOWN_MXFP4, &args, sizeof(args), b, 5,
                            MTLSizeMake((latent_dim + 1u) / 2u, n_tokens, 1), MTLSizeMake(32, top_k, 1));
     }
+    if (weight_type == 10u && n_tokens == 1u && top_k == 10u &&
+        ff_exp == 7168u && latent_dim == 1536u && ds4_gpu_m5_flash_tuning()) {
+        return m5_dispatch(M5_K_Q2_DOWN, &args, sizeof(args), b, 5,
+                           MTLSizeMake(1536u / 2u, 1, 1), MTLSizeMake(32, 10, 1));
+    }
     return m5_dispatch(M5_K_MOE_DOWN_ACCUM, &args, sizeof(args), b, 5,
                        MTLSizeMake((latent_dim + 3u) / 4u, n_tokens, 1), MTLSizeMake(32, 4, 1));
 }
@@ -55570,6 +55782,12 @@ int ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(
     if (weight_type == 39u && (latent_dim & 31u) == 0u) {
         return m5_dispatch(M5_K_MOE_UP_MXFP4, &args, sizeof(args), b, 4,
                            MTLSizeMake((ff_exp + 7u) / 8u, top_k, n_tokens), MTLSizeMake(32, 4, 1));
+    }
+    // A miss can split the ten routes into contiguous ready groups.
+    if (weight_type == 10u && n_tokens == 1u && top_k <= 10u &&
+        ff_exp == 7168u && latent_dim == 1536u && ds4_gpu_m5_flash_tuning()) {
+        return m5_dispatch(M5_K_Q2_UP, &args, sizeof(args), b, 4,
+                           MTLSizeMake(7168u / 8u, top_k, 1), MTLSizeMake(32, 4, 1));
     }
     return m5_dispatch(M5_K_MOE_UP_SQRELU, &args, sizeof(args), b, 4,
                        MTLSizeMake((ff_exp + 3u) / 4u, top_k, n_tokens), MTLSizeMake(32, 4, 1));
@@ -55603,6 +55821,11 @@ int ds4_gpu_m5_moe_experts_down_accum_buf_tensor(
         return m5_dispatch(M5_K_MOE_DOWN_MXFP4, &args, sizeof(args), b, 5,
                            MTLSizeMake((latent_dim + 1u) / 2u, n_tokens, 1), MTLSizeMake(32, top_k, 1));
     }
+    if (weight_type == 10u && n_tokens == 1u && top_k == 10u &&
+        ff_exp == 7168u && latent_dim == 1536u && ds4_gpu_m5_flash_tuning()) {
+        return m5_dispatch(M5_K_Q2_DOWN, &args, sizeof(args), b, 5,
+                           MTLSizeMake(1536u / 2u, 1, 1), MTLSizeMake(32, 10, 1));
+    }
     return m5_dispatch(M5_K_MOE_DOWN_ACCUM, &args, sizeof(args), b, 5,
                        MTLSizeMake((latent_dim + 3u) / 4u, n_tokens, 1), MTLSizeMake(32, 4, 1));
 }
@@ -55611,6 +55834,26 @@ int ds4_gpu_m5_dense_gemv_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         const void *model_map, uint64_t model_size, uint64_t w_offset, uint32_t weight_type,
         uint32_t n_tokens, uint32_t in_dim, uint32_t out_dim) {
+    // Flash dense weights remain mapped when only the routed experts stream.
+    const bool flash_q8 = in_dim == 5632u || out_dim == 5632u;
+    const uint32_t max_dim = flash_q8 ? 22528u : 12288u;
+    const bool full_q8 = n_tokens == 2048u || (flash_q8 && (n_tokens == 4096u || n_tokens == 6144u));
+    // The shared Q8 path already uses TensorOps for aligned projections.
+    if (weight_type == 8u && (!full_q8 || !g_m5_simd_tuning || !in_dim || !out_dim || in_dim % 32u ||
+        out_dim % 16u || in_dim > max_dim || out_dim > max_dim ||
+        g_batch_encoder_concurrent || (g_ssd_streaming_mode && !flash_q8) || ds4_gpu_tp_world_is_two() ||
+        (ds4_gpu_mpp_available() && in_dim % 64u == 0 && out_dim % 64u == 0) ||
+        ds4_gpu_env_bool("DS4_QWEN4_Q8_PREFILL_UNPACK") == 1 ||
+        ds4_gpu_env_bool("DS4_METAL_Q8_PREFILL_PROFILE") == 1)) {
+        return ds4_gpu_qwen4_matmul_q8_0_tensor(out, model_map, model_size, w_offset, in_dim, out_dim, x, n_tokens);
+    }
+    if (weight_type == 0u) {
+        const bool nano = in_dim == 3072u && n_tokens >= 32u;
+        const bool flash = in_dim == 5632u && n_tokens >= 128u;
+        if (!g_m5_simd_tuning || (!nano && !flash) || out_dim != 512u ||
+            g_ssd_streaming_mode || ds4_gpu_tp_world_is_two())
+            return ds4_gpu_matmul_f32_tensor(out, model_map, model_size, w_offset, in_dim, out_dim, x, n_tokens);
+    }
     const uint64_t row_bytes = qwen4_expert_row_bytes(weight_type, in_dim);
     if (row_bytes == 0 || n_tokens == 0 || out_dim == 0) return 0;
     struct { uint32_t n_tokens, in_dim, out_dim, weight_type; uint64_t row_bytes; } args = {
@@ -55621,6 +55864,32 @@ int ds4_gpu_m5_dense_gemv_tensor(
         !qwen4_bind_weight(&b[1], model_map, model_size, w_offset, (uint64_t)out_dim * row_bytes, "m5 gemv w") ||
         !qwen4_bind_tensor(&b[2], out, (uint64_t)n_tokens * out_dim * sizeof(float), "m5 gemv out")) {
         return 0;
+    }
+    if (weight_type == 8u) {
+        const NSUInteger bytes = (NSUInteger)n_tokens * in_dim * sizeof(uint16_t);
+        if (!ds4_gpu_ensure_scratch_buffer(&g_q8_prefill_scratch_buffer, &g_q8_prefill_scratch_bytes,
+                                            bytes, "m5 q8 prefill activations")) {
+            return ds4_gpu_qwen4_matmul_q8_0_tensor(out, model_map, model_size, w_offset, in_dim, out_dim, x, n_tokens);
+        }
+        // A subsequent projection may grow scratch before this batch finishes.
+        // A single retain per backing allocation suffices for the batch.
+        if ([g_transient_buffers indexOfObjectIdenticalTo:g_q8_prefill_scratch_buffer] == NSNotFound)
+            [g_transient_buffers addObject:g_q8_prefill_scratch_buffer];
+        const qwen4_bind half_x = {g_q8_prefill_scratch_buffer, 0};
+        const qwen4_bind pack[] = {b[0], half_x}, product[] = {b[1], half_x, b[2]};
+        const ds4_gpu_mul_mm_args mm = ds4_gpu_make_mm_args(in_dim, out_dim, n_tokens, row_bytes);
+        return m5_dispatch(M5_K_Q8_PACK_X, &mm, sizeof(mm), pack, 2,
+                           MTLSizeMake(in_dim / 32u, n_tokens / 32u, 1), MTLSizeMake(128, 1, 1)) &&
+               m5_dispatch(M5_K_Q8_BLOCK, &mm, sizeof(mm), product, 3,
+                           MTLSizeMake(n_tokens / 64u, out_dim / 16u, 1), MTLSizeMake(32, 1, 1));
+    }
+    if (weight_type == 0u) {
+        // Flash covers four tokens per group and Nano covers eight.
+        const bool flash = in_dim == 5632u;
+        const uint32_t tile = flash ? 4u : 8u;
+        return m5_dispatch(flash ? M5_K_FLASH_ROUTER_F32 : M5_K_ROUTER_F32, &args, sizeof(args), b, 3,
+                           MTLSizeMake(out_dim / 4u, (n_tokens + tile - 1u) / tile, 1),
+                           MTLSizeMake(flash ? 256 : 192, 1, 1));
     }
     return m5_dispatch(M5_K_DENSE_GEMV, &args, sizeof(args), b, 3,
                        MTLSizeMake((out_dim + 3u) / 4u, n_tokens, 1), MTLSizeMake(32, 4, 1));

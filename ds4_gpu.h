@@ -3969,6 +3969,26 @@ int ds4_gpu_m5_moe_router_tensor(
         const void *model_map, uint64_t model_size, uint64_t bias_offset,
         uint32_t n_tokens, uint32_t n_experts, uint32_t top_k,
         bool bias_logit, float routed_scale);
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+/* Short Nano batches share the route pairs after the expert counts.
+ * The two projections must receive the same counts buffer, in order. */
+int ds4_gpu_m5_nano_tuning(void);
+/* Full Nano batch. Both projections share a private intermediate layout. */
+int ds4_gpu_m5_nano_pair_tensor(
+        ds4_gpu_tensor *out, ds4_gpu_tensor *mid, const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts, const ds4_gpu_tensor *ids,
+        const void *map, uint64_t size, uint64_t up_offset, uint64_t down_offset, float clamp);
+/* Full Flash MXFP4 or Q2_K batch. With SSD streaming, ids holds the physical
+ * slot for each route. Both pools share that mapping. */
+int ds4_gpu_m5_flash_tuning(void);
+int ds4_gpu_m5_flash_pair_tensor(
+        ds4_gpu_tensor *out, ds4_gpu_tensor *mid, const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts, const ds4_gpu_tensor *ids,
+        const ds4_gpu_tensor *up_pool, const ds4_gpu_tensor *down_pool, uint32_t n_weights,
+        uint32_t tokens, uint32_t type, const void *map, uint64_t size,
+        uint64_t up_offset, uint64_t down_offset, float clamp);
+#endif
+
 /* Indexed expert product with a [token, route] output. The up projection
  * broadcasts one latent per token and applies squared ReLU. Each id
  * indexes a weight in the model or a physical slot in the SSD pool. */
