@@ -280,12 +280,9 @@ int ds4_image_decode_memory(
     return 0;
 }
 
-int ds4_image_decode_file(
-        ds4_image *out,
-        const char *path,
-        char *error,
-        size_t error_cap) {
-    if (!out || !path || !path[0]) {
+int ds4_image_read_file(const char *path, uint8_t **bytes, size_t *size,
+                        char *error, size_t error_cap) {
+    if (!bytes || !size || !path || !path[0]) {
         ds4_image_error(error, error_cap, "image path is empty");
         return 0;
     }
@@ -314,14 +311,27 @@ int ds4_image_decode_file(
         goto io_error;
     }
     fclose(fp);
-    int ok = ds4_image_decode_memory(out, data, len, error, error_cap);
-    free(data);
-    return ok;
+    *bytes = data;
+    *size = len;
+    return 1;
 
 io_error:
     if (error && error_cap) snprintf(error, error_cap, "%s: %s", path, strerror(errno));
     fclose(fp);
     return 0;
+}
+
+int ds4_image_decode_file(
+        ds4_image *out,
+        const char *path,
+        char *error,
+        size_t error_cap) {
+    uint8_t *data;
+    size_t len;
+    if (!ds4_image_read_file(path, &data, &len, error, error_cap)) return 0;
+    int ok = ds4_image_decode_memory(out, data, len, error, error_cap);
+    free(data);
+    return ok;
 }
 
 void ds4_image_free(ds4_image *image) {

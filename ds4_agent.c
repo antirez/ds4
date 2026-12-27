@@ -1,4 +1,5 @@
 #include "ds4.h"
+#include "ds4_image.h"
 #include "ds4_tool_text.h"
 #include "ds4_distributed.h"
 #include "ds4_gpu_args.h"
@@ -139,14 +140,24 @@ typedef struct {
 
 static void chatlog_byte(agent_chatlog *log, const char *role, unsigned char c);
 
+/* Keep the bytes we saw, even when the tool's path is reused or deleted. */
+typedef struct {
+    uint8_t *data;
+    size_t len;
+} agent_image_file;
+
+typedef struct {
+    ds4_vision_span *spans;
+    agent_image_file *files;
+    size_t count, cap;
+} agent_images;
+
 typedef struct {
     ds4_engine *engine;
     agent_config *cfg;
     ds4_session *session;
     ds4_tokens transcript;
-    ds4_vision_span *images;
-    size_t image_count;
-    size_t image_cap;
+    agent_images images;
     agent_chatlog chatlog;
     bool chatlog_needs_prompt;
     char *cache_dir;
@@ -298,6 +309,7 @@ typedef struct {
     size_t part_count;
     size_t part_cap;
     ds4_vision_embedding *images;
+    agent_image_file *files;
     size_t image_count;
     size_t image_cap;
 } agent_tool_observation;
@@ -421,6 +433,7 @@ static void agent_web_log(void *privdata, const char *message);
 static bool agent_preflight_edit_old(agent_worker *w, const agent_tool_call *call,
                                      char *err, size_t err_len);
 static int agent_worker_sync_tokens(agent_worker *w, const ds4_tokens *tokens,
+                                    const agent_images *images,
                                     bool publish_progress,
                                     char *err, size_t err_len);
 static int agent_read_default_lines(agent_worker *w);
@@ -518,40 +531,26 @@ static void *xrealloc(void *ptr, size_t n) {
     return p;
 }
 
-static void agent_worker_images_clear(agent_worker *w) {
-    if (!w) return;
-    for (size_t i = 0; i < w->image_count; i++)
-        ds4_vision_embedding_free(&w->images[i].embedding);
-    free(w->images);
-    w->images = NULL;
-    w->image_count = 0;
-    w->image_cap = 0;
+static void agent_images_free(agent_images *images) {
+    for (size_t i = 0; i < images->count; i++) {
+        ds4_vision_embedding_free(&images->spans[i].embedding);
+        free(images->files[i].data);
+    }
+    free(images->files);
+    free(images->spans);
+    memset(images, 0, sizeof(*images));
 }
 
-static void agent_worker_images_append(agent_worker *w,
-                                       ds4_vision_span *spans,
-                                       size_t count) {
-    if (!count) return;
-    if (w->image_count + count > w->image_cap) {
-        size_t cap = w->image_cap ? w->image_cap : 4;
-        while (cap < w->image_count + count) cap *= 2;
-        w->images = xrealloc(w->images, cap * sizeof(w->images[0]));
-        w->image_cap = cap;
+static void agent_images_append(agent_images *images, ds4_vision_span span,
+                                agent_image_file file) {
+    if (images->count == images->cap) {
+        size_t cap = images->cap ? images->cap * 2 : 4;
+        images->spans = xrealloc(images->spans, cap * sizeof(*images->spans));
+        images->files = xrealloc(images->files, cap * sizeof(*images->files));
+        images->cap = cap;
     }
-    memcpy(w->images + w->image_count, spans, count * sizeof(spans[0]));
-    w->image_count += count;
-    memset(spans, 0, count * sizeof(spans[0]));
-}
-
-static bool agent_worker_images_fit_tokens(const agent_worker *w,
-                                           const ds4_tokens *tokens) {
-    if (!w || !tokens) return false;
-    for (size_t i = 0; i < w->image_count; i++) {
-        uint64_t end = (uint64_t)w->images[i].token_start +
-                       w->images[i].embedding.token_count;
-        if (end > (uint64_t)tokens->len) return false;
-    }
-    return true;
+    images->spans[images->count] = span;
+    images->files[images->count++] = file;
 }
 
 static void write_all(int fd, const char *p, size_t n) {
@@ -5176,12 +5175,14 @@ typedef struct {
     bool has_chatlog_prompt;
     bool has_title_trailer;
     bool legacy_identity;
+    agent_images images;
     char *title;
     uint64_t created_at;
     char sha[41];
 } agent_kv_session_meta;
 
 static void agent_kv_session_meta_free(agent_kv_session_meta *m) {
+    agent_images_free(&m->images);
     free(m->title);
     memset(m, 0, sizeof(*m));
 }
@@ -5254,9 +5255,8 @@ static bool agent_kv_write_title_trailer(FILE *fp, const char *title,
            fwrite(title ? title : "", 1, title_len, fp) == title_len;
 }
 
-/* Read the optional agent title trailer without disturbing the payload cursor.
- * The caller is positioned just after rendered text, which is also the payload
- * start expected by ds4_session_load_payload(). */
+/* Start just after the rendered text. Leave the cursor at the KV payload
+ * or, for image sessions, at the replay stream following the title. */
 static bool agent_kv_read_title_trailer(FILE *fp, const ds4_kvstore_entry *hdr,
                                         char **title_out,
                                         char *err, size_t err_len) {
@@ -5295,13 +5295,104 @@ static bool agent_kv_read_title_trailer(FILE *fp, const ds4_kvstore_entry *hdr,
         return false;
     }
     title[title_bytes] = '\0';
-    if (fseeko(fp, payload_pos, SEEK_SET) != 0) {
+    /* With images the replay stream starts here, immediately after the title. */
+    if (!(hdr->ext_flags & DS4_KVSTORE_EXT_SESSION_IMAGES) &&
+        fseeko(fp, payload_pos, SEEK_SET) != 0) {
         if (err && err_len) snprintf(err, err_len, "%s", strerror(errno));
         free(title);
         return false;
     }
     *title_out = title;
     return true;
+}
+
+/* Image sessions have no KV payload. After the title, store the exact token
+ * stream as little-endian IDs, replacing each image span with UINT32_MAX,
+ * its token count, file length and original encoded bytes. Rendered text
+ * alone loses image positions (and some models use IDs outside the vocab). */
+static bool agent_put_u32(FILE *fp, uint32_t v) {
+    uint8_t bytes[4];
+    ds4_kvstore_le_put32(bytes, v);
+    return fwrite(bytes, 1, sizeof(bytes), fp) == sizeof(bytes);
+}
+
+static bool agent_get_u32(FILE *fp, uint32_t *v) {
+    uint8_t bytes[4];
+    if (fread(bytes, 1, sizeof(bytes), fp) != sizeof(bytes)) return false;
+    *v = ds4_kvstore_le_get32(bytes);
+    return true;
+}
+
+static bool agent_write_image_session(FILE *fp, const ds4_tokens *tokens,
+                                      const agent_images *images) {
+    size_t i = 0;
+    for (uint32_t pos = 0; pos < (uint32_t)tokens->len;) {
+        if (i < images->count && images->spans[i].token_start == pos) {
+            uint32_t n = images->spans[i].embedding.token_count;
+            const agent_image_file *file = &images->files[i++];
+            if (!n || n > (uint32_t)tokens->len - pos || !file->data ||
+                !file->len || file->len > DS4_IMAGE_MAX_ENCODED_BYTES ||
+                !agent_put_u32(fp, UINT32_MAX) || !agent_put_u32(fp, n) ||
+                !agent_put_u32(fp, (uint32_t)file->len) ||
+                fwrite(file->data, 1, file->len, fp) != file->len) return false;
+            pos += n;
+        } else if (!agent_put_u32(fp, tokens->v[pos++])) {
+            return false;
+        }
+    }
+    return i == images->count;
+}
+
+static bool agent_read_image_session(FILE *fp, ds4_engine *engine, uint32_t total,
+                                     ds4_tokens *tokens, agent_images *images,
+                                     char *err, size_t err_len) {
+    const uint32_t vocab = ds4_engine_vocab_size(engine);
+    while ((uint32_t)tokens->len < total) {
+        uint32_t id, n, len;
+        if (!agent_get_u32(fp, &id)) goto invalid;
+        if (id != UINT32_MAX) {
+            if (id >= vocab) goto invalid;
+            ds4_tokens_push(tokens, (int)id);
+            continue;
+        }
+        uint64_t remaining;
+        if (!agent_get_u32(fp, &n) || !n || n > total - tokens->len ||
+            !agent_get_u32(fp, &len) || !len || len > DS4_IMAGE_MAX_ENCODED_BYTES ||
+            !agent_fp_remaining(fp, &remaining) || len > remaining) goto invalid;
+        agent_image_file file = {xmalloc(len), len};
+        if (fread(file.data, 1, len, fp) != len) {
+            free(file.data);
+            goto invalid;
+        }
+        ds4_vision_embedding embedding = {0};
+        ds4_vision_span span = {0};
+        ds4_tokens layout = {0};
+        if (!ds4_engine_vision_encode_memory(engine, file.data, len, &embedding, err, err_len) ||
+            !ds4_prompt_append_vision(engine, &layout, &span, &embedding, err, err_len)) {
+            ds4_vision_embedding_free(&embedding);
+            ds4_tokens_free(&layout);
+            free(file.data);
+            return false;
+        }
+        /* Some models add start/end tokens outside the span. Those are
+         * ordinary IDs in the saved stream and must not be added twice. */
+        if (span.embedding.token_count != n || (uint64_t)span.token_start + n > (uint32_t)layout.len) {
+            ds4_vision_embedding_free(&span.embedding);
+            ds4_tokens_free(&layout);
+            free(file.data);
+            goto invalid;
+        }
+        uint32_t start = (uint32_t)tokens->len;
+        for (uint32_t j = 0; j < n; j++)
+            ds4_tokens_push(tokens, layout.v[span.token_start + j]);
+        ds4_tokens_free(&layout);
+        span.token_start = start;
+        agent_images_append(images, span, file);
+    }
+    if (images->count && fgetc(fp) == EOF && !ferror(fp)) return true;
+invalid:
+    snprintf(err, err_len, "invalid or truncated image session");
+    return false;
 }
 
 static void agent_kv_identity_sha(const ds4_kvstore_entry *hdr,
@@ -5350,7 +5441,20 @@ static bool agent_kv_load_path(agent_worker *w, const char *path,
     if (has_title)
         ok = agent_kv_read_title_trailer(fp, &hdr, &title, err, err_len);
     uint32_t expected_tokens = hdr.tokens;
-    if (ok && hdr.payload_bytes != 0 &&
+    bool has_images = ok && (hdr.ext_flags & DS4_KVSTORE_EXT_SESSION_IMAGES);
+    if (has_images && (!has_title || hdr.payload_bytes || !meta_out)) {
+        snprintf(err, err_len, "invalid image session header");
+        ok = false;
+    }
+    if (has_images && !ds4_engine_has_vision(w->engine)) {
+        snprintf(err, err_len, "image session requires a vision-enabled model");
+        ok = false;
+    }
+    if (has_images && hdr.tokens >= (uint32_t)agent_worker_effective_ctx_size(w)) {
+        snprintf(err, err_len, "image session needs a larger --ctx (%u tokens)", hdr.tokens);
+        ok = false;
+    }
+    if (ok && (has_images || hdr.payload_bytes != 0) &&
         hdr.model_id != (uint8_t)ds4_engine_model_id(w->engine))
     {
         snprintf(err, err_len, "KV checkpoint was written for a different model");
@@ -5380,14 +5484,19 @@ static bool agent_kv_load_path(agent_worker *w, const char *path,
     }
 
     char load_err[160] = {0};
+    agent_images images = {0};
     if (ok && agent_kv_payload_requires_rebuild(w, hdr.payload_bytes)) {
         /* A saved payload contains only the leader's graph state. Rebuild from
          * rendered text under TP so session_sync mirrors the same token prefix
          * to the worker before either rank resumes decoding. */
         ds4_tokens rebuilt = {0};
-        ds4_tokenize_rendered_chat(w->engine, text, &rebuilt);
+        if (has_images)
+            ok = agent_read_image_session(fp, w->engine, hdr.tokens, &rebuilt,
+                                          &images, err, err_len);
+        else
+            ds4_tokenize_rendered_chat(w->engine, text, &rebuilt);
         expected_tokens = (uint32_t)rebuilt.len;
-        if (agent_worker_sync_tokens(w, &rebuilt, true, err, err_len) != 0) {
+        if (ok && agent_worker_sync_tokens(w, &rebuilt, &images, true, err, err_len) != 0) {
             ds4_session_invalidate(w->session);
             ok = false;
         }
@@ -5412,8 +5521,10 @@ static bool agent_kv_load_path(agent_worker *w, const char *path,
             ds4_tokens_free(loaded_tokens);
             ds4_tokens_copy(loaded_tokens, live);
         }
-        if (meta_out) {
+        if (ok && meta_out) {
             agent_kv_session_meta_free(meta_out);
+            meta_out->images = images;
+            images = (agent_images){0};
             ds4_kvstore_sha1_bytes_hex(text, text_bytes, meta_out->text_digest);
             meta_out->has_chatlog_prompt = strstr(text, chatlog_instruction) != NULL;
             meta_out->has_title_trailer = has_title;
@@ -5425,6 +5536,7 @@ static bool agent_kv_load_path(agent_worker *w, const char *path,
                 agent_session_title_from_text(text, text_bytes, 0);
         }
     }
+    agent_images_free(&images);
     free(title);
     free(text);
     return ok;
@@ -5439,12 +5551,13 @@ static bool agent_kv_save_path(agent_worker *w, const char *path,
                                const char *session_title,
                                uint64_t session_created_at,
                                char *err, size_t err_len) {
-    /* A full transcript cannot be synced: the backend needs generation room.
-     * Named sessions can still use the existing text-only stripped format. */
-    const bool text_only = session_title != NULL &&
-        tokens->len >= agent_worker_effective_ctx_size(w);
+    /* Image sessions rebuild from their original inputs. A full context
+     * also needs a rebuild, since syncing it requires generation room. */
+    const bool has_images = session_title && w->images.count;
+    const bool skip_kv = has_images || (session_title &&
+        tokens->len >= agent_worker_effective_ctx_size(w));
     const ds4_tokens *live = ds4_session_tokens(w->session);
-    if (!text_only && !agent_tokens_equal(live, tokens)) {
+    if (!skip_kv && !agent_tokens_equal(live, tokens)) {
         snprintf(err, err_len, "live KV state does not match session transcript");
         return false;
     }
@@ -5479,7 +5592,7 @@ static bool agent_kv_save_path(agent_worker *w, const char *path,
 
     ds4_session_payload_file staged = {0};
     char save_err[160] = {0};
-    if (!text_only && ds4_session_stage_payload(w->session, &staged,
+    if (!skip_kv && ds4_session_stage_payload(w->session, &staged,
                                   save_err, sizeof(save_err)) != 0) {
         snprintf(err, err_len, "%s",
                  save_err[0] ? save_err : "session has no valid KV payload");
@@ -5515,7 +5628,8 @@ static bool agent_kv_save_path(agent_worker *w, const char *path,
     uint8_t h[DS4_KVSTORE_FIXED_HEADER];
     ds4_kvstore_fill_header(h, (uint8_t)model_id, (uint8_t)quant_bits,
                             ds4_kvstore_reason_code(reason),
-                            session_identity ? DS4_KVSTORE_EXT_SESSION_TITLE : 0,
+                            (session_identity ? DS4_KVSTORE_EXT_SESSION_TITLE : 0) |
+                            (has_images ? DS4_KVSTORE_EXT_SESSION_IMAGES : 0),
                             (uint32_t)tokens->len, 0,
                             (uint32_t)ds4_session_ctx(w->session),
                             created_at, now, payload_bytes);
@@ -5526,11 +5640,12 @@ static bool agent_kv_save_path(agent_worker *w, const char *path,
     bool ok = fwrite(h, 1, sizeof(h), fp) == sizeof(h) &&
               fwrite(tb, 1, sizeof(tb), fp) == sizeof(tb) &&
               fwrite(text, 1, text_len, fp) == text_len &&
-              (text_only || ds4_session_write_staged_payload(&staged, fp,
+              (skip_kv || ds4_session_write_staged_payload(&staged, fp,
                                                save_err, sizeof(save_err)) == 0) &&
               (!session_identity ||
                agent_kv_write_title_trailer(fp, session_title,
                                             save_err, sizeof(save_err))) &&
+              (!has_images || agent_write_image_session(fp, tokens, &w->images)) &&
               fflush(fp) == 0;
     int saved_errno = errno;
     if (fclose(fp) != 0) {
@@ -5719,6 +5834,7 @@ static void worker_answer_queued_user_drain(agent_worker *w, char *text) {
  * only the suffix is prefetched; otherwise the DS4 session rebuilds from the
  * longest common prefix it can retain. */
 static int agent_worker_sync_tokens(agent_worker *w, const ds4_tokens *tokens,
+                                    const agent_images *images,
                                     bool publish_progress,
                                     char *err, size_t err_len) {
     int old_pos = ds4_session_pos(w->session);
@@ -5752,19 +5868,10 @@ static int agent_worker_sync_tokens(agent_worker *w, const ds4_tokens *tokens,
                                      publish_progress ? w : NULL);
     ds4_session_set_cancel(w->session, worker_cancel_session_cb, w);
     double t_sync0 = now_sec();
-    int rc;
-    if (w->image_count) {
-        if (!agent_worker_images_fit_tokens(w, tokens)) {
-            snprintf(err, err_len, "image spans do not fit the agent transcript");
-            rc = 1;
-        } else {
-            rc = ds4_session_sync_multimodal(w->session, tokens,
-                                             w->images, w->image_count,
-                                             err, err_len);
-        }
-    } else {
-        rc = ds4_session_sync(w->session, tokens, err, err_len);
-    }
+    int rc = images->count ?
+        ds4_session_sync_multimodal(w->session, tokens, images->spans, images->count,
+                                    err, err_len) :
+        ds4_session_sync(w->session, tokens, err, err_len);
     double t_sync1 = now_sec();
     ds4_session_set_cancel(w->session, NULL, NULL);
     ds4_session_set_progress(w->session, NULL, NULL);
@@ -5780,7 +5887,7 @@ static int agent_worker_sync_tokens(agent_worker *w, const ds4_tokens *tokens,
  * by Flash and Pro; agent_kv_load_path() checks the model id, so switching
  * model families rebuilds this cache instead of restoring incompatible KV. */
 static bool agent_worker_reset_to_sysprompt(agent_worker *w, char *err, size_t err_len) {
-    agent_worker_images_clear(w);
+    agent_images_free(&w->images);
     ds4_tokens sys = {0};
     agent_worker_build_system_tokens(w, &sys);
 
@@ -5810,7 +5917,7 @@ static bool agent_worker_reset_to_sysprompt(agent_worker *w, char *err, size_t e
             agent_publish_system_status(w, "Updating system prompt cache...");
         ds4_tokens_free(&w->transcript);
         ds4_tokens_copy(&w->transcript, &sys);
-        if (agent_worker_sync_tokens(w, &w->transcript, true, err, err_len) != 0) {
+        if (agent_worker_sync_tokens(w, &w->transcript, &w->images, true, err, err_len) != 0) {
             free(text);
             ds4_tokens_free(&sys);
             return false;
@@ -5940,15 +6047,10 @@ static bool agent_worker_save_session_now(agent_worker *w, char sha_out[41],
         snprintf(err, err_len, "nothing to save");
         return false;
     }
-    if (w->image_count) {
-        snprintf(err, err_len,
-                 "sessions containing images cannot be saved yet");
-        return false;
-    }
 
     const bool text_only = w->transcript.len >= agent_worker_effective_ctx_size(w);
-    if (!text_only &&
-        agent_worker_sync_tokens(w, &w->transcript, false, err, err_len) != 0)
+    if (!text_only && !w->images.count &&
+        agent_worker_sync_tokens(w, &w->transcript, &w->images, false, err, err_len) != 0)
         return false;
     if (!agent_mkdir_p(w->cache_dir)) {
         snprintf(err, err_len, "failed to create %s", w->cache_dir);
@@ -6910,6 +7012,17 @@ static bool agent_worker_strip_session(agent_worker *w, const char *prefix,
         return false;
     }
 
+    /* Image sessions already omit the KV payload. Rewriting just the
+     * rendered text and title would discard their replay stream. */
+    if (hdr.ext_flags & DS4_KVSTORE_EXT_SESSION_IMAGES) {
+        if (sha_out) memcpy(sha_out, sha, 41);
+        if (tokens_out) *tokens_out = hdr.tokens;
+        free(title);
+        free(text);
+        free(path);
+        return true;
+    }
+
     ds4_tokens stripped_tokens = {0};
     ds4_tokenize_rendered_chat(w->engine, text, &stripped_tokens);
     uint32_t stripped_token_count = (uint32_t)stripped_tokens.len;
@@ -7000,7 +7113,7 @@ static bool agent_worker_switch_session(agent_worker *w, const char *prefix,
         ds4_kvstore_entry_free(&entry);
     }
     if (stripped) {
-        printf("rebuilding stripped session %.8s from rendered text...\n", sha);
+        printf("rebuilding session %.8s...\n", sha);
         fflush(stdout);
     }
 
@@ -7023,7 +7136,9 @@ static bool agent_worker_switch_session(agent_worker *w, const char *prefix,
         chatlog_close(&w->chatlog);
         w->chatlog = log;
         w->chatlog_needs_prompt = !meta.has_chatlog_prompt;
-        agent_worker_images_clear(w);
+        agent_images_free(&w->images);
+        w->images = meta.images;
+        meta.images = (agent_images){0};
         ds4_tokens_free(&w->transcript);
         w->transcript = loaded;
         free(w->session_title);
@@ -7046,7 +7161,7 @@ static bool agent_worker_switch_session(agent_worker *w, const char *prefix,
         agent_wake_locked(w);
         pthread_mutex_unlock(&w->mu);
         printf("switched to session %.8s (%d tokens%s)\n",
-               sha, w->transcript.len, stripped ? ", rebuilt from text" : "");
+               sha, w->transcript.len, stripped ? ", rebuilt" : "");
         if (history_turns > 0)
             (void)agent_worker_show_history(w, history_turns, err, err_len);
     } else {
@@ -9891,12 +10006,15 @@ static void agent_tool_observation_puts(agent_tool_observation *obs,
 }
 
 static void agent_tool_observation_add_image(agent_tool_observation *obs,
-                                             ds4_vision_embedding *embedding) {
+                                             ds4_vision_embedding *embedding,
+                                             agent_image_file file) {
     if (obs->image_count == obs->image_cap) {
         size_t cap = obs->image_cap ? obs->image_cap * 2 : 2;
         obs->images = xrealloc(obs->images, cap * sizeof(obs->images[0]));
+        obs->files = xrealloc(obs->files, cap * sizeof(*obs->files));
         obs->image_cap = cap;
     }
+    obs->files[obs->image_count] = file;
     obs->images[obs->image_count++] = *embedding;
     memset(embedding, 0, sizeof(*embedding));
     if (obs->part_count == obs->part_cap) {
@@ -9910,8 +10028,11 @@ static void agent_tool_observation_add_image(agent_tool_observation *obs,
 static void agent_tool_observation_free(agent_tool_observation *obs) {
     if (!obs) return;
     for (size_t i = 0; i < obs->part_count; i++) free(obs->parts[i].text);
-    for (size_t i = 0; i < obs->image_count; i++)
+    for (size_t i = 0; i < obs->image_count; i++) {
         ds4_vision_embedding_free(&obs->images[i]);
+        free(obs->files[i].data);
+    }
+    free(obs->files);
     free(obs->parts);
     free(obs->images);
     memset(obs, 0, sizeof(*obs));
@@ -9932,8 +10053,11 @@ static void agent_tool_view_image(agent_worker *w,
     }
     ds4_vision_embedding embedding = {0};
     char err[256] = {0};
-    if (!ds4_engine_vision_encode_file(w->engine, path, &embedding,
-                                       err, sizeof(err))) {
+    agent_image_file file = {0};
+    if (!ds4_image_read_file(path, &file.data, &file.len, err, sizeof(err)) ||
+        !ds4_engine_vision_encode_memory(w->engine, file.data, file.len,
+                                        &embedding, err, sizeof(err))) {
+        free(file.data);
         agent_tool_observation_puts(obs, "Tool error: view_image failed: ");
         agent_tool_observation_puts(obs, err[0] ? err : "unable to decode image");
         agent_tool_observation_puts(obs, "\n");
@@ -9943,7 +10067,7 @@ static void agent_tool_view_image(agent_worker *w,
     char shown[PATH_MAX + 80];
     snprintf(shown, sizeof(shown), "\n[tool:view_image] %s\n", path);
     agent_publish(w, shown, strlen(shown));
-    agent_tool_observation_add_image(obs, &embedding);
+    agent_tool_observation_add_image(obs, &embedding, file);
     char meta[192];
     snprintf(meta, sizeof(meta),
              "\nImage observation attached (%ux%u, %u visual tokens).\n",
@@ -10204,7 +10328,10 @@ static bool agent_tool_observation_commit(agent_worker *w,
         return false;
     ds4_tokens_free(&w->transcript);
     w->transcript = next;
-    agent_worker_images_append(w, spans, obs->image_count);
+    for (size_t i = 0; i < obs->image_count; i++) {
+        agent_images_append(&w->images, spans[i], obs->files[i]);
+        obs->files[i].data = NULL;
+    }
     free(spans);
     return true;
 }
@@ -10522,7 +10649,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     if (mistral) prefix_limit -= 2;
     int summary_bottom = history.len;
     if (summary_bottom > prefix_limit) summary_bottom = prefix_limit;
-    summary_bottom = agent_compact_image_boundary(w->images, w->image_count,
+    summary_bottom = agent_compact_image_boundary(w->images.spans, w->images.count,
                         ds4_engine_is_glm_dsa(w->engine), summary_bottom);
     if (summary_bottom <= sys.len) {
         snprintf(err, err_len, "context too small to summarize this conversation; use a larger --ctx");
@@ -10538,9 +10665,9 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     agent_tokens_append_range(&prompt, &summary_suffix, 0, summary_suffix.len);
     ds4_tokens_free(&summary_suffix);
     size_t summary_images = 0;
-    while (summary_images < w->image_count &&
-           (uint64_t)w->images[summary_images].token_start +
-             w->images[summary_images].embedding.token_count <= (uint64_t)summary_bottom)
+    while (summary_images < w->images.count &&
+           (uint64_t)w->images.spans[summary_images].token_start +
+             w->images.spans[summary_images].embedding.token_count <= (uint64_t)summary_bottom)
         summary_images++;
     agent_trace(w, "compaction summary prefix=%d total=%d retained_unsummarized=%d",
                 summary_bottom, bottom, bottom - summary_bottom);
@@ -10583,7 +10710,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     int sync_rc;
     if (summary_images) {
         sync_rc = ds4_session_sync_multimodal(w->session, &prompt,
-                                              w->images, summary_images,
+                                              w->images.spans, summary_images,
                                               err, err_len);
     } else {
         sync_rc = ds4_session_sync(w->session, &prompt, err, err_len);
@@ -10694,7 +10821,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     agent_chat_headers headers = agent_get_chat_headers(w->engine);
     int tail_start = agent_compact_tail_boundary(&history, sys.len, summary_bottom,
                                                  tail_budget, &headers);
-    tail_start = agent_compact_image_boundary(w->images, w->image_count,
+    tail_start = agent_compact_image_boundary(w->images.spans, w->images.count,
                     ds4_engine_is_glm_dsa(w->engine), tail_start);
     ds4_tokens compacted = {0};
     ds4_tokens_copy(&compacted, &sys);
@@ -10746,33 +10873,15 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
         return false;
     }
 
-    ds4_vision_span *old_images = w->images;
-    size_t old_image_count = w->image_count;
-    size_t old_image_cap = w->image_cap;
-    ds4_vision_span *new_images = old_image_count ?
-        xmalloc(old_image_count * sizeof(new_images[0])) : NULL;
-    bool *kept_images = old_image_count ?
-        calloc(old_image_count, sizeof(kept_images[0])) : NULL;
-    if (old_image_count && !kept_images) {
-        free(new_images);
-        ds4_tokens_free(&compacted);
-        ds4_tokens_free(&sys);
-        ds4_session_invalidate(w->session);
-        snprintf(err, err_len, "out of memory retaining compacted images");
-        return false;
-    }
-    size_t new_image_count = 0;
-    for (size_t i = 0; i < old_image_count; i++) {
-        uint64_t image_end = (uint64_t)old_images[i].token_start +
-                             old_images[i].embedding.token_count;
-        if (old_images[i].token_start >= (uint32_t)tail_start &&
-            image_end <= (uint64_t)bottom) {
-            new_images[new_image_count] = old_images[i];
-            new_images[new_image_count].token_start =
-                (uint32_t)(tail_dst_start +
-                           (int)old_images[i].token_start - tail_start);
-            new_image_count++;
-            kept_images[i] = true;
+    agent_images kept = {0};
+    size_t first_kept = 0;
+    for (size_t i = 0; i < w->images.count; i++) {
+        ds4_vision_span span = w->images.spans[i];
+        if (span.token_start >= (uint32_t)tail_start &&
+            (uint64_t)span.token_start + span.embedding.token_count <= (uint64_t)bottom) {
+            span.token_start = (uint32_t)(tail_dst_start + (int)span.token_start - tail_start);
+            if (!kept.count) first_kept = i;
+            agent_images_append(&kept, span, w->images.files[i]);
         }
     }
 
@@ -10780,36 +10889,28 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
         "\x1b[1;95mCOMPACTING\x1b[0m rebuilding context: old=%d summary+tail=%d tail=%d\n",
         bottom, compacted.len, bottom - tail_start);
 
-    ds4_tokens old_transcript = {0};
-    ds4_tokens_copy(&old_transcript, &w->transcript);
-    ds4_tokens_free(&w->transcript);
-    w->transcript = compacted;
-    w->images = new_images;
-    w->image_count = new_image_count;
-    w->image_cap = old_image_count;
-    if (agent_worker_sync_tokens(w, &w->transcript, true, err, err_len) != 0) {
+    if (agent_worker_sync_tokens(w, &compacted, &kept, true, err, err_len) != 0) {
         ds4_session_invalidate(w->session);
-        ds4_tokens_free(&w->transcript);
-        w->transcript = old_transcript;
-        free(new_images);
-        w->images = old_images;
-        w->image_count = old_image_count;
-        w->image_cap = old_image_cap;
-        free(kept_images);
+        ds4_tokens_free(&compacted);
+        free(kept.spans);
+        free(kept.files);
         ds4_tokens_free(&sys);
         return false;
     }
-    for (size_t i = 0; i < old_image_count; i++) {
-        if (!kept_images[i])
-            ds4_vision_embedding_free(&old_images[i].embedding);
+    /* The retained tail contains a contiguous range of the ordered images.
+     * Transfer ownership only after the new prefill succeeded. */
+    for (size_t i = first_kept; i < first_kept + kept.count; i++) {
+        w->images.spans[i].embedding.data = NULL;
+        w->images.files[i].data = NULL;
     }
-    free(old_images);
-    free(kept_images);
+    agent_images_free(&w->images);
+    w->images = kept;
+    ds4_tokens_free(&w->transcript);
+    w->transcript = compacted;
     pthread_mutex_lock(&w->mu);
     agent_hints_compacted(&w->hints);
     pthread_mutex_unlock(&w->mu);
     agent_worker_note_system_prompt_seen(w);
-    ds4_tokens_free(&old_transcript);
     ds4_tokens_free(&sys);
     /* Do not insert an observation inside a response we are still emitting. */
     char *bash_update = open_assistant ? NULL : agent_bash_jobs_compaction_observation(w);
@@ -10874,7 +10975,7 @@ static int agent_worker_rewind(agent_worker *w, int pos,
     ds4_tokens_copy(&prefix, ds4_session_tokens(w->session));
     int rc = 0;
     if (ds4_session_common_prefix(w->session, &prefix) != prefix.len) {
-        rc = agent_worker_sync_tokens(w, &prefix, false, err, err_len);
+        rc = agent_worker_sync_tokens(w, &prefix, &w->images, false, err, err_len);
     }
     ds4_tokens_free(&prefix);
     return rc;
@@ -11185,9 +11286,9 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         ds4_session_set_display_progress(w->session, worker_progress_cb, w);
         ds4_session_set_cancel(w->session, worker_cancel_session_cb, w);
         double t_sync0 = now_sec();
-        int sync_rc = w->image_count ?
+        int sync_rc = w->images.count ?
             ds4_session_sync_multimodal(w->session, prompt_for_sync,
-                                        w->images, w->image_count,
+                                        w->images.spans, w->images.count,
                                         err, sizeof(err)) :
             ds4_session_sync(w->session, prompt_for_sync, err, sizeof(err));
         double t_sync1 = now_sec();
@@ -11723,7 +11824,7 @@ static int worker_run_raw_prompt(agent_worker *w, const char *user_text) {
     pthread_mutex_unlock(&w->mu);
 
     ds4_tokens prompt = {0};
-    agent_worker_images_clear(w);
+    agent_images_free(&w->images);
     ds4_tokenize_text(w->engine, user_text ? user_text : "", &prompt);
     if (prompt.len <= 0) {
         ds4_tokens_free(&prompt);
@@ -11736,7 +11837,7 @@ static int worker_run_raw_prompt(agent_worker *w, const char *user_text) {
     agent_trace_tokens(w, "raw_prompt_tokens", &prompt, 0);
 
     char err[160] = {0};
-    int sync_rc = agent_worker_sync_tokens(w, &prompt, true, err, sizeof(err));
+    int sync_rc = agent_worker_sync_tokens(w, &prompt, &w->images, true, err, sizeof(err));
     if (sync_rc == DS4_SESSION_SYNC_INTERRUPTED) {
         worker_clear_interrupt(w);
         agent_set_status(w, AGENT_WORKER_IDLE);
@@ -11921,8 +12022,8 @@ static void worker_apply_requested_think(agent_worker *w) {
         ds4_tokens_free(&w->transcript);
         w->transcript = next;
         memset(&next, 0, sizeof(next));
-        for (size_t i = 0; i < w->image_count; i++)
-            w->images[i].token_start = (uint32_t)((int64_t)w->images[i].token_start + delta);
+        for (size_t i = 0; i < w->images.count; i++)
+            w->images.spans[i].token_start = (uint32_t)((int64_t)w->images.spans[i].token_start + delta);
         pthread_mutex_unlock(&w->mu);
         ds4_session_invalidate(w->session);
     }
@@ -13612,7 +13713,7 @@ static void agent_worker_free(agent_worker *w) {
     ds4_web_free(w->web);
     ds4_session_free(w->session);
     ds4_tokens_free(&w->transcript);
-    agent_worker_images_clear(w);
+    agent_images_free(&w->images);
     chatlog_close(&w->chatlog);
     free(w->cache_dir);
     free(w->sysprompt_path);

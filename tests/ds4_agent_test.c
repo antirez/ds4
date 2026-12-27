@@ -956,7 +956,7 @@ static void test_observation_error_is_not_context_exhaustion(void) {
     agent_tool_observation_init(&observation);
     agent_tool_observation_puts(&observation, "image result");
     ds4_vision_embedding invalid = {0};
-    agent_tool_observation_add_image(&observation, &invalid);
+    agent_tool_observation_add_image(&observation, &invalid, (agent_image_file){0});
     char err[160] = {0};
     int count = -1;
     AGENT_TEST_ASSERT(agent_tool_observation_fits(&worker, &observation, 16,
@@ -1122,9 +1122,8 @@ static int test_v41_thinking(const char *model) {
     ds4_chat_append_message(w.engine, &suffix, "assistant", "Hello again.");
     const int first_image_offset = w.transcript.len;
     for (int i = 0; i < suffix.len; i++) ds4_tokens_push(&w.transcript, suffix.v[i]);
-    w.images = calloc(1, sizeof(*w.images));
-    w.image_count = 1;
-    w.images[0].token_start = (uint32_t)first_image_offset;
+    agent_images_append(&w.images, (ds4_vision_span){.token_start = (uint32_t)first_image_offset},
+                        (agent_image_file){0});
     const int levels[] = {25, 0, 100, 1, 75, 75, 0};
     for (size_t i = 0; i < sizeof(levels) / sizeof(*levels); i++) {
         char err[160] = {0};
@@ -1140,7 +1139,7 @@ static int test_v41_thinking(const char *model) {
         AGENT_TEST_ASSERT(ds4_session_pos(w.session) == (changed ? 0 : before));
         ds4_tokens expected = {0};
         agent_numeric_think_prefix(w.engine, w.requested_think, &expected);
-        AGENT_TEST_ASSERT(w.images[0].token_start == (uint32_t)expected.len);
+        AGENT_TEST_ASSERT(w.images.spans[0].token_start == (uint32_t)expected.len);
         for (int j = 0; j < suffix.len; j++) ds4_tokens_push(&expected, suffix.v[j]);
         AGENT_TEST_ASSERT(w.transcript.len == expected.len &&
                            ds4_tokens_starts_with(&w.transcript, &expected));
@@ -1156,7 +1155,7 @@ static int test_v41_thinking(const char *model) {
     worker_apply_requested_think(&w);
     AGENT_TEST_ASSERT(ds4_think_mode_level(cfg.gen.think_mode) == 0 && w.transcript.len == 250);
     AGENT_TEST_ASSERT(strstr(w.out, "no context room"));
-    free(w.out); free(w.images);
+    free(w.out); agent_images_free(&w.images);
     ds4_tokens_free(&suffix); ds4_tokens_free(&w.transcript);
     ds4_session_free(w.session); ds4_engine_close(w.engine);
     pthread_mutex_destroy(&w.mu);
@@ -1239,6 +1238,90 @@ static void test_v41_tool_syntax(void) {
 
 /* Model-backed regression: save an unsynchronizable transcript, then rebuild
  * it in a larger context using the normal stripped-session loader. */
+/* Exercise real vision layouts. Both source files disappear before /save. */
+static int test_image_session(const char *model, const char *vision) {
+    ds4_engine_options opt = {.model_path = model, .vision_path = vision,
+        .ssd_streaming = getenv("DS4_TEST_SSD_STREAMING") != NULL,
+        .backend = default_backend(), .context_size = 4096, .power_percent = 100};
+    agent_config cfg = {.gen = {.ctx_size = 4096}, .non_interactive = true};
+    agent_worker w = {.cfg = &cfg, .initialized = true, .user_activity = true,
+        .wake_fd = {-1, -1}, .status = {.state = AGENT_WORKER_IDLE}};
+    pthread_mutex_init(&w.mu, NULL);
+    char dir[] = "/tmp/ds4-image-session-XXXXXX", err[256] = {0}, sha[41];
+    if (!mkdtemp(dir) || ds4_engine_open(&w.engine, &opt) ||
+        ds4_session_create(&w.session, w.engine, 4096)) return 1;
+    w.cache_dir = dir;
+    w.session_title = xstrdup("Two images");
+    ds4_chat_begin(w.engine, &w.transcript);
+    ds4_chat_append_message(w.engine, &w.transcript, "user", "Compare the images.");
+    agent_tool_observation obs;
+    agent_tool_observation_init(&obs);
+    const char *files[] = {"tests/vision-fixtures/jpeg/prog_ac_refine_zrl_gray.jpg",
+                           "tests/vision-fixtures/jpeg/prog_ac_refine_zrl_420.jpg"};
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/image.jpg", dir);
+    for (int i = 0; i < 2; i++) {
+        uint8_t *bytes;
+        size_t len;
+        if (!ds4_image_read_file(files[i], &bytes, &len, err, sizeof(err))) return 1;
+        FILE *fp = fopen(tmp, "wb");
+        if (!fp || fwrite(bytes, 1, len, fp) != len || fclose(fp)) return 1;
+        free(bytes);
+        agent_tool_arg arg = {.name = "path", .value = tmp, .is_string = true};
+        agent_tool_call call = {.name = "view_image", .args = &arg, .argc = 1};
+        agent_tool_view_image(&w, &call, &obs);
+        unlink(tmp);
+    }
+    if (obs.image_count != 2 || !agent_tool_observation_commit(&w, &obs, err, sizeof(err)))
+        return 1;
+    agent_tool_observation_free(&obs);
+    if (agent_worker_sync_tokens(&w, &w.transcript, &w.images, false, err, sizeof(err)) ||
+        !agent_worker_save_session_now(&w, sha, NULL, err, sizeof(err)) ||
+        !agent_worker_strip_session(&w, sha, NULL, NULL, err, sizeof(err))) {
+        fprintf(stderr, "image save: %s\n", err);
+        return 1;
+    }
+    char *path = agent_kv_path_for_sha(dir, sha);
+    int vocab = ds4_engine_vocab_size(w.engine);
+    float *before = xmalloc(vocab * sizeof(float)), *after = xmalloc(vocab * sizeof(float));
+    AGENT_TEST_ASSERT(ds4_session_copy_logits(w.session, before, vocab) == vocab);
+    ds4_session_free(w.session);
+    if (ds4_session_create(&w.session, w.engine, 4096)) return 1;
+    ds4_tokens restored = {0};
+    agent_kv_session_meta meta = {0};
+    if (!agent_kv_load_path(&w, path, sha, NULL, 0, &restored, &meta, err, sizeof(err))) {
+        fprintf(stderr, "image restore: %s\n", err);
+        return 1;
+    }
+    AGENT_TEST_ASSERT(agent_tokens_equal(&w.transcript, &restored));
+    AGENT_TEST_ASSERT(meta.images.count == 2);
+    for (size_t i = 0; i < meta.images.count; i++) {
+        AGENT_TEST_ASSERT(meta.images.spans[i].token_start == w.images.spans[i].token_start);
+        AGENT_TEST_ASSERT(meta.images.files[i].len == w.images.files[i].len &&
+            !memcmp(meta.images.files[i].data, w.images.files[i].data, w.images.files[i].len));
+    }
+    AGENT_TEST_ASSERT(ds4_session_copy_logits(w.session, after, vocab) == vocab);
+    AGENT_TEST_ASSERT(!memcmp(before, after, vocab * sizeof(float)));
+    free(before);
+    free(after);
+    struct stat st;
+    AGENT_TEST_ASSERT(!stat(path, &st) && !truncate(path, st.st_size - 1));
+    AGENT_TEST_ASSERT(!agent_kv_load_path(&w, path, sha, NULL, 0, &restored, &meta, err, sizeof(err)));
+    agent_kv_session_meta_free(&meta);
+    agent_images_free(&w.images);
+    ds4_tokens_free(&restored);
+    ds4_tokens_free(&w.transcript);
+    ds4_session_free(w.session);
+    ds4_engine_close(w.engine);
+    free(w.out);
+    free(w.session_title);
+    pthread_mutex_destroy(&w.mu);
+    unlink(path);
+    free(path);
+    rmdir(dir);
+    return agent_test_failures ? 1 : 0;
+}
+
 static int test_full_context_save(const char *model) {
     ds4_engine_options opt = {.model_path = model, .backend = default_backend(),
         .context_size = 512, .power_percent = 100};
@@ -1361,6 +1444,8 @@ static void test_thinking_loop_scope(void) {
 }
 
 int main(int argc, char **argv) {
+    if ((argc == 3 || argc == 4) && !strcmp(argv[1], "--image-session"))
+        return test_image_session(argv[2], argc == 4 ? argv[3] : NULL);
     if (argc == 3 && !strcmp(argv[1], "--full-context-save")) return test_full_context_save(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "--think-fixture")) return test_v41_thinking(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "--terminal-driver")) return test_terminal_driver();
