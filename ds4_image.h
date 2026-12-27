@@ -100,6 +100,9 @@ int ds4_image_preprocess_deepseek4(
         char                        *error,
         size_t                       error_cap);
 
+int ds4_deepseek41_image_grid(const ds4_image *image, uint32_t *cols,
+                               uint32_t *rows, char *error, size_t error_cap);
+
 int ds4_image_preprocess_deepseek41(
         ds4_deepseek4_image_patches *out, const ds4_image *image,
         char *error, size_t error_cap);

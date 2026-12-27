@@ -523,7 +523,8 @@ static int routed_moe_build_plan(
         return 0;
     }
     plan->q4k_path = (gate_type == 12u && down_type == 12u);
-    plan->iq2_path = (gate_type == 16u && down_type == 10u);
+    plan->iq2_path = (gate_type == 16u && down_type == 10u) ||
+                     (gate_type == 128u && down_type == 129u);
     plan->iq2_iq2_path = (gate_type == 16u && down_type == 16u);
     plan->q2k_path = (gate_type == 10u && down_type == 10u);
     plan->mxfp4_path = (gate_type == 39u && down_type == 39u);
@@ -590,6 +591,7 @@ static int routed_moe_launch(
         return 0;
     }
     const int q4k_path = plan.q4k_path;
+    const bool tq_path = gate_type == 128u && down_type == 129u;
     const int iq2_path = plan.iq2_path;
     const int iq2_iq2_path = plan.iq2_iq2_path;
     const int iq2_gate_path = iq2_path || iq2_iq2_path;
@@ -642,6 +644,7 @@ static int routed_moe_launch(
                                         gate_bytes,
                                         down_bytes);
     const int batch_stream_split_selected =
+        !tq_path &&
         !stream_full_layer &&
         !full_table_cached &&
         n_tokens > 1u &&
@@ -746,6 +749,17 @@ static int routed_moe_launch(
         return 0;
     }
     if (compact_selected && !cuda_stream_selected_wait_upload_ready()) return 0;
+    if (tq_path) {
+        int ok = ds4_tq::run(out, gate, up, mid, down, x, (const int *)selected_exec->ptr, weights,
+            {gate_w, gate_slot_ptrs, NULL, gate_expert_bytes},
+            {up_w, up_slot_ptrs, NULL, gate_expert_bytes},
+            {down_w, down_slot_ptrs, NULL, down_expert_bytes}, n_tokens,
+            batch_stream_selected ? stream_batch_unique : n_total_expert, n_expert,
+            expert_in_dim, expert_mid_dim, out_dim, clamp, 0);
+        if (ok && compact_selected) ok = cuda_stream_selected_mark_inflight();
+        if (ok && batch_stream_selected) ok = cuda_stream_batch_selected_mark_inflight();
+        return ok;
+    }
 
     int ok = 1;
     const uint32_t xq_blocks = expert_in_dim / CUDA_QK_K;
