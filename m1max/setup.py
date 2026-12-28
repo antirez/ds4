@@ -11,7 +11,8 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-PACK = Path(os.environ.get('DEEPSEEK_MODEL_DIR') or HERE.parent / 'models/deepseek_1214').expanduser().resolve()
+HOME = HERE.parent / 'models/deepseek_1214'   # where the programs look
+PACK = Path(os.environ.get('DEEPSEEK_MODEL_DIR') or HOME).expanduser().resolve()
 HUB = 'https://huggingface.co/ivp5/DeepSeek-V4.1-Flash-1214-ds4m1/resolve/main/'
 FILES = [(l.split()[2], int(l.split()[1]), l.split()[0]) for l in (HERE / 'MANIFEST').read_text().splitlines()]
 DONE = PACK / '.checked'   # what has been checked once: name, size, time of the last change
@@ -93,6 +94,13 @@ def main():
             DONE.write_text(''.join('%s %s\n' % x for x in checked.items()))
     if bad:
         return 1
+    if HOME.resolve() != PACK:   # a link leads the programs to it
+        if HOME.exists() and not HOME.is_symlink():
+            print('\n%s holds another copy and the programs use that one. Move it away and run the setup again.' % HOME)
+            return 1
+        HOME.parent.mkdir(exist_ok=True)
+        HOME.unlink(missing_ok=True)
+        HOME.symlink_to(PACK)
     print('\nAll %d files are whole. In the directory of a project:\n\n    %s\n\nAs a server for other programs:\n\n    %s --port 8000' % (len(FILES), HERE / 'ds4-agent', HERE / 'ds4-server'))
     return 0
 

@@ -323,11 +323,17 @@ int ds4_apply_pack(ds4_engine_options *e) {
             arg=loc;
         }
     }
-    if (!realpath(arg,dir)) return 0;
-    char *slash=strrchr(dir,'/');
-    if (slash && !strcmp(slash+1,DS4_1214_FILE)) *slash=0;
-    if (snprintf(target,sizeof target,"%s/%s",dir,DS4_1214_FILE)>=(int)sizeof target ||
-        access(target,R_OK)) return 0;
+    const bool named=arg==e->model_path;
+    if (realpath(arg,dir)) {
+        char *slash=strrchr(dir,'/');
+        if (slash && !strcmp(slash+1,DS4_1214_FILE)) *slash=0;
+        if (snprintf(target,sizeof target,"%s/%s",dir,DS4_1214_FILE)>=(int)sizeof target) *target=0;
+    }
+    if (access(target,R_OK)) {
+        if (named) return 0;
+        fprintf(stderr,"The model is not in %s. 'make deepseek-setup' in the repository fetches it; if it lies elsewhere, DEEPSEEK_MODEL_DIR names the directory.\n",arg);
+        exit(1);
+    }
     e->model_path=target;
     e->ssd_streaming=true;
     const char *inherited=getenv("LLMS_DS4_1214_FIT");
