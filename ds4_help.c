@@ -146,7 +146,12 @@ static const char *tool_summary(ds4_help_tool tool) {
 static void print_model_runtime(FILE *fp, const help_colors *c,
                                 ds4_help_tool tool, bool full) {
     title(fp, c, "Model And Runtime");
-    opt(fp, c, "-m, --model FILE", "GGUF model path. Default: ds4flash.gguf");
+    if (tool == DS4_HELP_AGENT) {
+        opt(fp, c, "-m, --model FILE|ID", "Local GGUF (default ds4flash.gguf) or model ID with --api.");
+        opt(fp, c, "--api BASE_URL", "Use Chat Completions with --model ID. Reads DS4_API_KEY. Tools run locally.");
+    } else {
+        opt(fp, c, "-m, --model FILE", "GGUF model path. Default: ds4flash.gguf");
+    }
     if (tool == DS4_HELP_DS4 || tool == DS4_HELP_AGENT || tool == DS4_HELP_SERVER) {
         opt(fp, c, "--vision FILE", "Supply a vision encoder GGUF or override the one built into Qwen4-35B or Mistral 5.");
     }
@@ -337,6 +342,10 @@ static void print_agent_specific(FILE *fp, const help_colors *c) {
 
 static void print_agent_sessions(FILE *fp, const help_colors *c) {
     title(fp, c, "Agent Runtime Commands");
+    opt(fp, c, "/connect HOST PORT [KEY [MODEL]]", "Use /v1. Port 443 selects HTTPS. The next request sends this conversation.");
+    opt(fp, c, "/connect BASE_URL MODEL [KEY]", "Use a Chat Completions endpoint. KEY can be @DS4_API_KEY or - for no key.");
+    opt(fp, c, "/connect", "Return to the previous endpoint with the updated conversation.");
+    opt(fp, c, "/local [FILE.gguf]", "Continue on the local model. Supply its path the first time if needed.");
     opt(fp, c, "/save", "Save the current session in ~/.ds4/kvcache.");
     opt(fp, c, "/compact", "Compact the current session context now.");
     opt(fp, c, "/list", "List saved sessions, sorted by recent update time.");
@@ -524,6 +533,7 @@ static void print_examples(FILE *fp, const help_colors *c, ds4_help_tool tool, c
         opt(fp, c, "curl", "curl http://127.0.0.1:8000/v1/models");
     } else if (tool == DS4_HELP_AGENT || topic_is(topic, "sessions") || topic_is(topic, "tools")) {
         opt(fp, c, "interactive", "./ds4-agent");
+        opt(fp, c, "remote", "./ds4-agent --api https://openrouter.ai/api/v1 -m mistralai/mistral-5-nano");
         opt(fp, c, "one shot", "./ds4-agent --non-interactive -p \"Create /tmp/hello.c\"");
     } else if (tool == DS4_HELP_BENCH || topic_is(topic, "benchmark")) {
         opt(fp, c, "csv", "./ds4-bench --prompt-file long.txt --ctx-max 32768 --csv speed.csv");

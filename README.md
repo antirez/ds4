@@ -156,7 +156,7 @@ Run each binary with `--help` for its full options.
 
 ### Native coding agent
 
-`ds4-agent` runs inference directly, without a separate HTTP server. It keeps
+By default `ds4-agent` runs inference directly, without a separate HTTP server. It keeps
 the token history and live model state together, shows prefill progress, and
 uses the model's native tool format. DeepSeek and GLM have their own templates.
 
@@ -219,6 +219,51 @@ traces may contain private information.
 
 For Pi, OpenCode, Codex CLI, or Claude Code, use `ds4-server` instead and follow
 the [client setup guide](docs/CLIENTS.md).
+
+#### Changing models in the middle of a chat
+
+Sometimes I want to discuss a design with a bigger model, write the code
+locally, then ask the bigger model to review the diff. There is no need to
+copy and paste the conversation. From a running `ds4-agent`, try
+
+```
+/connect https://openrouter.ai/api/v1 mistralai/mistral-5-nano
+```
+
+Use `/local` to go back to your GGUF, and `/connect` without arguments to
+return to the last endpoint. Each model sees the conversation so far,
+including what the tools did. Switching back may take a prefill. The
+agent keeps the local model loaded while you use the API.
+
+You can also start without loading a GGUF.
+
+```sh
+./ds4-agent --api https://openrouter.ai/api/v1 -m mistralai/mistral-5-nano
+```
+
+In this case give `/local` the path to your GGUF the first time. Once a
+local model is loaded, `/save` can save the chat in its format. The API
+key is never needed to open the saved session.
+
+Any server implementing Chat Completions with tools can be used. The base
+URL includes the path up to, but excluding, `/chat/completions`. For a
+server using `/v1` there is also `/connect HOST PORT [KEY [MODEL]]`. This
+form uses HTTPS on port 443 and plain HTTP otherwise. To use TLS on a
+different port supply the full URL. Use `/connect localhost 8080 - my-model`
+for a local server with no key.
+
+With `--api` you can set `DS4_API_KEY` in the environment. With `/connect`
+write `@DS4_API_KEY` in place of the key to avoid showing it on the screen.
+For OpenRouter and OpenAI you can just set `OPENROUTER_API_KEY` or
+`OPENAI_API_KEY` respectively. Use only endpoints you trust. Your next
+request sends the chat, including earlier tool output and images, and the
+model can execute commands on this computer.
+
+The provider controls generation. Features that require access to individual
+tokens, such as escaping a loop during thinking, work only locally. Context
+usage on the API is an estimate between responses. On Linux install the
+libcurl development package and pkg-config before building for API support.
+The local agent also builds without libcurl.
 
 ### Models, images, and speculation
 
