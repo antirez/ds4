@@ -85032,16 +85032,16 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             snprintf(err, errlen, "Mistral 5 GPU graph is not initialized");
             return 1;
         }
-        s->m5_argmax_valid = false;
         if (!s->checkpoint_valid || s->m5_graph.pos != (uint32_t)s->checkpoint.len ||
             !ds4_tokens_starts_with(prompt, &s->checkpoint)) {
             m5_graph_reset(&s->m5_graph);
             s->checkpoint.len = 0;
             s->checkpoint_valid = false;
         }
+        if (s->checkpoint.len != prompt->len) s->m5_argmax_valid = false;
+        s->m5_graph.vis_spans = s->sync_images;
+        s->m5_graph.vis_span_count = s->sync_image_count;
         ds4_m5_gpu_graph *g = &s->m5_graph;
-        g->vis_spans = s->sync_images;
-        g->vis_span_count = s->sync_image_count;
         const uint32_t cap = g->cap_tokens;
         /* With read-ahead, a short second chunk cannot hide next-layer reads. */
         const uint32_t min_tail = g->ssd_n_slots < 2u * DS4_N_EXPERT ? M5_SSD_PAIR_MIN : cap;
