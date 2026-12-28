@@ -64,7 +64,7 @@ class Handler(BaseHTTPRequestHandler):
         elif case == 'chat':
             send(content="Plan: remember FALCON153" if 'tools' in req else "summary MARK838")
             send("stop")
-        elif case == 'tools' and len(req['messages']) > 2:
+        elif case in ('tools', 'usage_finish') and len(req['messages']) > 2:
             send(content="Finished ✓")
             send("stop")
         else:
@@ -81,7 +81,19 @@ class Handler(BaseHTTPRequestHandler):
             if case == 'disconnect':
                 return
             send("length" if case == 'length' else "tool_calls")
-        event({'choices': [], 'usage': {'prompt_tokens': 100, 'completion_tokens': 5}})
+        choices = []
+        if case in ('usage_finish', 'conflict', 'late_text', 'late_call'):
+            # Mistral on OpenRouter repeats the finish reason with the usage.
+            reason = 'tool_calls' if len(req['messages']) == 2 else 'stop'
+            delta = {'content': '', 'role': 'assistant'}
+            if case == 'conflict':
+                reason = 'length'
+            if case == 'late_text':
+                delta['content'] = 'more'
+            if case == 'late_call':
+                delta['tool_calls'] = [call(0, '{}')]
+            choices.append({'index': 0, 'delta': delta, 'finish_reason': reason})
+        event({'choices': choices, 'usage': {'prompt_tokens': 100, 'completion_tokens': 5}})
         if case != 'missing_done':
             self.wfile.write(b'data: [DONE]\n\n')
 
@@ -101,7 +113,8 @@ def server():
 
 def test_cases():
     with server() as (url, requests):
-        for model in ['tools', 'length', 'disconnect', 'missing_done', 'malformed', 'error', 'plain']:
+        for model in ['tools', 'usage_finish', 'conflict', 'late_text', 'late_call',
+                      'length', 'disconnect', 'missing_done', 'malformed', 'error', 'plain']:
             with tempfile.TemporaryDirectory() as tmp:
                 home = Path(tmp)
                 (home / 'one.png').write_bytes(image)
@@ -121,7 +134,7 @@ def test_cases():
                 assert req['stream'] and abs(req['min_p'] - 0.05) < 1e-6
                 assert {'edit', 'write', 'bash', 'view_image'} <= {t['function']['name'] for t in req['tools']}
                 assert key not in output and key not in (home / 'trace').read_text()
-                if model == 'tools':
+                if model in ('tools', 'usage_finish'):
                     assert result.returncode == 0 and len(requests) == 2, output
                     assert 'Finished ✓' in output and 'hidden reasoning' in output
                     assert (home / 'out').read_text() == "caffè\n"

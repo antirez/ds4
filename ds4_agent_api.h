@@ -313,6 +313,29 @@ static void api_render(api_reply *r, const char *s, bool thinking) {
     }
 }
 
+/* OpenRouter may repeat the finish reason in the final usage event.
+ * Only accept an empty delta there. In particular a late tool fragment
+ * would mean the arguments we were about to execute are incomplete. */
+static bool api_empty_delta(const char *p) {
+    if (!p || json_lit(&p, "null")) return true;
+    if (!json_lit(&p, "{")) return false;
+    json_ws(&p);
+    if (*p == '}') return true;
+    do {
+        json_ws(&p);
+        bool role = json_lit(&p, "\"role\"");
+        if (!role && !json_lit(&p, "\"content\"")) return false;
+        json_ws(&p);
+        if (!json_lit(&p, ":")) return false;
+        json_ws(&p);
+        if (role) {
+            if (!json_lit(&p, "\"assistant\"")) return false;
+        } else if (!json_lit(&p, "\"\"") && !json_lit(&p, "null")) return false;
+        json_ws(&p);
+    } while (json_lit(&p, ","));
+    return *p == '}';
+}
+
 static bool api_chunk(api_reply *r, const char *p) {
     if (!p || r->done) return false;
     if (!strcmp(p, "[DONE]")) {
@@ -338,9 +361,16 @@ static bool api_chunk(api_reply *r, const char *p) {
     if (!json_lit(&choice, "[")) return false;
     json_ws(&choice);
     if (*choice == ']') return true; /* usage-only event */
-    if (*choice != '{' || r->finish || api_int(choice, "index", 0) != 0) return false;
+    if (*choice != '{' || api_int(choice, "index", 0) != 0) return false;
     const char *delta = api_field(choice, r->sse ? "delta" : "message");
-    r->finish = api_string(choice, "finish_reason");
+    char *finish = api_string(choice, "finish_reason");
+    if (r->finish) {
+        bool ok = usage && *usage == '{' && finish && !strcmp(r->finish, finish) &&
+                  api_empty_delta(delta);
+        free(finish);
+        return ok;
+    }
+    r->finish = finish;
     if (!delta || *delta == 'n') return r->finish != NULL;
     char *reasoning = api_string(delta, "reasoning_content");
     if (reasoning) agent_buf_puts(&r->reasoning, reasoning);
@@ -404,7 +434,10 @@ static size_t api_receive(char *p, size_t size, size_t count, void *data) {
         agent_buf_append(&r->line, p, lf ? lf-p : end-p);
         if (r->line.truncated) return 0;
         if (!lf) break;
-        if (!api_line(r, r->line.len ? r->line.ptr : "")) return 0;
+        if (!api_line(r, r->line.len ? r->line.ptr : "")) {
+            if (!*r->error) strcpy(r->error, "Invalid API stream. No tools executed.");
+            return 0;
+        }
         r->line.len = 0;
         p = lf+1;
     }
@@ -528,7 +561,7 @@ static bool api_complete(agent_worker *w, api_reply *r, bool summary) {
         snprintf(detail, sizeof(detail), "%.159s", r->error);
         snprintf(r->error, sizeof(r->error), "HTTP %ld %s", status, detail);
         ok = false;
-    } else if (rc && rc != CURLE_WRITE_ERROR) {
+    } else if (rc && rc != CURLE_WRITE_ERROR && !*r->error) {
         snprintf(r->error, sizeof(r->error), "API request failed: %s", curl_easy_strerror(rc));
     }
     agent_trace(w, "API HTTP %ld prompt=%d completion=%d tool_calls=%d",
