@@ -4096,7 +4096,9 @@ static bool request_tokenize_multimodal_prompt(ds4_engine *e, server *s,
             ok = false;
             break;
         }
-        tokenize_prompt_slice(e, &r->prompt, &r->literals, r->prompt_text, cursor, marker);
+        char *prefix = xstrndup(cursor, (size_t)(marker - cursor));
+        ds4_tokenize_rendered_chat(e, prefix, &r->prompt);
+        free(prefix);
         if (!ds4_prompt_append_vision(e, &r->prompt, &r->images[i],
                                       &embeddings[i], err, errlen)) {
             ok = false;
