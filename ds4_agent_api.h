@@ -711,10 +711,24 @@ static char *api_view_image(agent_tool_call *call, agent_image_file *file) {
     char error[256] = {0};
     if (!ds4_image_read_file(path, &file->data, &file->len, error, sizeof(error)))
         return xstrdup(error[0] ? error : "Tool error: cannot read image");
-    if (!api_mime(*file)) {
+    const char *mime = api_mime(*file);
+    if (!mime) {
         free(file->data);
         *file = (agent_image_file){0};
         return xstrdup("Tool error: expected PNG, JPEG, GIF or WebP");
+    }
+    /* A broken screenshot in history makes the provider reject every
+     * subsequent request. Check ordinary 8-bit, non-interlaced PNGs here.
+     * Leave other encodings to providers with a wider range of decoders. */
+    if (!strcmp(mime, "image/png") &&
+        (file->len < 33 || (file->data[24] == 8 && file->data[28] == 0))) {
+        ds4_image image;
+        if (!ds4_image_decode_memory(&image, file->data, file->len, error, sizeof(error))) {
+            free(file->data);
+            *file = (agent_image_file){0};
+            return xstrdup(error);
+        }
+        ds4_image_free(&image);
     }
     return xstrdup("Image attached after this batch of tool results.");
 }

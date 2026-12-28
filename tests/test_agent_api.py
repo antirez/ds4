@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 binary = Path(__file__).resolve().parents[1] / 'ds4-agent'
 key = "fake-api-key-never-log-this"
 # Small red PNG
-image = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL6UAAAAABJRU5ErkJggg==")
+image = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC")
 
 
 def call(i, args, name=None):
@@ -78,6 +78,7 @@ class Handler(BaseHTTPRequestHandler):
             send(tool_calls=[call(1, second if case != 'malformed' else 'and": '),
                              call(0, '"content":"caffè\\n"}')])
             send(tool_calls=[call(2, '{"path":"one.png"}', 'view_image')])
+            send(tool_calls=[call(3, '{"path":"broken.png"}', 'view_image')])
             if case == 'disconnect':
                 return
             send("length" if case == 'length' else "tool_calls")
@@ -118,6 +119,7 @@ def test_cases():
             with tempfile.TemporaryDirectory() as tmp:
                 home = Path(tmp)
                 (home / 'one.png').write_bytes(image)
+                (home / 'broken.png').write_bytes(image[:44])  # intact header, truncated data
                 requests.clear()
                 env = dict(os.environ, HOME=tmp, DS4_API_KEY=key,
                            OPENROUTER_API_KEY=key, OPENAI_API_KEY=key, NO_PROXY='*')
@@ -139,8 +141,9 @@ def test_cases():
                     assert 'Finished ✓' in output and 'hidden reasoning' in output
                     assert (home / 'out').read_text() == "caffè\n"
                     messages = requests[1][2]['messages']
-                    assert [m['role'] for m in messages] == ['system','user','assistant','tool','tool','tool','user']
-                    assert [m['tool_call_id'] for m in messages[3:6]] == [f'call-{i}' for i in range(3)]
+                    assert [m['role'] for m in messages] == ['system','user','assistant','tool','tool','tool','tool','user']
+                    assert [m['tool_call_id'] for m in messages[3:7]] == [f'call-{i}' for i in range(4)]
+                    assert 'invalid or unsupported PNG' in messages[6]['content']
                     assert 'some input' in messages[4]['content'] and 'caffè' in messages[4]['content']
                     assert [d['data'] for d in messages[2]['reasoning_details']] == ['opaque1', 'opaque2']
                     assert key not in str(messages) and 'hidden reasoning' not in str(messages)
