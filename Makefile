@@ -122,7 +122,7 @@ ds4_glm54.o ds4_glm54_server.o:
 
 ds4_glm54_load.o: ds4_glm54_load.m ds4_glm54_vision.m ds4_glm54.h ds4.h ds4_gpu.h ds4_image.h
 ds4_glm54_vocab.o: ds4_glm54_vocab.m ds4_glm54_vocab.h ds4_glm54.h
-ds4_glm54_metal.o: ds4_glm54_metal.m ds4_glm54.h ds4_metal.m ds4_metal_device.h ds4.h ds4_gpu.h $(METAL_SRCS)
+ds4_glm54_metal.o: ds4_glm54_metal.m $(GLM54_HEADERS) ds4_metal.m ds4_metal_device.h $(METAL_SRCS)
 ds4_glm54_load.o ds4_glm54_vocab.o ds4_glm54_metal.o:
 	$(CC) $(filter-out -ffast-math,$(OBJCFLAGS)) -c -o $@ $<
 
@@ -194,7 +194,7 @@ test-v41-indexer-score: tests/test_v41_indexer_score
 test-glm54: tests/test_glm54
 	./tests/test_glm54
 
-tests/test_glm54: tests/test_glm54.m tests/test_glm54_cache.inc ds4_glm54_load.o $(filter-out ds4_metal.o,$(CORE_OBJS)) ds4_glm54_metal.m ds4_metal.m ds4_glm54.h $(METAL_SRCS)
+tests/test_glm54: tests/test_glm54.m tests/test_glm54_cache.inc ds4_glm54_load.o $(filter-out ds4_metal.o,$(CORE_OBJS)) ds4_glm54_metal.m ds4_metal.m ds4_metal_device.h $(GLM54_HEADERS) $(METAL_SRCS)
 	$(CC) $(filter-out -ffast-math,$(OBJCFLAGS)) -I. -o $@ $< $(filter %.o,$^) $(METAL_LDLIBS)
 
 tests/test_metal_tp_spec.o: tests/test_metal_tp_spec.c ds4.h ds4_tp.h

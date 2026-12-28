@@ -134,7 +134,6 @@ static void check_long_cache(void) {
         const uint32_t pos = test ? LC_CAP - 1 : 1;
         const uint32_t first = test ? TOP_K : 2, recent = test == 1 ? 0 : test ? WINDOW : 2;
         const uint32_t slot = recent ? LC_CAP + pos % WINDOW : pos;
-        uint32_t args[] = {pos, LC_CAP, recent != 0};
         const uint8_t *ref[TOP_K + WINDOW];
         for (unsigned i = 0; i < first + recent; i++) {
             uint32_t r = i < first ? (test ? ids[i] : i) : LC_CAP + i - first;
@@ -147,7 +146,8 @@ static void check_long_cache(void) {
         }
         assert(ds4_gpu_begin_commands());
         RUN(STORE_Q8, 3, 256, slot, tensor(kv), tensor(angles), tensor(rows));
-        RUN(ATTENTION_Q8, 2, 32, args, tensor(query), tensor(low), tensor(angles), tensor(rows), tensor(picks), tensor(out));
+        attend(true, pos, LC_CAP, recent != 0, 2, tensor(query), tensor(low), tensor(angles),
+               tensor(rows), tensor(picks), tensor(out));
         assert(ds4_gpu_end_commands());
         lc_check_row(data + slot * LC_KV, rotated, 576);
         const float *got = ds4_gpu_tensor_contents(out);

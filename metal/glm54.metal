@@ -105,36 +105,6 @@ kernel void kernel_glm54_store(
     }
 }
 
-struct glm54_attention { uint pos, capacity, second; };
-
-kernel void kernel_glm54_attention(
-        constant glm54_attention &a, device const float *q, device const float4 *low,
-        device const float2 *cs, device const float *cache, device const uint *ids, device float4 *out,
-        uint h [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
-    const float2 qr = glm54_rotate(((device const float2 *)(q + h * 256 + 192))[lane], cs[lane]);
-    const uint first = min(a.pos + 1, 2048u), recent = a.second ? min(a.pos + 1, 128u) : 0;
-    float4 acc[4] = {};
-    float mx = -INFINITY, total = 0;
-    // Both visits to an overlapping position contribute to the same softmax.
-    for (uint i = 0; i < first + recent; i++) {
-        const uint slot = i < first ? (a.pos < 2048 ? i : ids[i])
-            : a.capacity + ((a.pos + 1 - recent + i - first) % 128);
-        device const float *row = cache + slot * 576;
-        float dotq = dot(qr, ((device const float2 *)(row + 512))[lane]);
-        float4 v[4];
-        for (uint j = 0; j < 4; j++) {
-            v[j] = ((device const float4 *)row)[lane + 32 * j];
-            dotq += dot(low[h * 128 + lane + 32 * j], v[j]);
-        }
-        const float z = simd_sum(dotq) * (1.0f / 16.0f), next = max(mx, z);
-        const float prev = exp(mx - next), weight = exp(z - next);
-        for (uint j = 0; j < 4; j++) acc[j] = acc[j] * prev + weight * v[j];
-        total = total * prev + weight;
-        mx = next;
-    }
-    for (uint j = 0; j < 4; j++) out[h * 128 + lane + 32 * j] = acc[j] / total;
-}
-
 kernel void kernel_glm54_index(
         constant uint2 &args, device const float4 *x, device const float2 *cs,
         device const ushort *gain, device const ushort *bias, device float *out,

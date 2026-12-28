@@ -55,25 +55,31 @@ kernel void kernel_glm54_scores_q8(
     }
 }
 
-kernel void kernel_glm54_attention_q8(
+struct glm54_attention { uint pos, capacity, second, parts; };
+
+template<bool Q8>
+kernel void kernel_glm54_attend(
         constant glm54_attention &a, device const float *q, device const float4 *low,
         device const float2 *cs, device const uchar *cache, device const uint *ids, device float4 *out,
-        uint h [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+        uint group [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+    const uint h = group / a.parts, part = group % a.parts;
     const float2 qr = glm54_rotate(((device const float2 *)(q + h * 256 + 192))[lane], cs[lane]);
     const uint first = min(a.pos + 1, 2048u), recent = a.second ? min(a.pos + 1, 128u) : 0;
     float4 acc[4] = {};
     float mx = -INFINITY, total = 0;
-    for (uint i = 0; i < first + recent; i++) {
+    const uint begin = (first + recent) * part / a.parts;
+    const uint end = (first + recent) * (part + 1) / a.parts;
+    for (uint i = begin; i < end; i++) {
         // Keep both visits when a selected position also appears in the second bank.
         const uint slot = i < first ? (a.pos < 2048 ? i : ids[i])
             : a.capacity + ((a.pos + 1 - recent + i - first) % 128);
-        device const uchar *row = cache + slot * 648;
-        const float2 rot = float2(((device const char2 *)(row + 512))[lane]) *
-            ((device const float *)(row + 576))[16 + lane / 16];
+        device const uchar *row = cache + slot * (Q8 ? 648 : 2304);
+        const float2 rot = Q8 ? float2(((device const char2 *)(row + 512))[lane]) *
+            ((device const float *)(row + 576))[16 + lane / 16] : ((device const float2 *)row)[256 + lane];
         float dotq = dot(qr, rot);
         float4 v[4];
         for (uint j = 0; j < 4; j++) {
-            v[j] = glm54_load_q8(row, 576, lane + 32 * j);
+            v[j] = Q8 ? glm54_load_q8(row, 576, lane + 32 * j) : ((device const float4 *)row)[lane + 32 * j];
             dotq += dot(low[h * 128 + lane + 32 * j], v[j]);
         }
         const float z = simd_sum(dotq) * (1.0f / 16.0f), next = max(mx, z);
@@ -82,5 +88,28 @@ kernel void kernel_glm54_attention_q8(
         total = total * prev + weight;
         mx = next;
     }
-    for (uint j = 0; j < 4; j++) out[h * 128 + lane + 32 * j] = acc[j] / total;
+    if (a.parts == 1) {
+        for (uint j = 0; j < 4; j++) out[h * 128 + lane + 32 * j] = acc[j] / total;
+    } else {
+        for (uint j = 0; j < 4; j++) out[group * 129 + lane + 32 * j] = acc[j];
+        if (!lane) out[group * 129 + 128] = float4(mx, total, 0, 0);
+    }
+}
+
+typedef decltype(kernel_glm54_attend<false>) glm54_attend_fn;
+template [[host_name("kernel_glm54_attention")]] kernel glm54_attend_fn kernel_glm54_attend<false>;
+template [[host_name("kernel_glm54_attention_q8")]] kernel glm54_attend_fn kernel_glm54_attend<true>;
+
+// Rescale each partial sum to the same maximum before normalizing the two banks together.
+kernel void kernel_glm54_merge(
+        constant uint &count, device const float4 *parts, device float4 *out,
+        uint h [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    parts += h * count * 129;
+    const float2 ms = parts[lane * 129 + 128].xy;
+    const float scale = exp(ms.x - simd_max(ms.x));
+    const float total = simd_sum(scale * ms.y);
+    float4 acc = 0;
+    for (ushort i = 0; i < count; i++) acc += parts[i * 129 + tid] * simd_broadcast(scale, i);
+    out[h * 128 + tid] = acc / total;
 }

@@ -182,11 +182,14 @@ The CLI accepts `--prompt-file PATH` instead of `-p`. It processes up to eight
 prompt tokens per batch. Set `--prefill-chunk 1` for a single-token comparison.
 Both commands accept `--mtp` to verify one draft token during greedy decoding.
 
-Use `glm-5.4` for reasoning or `glm-5.4-chat` for a direct answer with
-`/v1/chat/completions`. The server keeps one live
-session. It accepts streaming requests and inline image data URLs. It does not
-support disk checkpoints or parallel decoding. Use `temperature: 0` for greedy
-decoding. The image encoder needs the vision weights in shards 141 and 142.
+For `/v1/chat/completions`, use `glm-5.4` for reasoning or `glm-5.4-chat`
+for a direct answer. Set `temperature: 0` for greedy decoding. The server
+keeps one live session and accepts streaming requests and inline image data
+URLs. It does not support disk checkpoints or parallel decoding.
+
+The image encoder needs the vision weights in shards 141 and 142. For image
+questions, try `--nothink` or `glm-5.4-chat` first. In a solid-color test,
+maximum reasoning misidentified a red image as black.
 
 `--ctx` includes the prompt and generated tokens. Above 262,144 tokens, the
 cache uses signed 8-bit values instead of FP32. This changes scores and can

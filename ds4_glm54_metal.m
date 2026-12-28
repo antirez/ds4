@@ -1,6 +1,7 @@
 #define DS4_GLM54
 #include "ds4_metal.m"
 #include "ds4_glm54.h"
+#include "ds4_glm54_vocab.h"
 
 enum { HIDDEN = 6144, HEADS = 64, TOP_K = 2048, WINDOW = 128, LOOP_START = 26, LOOP_END = 54,
        DRAFT = GLM54_LAYERS, BATCH = GLM54_BATCH };
@@ -19,14 +20,15 @@ static bool compact, use_mtp;
 
 enum {
     EMBED, RMS, BF16_MV, PROJECT, PAIR, PANEL, STORE, INDEX, ATTENTION, ROUTE, EXPERT_UP, EXPERT_DOWN,
-    BLEND, STORE_Q8, ATTENTION_Q8, INDEX_STORE_Q8, SCORES_Q8, KERNELS
+    BLEND, STORE_Q8, ATTENTION_Q8, INDEX_STORE_Q8, SCORES_Q8, MERGE, KERNELS
 };
 static const char *const names[KERNELS] = {
     "kernel_glm53_embedding_bf16", "kernel_glm53_vision_rms_bf16", "kernel_glm53_mul_mv_bf16_f32",
     "kernel_glm54_project", "kernel_glm54_project_pair", "kernel_glm54_project_batch",
     "kernel_glm54_store", "kernel_glm54_index", "kernel_glm54_attention",
     "kernel_glm_router_select_one", "kernel_glm54_expert_up", "kernel_glm54_expert_down", "kernel_glm54_blend",
-    "kernel_glm54_store_q8", "kernel_glm54_attention_q8", "kernel_glm54_index_store_q8", "kernel_glm54_scores_q8"
+    "kernel_glm54_store_q8", "kernel_glm54_attention_q8", "kernel_glm54_index_store_q8", "kernel_glm54_scores_q8",
+    "kernel_glm54_merge"
 };
 static id<MTLComputePipelineState> pipelines[KERNELS];
 
@@ -111,6 +113,18 @@ static bool index_keys(uint32_t il, uint32_t start, uint32_t angle, uint32_t n, 
     return true;
 }
 
+enum { PARTS = 32, PARTIAL_FLOATS = HEADS * PARTS * (512 + 4) };
+
+static void attend(bool q8, uint32_t p, uint32_t cap, bool second, uint32_t heads,
+                   qwen4_bind q, qwen4_bind low, qwen4_bind cs, qwen4_bind kv, qwen4_bind ids, qwen4_bind out) {
+    const uint32_t parts = p < WINDOW ? 1 : PARTS;
+    uint32_t args[] = {p, cap, second, parts};
+    // Selection has finished for this layer. Reuse its score buffer for partial sums.
+    RUN(q8 ? ATTENTION_Q8 : ATTENTION, heads * parts, 32, args, q, low, cs, kv, ids,
+        parts == 1 ? out : tmp(SCORES));
+    if (parts > 1) RUN(MERGE, heads, 128, parts, tmp(SCORES), out);
+}
+
 static bool layer(uint32_t il, bool second, uint32_t start, uint32_t angle, uint32_t n, bool kv_only) {
     const glm54_layer *l = &model.layer[il];
     norm(tmp(NORM), tmp(X), l->input_norm, HIDDEN, n);
@@ -129,10 +143,9 @@ static bool layer(uint32_t il, bool second, uint32_t start, uint32_t angle, uint
         uint32_t p = start + t, slot = second ? capacity + p % WINDOW : p;
         RUN(compact ? STORE_Q8 : STORE, 3, 256, slot, kv, cs, tensor(cache[il]));
         if (kv_only) continue;
-        uint32_t args[] = {p, capacity, second};
         ds4_gpu_tensor *picks = p < TOP_K ? scratch[IDS] : selected[l->owner][t];
-        RUN(compact ? ATTENTION_Q8 : ATTENTION, HEADS, 32, args, row(Q, t, HEADS*256), row(LOW, t, HEADS*512),
-            cs, tensor(cache[il]), tensor(picks), row(ATTN, t, HEADS*512));
+        attend(compact, p, capacity, second, HEADS, row(Q, t, HEADS*256), row(LOW, t, HEADS*512),
+               cs, tensor(cache[il]), tensor(picks), row(ATTN, t, HEADS*512));
     }
     if (kv_only) return true;
     project(HEAD, l->kvb, ATTN, 256, 512, 1, n);
@@ -204,10 +217,13 @@ static void embed(uint32_t offset, uint32_t n, int dst) {
     RUN(EMBED, HIDDEN / 256, 256, args, weight(model.embedding), row(TOKENS, offset, 1), row(dst, offset, HIDDEN));
 }
 
-static int best_token(const float *v) {
+int glm54_greedy(const float *v) {
     int best = 0;
-    for (int i = 0; i < GLM54_VOCAB; i++) {
-        if (!isfinite(v[i])) return -1;
+    for (int i = 0; i < GLM54_TEXT_TOKENS; i++) {
+        if (!isfinite(v[i])) {
+            fprintf(stderr, "ds4-glm54: nonfinite logit for token %d\n", i);
+            return -1;
+        }
         if (v[i] > v[best]) best = i;
     }
     return best;
@@ -251,7 +267,7 @@ static const float *evaluate(const int *ids, uint32_t n, const ds4_vision_span *
     if (!ds4_gpu_end_commands() || !ok) return NULL;
     float *logits = ds4_gpu_tensor_contents(scratch[LOGITS]);
     if (accepted) {
-        int first = best_token(logits);
+        int first = glm54_greedy(logits);
         if (first < 0) return NULL;
         // A rejected tail is outside the live prefix. Its successor overwrites the same ring slot.
         if (first != ids[1]) n = 1;
@@ -270,8 +286,13 @@ static const float *evaluate(const int *ids, uint32_t n, const ds4_vision_span *
 
 void glm54_reset(void) { position = rope_pos = 0; }
 
-const float *glm54_prefill(const int *ids, uint32_t n, const ds4_vision_span *images, uint32_t n_images) {
-    @autoreleasepool { return evaluate(ids, n, images, n_images, 1, NULL); }
+bool glm54_prefill(const int *ids, uint32_t n, const ds4_vision_span *images, uint32_t n_images,
+                   const float **logits) {
+    @autoreleasepool {
+        const float *result = evaluate(ids, n, images, n_images, logits != NULL, NULL);
+        if (logits) *logits = result;
+        return result != NULL;
+    }
 }
 
 const float *glm54_step(uint32_t token, bool logits) {
@@ -291,9 +312,9 @@ int glm54_verify(int first, int *second, const float **logits) {
         embed(0, 1, EMBEDDINGS);
         bool ok = predict(0, false);
         if (!ds4_gpu_end_commands() || !ok) return -1;
-        int id = best_token(ds4_gpu_tensor_contents(scratch[LOGITS]));
+        int id = glm54_greedy(ds4_gpu_tensor_contents(scratch[LOGITS]));
         if (id < 0) return -1;
-        if (id == 154820 || id == 154827 || id == 154829 || id >= 154856) {
+        if (id == 154820 || id == 154827 || id == 154829) {
             *logits = glm54_step(first, true);
             return *logits ? 1 : -1;
         }
@@ -332,11 +353,12 @@ static bool allocate_state(void) {
         [X]=HIDDEN, [START]=HIDDEN, [NORM]=HIDDEN, [QA]=2048, [Q]=HEADS*256, [LOW]=HEADS*512,
         [KV]=576, [ATTN]=HEADS*512, [HEAD]=HEADS*256, [DELTA]=HIDDEN, [GATE]=12288, [UP]=12288,
         [MID]=8*2048, [ROUTER]=256, [IDS]=8, [WEIGHTS]=8, [PROBS]=256, [ROPE]=64,
-        [IDX_K]=128, [IDX_Q]=4096, [IDX_W]=32, [SCORES]=capacity, [LOGITS]=GLM54_VOCAB,
+        [IDX_K]=128, [IDX_Q]=4096, [IDX_W]=32, [SCORES]=MAX(capacity, PARTIAL_FLOATS), [LOGITS]=GLM54_VOCAB,
         [TOKENS]=1, [EMBEDDINGS]=HIDDEN, [FINAL]=HIDDEN, [PREV]=HIDDEN, [EH]=2*HIDDEN, [ZERO]=HIDDEN,
     };
     for (int i = 0; i < SCRATCH_COUNT; i++) {
         if (!use_mtp && (i == EMBEDDINGS || i == PREV || i == EH || i == ZERO)) continue;
+        if (i == SCORES && capacity <= WINDOW) continue;
         uint32_t n = i == ROPE ? BATCH+1 : i == LOGITS ? 2 : i == SCORES || i >= PREV ? 1 : BATCH;
         scratch[i] = ds4_gpu_tensor_alloc((uint64_t)sizes[i] * n * sizeof(float));
         if (!scratch[i]) return false;

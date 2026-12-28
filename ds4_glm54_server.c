@@ -101,8 +101,8 @@ static int glm54_server_prefill(ds4_session *s, const ds4_tokens *prompt,
         }
         const int remaining = prompt->len - pos;
         const int count = remaining < GLM54_BATCH ? remaining : GLM54_BATCH;
-        logits = glm54_prefill(prompt->v + pos, count, s->sync_images, (uint32_t)s->sync_image_count);
-        if (!logits) {
+        if (!glm54_prefill(prompt->v + pos, count, s->sync_images, (uint32_t)s->sync_image_count,
+                           count == remaining ? &logits : NULL)) {
             ds4_session_invalidate(s);
             snprintf(err, errlen, "GLM prefill failed at token %d", pos);
             return 1;

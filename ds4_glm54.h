@@ -32,7 +32,9 @@ NSArray<id<MTLBuffer>> *glm54_load(id<MTLDevice> device, const char *root, glm54
 bool glm54_open(const char *root, uint32_t capacity, bool mtp);
 void glm54_reset(void);
 const float *glm54_step(uint32_t token, bool logits);
-const float *glm54_prefill(const int *ids, uint32_t count, const ds4_vision_span *images, uint32_t n_images);
+int glm54_greedy(const float *logits);
+bool glm54_prefill(const int *ids, uint32_t count, const ds4_vision_span *images, uint32_t n_images,
+                   const float **logits);
 int glm54_verify(int first, int *second, const float **logits);
 bool glm54_encode_image(const char *root, const void *bytes, size_t size, ds4_vision_embedding *out,
                         char *err, size_t errlen);

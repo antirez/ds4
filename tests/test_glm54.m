@@ -29,8 +29,7 @@ static void check_attention(void) {
         }
         assert(ds4_gpu_begin_commands());
         RUN(STORE, 3, 256, slot, tmp(KV), tmp(ROPE), tensor(rows));
-        uint32_t args[] = {i, cap, 1};
-        RUN(ATTENTION, 1, 32, args, tmp(Q), tmp(LOW), tmp(ROPE), tensor(rows), tmp(IDS), tmp(ATTN));
+        attend(false, i, cap, true, 1, tmp(Q), tmp(LOW), tmp(ROPE), tensor(rows), tmp(IDS), tmp(ATTN));
         assert(ds4_gpu_end_commands());
         double sum = i < TOP_K ? 4096 + i : TOP_K;
         double denom = i < TOP_K ? i + 1 : TOP_K;
@@ -73,6 +72,13 @@ int main(void) {
             assert(scratch[used[i]]);
             memset(ds4_gpu_tensor_contents(scratch[used[i]]), 0, TOP_K * sizeof(float));
         }
+        float *logits = calloc(GLM54_VOCAB, sizeof(float));
+        assert(logits);
+        logits[GLM54_VOCAB-1] = 10;
+        logits[GLM54_TEXT_TOKENS-1] = 1;
+        assert(glm54_greedy(logits) == GLM54_TEXT_TOKENS-1);
+        free(logits);
+        scratch[SCORES] = lc_tensor(PARTIAL_FLOATS * sizeof(float));
         check_attention();
         check_indexer();
         check_long_cache();

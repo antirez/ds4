@@ -42,7 +42,10 @@ bool glm54_init_vocab(ds4_vocab *v, const char *root, char **storage) {
     v->think_end_id = vocab_lookup_optional(v, "</think>");
     if (v->bos_id != 154822 || v->sop_id != 154824 || v->system_id != 154826 ||
         v->user_id != 154827 || v->assistant_id != 154828 || v->observation_id != 154829 ||
-        v->eos_id != 154820 || v->think_start_id != 154841 || v->think_end_id != 154842) {
+        v->eos_id != 154820 || v->think_start_id != 154841 || v->think_end_id != 154842 ||
+        vocab_lookup_optional(v, "<|begin_of_image|>") != 154830 ||
+        vocab_lookup_optional(v, "<|end_of_image|>") != 154831 ||
+        vocab_lookup_optional(v, "<|image|>") != 154854) {
         fprintf(stderr, "ds4-glm54: tokenizer.json has incompatible control token IDs\n");
         return false;
     }
@@ -50,18 +53,6 @@ bool glm54_init_vocab(ds4_vocab *v, const char *root, char **storage) {
 }
 
 #ifndef DS4_GLM54_SERVER
-static int greedy(const float *logits) {
-    int best = 0;
-    for (int i = 0; i < GLM54_VOCAB; i++) {
-        if (!isfinite(logits[i])) {
-            fprintf(stderr, "ds4-glm54: nonfinite logit for token %d\n", i);
-            return -1;
-        }
-        if (logits[i] > logits[best]) best = i;
-    }
-    return best;
-}
-
 static bool save_logits(const char *path, const float *logits) {
     int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
     if (fd < 0) {
@@ -103,14 +94,13 @@ static bool generate(ds4_engine *text, const token_vec *prompt, int limit, const
     const float *logits = NULL;
     for (int i = 0; i < prompt->len; i += chunk) {
         int rows = prompt->len - i < chunk ? prompt->len - i : chunk;
-        logits = glm54_prefill(prompt->v + i, rows, image, image ? 1 : 0);
-        if (!logits) {
+        if (!glm54_prefill(prompt->v + i, rows, image, image ? 1 : 0, i + rows == prompt->len ? &logits : NULL)) {
             fprintf(stderr, "ds4-glm54: prefill failed at position %d\n", i);
             return false;
         }
     }
     const double prefill = now_sec() - start;
-    int token = greedy(logits);
+    int token = glm54_greedy(logits);
     if (token < 0 || (path && !save_logits(path, logits))) return false;
 
     const double decode_start = now_sec();
@@ -137,7 +127,7 @@ static bool generate(ds4_engine *text, const token_vec *prompt, int limit, const
             }
             steps++;
         }
-        token = greedy(logits);
+        token = glm54_greedy(logits);
         if (token < 0) return false;
     }
     double decode = now_sec() - decode_start;
@@ -180,7 +170,7 @@ static bool insert_image(const char *root, const char *file, token_vec *prompt, 
 
 static int usage(FILE *out) {
     fputs("usage: ds4-glm54 -m DIR (-p TEXT | --prompt-file PATH) [-n N] [--raw | --image FILE] [--mtp]\n"
-          "                 [--ctx N] [--prefill-chunk N] [--logits FILE] [--tokenize]\n"
+          "                 [--ctx N] [--prefill-chunk N] [--logits FILE] [--tokenize] [--nothink]\n"
           "  --ctx N       Set the context capacity (maximum 1048576).\n"
           "  --prefill-chunk N  Process 1 to 8 prompt tokens together (default 8).\n"
           "  --image FILE  Insert an image before the user text.\n"
