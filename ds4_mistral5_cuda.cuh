@@ -1575,6 +1575,19 @@ extern "C" int ds4_gpu_m5_dsa_select_tensor(
                 (float *)scores->ptr, (const float *)qi->ptr, (const float *)wi->ptr,
                 (const float *)idx_k->ptr, n_tokens, pos0, top_k, stride);
         }
+#ifdef __HIP_PLATFORM_AMD__
+    } else if (!m5_gpu::g_m5_d_pos0 && n_tokens < 8 && idx_head_dim == 128 && (idx_heads == 4 || idx_heads == 8)) {
+        /* The generic kernel gives each lane its own key and walks the
+         * keys once per head. On a long context they fall out of the
+         * cache in between. Read each key once, as in prefill. */
+        const uint32_t tiles = (max_seq + 31u) / 32u;
+#define M5_DSA_SCORES(NH) m5_gpu::dsa_scores_prefill<NH, 1><<<tiles, 256, 0, cuda_decode_stream()>>>( \
+            (float *)scores->ptr, (const float *)qi->ptr, (const float *)wi->ptr, \
+            (const float *)idx_k->ptr, n_tokens, pos0, top_k, stride)
+        if (idx_heads == 4) M5_DSA_SCORES(4);
+        else M5_DSA_SCORES(8);
+#undef M5_DSA_SCORES
+#endif
     } else {
         const uint32_t span = m5_gpu::g_m5_d_pos0 ? stride : max_seq;
         const uint32_t bx = ((span + 255u) / 256u) < 64u ? ((span + 255u) / 256u) : 64u;

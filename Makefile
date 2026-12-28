@@ -1581,6 +1581,7 @@ tests/test_session_state_gpu.o: ds4_tool_text.h
 
 clean:
 	rm -f tests/test_mmvq_cuda tests/test_mmvq_rocm
+	rm -f tests/test_mistral5_dsa_rocm
 	rm -f tests/test_qwen4_ngrams
 	rm -f tests/test_qwen4_memory tests/test_qwen4_mtp_policy tests/test_qwen4_ssd_experts
 	rm -f tests/test_qwen4_ngram_state
@@ -1680,6 +1681,17 @@ tests/test_qwen4_rocm: tests/test_qwen4_rocm.o ds4_rocm.o ds4_rocm_compat.o ds4_
 .PHONY: test-qwen4-rocm
 test-qwen4-rocm: tests/test_qwen4_rocm
 	./tests/test_qwen4_rocm
+
+# Mistral 5 index scores and top-k against a CPU reference, without a model.
+tests/test_mistral5_dsa_rocm.o: tests/test_mistral5_dsa.c ds4_gpu.h
+	$(CC) $(QUALITY_CFLAGS) $(ROCM_HOST_CFLAGS) -D_GNU_SOURCE -DDS4_ROCM_BUILD -I. -c -o $@ $<
+
+tests/test_mistral5_dsa_rocm: tests/test_mistral5_dsa_rocm.o ds4_rocm.o ds4_rocm_compat.o ds4_rocm_unavailable.o tests/qwen4_image_rocm.o $(ROCM_MMQ_OBJS)
+	$(HIPCC) $(ROCM_CFLAGS) -o $@ $^ $(ROCM_LDLIBS)
+
+.PHONY: test-mistral5-dsa-rocm
+test-mistral5-dsa-rocm: tests/test_mistral5_dsa_rocm
+	./tests/test_mistral5_dsa_rocm
 
 # Full-output oracle with production dimensions, expert count and GGUF strides.
 tests/test_qwen4_rocm_production.o: tests/test_qwen4_production.c tests/test_qwen4_kernels.c ds4_gpu.h ds4.h
