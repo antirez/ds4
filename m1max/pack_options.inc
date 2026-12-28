@@ -38,7 +38,7 @@ static const struct {const char *name, *value;} pack_options[] = {
     {"LLMS_DS4_EXPERT_CACHE_SLOT_BYTES", "8912896"},
     {"LLMS_DS4_FIXSET_LEARN", "0"},
     {"LLMS_DS4_KR8", "1"},
-    {"LLMS_DS4_NAME_PRICE", "@/name_price.f32"},
+    {"LLMS_DS4_NAME_PRICE", "@/name_price4.f32"},
     {"LLMS_DS4_NPL45", "0"},
     {"LLMS_DS4_PLAG", "0"},
     {"LLMS_DS4_PREFILL_CAP", "256"},

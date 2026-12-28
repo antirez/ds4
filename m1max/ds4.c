@@ -202,12 +202,15 @@ static void memory_ask(const vm_snapshot *v) {
     ds4_memory_wanted = ds4_live() ? 6 : 1; rest = 8;
 }
 
+uint32_t ds4_gpu_llms_slots_empty(void);
 static void memory_follow(const vm_snapshot *v) {
+
+    static uint32_t empty_was = UINT32_MAX; static unsigned still; static int fill = -1; if (fill < 0) { const char *e = getenv("LLMS_DS4_FILL"); fill = !(e && *e == '0'); } const uint32_t empty = ds4_gpu_llms_slots_empty(); still = empty + 8 < empty_was ? 0 : still + 1; empty_was = empty;
     static double comp[40], swap; static unsigned n, calm, need = 120, since = 1u << 30, rest;
     int level = 0; size_t z = sizeof level; if (sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &z, NULL, 0)) level = 0;
     double low = v->comp; for (unsigned i = 0; i < 40 && i < n; i++) low = fmin(low, comp[i]);
     comp[n++ % 40] = v->comp; since++; if (rest) rest--;
-    const int more = v->comp - low > BYTES_PER_GIB, swapped = v->swap > swap + 64.0 * 1048576.0; if (v->swap != swap) swap = v->swap;
+    const int more = v->comp - low > BYTES_PER_GIB && (!fill || still > 60), swapped = v->swap > swap + 64.0 * 1048576.0; if (v->swap != swap) swap = v->swap;
     if (n < 80) return;
     if (level >= 2 || more) {
         calm = 0; if (rest || ds4_memory_wanted) return;
@@ -11722,9 +11725,13 @@ static bool ds41_attention_low(ds41_gpu_graph *g, const ds4_model *m,
             4096, rag_r, groups, g->heads) && ds41_bf16(g->low, groups * rag_r);
 }
 
+static bool loopsteer_apply(uint32_t,int,ds4_gpu_tensor *,uint32_t);
+static inline bool e5b_attention(ds4_gpu_tensor *x,uint32_t layer,uint32_t n) {
+    return !ds4_e5b_strength() || layer<14 || loopsteer_apply(layer,0,x,n);
+}
 static bool bf16_fold_on(const ds41_gpu_graph *g) {
     static int on = -1; if (on < 0) { const char *e = getenv("LLMS_DS4_BF16_FOLD"); on = e && *e && *e != '0'; if (on) ((void)0); }
-    return on && g->tp_world != 2 && !ds4_gpu_llms_alt_off("bff");
+    return on && !ds4_e5b_strength() && g->tp_world != 2 && !ds4_gpu_llms_alt_off("bff");
 }
 
 static bool ds41_attention_output(ds41_gpu_graph *g, const ds4_model *m,
@@ -12307,6 +12314,7 @@ attended_done:
     const bool bf16_fold_now = bf16_fold_on(g);
     const bool attention_output_ok = ds41_attention_output(g, m, l) &&
            ds41_sum_partial(g, g->block, il, DS4_TP_GATE_ATTN) &&
+           e5b_attention(g->block, il, 1) &&
            (bf16_fold_now || ds41_bf16(g->block, DS4_N_EMBD));
     print_layer_stage(g, "out", il);
     return attention_output_ok;
@@ -14931,6 +14939,7 @@ static bool ds41_graph_prefill_sweep_tlimpl(ds41_gpu_graph *g, const ds4_model *
                     ok = ds4_gpu_dsv41_attention_output_batch(g->batch.block, g->batch.low,
                         m->map, m->size, l->attn_output_a->abs_offset, l->attn_output_b->abs_offset,
                         g->batch.heads, count) &&
+                        e5b_attention(g->batch.block,il,count) &&
                         ds4_gpu_dsv41_quantize(g->batch.block, DS4_N_EMBD, count, DS4_V41_BF16);
                 } else if (ok) {
                     for (uint32_t t = 0; ok && t < count; t++) {
@@ -14939,7 +14948,9 @@ static bool ds41_graph_prefill_sweep_tlimpl(ds41_gpu_graph *g, const ds4_model *
                         ok = ds41_attention_low(&row, m, l);
                     }
                     if (ok) ok = ds41_matmul_batch(g->batch.block, m, l->attn_output_b,
-                                                   g->batch.low, count, true);
+                                                   g->batch.low, count, !ds4_e5b_strength());
+                    if (ok && ds4_e5b_strength()) ok=e5b_attention(g->batch.block,il,count)
+                        && ds4_gpu_dsv41_quantize(g->batch.block,DS4_N_EMBD,count,DS4_V41_BF16);
                 }
                 DS41_STAGE("attention output");
                 if (ok && batch_hc) ok = ds41_after_attention_at(&active, m, l, count, il);
@@ -15495,7 +15506,7 @@ static bool pipeline_stage1(ds41_gpu_graph *g, ds41_gpu_graph *gk, ds41_prefill_
     if (ok && bao && price_dup_on(8)) ok = ds4_gpu_dsv41_attention_output_batch(gk->batch.block, gk->batch.low, model->map, model->size,
         l->attn_output_a->abs_offset, l->attn_output_b->abs_offset, gk->batch.heads, h);
     if (ok && bao && covcap_state != 0) ok = covcap_layer(&gk->batch, il, h);
-    ok = ok && (price_skip_on(16) || (ds4_gpu_dsv41_quantize(ak->block, DS4_N_EMBD, h, DS4_V41_BF16) && ds41_after_attention_at(ak, model, l, h, il)));
+    ok = ok && (price_skip_on(16) || (e5b_attention(ak->block,il,h) && ds4_gpu_dsv41_quantize(ak->block, DS4_N_EMBD, h, DS4_V41_BF16) && ds41_after_attention_at(ak, model, l, h, il)));
     ds41_prefill_row *b = &gk->batch;
     ok = ok && (price_skip_on(32) || (ds41_matmul_batch(b->route_logits, model, l->ffn_gate_inp, b->norm, h, false) && (ds4_gpu_llms_set_route_layer((int)il), g_llms_route_il = (int)il, ds41_route_batch(gk, model, l, h)))) &&
         (price_skip_on(64) || (router_first_mode() && async_mode() == 1) || (shared_skip_layer = il, shared_expert_batch(b, model, l, h)));
@@ -17447,6 +17458,69 @@ static int lsteer_state = -1;
  static ds4_gpu_tensor *lsteer_dirs;
  static float lsteer_scale[2];
  static unsigned long long lsteer_rows[2];
+
+#include <CommonCrypto/CommonDigest.h>
+static char e5b_tag[32], e5b_model[PATH_MAX];
+static float e5b_strength;
+static const unsigned char e5b_sha[] = { 0x4e,0x15,0xb9,0xd5,0xee,0x7b,0xff,0x01,0x0e,0x12,0x32,0x13,0xdc,0xe6,0xbf,0xe4,0x5b,0x3e,0x6d,0x7e,0x4d,0x82,0x27,0x5d,0x63,0xa4,0x3c,0x8f,0x7d,0xa7,0x1c,0x7d };
+const char *ds4_e5b_cache_tag(void) { return e5b_tag; }
+float ds4_e5b_strength(void) { return e5b_strength; }
+unsigned long long ds4_e5b_rows(void) { return *e5b_tag ? lsteer_rows[0] : 0; }
+
+static ds4_gpu_tensor *e5b_load(void) {
+    char file[PATH_MAX];
+    const char *names[] = {"/steer/defused.f32", "/e5b.f32"};
+    FILE *fp = NULL;
+    for (int i = 0; i < 2 && !fp; i++)
+        if (*e5b_model && snprintf(file,sizeof file,"%s%s",e5b_model,names[i]) < (int)sizeof file)
+            fp = fopen(file,"rb");
+    if (!fp) return NULL;
+    const size_t bytes = 40u*5120u*sizeof(float);
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    float *buf = malloc(bytes);
+    int ok = buf && fread(buf,1,bytes,fp)==bytes && getc(fp)==EOF && !ferror(fp)
+        && CC_SHA256(buf,(CC_LONG)bytes,digest) && !memcmp(digest,e5b_sha,sizeof digest);
+    fclose(fp);
+    ds4_gpu_tensor *gpu = ok ? ds4_gpu_tensor_alloc(bytes) : NULL;
+    if (gpu && !ds4_gpu_tensor_write(gpu,0,buf,bytes)) {
+        ds4_gpu_tensor_free(gpu); gpu=NULL;
+    }
+    free(buf);
+    return gpu;
+}
+
+const char *ds4_e5b_set(const char *arg) {
+    if (!arg || !*arg) return "Expected off, on or a number.";
+    char *end=NULL;
+    errno=0;
+    float s;
+    if (!strcmp(arg,"on")) s=.9986409f;
+    else if (!strcmp(arg,"off")) s=0.f;
+    else s=strtof(arg,&end);
+    uint32_t bits;
+    memcpy(&bits,&s,sizeof bits);
+    if ((end && (end==arg || *end)) ||
+        errno || (bits&0x7f800000u)==0x7f800000u)
+        return "Expected off, on or a finite number.";
+    if (s==e5b_strength) return NULL;
+    if (getenv("LLMS_DS4_LOOPSTEER") || getenv("LLMS_DS4_LOOPSTEER_ADD"))
+        return "Another steering method is active.";
+    if (s!=0.f) {
+        if (!lsteer_dirs && !(lsteer_dirs=e5b_load()))
+            return "Could not load the 1214 vector. Check steer/defused.f32 or e5b.f32 in the model directory.";
+        snprintf(e5b_tag,sizeof e5b_tag,"-e5b-v2-%08x",bits);
+    } else {
+        if (lsteer_dirs) ds4_gpu_tensor_free(lsteer_dirs);
+        lsteer_dirs = NULL;
+        e5b_tag[0]=0;
+    }
+    lsteer_scale[0]=e5b_strength=s;
+    lsteer_scale[1]=0.f;
+    lsteer_rows[0]=lsteer_rows[1]=0;
+    lsteer_state=s!=0.f;
+    return NULL;
+}
+
 static bool loopsteer_apply(uint32_t il, int which, ds4_gpu_tensor *t, uint32_t rows) {
     if (lsteer_state < 0) { lsteer_state = 0; const char *e = getenv("LLMS_DS4_LOOPSTEER");
         if (e && *e) { static char path[1024]; float a = 0.0f, f = 0.0f; const char *c1 = strchr(e, ':');
@@ -17460,8 +17534,12 @@ static bool loopsteer_apply(uint32_t il, int which, ds4_gpu_tensor *t, uint32_t 
             if (lsteer_state != 1) ((void)0); } }
     if (lsteer_state != 1 || il >= 40u) return true;
     const float sc = lsteer_scale[which ? 1 : 0]; if (sc == 0.0f) return true;
+    if (*e5b_tag && il < 14u) return true;
+    if (!ds4_gpu_directional_steering_project_tensor(t,lsteer_dirs,il,5120u,rows,sc)) return false;
+    if (*e5b_tag && !lsteer_rows[0] && getenv("DS4_E5B"))
+        dprintf(2,"DS4_E5B attention %.9g, first projection at layer %u (%u rows)\n",(double)sc,il,rows);
     lsteer_rows[which ? 1 : 0] += rows;
-    return ds4_gpu_directional_steering_project_tensor(t, lsteer_dirs, il, 5120u, rows, sc) != 0;
+    return true;
 }
 enum { DCAP_ROWS = 64u, DCAP_REC = 4u * 5120u + 24u + 5120u + 24u + 5120u };
 static const uint32_t dcap_field_off[5] = { 0u, 20480u, 20504u, 25624u, 25648u }, dcap_field_n[5] = { 20480u, 24u, 5120u, 24u, 5120u };
@@ -20645,7 +20723,6 @@ static uint64_t glm_graph_streaming_active_model_bytes(
 
 static uint64_t ds4_engine_streaming_transient_guard_bytes(
         const ds4_engine *e) { CUT(43880); }
-
 
 static bool cpu_directional_steering_enabled(
         const float *dirs,
@@ -25560,7 +25637,20 @@ static bool ds41_memory_admit(ds4_engine *e, uint64_t graph_bytes, bool fit_cach
 }
 
 int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
-    return ds4_engine_open_internal(out, opt, NULL);
+    int rc=ds4_engine_open_internal(out,opt,NULL);
+    if (rc) return rc;
+    char *leaf;
+    e5b_model[0]=0;
+    if (opt->model_path && realpath(opt->model_path,e5b_model) && (leaf=strrchr(e5b_model,'/')))
+        *leaf=0;
+    else e5b_model[0]=0;
+    const char *setting=getenv("DS4_E5B");
+    const char *error=setting?ds4_e5b_set(setting):NULL;
+    if (error) {
+        dprintf(2,"DS4_E5B: %s\n",error);
+        ds4_engine_close(*out); *out=NULL; return 1;
+    }
+    return 0;
 }
 
 void ds4_gpu_llms_startup_mark(const char *label);
@@ -26555,6 +26645,11 @@ static void ds41_release_worker(void) {
 
 void ds4_engine_close(ds4_engine *e) {
     if (!e) return;
+    if (*e5b_tag) {
+        ds4_gpu_synchronize();
+        ds4_gpu_tensor_free(lsteer_dirs); lsteer_dirs=NULL;
+        lsteer_state=-1; e5b_strength=lsteer_scale[0]=0.f; e5b_tag[0]=0;
+    }
     ds4_engine_tp_unbind(e);
     ds4_expert_profile_close();
     (void)ds4_gpu_synchronize();
@@ -31534,6 +31629,16 @@ int ds4_session_eval_speculative(ds4_session *s, int first_token,
     if (accepted_cap > max_tokens) accepted_cap = max_tokens;
     return ds41_session_speculate(s, first_token, accepted_cap, eos_token, false,
             DS4_THINK_HIGH, temperature, top_k, top_p, min_p, rng, accepted, err, errlen);
+}
+
+void ds4_session_reproject(ds4_session *s) {
+    if (!s) return;
+    if (s->ds41_graph_ready) ds41_marks_end(&s->ds41_graph);
+    ds4_session_snapshot_free(&s->answer);
+    s->prompt_snapshot=false;
+    inside.at=inside.got=0; served_pair=0;
+    llms_copy_release_session(s);
+    ds4_session_invalidate(s);
 }
 
 void ds4_session_invalidate(ds4_session *s) {

@@ -10,7 +10,7 @@ CORE := ds4_branch.o ds4.o ds4_image.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_
 .PHONY: all clean
 all: ds4-agent ds4-server ds4 hands
 
-ds4-agent: ds4_agent.o ds4_kvstore.o $(CORE)
+ds4-agent: ds4_agent.o ds4_kvstore.o $(CORE) | hands
 ds4-server: ds4_server.o ds4_kvstore.o $(CORE)
 ds4: ds4_cli.o $(CORE)
 ds4-agent ds4-server ds4:

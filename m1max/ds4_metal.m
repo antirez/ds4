@@ -1898,7 +1898,7 @@ static void report_doorbell_hist(void) {
     const uint32_t *r = (const uint32_t *)[doorbell_hist_rec contents]; static uint32_t v[64][4096]; static uint32_t doorbell_hist_counts[64]; uint64_t lg[33] = {0}, tot = 0, big3 = 0, big4 = 0, n = 0;
     for (uint32_t k = 0; k < 65536u; k++) { if (!r[k]) continue; const uint32_t p = r[k] - 1u, l = doorbell_hist_layer[k] < 64u ? doorbell_hist_layer[k] : 63u; n++; tot += p; if (p > 1000u) big3 += p; if (p > 10000u) big4 += p;
         int b = 0; while (b < 32 && (1u << b) <= p) b++; lg[b]++; if (doorbell_hist_counts[l] < 4096u) v[l][doorbell_hist_counts[l]++] = p; }
-    ((void)0); for (int b = 0; b <= 32; b++) if (lg[b]) ((void)0); 
+    ((void)0); for (int b = 0; b <= 32; b++) if (lg[b]) ((void)0);
     for (uint32_t l = 0; l < 64u; l++) { if (!doorbell_hist_counts[l]) continue; uint32_t *a = v[l]; const uint32_t c = doorbell_hist_counts[l];
         qsort(a, c, sizeof *a, doorbell_hist_cmp);
         uint64_t sm = 0; for (uint32_t i = 0; i < c; i++) sm += a[i];
@@ -2428,7 +2428,6 @@ static uint64_t ds4_gpu_system_memory_bytes(void) {
     if (sysctlbyname("hw.memsize", &bytes, &len, NULL, 0) != 0) return 0;
     return len == sizeof(bytes) ? bytes : 0;
 }
-
 
 #define DS4_METAL_MAX_MODEL_VIEWS 4096
 /* Compatibility fallback for callers that cannot provide a parsed GGUF tensor
@@ -3136,7 +3135,7 @@ static void report_gpu_ledger(void) {
             if (e->end > pe) pe = e->end;
         }
         for (int l = 0; l < 64; l++) if (ln[l]) ((void)0);
-        
+
         FILE *f = fopen(gpu_ledger_dump_path, "w");
         if (f) {
             for (uint32_t i = 0; i < gpu_ledger_count; i++) { const gpu_ledger_entry *e = &gpu_ledger[i];
@@ -12325,7 +12324,7 @@ static void inload_report(void) {
     for (int b = 0; b + 1 < 7; b++) { np = 0; for (unsigned k = bins[b]; k < bins[b + 1]; k++) for (unsigned i = 0; i < inload_gn[k] && np < 4096u * 8u; i++) pool[np++] = inload_g[k][i];
         if (np) ((void)(bins[b]), (void)(bins[b + 1] - 1), (void)(np), (void)(inload_med(pool, np)), (void)(inload_warm_ms > 0 ? inload_med(pool, np) / inload_warm_ms : 0.0)); }
     ((void)0); for (unsigned k = 0; k < 12; k++) if (inload_gn[k]) ((void)(inload_warm_ms > 0 ? inload_med(inload_g[k], inload_gn[k]) / inload_warm_ms : 0.0));
-    
+
     {
         static float pool2[INL2_G]; const float sb[7] = { 0, 100, 250, 500, 750, 1000, 1e9 }, eb[7] = { 0, 50, 100, 200, 400, 800, 1e9 };
         for (int b = 0; b + 1 < 7; b++) { unsigned np = 0; for (unsigned i = 0; i < inl2_n; i++) if (inl2_t[i] >= sb[b] && inl2_t[i] < sb[b + 1]) pool2[np++] = inl2_d[i];
@@ -15924,6 +15923,7 @@ static uint32_t saved_extent_bytes(const shm_cache_header *h,uint64_t kept[64]) 
     }
     return n;
 }
+uint32_t ds4_gpu_llms_slots_empty(void) { uint32_t n = g_stream_expert_cache_free_slot_count; for (uint32_t i = 0; i < g_stream_expert_cache_slab_count; i++) n += g_stream_expert_cache_slab_slot_count[i] - g_stream_expert_cache_slab_slots_used[i]; return n; }
 uint32_t ds4_gpu_llms_shm_records(uint64_t *kept) {
     const int fd=shm_open("/ds4x.hdr",O_RDONLY,0);
     if (fd<0) return 0;
@@ -20483,7 +20483,7 @@ static uint64_t keyprobe_stored[7], keyprobe_requested[7];
 static void report_keyprobe(void) {
     static const char *nm[7] = {"map", "size", "gate", "up", "down", "gate bytes", "down bytes"};
     for (int i = 0; i < 7; i++) ((void)0);
-    
+
     if (keyprobe_have_first) for (int i = 0; i < 7; i++) ((void)0);
 }
 static int ds4_gpu_stream_expert_cache_entry_matches(
@@ -45154,9 +45154,9 @@ extern float ds4_row_value[8];
  static uint64_t lean_rows;
 static inline float behind_worth(unsigned r) { if (behind_value<0) { const char *t=getenv("LLMS_DS4_BEHIND_VALUE"); behind_value=!(t && *t=='0'); } return (behind_value && r<8 ? ds4_row_value[r] : 1.f)*(r ? 1.f : ds4_row_first); }
 static int behind_deep_now, behind_was_deep;
- static float behind_prices[2]={-1,-1};
-int ds4_gpu_deep(void) { return behind_deep_now; }
-void ds4_gpu_behind_deep(int on) { behind_deep_now=on!=0; }
+ static float behind_prices[3]={-1,-1,-1}, behind_pace_words=-1;
+int ds4_gpu_deep(void) { return behind_deep_now==1; }
+void ds4_gpu_behind_deep(int on) { behind_deep_now=on; }
 static float behind_cap=.6f, behind_low=.02f;
  static int behind_early_now,behind_early_n=-1,behind_fresh;
  static float behind_early_x=1;
@@ -45271,7 +45271,7 @@ static int settle_behind(unsigned layer,const ds4_gpu_tensor *sel,const ds4_gpu_
         if (behind_early_n<0) { const char *t=getenv("LLMS_DS4_BEHIND_EARLY"); if (!t) t=""; behind_early_n=0; { const char *q=getenv("LLMS_DS4_BEHIND_CAP"); if (q && *q) { char *z=NULL; behind_cap=strtof(q,&z); if (z && *z==':') behind_low=strtof(z+1,NULL); } else if (admitted_slots && admitted_slots<2800u) behind_cap=fmaxf(.25f,.25f+.25f*((float)admitted_slots-1400.f)/1400.f); }
          if (t && *t && sscanf(t,"%d:%f",&behind_early_n,&behind_early_x)!=2) { ((void)0); exit(3); } behind_fresh=behind_early_n; }
         const int was_early=behind_early_now; behind_early_now=behind_fresh>0; if (behind_fresh>0) behind_fresh--;
-        if (behind_prices[0]<0) behind_prices[0]=behind_prices[1]=behind_price; const float pace=behind_was_deep ? behind_pace_deep : behind_pace;
+        if (behind_prices[0]<0) { behind_prices[0]=behind_prices[1]=behind_prices[2]=behind_price; const char *w_=getenv("LLMS_DS4_BEHIND_WORDS"); behind_pace_words=w_ && *w_ ? strtof(w_,NULL) : 12.f; } const float pace=behind_was_deep==2 ? behind_pace_words : behind_was_deep ? behind_pace_deep : behind_pace;
         if (behind_cycles && pace>0 && !was_early) { float *p=behind_prices+behind_was_deep; *p=fminf(behind_cap,fmaxf(behind_low,*p*expf(.06f*((float)behind_cycle_waits/(pace*.25f*behind_cycle_rows)-1)))); }
         behind_was_deep=behind_deep_now; behind_price=behind_prices[behind_was_deep];
         behind_cycles++; behind_cycle_waits=0; behind_cycle_rows=whole; if (behind_six) for (unsigned r=4;r<whole;r++) behind_cycle_rows-=1.f-behind_reads(r); behind_price_sum+=behind_price;
@@ -45326,7 +45326,7 @@ static int settle_behind(unsigned layer,const ds4_gpu_tensor *sel,const ds4_gpu_
                 const unsigned e=ids[i]; const float s=w[i]/all; unsigned k=behind_at[layer][e];
                 behind_skips++;
                 if (behind_now_n<36) behind_now[behind_now_n++]=(int32_t)e;
-                if (!k && s*s*name_keep(layer*384+e)>=(behind_was_deep ? behind_floor_deep*behind_floor_deep : behind_floor*behind_floor) && behind_n<BEHIND_MAX) { behind_q[behind_n]=(behind_item){0,(uint16_t)layer,(uint16_t)e,0}; k=++behind_n; behind_at[layer][e]=(uint16_t)k; }
+                if (!k && s*s*name_keep(layer*384+e)>=(behind_was_deep==1 ? behind_floor_deep*behind_floor_deep : behind_floor*behind_floor) && behind_n<BEHIND_MAX) { behind_q[behind_n]=(behind_item){0,(uint16_t)layer,(uint16_t)e,0}; k=++behind_n; behind_at[layer][e]=(uint16_t)k; }
                 static int behind_qsum=-1; if (behind_qsum<0) { const char *t=getenv("LLMS_DS4_BEHIND_QSUM"); behind_qsum=!(t && *t=='0'); }
                 if (k && behind_qsum) { behind_item *b=&behind_q[k-1]; const float x=risk*s*s; b->v=b->at==behind_clock ? b->v+x : x; b->at=behind_clock; }
                 else if (k) { if (s*s>behind_q[k-1].v) behind_q[k-1].v=s*s; behind_q[k-1].at=behind_clock; }
@@ -49274,7 +49274,7 @@ static uint64_t lag_steps, lag_pairs, lag_rows, lag_prepares, lag_prepare_failur
 static double lag_prepare_ms;
 static id<MTLComputePipelineState> lag_add_pipeline;
 static void report_lag(void) {
-    ((void)0); for (int L = lag_first_layer; L <= lag_last_layer; L++) ((void)0); 
+    ((void)0); for (int L = lag_first_layer; L <= lag_last_layer; L++) ((void)0);
 }
 int ds4_gpu_llms_lag_cfg(uint32_t n_embd, uint32_t n_ff, uint32_t n_used, int *lo, int *hi, int *d) {
     if (lag_configured < 0) {

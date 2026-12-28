@@ -4,12 +4,13 @@
 
 | On an M1 Max with 64 GB, 28 December 2026 | |
 | --- | --- |
-| Writing | 36.7 tok/s inside a thought, 45.6 in commands and answers, the GPU at 1085 of 1,296 MHz (3.4 and 4.2 per 100 MHz) |
+| Writing, over ten requests to the agent | 38.7 tok/s inside a thought, 44.6 in commands and answers, the GPU at 1,073 of 1,296 MHz (3.6 and 4.2 per 100 MHz); with only some 2,200 experts in memory, because other programs held the rest, 32 and 41 |
 | Reading | 335 to 443 tok/s in long pieces, 270 at 800 to 1,600 tokens |
-| Requests in plain words that no build had met before | 38 of 42 right (builds of 26 and 27 December; the full model as an agent: 36 to 38) |
+| Requests in plain words that no build had met before | 38 of 42 right (builds of 26 and 27 December; the full model as an agent: 36 to 38), 8 of 8 on 28 December in 3 to 50 s |
 | Bug fixes merged into public projects after the model came out | 10 of 10 (builds of 26 December), some 160 s and 3,600 tokens each in the mean |
-| A small order (rename a port in five files, sum a list, unpack and sort an archive) | 9 to 24 s from the return key |
-| A new feature in a library somebody else wrote | 3 of 4 right, in 81, 110 and 181 s; the fourth said it was done and was wrong |
+| A small order (rename a port in five files, sum a list, unpack and sort an archive) | 8 to 24 s from the return key |
+| A new feature in a library somebody else wrote | 4 of 5 right, in 81, 110, 181 and 286 s; the fifth said it was done and was wrong |
+| Questions to the server that need no files, 12 easy and 20 hard | 32 of 32 right, 4 and 13 s each in the mean; the model says in one letter whether it has to think first |
 | A kept conversation of 175,000 tokens | back in half a second, first word in about one |
 | Endless repetition | 16 of 16 recorded loops end by themselves |
 
@@ -23,7 +24,7 @@ cd ds4-m1
 make deepseek-setup
 ```
 
-This builds three programs, fetches the [model pack](https://huggingface.co/ivp5/DeepSeek-V4.1-Flash-1214-ds4m1) (262 GB) and checks every file against its SHA-256. Interrupted, it goes on where it stopped. `make deepseek-plan` only says what is missing, `DEEPSEEK_MODEL_DIR=/path make deepseek-setup` puts the pack somewhere else.
+This builds three programs, fetches the [model pack](https://huggingface.co/ivp5/DeepSeek-V4.1-Flash-1214-ds4m1) (262 GB) and checks every file against its SHA-256. Interrupted, it goes on where it stopped; run again after an update (`git pull`), it fetches only the files that have changed. `make deepseek-plan` only says what is missing, `DEEPSEEK_MODEL_DIR=/path make deepseek-setup` puts the pack somewhere else.
 
 **The agent.** In the directory of a project:
 
@@ -31,7 +32,7 @@ This builds three programs, fetches the [model pack](https://huggingface.co/ivp5
 ~/ds4-m1/m1max/ds4-agent
 ```
 
-Say in plain words what you want. It reads, searches, edits and runs what your project runs, shows every change, and "undo" takes back what the last request changed. Files it deletes go to the Trash. `/new`, `/save`, `/list`, `/switch`, `/compact`, `/help`; Esc stops it. The first start compiles the programs for the Neural Engine and takes longer.
+Say in plain words what you want. It reads, searches, edits and runs what your project runs, shows every change, and "undo" takes back what the last request changed. Files it deletes go to the Trash. `/new`, `/save`, `/list`, `/switch`, `/compact`, `/think`, `/e5b`, `/help`; Esc stops it. The first start compiles the programs for the Neural Engine and takes longer.
 
 **The server** speaks the interfaces of OpenAI (chat, completions, responses) and Anthropic (messages), streamed, with tools:
 
@@ -48,6 +49,25 @@ Say in plain words what you want. It reads, searches, edits and runs what your p
 On small tasks (a port in five files, an option of a C program, dates in a text) Claude Code was right in 13 of 14, Codex in 5 of 6, OpenCode in 2 of 2. With long instructions of its own the first task in a project takes Claude Code two minutes, the next ones less than one: what stands in front of your words is read once.
 
 One engine at a time: agent and server do not run beside each other. When other programs need the memory the engine gives experts back, and it refuses to start, or ends itself, when the Mac runs short. The experts of a session stay in memory for the next start, at most six hours without use.
+
+## /e5b, an experiment
+
+**Off at every start.** It is meant to make the model decline less often. The attention output of the full model was compared with that of [DEFUSED-FP8](https://huggingface.co/vcruz305/DeepSeek-V4.1-Flash-1214-DEFUSED-FP8), and one direction was kept for each of the layers 14 to 39. The number says how much of the output along those directions the engine subtracts. Ordinary answers change too. Nobody has measured by how much the model declines less with this build.
+
+At the prompt of `ds4-agent`, without a restart:
+
+| You type | What happens |
+| --- | --- |
+| `/e5b` | shows the strength, and whether the model may run commands |
+| `/e5b 0.5` | subtracts about half |
+| `/e5b on` | subtracts nearly all (0.9986) |
+| `/e5b off` | back to the model as it is; whether it may run commands stays as it was |
+| `/e5b 0.5 text` | half, and the model runs no commands in this conversation |
+| `/e5b tools` | commands are allowed again, in a new conversation; the old one is kept |
+
+**Read what you do not trust with `text`**, also at strength 0 (`/e5b 0 text`). In an earlier build, at the much larger strength 4.35, the agent obeyed instructions planted in a project's files in 10 of 13 attempts, without the change in 4 of 13. For `on` there is no number.
+
+After a change of strength the conversation is read again, so the next answer comes later. The server takes the strength when it starts: `DS4_E5B=0.5 ~/ds4-m1/m1max/ds4-server --port 8000`.
 
 ## Loops
 

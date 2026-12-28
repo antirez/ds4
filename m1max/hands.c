@@ -316,12 +316,24 @@ static void meant(const char *file, int a, int b, bool text) {
 }
 
 static const char *side(const char *file, char c) { static char where[2][4200]; static int k; k ^= 1; snprintf(where[k], sizeof where[k], "%s/v/%s%c%d", state, kept(file, -1), c, his); return where[k]; }
+
+static bool retry_text(const struct text *t, int start) {
+    if (start < 1 || start > t->lines - body.lines + 1) return false;
+    for (int l = 1; l <= body.lines; l++) if (!same(&body, l, t, start+l-1)) return false;
+    return true;
+}
+static bool retry_edit(const char *file, int a, int b) {
+    int e[5]; FILE *p = fopen(side(file, 'e'), "rb"); if (!p) return false;
+    const bool match = fread(e, sizeof e, 1, p) && e[0] == a && e[1] == b && e[3] == body.lines && e[4] < run;
+    fclose(p);
+    return match && retry_text(&now, e[2]) && load(&old, side(file, 'a')) && old.n == now.n && !memcmp(now.b, old.b, (size_t)now.n);
+}
 static void put(const char *file) {
     const bool there = !access(file, F_OK); if (state && there && access(side(file, 'b'), F_OK) && access(side(file, 'n'), F_OK)) copyfile(file, side(file, 'b'), NULL, COPYFILE_DATA);
     int fd = open(file, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); if (fd < 0) die("%s: %s", file, strerror(errno));
     for (int i = 0; i < outn;) { const ssize_t k = write(fd, out + i, (size_t)(outn - i)); if (k <= 0) die("%s: %s", file, strerror(errno)); i += (int)k; }
     close(fd); if (!state) return; if (!there && access(side(file, 'b'), F_OK) && (fd = open(side(file, 'n'), O_WRONLY | O_CREAT, 0600)) >= 0) close(fd);
-    unlink(side(file, 'a')); copyfile(file, side(file, 'a'), NULL, COPYFILE_DATA);
+    unlink(side(file, 'e')); unlink(side(file, 'a')); copyfile(file, side(file, 'a'), NULL, COPYFILE_DATA);
 }
 static void record(const char *file, const char *was, int nwas, const char *is, int nis, int at) {
     if (!state) return; char where[4096]; snprintf(where, sizeof where, "%s/log", state); FILE *f = fopen(where, "a"); if (!f) return;
@@ -778,13 +790,22 @@ int main(int argc, char **argv) {
             if (!ok) { printf("Nothing is changed yet in %s: which lines does the text take the place of? These are its lines:\n", f); show_room(f, 1, now.lines); seen(&now, f); counted(f, true); fflush(stdout); die("give it again with their numbers: edit %s 12-14 <<'EOF' for the lines it replaces, insert %s 12 <<'EOF' for new lines behind line 12", f, f); }
             printf(first == last ? "%s: no lines were named; the text belongs to line %d\n" : "%s: no lines were named; the text belongs to lines %d-%d\n", f, first, last); }
         bool named = false; if (bare_) { a = first; b = last; } else if (put_in && !strcmp(w, "end")) { first = now.lines + 1; last = now.lines; named = true; } else if (put_in && !strcmp(w, "0")) { first = 1; last = 0; }
-        else if (a || numbers(w, &a, &b)) { if (a < 1) die("lines are counted from 1"); if (prose(f, &now) && !(a == 1 && (b == 1 || b >= now.lines)) && !(put_in && a >= now.lines) && !counted(f, false) && !(!put_in && body.lines && b <= now.lines && ((meets(a, 1) && meets(b, body.lines)) || keeps(a, b)))) { printf("Nothing is changed yet: %s had been shown without its line numbers. These are they:\n", f); show(&now, 1, now.lines); seen(&now, f); counted(f, true); fflush(stdout); die("give the edit again, with these numbers"); } meant(f, a, b, !put_in && body.n > 0); if (put_in) { first = last + 1; last = first - 1; } }
+        else if (a || numbers(w, &a, &b)) { if (a < 1) die("lines are counted from 1");
+            if (state && !put_in && body.n && retry_edit(f, a, b)) { printf("%s: that edit is already in the file, nothing has changed\n", f); return 0; }
+            if (prose(f, &now) && !(a == 1 && (b == 1 || b >= now.lines)) && !(put_in && a >= now.lines) && !counted(f, false) && !(!put_in && body.lines && b <= now.lines && ((meets(a, 1) && meets(b, body.lines)) || keeps(a, b)))) { printf("Nothing is changed yet: %s had been shown without its line numbers. These are they:\n", f); show(&now, 1, now.lines); seen(&now, f); counted(f, true); fflush(stdout); die("give the edit again, with these numbers"); } meant(f, a, b, !put_in && body.n > 0); if (put_in) { first = last + 1; last = first - 1; } }
         else {
             if (!span(&now, w)) { printf("%s defines no %s; nothing was changed. What it defines:\n", f, w); outline(f, false); fflush(stdout); die("edit: the lines are needed, such as 4-7, or a name of the file"); }
             named = true; int l = 1; while (l < body.lines && blank(&body, l)) l++; int head = first; while (now.b[now.at[head] + strspn(now.b + now.at[head], " \t")] == '@' && head < last) head++;
             const int by = body.lines ? indent(&now, head) - indent(&body, l) : 0;
             if (by > 0) { outn = 0; for (int i = 1; i <= body.lines; i++) { if (!blank(&body, i)) { memset(out + outn, ' ', (size_t)by); outn += by; } memcpy(out + outn, body.b + body.at[i], (size_t)(body.at[i + 1] - body.at[i])); outn += body.at[i + 1] - body.at[i]; } memcpy(body.b, out, (size_t)outn); body.n = outn; body.b[outn] = 0; }
             if (put_in) { first = last + 1; last = first - 1; }
+        }
+        if (put_in && !named && a > 0 && first > 1 && first <= now.lines && kind_of(f) != 1) {
+            const int head = first - 1; int n1 = first, l = 1, e = body.lines, k = head - 1, gap = 0, w_ = width(&now, head); const char *o_ = now.b + now.at[head]; while (n1 <= now.lines && blank(&now, n1)) n1++; while (l < body.lines && blank(&body, l)) l++; while (e > 1 && blank(&body, e)) e--; while (w_ && isspace((unsigned char)o_[w_ - 1])) w_--;
+            if (w_ && strchr(":{([", o_[w_ - 1]) && n1 <= now.lines && indent(&now, n1) > indent(&now, head) && !blank(&body, l) && indent(&body, l) <= indent(&now, head) && !strchr("})]", body.b[body.at[l] + (int)strspn(body.b + body.at[l], " \t")])) {
+                for (; k >= 1 && !blank(&now, k) && indent(&now, k) == indent(&now, head); k--) { const char *s_ = now.b + now.at[k] + strspn(now.b + now.at[k], " \t"); if (*s_ != '@' && *s_ != '#' && *s_ != '*' && strncmp(s_, "//", 2) && strncmp(s_, "/*", 2)) break; }
+                while (k - gap >= 1 && blank(&now, k - gap)) gap++; if (e == body.lines && defines(&body, l)) { for (int i = 0; i < (gap > 2 ? 2 : gap ? gap : 1); i++) body.b[body.n++] = '\n'; body.b[body.n] = 0; index_(&body); }
+                first = k + 1; last = k; printf("%s: line %d and what stands in it stay together, so the new lines go in front of it\n", f, head); }
         }
         if (put_in && !named && a > 0 && first > 1 && first <= now.lines && defines(&now, first)) {
             int l = 1, e = body.lines, k = first - 1, gap = 0; while (l < body.lines && blank(&body, l)) l++; while (e > 1 && blank(&body, e)) e--; const char *s;
@@ -826,7 +847,12 @@ int main(int argc, char **argv) {
         bool apart = strcmp(w, "end") != 0 || (!strcmp(tail_of(f), ".md") && !strchr("-*+|>0123456789", body.b[0])); for (int l = 1, k = 0; !apart && l <= body.lines && k < 4; l++) if (!blank(&body, l)) { apart = defines(&body, l); k++; }     if (put_in && named && apart && first > 1 && !blank(&now, first - 1) && body.b[0] != '\n') { const int k = !strcmp(tail_of(f), ".py") && body.b[0] != ' ' ? 2 : 1; memmove(body.b + k, body.b, (size_t)body.n + 1); memset(body.b, '\n', (size_t)k); body.n += k; }
         if (!put_in && !beside_ && body.n == now.at[last + 1] - now.at[first] && !memcmp(body.b, now.b + now.at[first], (size_t)body.n)) { printf("%s: lines %d-%d stand like this already, nothing has changed\n", f, first, last); return 0; }
         if (put_in || beside_) snprintf(line, sizeof line, beside_ == first ? "put in in front of line %d" : "put in behind line %d", beside_ == first ? first : first - 1); else if (first == last) snprintf(line, sizeof line, body.n ? "line %d replaced" : "line %d deleted", first); else snprintf(line, sizeof line, body.n ? "lines %d-%d replaced" : "lines %d-%d deleted", first, last);
-        splice(f, first, last, body.b, body.n, line); return 0;
+        splice(f, first, last, body.b, body.n, line);
+        if (state && !bare_ && !put_in && !named && !beside_ && body.n && retry_text(&two, first)) {
+            const int e[] = {a, b, first, body.lines, run};
+            FILE *p = fopen(side(f, 'e'), "wb"); if (p) { fwrite(e, sizeof e, 1, p); fclose(p); }
+        }
+        return 0;
     }
     if (!strcmp(me, "replace")) {
         if (argc < 3) die("replace: nothing was changed. It takes the old words, the new ones and the files: replace OLD NEW FILE..."); const char *was = argv[1], *is = argv[2]; const size_t nw = strlen(was), ni = strlen(is); int hits = 0, shown = 0; if (!nw) die("replace: OLD is empty"); const bool named_ = argc > 3 && strchr(argv[3], ':'); places_ = first_ = 0;

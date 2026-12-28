@@ -66,6 +66,7 @@ static struct tool { char *name, *space, *bare; bool plain; } tool_[1024];
 static int m_n, c_n, tool_n, limit, stop_n, stop_most;
 static char *tools, *stops[STOPS], *asked_model;
 static bool stream, usage_wanted, no_tool;
+static bool undecided;
 static ds4_think_mode think;
 static ds4_sampling how;
 
@@ -186,7 +187,7 @@ static const char *read_request(void) {
     limit = (int)num(get(1, "max_completion_tokens"), num(get(1, "max_tokens"), num(get(1, "max_output_tokens"), most))); if (limit < 1 || limit > most) limit = most; stream = is(get(1, "stream"), "true"); usage_wanted = is(get(get(1, "stream_options"), "include_usage"), "true");
     v = get(1, api == MESSAGES ? "stop_sequences" : "stop"); if (kind(v) == '"') stops[stop_n++] = text(v); else for (int i = kind(v) == '[' ? node[v].first : 0; i && stop_n < STOPS; i = node[i].next) { char *t = text(i); if (t && *t) stops[stop_n++] = t; } for (int i = 0; i < stop_n; i++) if ((int)strlen(stops[i]) > stop_most) stop_most = (int)strlen(stops[i]);
     v = get(1, "thinking"); const int type = kind(v) == '{' ? get(v, "type") : v; if (is(type, "disabled") || is(type, "false")) think = DS4_THINK_NONE, said = true; else if (is(type, "enabled") || is(type, "true") || is(type, "adaptive")) think = DS4_THINK_HIGH, said = true;
-    const int kw = get(1, "chat_template_kwargs"); if (is(get(kw, "enable_thinking"), "false")) think = DS4_THINK_NONE, said = true; const bool off = said && think == DS4_THINK_NONE; ds4_think_mode l = think; if (level(get(1, "reasoning_effort"), &l) || level(get(get(1, "reasoning"), "effort"), &l) || level(get(get(1, "output_config"), "effort"), &l) || level(get(kw, "reasoning_effort"), &l)) { if (!off) think = l; } think = ds4_think_mode_for_context(think, ctx_size);
+    const int kw = get(1, "chat_template_kwargs"); if (is(get(kw, "enable_thinking"), "false")) think = DS4_THINK_NONE, said = true; const bool off = said && think == DS4_THINK_NONE; ds4_think_mode l = think; if (level(get(1, "reasoning_effort"), &l) || level(get(get(1, "reasoning"), "effort"), &l) || level(get(get(1, "output_config"), "effort"), &l) || level(get(kw, "reasoning_effort"), &l)) { if (!off) think = l; said = true; } const char *open_ = getenv("LLMS_DS4_OPEN"); undecided = !said && api != COMPLETION && !get(1, "tools") && !(open_ && *open_ == '0'); if (undecided && !ds4_think_mode_parse_level("30", &think)) think = DS4_THINK_HIGH; think = ds4_think_mode_for_context(think, ctx_size);
     read_tools(get(1, "tools")); v = get(1, "tool_choice"); no_tool = is(v, "none") || is(get(v, "type"), "none"); const int first = get(1, api == RESPONSES ? "input" : api == COMPLETION ? "prompt" : "messages"); if (!first) return api == COMPLETION ? "prompt is missing" : api == RESPONSES ? "input is missing" : "messages is missing";
     if (api == COMPLETION) { turn(USER, kind(first) == '[' ? content(node[first].first) : text(first)); return m[0].text ? NULL : "prompt is no text"; }
     char *sys = content(get(1, api == RESPONSES ? "instructions" : "system")); if (api != CHAT && sys && *sys) turn(SYSTEM, sys); if (kind(first) == '"') { turn(USER, text(first)); return NULL; } if (kind(first) != '[') return "a list is expected";
@@ -289,7 +290,7 @@ static bool ready(void) {
     }
     const int rc = ds4_session_sync(session, &ctx, why, sizeof why); ds4_session_set_cancel(session, NULL, NULL); ds4_session_set_progress(session, NULL, NULL); ds4_session_set_display_progress(session, NULL, NULL);
     if (!rc && !anew && ds4_session_resumed_rows(session)>=0) cached_n=ds4_session_resumed_rows(session);
-    trace("prompt %d tokens, %d of them stood there, %.2f s, rc %d", ctx.len, cached_n, now() - t0, rc); if (!rc && ctx.len >= KEEP_FROM && ctx.len > stored + stored / 2) keep_state("cold"); return !rc;
+    trace("prompt %d tokens, %d of them stood there, %.2f s, rc %d", ctx.len, cached_n, now() - t0, rc); if (!rc && ctx.len >= KEEP_FROM && ctx.len > stored + stored / 2) if (!undecided) keep_state("cold"); return !rc;
 }
 static bool back(int pos) { ds4_session_rewind(session, pos); ds4_tokens_copy(&want, ds4_session_tokens(session)); return ds4_session_common_prefix(session, &want) == want.len || !ds4_session_sync(session, &want, why, sizeof why); }
 
@@ -392,16 +393,24 @@ static void send_new(bool last) {
     if (e > words_sent) { open_block(2); delta(words + words_sent, e - words_sent); words_sent = e; }
     if (state == CALLING || state == OVER) { digest(); if (mine_n && in_call) { struct mine *c = &mine[mine_n - 1]; if (args_n > c->sent) { delta(args + c->sent, args_n - c->sent); c->sent = args_n; } } }
 }
+
+static bool settle(void) {
+    static int yes, no; if (!yes) { piece.len = 0; ds4_tokenize_rendered_chat(engine, "A", &piece); no = piece.v[0]; piece.len = 0; ds4_tokenize_rendered_chat(engine, "B", &piece); yes = piece.v[0]; }
+    const int at = ctx.len - 2; ctx.len = at; mark(id_system); t_("Before you answer, one letter. A: you can answer this at once and be right. B: it has to be worked out first, step by step. Answer with the letter alone."); mark(id_assistant); mark(id_shut);
+    const bool ok = ready(); const double o = ok ? (double)ds4_session_logit(session, yes) - ds4_session_logit(session, no) : 0; if (o < 0) think = DS4_THINK_NONE; ctx.len = at; mark(id_assistant); mark(o < 0 ? id_shut : id_open); trace("to be worked out first: %.2f", o);
+    if (!ok || ds4_session_sync(session, &ctx, why, sizeof why)) return false; if (ctx.len >= KEEP_FROM && ctx.len > stored + stored / 2) keep_state("cold"); return true;
+}
 static void write_answer(void) {
     int toks[DS4_DECODE_CAP], pick = -1; const int from = ctx.len - 1; state = api != COMPLETION && ds4_think_mode_enabled(think) ? THINK : WORDS; made = thought_made = mine_n = item_n = block_open = 0; thought_n = thought_sent = words_n = words_sent = raw_n = raw_at = args_n = 0; in_value = in_call = false; ends = "stop"; const bool deep = state == THINK;
     #define ENDS(t) ds4_token_is_stop_for_think_mode(engine, t, deep ? DS4_THINK_HIGH : DS4_THINK_NONE)
-    bool begun = false;
+    bool begun = false; const char *room_ = getenv("LLMS_DS4_ROOM"); const int room = room_ && *room_ == '0' ? 0 : limit / 4 < 4096 ? limit / 4 : 4096;
     #define EMPTY (deep && !begun && state == WORDS && !mine_n && !words_n)
     for (bool over = false; !over && state != OVER;) {
         if (look(0)) break; if (made >= limit) { ends = "length"; break; }
+        if (state == THINK && pick < 0 && room && (made >= limit - room || (made >= limit - room - room / 4 && thought_n && thought[thought_n - 1] == '\n'))) { pick = id_shut; trace("the thought ends here, %d of %d tokens are left for the answer", limit - made, limit); }
         ds4_session_end_token(state == THINK ? id_shut : state == WORDS ? id_eos : -1);
         const ds4_sampling p = state == THINK ? (ds4_sampling){1.f, 0, 1.f, .1f} : state == CALLING && how.temperature > .3f ? (ds4_sampling){.3f, 0, 1.f, .1f} : how;     const bool given = pick >= 0; int id = given ? pick : ds4_decode_pick(session, p, &rng); pick = -1; if (ENDS(id)) { if (state == THINK) id = id_shut; else if (EMPTY) { id = id_blank; begun = true; } else break; } if (state == THINK && id == id_mark) id = id_shut;
-        const int at = ds4_session_pos(session); ds4_session_set_route_class(session, state < CALLING); ds4_gpu_behind_deep(state == THINK);
+        const int at = ds4_session_pos(session); ds4_session_set_route_class(session, state < CALLING); ds4_gpu_behind_deep(state == THINK ? 1 : state == WORDS ? 2 : 0);
         const int n = ds4_decode_block(session, id, given || limit - made < 1 ? 1 : limit - made, p, &rng, toks, why, sizeof why); if (n <= 0) { if (!*why) snprintf(why, sizeof why, "the engine returned no token"); break; }
         for (int i = 0; i < n && !over; i++) {
             if (i && (ENDS(toks[i]) || (state == THINK && toks[i] == id_mark))) { if (!back(at + i)) over = true; if (state == THINK) pick = id_shut; else if (EMPTY) { pick = id_blank; begun = true; } else over = true; break; }
@@ -427,7 +436,7 @@ static void serve(void) {
     trace("request %s %s: %d messages, %d tools, %d bytes%s%s", method, path, m_n, tool_n, cl[me].need, wrong ? ", " : "", wrong ? wrong : "");
     if (wrong) { const int i = me; me = -1; refuse(i, 400, wrong); return; }
     if (strstr(path, "count_tokens")) { const int i = me; char a[64]; snprintf(a, sizeof a, "{\"input_tokens\":%d}", ctx.len); me = -1; at_once(i, 200, a); return; }
-    cached_n = 0; made = 0; wrote = now(); if (stream) begin(); const bool ok = ready(); const double t1 = now(); if (ok) write_answer(); if (*why && !gone && !ok && !stream) { const int i = me; me = -1; ds4_session_invalidate(session); refuse(i, 500, why); trace("error: %s", why); return; }
+    cached_n = 0; made = 0; wrote = now(); if (stream) begin(); const bool ok = undecided ? settle() : ready(); const double t1 = now(); if (ok) write_answer(); if (*why && !gone && !ok && !stream) { const int i = me; me = -1; ds4_session_invalidate(session); refuse(i, 500, why); trace("error: %s", why); return; }
     if (!gone && !quit && ok) finish(); for (const double t2 = now(); out_n > out_at && !gone && now() - t2 < 30;) look(100);
     trace("answer %s: %d tokens, %d of them thought, %d calls; read %.2f s, written %.2f s (%.1f tok/s)%s%s%s", ends ? ends : "none", made, thought_made, mine_n, t1 - t0, now() - t1, made / (now() - t1 + 1e-9), gone ? ", the client is gone" : "", *why ? ", " : "", why); if (*why) ds4_session_invalidate(session); if (cl[me].fd) { const int i = me; me = -1; hang_up(i); } me = -1;
 }
@@ -454,7 +463,13 @@ int main(int argc, char **argv) {
     ear = socket(AF_INET, SOCK_STREAM, 0); const int one = 1; setsockopt(ear, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one); fcntl(ear, F_SETFL, O_NONBLOCK); fcntl(ear, F_SETFD, FD_CLOEXEC); struct sockaddr_in at = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port)}; if (inet_pton(AF_INET, !strcmp(host, "localhost") ? "127.0.0.1" : host, &at.sin_addr) != 1) { fprintf(stderr, "ds4-server: %s is no address\n", host); return 2; } if (bind(ear, (struct sockaddr *)&at, sizeof at) || listen(ear, 64)) { fprintf(stderr, "ds4-server: %s:%d: %s\n", host, port, strerror(errno)); return 1; }
     if (ds4_engine_open(&engine, &opt)) return 1; if (ds4_session_create(&session, engine, ctx_size)) { fprintf(stderr, "ds4-server: no session\n"); return 1; } ds4_repetition_any(session); rng = (uint64_t)time(NULL) ^ (uint64_t)getpid() << 32;
     id_mark = ds4_dsml_marker(engine); id_shut = ds4_token_think_end(engine); id_eos = ds4_token_eos(engine); id_user = ds4_token_user(engine); id_assistant = ds4_token_assistant(engine); piece.len = 0; ds4_tokenize_rendered_chat(engine, "<think><｜System｜>", &piece); id_open = piece.v[0]; id_system = piece.v[1]; piece.len = 0; ds4_tokenize_rendered_chat(engine, "\n\n", &piece); id_blank = piece.v[0];
-    if (!disk_dir) { snprintf(dir, sizeof dir, "%s/.ds4", home); mkdir(dir, 0755); strcat(dir, "/server"); mkdir(dir, 0755); disk_dir = dir; } if (disk_mb) ds4_kvstore_open(&disk, disk_dir, disk_mb, true, ds4_kvstore_default_options(), "ds4-server", NULL, NULL);
+    if (!disk_dir) { snprintf(dir, sizeof dir, "%s/.ds4", home); mkdir(dir, 0755); strcat(dir, "/server"); mkdir(dir, 0755); disk_dir = dir; }
+    if (disk_mb && *ds4_e5b_cache_tag()) {
+        static char e5b_dir[PATH_MAX];
+        if (snprintf(e5b_dir,sizeof e5b_dir,"%s/mode%s",disk_dir,ds4_e5b_cache_tag()) >= (int)sizeof e5b_dir) return 1;
+        disk_dir=e5b_dir;
+    }
+    if (disk_mb) ds4_kvstore_open(&disk, disk_dir, disk_mb, true, ds4_kvstore_default_options(), "ds4-server", NULL, NULL);
     ds4_idle_fd = wake[1]; ds4_idle = while_busy; fprintf(stderr, "ds4-server: listening on http://%s:%d, context %d tokens\n", host, port, ctx_size);
     while (!quit) if (line_n) serve(); else look(-1);
     keep_state("shutdown"); return 0;

@@ -15,7 +15,7 @@ HOME = HERE.parent / 'models/deepseek_1214'   # where the programs look
 PACK = Path(os.environ.get('DEEPSEEK_MODEL_DIR') or HOME).expanduser().resolve()
 HUB = 'https://huggingface.co/ivp5/DeepSeek-V4.1-Flash-1214-ds4m1/resolve/main/'
 FILES = [(l.split()[2], int(l.split()[1]), l.split()[0]) for l in (HERE / 'MANIFEST').read_text().splitlines()]
-DONE = PACK / '.checked'   # what has been checked once: name, size, time of the last change
+DONE = PACK / '.checked'   # what has been checked once: name, size, time of the last change, SHA-256
 AT_ONCE = 4
 
 
@@ -32,9 +32,15 @@ def stamp(p):
     return '%d %d' % (s.st_size, s.st_mtime_ns)
 
 
-def main():
-    checked = dict(l.rsplit(' ', 2)[0:1] + [' '.join(l.rsplit(' ', 2)[1:])] for l in DONE.read_text().splitlines()) if DONE.exists() else {}
-    here = lambda name, size: (PACK / name).exists() and (PACK / name).stat().st_size == size
+def main(again=False):
+    checked = {}
+    for l in DONE.read_text().splitlines() if DONE.exists() else []:
+        w = l.split()
+        if len(w) == 4 and len(w[3]) == 64:   # an older line without the SHA-256 is checked once more
+            checked[w[0]] = ' '.join(w[1:])
+    sums = {name: sha for name, _, sha in FILES}
+    old = lambda name: name in checked and checked[name].startswith(stamp(PACK / name) + ' ') and not checked[name].endswith(sums[name])   # whole, but of an earlier version of the pack
+    here = lambda name, size: (PACK / name).exists() and (PACK / name).stat().st_size == size and not old(name)
     part = lambda name: PACK / (name + '.part')
     have = lambda name: part(name).stat().st_size if part(name).exists() else 0
     todo = [f for f in FILES if not here(f[0], f[1])]
@@ -51,6 +57,9 @@ def main():
         return 1
     PACK.mkdir(parents=True, exist_ok=True)
     names = {name: (size, sha) for name, size, sha in FILES}
+    for name, _, _ in todo:
+        if (PACK / name).exists():
+            (PACK / name).unlink()
     wait, runs, bad, told = [f[0] for f in todo], {}, [], 0.
     start, began = left, time.time()
     while wait or runs:
@@ -82,17 +91,20 @@ def main():
     print()
     if bad:
         return 1
-    new = [f for f in FILES if checked.get(f[0]) != stamp(PACK / f[0])]
+    new = [f for f in FILES if checked.get(f[0]) != stamp(PACK / f[0]) + ' ' + f[2]]
     for i, (name, size, sha) in enumerate(new):
         print('\rChecking %d of %d files   ' % (i + 1, len(new)), end='', flush=True)
         if digest(PACK / name) != sha:
-            (PACK / name).rename(PACK / (name + '.wrong'))
+            (PACK / name).unlink()
             bad.append(name)
-            print('\n%s does not have the published SHA-256. It lies aside as %s.wrong; run the setup again.' % (name, name))
         else:
-            checked[name] = stamp(PACK / name)
+            checked[name] = stamp(PACK / name) + ' ' + sha
             DONE.write_text(''.join('%s %s\n' % x for x in checked.items()))
+    if bad and not again:
+        print('\n%d files are of an earlier version of the pack or were damaged; they are fetched anew.' % len(bad), flush=True)
+        return main(True)
     if bad:
+        print('\nThese files still do not have the published SHA-256: %s. Run the setup again later.' % ', '.join(bad))
         return 1
     if HOME.resolve() != PACK:   # a link leads the programs to it
         if HOME.exists() and not HOME.is_symlink():

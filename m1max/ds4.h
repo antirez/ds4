@@ -214,6 +214,11 @@ typedef struct {
     uint64_t bytes;
 } ds4_session_payload_file;
 
+const char *ds4_e5b_set(const char *strength);
+void ds4_session_reproject(ds4_session *s);
+const char *ds4_e5b_cache_tag(void);
+float ds4_e5b_strength(void);
+unsigned long long ds4_e5b_rows(void);
 int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt);
 
 /* Multi-GPU pipeline-parallel entry point (wave 2).
