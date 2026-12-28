@@ -328,7 +328,7 @@ static void print_agent_specific(FILE *fp, const help_colors *c) {
     opt(fp, c, "--non-interactive", "Run without TUI. With an initial prompt: one turn; otherwise: repeated stdin prompts.");
     opt(fp, c, "--raw-prompt", "Non-interactive initial prompt only: omit agent chat/tool text.");
     opt(fp, c, "--edit-upto", "Enable anchored [upto] edits and automatic marker insertion.");
-    opt(fp, c, "--no-loop-escaping", "Disable automatic escape from repeated passages while thinking. Enabled by default for all models.");
+    opt(fp, c, "--no-loop-escaping", "Disable automatic escape from repeated thinking within a reply or across identical tool rounds. Enabled by default for all models.");
     opt(fp, c, "-sys, --system TEXT", "Extra system prompt. Empty disables extra text.");
     opt(fp, c, "--trace FILE", "Write prompt, token, and DSML debug trace.");
     opt(fp, c, "--chdir DIR", "Change working directory before loading runtime assets.");

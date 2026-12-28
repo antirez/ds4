@@ -169,8 +169,16 @@ Sometimes a model gets stuck repeating the same passage while thinking.
 The agent looks for passages up to 2,048 tokens long that repeat verbatim
 at least three times and cover at least 384 tokens in a row. When it finds
 one, it adds a short sentence pointing out the loop and closes the thinking
-block. The model can then reply or call a tool. The agent checks again in
-each new thinking block. It leaves replies and tool arguments alone.
+block. The model can then reply or call a tool.
+
+The model can also get stuck across tool calls. After three identical
+rounds in a row the agent asks it to change approach. If the fourth
+round is still identical, the agent gives you back the prompt (or exits
+with an error in non-interactive mode). Repeating a command is fine.
+It takes at least 128 thinking tokens per round and an exact match of
+the whole reply, tool arguments and results to trigger this check.
+We ignore shell job numbers, PIDs and elapsed time. Running jobs,
+`bash_status`, `bash_stop` and image results are left alone.
 
 Loop escaping is on by default for all models. Use `--no-loop-escaping` to
 start with it off. You can also type `/loop-escaping off` or

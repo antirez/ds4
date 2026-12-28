@@ -1411,6 +1411,49 @@ static void test_thinking_period(void) {
     }
 }
 
+static void test_tool_loop(void) {
+    agent_tool_loop loop = {0};
+    int tokens[1500] = {0};
+    ds4_tokens transcript = {.v = tokens, .len = 1500};
+    char round[41], output[256];
+    /* A long, identical assistant message and command. The prefix and
+     * shell metadata change every time, as in the Nano regression. */
+    for (int i = 1; i <= 4; i++) {
+        tokens[0] = i;
+        agent_loop_begin_round(round, &transcript, 31, 850);
+        snprintf(output, sizeof(output),
+                 "bash job=%d pid=%d status=done elapsed_sec=%d.0 timed_out=0\n"
+                 "exit_status=0\n<output>\nsame\n</output>\n", i, 100+i, i);
+        agent_loop_add_result(round, "bash", output);
+        AGENT_TEST_ASSERT(agent_loop_record_round(&loop, round) == i);
+    }
+
+    /* Any change to the result, reasoning or arguments breaks the run. */
+    const int changed[] = {-1, 41, 1498};
+    for (int i = 0; i < 3; i++) {
+        if (changed[i] >= 0) tokens[changed[i]]++;
+        agent_loop_begin_round(round, &transcript, 31, 850);
+        agent_loop_add_result(round, "bash",
+            "bash job=5 pid=1 status=done elapsed_sec=0.1 timed_out=0\n"
+            "exit_status=0\n<output>\nchanged\n</output>\n");
+        AGENT_TEST_ASSERT(agent_loop_record_round(&loop, round) == 1);
+        AGENT_TEST_ASSERT(agent_loop_record_round(&loop, round) == 2);
+    }
+    agent_loop_begin_round(round, &transcript, 31, 127);
+    agent_loop_add_result(round, "bash", output);
+    AGENT_TEST_ASSERT(!agent_loop_record_round(&loop, round));
+    agent_loop_begin_round(round, &transcript, 31, 128);
+    agent_loop_add_result(round, "read", "text");
+    AGENT_TEST_ASSERT(agent_loop_record_round(&loop, round) == 1);
+    agent_loop_add_result(round, "bash_status", "waiting");
+    agent_loop_add_result(round, "read", "text");
+    AGENT_TEST_ASSERT(!agent_loop_record_round(&loop, round));
+    agent_loop_begin_round(round, &transcript, 31, 850);
+    agent_loop_add_result(round, "bash",
+        "bash job=1 pid=2 status=running elapsed_sec=1.0 timeout_sec=60\n");
+    AGENT_TEST_ASSERT(!agent_loop_record_round(&loop, round));
+}
+
 static void test_thinking_loop_scope(void) {
     int repeated[512] = {0}, generated = 0;
     agent_config cfg = {0};
@@ -1451,6 +1494,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--terminal-driver")) return test_terminal_driver();
     if (argc == 3 && !strcmp(argv[1], "--terminal-fixtures")) test_output_dir = argv[2];
     test_thinking_period();
+    test_tool_loop();
     test_thinking_loop_scope();
     char *options[] = {"ds4-agent", "--model", "qwen.gguf",
                     "--vision", "mmproj.gguf", "--non-interactive", "-p", "test"};

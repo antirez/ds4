@@ -10194,8 +10194,58 @@ static void chatlog_tool(agent_chatlog *log, const agent_tool_call *call, const 
     free(msg.ptr);
 }
 
+/* A model can repeat an entire thinking block, answer and tool call once
+ * per round. Keep a digest, since compaction can move or erase the tokens.
+ * A repeated command alone is normal, especially when monitoring a job. */
+typedef struct {
+    char previous[41];
+    int copies;
+} agent_tool_loop;
+
+static void agent_loop_begin_round(char round[41], const ds4_tokens *transcript,
+                                   int start, int thinking_tokens) {
+    /* As with an in-block loop, require at least 384 tokens of thinking
+     * over three copies. Include the whole reply and every tool argument. */
+    round[0] = 0;
+    if (thinking_tokens >= 128)
+        ds4_kvstore_sha1_bytes_hex(transcript->v + start,
+            (transcript->len - start) * sizeof(*transcript->v), round);
+}
+
+static void agent_loop_add_result(char round[41], const char *name, const char *result) {
+    if (!round[0]) return;
+    if (!name || !strcmp(name, "bash_status") || !strcmp(name, "bash_stop")) {
+        round[0] = 0;
+        return;
+    }
+    if (!strcmp(name, "bash") && !strncmp(result, "bash job=", 9)) {
+        /* Ignore the job number, PID and elapsed time of completed commands.
+         * Keep the exit status and all output. Never count a running job. */
+        const char *line = strchr(result, '\n');
+        const char *end = strstr(result, " timed_out=");
+        if (!line || !end || end >= line || strncmp(line+1, "exit_status=", 12)) {
+            round[0] = 0;
+            return;
+        }
+        result = end;
+    }
+    char pair[2][41];
+    memcpy(pair[0], round, sizeof(pair[0]));
+    ds4_kvstore_sha1_bytes_hex(result, strlen(result), pair[1]);
+    ds4_kvstore_sha1_bytes_hex(pair, sizeof(pair), round);
+}
+
+static int agent_loop_record_round(agent_tool_loop *loop, const char round[41]) {
+    if (!round[0] || strcmp(loop->previous, round)) loop->copies = 0;
+    if (round[0]) {
+        memcpy(loop->previous, round, sizeof(loop->previous));
+        loop->copies++;
+    }
+    return loop->copies;
+}
+
 static agent_tool_observation agent_execute_tool_observation(
-        agent_worker *w, const agent_tool_calls *calls) {
+        agent_worker *w, const agent_tool_calls *calls, char round[41]) {
     agent_tool_observation obs;
     agent_tool_observation_init(&obs);
     for (int i = 0; i < calls->len; i++) {
@@ -10204,12 +10254,14 @@ static agent_tool_observation agent_execute_tool_observation(
                  calls->v[i].name ? calls->v[i].name : "unknown");
         agent_tool_observation_puts(&obs, hdr);
         if (calls->v[i].name && !strcmp(calls->v[i].name, "view_image")) {
+            round[0] = 0;
             size_t before = obs.image_count;
             agent_tool_view_image(w, &calls->v[i], &obs);
             chatlog_tool(&w->chatlog, &calls->v[i], obs.image_count > before ? "ok" : "Tool error:");
             continue;
         }
         char *res = agent_execute_tool_call(w, &calls->v[i]);
+        agent_loop_add_result(round, calls->v[i].name, res);
         chatlog_tool(&w->chatlog, &calls->v[i], res);
         agent_tool_observation_puts(&obs, res);
         if (res[0] && res[strlen(res) - 1] != '\n')
@@ -11129,15 +11181,19 @@ static bool agent_stream_can_escape_loop(const agent_stream_renderer *s) {
            !s->dsml_start_len && !s->renderer->utf8_pending_len;
 }
 
+static bool agent_loop_escaping_enabled(agent_worker *w) {
+    pthread_mutex_lock(&w->mu);
+    bool enabled = w->cfg->loop_escaping;
+    pthread_mutex_unlock(&w->mu);
+    return enabled;
+}
+
 /* Return 1 after closing a loop, 0 to keep sampling, -1 on failure. */
 static int worker_break_thinking_loop(agent_worker *w, agent_stream_renderer *stream,
                                       int start, int max_tokens, int *generated,
                                       double t0, char *err, size_t err_len) {
     if (start < 0 || start >= w->transcript.len) return 0;
-    pthread_mutex_lock(&w->mu);
-    bool enabled = w->cfg->loop_escaping;
-    pthread_mutex_unlock(&w->mu);
-    if (!enabled) return 0;
+    if (!agent_loop_escaping_enabled(w)) return 0;
 
     int period = agent_thinking_period(w->transcript.v + start, w->transcript.len - start);
     if (!period) return 0;
@@ -11228,6 +11284,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
      * after a DSML stanza completes we terminate that assistant message, append
      * the tool result as a tool message, then ask the model to continue. */
     int carried_generation = 0, longest_tool = 0;
+    agent_tool_loop loop = {0};
     bool resume_assistant = false, resume_in_think = false;
     int resume_start = 0;
     for (int tool_round = 0; ; tool_round++) {
@@ -11362,6 +11419,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         pthread_mutex_unlock(&w->mu);
 
         int thinking_start = in_think ? assistant_start : -1;
+        int thinking_tokens = 0;
         int next_loop_check = 0;
         bool status_greedy_sampling = false;
         while (generated < max_tokens && !worker_should_interrupt(w)) {
@@ -11483,6 +11541,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
 
                 if (ds4_token_is_thinking_control(w->engine, token))
                     thinking_start = stream.in_think ? w->transcript.len : -1;
+                else if (stream.in_think) thinking_tokens++;
                 const bool next_greedy =
                     !sample_tool_syntax && agent_stream_wants_greedy_sampling(&stream);
                 if (next_greedy != status_greedy_sampling) {
@@ -11697,6 +11756,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
 
         agent_tool_observation observation;
         agent_tool_observation_init(&observation);
+        char round[41] = {0};
         if (early_tool_error) {
             const char *event = "Edit rejected before execution";
             chatlog_record(&w->chatlog, "event", event, strlen(event));
@@ -11726,8 +11786,19 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                 agent_glm_syntax_reminder : tool_syntax == AGENT_TOOL_SYNTAX_DSML41 ?
                 agent_dsml41_syntax_reminder : agent_dsml_syntax_reminder);
         } else {
+            if (!carried_generation && agent_loop_escaping_enabled(w))
+                agent_loop_begin_round(round, &w->transcript, assistant_start, thinking_tokens);
             agent_tool_observation_free(&observation);
-            observation = agent_execute_tool_observation(w, &dsml.calls);
+            observation = agent_execute_tool_observation(w, &dsml.calls, round);
+        }
+        if (round[0] && !agent_loop_escaping_enabled(w)) round[0] = 0;
+        if (agent_loop_record_round(&loop, round) == 3) {
+            agent_trace(w, "tool loop copies=3 thinking=%d generated=%d", thinking_tokens, generated);
+            agent_publish_system_status(w, "Repeated reasoning and tool results. Asking the model to change approach.");
+            agent_tool_observation_puts(&observation,
+                "\n[Agent reminder] You repeated the same reasoning and tool calls three times "
+                "and got the same results. Unless you are deliberately monitoring something, "
+                "use the result above and take a different next step.\n");
         }
         int projected_tokens = 0;
         int result_reserve = agent_tool_result_reserve_tokens(w);
@@ -11787,6 +11858,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
 
         char *queued_user = worker_request_queued_user_drain(w);
         if (queued_user && queued_user[0]) {
+            loop.copies = 0;
             agent_trace_text(w, "queued_user", queued_user, strlen(queued_user));
             if (!agent_worker_append_user(w, queued_user, compact_err, sizeof(compact_err))) {
                 free(queued_user);
@@ -11805,6 +11877,11 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             pthread_mutex_unlock(&w->mu);
         }
         free(queued_user);
+        if (loop.copies > 3 && agent_loop_escaping_enabled(w)) {
+            agent_trace(w, "tool loop copies=%d pausing", loop.copies);
+            agent_set_error(w, "Paused after the same reasoning, tool calls and results repeated despite a reminder.");
+            return 1;
+        }
         continue;
 
 observation_error:
