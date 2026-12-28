@@ -85163,6 +85163,7 @@ static bool m5_restore_prompt(ds4_session *s, int pos) {
     g->aligned_end = g->pos = cp->pos;
     g->mtp_pos = 0;
     g->mtp_h_rows = g->mtp_h ? 1u : 0u;
+    s->m5_rewind_end = 0;
     s->m5_argmax_valid = false;
     return true;
 }
