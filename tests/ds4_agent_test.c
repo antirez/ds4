@@ -1486,6 +1486,26 @@ static void test_thinking_loop_scope(void) {
     AGENT_TEST_ASSERT(!agent_stream_can_escape_loop(&s));
 }
 
+#ifdef DS4_AGENT_CURL
+static void test_api_idle_timeout(void) {
+    agent_worker w = {0};
+    pthread_mutex_init(&w.mu, NULL);
+    api_reply r = {.w = &w, .last_progress = now_sec() - 601};
+    AGENT_TEST_ASSERT(!api_cancel(&r, 0, 0, 100, 50));  /* uploading history */
+    AGENT_TEST_ASSERT(!api_cancel(&r, 0, 0, 100, 50));
+    r.last_progress -= 601;
+    AGENT_TEST_ASSERT(!api_cancel(&r, 0, 3, 100, 100));
+    r.last_progress -= 601;
+    AGENT_TEST_ASSERT(!api_cancel(&r, 0, 6, 100, 100)); /* SSE ping */
+    r.last_progress -= 601;
+    AGENT_TEST_ASSERT(api_cancel(&r, 0, 6, 100, 100));
+    AGENT_TEST_ASSERT(strstr(r.error, "No API traffic"));
+    w.interrupt = true;
+    AGENT_TEST_ASSERT(api_cancel(&r, 0, 7, 100, 100));
+    pthread_mutex_destroy(&w.mu);
+}
+#endif
+
 int main(int argc, char **argv) {
     if ((argc == 3 || argc == 4) && !strcmp(argv[1], "--image-session"))
         return test_image_session(argv[2], argc == 4 ? argv[3] : NULL);
@@ -1493,6 +1513,9 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "--think-fixture")) return test_v41_thinking(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "--terminal-driver")) return test_terminal_driver();
     if (argc == 3 && !strcmp(argv[1], "--terminal-fixtures")) test_output_dir = argv[2];
+#ifdef DS4_AGENT_CURL
+    test_api_idle_timeout();
+#endif
     test_thinking_period();
     test_tool_loop();
     test_thinking_loop_scope();

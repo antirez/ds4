@@ -37,6 +37,8 @@ typedef struct {
     agent_buf text, line, event, details, reasoning;
     api_call *calls;
     int count, prompt_tokens, completion_tokens;
+    curl_off_t received, sent;
+    double last_progress;
     bool summary, sse, done;
     char *finish;
     char error[256];
@@ -444,9 +446,22 @@ static size_t api_receive(char *p, size_t size, size_t count, void *data) {
     return len;
 }
 
+/* A dead connection can leave us blocked after connect, even mid-upload.
+ * Limit silence, not the length of a turn. SSE keepalives count too. */
 static int api_cancel(void *data, curl_off_t dt, curl_off_t dn, curl_off_t ut, curl_off_t un) {
-    (void)dt; (void)dn; (void)ut; (void)un;
-    return worker_should_interrupt(data);
+    (void)dt; (void)ut;
+    api_reply *r = data;
+    if (worker_should_interrupt(r->w)) return 1;
+    double now = now_sec();
+    if (dn != r->received || un != r->sent) {
+        r->received = dn;
+        r->sent = un;
+        r->last_progress = now;
+    } else if (now - r->last_progress >= 600) {
+        strcpy(r->error, "No API traffic for 10 minutes. No tools executed.");
+        return 1;
+    }
+    return 0;
 }
 
 static void api_number(agent_buf *b, const char *field, double value) {
@@ -550,11 +565,13 @@ static bool api_complete(agent_worker *w, api_reply *r, bool summary) {
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 30L);
+    curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, api_receive);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, r);
     curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, api_cancel);
-    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, w);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, r);
     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    r->last_progress = now_sec();
     CURLcode rc = curl_easy_perform(curl);
     long status = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
