@@ -90381,11 +90381,14 @@ int ds4_sessions_eval_batch(ds4_decode_item *items, int count,
     }
 
 #ifndef DS4_NO_GPU
-    if (e->backend == DS4_BACKEND_CUDA) {
-        return ds4_sessions_eval_batch_cuda(items, count, err, errlen);
-    }
-    if (ds4_sessions_eval_batch_metal_supported(items, count, e)) {
-        return ds4_sessions_eval_batch_native(items, count, e, NULL, NULL, err, errlen);
+    /* Mistral 5 owns m5_graph. The generic batch paths use graph instead. */
+    if (!ds4_model_is_mistral5()) {
+        if (e->backend == DS4_BACKEND_CUDA) {
+            return ds4_sessions_eval_batch_cuda(items, count, err, errlen);
+        }
+        if (ds4_sessions_eval_batch_metal_supported(items, count, e)) {
+            return ds4_sessions_eval_batch_native(items, count, e, NULL, NULL, err, errlen);
+        }
     }
 #endif
 
@@ -90456,14 +90459,16 @@ int ds4_sessions_eval_batch_with_prefill(
         return ds4_sessions_eval_batch_native(items, count, prefill_session->engine,
                                               prefill_session, prefill_prompt, err, errlen);
 #endif
-    if (prefill_session->engine->backend == DS4_BACKEND_CUDA) {
-        return ds4_sessions_eval_batch_with_prefill_cuda(
-                items, count, prefill_session, prefill_prompt, err, errlen);
-    }
-    if (ds4_sessions_eval_batch_with_prefill_metal_supported(
-                items, count, prefill_session, prefill_prompt)) {
-        return ds4_sessions_eval_batch_with_prefill_metal(
-                items, count, prefill_session, prefill_prompt, err, errlen);
+    if (!ds4_model_is_mistral5()) {
+        if (prefill_session->engine->backend == DS4_BACKEND_CUDA) {
+            return ds4_sessions_eval_batch_with_prefill_cuda(
+                    items, count, prefill_session, prefill_prompt, err, errlen);
+        }
+        if (ds4_sessions_eval_batch_with_prefill_metal_supported(
+                    items, count, prefill_session, prefill_prompt)) {
+            return ds4_sessions_eval_batch_with_prefill_metal(
+                    items, count, prefill_session, prefill_prompt, err, errlen);
+        }
     }
 #endif
 
