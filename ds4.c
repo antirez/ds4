@@ -76334,6 +76334,23 @@ static bool m5_graph_mtp_predict(ds4_m5_gpu_graph *g, const ds4_model *m, const 
                                  uint32_t h_row, int tok, float *logits_out) {
     return m5_graph_mtp_predict_ex(g, m, w, h_row, tok, logits_out, NULL);
 }
+
+/* The pending token ends the suffix. Scan newest first so ties prefer recent edits. */
+static int m5_lookup_draft(const ds4_tokens *history, int first_token) {
+    const int n = history->len;
+    int best = 7, draft = -1;
+    for (int end = n - 2; end >= best && n - end <= 8192; end--) {
+        if (history->v[end] != first_token) continue;
+        int len = 1;
+        while (len <= end && len < 64 && history->v[end - len] == history->v[n - len]) len++;
+        if (len > best) {
+            best = len;
+            draft = history->v[end + 1];
+            if (best == 64) break;
+        }
+    }
+    return draft;
+}
 #endif
 
 static int mistral5_first_token_test(const ds4_engine *e, const ds4_tokens *prompt,
@@ -94445,25 +94462,6 @@ fail:
     snprintf(err, errlen, "V4.1 DSpark draft/verification failed at position %u", g->pos);
     if (e->tp.active) ds4_tp_mark_failed(e->tp.ctx);
     return -1;
-}
-#endif
-
-#ifdef DS4_HAS_MISTRAL5_GPU
-/* The pending token ends the suffix. Scan newest first so ties prefer recent edits. */
-static int m5_lookup_draft(const ds4_tokens *history, int first_token) {
-    const int n = history->len;
-    int best = 7, draft = -1;
-    for (int end = n - 2; end >= best && n - end <= 8192; end--) {
-        if (history->v[end] != first_token) continue;
-        int len = 1;
-        while (len <= end && len < 64 && history->v[end - len] == history->v[n - len]) len++;
-        if (len > best) {
-            best = len;
-            draft = history->v[end + 1];
-            if (best == 64) break;
-        }
-    }
-    return draft;
 }
 #endif
 
