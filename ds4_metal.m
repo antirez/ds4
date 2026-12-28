@@ -4929,6 +4929,9 @@ static NSString *ds4_gpu_full_source(void) {
         @[@"DS4_METAL_QWEN4_SOURCE",      @"metal/qwen4.metal"],
         @[@"DS4_METAL_QWEN4_VISION_SOURCE", @"metal/qwen4_vision.metal"],
         @[@"DS4_METAL_MISTRAL5_SOURCE",   @"metal/mistral5.metal"],
+#ifdef DS4_GLM54
+        @[@"DS4_METAL_GLM54_SOURCE",      @"metal/glm54.metal"],
+#endif
     ];
 
     /* ds4-agent can chdir into a project before initializing Metal. Prefer

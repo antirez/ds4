@@ -158,6 +158,27 @@ Pick one, then run `./ds4`. Both files include the vision encoder, the MTP layer
 38.15 GiB n-gram table. DwarfStar reads the table from disk by default.
 See the [Qwen4 guide](QWEN4_35B.md) for memory use and quality checks.
 
+## GLM 5.4 (experimental Metal CLI)
+
+`ds4-glm54` reads the [RadixArk MXFP4/FP8 checkpoint](https://huggingface.co/RadixArk/GLM-5.4-MXFP4-FP8)
+directly. Point `-m` at the directory containing `config.json`, `tokenizer.json`,
+the safetensors index and the shards. The download is about 384 GiB. Use a
+512 GiB Apple silicon Mac and start with a short prompt.
+
+```sh
+make ds4-glm54
+./ds4-glm54 -m "$GLM54_DIR" -p 'What is 7 + 5? Answer with just the number.' -n 256
+```
+
+The CLI prints reasoning and answer tokens as it generates them. `--raw` starts
+a text continuation with `[gMASK]<sop>` instead of a chat turn. `--tokenize`
+prints prompt IDs without loading weights. `--logits FILE` saves the first
+next-token distribution as 154,880 unnormalized float32 scores.
+
+This target runs greedy text generation one token at a time, including prefill.
+It does not support images, MTP or `ds4-server`. Run `make test-glm54` to check
+the Metal attention and indexer kernels without the checkpoint.
+
 ## GLM 5.3 Flash
 
 | Target | Approximate file size | Use |
