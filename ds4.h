@@ -288,6 +288,14 @@ int ds4_engine_vision_encode_memory(ds4_engine *e,
                                     char *error,
                                     size_t error_cap);
 void ds4_vision_embedding_free(ds4_vision_embedding *embedding);
+/* V4.1 can match the live conversation before running the vision tower.
+ * A cached natural embedding may supply its geometry and pixel fingerprint
+ * instead of decoding the same bytes again. No output row data is allocated. */
+int ds4_prompt_plan_deepseek41_image(ds4_engine *e, ds4_tokens *tokens,
+                                    ds4_vision_span *span,
+                                    const uint8_t *encoded, size_t len,
+                                    const ds4_vision_embedding *cached,
+                                    char *err, size_t errlen);
 int ds4_prompt_append_vision(ds4_engine *e,
                              ds4_tokens *tokens,
                              ds4_vision_span *span,
@@ -457,6 +465,8 @@ typedef enum {
  * state is refilled from scratch. */
 #define DS4_SESSION_SYNC_INTERRUPTED 2
 int ds4_session_sync(ds4_session *s, const ds4_tokens *prompt, char *err, size_t errlen);
+/* V4.1 spans fully covered by a verified live prefix may omit data.
+ * Both ranks reject missing rows if any part of the prefix has changed. */
 int ds4_session_sync_multimodal(ds4_session *s,
                                 const ds4_tokens *prompt,
                                 const ds4_vision_span *images,
