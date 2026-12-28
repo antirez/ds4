@@ -11,9 +11,12 @@
 #define DS4_KVSTORE_FIXED_HEADER 48u
 #define DS4_KVSTORE_DEFAULT_MB 4096
 #define DS4_KVSTORE_HIT_HALF_LIFE_SECONDS (6ull * 60ull * 60ull)
+
+#define DS4_KVSTORE_EXT_TOOL_MAP          (1u << 0)
 #define DS4_KVSTORE_EXT_RESPONSES_VISIBLE (1u << 1)
 #define DS4_KVSTORE_EXT_THINKING_VISIBLE  (1u << 2)
 #define DS4_KVSTORE_EXT_SESSION_TITLE     (1u << 3)
+#define DS4_KVSTORE_EXT_SESSION_IMAGES    (1u << 4)
 
 typedef enum {
     DS4_KVSTORE_REASON_UNKNOWN   = 0,
@@ -122,12 +125,26 @@ char *ds4_kvstore_render_tokens_text(ds4_engine *engine,
                                      size_t *out_len);
 bool ds4_kvstore_byte_prefix_match(const char *text, size_t text_len,
                                    const char *prefix, size_t prefix_len);
+size_t ds4_kvstore_visible_suffix_offset(ds4_engine *engine, const ds4_tokens *kv,
+                                         const char *text, size_t matched);
 void ds4_kvstore_tokens_copy_prefix(ds4_tokens *dst, const ds4_tokens *src, int n);
 void ds4_kvstore_build_prompt_from_exact_prefix_and_text_suffix(
         ds4_engine *engine,
         const ds4_tokens *exact_prefix,
         const char *suffix_text,
         ds4_tokens *out);
+
+int ds4_kvstore_store_len(const ds4_kvstore *kc, int tokens);
+int ds4_kvstore_chat_anchor_pos(const ds4_kvstore *kc,
+                                const ds4_tokens *prompt,
+                                int user_token_id,
+                                int assistant_token_id);
+int ds4_kvstore_continued_store_target(const ds4_kvstore *kc, int live_tokens);
+void ds4_kvstore_note_store(ds4_kvstore *kc, int tokens);
+int ds4_kvstore_suppress_continued_store(ds4_kvstore *kc, int tokens);
+void ds4_kvstore_restore_suppressed_continued(ds4_kvstore *kc,
+                                              int old_tokens,
+                                              int suppressed_tokens);
 
 bool ds4_kvstore_file_size_fits(const ds4_kvstore *kc,
                                 uint64_t text_bytes,
@@ -157,6 +174,21 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
                                         const ds4_kvstore_trailer_hooks *hooks,
                                         char *err,
                                         size_t err_len);
+bool ds4_kvstore_store_live_prefix(ds4_kvstore *kc,
+                                   ds4_engine *engine,
+                                   ds4_session *session,
+                                   const ds4_tokens *tokens,
+                                   int store_len,
+                                   const char *reason,
+                                   const ds4_kvstore_trailer_hooks *hooks,
+                                   char *err,
+                                   size_t err_len);
+bool ds4_kvstore_maybe_store_continued(ds4_kvstore *kc,
+                                       ds4_engine *engine,
+                                       ds4_session *session,
+                                       const ds4_kvstore_trailer_hooks *hooks,
+                                       char *err,
+                                       size_t err_len);
 int ds4_kvstore_try_load_text(ds4_kvstore *kc,
                               ds4_engine *engine,
                               ds4_session *session,

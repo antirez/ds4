@@ -103,7 +103,6 @@
  *
  */
 
-#include "cut.h"
 #include <termios.h>
 #include <unistd.h>
 #include <stdlib.h>
@@ -117,7 +116,6 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 #include <stdint.h>
-#include <poll.h>
 #include "linenoise.h"
 
 static struct {
@@ -130,13 +128,6 @@ static int terminalWrite(int fd, const char *text, size_t len) {
     while (len) {
         ssize_t n = write(fd, text, len);
         if (n < 0 && errno == EINTR) continue;
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            struct pollfd p = {.fd = fd, .events = POLLOUT};
-            const int ready = poll(&p, 1, 2000);
-            if (ready > 0 || (ready < 0 && errno == EINTR)) continue;
-            errno = EAGAIN;
-            return -1;
-        }
         if (n <= 0) { if (!n) errno = EIO; return -1; }
         text += n;
         len -= (size_t)n;
@@ -185,6 +176,7 @@ void linenoiseEndUpdate(void) {
 #define LINENOISE_MAX_LINE (1024*1024)      // That will get dynamically allocated
 #define LINENOISE_INITIAL_BUFLEN 4096
 #define PASTE_FOLD_THRESHOLD 200            // Min bytes to fold a single-line paste.
+#define PASTE_FOLD_CONTEXT 8                // Context chars kept around generic folds.
 #define HISTORY_FOLD_THRESHOLD 4096         // Min bytes to fold single-line history.
 #define HISTORY_FOLD_MULTILINE_LINES 16     // Min lines to fold shorter history.
 #define HISTORY_FOLD_CONTEXT 96             // Context chars kept around history folds.

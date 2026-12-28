@@ -4,6 +4,7 @@
 #include "product.h"
 #if defined(__aarch64__) && defined(__ARM_NEON) && __BYTE_ORDER__==__ORDER_LITTLE_ENDIAN__
 #include <arm_neon.h>
+#define LLMS_DS4_TABLE615_AVAILABLE 1
 typedef struct { uint8x16_t lo[128],hi[128]; } table615;
 static void prepare615(table615 *t,const product603 *p) {
     for(unsigned i=p->lo;i<=p->hi;i++){

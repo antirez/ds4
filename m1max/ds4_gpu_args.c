@@ -5,7 +5,6 @@
  * directly (mirroring the rest of the tree's separation between .c and
  * .cu compilation units).
  */
-#include "cut.h"
 #include "ds4_gpu_args.h"
 
 #include <ctype.h>

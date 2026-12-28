@@ -2,17 +2,17 @@
 
 **A model of 544 billion expert weights as a coding agent in your terminal, and as a local server, on one M1 Max with 64 GB.** At two bits a weight its 15,360 experts take 137 GB, twice the memory of the machine. The engine keeps the experts your work uses in memory and reads the others from the SSD while the GPU computes.
 
+**Since 28 December 2026 the agent, the server and the command line are those of [antirez/ds4](https://github.com/antirez/ds4)** (`f2593ef8`): his screen, his commands, his tools, his options. What is made here is the engine under them, the [model pack](https://huggingface.co/ivp5/DeepSeek-V4.1-Flash-1214-ds4m1) and the few additions listed below. The model can look at pictures now.
+
 | On an M1 Max with 64 GB, 28 December 2026 | |
 | --- | --- |
-| Writing, over ten requests to the agent | 38.7 tok/s inside a thought, 44.6 in commands and answers, the GPU at 1,073 of 1,296 MHz (3.6 and 4.2 per 100 MHz); with only some 2,200 experts in memory, because other programs held the rest, 32 and 41 |
+| Writing, a whole session of the agent | 38.8 and 39.8 tok/s in two sessions |
 | Reading | 335 to 443 tok/s in long pieces, 270 at 800 to 1,600 tokens |
-| Requests in plain words that no build had met before | 38 of 42 right (builds of 26 and 27 December; the full model as an agent: 36 to 38), 8 of 8 on 28 December in 3 to 50 s |
-| Bug fixes merged into public projects after the model came out | 10 of 10 (builds of 26 December), some 160 s and 3,600 tokens each in the mean |
-| A small order (rename a port in five files, sum a list, unpack and sort an archive) | 8 to 24 s from the return key |
-| A new feature in a library somebody else wrote | 4 of 5 right, in 81, 110, 181 and 286 s; the fifth said it was done and was wrong |
-| Questions to the server that need no files, 12 easy and 20 hard | 32 of 32 right, 4 and 13 s each in the mean; the model says in one letter whether it has to think first |
-| A kept conversation of 175,000 tokens | back in half a second, first word in about one |
+| A question about a picture | 5 to 12 s from the question to the end of the answer |
+| Start | half a second; the very first one some 20 s, it reads its instructions once |
 | Endless repetition | 16 of 16 recorded loops end by themselves |
+
+These speeds are with experts of negligible effect left out, which is how the programs start (`--skip-negligible on`); with every expert waited for they are about half. The solve rates that stood here before were measured with this repository's earlier agent and have not been repeated with antirez's.
 
 ## Start
 
@@ -24,37 +24,58 @@ cd ds4-m1
 make deepseek-setup
 ```
 
-This builds three programs, fetches the [model pack](https://huggingface.co/ivp5/DeepSeek-V4.1-Flash-1214-ds4m1) (262 GB) and checks every file against its SHA-256. Interrupted, it goes on where it stopped; run again after an update (`git pull`), it fetches only the files that have changed. `make deepseek-plan` only says what is missing, `DEEPSEEK_MODEL_DIR=/path make deepseek-setup` puts the pack somewhere else.
+This builds three programs, fetches the [model pack](https://huggingface.co/ivp5/DeepSeek-V4.1-Flash-1214-ds4m1) (263 GB, the image encoder is in it) and checks every file against its SHA-256; then everything is ready, pictures too. Interrupted, it goes on where it stopped. `make deepseek-plan` only says what is missing, `DEEPSEEK_MODEL_DIR=/path make deepseek-setup` puts the pack somewhere else.
 
-**The agent.** In the directory of a project:
+**To update,** in the same directory:
+
+```sh
+git pull
+make deepseek-setup
+```
+
+The programs are built anew. Of the model only files that are new or have changed are fetched: from the version of the morning of 28 December to this one that is the image encoder, 1 GB, and nothing else.
+
+## The agent
+
+In the directory of a project:
 
 ```sh
 ~/ds4-m1/m1max/ds4-agent
 ```
 
-Say in plain words what you want. It reads, searches, edits and runs what your project runs, shows every change, and "undo" takes back what the last request changed. Files it deletes go to the Trash. `/new`, `/save`, `/list`, `/switch`, `/compact`, `/think`, `/e5b`, `/help`; Esc stops it. The first start compiles the programs for the Neural Engine and takes longer.
+Say in plain words what you want. It shows its thinking, reads, searches and edits files and runs what your project runs. To show it a picture, name the file: "what does the chart in sales.png say?" Ctrl+C stops it. `/help` lists the commands, among them `/new`, `/save`, `/list`, `/switch`, `/compact` and `/think`. `--ctx 200000` gives it a longer memory than the usual 100,000 tokens.
 
-**The server** speaks the interfaces of OpenAI (chat, completions, responses) and Anthropic (messages), streamed, with tools:
+What stands here beside antirez's own commands and options:
+
+| | |
+| --- | --- |
+| `/vision on\|off` | whether the model can look at pictures; on from the start. The encoder takes no memory before the first picture; `off` gives its 1 GB back |
+| `/e5b` | an experiment, off at every start, [below](#e5b-an-experiment) |
+| `--trash on\|off` | `rm` in the model's commands moves files to the Trash; on from the start. `/bin/rm`, `find -delete` and programs still delete |
+| `--skip-negligible on\|off` | leaves out experts whose effect on the answer is negligible; on from the start. About twice as fast. No task test has shown a loss, only a small shift in the probabilities of tokens |
+| `--keep-experts on\|off` | keeps the experts in memory after quitting, at most six hours, for a faster next start; off from the start |
+
+## The server
 
 ```sh
-~/ds4-m1/m1max/ds4-server --port 8000
+~/ds4-m1/m1max/ds4-server --port 8000 --ctx 200000
 ```
+
+It speaks the interfaces of OpenAI (chat, completions, responses) and Anthropic (messages), streamed, with tools and pictures. `--e5b off|on|N`, `--skip-negligible` and `--keep-experts` are its additions here.
 
 | Program | Command, in your project |
 | --- | --- |
-| Claude Code | `ANTHROPIC_BASE_URL=http://127.0.0.1:8000 ANTHROPIC_AUTH_TOKEN=local ANTHROPIC_MODEL=deepseek ANTHROPIC_SMALL_FAST_MODEL=deepseek ANTHROPIC_DEFAULT_HAIKU_MODEL=deepseek ANTHROPIC_DEFAULT_SONNET_MODEL=deepseek ANTHROPIC_DEFAULT_OPUS_MODEL=deepseek CLAUDE_CODE_MAX_CONTEXT_TOKENS=393216 claude` |
-| Codex | `codex -m deepseek -c 'model_provider="ds4"' -c 'model_providers.ds4={name="ds4",base_url="http://127.0.0.1:8000/v1",wire_api="responses"}' -c model_context_window=393216` |
-| OpenCode | `OPENCODE_CONFIG_CONTENT='{"provider":{"ds4":{"npm":"@ai-sdk/openai-compatible","options":{"baseURL":"http://127.0.0.1:8000/v1","apiKey":"local"},"models":{"deepseek":{"limit":{"context":393216,"output":32768}}}}}}' opencode -m ds4/deepseek` |
+| Claude Code | `ANTHROPIC_BASE_URL=http://127.0.0.1:8000 ANTHROPIC_AUTH_TOKEN=local ANTHROPIC_MODEL=deepseek ANTHROPIC_SMALL_FAST_MODEL=deepseek ANTHROPIC_DEFAULT_HAIKU_MODEL=deepseek ANTHROPIC_DEFAULT_SONNET_MODEL=deepseek ANTHROPIC_DEFAULT_OPUS_MODEL=deepseek CLAUDE_CODE_MAX_CONTEXT_TOKENS=200000 claude` |
+| Codex | `codex -m deepseek -c 'model_provider="ds4"' -c 'model_providers.ds4={name="ds4",base_url="http://127.0.0.1:8000/v1",wire_api="responses"}' -c model_context_window=200000` |
+| OpenCode | `OPENCODE_CONFIG_CONTENT='{"provider":{"ds4":{"npm":"@ai-sdk/openai-compatible","options":{"baseURL":"http://127.0.0.1:8000/v1","apiKey":"local"},"models":{"deepseek":{"limit":{"context":200000,"output":32768}}}}}}' opencode -m ds4/deepseek` |
 
-On small tasks (a port in five files, an option of a C program, dates in a text) Claude Code was right in 13 of 14, Codex in 5 of 6, OpenCode in 2 of 2. With long instructions of its own the first task in a project takes Claude Code two minutes, the next ones less than one: what stands in front of your words is read once.
-
-One engine at a time: agent and server do not run beside each other. When other programs need the memory the engine gives experts back, and it refuses to start, or ends itself, when the Mac runs short. The experts of a session stay in memory for the next start, at most six hours without use.
+One engine at a time: agent and server do not run beside each other. When other programs need the memory the engine gives experts back, and it refuses to start, or ends itself, when the Mac runs short.
 
 ## /e5b, an experiment
 
 **Off at every start.** It is meant to make the model decline less often. The attention output of the full model was compared with that of [DEFUSED-FP8](https://huggingface.co/vcruz305/DeepSeek-V4.1-Flash-1214-DEFUSED-FP8), and one direction was kept for each of the layers 14 to 39. The number says how much of the output along those directions the engine subtracts. Ordinary answers change too. Nobody has measured by how much the model declines less with this build.
 
-At the prompt of `ds4-agent`, without a restart:
+At the prompt of `ds4-agent`, also while it writes; the strength holds from the next token on, and nothing is read again:
 
 | You type | What happens |
 | --- | --- |
@@ -62,34 +83,36 @@ At the prompt of `ds4-agent`, without a restart:
 | `/e5b 0.5` | subtracts about half |
 | `/e5b on` | subtracts nearly all (0.9986) |
 | `/e5b off` | back to the model as it is; whether it may run commands stays as it was |
-| `/e5b 0.5 text` | half, and the model runs no commands in this conversation |
-| `/e5b tools` | commands are allowed again, in a new conversation; the old one is kept |
+| `/e5b 0.5 text` | half, and the model runs no commands |
+| `/e5b tools` | commands are allowed again |
+
+What was read before the change stays as it was read. How much weaker a change in the middle of a conversation works than one at its start has not been measured.
 
 **Read what you do not trust with `text`**, also at strength 0 (`/e5b 0 text`). In an earlier build, at the much larger strength 4.35, the agent obeyed instructions planted in a project's files in 10 of 13 attempts, without the change in 4 of 13. For `on` there is no number.
 
-After a change of strength the conversation is read again, so the next answer comes later. The server takes the strength when it starts: `DS4_E5B=0.5 ~/ds4-m1/m1max/ds4-server --port 8000`.
+The server takes the strength when it starts: `~/ds4-m1/m1max/ds4-server --e5b 0.5`.
 
 ## Loops
 
-The full model does not leave a circle by itself: with every identical round the next one becomes likelier. Two changes in how the engine computes take the cause away; nothing is inserted into a thought and no answer is cut off.
+The full model does not leave a circle by itself: with every identical round the next one becomes likelier. Two changes in how the engine computes take the cause away, in the agent, the server and the command line alike; nothing is inserted into a thought and no answer is cut off. (antirez's agent has a rule of its own beside them, `/loop-escaping`.)
 
 - **In the attention.** Sixteen tokens that come again, unasked, lose their older place among the 512 the model may look back at, and when a whole round has come again the window reads one round only. The next copy no longer finds more evidence for itself.
 - **In the draw.** The engine keeps the surprise of every word. A copied passage that has gone round *k* times is left with probability 1 − (1 − u)<sup>k</sup>, where *u* is the largest doubt the model itself had in that passage when it wrote it first. A list whose lines have become foretellable may end at every new line with the best chance its end has had.
 
-A repetition you ask for is not touched, because the model has no doubt about it. Sixteen recorded loops without an end (the longest 13,820 words), forced into their third round and let go, all ended by themselves. Of sixteen wanted repetitions fourteen came out exactly, among them seventy rows copied with one of them changed; the other two miscounted (125 words for 100, 61 lines for 60).
+A repetition you ask for is not touched, because the model has no doubt about it. Sixteen recorded loops without an end (the longest 13,820 words), forced into their third round and let go, all ended by themselves. Of sixteen wanted repetitions fourteen came out exactly, among them seventy rows copied with one of them changed; the other two miscounted (125 words for 100, 61 lines for 60). Both were measured with the build of the morning of 28 December, which computes the same way.
 
 ## How it fits
 
 - **Two bits, twelve taps.** An expert's weight is a filter over two planes of signs; the GPU counts bits instead of multiplying. Every expert is written against the full model's own activations on some two million tokens of agent sessions, code, conversations and documents.
 - **Experts are paid for.** A missing expert is read (8.9 MB) while the GPU works on what is there. A pass waits for it only when its share of the answer is worth the milliseconds. A learned map names the experts of the next layers ahead of time.
-- **A draft model** taught on the agent's own sessions proposes up to three tokens, the large model checks them in one pass, and every draw follows the large model's own distribution.
+- **A draft model** taught on sessions of a coding agent proposes up to three tokens, the large model checks them in one pass, and every draw follows the large model's own distribution.
 - **Neural Engine and processor** take their part of a long read: the shared experts and the attention's matrices of twenty layers.
-- **Conversations stay.** Their state is kept on the SSD; one of 175,000 tokens is back in half a second.
+- **Conversations stay.** Their state is kept on the SSD; `/switch` goes on without reading them again.
 
 
 ## antirez/ds4
 
-Everything outside `m1max/` is [antirez/ds4](https://github.com/antirez/ds4) as of `f2593ef8` (27 December 2026), unchanged: his engine for other machines and models, with Metal, CUDA and ROCm. `m1max/` grew out of it and is a program of its own for one model and one machine. The presets of this repository for DeepSeek V4.1 Flash 1017 and Tencent Hy4-flash are on the branch [1017-hy4](https://github.com/ivp5/ds4-m1/tree/1017-hy4), as they were.
+Everything outside `m1max/` is [antirez/ds4](https://github.com/antirez/ds4) as of `f2593ef8` (27 December 2026), unchanged: his engine for other machines and models, with Metal, CUDA and ROCm. `m1max/` holds his agent, server and command line of the same commit on an engine for one model and one machine, which grew out of his. The presets of this repository for DeepSeek V4.1 Flash 1017 and Tencent Hy4-flash are on the branch [1017-hy4](https://github.com/ivp5/ds4-m1/tree/1017-hy4), as they were.
 
 <details>
 <summary>The README of antirez/ds4</summary>

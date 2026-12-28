@@ -5,7 +5,6 @@
  * design doc docs/superpowers/specs/2026-05-26-multi-gpu-pp-v0-design.md
  * for the rationale. */
 
-#include "cut.h"
 #include "ds4_layer_pack.h"
 
 #include <stdio.h>

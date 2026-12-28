@@ -1,4 +1,3 @@
-#include "cut.h"
 #include "ds4_ssd.h"
 
 #include <ctype.h>
@@ -15,6 +14,60 @@
 #endif
 
 static const uint64_t DS4_GIB = 1024ull * 1024ull * 1024ull;
+
+bool ds4_parse_gib_arg(const char *s, uint64_t *bytes) {
+    if (bytes) *bytes = 0;
+    if (!s || !s[0] || !bytes) return false;
+
+    size_t len = strlen(s);
+    if (len > 2 &&
+        (s[len - 2] == 'g' || s[len - 2] == 'G') &&
+        (s[len - 1] == 'b' || s[len - 1] == 'B')) {
+        len -= 2;
+    }
+    if (len == 0) return false;
+    for (size_t i = 0; i < len; i++) {
+        if (!isdigit((unsigned char)s[i])) return false;
+    }
+
+    char numbuf[32];
+    if (len >= sizeof(numbuf)) return false;
+    memcpy(numbuf, s, len);
+    numbuf[len] = '\0';
+
+    errno = 0;
+    unsigned long long v = strtoull(numbuf, NULL, 10);
+    if (errno != 0 || v == 0 || v > UINT64_MAX / DS4_GIB) return false;
+
+    *bytes = (uint64_t)v * DS4_GIB;
+    return true;
+}
+
+bool ds4_parse_streaming_cache_experts_arg(const char *s,
+                                           uint32_t   *experts,
+                                           uint64_t   *bytes) {
+    if (experts) *experts = 0;
+    if (bytes) *bytes = 0;
+    if (!s || !s[0] || !experts || !bytes) return false;
+
+    const size_t len = strlen(s);
+    if (len > 2 &&
+        (s[len - 2] == 'g' || s[len - 2] == 'G') &&
+        (s[len - 1] == 'b' || s[len - 1] == 'B')) {
+        return ds4_parse_gib_arg(s, bytes);
+    }
+
+    for (size_t i = 0; i < len; i++) {
+        if (!isdigit((unsigned char)s[i])) return false;
+    }
+
+    errno = 0;
+    unsigned long v = strtoul(s, NULL, 10);
+    if (errno != 0 || v == 0 || v > UINT32_MAX) return false;
+
+    *experts = (uint32_t)v;
+    return true;
+}
 
 uint32_t ds4_ssd_cache_experts_for_byte_budget(uint64_t bytes,
                                                uint64_t per_expert_bytes) {

@@ -1,4 +1,4 @@
-"""Fetch the model pack for m1max/, check every file, say how to start. Run it again after an interruption: it goes on where it stopped.
+"""Fetch the model pack for m1max/, the image encoder with it, check every file, say how to start. Run it again after an interruption: it goes on where it stopped.
 make deepseek-setup    build the programs, then fetch and check the pack
 make deepseek-plan     only say what is missing
 DEEPSEEK_MODEL_DIR     another place for the pack than models/deepseek_1214"""
@@ -57,9 +57,7 @@ def main(again=False):
         return 1
     PACK.mkdir(parents=True, exist_ok=True)
     names = {name: (size, sha) for name, size, sha in FILES}
-    for name, _, _ in todo:
-        if (PACK / name).exists():
-            (PACK / name).unlink()
+    staged = {name for name, _, _ in todo}
     wait, runs, bad, told = [f[0] for f in todo], {}, [], 0.
     start, began = left, time.time()
     while wait or runs:
@@ -70,16 +68,12 @@ def main(again=False):
                 part(name).unlink()
             if have(name) < names[name][0]:
                 runs[name] = subprocess.Popen(['curl', '-q', '-fsSL', '--retry', '20', '--retry-delay', '3', '--retry-connrefused', '-C', '-', '-o', str(part(name)), HUB + name])
-            else:
-                part(name).rename(PACK / name)
         time.sleep(.5)
         for name, p in list(runs.items()):
             if p.poll() is None:
                 continue
             del runs[name]
-            if have(name) == names[name][0]:
-                part(name).rename(PACK / name)
-            else:
+            if have(name) != names[name][0]:
                 bad.append(name)
                 print('\ncurl ended with %d: %s. Run the setup again, it goes on from here.' % (p.returncode, name))
         now = time.time()
@@ -91,15 +85,24 @@ def main(again=False):
     print()
     if bad:
         return 1
-    new = [f for f in FILES if checked.get(f[0]) != stamp(PACK / f[0]) + ' ' + f[2]]
+    new = [f for f in FILES if f[0] in staged or checked.get(f[0]) != stamp(PACK / f[0]) + ' ' + f[2]]
     for i, (name, size, sha) in enumerate(new):
         print('\rChecking %d of %d files   ' % (i + 1, len(new)), end='', flush=True)
-        if digest(PACK / name) != sha:
-            (PACK / name).unlink()
+        source = part(name) if name in staged else PACK / name
+        actual = digest(source)
+        if name not in staged:
+            checked[name] = stamp(source) + ' ' + actual
+        if actual != sha:
+            if name in staged:
+                source.unlink()  # Only the incomplete download. Keep the working file.
             bad.append(name)
-        else:
+    # Leave every installed file in place on a failed download or checksum.
+    if not bad:
+        for name, _, sha in todo:
+            part(name).replace(PACK / name)
             checked[name] = stamp(PACK / name) + ' ' + sha
-            DONE.write_text(''.join('%s %s\n' % x for x in checked.items()))
+    if new:
+        DONE.write_text(''.join('%s %s\n' % x for x in checked.items()))
     if bad and not again:
         print('\n%d files are of an earlier version of the pack or were damaged; they are fetched anew.' % len(bad), flush=True)
         return main(True)

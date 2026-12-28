@@ -1,4 +1,3 @@
-#include "cut.h"
 #include "ds4_help.h"
 
 #include <stdbool.h>
@@ -6,357 +5,625 @@
 #include <string.h>
 #include <unistd.h>
 
-#include <stdlib.h>
-#include <stdint.h>
-extern int holds_engine_lock(void);
-__attribute__((used)) int (*const memguard_required)(void)=holds_engine_lock;
-const char ds4_adopted_cache_gib[] = "38.225";
-static const char *const ds4_defaults[][2] = {
-    {"LLMS_DS4_EXPERT_CACHE_GIB", ds4_adopted_cache_gib},
-    {"DS4_METAL_DISABLE_QUEUE_KEEPALIVE", "0"},
-    {"DS4_METAL_DISABLE_STREAMING_PREFILL_CACHE_SEED", "1"},
-    {"DS4_METAL_DISABLE_V41_BATCH_TOPK", "1"},
-    {"DS4_METAL_DISABLE_V41_WIDE_CHUNK", "1"},
-    {"DS4_METAL_STREAMING_EXPERT_PREAD_THREADS", "16"},
-    {"LLMS_DS4_A2R_BASE0", "1"},
-    {"LLMS_DS4_ADD6", "1"},
-    {"LLMS_DS4_ANE_DENSE", "1"},
-    {"LLMS_DS4_ANE_DENSE_ANY", "32"},
-    {"LLMS_DS4_ANE_DENSE_AOEARLY", "1"},
-    {"LLMS_DS4_ANE_DENSE_DIR", "pack"},
-    {"LLMS_DS4_ANE_DENSE_EARLY", "1"},
-    {"LLMS_DS4_ANE_DENSE_HANDOFF", "post"},
-    {"LLMS_DS4_ANE_DENSE_KEEPWARM_PROCS", "0,3,6,9,12,14,15,18"},
-    {"LLMS_DS4_ANE_DENSE_LAYERS", "20"},
-    {"LLMS_DS4_ANE_DENSE_MULTI", "1"},
-    {"LLMS_DS4_ANE_DENSE_QB_MODEL", "pack"},
-    {"LLMS_DS4_ANE_DENSE_WARM", "1"},
-    {"LLMS_DS4_ANE_DENSE_WIRED", "1"},
-    {"LLMS_DS4_ANE_NOCOMPILE", "1"},
-    {"LLMS_DS4_ANE_OAB_KEEPWARM_PROCS", "0,2,4,5,7,9,10,13,15,17,18"},
-    {"LLMS_DS4_ANE_OAB_LAYERS", "19"},
-    {"LLMS_DS4_ANE_OAB_MULTI", "1"},
-    {"LLMS_DS4_ANE_OAB_MULTI_MODEL", "pack"},
-    {"LLMS_DS4_ANE_OAB_WIRED", "0"},
-    {"LLMS_DS4_ANE_PAIROAB", "1"},
-    {"LLMS_DS4_ANE_POST_WAIT_MS", "60000"},
-    {"LLMS_DS4_ANE_PRELOAD", "1"},
-    {"LLMS_DS4_ANE_SHEXP", "1"},
-    {"LLMS_DS4_ANE_SHEXP_DIR", "pack"},
-    {"LLMS_DS4_ANE_SHEXP_HANDOFF", "cpu"},
-    {"LLMS_DS4_ANE_SHEXP_KA", "0"},
-    {"LLMS_DS4_ANE_SHEXP_LAYERS", "20"},
-    {"LLMS_DS4_ANE_SHEXP_ROUND", "128lpm24"},
-    {"LLMS_DS4_ANE_SHEXP_UNWIRED", "1"},
-    {"LLMS_DS4_ANE_SHEXP_WDPROG", "1"},
-    {"LLMS_DS4_ANE_T12_BG", "1"},
-    {"LLMS_DS4_ANE_T2", "32"},
-    {"LLMS_DS4_AOG_KSA", "1"},
-    {"LLMS_DS4_AO_OB_KS", "4"},
-    {"LLMS_DS4_AO_RB5", "1"},
-    {"LLMS_DS4_AO_RSG", "8"},
-    {"LLMS_DS4_AO_SPLIT_A", "576"},
-    {"LLMS_DS4_ATT2", "4"},
-    {"LLMS_DS4_ATT2_BYROWS", "16:8:5:4"},
-    {"LLMS_DS4_ATT2_H16", "2"},
-    {"LLMS_DS4_ATT2_H32", "1"},
-    {"LLMS_DS4_ATT2_PV2", "1"},
-    {"LLMS_DS4_ATT2_ROWSCALE", "1"},
-    {"LLMS_DS4_BATCH_MVEXT", "1"},
-    {"LLMS_DS4_BATCH_PREFETCH", "6"},
-    {"LLMS_DS4_BATCH_PREFETCH_MAX", "64"},
-    {"LLMS_DS4_BATCH_SPLIT", "listdedup4"},
-    {"LLMS_DS4_BS64_GDD", "3"},
-    {"LLMS_DS4_BS64_NPL", "6"},
-    {"LLMS_DS4_BS64_NPL_PF", "4"},
-    {"LLMS_DS4_BS64_RB", "1"},
-    {"LLMS_DS4_BS64_XPAR", "1"},
-    {"LLMS_DS4_BS_NOPREHALF", "1"},
-    {"LLMS_DS4_CB_LAZYABORT", "1"},
-    {"LLMS_DS4_CED_SP", "br:128"},
-    {"LLMS_DS4_COLD_REFILL", "1"},
-    {"LLMS_DS4_COMP_ROWS", "1"},
-    {"LLMS_DS4_COROUTE", "0.2lpm1.5"},
-    {"LLMS_DS4_COROUTE_CAP", "32"},
-    {"LLMS_DS4_COROUTE_CAP_MASS", "1"},
-    {"LLMS_DS4_COROUTE_CAP_QUAD", "2"},
-    {"LLMS_DS4_DECODE_AGING_CLOCK", "1"},
-    {"LLMS_DS4_DECODE_COROUTE", "0"},
-    {"LLMS_DS4_DECODE_ROUTE_BAND", "12-19:1.5"},
-    {"LLMS_DS4_DECODE_ROUTE_CUM", "0"},
-    {"LLMS_DS4_DECODE_ROUTE_HT", "0"},
-    {"LLMS_DS4_DECODE_ROUTE_LATE", "37:1.5"},
-    {"LLMS_DS4_DECODE_ROUTE_TOPK", "0"},
-    {"LLMS_DS4_DECODE_ROUTE_TOPK_LATE", "0:0"},
-    {"LLMS_DS4_DECODE_ROUTE_UNION", "0"},
-    {"LLMS_DS4_DEC_COLD", "3,1"},
-    {"LLMS_DS4_DOORBELL", "1"},
-    {"LLMS_DS4_DOWN_COLZ", "1"},
-    {"LLMS_DS4_DOWN_COLZ2", "1"},
-    {"LLMS_DS4_DOWN_G32_GROUP", "1"},
-    {"LLMS_DS4_DOWN_G32_NPL", "6"},
-    {"LLMS_DS4_DOWN_T8", "3"},
-    {"LLMS_DS4_DOWN_T8W", "1"},
-    {"LLMS_DS4_DSP41", "pack"},
-    {"LLMS_DS4_DSP41_ADAPT", "0.40"},
-    {"LLMS_DS4_DSP41_BANK", "pack"},
-    {"LLMS_DS4_DSP41_BGATE", "0"},
-    {"LLMS_DS4_DSP41_BLOCK", "3"},
-    {"LLMS_DS4_DSP41_RING", "64"},
-    {"LLMS_DS4_DSP41_SHORT", "pack"},
-    {"LLMS_DS4_DSPB_BATCH", "1"},
-    {"LLMS_DS4_DSPB_FULLMK", "0"},
-    {"LLMS_DS4_DSPB_SHORTHEAD", "2"},
-    {"LLMS_DS4_DSP_BANK_LEAN", "1"},
-    {"LLMS_DS4_DSP_BANK_SHM", "1"},
-    {"LLMS_DS4_DSP_BS64", "pack"},
-    {"LLMS_DS4_DSP_G32D", "pack"},
-    {"LLMS_DS4_DSP_HCF", "1"},
-    {"LLMS_DS4_DSP_PREENC", "0"},
-    {"LLMS_DS4_DSP_SHORT_Q2S", "1"},
-    {"LLMS_DS4_DSP_SS", "1"},
-    {"LLMS_DS4_DSP_TOPK", "2"},
-    {"LLMS_DS4_ED", "8"},
-    {"LLMS_DS4_EDF_NAP", "0.5"},
-    {"LLMS_DS4_EDF_NAP_READER", "1"},
-    {"LLMS_DS4_EDF_NAP_ZONE", "0.5"},
-    {"LLMS_DS4_EDF_WFE", "1"},
-    {"LLMS_DS4_ED_FLAG", "1"},
-    {"LLMS_DS4_ED_LA", "1"},
-    {"LLMS_DS4_ED_LA_AHEAD", "2"},
-    {"LLMS_DS4_ED_LA_CPU_SPLIT", "1"},
-    {"LLMS_DS4_ED_LA_I8", "1"},
-    {"LLMS_DS4_ELA_PROTECT", "1"},
-    {"LLMS_DS4_ELA_PSTAR", "0.6"},
-    {"LLMS_DS4_ELA_SHIFT", "2"},
-    {"LLMS_DS4_EMBD_CPU", "1"},
-    {"LLMS_DS4_ENGRAM_MM", "1"},
-    {"LLMS_DS4_ENG_PAR", "1"},
-    {"LLMS_DS4_EROWD_GD", "1"},
-    {"LLMS_DS4_EVICT_LAYER_W", "13-19:2"},
-    {"LLMS_DS4_EXPERT_NOCACHE", "1"},
-    {"LLMS_DS4_F16K2_NR", "4"},
-    {"LLMS_DS4_F32_ROWS", "1"},
-    {"LLMS_DS4_FIXSET_AGE", "0"},
-    {"LLMS_DS4_FIXSET_FIT", "0.3"},
-    {"LLMS_DS4_FIXSET_GUARD", "0.95"},
-    {"LLMS_DS4_G32D_FOLD", "1"},
-    {"LLMS_DS4_G32D_TG8", "1"},
-    {"LLMS_DS4_G32D_XJ", "1"},
-    {"LLMS_DS4_G32D_XJ4", "1"},
-    {"LLMS_DS4_GD_DRAIN", "1"},
-    {"LLMS_DS4_GRAMMAR_CHAIN", "1"},
-    {"LLMS_DS4_GRAMMAR_DEPTH", "1"},
-    {"LLMS_DS4_GTOPK", "0"},
-    {"LLMS_DS4_GUARDS", "1"},
-    {"LLMS_DS4_HCQ_ONEPASS", "1"},
-    {"LLMS_DS4_HC_FUSE1", "3"},
-    {"LLMS_DS4_HEAD_RS", "0"},
-    {"LLMS_DS4_HOTNESS_DECAY", "8"},
-    {"LLMS_DS4_HX_NORM", "1"},
-    {"LLMS_DS4_HX_PRODUCER", "1"},
-    {"LLMS_DS4_HX_TAIL", "1"},
-    {"LLMS_DS4_INDEX_ALL", "2"},
-    {"LLMS_DS4_INDEX_TOPK", "512"},
-    {"LLMS_DS4_K2F4_AO", "1"},
-    {"LLMS_DS4_K3DUAL", "1"},
-    {"LLMS_DS4_K3HC", "1"},
-    {"LLMS_DS4_K3X", "1"},
-    {"LLMS_DS4_K4X", "1"},
-    {"LLMS_DS4_KEEPBUSY", "0"},
-    {"LLMS_DS4_KVTAIL_LAST", "1"},
-    {"LLMS_DS4_KV_FP4", "0"},
-    {"LLMS_DS4_KV_HALF", "1"},
-    {"LLMS_DS4_LAG", "0"},
-    {"LLMS_DS4_LATCRIT", "2"},
-    {"LLMS_DS4_LOAD_DIRECT", "1"},
-    {"LLMS_DS4_MAINWFE", "1"},
-    {"LLMS_DS4_MAINWFE_PF", "1"},
-    {"LLMS_DS4_MQA7", "1"},
-    {"LLMS_DS4_MQA_ATTN", "1"},
-    {"LLMS_DS4_NO_CARRY", "0"},
-    {"LLMS_DS4_NPL45", "2"},
-    {"LLMS_DS4_PAD_TIGHT", "1"},
-    {"LLMS_DS4_PFU_LOADS", "48"},
-    {"LLMS_DS4_PFU_PRECISE", "1"},
-    {"LLMS_DS4_PLAG_DROP", "2"},
-    {"LLMS_DS4_PLAG_RENORM", "2"},
-    {"LLMS_DS4_PLAIN_MV_LEAN", "1"},
-    {"LLMS_DS4_PREAD_ALIGNED", "1"},
-    {"LLMS_DS4_PREAD_CHUNK", "1048576"},
-    {"LLMS_DS4_PREFILL_CAP", "256"},
-    {"LLMS_DS4_PREFILL_ROUTE_BONUS", "1.5*40"},
-    {"LLMS_DS4_PREFILL_ROUTE_COH", "1"},
-    {"LLMS_DS4_PWNORM", "1"},
-    {"LLMS_DS4_Q2S", "pack"},
-    {"LLMS_DS4_Q4G", "1"},
-    {"LLMS_DS4_Q4G_C32", "1"},
-    {"LLMS_DS4_Q4G_KSA", "1"},
-    {"LLMS_DS4_Q4G_KSP", "1"},
-    {"LLMS_DS4_Q4G_KSPLIT_BY_SHAPE", "5120:1280=8;5120:512=16;5120:32=32;2304:5120=4;8192:5120=4"},
-    {"LLMS_DS4_Q4G_KSPLIT_DEFAULT", "4"},
-    {"LLMS_DS4_Q4G_KSRB5", "1"},
-    {"LLMS_DS4_Q4G_PF", "1"},
-    {"LLMS_DS4_Q4G_PF2", "1"},
-    {"LLMS_DS4_Q4G_PF3", "2"},
-    {"LLMS_DS4_Q4G_RB", "5"},
-    {"LLMS_DS4_Q4G_XT", "1"},
-    {"LLMS_DS4_Q4L", "pack/dense_q4l_fq4both_q4s8e.idx"},
-    {"LLMS_DS4_Q4L_DSP", "pack"},
-    {"LLMS_DS4_Q4L_K2DUAL", "1"},
-    {"LLMS_DS4_Q4L_KGX", "1"},
-    {"LLMS_DS4_Q4L_KGX8", "1"},
-    {"LLMS_DS4_Q4L_NR0", "8"},
-    {"LLMS_DS4_Q4L_NR0_K34", "1"},
-    {"LLMS_DS4_Q4L_RSG", "4"},
-    {"LLMS_DS4_Q4S8", "1"},
-    {"LLMS_DS4_QKA_IDLE", "1"},
-    {"LLMS_DS4_QUEUE_LAYERS", "1"},
-    {"LLMS_DS4_R0PF", "0"},
-    {"LLMS_DS4_R0PF_DEC", "16"},
-    {"LLMS_DS4_RAGGED_AO", "1"},
-    {"LLMS_DS4_RAGGED_Q", "1"},
-    {"LLMS_DS4_RAGQ_S1_RSG", "1:8"},
-    {"LLMS_DS4_RAGQ_S2_RSG", "8"},
-    {"LLMS_DS4_RB_ASYNC", "skip"},
-    {"LLMS_DS4_REDU12", "1"},
-    {"LLMS_DS4_RESCUE_GATE", "0.35:5"},
-    {"LLMS_DS4_RINGPRE", "1"},
-    {"LLMS_DS4_ROPE_TAB", "1"},
-    {"LLMS_DS4_ROUTER41", "1"},
-    {"LLMS_DS4_ROUTER41_ROWS", "1"},
-    {"LLMS_DS4_ROUTER_MX8", "1"},
-    {"LLMS_DS4_ROUTER_MX8K", "1"},
-    {"LLMS_DS4_ROUTE_FILL", "1"},
-    {"LLMS_DS4_ROUTE_WNORM", "1"},
-    {"LLMS_DS4_ROUTING", "bonus"},
-    {"LLMS_DS4_ROWS256", "256"},
-    {"LLMS_DS4_ROWS_T4", "2"},
-    {"LLMS_DS4_SERVE_FAST", "1"},
-    {"LLMS_DS4_SHARE_SCRATCH", "1"},
-    {"LLMS_DS4_SHM_CACHE", "1"},
-    {"LLMS_DS4_SHM_KEEP_BUILDS", "1"},
-    {"LLMS_DS4_SHORT_PREFILL", "1000000"},
-    {"LLMS_DS4_SHORT_PREFILL_MAXPOS", "0"},
-    {"LLMS_DS4_SLAB_ONLY", "1"},
-    {"LLMS_DS4_SP_BATON", "0"},
-    {"LLMS_DS4_SP_COLD", "2,20"},
-    {"LLMS_DS4_SP_PUB256", "1"},
-    {"LLMS_DS4_SP_ROWS", "256"},
-    {"LLMS_DS4_SP_TAIL", "0"},
-    {"LLMS_DS4_SP_VROWS", "4"},
-    {"LLMS_DS4_SUB_DROP", "1"},
-    {"LLMS_DS4_T4PF", "1"},
-    {"LLMS_DS4_TK_IDXORD", "1"},
-    {"LLMS_DS4_V41_ROWS_ATTN", "1"},
-    {"LLMS_DS4_VPIPE", "2"},
-    {"LLMS_DS4_VPIPE_FIRST", "1"},
-    {"LLMS_DS4_IX_ONCE", "1"},
-};
-__attribute__((constructor)) static void llms_adopted_defaults(void) {
-    const char *off = getenv("LLMS_DS4_NO_ADOPTED");
-    if (off && *off && *off != '0') return;
-    for (size_t i=0; i<sizeof ds4_defaults/sizeof ds4_defaults[0]; ++i)
-        setenv(ds4_defaults[i][0],ds4_defaults[i][1],0);
-}
-void llms_adopted_engine_defaults(ds4_engine_options *e) {
-    if (e && !getenv("LLMS_DS4_1214_FIT")) ds4_apply_pack(e);
-    const char *off = getenv("LLMS_DS4_NO_ADOPTED"), *gib = getenv("LLMS_DS4_EXPERT_CACHE_GIB");
-    if ((off && *off && *off != '0') || !e || !gib || !*gib) return;
-    e->ssd_streaming = true;
-    const double g = atof(gib); const unsigned long long b = DS4_TRIPLE_BYTES;
-    if (!e->ssd_streaming_cache_bytes && g > 0.0 && b > 0ull) {
-        extern void ds4m1_auto_slots(uint64_t);
-        if (!e->ssd_streaming_cache_experts)
-            e->ssd_streaming_cache_experts = (uint32_t)((g * 1073741824.0) / (double)b);
-        else if (!getenv("LLMS_DS4_1214_ORDER")) return;
-        ds4m1_auto_slots(b);
-    }
+typedef struct {
+    const char *off;
+    const char *cyan;
+    const char *title;
+    const char *yellow;
+    const char *grey;
+    const char *red;
+    const char *white;
+    const char *bright;
+} help_colors;
+
+static help_colors help_make_colors(FILE *fp) {
+    bool color = isatty(fileno(fp));
+    help_colors c = {0};
+    if (!color) return c;
+    c.off = "\x1b[0m";
+    c.cyan = "\x1b[38;5;81m";
+    c.title = "\x1b[1;38;5;250m";
+    c.yellow = "\x1b[38;5;179m";
+    c.grey = "\x1b[38;5;240m";
+    c.red = "\x1b[38;5;203m";
+    c.white = "\x1b[38;5;252m";
+    c.bright = "\x1b[1;38;5;231m";
+    return c;
 }
 
-#include <limits.h>
-#if defined(__APPLE__)
-#include <mach-o/dyld.h>
-#endif
-static char root[PATH_MAX];
-__attribute__((constructor)) static void ds4m1_resolve_repo_paths(void) {
-    const char *ar = getenv("DS4_ASSET_ROOT");
-    if (ar && *ar) { if (!realpath(ar, root)) return; }
-    else {
-#if defined(__APPLE__)
-        char exe[PATH_MAX]; uint32_t n = sizeof exe;
-        if (_NSGetExecutablePath(exe, &n) || !realpath(exe, root)) return;
-#else
-        return;
-#endif
-        char *sl = strrchr(root, '/'); if (!sl) return; *sl = 0;
-    }
-    char lanes[PATH_MAX];
-    if(snprintf(lanes,sizeof lanes,"%s/lanes.txt",root)<(int)sizeof lanes)
-        setenv("LLMS_DS4_PSO_MAXT",lanes,0);
+static void title(FILE *fp, const help_colors *c, const char *s) {
+    fprintf(fp, "%s%s%s\n", c->title ? c->title : "", s, c->off ? c->off : "");
 }
 
-#include "pack_options.inc"
+static void title_red(FILE *fp, const help_colors *c, const char *s) {
+    fprintf(fp, "%s%s%s\n", c->red ? c->red : "", s, c->off ? c->off : "");
+}
 
-const char ds4_packed_source[65]=DS4_PACKED_SOURCE;
-
-static bool pack_override(const char *names, const char *key) {
-    const size_t n=strlen(key);
-    while (names && *names) {
-        const size_t k=strcspn(names,",");
-        if (k==n && !memcmp(names,key,n)) return true;
-        names+=k;
-        if (*names) ++names;
+static bool option_name_has_switch(const char *name) {
+    bool word_start = true;
+    while (*name) {
+        if (word_start && (*name == '-' || *name == '/')) return true;
+        word_start = (*name == ' ');
+        name++;
     }
     return false;
 }
-int ds4_apply_pack(ds4_engine_options *e) {
-    if (!e || !e->model_path) return 0;
-    const char *arg=e->model_path;
-    char loc[PATH_MAX], dir[PATH_MAX], val[PATH_MAX];
-    static char target[PATH_MAX];
-    if (!strcmp(arg,"ds4flash.gguf")) {
-        arg=getenv("DEEPSEEK_MODEL_DIR");
-        if (!arg || !*arg) {
-            if (snprintf(loc,sizeof loc,"%s/../models/deepseek_1214",root)>=(int)sizeof loc) return 0;
-            if (access(loc,F_OK) && snprintf(loc,sizeof loc,"%s/../../models/deepseek_1214",root)>=(int)sizeof loc) return 0;
-            arg=loc;
-        }
-    }
-    const bool named=arg==e->model_path;
-    if (realpath(arg,dir)) {
-        char *slash=strrchr(dir,'/');
-        if (slash && !strcmp(slash+1,DS4_1214_FILE)) *slash=0;
-        if (snprintf(target,sizeof target,"%s/%s",dir,DS4_1214_FILE)>=(int)sizeof target) *target=0;
-    }
-    if (access(target,R_OK)) {
-        if (named) return 0;
-        fprintf(stderr,"The model is not in %s. 'make deepseek-setup' in the repository fetches it; if it lies elsewhere, DEEPSEEK_MODEL_DIR names the directory.\n",arg);
-        exit(1);
-    }
-    e->model_path=target;
-    e->ssd_streaming=true;
-    const char *inherited=getenv("LLMS_DS4_1214_FIT");
-    if(inherited && *inherited && !strncmp(dir,inherited,strlen(dir)) &&
-       !strcmp(inherited+strlen(dir),"/FIRwide"))return 1;
 
-    setenv("LLMS_DS4_SHM_CACHE","1",0);
-    setenv("LLMS_DS4_SHM_KEEP_BUILDS","1",0);
-    for (size_t i=0;i<sizeof pack_options/sizeof *pack_options;i++) {
-        const char *key=pack_options[i].name;
-        const char *v=pack_options[i].value;
-        if (!v) continue;
-        { const char *mine=getenv("LLMS_DS4_KEEP_ENV"); if (pack_override(mine,key) && getenv(key)) continue; }
-        if (v[0]=='@') {
-            int n=snprintf(val,sizeof val,"%s%s",dir,v+1);
-            if (n<0 || n>=(int)sizeof val) { perror("1214 pack path");exit(2); }
-            v=val;
+static void print_colored_option_name(FILE *fp, const help_colors *c, const char *name) {
+    bool has_switch = option_name_has_switch(name);
+    bool word_start = true;
+    while (*name) {
+        const char *start = name;
+        while (*name && *name != ' ') name++;
+        bool is_option = !has_switch || *start == '-' || *start == '/' ||
+                         (word_start && has_switch && *start != '[');
+        const char *color = is_option ? c->cyan : c->bright;
+        if (color) fputs(color, fp);
+        fwrite(start, 1, (size_t)(name - start), fp);
+        if (color && c->off) fputs(c->off, fp);
+        if (*name == ' ') {
+            fputc(*name++, fp);
+            word_start = false;
         }
-        if (!strcmp(key,"LLMS_DS4_DSP41_SHORT") && access(v,R_OK)) {
-            perror(v); exit(2);
-        }
-        setenv(key,v,1);
     }
-    return 1;
 }
 
+static void opt(FILE *fp, const help_colors *c, const char *name, const char *desc) {
+    if (c->cyan) {
+        fputs("  ", fp);
+        print_colored_option_name(fp, c, name);
+        fprintf(fp, " %s|%s ", c->grey ? c->grey : "", c->grey ? c->off : "");
+        fprintf(fp, "%s%s%s\n", c->white ? c->white : "", desc,
+                c->white ? c->off : "");
+        return;
+    }
+
+    const int col = 30;
+    int n = (int)strlen(name);
+    if (n > col) {
+        fprintf(fp, "  %s\n      %s\n", name, desc);
+    } else {
+        fprintf(fp, "  %-30s %s\n", name, desc);
+    }
+}
+
+static void para(FILE *fp, const help_colors *c, const char *s) {
+    fprintf(fp, "%s%s%s\n",
+            c->yellow ? c->yellow : "", s, c->yellow ? c->off : "");
+}
+
+static bool streq(const char *a, const char *b) {
+    return a && b && strcmp(a, b) == 0;
+}
+
+static bool topic_is(const char *topic, const char *name) {
+    return topic && strcmp(topic, name) == 0;
+}
+
+static const char *tool_name(ds4_help_tool tool) {
+    switch (tool) {
+    case DS4_HELP_DS4: return "ds4";
+    case DS4_HELP_SERVER: return "ds4-server";
+    case DS4_HELP_AGENT: return "ds4-agent";
+    case DS4_HELP_BENCH: return "ds4-bench";
+    case DS4_HELP_EVAL: return "ds4-eval";
+    }
+    return "ds4";
+}
+
+static const char *tool_usage(ds4_help_tool tool) {
+    switch (tool) {
+    case DS4_HELP_DS4:
+        return "Usage: ds4 [(-p PROMPT | --prompt-file FILE)] [options]";
+    case DS4_HELP_SERVER:
+        return "Usage: ds4-server [options]";
+    case DS4_HELP_AGENT:
+        return "Usage: ds4-agent [options]";
+    case DS4_HELP_BENCH:
+        return "Usage: ds4-bench (--prompt-file FILE | --chat-prompt-file FILE) [options]";
+    case DS4_HELP_EVAL:
+        return "Usage: ds4-eval [options]";
+    }
+    return "Usage: ds4 [options]";
+}
+
+static const char *tool_summary(ds4_help_tool tool) {
+    switch (tool) {
+    case DS4_HELP_DS4:
+        return "Chat with a local DwarfStar model, run one-shot prompts, inspect models, or coordinate distributed inference.";
+    case DS4_HELP_SERVER:
+        return "Serve one loaded DwarfStar model through OpenAI, Responses, Anthropic, and completion-compatible HTTP APIs.";
+    case DS4_HELP_AGENT:
+        return "Run the native terminal coding agent with live tools, session save/restore, and a responsive prompt while the model works.";
+    case DS4_HELP_BENCH:
+        return "Measure prefill, decode, context growth, and KV-cache size across repeatable context frontiers.";
+    case DS4_HELP_EVAL:
+        return "Run the built-in reasoning, math, science, and security evaluation harness with a live terminal UI.";
+    }
+    return "";
+}
+
+static void print_model_runtime(FILE *fp, const help_colors *c,
+                                ds4_help_tool tool, bool full) {
+    title(fp, c, "Model And Runtime");
+    opt(fp, c, "-m, --model FILE", "GGUF model path. Default: ds4flash.gguf");
+    if (tool == DS4_HELP_DS4 || tool == DS4_HELP_AGENT || tool == DS4_HELP_SERVER) {
+        opt(fp, c, "--vision FILE", "Supply a vision encoder GGUF or override the one built into Qwen4-35B or Mistral 5.");
+    }
+#ifdef DS4_ROCM_BUILD
+    opt(fp, c, "--metal | --rocm | --cpu", "Select the backend explicitly.");
+    opt(fp, c, "--backend NAME", "Backend name: metal, rocm, or cpu.");
+#else
+    opt(fp, c, "--metal | --cuda | --cpu", "Select the backend explicitly.");
+    opt(fp, c, "--backend NAME", "Backend name: metal, cuda, or cpu.");
+    opt(fp, c, "--gpu-vram N[,N,...]|auto", "CUDA VRAM budgets per device, in GiB, or auto-detect free VRAM.");
+    opt(fp, c, "--gpu-devices N[,N,...]", "CUDA device indices used by multi-GPU placement.");
+    if (tool != DS4_HELP_EVAL) {
+        opt(fp, c, "--cuda-tensor-parallel", "Enable the paired DeepSeek tensor/expert path on an even multi-GPU CUDA placement.");
+    }
+#endif
+    if (tool != DS4_HELP_BENCH) {
+        opt(fp, c, "-c, --ctx N", "Allocated context tokens.");
+    }
+    if (tool == DS4_HELP_SERVER) {
+        opt(fp, c, "-n, --tokens N", "Default max output tokens when clients omit a limit.");
+    }
+    opt(fp, c, "-t, --threads N", "CPU helper threads for host-side/reference work.");
+    opt(fp, c, "--power N", "GPU duty-cycle target, 1..100. Default: 100");
+    opt(fp, c, "--ngrams-in-ram", "Preload Qwen BF16 n-grams into host RAM. The default reads selected rows from disk.");
+    opt(fp, c, "--ssd-streaming", "Metal/CUDA/ROCm: opt in to SSD-backed model streaming instead of full residency.");
+    opt(fp, c, "--ssd-streaming-cold", "SSD streaming: skip default popularity-based expert-cache preload.");
+    opt(fp, c, "--skip-negligible on|off", "Skip experts whose effect is negligible. About twice as fast; no loss seen in task tests, only a small shift in token probabilities. Default: on.");
+    opt(fp, c, "--keep-experts on|off", "Keep the experts in memory after quitting, up to 6 hours, for a faster next start. Default: off.");
+    opt(fp, c, "--ssd-streaming-cache-experts N|NGB", "SSD streaming cache target. N requests dynamic expert slots; NGB also reserves two full prefill layers. Either may be reduced to fit the model, graph, context, and backend working set.");
+    opt(fp, c, "--ssd-streaming-full-layers N", "GLM Metal streaming: keep the first N routed layers fully resident. Default: auto from NGB expert budget; use 0 to disable.");
+    opt(fp, c, "--ssd-streaming-preload-experts N", "SSD streaming: upfront popularity preload count. DeepSeek auto-seeds by default; GLM demand-fills unless N is explicit.");
+    opt(fp, c, "--simulate-used-memory NGB", "Diagnostic: lock N GiB before model load to simulate a smaller-memory machine.");
+    opt(fp, c, "--prefill-chunk N", "Graph prefill chunk size. Default: CUDA TP 2048; PRO long prompts 8192; others 4096.");
+    if (full) {
+        if (tool == DS4_HELP_EVAL || tool == DS4_HELP_BENCH) {
+            opt(fp, c, "--mtp-model FILE", "External MTP or DSpark support GGUF.");
+        }
+        if (tool == DS4_HELP_DS4 || tool == DS4_HELP_AGENT || tool == DS4_HELP_SERVER) {
+            opt(fp, c, "--mtp", "Enable model-embedded MTP speculation.");
+            opt(fp, c, "--mtp-model FILE", "External MTP or DSpark support GGUF.");
+            opt(fp, c, "--mtp-draft N", "Maximum autoregressive MTP draft tokens. Default: 1");
+            opt(fp, c, "--mtp-margin F", "Verifier confidence margin for fast MTP acceptance. Default: 3");
+            opt(fp, c, "--mtp-timing", "Enable embedded MTP and print acceptance/timing counters.");
+            opt(fp, c, "--dspark", "Enable DSpark using the support GGUF passed with --mtp-model.");
+            opt(fp, c, "--dspark-confidence F", "Enable DSpark with confidence pruning threshold 0..1. Greedy/opportunistic default: resident Spark Q2 0.4, two-Spark Flash Q2/MXFP4 0, Metal 0.6, other CUDA/ROCm 0.7; exact sampling: 0.8");
+            opt(fp, c, "--mtp-exact-sampling", "Preserve the ordinary temperature distribution instead of accepting target-matching greedy drafts directly.");
+            opt(fp, c, "--dspark-strict", "Load DSpark support but keep target-only decode.");
+        } else if (tool == DS4_HELP_BENCH) {
+            opt(fp, c, "--dspark", "Benchmark greedy DSpark using the support GGUF passed with --mtp-model.");
+            opt(fp, c, "--dspark-confidence F", "DSpark confidence pruning threshold 0..1.");
+        }
+        opt(fp, c, "--quality", "Prefer exact kernels where faster approximate paths exist.");
+        opt(fp, c, "--warm-weights", "Touch resident weights at startup to reduce first-use stalls.");
+        if (tool == DS4_HELP_DS4 || tool == DS4_HELP_BENCH) {
+            opt(fp, c, "--expert-profile FILE", "Metal-only: write routed expert locality/cache simulation JSON.");
+        }
+    }
+    fputc('\n', fp);
+}
+
+static void print_sampling(FILE *fp, const help_colors *c, bool full, ds4_help_tool tool) {
+    title(fp, c, "Prompt And Sampling");
+    opt(fp, c, "-n, --tokens N", tool == DS4_HELP_AGENT ?
+        "Limit each reply to N tokens, including thinking. Defaults to 1,000,000. Compaction preserves the count." :
+        "Maximum generated tokens.");
+    opt(fp, c, "--temp F", "Sampling temperature. 0 is greedy/deterministic.");
+    opt(fp, c, "--top-k N", "Keep the N most likely tokens (0 disables).");
+    opt(fp, c, "--presence-penalty F", "Subtract F from the score of each token already generated in this reply (-2 to 2).");
+    opt(fp, c, "--top-p F", "Nucleus sampling probability.");
+    opt(fp, c, "--min-p F", "Keep tokens scoring at least F times the top token.");
+    opt(fp, c, "--seed N", "Sampling seed for reproducible non-greedy runs.");
+    para(fp, c, "Qwen4-35B uses top-k 20 and min-p 0. Thinking uses temperature 1 and top-p 0.95. Direct replies use temperature 0.7, top-p 0.8, and presence penalty 1.5.");
+    para(fp, c, "GLM CLI and agent runs default to temperature 1.0, top-p 0.95, and min-p 0 unless those options are set explicitly.");
+    opt(fp, c, "--think", "Use normal thinking mode (V4.1: effort 75).");
+    opt(fp, c, "--think-low", "Use low reasoning effort on Mistral 5 or Qwen.");
+    opt(fp, c, "--think-max", "Use maximum thinking (V4.1: 100; V4: requires ctx >= 393216).");
+    if (tool == DS4_HELP_DS4 || tool == DS4_HELP_AGENT)
+        opt(fp, c, "--think-level N", "V4.1 thinking effort, 1..100; 0 disables thinking.");
+    opt(fp, c, "--nothink", "Disable thinking and ask for direct replies.");
+    if (full) {
+        opt(fp, c, "-sys, --system TEXT", "System prompt. Empty string disables the default where supported.");
+        opt(fp, c, "-p, --prompt TEXT", "One-shot prompt text.");
+        opt(fp, c, "--prompt-file FILE", "Read one-shot prompt text from FILE.");
+        opt(fp, c, "--raw-prompt", "Tokenize the one-shot prompt without chat markers.");
+    }
+    fputc('\n', fp);
+}
+
+static void print_steering(FILE *fp, const help_colors *c) {
+    title(fp, c, "Directional Steering");
+    opt(fp, c, "--dir-steering-file FILE", "Load one f32 direction vector per layer.");
+    opt(fp, c, "--dir-steering-ffn F", "Apply steering after FFN outputs. Default with file: 1");
+    opt(fp, c, "--dir-steering-attn F", "Apply steering after attention outputs. Default: 0");
+    fputc('\n', fp);
+}
+
+static void print_distributed(FILE *fp, const help_colors *c) {
+    title(fp, c, "Distributed Inference");
+    fputc('\n', fp);
+    para(fp, c, "Distributed mode runs one logical session across several machines by assigning contiguous model layer ranges to workers. Workers own their layer slice and KV-cache shard; the coordinator owns the prompt, sampling loop, and client/API flow. Start workers first, then start the coordinator. The coordinator waits for a complete route and streams hidden states through the workers.");
+    fputc('\n', fp);
+    opt(fp, c, "--role ROLE", "Distributed role: coordinator or worker.");
+    opt(fp, c, "--layers A:B", "Inclusive layer slice, e.g. 0:20 or 21:output.");
+    opt(fp, c, "--listen HOST PORT", "Coordinator listen address; workers may use it for their data listener.");
+    opt(fp, c, "--coordinator HOST PORT", "Coordinator address for --role worker.");
+    opt(fp, c, "--dist-prefill-chunk N", "Coordinator prefill pipeline chunk size. Default: session cap.");
+    opt(fp, c, "--dist-prefill-window N", "Max prefill chunks in flight. Default: workers+2, capped at 8.");
+    opt(fp, c, "--dist-activation-bits N", "Hidden-state transport width: 32, 16, or 8. Default: 32");
+    opt(fp, c, "--dist-replay-check", "Diagnostic: reset and replay prompt, then compare logits.");
+    opt(fp, c, "--debug", "Print coordinator route/debug logs.");
+    fputc('\n', fp);
+    title(fp, c, "Tensor Parallelism");
+    fputc('\n', fp);
+    para(fp, c, "Tensor parallelism uses the same coordinator/worker addresses as distributed mode, but always runs one 50/50 worker. Add --tensor-parallel, omit --layers, start the worker, then start the coordinator.");
+    fputc('\n', fp);
+    opt(fp, c, "--tensor-parallel", "Switch --role/--listen/--coordinator to two-machine tensor parallelism.");
+    opt(fp, c, "--transport auto|rdma|tcp", "Tensor gate transport. Default: auto");
+    opt(fp, c, "--rdma-device NAME", "Select a verbs device when auto-detection is ambiguous.");
+    opt(fp, c, "--rdma-gid-index N", "Select the local verbs GID index.");
+    opt(fp, c, "--tensor-parallel-token-prefill", "GLM diagnostic: prefill one token at a time for exact arithmetic.");
+    opt(fp, c, "--debug-hash N", "Cross-check hidden state every N tokens.");
+    fputc('\n', fp);
+}
+
+static void print_cli_diagnostics(FILE *fp, const help_colors *c);
+
+static void print_cli_specific(FILE *fp, const help_colors *c, bool full) {
+    title(fp, c, "CLI Modes");
+    opt(fp, c, "ds4", "Start the interactive prompt.");
+    opt(fp, c, "ds4 -p TEXT", "Run one prompt and exit.");
+    opt(fp, c, "ds4 --prompt-file FILE", "Run a long prompt from a file and exit.");
+    opt(fp, c, "--prefix-file FILE", "Preload complete alternating USER:/ASSISTANT: turns before the live conversation.");
+    opt(fp, c, "--inject TEXT", "Start each reply with TEXT. With thinking enabled it starts the reasoning.");
+    opt(fp, c, "--dir-steering-fade N", "Fade FFN steering linearly to zero over the first N generated tokens of each reply.");
+    fputc('\n', fp);
+    if (full) {
+        print_cli_diagnostics(fp, c);
+    }
+}
+
+static void print_cli_diagnostics(FILE *fp, const help_colors *c) {
+    title(fp, c, "Diagnostics And Data Collection");
+    opt(fp, c, "--inspect", "Load the model and print a summary only.");
+    opt(fp, c, "--dump-tokens", "Print the exact CLI prompt token stream, then exit. Use --raw for literal text.");
+    opt(fp, c, "--dump-logits FILE", "Write full next-token logits as JSON.");
+    opt(fp, c, "--dump-logprobs FILE", "Write greedy continuation top-logprobs as JSON.");
+    opt(fp, c, "--logprobs-top-k N", "Alternatives stored by --dump-logprobs. Default: 20");
+    opt(fp, c, "--decode-consistency N", "Compare N-token decode logits with a fresh full prefill.");
+    opt(fp, c, "--expert-profile FILE", "Metal-only: write routed expert locality/cache simulation JSON.");
+    opt(fp, c, "--perplexity-file FILE", "Print log perplexity (avg_nll) and perplexity (ppl) for raw text. Use the first 32 tokens as context and score up to -n more.");
+    opt(fp, c, "--imatrix-dataset FILE", "Rendered prompt dataset for imatrix collection.");
+    opt(fp, c, "--imatrix-out FILE", "Write llama-compatible routed-MoE imatrix .dat.");
+    opt(fp, c, "--imatrix-max-prompts N", "Stop imatrix collection after N prompts.");
+    opt(fp, c, "--imatrix-max-tokens N", "Stop imatrix collection after N prompt tokens.");
+    opt(fp, c, "--imatrix-min-expert-samples N", "Continue until every routed expert has N samples.");
+    opt(fp, c, "--head-test", "Run the output HC/logits head after the native slice.");
+    opt(fp, c, "--first-token-test", "Run exact CPU whole-model pass for the first prompt token.");
+    opt(fp, c, "--metal-graph-test", "Compare first GPU-resident graph stages with CPU.");
+    opt(fp, c, "--metal-graph-full-test", "Run the GPU-resident self-token graph across all layers.");
+    opt(fp, c, "--metal-graph-prompt-test", "Compare CPU and GPU graph logits for the full prompt.");
+    fputc('\n', fp);
+}
+
+static void print_cli_commands(FILE *fp, const help_colors *c) {
+    title_red(fp, c, "Interactive Commands");
+    opt(fp, c, "/help", "Show interactive commands.");
+    opt(fp, c, "/think [N], /think-max, /nothink", "Switch thinking mode; V4.1 accepts effort 0..100.");
+    opt(fp, c, "/ctx N", "Restart the interactive session with a new context size.");
+    opt(fp, c, "/power N", "Set GPU duty cycle percentage, 1..100.");
+    opt(fp, c, "/read FILE", "Submit a text file, PNG, or JPEG as the next user message.");
+    opt(fp, c, "/quit, /exit", "Leave the prompt.");
+    opt(fp, c, "Ctrl+C", "Stop current generation and return to ds4>.");
+    fputc('\n', fp);
+}
+
+static void print_agent_specific(FILE *fp, const help_colors *c) {
+    title(fp, c, "Agent Options");
+    opt(fp, c, "-p, --prompt TEXT", "Submit an initial prompt after startup.");
+    opt(fp, c, "--prompt-file FILE", "Read the initial prompt from FILE.");
+    opt(fp, c, "--prefix-file FILE", "Preload complete alternating USER:/ASSISTANT: turns before the live task.");
+    opt(fp, c, "--non-interactive", "Run without TUI. With an initial prompt: one turn; otherwise: repeated stdin prompts.");
+    opt(fp, c, "--raw-prompt", "Non-interactive initial prompt only: omit agent chat/tool text.");
+    opt(fp, c, "--edit-upto", "Enable anchored [upto] edits and automatic marker insertion.");
+    opt(fp, c, "--no-loop-escaping", "Disable automatic escape from repeated passages while thinking. Enabled by default for all models.");
+    opt(fp, c, "-sys, --system TEXT", "Extra system prompt. Empty disables extra text.");
+    opt(fp, c, "--trace FILE", "Write prompt, token, and DSML debug trace.");
+    opt(fp, c, "--chdir DIR", "Change working directory before loading runtime assets.");
+    opt(fp, c, "--trash on|off", "rm in the model's commands moves files to the Trash. Default: on. /bin/rm, find -delete and programs still delete.");
+    fputc('\n', fp);
+}
+
+static void print_agent_sessions(FILE *fp, const help_colors *c) {
+    title(fp, c, "Agent Runtime Commands");
+    opt(fp, c, "/save", "Save the current session in ~/.ds4/kvcache.");
+    opt(fp, c, "/compact", "Compact the current session context now.");
+    opt(fp, c, "/list", "List saved sessions, sorted by recent update time.");
+    opt(fp, c, "/switch ID", "Load a saved session and show recent history.");
+    opt(fp, c, "/del ID", "Delete a saved session.");
+    opt(fp, c, "/strip ID", "Remove KV payload; the text history can be rebuilt later.");
+    opt(fp, c, "/history [N]", "Show N recent user turns from the current session.");
+    opt(fp, c, "/hints on|off", "Enable or disable brief programming hints. New and resumed sessions start off.");
+    opt(fp, c, "/loop-escaping [on|off]", "Show or change loop escaping, even during generation.");
+    opt(fp, c, "/think [N]", "V4.1: set effort 0..100 (default 75) after this turn; rebuilds the prefix.");
+    opt(fp, c, "/power N", "Set GPU duty cycle percentage, 1..100.");
+    opt(fp, c, "/e5b [off|on|N] [text|tools]", "Experimental steering of the attention from the next token on; off at every start. text: no command of the model runs.");
+    opt(fp, c, "/vision [on|off]", "Whether the model can look at pictures (view_image). On from the start when the encoder is there: the one of --vision, or the one in vision/ beside the model.");
+    opt(fp, c, "/new", "Start a fresh session from the system prompt.");
+    opt(fp, c, "/quit, /exit", "Exit.");
+    fputc('\n', fp);
+}
+
+static void print_server_api(FILE *fp, const help_colors *c) {
+    title(fp, c, "HTTP API");
+    opt(fp, c, "--host HOST", "Bind address. Default: 127.0.0.1");
+    opt(fp, c, "--port N", "Bind port. Default: 8000");
+    opt(fp, c, "--cors", "Add Access-Control-Allow-* headers for browser JS clients.");
+    opt(fp, c, "--e5b off|on|N", "Experimental steering of the attention for the whole run. Default: off. DS4_E5B=N does the same.");
+    opt(fp, c, "--trace FILE", "Write prompts, cache decisions, output, and tool calls.");
+    opt(fp, c, "--batched-session N", "Keep N resident sessions and batch decode-ready requests.");
+    opt(fp, c, "--mixed-prefill-quantum N", "Prefill chunk while generations are active. Default: 128; GLM-5.3 minimum: 1024");
+    para(fp, c, "Endpoints: /v1/chat/completions, /v1/responses, /v1/completions, and /v1/messages.");
+    para(fp, c, "Model endpoint aliases include deepseek-v4-flash and deepseek-v4-pro; both serve the loaded GGUF.");
+    fputc('\n', fp);
+}
+
+static void print_server_thinking(FILE *fp, const help_colors *c) {
+    title(fp, c, "Server Thinking Defaults");
+    para(fp, c, "DeepSeek-compatible chat requests default to high-effort thinking.");
+    para(fp, c, "reasoning_effort=max or output_config.effort=max requests Think Max.");
+    para(fp, c, "Think Max requires --ctx >= 393216; smaller contexts use high.");
+    para(fp, c, "thinking={type:disabled}, think=false, or model=deepseek-chat selects non-thinking mode.");
+    para(fp, c, "Explicit sampling settings override the defaults in either thinking mode. Qwen4-35B uses the model card defaults for the requested mode.");
+    fputc('\n', fp);
+}
+
+static void print_kv_cache(FILE *fp, const help_colors *c) {
+    title(fp, c, "Disk KV Cache");
+    opt(fp, c, "--kv-disk-dir DIR", "Enable disk KV checkpoints in DIR.");
+    opt(fp, c, "--kv-disk-space-mb N", "Disk budget. Default when enabled: 4096");
+    opt(fp, c, "--kv-cache-min-tokens N", "Do not save/load checkpoints shorter than N. Default: 512");
+    opt(fp, c, "--kv-cache-cold-max-tokens N", "Save cold first prompts up to N tokens. 0 disables. Default: 30000");
+    opt(fp, c, "--kv-cache-continued-interval-tokens N", "Save aligned continued frontiers. 0 disables. Default: 10000");
+    opt(fp, c, "--kv-cache-boundary-trim-tokens N", "Trim tail tokens for cold boundary saves. Default: 32");
+    opt(fp, c, "--kv-cache-boundary-align-tokens N", "Align cold boundary saves to this multiple. Default: 2048");
+    opt(fp, c, "--kv-cache-reject-different-quant", "Reject checkpoints written with different routed-expert quantization.");
+    opt(fp, c, "--disable-exact-dsml-tool-replay", "Disable exact sampled DSML tool replay map.");
+    opt(fp, c, "--tool-memory-max-ids N", "Exact tool-call IDs kept in RAM. Default: 100000");
+    fputc('\n', fp);
+}
+
+static void print_bench_specific(FILE *fp, const help_colors *c) {
+    title(fp, c, "Benchmark Input");
+    opt(fp, c, "--prompt-file FILE", "Raw benchmark text; token sequence is sliced at each frontier.");
+    opt(fp, c, "--chat-prompt-file FILE", "Render FILE as one no-thinking chat user message.");
+    opt(fp, c, "-sys, --system TEXT", "System prompt used only with --chat-prompt-file.");
+    fputc('\n', fp);
+    title(fp, c, "Benchmark Sweep");
+    opt(fp, c, "--ctx-start N", "First measured frontier. Default: 2048");
+    opt(fp, c, "--ctx-max N", "Last measured frontier. Default: 32768");
+    opt(fp, c, "--ctx-alloc N", "Allocated context. Default: ctx-max + gen-tokens + 1");
+    opt(fp, c, "--step-mul F", "Multiplicative step. Default: 1");
+    opt(fp, c, "--step-incr N", "Linear step when --step-mul is 1. Default: 2048");
+    opt(fp, c, "--gen-tokens N", "Greedy decode tokens per frontier. 0 for pure prefill. Default: 128");
+    opt(fp, c, "--teacher-forced-decode", "Decode the following prompt tokens instead of each predicted argmax.");
+    opt(fp, c, "--csv FILE", "Write CSV there instead of stdout.");
+    opt(fp, c, "--dump-frontier-logits-dir DIR", "Write one full-logit JSON file per frontier.");
+    fputc('\n', fp);
+}
+
+static void print_eval_specific(FILE *fp, const help_colors *c) {
+    title(fp, c, "Evaluation");
+    opt(fp, c, "--suite NAME", "core, hard, all, or hard-smoke. Default: core");
+    opt(fp, c, "--source NAME", "Run only cases from this source.");
+    opt(fp, c, "--domain NAME", "Run only cases in this domain.");
+    opt(fp, c, "--case-id ID", "Run the case with this source ID.");
+    opt(fp, c, "--list-cases", "List selected cases without loading a model.");
+    opt(fp, c, "--validate-cases", "Validate all embedded cases and exit.");
+    opt(fp, c, "-n, --tokens N", "Override the generation budget for every question.");
+    opt(fp, c, "--questions N", "Run only the first N selected questions.");
+    opt(fp, c, "--case-sequence LIST", "Run 1-based case numbers in this comma-separated order.");
+    opt(fp, c, "--retry-incomplete", "Retry a missing final answer once with twice the budget.");
+    opt(fp, c, "--trace FILE", "Write questions, outputs, and grading decisions.");
+    opt(fp, c, "--regrade-trace FILE", "Regrade a prior trace without loading the model.");
+    opt(fp, c, "--soft-limit-reply-budget N", "Soft close thinking near the end of reply budget. Default: 1024");
+    opt(fp, c, "--hard-limit-reply-budget N", "Force </think> with N tokens left. Default: 512");
+    opt(fp, c, "--soft-limit-think-close-rank N", "Soft-close when </think> is in top N tokens. Default: 3");
+    opt(fp, c, "--pause-ms N", "Pause after each result in the TTY UI. Default: 350");
+    opt(fp, c, "--plain", "Disable split-screen ANSI UI.");
+    opt(fp, c, "--self-test-extractors", "Run answer-extractor self-tests and exit.");
+    fputc('\n', fp);
+}
+
+static bool tool_has_topic(ds4_help_tool tool, const char *topic) {
+    if (!topic) return true;
+    if (streq(topic, "all")) return true;
+    if (streq(topic, "runtime") || streq(topic, "distributed")) return true;
+    if (streq(topic, "sampling"))
+        return tool == DS4_HELP_DS4 || tool == DS4_HELP_AGENT || tool == DS4_HELP_EVAL;
+    if (streq(topic, "steering"))
+        return tool == DS4_HELP_DS4 || tool == DS4_HELP_SERVER || tool == DS4_HELP_AGENT;
+    switch (tool) {
+    case DS4_HELP_DS4:
+        return streq(topic, "diagnostics") || streq(topic, "commands");
+    case DS4_HELP_SERVER:
+        return streq(topic, "api") || streq(topic, "kv-cache") || streq(topic, "thinking");
+    case DS4_HELP_AGENT:
+        return streq(topic, "sessions") || streq(topic, "commands") || streq(topic, "tools");
+    case DS4_HELP_BENCH:
+        return streq(topic, "benchmark");
+    case DS4_HELP_EVAL:
+        return streq(topic, "evaluation");
+    }
+    return false;
+}
+
+static void more_line(FILE *fp, const help_colors *c, const char *label, const char *topic) {
+    static const char *colors[] = {
+        "\x1b[38;5;81m", "\x1b[38;5;114m", "\x1b[38;5;179m",
+        "\x1b[38;5;141m", "\x1b[38;5;147m"
+    };
+    static size_t idx;
+    const char *on = c->cyan ? colors[idx++ % (sizeof(colors) / sizeof(colors[0]))] : "";
+    if (streq(label, "Interactive commands:") && c->red) on = c->red;
+    const char *off = c->off ? c->off : "";
+    fprintf(fp, "    %s%-26s%s --help %s\n", on, label, off, topic);
+}
+
+static void print_more_info(FILE *fp, const help_colors *c, ds4_help_tool tool) {
+    title(fp, c, "More Info");
+    more_line(fp, c, "Runtime full info:", "runtime");
+    if (tool_has_topic(tool, "sampling"))
+        more_line(fp, c, "Sampling full info:", "sampling");
+    more_line(fp, c, "Distributed inference:", "distributed");
+    if (tool_has_topic(tool, "steering"))
+        more_line(fp, c, "Steering full info:", "steering");
+    if (tool == DS4_HELP_DS4) {
+        more_line(fp, c, "Interactive commands:", "commands");
+        more_line(fp, c, "Diagnostics:", "diagnostics");
+    } else if (tool == DS4_HELP_SERVER) {
+        more_line(fp, c, "HTTP API:", "api");
+        more_line(fp, c, "Disk KV cache:", "kv-cache");
+        more_line(fp, c, "Thinking behavior:", "thinking");
+    } else if (tool == DS4_HELP_AGENT) {
+        more_line(fp, c, "Agent sessions:", "sessions");
+        more_line(fp, c, "Agent commands:", "commands");
+        more_line(fp, c, "Agent tool system:", "tools");
+    } else if (tool == DS4_HELP_BENCH) {
+        more_line(fp, c, "Benchmark sweep:", "benchmark");
+    } else if (tool == DS4_HELP_EVAL) {
+        more_line(fp, c, "Evaluation options:", "evaluation");
+    }
+    fputc('\n', fp);
+}
+
+static void print_examples(FILE *fp, const help_colors *c, ds4_help_tool tool, const char *topic) {
+    title(fp, c, "Examples");
+    if (topic_is(topic, "distributed")) {
+        opt(fp, c, "worker", "./ds4 --role worker --layers 21:output --coordinator 192.168.0.181 9000 -m ds4flash.gguf");
+        opt(fp, c, "coordinator", "./ds4 --role coordinator --layers 0:20 --listen 0.0.0.0 9000 -p \"Hello\" -m ds4flash.gguf");
+    } else if (topic_is(topic, "runtime")) {
+        if (tool == DS4_HELP_SERVER) {
+            opt(fp, c, "Metal API", "./ds4-server -m ds4flash.gguf --metal --ctx 100000");
+            opt(fp, c, "quiet API", "./ds4-server --power 60 --host 127.0.0.1 --port 8000");
+        } else if (tool == DS4_HELP_AGENT) {
+            opt(fp, c, "agent", "./ds4-agent -m ds4flash.gguf --ctx 100000");
+            opt(fp, c, "quiet agent", "./ds4-agent --power 50");
+        } else if (tool == DS4_HELP_BENCH) {
+            opt(fp, c, "bench", "./ds4-bench --prompt-file long.txt --ctx-max 32768");
+            opt(fp, c, "quiet bench", "./ds4-bench --prompt-file long.txt --power 70");
+        } else if (tool == DS4_HELP_EVAL) {
+            opt(fp, c, "eval", "./ds4-eval --questions 10 --ctx 100000");
+            opt(fp, c, "CPU debug", "./ds4-eval --cpu --questions 1 --tokens 32");
+        } else {
+            opt(fp, c, "Metal", "./ds4 -m ds4flash.gguf --metal -c 100000");
+            opt(fp, c, "quiet thermals", "./ds4 -p \"Summarize README\" --power 50");
+        }
+    } else if (topic_is(topic, "steering")) {
+        opt(fp, c, "steer FFN", "./ds4 -p \"Write tersely\" --dir-steering-file dir.bin --dir-steering-ffn 0.8");
+    } else if (tool == DS4_HELP_SERVER || topic_is(topic, "api") || topic_is(topic, "kv-cache")) {
+        opt(fp, c, "local API", "./ds4-server --ctx 100000 --kv-disk-dir ~/.ds4/server-kv --kv-disk-space-mb 8192");
+        opt(fp, c, "curl", "curl http://127.0.0.1:8000/v1/models");
+    } else if (tool == DS4_HELP_AGENT || topic_is(topic, "sessions") || topic_is(topic, "tools")) {
+        opt(fp, c, "interactive", "./ds4-agent");
+        opt(fp, c, "one shot", "./ds4-agent --non-interactive -p \"Create /tmp/hello.c\"");
+    } else if (tool == DS4_HELP_BENCH || topic_is(topic, "benchmark")) {
+        opt(fp, c, "csv", "./ds4-bench --prompt-file long.txt --ctx-max 32768 --csv speed.csv");
+        opt(fp, c, "prefill only", "./ds4-bench --prompt-file long.txt --gen-tokens 0");
+    } else if (tool == DS4_HELP_EVAL || topic_is(topic, "evaluation")) {
+        opt(fp, c, "first 10", "./ds4-eval --questions 10 --trace eval.trace");
+        opt(fp, c, "plain", "./ds4-eval --plain --nothink --tokens 512");
+    } else {
+        opt(fp, c, "chat", "./ds4");
+        opt(fp, c, "one shot", "./ds4 -p \"Explain mmap in C\"");
+        opt(fp, c, "long prompt", "./ds4 --think-max --prompt-file prompt.txt --ctx 393216");
+    }
+    fputc('\n', fp);
+}
+
+static void print_topic(FILE *fp, const help_colors *c, ds4_help_tool tool, const char *topic) {
+    if (streq(topic, "all")) {
+        print_model_runtime(fp, c, tool, true);
+        if (tool_has_topic(tool, "sampling")) print_sampling(fp, c, true, tool);
+        if (tool_has_topic(tool, "steering")) print_steering(fp, c);
+        print_distributed(fp, c);
+        if (tool == DS4_HELP_DS4) {
+            print_cli_specific(fp, c, true);
+            print_cli_commands(fp, c);
+        } else if (tool == DS4_HELP_SERVER) {
+            print_server_api(fp, c);
+            print_server_thinking(fp, c);
+            print_kv_cache(fp, c);
+        } else if (tool == DS4_HELP_AGENT) {
+            print_agent_specific(fp, c);
+            print_agent_sessions(fp, c);
+        } else if (tool == DS4_HELP_BENCH) {
+            print_bench_specific(fp, c);
+        } else if (tool == DS4_HELP_EVAL) {
+            print_eval_specific(fp, c);
+        }
+        return;
+    }
+
+    if (streq(topic, "runtime")) print_model_runtime(fp, c, tool, true);
+    else if (streq(topic, "sampling")) print_sampling(fp, c, true, tool);
+    else if (streq(topic, "steering")) print_steering(fp, c);
+    else if (streq(topic, "distributed")) print_distributed(fp, c);
+    else if (tool == DS4_HELP_DS4 && streq(topic, "diagnostics")) print_cli_diagnostics(fp, c);
+    else if (tool == DS4_HELP_DS4 && streq(topic, "commands")) print_cli_commands(fp, c);
+    else if (tool == DS4_HELP_SERVER && streq(topic, "api")) print_server_api(fp, c);
+    else if (tool == DS4_HELP_SERVER && streq(topic, "kv-cache")) print_kv_cache(fp, c);
+    else if (tool == DS4_HELP_SERVER && streq(topic, "thinking")) print_server_thinking(fp, c);
+    else if (tool == DS4_HELP_AGENT && streq(topic, "sessions")) print_agent_sessions(fp, c);
+    else if (tool == DS4_HELP_AGENT && streq(topic, "commands")) print_agent_sessions(fp, c);
+    else if (tool == DS4_HELP_AGENT && streq(topic, "tools")) {
+        title(fp, c, "Agent Tool System");
+        para(fp, c, "The agent can read, search, write, edit, run bash, and browse through Chrome-backed web tools.");
+        para(fp, c, "DeepSeek-family models emit DSML tool calls; GLM models use native <tool_call> syntax. Both are rendered live in the terminal.");
+        para(fp, c, "Edit uses exact old/new replacement. --edit-upto enables anchored replacements between a unique head and tail.");
+        fputc('\n', fp);
+    } else if (tool == DS4_HELP_BENCH && streq(topic, "benchmark")) print_bench_specific(fp, c);
+    else if (tool == DS4_HELP_EVAL && streq(topic, "evaluation")) print_eval_specific(fp, c);
+}
+
+static void print_default(FILE *fp, const help_colors *c, ds4_help_tool tool) {
+    print_model_runtime(fp, c, tool, false);
+
+    if (tool == DS4_HELP_DS4) {
+        print_cli_specific(fp, c, true);
+        print_sampling(fp, c, false, tool);
+    } else if (tool == DS4_HELP_SERVER) {
+        print_server_api(fp, c);
+        print_kv_cache(fp, c);
+    } else if (tool == DS4_HELP_AGENT) {
+        print_agent_specific(fp, c);
+        print_agent_sessions(fp, c);
+    } else if (tool == DS4_HELP_BENCH) {
+        print_bench_specific(fp, c);
+    } else if (tool == DS4_HELP_EVAL) {
+        print_eval_specific(fp, c);
+    }
+}
+
+void ds4_help_print(FILE *fp, ds4_help_tool tool, const char *topic) {
+    help_colors c = help_make_colors(fp);
+    if (topic && !tool_has_topic(tool, topic)) {
+        fprintf(fp, "%s: unknown help topic '%s'\n\n", tool_name(tool), topic);
+        topic = NULL;
+    }
+
+    fprintf(fp, "%s%s%s\n", c.bright ? c.bright : "", tool_name(tool), c.off ? c.off : "");
+    fprintf(fp, "%s\n\n", tool_summary(tool));
+    fprintf(fp, "%s\n\n", tool_usage(tool));
+
+    if (topic) print_topic(fp, &c, tool, topic);
+    else {
+        print_default(fp, &c, tool);
+        print_more_info(fp, &c, tool);
+    }
+    print_examples(fp, &c, tool, topic);
+}

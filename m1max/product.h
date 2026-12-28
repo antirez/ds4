@@ -51,5 +51,20 @@ static int product603_encode(const product603 *p,const uint16_t *in,uint8_t *out
     }
     return 1;
 }
-static int product603_decode(const product603 *p,const uint8_t *in,uint16_t *out,unsigned width) { CUT(57); }
+static int product603_decode(const product603 *p,const uint8_t *in,uint16_t *out,unsigned width) {
+    const unsigned step=p->size;
+    for(unsigned i=0;i<width;i+=step) {
+        const unsigned s=in[width/2+i/step];
+        if(s<p->lo||s>p->hi)return 0;
+        const uint16_t *row=p->value[s];
+        for(unsigned j=i;j<i+step;j+=2){
+            const unsigned pair=in[j/2];
+            const uint16_t a=row[pair&7u],b=row[(pair>>4)&7u];
+            if(a>=0x7c00u||b>=0x7c00u)return 0;
+            out[j]=a|((pair&8u)<<12);
+            out[j+1]=b|((pair&128u)<<8);
+        }
+    }
+    return 1;
+}
 #endif

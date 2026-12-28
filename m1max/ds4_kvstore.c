@@ -417,7 +417,8 @@ void ds4_kvstore_fill_header(uint8_t h[DS4_KVSTORE_FIXED_HEADER],
 /* routed-expert quantizations whose checkpoints the store keys on */
 bool ds4_kvstore_quant_bits_supported(int quant_bits) {
     return quant_bits == 2 || quant_bits == 4 || quant_bits == 5 ||
-           quant_bits == 6 || quant_bits == 8;
+           quant_bits == 6 || quant_bits == 8 || quant_bits == 16 ||
+           quant_bits == 32;
 }
 
 bool ds4_kvstore_read_header(FILE *fp, ds4_kvstore_entry *e,
@@ -678,6 +679,22 @@ bool ds4_kvstore_byte_prefix_match(const char *text, size_t text_len,
            (prefix_len == 0 || memcmp(text, prefix, prefix_len) == 0);
 }
 
+/* Match the complete visible turn, including its closing delimiter, so an
+ * edited answer that just starts the same cannot hit. Decoding stops BEFORE
+ * evaluating EOS, however. In that case the next sync must evaluate it.
+ * Qwen's visible key may also include the newline following <|im_end|>. */
+size_t ds4_kvstore_visible_suffix_offset(ds4_engine *engine, const ds4_tokens *kv,
+                                         const char *text, size_t matched) {
+    const int eos = ds4_token_eos(engine);
+    if (eos < 0 || (kv->len && kv->v[kv->len - 1] == eos)) return matched;
+    size_t n = matched, len = 0;
+    if (n && text[n-1] == '\n') n--;
+    char *end = ds4_token_text(engine, eos, &len);
+    if (len && n >= len && !memcmp(text + n - len, end, len)) matched = n - len;
+    free(end);
+    return matched;
+}
+
 void ds4_kvstore_tokens_copy_prefix(ds4_tokens *dst, const ds4_tokens *src, int n) {
     dst->len = 0;
     if (!src) return;
@@ -703,6 +720,77 @@ void ds4_kvstore_build_prompt_from_exact_prefix_and_text_suffix(
     ds4_tokenize_rendered_chat(engine, suffix_text ? suffix_text : "", &suffix);
     tokens_append(out, &suffix);
     ds4_tokens_free(&suffix);
+}
+
+int ds4_kvstore_store_len(const ds4_kvstore *kc, int tokens) {
+    const int trim = kc->opt.boundary_trim_tokens;
+    const int align = kc->opt.boundary_align_tokens;
+    if (tokens > kc->opt.min_tokens + trim) {
+        int stable = tokens - trim;
+        if (align > 0) stable -= stable % align;
+        if (stable >= kc->opt.min_tokens) return stable;
+    }
+    return tokens;
+}
+
+int ds4_kvstore_chat_anchor_pos(const ds4_kvstore *kc,
+                                const ds4_tokens *prompt,
+                                int user_token_id,
+                                int assistant_token_id) {
+    if (!prompt || user_token_id < 0 || assistant_token_id < 0) return -1;
+
+    /* Cold checkpoints maximize reuse across independent agent sessions.  The
+     * stable rendered chat prefix is everything before the user message that
+     * asks this specific task.  Some clients put stable user-role scaffolding
+     * first, so use the last user marker before the first assistant marker. */
+    int last_user = -1;
+    for (int i = 0; i < prompt->len; i++) {
+        const int token = prompt->v[i];
+        if (token == assistant_token_id) break;
+        if (token == user_token_id) last_user = i;
+    }
+    return last_user >= kc->opt.min_tokens ? last_user : -1;
+}
+
+static int kv_cache_continued_step(const ds4_kvstore *kc) {
+    if (!kc->enabled || kc->opt.continued_interval_tokens <= 0) return 0;
+    int step = kc->opt.continued_interval_tokens;
+    const int align = kc->opt.boundary_align_tokens;
+    if (align > 0) {
+        step = ((step + align - 1) / align) * align;
+        if (step <= 0) step = align;
+    }
+    return step;
+}
+
+int ds4_kvstore_continued_store_target(const ds4_kvstore *kc, int live_tokens) {
+    const int step = kv_cache_continued_step(kc);
+    if (step <= 0) return 0;
+    if (live_tokens < kc->opt.min_tokens) return 0;
+    if (live_tokens % step != 0) return 0;
+    if (live_tokens <= kc->continued_last_store_tokens) return 0;
+    return live_tokens;
+}
+
+void ds4_kvstore_note_store(ds4_kvstore *kc, int tokens) {
+    if (tokens > kc->continued_last_store_tokens) {
+        kc->continued_last_store_tokens = tokens;
+    }
+}
+
+int ds4_kvstore_suppress_continued_store(ds4_kvstore *kc, int tokens) {
+    if (ds4_kvstore_continued_store_target(kc, tokens) != tokens) return -1;
+    int old = kc->continued_last_store_tokens;
+    ds4_kvstore_note_store(kc, tokens);
+    return old;
+}
+
+void ds4_kvstore_restore_suppressed_continued(ds4_kvstore *kc,
+                                              int old_tokens,
+                                              int suppressed_tokens) {
+    if (old_tokens >= 0 && kc->continued_last_store_tokens == suppressed_tokens) {
+        kc->continued_last_store_tokens = old_tokens;
+    }
 }
 
 static bool kv_cache_file_size_bytes(uint64_t text_bytes,
@@ -1091,6 +1179,39 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
     return ok;
 }
 
+bool ds4_kvstore_store_live_prefix(ds4_kvstore *kc,
+                                   ds4_engine *engine,
+                                   ds4_session *session,
+                                   const ds4_tokens *tokens,
+                                   int store_len,
+                                   const char *reason,
+                                   const ds4_kvstore_trailer_hooks *hooks,
+                                   char *err,
+                                   size_t err_len) {
+    return ds4_kvstore_store_live_prefix_text(kc, engine, session, tokens,
+                                              store_len, reason, NULL, 0, NULL,
+                                              hooks, err, err_len);
+}
+
+bool ds4_kvstore_maybe_store_continued(ds4_kvstore *kc,
+                                       ds4_engine *engine,
+                                       ds4_session *session,
+                                       const ds4_kvstore_trailer_hooks *hooks,
+                                       char *err,
+                                       size_t err_len) {
+    const ds4_tokens *tokens = ds4_session_tokens(session);
+    if (!tokens) return false;
+    const int target = ds4_kvstore_continued_store_target(kc, tokens->len);
+    if (target == 0) return false;
+    if (ds4_kvstore_store_live_prefix(kc, engine, session, tokens, target,
+                                      "continued", hooks, err, err_len))
+    {
+        ds4_kvstore_note_store(kc, target);
+        return true;
+    }
+    return false;
+}
+
 int ds4_kvstore_find_text_prefix(ds4_kvstore *kc, const char *prompt_text,
                                  int model_id, int quant_bits, int ctx_size) {
     if (!prompt_text) return -1;
@@ -1188,9 +1309,14 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
                  * the exact token history stored in the payload.  Build the
                  * prompt from that exact history and tokenize only the text
                  * suffix after the byte prefix. */
+                size_t offset = text_bytes;
+                if (hdr.ext_flags & (DS4_KVSTORE_EXT_RESPONSES_VISIBLE |
+                                     DS4_KVSTORE_EXT_THINKING_VISIBLE)) {
+                    offset = ds4_kvstore_visible_suffix_offset(
+                        engine, loaded_tokens, prompt_text, offset);
+                }
                 ds4_kvstore_build_prompt_from_exact_prefix_and_text_suffix(
-                    engine, loaded_tokens, prompt_text + text_bytes,
-                    effective_prompt);
+                    engine, loaded_tokens, prompt_text + offset, effective_prompt);
             }
             if (hooks && hooks->load && (hdr.ext_flags & hooks->ext_flag)) {
                 hooks->load(hooks->ud, fp, hooks->load_wanted);

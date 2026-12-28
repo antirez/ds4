@@ -1,5 +1,6 @@
 #define DS4_1214_FILE "DeepSeek-V4.1-Flash-1214.core"
 static const struct {const char *name, *value;} pack_options[] = {
+    {"LLMS_DS4_1214_BANK", "@/FIRwide"},
     {"LLMS_DS4_1214_DEMAND", "1"},
     {"LLMS_DS4_1214_FIT", "@/FIRwide"},
     {"LLMS_DS4_1214_OMIT", "1"},
@@ -21,6 +22,7 @@ static const struct {const char *name, *value;} pack_options[] = {
     {"LLMS_DS4_CPU_PLAN6", "1"},
     {"LLMS_DS4_DECODE_ROUTE", "1"},
     {"LLMS_DS4_DECODE_ROUTE_MISS_SPLIT", "0"},
+    {"LLMS_DS4_DOWN_G32", ""},
     {"LLMS_DS4_DSP41", "@/DeepSeek-V4.1-Flash-1214-DSpark.core"},
     {"LLMS_DS4_DSP41_BANK", "@/draft/bank192.txt"},
     {"LLMS_DS4_DSP41_BLOCK", "5"},
@@ -37,6 +39,7 @@ static const struct {const char *name, *value;} pack_options[] = {
     {"LLMS_DS4_ENGRAM_ROW_CACHE", "1"},
     {"LLMS_DS4_EXPERT_CACHE_SLOT_BYTES", "8912896"},
     {"LLMS_DS4_FIXSET_LEARN", "0"},
+    {"LLMS_DS4_GATEUP_BS64", ""},
     {"LLMS_DS4_KR8", "1"},
     {"LLMS_DS4_NAME_PRICE", "@/name_price4.f32"},
     {"LLMS_DS4_NPL45", "0"},
@@ -47,6 +50,8 @@ static const struct {const char *name, *value;} pack_options[] = {
     {"LLMS_DS4_Q2S", "@/dense/joint_q2s.idx"},
     {"LLMS_DS4_Q4L", "@/dense/dense6_q4s8e.idx"},
     {"LLMS_DS4_Q4L_DSP", "@/dense/draft7_q4s8e.idx"},
+    {"LLMS_DS4_ROUTE_GAIN", "1"},
+    {"LLMS_DS4_ROUTE_GAIN_LAYERS", "0-19:1.30,20-39:1.26"},
     {"LLMS_DS4_ROW_PRICE", ".42"},
     {"LLMS_DS4_SIGHT", "@/dense/sight_4.bin"},
     {"LLMS_DS4_SIGHT_FIRST", "@/dense/sight_first.bin"},

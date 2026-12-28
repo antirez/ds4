@@ -91,7 +91,7 @@ static void near_settle(const ci_index *x,uint32_t q) {
         if(k>1){ const uint32_t z=at_[k-2], m=z-a, m2=(k>2 ? at_[k-3] : b)-z, w=m<m2 ? m : m2, l=m<m2 ? m2 : m; uint32_t p=0, s=0; while(p<w && t[a+p]==t[z+p])p++; while(s<w-p && t[z-1-s]==t[z+m2-1-s])s++; if(!p || 2*(p+s)<l){k--;break;} } }
     if(k<6 || (n>b && t[b]!=t[at_[0]]) || (q && q<=at_[k-1]))return; double most=0, mean=0; uint32_t c=0;
     for(uint32_t i=0;i+1<k;i++){ const double u=once_out((double)once_sure[at_[i]]); if(u>most)most=u; if(i+9>=k){mean+=u;c++;} } mean/=c; if(mean<.02)return;
-    near_hold=1.-pow(1.-mean,k>=48u ? 8. : (double)(k/6u)); if(near_hold>.9)near_hold=.9; near_go=t[at_[0]]; if(near_told!=at_[k-1]){near_told=at_[k-1]; ((void)0);}
+    near_hold=1.-pow(1.-mean,k>=48u ? 8. : (double)(k/6u)); if(near_hold>.9)near_hold=.9; near_go=t[at_[0]]; if(near_told!=at_[k-1]){near_told=at_[k-1]; fprintf(stderr,"1214: a list of %u lines alike since %u, its last %u words cost %.3f nats: at its first lines its end had %.3f, at most %.3f, now %.3f a line\n",k,at_[k-1],NEAR_WORDS,once_total[n-1]-once_total[n-1-NEAR_WORDS],mean,most,near_hold);}
 }
 static void once_settle(const ci_index *x,uint32_t P) {
     const uint32_t n=x->length, q=once_source(x,n,x->head[ci_key(x,n)]), lag=n-q, run=lag>16u ? lag : 16u, was=once_lap; once_lap=0; once_at=P; once_live=1; once_lag=0; near_settle(x,q);
@@ -99,11 +99,11 @@ static void once_settle(const ci_index *x,uint32_t P) {
         const uint32_t from=once_from[n-1];
         if(once_flag[q-1]&ONCE_ROUND)once_lag=lag;
         else if((once_flag[n-1]&ONCE_BAD) && n-1-from>=2*run && n>2*lag){
-            once_lag=lag; ((void)0); }
+            once_lag=lag; fprintf(stderr,"1214: an unasked repetition of %u tokens a round since %u: its first repeat cost %.3f nats, its second %.3f\n",lag,from,once_total[from+run]-once_total[from],once_total[from+2*run]-once_total[from+run]); }
         if(once_lag)for(uint32_t i=n-1;i>n-1-lag && i>0 && !(once_flag[i]&ONCE_ROUND);i--){once_flag[i]|=ONCE_ROUND;x->round_at[i]=n;} }
     if(!q || lag>127u || n<run+lag || !(once_flag[n-1]&ONCE_BAD))return;
     if(memcmp(x->tokens+n-run,x->tokens+n-run-lag,run*sizeof(uint32_t))){uint32_t bad=0; for(uint32_t i=n>64u ? n-64u : 0;i<n;i++)bad+=once_flag[i]&ONCE_BAD; if(bad<56u)return;}
-    once_lap=lag; once_laps_now++; if(!was)((void)0);
+    once_lap=lag; once_laps_now++; if(!was)fprintf(stderr,"1214: an unasked circle of %u tokens at %u, one lap is read\n",lag,n);
 }
 static inline void ci_push(ci_index *x,uint32_t t) {
     uint32_t i=x->length++;

@@ -40,7 +40,7 @@ static void ds41_marks_before(ds41_gpu_graph *g, uint32_t q, uint32_t n, const d
 
 static void ds41_marks_touch(const ds41_gpu_graph *g, uint32_t owner, uint32_t row) {
     const uint32_t token=owner<3u ? row*2u : row; if (!marks_n || token>=marks_top) return; bool any=false;
-    for (int i=0;i<marks_n;i++) if (mark_needs(marks[i],g,token/MARK_CHUNK,token) && row<mark_row((int)owner,marks[i]->pos)) { static int told; if (told++<4) ((void)0); marks[i]->broken=any=true; mark_let_go(marks[i]); }
+    for (int i=0;i<marks_n;i++) if (mark_needs(marks[i],g,token/MARK_CHUNK,token) && row<mark_row((int)owner,marks[i]->pos)) { static int told; if (told++<4) fprintf(stderr,"1214: a kept state of %u tokens lost row %u of owner %u, it will not be used\n",marks[i]->pos,row,owner); marks[i]->broken=any=true; mark_let_go(marks[i]); }
     if (any) marks_measure();
 }
 static void ds41_marks_end(const ds41_gpu_graph *g) { for (int i=0;i<marks_n;i++) if (marks[i]->of==g) { marks[i]->broken=true; marks[i]->of=NULL; mark_let_go(marks[i]); } marks_measure(); }
@@ -96,7 +96,7 @@ static int ds41_mark_load(ds4_session *s, ds41_mark *m, char *err, size_t errlen
     marks_back++;
     ds41_graph_reset(g); for (uint32_t i=0;i<3 && i<m->pos;i++) g->history.tail[i]=(int32_t)g->token_map[m->tokens[m->pos-1u-i]];
     g->pos=m->pos; g->upper_from=m->upper; s->checkpoint.len=0; for (uint32_t i=0;i<m->pos;i++) token_vec_push(&s->checkpoint,m->tokens[i]); s->checkpoint_valid=true;
-    if (m->full) { uint64_t n=0; uint8_t *now=mark_full(s,&n); marks_checked++; const bool same=now && n==m->full_bytes && !memcmp(now,m->full,n); uint64_t k=0; if (!same && now) while (k<n && k<m->full_bytes && now[k]==m->full[k]) k++; marks_unequal+=!same; ((void)0); if (!same && now) ((void)0); free(now); }
+    if (m->full) { uint64_t n=0; uint8_t *now=mark_full(s,&n); marks_checked++; const bool same=now && n==m->full_bytes && !memcmp(now,m->full,n); uint64_t k=0; if (!same && now) while (k<n && k<m->full_bytes && now[k]==m->full[k]) k++; marks_unequal+=!same; fprintf(stderr,"1214: mark check %llu, %u tokens: %s%s, %llu unequal so far, %.1f MB moved\n",(unsigned long long)marks_checked,m->pos,same ? "equal" : "DIFFERS",same ? "" : now ? " inside" : " (no copy)",(unsigned long long)marks_unequal,(double)marks_copied/1e6); if (!same && now) fprintf(stderr,"1214: first at byte %llu of %llu\n",(unsigned long long)k,(unsigned long long)n); free(now); }
     return 0;
 }
 
@@ -119,12 +119,12 @@ static int inside_mark(ds4_session *s, ds4_session_snapshot *snap, uint32_t at) 
 static uint64_t inside_kept, inside_lost;
 int ds4_session_take_inside(ds4_session *s, ds4_session_snapshot *snap) {
     const uint32_t at=inside.got; inside.got=0;
-    if (!inside_kept && !inside_lost) atexit_b(^{ ((void)0); });
+    if (!inside_kept && !inside_lost) atexit_b(^{ fprintf(stderr,"1214: states kept inside a read %llu, not kept %llu\n",(unsigned long long)inside_kept,(unsigned long long)inside_lost); });
     inside_lost++; if (inside_mark(s,snap,at)) return 1; inside_lost--; inside_kept++;
     if (getenv("LLMS_DS4_MARK_CHECK")) {
         const ds41_gpu_graph *g=&s->ds41_graph; const ds41_mark *m=mark_of(snap); uint8_t *now=xmalloc(head_win); unsigned rows=0, bad=0; const uint64_t w=head_win/128;
         for (uint32_t il=0;il<40u;il++) if (ds4_gpu_tensor_read(g->window[il],0,now,head_win)) for (uint32_t r=g->pos-128u;r<at;r++) { rows++; bad+=memcmp(now+r%128u*w,m->tail+il*(uint64_t)head_win+r%128u*w,w)!=0; }
-        free(now); ((void)0);
+        free(now); fprintf(stderr,"1214: inside check, %u of %u tokens: %u rows in both windows, %u DIFFER\n",at,g->pos,rows,bad);
     }
     return 0;
 }

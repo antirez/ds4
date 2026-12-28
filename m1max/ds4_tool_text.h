@@ -3,19 +3,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
-#include <stdio.h>
 #include <string.h>
-
-#define DS41_STRING_EXAMPLE \
-    "For example, pass the string `<b>hi</b>` to argument body like this\n" \
-    "<｜DSML｜ parameter name=\"body\" string=\"true\"><b>hi</b></｜DSML｜ parameter>\n" \
-    "Use string=\"false\" for JSON. For a literal </｜DSML｜ parameter> inside a string, " \
-    "write &lt;/｜DSML｜ parameter>. Escape that spelling as &amp;lt;/｜DSML｜ parameter>. Copy all other characters exactly.\n"
-
-#define DS41_ACTION_POLICY "Pursue the user's actual outcome. Take reversible steps now. " \
-        "Use failures to correct the work and continue. Preserve existing callers unless the user requests a change. " \
-        "Run the requested check and verify through a real caller. Checks you changed cannot establish success alone. Choose extra steps for a specific unresolved risk. Once done, state the result, evidence and any remaining issue briefly unless asked for detail. " \
-        "Preparation authorizes reversible work only. Finish it. Before any irreversible action require an explicit request for that action from the user. Otherwise show the prepared result and ask. "
 
 /* Tool bodies are not HTML. Escape only their own closing delimiter and
  * spellings that would otherwise collide with that escape. */
@@ -28,6 +16,44 @@ static inline bool ds4_tool_text_escaped_close(const char *s, const char *end) {
 
 static inline bool ds4_tool_text_needs_escape(const char *s, const char *end) {
     return !strncmp(s, end, strlen(end)) || ds4_tool_text_escaped_close(s, end);
+}
+
+static inline void ds4_tool_text_unescape(char *s, const char *end) {
+    char *out = s;
+    while (*s) {
+        if (ds4_tool_text_escaped_close(s, end)) {
+            if (!strncmp(s, "&amp;", 5)) {
+                *out++ = '&';
+                s += 5;
+            } else {
+                *out++ = '<';
+                s += 4;
+            }
+        } else {
+            *out++ = *s++;
+        }
+    }
+    *out = '\0';
+}
+
+/* A streaming fragment must not split an escape that could become a closing
+ * delimiter. Ordinary entities pass through unchanged. */
+static inline bool ds4_tool_text_partial_escape(const char *s, size_t n,
+                                                const char *end) {
+    if (!n || *s != '&') return false;
+    s++;
+    n--;
+    while (n >= 4 && !memcmp(s, "amp;", 4)) {
+        s += 4;
+        n -= 4;
+    }
+    if (n < 4 && !memcmp(s, "amp;", n)) return true;
+    if (n < 3) return !memcmp(s, "lt;", n);
+    if (memcmp(s, "lt;", 3)) return false;
+    s += 3;
+    n -= 3;
+    size_t tail = strlen(end + 1);
+    return n < tail && !memcmp(s, end + 1, n);
 }
 
 #endif

@@ -18,4 +18,7 @@ typedef struct {
     uint64_t              src_offset;
     uint64_t              bytes;
 } ds4_gpu_copy_span;
+
+#define DS4_GPU_COPY_SPANS_MAX 316u
+
 #endif

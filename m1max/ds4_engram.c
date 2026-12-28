@@ -1,5 +1,6 @@
+#define _DARWIN_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
 
-#include "cut.h"
 #include "ds4_engram.h"
 
 #include <errno.h>
@@ -553,7 +554,7 @@ static bool ds4_engram_read_batch_impl(const ds4_engram_table *t, const uint32_t
                 if (pthread_join(threads[part], NULL)) abort();
 #endif
         } else
-        CUT(565);
+        read_batch_part(&batch, 0);
         for (size_t i = 0; i < batch.readers; i++) {
             if (batch.error[i]) {
                 errno = batch.error[i];
@@ -579,7 +580,7 @@ static void engram_time_report(void) {
 }
 bool ds4_engram_read_batch(const ds4_engram_table *t, const uint32_t *rows, size_t tokens, size_t stride, float *out) {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("LLMS_DS4_ENGRAM_TIME"); on = e && *e && *e != '0'; if (on) { ((void)0); atexit(engram_time_report); } }
+    if (on < 0) { const char *e = getenv("LLMS_DS4_ENGRAM_TIME"); on = e && *e && *e != '0'; if (on) {  atexit(engram_time_report); } }
     if (!on) return ds4_engram_read_batch_impl(t, rows, tokens, stride, out);
     struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);
     const bool ok = ds4_engram_read_batch_impl(t, rows, tokens, stride, out);
@@ -590,8 +591,45 @@ bool ds4_engram_read_batch(const ds4_engram_table *t, const uint32_t *rows, size
     return ok;
 }
 
+struct ds4_engram_prefetch {
+    const ds4_engram_table *table;
+    const uint32_t *rows;
+    size_t tokens, stride;
+    float *out;
+    bool ok;
+    int error;
+#ifdef __APPLE__
+    dispatch_group_t group;
+#else
+    pthread_t thread;
+    bool threaded;
+#endif
+};
+
 #ifndef __APPLE__
 #endif
+
+/* Page-cache warmer.  Sequential reads fill the kernel's cache with the table
+ * once; the uncached row readers then hit it instead of the device.  Spread
+ * prefill rows are the worst access pattern for external SSDs: a USB drive
+ * served ~6K random rows/s over the 189 GiB span, ~12 s per 2K prefill, but
+ * streams the whole span at ~1 GB/s.  Clean cached pages stay reclaimable, so
+ * the warmer is a hint, never a reservation: it stops at memory pressure. */
+enum { WARM_THREADS = 4 };
+#define WARM_CHUNK ((uint64_t)8 << 20)
+
+struct ds4_engram_warm {
+    int fd;
+    uint64_t begin, end, next;
+    _Atomic bool stop;
+    bool done, ok;
+    double started, seconds;
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    unsigned running;
+    pthread_t thread[WARM_THREADS];
+    unsigned threads;
+};
 
 enum { TOKEN_READERS = 4 };
 

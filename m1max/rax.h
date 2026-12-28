@@ -32,6 +32,72 @@
 #define RAX_H
 
 #include <stdint.h>
+
+/* Representation of a radix tree as implemented in this file, that contains
+ * the strings "foo", "foobar" and "footer" after the insertion of each
+ * word. When the node represents a key inside the radix tree, we write it
+ * between [], otherwise it is written between ().
+ *
+ * This is the vanilla representation:
+ *
+ *              (f) ""
+ *                \
+ *                (o) "f"
+ *                  \
+ *                  (o) "fo"
+ *                    \
+ *                  [t   b] "foo"
+ *                  /     \
+ *         "foot" (e)     (a) "foob"
+ *                /         \
+ *      "foote" (r)         (r) "fooba"
+ *              /             \
+ *    "footer" []             [] "foobar"
+ *
+ * However, this implementation implements a very common optimization where
+ * successive nodes having a single child are "compressed" into the node
+ * itself as a string of characters, each representing a next-level child,
+ * and only the link to the node representing the last character node is
+ * provided inside the representation. So the above representation is turned
+ * into:
+ *
+ *                  ["foo"] ""
+ *                     |
+ *                  [t   b] "foo"
+ *                  /     \
+ *        "foot" ("er")    ("ar") "foob"
+ *                 /          \
+ *       "footer" []          [] "foobar"
+ *
+ * However this optimization makes the implementation a bit more complex.
+ * For instance if a key "first" is added in the above radix tree, a
+ * "node splitting" operation is needed, since the "foo" prefix is no longer
+ * composed of nodes having a single child one after the other. This is the
+ * above tree and the resulting node splitting after this event happens:
+ *
+ *
+ *                    (f) ""
+ *                    /
+ *                 (i o) "f"
+ *                 /   \
+ *    "firs"  ("rst")  (o) "fo"
+ *              /        \
+ *    "first" []       [t   b] "foo"
+ *                     /     \
+ *           "foot" ("er")    ("ar") "foob"
+ *                    /          \
+ *          "footer" []          [] "foobar"
+ *
+ * Similarly after deletion, if a new chain of nodes having a single child
+ * is created (the chain must also not include nodes that represent keys),
+ * it must be compressed back into a single node.
+ *
+ */
+
+/* A single node can represent at most 2^16-1 characters / children because
+ * part of the 32 bit header is now used for the inline leaf bitmap. Longer
+ * compressed paths are still represented by chaining multiple nodes. */
+#define RAX_NODE_MAX_SIZE ((1<<16)-1)
 typedef struct raxNode {
     uint32_t iskey:1;     /* Does this node contain a key? */
     uint32_t isnull:1;    /* Associated value is NULL (don't store it). */
@@ -73,6 +139,25 @@ typedef struct raxNode {
     unsigned char data[];
 } raxNode;
 
+typedef struct rax {
+    raxNode *head;
+    uint64_t numele;
+    uint64_t numnodes;
+} rax;
+
+/* Stack data structure used by raxLowWalk() in order to, optionally, return
+ * a list of parent nodes to the caller. The nodes do not have a "parent"
+ * field for space concerns, so we use the auxiliary stack when needed. */
+#define RAX_STACK_STATIC_ITEMS 32
+typedef struct raxStack {
+    void **stack; /* Points to static_items or an heap allocated array. */
+    size_t items, maxitems; /* Number of items contained and total space. */
+    /* Up to RAXSTACK_STACK_ITEMS items we avoid to allocate on the heap
+     * and use this static array of pointers instead. */
+    void *static_items[RAX_STACK_STATIC_ITEMS];
+    int oom; /* True if pushing into this stack failed for OOM at some point. */
+} raxStack;
+
 /* Optional callback used for iterators and be notified on each rax node,
  * including nodes not representing keys. If the callback returns true
  * the callback changed the node pointer in the iterator structure, and the
@@ -87,6 +172,127 @@ typedef struct raxNode {
  *
  * This is currently only supported in forward iterations (raxNext) */
 typedef int (*raxNodeCallback)(raxNode **noderef);
+
+/* Radix tree iterator state is encapsulated into this data structure. */
+#define RAX_ITER_STATIC_LEN 128
+#define RAX_ITER_JUST_SEEKED (1<<0) /* Iterator was just seeked. Return current
+                                       element for the first iteration and
+                                       clear the flag. */
+#define RAX_ITER_EOF (1<<1)    /* End of iteration reached. */
+#define RAX_ITER_SAFE (1<<2)   /* Safe iterator, allows operations while
+                                  iterating. But it is slower. */
+#define RAX_ITER_INLINE_LEAF (1<<3) /* Iterator is positioned on an inline
+                                       leaf stored in the current parent. */
+typedef struct raxIterator {
+    int flags;
+    rax *rt;                /* Radix tree we are iterating. */
+    unsigned char *key;     /* The current string. */
+    void *data;             /* Data associated to this key. */
+    size_t key_len;         /* Current key length. */
+    size_t key_max;         /* Max key len the current key buffer can hold. */
+    unsigned char key_static_string[RAX_ITER_STATIC_LEN];
+    raxNode *node;          /* Current node, or the parent node if the
+                               iterator is on an inline leaf. */
+    int node_child;         /* Cached child index of the current node in its
+                               parent, or of the inline leaf in 'node'.
+                               -1 if unknown. */
+    raxStack stack;         /* Stack used for unsafe iteration. */
+    raxNodeCallback node_cb; /* Optional node callback. Normally set to NULL. */
+} raxIterator;
+
+/* Defragmentation iterator. Unlike the normal iterator, this iterator scans
+ * the radix tree structure itself, yielding both real raxNode allocations and
+ * non-NULL values associated with keys. It is suitable in order to relocate
+ * nodes and values while the iterator itself takes care of fixing the tree
+ * links and its own state.
+ *
+ * The iterator returns items via raxDefragNext():
+ *
+ * RAX_DEFRAG_NODE:
+ *     'ptr' points to the current raxNode allocation and 'size' is the exact
+ *     allocation size in bytes. The caller may allocate a new buffer, copy
+ *     'size' bytes, and then call raxDefragReplaceNode().
+ *
+ * RAX_DEFRAG_DATA:
+ *     'ptr' points to a non-NULL value associated with the current key. The
+ *     'size' field is always zero because user data is opaque to Rax. The
+ *     caller may relocate the value using application-specific knowledge and
+ *     then call raxDefragReplaceData().
+ *
+ * The current key is available in 'key' / 'key_len' for DATA items and for
+ * NODE items that are keys. Inline leaf values are returned as DATA items,
+ * flagged with RAX_DEFRAG_F_INLINE_DATA, even if there is no standalone node
+ * for the key.
+ *
+ * The iterator performs a full traversal and has no seek API. */
+#define RAX_DEFRAG_STATIC_ITEMS 32
+#define RAX_DEFRAG_NODE 1
+#define RAX_DEFRAG_DATA 2
+#define RAX_DEFRAG_F_ROOT (1<<0)
+#define RAX_DEFRAG_F_KEY (1<<1)
+#define RAX_DEFRAG_F_COMPRESSED (1<<2)
+#define RAX_DEFRAG_F_INLINE_DATA (1<<3)
+typedef struct raxDefragFrame {
+    raxNode *node;      /* Current node at this stack level. */
+    size_t child;       /* Next child to scan. */
+    int parent_child;   /* This node child index in the parent, or -1. */
+    int state;          /* Internal iterator state. */
+} raxDefragFrame;
+
+typedef struct raxDefragIterator {
+    /* The following fields describe the current item returned by the
+     * iterator and can be accessed directly by the caller. */
+    int kind;               /* RAX_DEFRAG_NODE or RAX_DEFRAG_DATA. */
+    int flags;              /* Current item flags, see RAX_DEFRAG_F_* macros. */
+    rax *rt;                /* Radix tree being scanned. */
+    unsigned char *key;     /* Current key. */
+    size_t key_len;         /* Current key length. */
+    size_t key_max;         /* Max key len the current key buffer can hold. */
+    size_t size;            /* Exact node allocation size, or zero for DATA. */
+    void *ptr;              /* Current node or data pointer. */
+
+    /* The following fields are internal iterator state and should not be
+     * modified by the caller. */
+    unsigned char key_static_string[RAX_ITER_STATIC_LEN];
+    raxNode *node;          /* Current node, or the parent of inline DATA. */
+    int node_child;         /* Current node child index in its parent, or the
+                               inline leaf child index in 'node'. */
+    raxDefragFrame *stack;  /* DFS stack used by the iterator. */
+    size_t items, maxitems; /* Stack length and capacity. */
+    size_t pending_todel;   /* Characters to remove after inline DATA events. */
+    int eof;                /* True if there are no more items to return. */
+    raxDefragFrame static_items[RAX_DEFRAG_STATIC_ITEMS];
+} raxDefragIterator;
+
+/* A special pointer returned for not found items. */
+extern void *raxNotFound;
+
+/* Exported API. */
+rax *raxNew(void);
+int raxInsert(rax *rax, unsigned char *s, size_t len, void *data, void **old);
+int raxTryInsert(rax *rax, unsigned char *s, size_t len, void *data, void **old);
+int raxRemove(rax *rax, unsigned char *s, size_t len, void **old);
+void *raxFind(rax *rax, unsigned char *s, size_t len);
+void raxFree(rax *rax);
+void raxFreeWithCallback(rax *rax, void (*free_callback)(void*));
+void raxStart(raxIterator *it, rax *rt);
+int raxSeek(raxIterator *it, const char *op, unsigned char *ele, size_t len);
+int raxNext(raxIterator *it);
+int raxPrev(raxIterator *it);
+int raxRandomWalk(raxIterator *it, size_t steps);
+int raxCompare(raxIterator *iter, const char *op, unsigned char *key, size_t key_len);
+int raxIteratorSetData(raxIterator *it, void *data);
+void raxDefragStart(raxDefragIterator *it, rax *rt);
+int raxDefragNext(raxDefragIterator *it);
+void *raxDefragReplaceNode(raxDefragIterator *it, void *newptr);
+void *raxDefragReplaceData(raxDefragIterator *it, void *newptr);
+void raxDefragStop(raxDefragIterator *it);
+void raxStop(raxIterator *it);
+int raxEOF(raxIterator *it);
+void raxShow(rax *rax);
+uint64_t raxSize(rax *rax);
+unsigned long raxTouch(raxNode *n);
+void raxSetDebugMsg(int onoff);
 
 /* Internal API. May be used by the node callback in order to access rax nodes
  * in a low level way, so this function is exported as well. */
