@@ -113,6 +113,8 @@ enum {
     DS4_TP_MODE_V41_SHARED_OWNER = 2u,
     DS4_TP_MODE_V41_SHARED_BALANCE = 4u,
     DS4_TP_MODE_V41_DSPARK = 8u,
+    DS4_TP_MODE_FULL_EXPERTS = 16u, /* optional, agreed independently */
+    DS4_TP_MODE_V41_SPLIT_HEAD = 32u,
 };
 /* Call on both engines before binding the GPU slab. Resident layouts and
  * shared-expert ownership must match before either rank can reduce results.
@@ -255,9 +257,6 @@ typedef struct {
     uint32_t n_items;
     ds4_vision_span *images;
     uint32_t n_images;
-    /* Tokens, items and embedding rows borrow this frame until command_free. */
-    void *storage;
-    int small[24];
 } ds4_tp_command;
 
 int ds4_tp_recv_command(
@@ -273,7 +272,6 @@ int ds4_tp_hash_check(ds4_tp *tp, uint64_t seq, uint64_t hash, char *err, size_t
 
 /* Vocab-split output head: the worker ships its logits half to the leader
  * after every eval (and after a sync) on the control socket. */
-int ds4_session_tp_send_logits(ds4_tp *tp, ds4_session *s);
 int ds4_tp_send_logits_half(ds4_tp *tp, const float *half, uint32_t count);
 int ds4_tp_recv_logits_half(ds4_tp *tp, float *half, uint32_t count);
 

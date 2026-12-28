@@ -23,6 +23,11 @@ struct ds4_metal_args_dsv4_hc_weighted_sum {
 };
 
 
+struct ds4_metal_args_dsv4_output_hc_weights4 {
+    float post_scale;
+    float eps;
+};
+
 struct ds4_metal_args_dsv4_hc_split_weighted_sum {
     int64_t  n_embd;
     int32_t  n_hc;
@@ -105,50 +110,6 @@ static inline float  ds4_hc_twice_sigmoid(float  z) { return 2.0f / (1.0f + exp(
 static inline float4 ds4_hc_twice_sigmoid(float4 z) { return 2.0f / (1.0f + exp(-z)); }
 #endif
 
-// Same ordered row and column normalizations for volatile, atomic
-// and regular mixer reads. Sigmoid and memory semantics stay at each site.
-static inline void ds4_hc_sinkhorn4(device float *out, float4 r0, float4 r1,
-        float4 r2, float4 r3, float epsv, int iterations) {
-    const float m0 = max(max(r0.x, r0.y), max(r0.z, r0.w));
-    const float m1 = max(max(r1.x, r1.y), max(r1.z, r1.w));
-    const float m2 = max(max(r2.x, r2.y), max(r2.z, r2.w));
-    const float m3 = max(max(r3.x, r3.y), max(r3.z, r3.w));
-
-    r0 = exp(r0 - m0);
-    r1 = exp(r1 - m1);
-    r2 = exp(r2 - m2);
-    r3 = exp(r3 - m3);
-
-    r0 = r0 * (1.0f / (r0.x + r0.y + r0.z + r0.w)) + epsv;
-    r1 = r1 * (1.0f / (r1.x + r1.y + r1.z + r1.w)) + epsv;
-    r2 = r2 * (1.0f / (r2.x + r2.y + r2.z + r2.w)) + epsv;
-    r3 = r3 * (1.0f / (r3.x + r3.y + r3.z + r3.w)) + epsv;
-
-    float4 col_inv = 1.0f / (r0 + r1 + r2 + r3 + epsv);
-    r0 *= col_inv;
-    r1 *= col_inv;
-    r2 *= col_inv;
-    r3 *= col_inv;
-
-    for (int iter = 1; iter < iterations; ++iter) {
-        r0 *= 1.0f / (r0.x + r0.y + r0.z + r0.w + epsv);
-        r1 *= 1.0f / (r1.x + r1.y + r1.z + r1.w + epsv);
-        r2 *= 1.0f / (r2.x + r2.y + r2.z + r2.w + epsv);
-        r3 *= 1.0f / (r3.x + r3.y + r3.z + r3.w + epsv);
-
-        col_inv = 1.0f / (r0 + r1 + r2 + r3 + epsv);
-        r0 *= col_inv;
-        r1 *= col_inv;
-        r2 *= col_inv;
-        r3 *= col_inv;
-    }
-
-    *((device float4 *) (out +  8)) = r0;
-    *((device float4 *) (out + 12)) = r1;
-    *((device float4 *) (out + 16)) = r2;
-    *((device float4 *) (out + 20)) = r3;
-}
-
 // Splits an HC mixer row into pre weights, post gates, and the HC-to-HC
 // combination matrix. The 4-channel path is specialized because DS4 Flash uses
 // HC=4 in normal inference, while the scalar fallback keeps diagnostics usable.
@@ -201,7 +162,44 @@ kernel void kernel_dsv4_hc_split_sinkhorn(
             *((device const float4 *) (mix  + 20)) * comb_scale +
             *((device const float4 *) (base + 20));
 
-        ds4_hc_sinkhorn4(out, r0, r1, r2, r3, epsv, args.sinkhorn_iters);
+        const float m0 = max(max(r0.x, r0.y), max(r0.z, r0.w));
+        const float m1 = max(max(r1.x, r1.y), max(r1.z, r1.w));
+        const float m2 = max(max(r2.x, r2.y), max(r2.z, r2.w));
+        const float m3 = max(max(r3.x, r3.y), max(r3.z, r3.w));
+
+        r0 = exp(r0 - m0);
+        r1 = exp(r1 - m1);
+        r2 = exp(r2 - m2);
+        r3 = exp(r3 - m3);
+
+        r0 = r0 * (1.0f / (r0.x + r0.y + r0.z + r0.w)) + epsv;
+        r1 = r1 * (1.0f / (r1.x + r1.y + r1.z + r1.w)) + epsv;
+        r2 = r2 * (1.0f / (r2.x + r2.y + r2.z + r2.w)) + epsv;
+        r3 = r3 * (1.0f / (r3.x + r3.y + r3.z + r3.w)) + epsv;
+
+        float4 col_inv = 1.0f / (r0 + r1 + r2 + r3 + epsv);
+        r0 *= col_inv;
+        r1 *= col_inv;
+        r2 *= col_inv;
+        r3 *= col_inv;
+
+        for (int iter = 1; iter < args.sinkhorn_iters; ++iter) {
+            r0 *= 1.0f / (r0.x + r0.y + r0.z + r0.w + epsv);
+            r1 *= 1.0f / (r1.x + r1.y + r1.z + r1.w + epsv);
+            r2 *= 1.0f / (r2.x + r2.y + r2.z + r2.w + epsv);
+            r3 *= 1.0f / (r3.x + r3.y + r3.z + r3.w + epsv);
+
+            col_inv = 1.0f / (r0 + r1 + r2 + r3 + epsv);
+            r0 *= col_inv;
+            r1 *= col_inv;
+            r2 *= col_inv;
+            r3 *= col_inv;
+        }
+
+        *((device float4 *) (out +  8)) = r0;
+        *((device float4 *) (out + 12)) = r1;
+        *((device float4 *) (out + 16)) = r2;
+        *((device float4 *) (out + 20)) = r3;
         return;
     }
 
@@ -343,7 +341,44 @@ kernel void kernel_dsv4_hc_split_weighted_sum(
             *((device const float4 *) (mix  + 20)) * comb_scale +
             *((device const float4 *) (base + 20));
 
-        ds4_hc_sinkhorn4(out, r0, r1, r2, r3, epsv, args.sinkhorn_iters);
+        const float m0 = max(max(r0.x, r0.y), max(r0.z, r0.w));
+        const float m1 = max(max(r1.x, r1.y), max(r1.z, r1.w));
+        const float m2 = max(max(r2.x, r2.y), max(r2.z, r2.w));
+        const float m3 = max(max(r3.x, r3.y), max(r3.z, r3.w));
+
+        r0 = exp(r0 - m0);
+        r1 = exp(r1 - m1);
+        r2 = exp(r2 - m2);
+        r3 = exp(r3 - m3);
+
+        r0 = r0 * (1.0f / (r0.x + r0.y + r0.z + r0.w)) + epsv;
+        r1 = r1 * (1.0f / (r1.x + r1.y + r1.z + r1.w)) + epsv;
+        r2 = r2 * (1.0f / (r2.x + r2.y + r2.z + r2.w)) + epsv;
+        r3 = r3 * (1.0f / (r3.x + r3.y + r3.z + r3.w)) + epsv;
+
+        float4 col_inv = 1.0f / (r0 + r1 + r2 + r3 + epsv);
+        r0 *= col_inv;
+        r1 *= col_inv;
+        r2 *= col_inv;
+        r3 *= col_inv;
+
+        for (int iter = 1; iter < args.sinkhorn_iters; ++iter) {
+            r0 *= 1.0f / (r0.x + r0.y + r0.z + r0.w + epsv);
+            r1 *= 1.0f / (r1.x + r1.y + r1.z + r1.w + epsv);
+            r2 *= 1.0f / (r2.x + r2.y + r2.z + r2.w + epsv);
+            r3 *= 1.0f / (r3.x + r3.y + r3.z + r3.w + epsv);
+
+            col_inv = 1.0f / (r0 + r1 + r2 + r3 + epsv);
+            r0 *= col_inv;
+            r1 *= col_inv;
+            r2 *= col_inv;
+            r3 *= col_inv;
+        }
+
+        *((device float4 *) (out +  8)) = r0;
+        *((device float4 *) (out + 12)) = r1;
+        *((device float4 *) (out + 16)) = r2;
+        *((device float4 *) (out + 20)) = r3;
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -387,7 +422,44 @@ static __attribute__((always_inline)) inline void ds4_hc_comb_weights4_exact(
         *((device volatile const float4 *)(mix + 20)) * comb_scale +
         *((device const float4 *)(base + 20));
 
-    ds4_hc_sinkhorn4(out, r0, r1, r2, r3, epsv, args.sinkhorn_iters);
+    const float m0 = max(max(r0.x, r0.y), max(r0.z, r0.w));
+    const float m1 = max(max(r1.x, r1.y), max(r1.z, r1.w));
+    const float m2 = max(max(r2.x, r2.y), max(r2.z, r2.w));
+    const float m3 = max(max(r3.x, r3.y), max(r3.z, r3.w));
+
+    r0 = exp(r0 - m0);
+    r1 = exp(r1 - m1);
+    r2 = exp(r2 - m2);
+    r3 = exp(r3 - m3);
+
+    r0 = r0 * (1.0f / (r0.x + r0.y + r0.z + r0.w)) + epsv;
+    r1 = r1 * (1.0f / (r1.x + r1.y + r1.z + r1.w)) + epsv;
+    r2 = r2 * (1.0f / (r2.x + r2.y + r2.z + r2.w)) + epsv;
+    r3 = r3 * (1.0f / (r3.x + r3.y + r3.z + r3.w)) + epsv;
+
+    float4 col_inv = 1.0f / (r0 + r1 + r2 + r3 + epsv);
+    r0 *= col_inv;
+    r1 *= col_inv;
+    r2 *= col_inv;
+    r3 *= col_inv;
+
+    for (int iter = 1; iter < args.sinkhorn_iters; ++iter) {
+        r0 *= 1.0f / (r0.x + r0.y + r0.z + r0.w + epsv);
+        r1 *= 1.0f / (r1.x + r1.y + r1.z + r1.w + epsv);
+        r2 *= 1.0f / (r2.x + r2.y + r2.z + r2.w + epsv);
+        r3 *= 1.0f / (r3.x + r3.y + r3.z + r3.w + epsv);
+
+        col_inv = 1.0f / (r0 + r1 + r2 + r3 + epsv);
+        r0 *= col_inv;
+        r1 *= col_inv;
+        r2 *= col_inv;
+        r3 *= col_inv;
+    }
+
+    *((device float4 *)(out + 8)) = r0;
+    *((device float4 *)(out + 12)) = r1;
+    *((device float4 *)(out + 16)) = r2;
+    *((device float4 *)(out + 20)) = r3;
 }
 
 // V41 reproduces DeepSeek V4.1's separate kernels: the weighted sum's pre
@@ -424,6 +496,10 @@ static inline void dsv4_hc_split_weighted_sum_norm_body(
 
     device const float *mix = (device const float *)(mixes + (uint64_t)row * args.nb_mix1);
     device float *out = (device float *)(split + (uint64_t)row * args.nb_split1);
+
+    if (sgitg == 0) {
+        sum_shmem[tiisg] = 0.0f;
+    }
 
     if (tid == 0) {
         const float epsv = args.eps;
@@ -466,7 +542,44 @@ static inline void dsv4_hc_split_weighted_sum_norm_body(
             *((device const float4 *)(mix + 20)) * comb_scale +
             *((device const float4 *)(base + 20));
 
-        ds4_hc_sinkhorn4(out, r0, r1, r2, r3, epsv, args.sinkhorn_iters);
+        const float m0 = max(max(r0.x, r0.y), max(r0.z, r0.w));
+        const float m1 = max(max(r1.x, r1.y), max(r1.z, r1.w));
+        const float m2 = max(max(r2.x, r2.y), max(r2.z, r2.w));
+        const float m3 = max(max(r3.x, r3.y), max(r3.z, r3.w));
+
+        r0 = exp(r0 - m0);
+        r1 = exp(r1 - m1);
+        r2 = exp(r2 - m2);
+        r3 = exp(r3 - m3);
+
+        r0 = r0 * (1.0f / (r0.x + r0.y + r0.z + r0.w)) + epsv;
+        r1 = r1 * (1.0f / (r1.x + r1.y + r1.z + r1.w)) + epsv;
+        r2 = r2 * (1.0f / (r2.x + r2.y + r2.z + r2.w)) + epsv;
+        r3 = r3 * (1.0f / (r3.x + r3.y + r3.z + r3.w)) + epsv;
+
+        float4 col_inv = 1.0f / (r0 + r1 + r2 + r3 + epsv);
+        r0 *= col_inv;
+        r1 *= col_inv;
+        r2 *= col_inv;
+        r3 *= col_inv;
+
+        for (int iter = 1; iter < args.sinkhorn_iters; ++iter) {
+            r0 *= 1.0f / (r0.x + r0.y + r0.z + r0.w + epsv);
+            r1 *= 1.0f / (r1.x + r1.y + r1.z + r1.w + epsv);
+            r2 *= 1.0f / (r2.x + r2.y + r2.z + r2.w + epsv);
+            r3 *= 1.0f / (r3.x + r3.y + r3.z + r3.w + epsv);
+
+            col_inv = 1.0f / (r0 + r1 + r2 + r3 + epsv);
+            r0 *= col_inv;
+            r1 *= col_inv;
+            r2 *= col_inv;
+            r3 *= col_inv;
+        }
+
+        *((device float4 *)(out + 8)) = r0;
+        *((device float4 *)(out + 12)) = r1;
+        *((device float4 *)(out + 16)) = r2;
+        *((device float4 *)(out + 20)) = r3;
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -488,10 +601,14 @@ static inline void dsv4_hc_split_weighted_sum_norm_body(
     }
 
     sumf = simd_sum(sumf);
-    if (!tiisg) sum_shmem[sgitg] = sumf;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tiisg == 0) {
+        sum_shmem[sgitg] = sumf;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    sumf = simd_sum(tiisg < (ntg+31u)/32u ? sum_shmem[tiisg] : 0.f);
+    sumf = sum_shmem[tiisg];
+    sumf = simd_sum(sumf);
     // Batched prefill must match kernel_rms_norm_fuse_impl so enabling this
     // fusion does not change its scale by an ULP. Keep the established
     // single-row decode result unchanged; that path historically used rsqrt.
@@ -667,16 +784,30 @@ kernel void kernel_dsv4_hc_expand4_serial_add_bf16(
     }
 }
 
-// The Q8_0 projection and HC join share an ordered dot product. Only
-// the FFN branch adds a routed result. Attention can read aligned gates as float4.
-template<bool Add, bool Vec>
-static inline void ds4_hc_q8_join(
-        constant ds4_metal_args_mul_mv &mv,
-        constant ds4_metal_args_dsv4_hc_expand &hc,
-        device const char *weight, device const char *input, device char *block_out,
-        device const char *residual, device const char *post, device const char *comb,
-        device char *dst, threadgroup char *shmem, uint3 tgpig, ushort tiisg, ushort sgitg,
-        device const char *routed_out = nullptr) {
+// Decode-time FFN tail fusion:
+//
+//     shared_out = shared_mid @ Wshared_down
+//     after_ffn_hc = HCPost(routed_out + shared_out, residual_hc, split)
+//
+// The Q8_0 dot reduction is intentionally copied from the normal matvec shape
+// so the shared expert result is bit-identical.  The only specialization is
+// that DS4 decode has one token and HC=4, so the thread that finishes each
+// shared-down output row can immediately expand it into the four HC streams.
+kernel void kernel_dsv4_shared_down_hc_expand4_q8_0(
+        constant ds4_metal_args_mul_mv        & mv,
+        constant ds4_metal_args_dsv4_hc_expand & hc,
+        device  const char * weight,
+        device  const char * shared_mid,
+        device        char * shared_out,
+        device  const char * routed_out,
+        device  const char * residual,
+        device  const char * post,
+        device  const char * comb,
+        device        char * dst,
+        threadgroup   char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
     if (hc.n_hc != 4 || hc.n_tokens != 1) {
         return;
     }
@@ -693,12 +824,12 @@ static inline void ds4_hc_q8_join(
     const short il = tiisg % (NW / NQ);
     const int ib0 = sgitg * NQ + ix;
 
-    device const float *y = (device const float *)(input);
+    device const float *y = (device const float *)(shared_mid);
     device const float *yb = y + ib0 * QK8_0 + il * NQ;
 
     device const block_q8_0 *ax[NR0];
     FOR_UNROLL(short row = 0; row < NR0; ++row) {
-        const uint64_t off0 = (uint64_t)min(row0 + row, mv.ne01 - 1) * mv.nb01;
+        const uint64_t off0 = (uint64_t)(row0 + row) * mv.nb01;
         ax[row] = (device const block_q8_0 *)(weight + off0);
     }
 
@@ -724,35 +855,43 @@ static inline void ds4_hc_q8_join(
         yb += NSG * NQ * QK8_0;
     }
 
-    ds4_mv_fold<NR0>(sumf, shmem, tiisg, sgitg, NSG);
-    if (tiisg || sgitg) return;
-    FOR_UNROLL (short row = 0; row < NR0; ++row) {
-        const int d = row0 + row;
-        if (d >= mv.ne01) break;
-        ((device float *)block_out)[d] = sumf[row];
-        float block_v = sumf[row];
-        if (Add) block_v = *((device const float *)(routed_out + (uint64_t)d * hc.nb_block0)) + block_v;
-        const float r0 = *((device const float *)(residual + (uint64_t)d * hc.nb_res0 + 0 * hc.nb_res1));
-        const float r1 = *((device const float *)(residual + (uint64_t)d * hc.nb_res0 + 1 * hc.nb_res1));
-        const float r2 = *((device const float *)(residual + (uint64_t)d * hc.nb_res0 + 2 * hc.nb_res1));
-        const float r3 = *((device const float *)(residual + (uint64_t)d * hc.nb_res0 + 3 * hc.nb_res1));
+    threadgroup float *shmem_f32[NR0];
+    FOR_UNROLL(short row = 0; row < NR0; ++row) {
+        shmem_f32[row] = (threadgroup float *)shmem + NW * row;
+        if (sgitg == 0) {
+            shmem_f32[row][tiisg] = 0.0f;
+        }
+        sumf[row] = simd_sum(sumf[row]);
+    }
 
-        if (Vec) {
-            const float4 post4 = *((device const float4 *)post);
-            const float4 comb0 = *((device const float4 *)(comb + 0 * hc.nb_comb1));
-            const float4 comb1 = *((device const float4 *)(comb + 1 * hc.nb_comb1));
-            const float4 comb2 = *((device const float4 *)(comb + 2 * hc.nb_comb1));
-            const float4 comb3 = *((device const float4 *)(comb + 3 * hc.nb_comb1));
-            float4 acc = block_v * post4;
-            acc += comb0 * r0;
-            acc += comb1 * r1;
-            acc += comb2 * r2;
-            acc += comb3 * r3;
-            FOR_UNROLL (short dst_hc = 0; dst_hc < 4; ++dst_hc) {
-                *((device float *)(dst + (uint64_t)d * hc.nb0 +
-                                   (uint64_t)dst_hc * hc.nb1)) = acc[dst_hc];
-            }
-        } else {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    FOR_UNROLL(short row = 0; row < NR0; ++row) {
+        if (tiisg == 0) {
+            shmem_f32[row][sgitg] = sumf[row];
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    FOR_UNROLL(short row = 0; row < NR0; ++row) {
+        const int d = row0 + row;
+        if (d >= mv.ne01) {
+            continue;
+        }
+
+        const float shared_v = simd_sum(shmem_f32[row][tiisg]);
+        if (tiisg == 0 && sgitg == 0) {
+            *((device float *)(shared_out + (uint64_t)d * sizeof(float))) = shared_v;
+
+            float block_v = *((device const float *)(routed_out + (uint64_t)d * hc.nb_block0));
+            block_v += shared_v;
+
+            const float r0 = *((device const float *)(residual + (uint64_t)d * hc.nb_res0 + 0 * hc.nb_res1));
+            const float r1 = *((device const float *)(residual + (uint64_t)d * hc.nb_res0 + 1 * hc.nb_res1));
+            const float r2 = *((device const float *)(residual + (uint64_t)d * hc.nb_res0 + 2 * hc.nb_res1));
+            const float r3 = *((device const float *)(residual + (uint64_t)d * hc.nb_res0 + 3 * hc.nb_res1));
+
             for (int64_t dst_hc = 0; dst_hc < 4; ++dst_hc) {
                 float acc = block_v * *((device const float *)(post + dst_hc * hc.nb_post0));
 
@@ -767,25 +906,14 @@ static inline void ds4_hc_q8_join(
     }
 }
 
-kernel void kernel_dsv4_shared_down_hc_expand4_q8_0(
-        constant ds4_metal_args_mul_mv        & mv,
-        constant ds4_metal_args_dsv4_hc_expand & hc,
-        device  const char * weight,
-        device  const char * shared_mid,
-        device        char * shared_out,
-        device  const char * routed_out,
-        device  const char * residual,
-        device  const char * post,
-        device  const char * comb,
-        device        char * dst,
-        threadgroup   char * shmem [[threadgroup(0)]],
-        uint3  tgpig[[threadgroup_position_in_grid]],
-        ushort tiisg[[thread_index_in_simdgroup]],
-        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
-    ds4_hc_q8_join<true,false>(mv, hc, weight, shared_mid, shared_out,
-            residual, post, comb, dst, shmem, tgpig, tiisg, sgitg, routed_out);
-}
-
+// Decode-time attention output tail fusion:
+//
+//     attn_out = attn_low @ Wob
+//     after_attn_hc = HCPost(attn_out, residual_hc, split)
+//
+// This is the no-add sibling of the shared-down/FFN fusion above.  It preserves
+// the exact Q8_0 matvec reduction, stores `attn_out` for diagnostics, and then
+// writes the four HC streams for the same embedding dimension.
 kernel void kernel_dsv4_q8_hc_expand4_q8_0(
         constant ds4_metal_args_mul_mv        & mv,
         constant ds4_metal_args_dsv4_hc_expand & hc,
@@ -800,8 +928,99 @@ kernel void kernel_dsv4_q8_hc_expand4_q8_0(
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiisg[[thread_index_in_simdgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
-    ds4_hc_q8_join<false,false>(mv, hc, weight, input, block_out,
-            residual, post, comb, dst, shmem, tgpig, tiisg, sgitg);
+    if (hc.n_hc != 4 || hc.n_tokens != 1) {
+        return;
+    }
+
+    const short NSG = FC_mul_mv_nsg;
+    constexpr short NW = N_SIMDWIDTH;
+    constexpr short NQ = 8;
+    constexpr short NR0 = N_R0_Q8_0;
+
+    const int nb = mv.ne00 / QK8_0;
+    const int row0 = tgpig.x * NR0;
+
+    const short ix = tiisg / (NW / NQ);
+    const short il = tiisg % (NW / NQ);
+    const int ib0 = sgitg * NQ + ix;
+
+    device const float *y = (device const float *)(input);
+    device const float *yb = y + ib0 * QK8_0 + il * NQ;
+
+    device const block_q8_0 *ax[NR0];
+    FOR_UNROLL(short row = 0; row < NR0; ++row) {
+        const uint64_t off0 = (uint64_t)(row0 + row) * mv.nb01;
+        ax[row] = (device const block_q8_0 *)(weight + off0);
+    }
+
+    float sumf[NR0] = { 0.0f };
+    float yl[NQ];
+
+    for (int ib = ib0; ib < nb; ib += NSG * NQ) {
+        FOR_UNROLL(short i = 0; i < NQ; ++i) {
+            yl[i] = yb[i];
+        }
+
+        FOR_UNROLL(short row = 0; row < NR0; ++row) {
+            device const int8_t *qs = ax[row][ib].qs + il * NQ;
+
+            float sumq = 0.0f;
+            FOR_UNROLL(short i = 0; i < NQ; ++i) {
+                sumq += qs[i] * yl[i];
+            }
+
+            sumf[row] += sumq * ax[row][ib].d;
+        }
+
+        yb += NSG * NQ * QK8_0;
+    }
+
+    threadgroup float *shmem_f32[NR0];
+    FOR_UNROLL(short row = 0; row < NR0; ++row) {
+        shmem_f32[row] = (threadgroup float *)shmem + NW * row;
+        if (sgitg == 0) {
+            shmem_f32[row][tiisg] = 0.0f;
+        }
+        sumf[row] = simd_sum(sumf[row]);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    FOR_UNROLL(short row = 0; row < NR0; ++row) {
+        if (tiisg == 0) {
+            shmem_f32[row][sgitg] = sumf[row];
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    FOR_UNROLL(short row = 0; row < NR0; ++row) {
+        const int d = row0 + row;
+        if (d >= mv.ne01) {
+            continue;
+        }
+
+        const float block_v = simd_sum(shmem_f32[row][tiisg]);
+        if (tiisg == 0 && sgitg == 0) {
+            *((device float *)(block_out + (uint64_t)d * sizeof(float))) = block_v;
+
+            const float r0 = *((device const float *)(residual + (uint64_t)d * hc.nb_res0 + 0 * hc.nb_res1));
+            const float r1 = *((device const float *)(residual + (uint64_t)d * hc.nb_res0 + 1 * hc.nb_res1));
+            const float r2 = *((device const float *)(residual + (uint64_t)d * hc.nb_res0 + 2 * hc.nb_res1));
+            const float r3 = *((device const float *)(residual + (uint64_t)d * hc.nb_res0 + 3 * hc.nb_res1));
+
+            for (int64_t dst_hc = 0; dst_hc < 4; ++dst_hc) {
+                float acc = block_v * *((device const float *)(post + dst_hc * hc.nb_post0));
+
+                acc += *((device const float *)(comb + dst_hc * hc.nb_comb0 + 0 * hc.nb_comb1)) * r0;
+                acc += *((device const float *)(comb + dst_hc * hc.nb_comb0 + 1 * hc.nb_comb1)) * r1;
+                acc += *((device const float *)(comb + dst_hc * hc.nb_comb0 + 2 * hc.nb_comb1)) * r2;
+                acc += *((device const float *)(comb + dst_hc * hc.nb_comb0 + 3 * hc.nb_comb1)) * r3;
+
+                *((device float *)(dst + (uint64_t)d * hc.nb0 + dst_hc * hc.nb1)) = acc;
+            }
+        }
+    }
 }
 
 kernel void kernel_dsv4_q8_hc_expand4_q8_0_vec_hc(
@@ -818,8 +1037,103 @@ kernel void kernel_dsv4_q8_hc_expand4_q8_0_vec_hc(
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiisg[[thread_index_in_simdgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
-    ds4_hc_q8_join<false,true>(mv, hc, weight, input, block_out,
-            residual, post, comb, dst, shmem, tgpig, tiisg, sgitg);
+    if (hc.n_hc != 4 || hc.n_tokens != 1) {
+        return;
+    }
+
+    const short NSG = FC_mul_mv_nsg;
+    constexpr short NW = N_SIMDWIDTH;
+    constexpr short NQ = 8;
+    constexpr short NR0 = N_R0_Q8_0;
+
+    const int nb = mv.ne00 / QK8_0;
+    const int row0 = tgpig.x * NR0;
+
+    const short ix = tiisg / (NW / NQ);
+    const short il = tiisg % (NW / NQ);
+    const int ib0 = sgitg * NQ + ix;
+
+    device const float *y = (device const float *)(input);
+    device const float *yb = y + ib0 * QK8_0 + il * NQ;
+
+    device const block_q8_0 *ax[NR0];
+    FOR_UNROLL(short row = 0; row < NR0; ++row) {
+        const uint64_t off0 = (uint64_t)(row0 + row) * mv.nb01;
+        ax[row] = (device const block_q8_0 *)(weight + off0);
+    }
+
+    float sumf[NR0] = { 0.0f };
+    float yl[NQ];
+
+    for (int ib = ib0; ib < nb; ib += NSG * NQ) {
+        FOR_UNROLL(short i = 0; i < NQ; ++i) {
+            yl[i] = yb[i];
+        }
+
+        FOR_UNROLL(short row = 0; row < NR0; ++row) {
+            device const int8_t *qs = ax[row][ib].qs + il * NQ;
+
+            float sumq = 0.0f;
+            FOR_UNROLL(short i = 0; i < NQ; ++i) {
+                sumq += qs[i] * yl[i];
+            }
+
+            sumf[row] += sumq * ax[row][ib].d;
+        }
+
+        yb += NSG * NQ * QK8_0;
+    }
+
+    threadgroup float *shmem_f32[NR0];
+    FOR_UNROLL(short row = 0; row < NR0; ++row) {
+        shmem_f32[row] = (threadgroup float *)shmem + NW * row;
+        if (sgitg == 0) {
+            shmem_f32[row][tiisg] = 0.0f;
+        }
+        sumf[row] = simd_sum(sumf[row]);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    FOR_UNROLL(short row = 0; row < NR0; ++row) {
+        if (tiisg == 0) {
+            shmem_f32[row][sgitg] = sumf[row];
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    FOR_UNROLL(short row = 0; row < NR0; ++row) {
+        const int d = row0 + row;
+        if (d >= mv.ne01) {
+            continue;
+        }
+
+        const float block_v = simd_sum(shmem_f32[row][tiisg]);
+        if (tiisg == 0 && sgitg == 0) {
+            *((device float *)(block_out + (uint64_t)d * sizeof(float))) = block_v;
+
+            const float r0 = *((device const float *)(residual + (uint64_t)d * hc.nb_res0 + 0 * hc.nb_res1));
+            const float r1 = *((device const float *)(residual + (uint64_t)d * hc.nb_res0 + 1 * hc.nb_res1));
+            const float r2 = *((device const float *)(residual + (uint64_t)d * hc.nb_res0 + 2 * hc.nb_res1));
+            const float r3 = *((device const float *)(residual + (uint64_t)d * hc.nb_res0 + 3 * hc.nb_res1));
+
+            const float4 post4 = *((device const float4 *)post);
+            const float4 comb0 = *((device const float4 *)(comb + 0 * hc.nb_comb1));
+            const float4 comb1 = *((device const float4 *)(comb + 1 * hc.nb_comb1));
+            const float4 comb2 = *((device const float4 *)(comb + 2 * hc.nb_comb1));
+            const float4 comb3 = *((device const float4 *)(comb + 3 * hc.nb_comb1));
+            float4 acc = block_v * post4;
+            acc += comb0 * r0;
+            acc += comb1 * r1;
+            acc += comb2 * r2;
+            acc += comb3 * r3;
+            FOR_UNROLL (short dst_hc = 0; dst_hc < 4; ++dst_hc) {
+                *((device float *)(dst + (uint64_t)d * hc.nb0 +
+                                   (uint64_t)dst_hc * hc.nb1)) = acc[dst_hc];
+            }
+        }
+    }
 }
 
 // Reduces HC channels to a normal embedding row with the learned pre weights.
@@ -848,16 +1162,42 @@ kernel void kernel_dsv4_hc_weighted_sum(
     *((device float *) (dst + d*args.nb0 + t*args.nb1)) = args.round_bf16 ? ds4_bf16_round(acc) : acc;
 }
 
-// Preserve the old per-stage FP32 rounding locally. One lane owns four streams.
-kernel void kernel_dsv4_output_hc_weights4(constant float &eps,
-        device const packed_float4 *pre, device const float *scale,
-        device const packed_float4 *base, device packed_float4 *dst,
-        uint2 p [[thread_position_in_grid]], uint2 n [[threads_per_grid]]) {
-    const ulong i=(ulong)p.y*n.x+p.x;
-    volatile float4 scaled=float4(pre[i])*scale[0];
-    const float4 x=scaled+float4(base[p.x]);
-    dst[i]=1/(1+exp(-x))+eps;
+// The one-row HC=4 output head historically materializes four device-F32
+// stages across separate launches. Collapse those launches into one tiny
+// two-thread group while preserving the scalar/vector lane mapping and every
+// global rounding boundary.
+kernel void kernel_dsv4_output_hc_weights4(
+        constant ds4_metal_args_dsv4_output_hc_weights4 & args,
+        device  const float * pre,
+        device  const float * hc_scale,
+        device  const float * hc_base,
+        device        float * dst,
+        ushort tid [[thread_position_in_threadgroup]]) {
+    device volatile float *stage = (device volatile float *)dst;
+
+    for (uint i = tid; i < 4; i += 2) {
+        stage[i] = pre[i] * hc_scale[0];
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    for (uint i = tid; i < 4; i += 2) {
+        stage[i] = stage[i] + hc_base[i];
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    if (tid == 0) {
+        const float4 x = *((device volatile float4 *)stage);
+        *((device volatile float4 *)stage) = 1 / (1 + exp(-x));
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    if (tid == 0) {
+        const float4 x = *((device volatile float4 *)stage);
+        *((device volatile float4 *)stage) =
+            args.post_scale * x + args.eps;
+    }
 }
+
 
 struct ds4_metal_args_hc_norm_mix {
     int32_t n;
@@ -895,7 +1235,7 @@ static inline void dsv41_coherent_store4(device float *p, float4 v) {
     dsv41_coherent_store(p + 2, v.z); dsv41_coherent_store(p + 3, v.w);
 }
 
-template<short NR0 = 2, bool COHERENT = false, short CLUSTERS = 1>
+template<short NR0 = 2, bool COHERENT = false>
 static inline void dsv4_hc_rms_norm_mix_body(
         constant ds4_metal_args_hc_norm_mix & args,
         device const char  * x,
@@ -911,8 +1251,7 @@ static inline void dsv4_hc_rms_norm_mix_body(
     constexpr short NF  = 16;
     constexpr short NF4 = NF/4;
     constexpr uint  VTHREADS = 1024u;                 // rms norm threads at n == 16384
-    constexpr short GROUPS = CLUSTERS * NSG;
-    constexpr short VSLICES = VTHREADS / (GROUPS * NW);
+    constexpr short VSLICES  = VTHREADS/(NSG*NW);     // virtual 256-thread slices
 
     const uint n  = (uint)args.n;
     const uint n4 = n >> 2;
@@ -920,19 +1259,19 @@ static inline void dsv4_hc_rms_norm_mix_body(
     device const float4 *x4 = (device const float4 *)x;
 
     threadgroup float *norm_shmem = (threadgroup float *)shmem;        // NW slots
-    threadgroup float *mv_shmem   = (threadgroup float *)shmem + NW;   // GROUPS*NR0 slots
+    threadgroup float *mv_shmem   = (threadgroup float *)shmem + NW;   // NW*NR0 slots
 
     // Phase A: exact replica of kernel_rms_norm_f32_4's reduction tree with
     // the 1024 virtual threads folded onto this threadgroup's 8 simdgroups.
     for (short v = 0; v < VSLICES; ++v) {
-        const uint vt = (uint)(sgitg + GROUPS*v)*NW + tiisg;
+        const uint vt = (uint)(sgitg + NSG*v)*NW + tiisg;
         float sumf = 0.0f;
         for (uint i00 = vt; i00 < n4; i00 += VTHREADS) {
             sumf += dot(x4[i00], x4[i00]);
         }
         sumf = simd_sum(sumf);
         if (tiisg == 0) {
-            norm_shmem[sgitg + GROUPS*v] = sumf;
+            norm_shmem[sgitg + NSG*v] = sumf;
         }
     }
 
@@ -943,11 +1282,10 @@ static inline void dsv4_hc_rms_norm_mix_body(
     const float mean  = total/(float)args.n;
     const float scale = 1.0f/sqrt(mean + args.eps);
 
-    // Keep the same eight SIMD groups per projection for each cluster.
-    const ushort cluster = sgitg / NSG, local_sg = sgitg % NSG;
+    // Phase B: exact replica of kernel_mul_mv_f16_f32_4 (nsg=8, nr0=2) with
+    // the normalized operand recomputed as x*scale instead of reloaded.
     const int nb = args.n/NB;
-    const int r0 = (tgpig.x*CLUSTERS + cluster)*NR0;
-    mv_shmem += cluster*NSG*NR0;
+    const int r0 = tgpig.x*NR0;
 
     device const half4 * ax4[NR0];
     FOR_UNROLL (short row = 0; row < NR0; ++row) {
@@ -959,7 +1297,7 @@ static inline void dsv4_hc_rms_norm_mix_body(
 
     const short ix = tiisg/(NW/NF);
     const short il = tiisg%(NW/NF);
-    const int ib0 = local_sg*NF + ix;
+    const int ib0 = sgitg*NF + ix;
 
     for (int ib = ib0; ib < nb; ib += NSG*NF) {
         float4 yl4[NF4];
@@ -979,14 +1317,29 @@ static inline void dsv4_hc_rms_norm_mix_body(
         }
     }
 
-    ds4_mv_fold<NR0>(sumf_mv,(threadgroup char *)mv_shmem,tiisg,local_sg,NSG);
-    if (tiisg == 0 && local_sg == 0) {
-        for (short i = 0; i < NR0 && r0+i < args.out_dim; i++) {
-            if (COHERENT) dsv41_coherent_store((device float *)dst + r0+i, sumf_mv[i]);
-            else if (CLUSTERS == 2) ((device volatile float *)dst)[r0+i] = sumf_mv[i];
-            else ((device float *)dst)[r0+i] = sumf_mv[i];
+    // n == 16384 makes the scalar tail loop of the original empty.
+    device float * dst_f32 = (device float *) dst;
+    if (COHERENT) {
+        // the same reduction, the outputs stored for another threadgroup to read
+        threadgroup float * shmem_f32[NR0];
+        for (short row = 0; row < NR0; ++row) {
+            shmem_f32[row] = (threadgroup float *) mv_shmem + NW*row;
+            if (sgitg == 0) shmem_f32[row][tiisg] = 0.0f;
+            sumf_mv[row] = simd_sum(sumf_mv[row]);
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (short row = 0; row < NR0; ++row) {
+            if (tiisg == 0) shmem_f32[row][sgitg] = sumf_mv[row];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (short row = 0; row < NR0 && r0 + row < args.out_dim; ++row) {
+            const float tot = simd_sum(shmem_f32[row][tiisg]);
+            if (tiisg == 0 && sgitg == 0) dsv41_coherent_store(dst_f32 + r0 + row, tot);
+        }
+        return;
     }
+    helper_mv_reduce_and_write<NR0>(dst_f32, sumf_mv, r0, args.out_dim,
+                                    tiisg, sgitg, (threadgroup char *)mv_shmem);
 }
 
 kernel void kernel_dsv4_hc_rms_norm_mix_f16(
@@ -1089,7 +1442,38 @@ static inline void dsv41_hc_block_input_body(
         float4 r1 = dsv41_coherent_load4(mixes + 12) * comb_scale + *((device const float4 *)(hc_base + 12));
         float4 r2 = dsv41_coherent_load4(mixes + 16) * comb_scale + *((device const float4 *)(hc_base + 16));
         float4 r3 = dsv41_coherent_load4(mixes + 20) * comb_scale + *((device const float4 *)(hc_base + 20));
-        ds4_hc_sinkhorn4(out, r0, r1, r2, r3, epsv, split_args.sinkhorn_iters);
+        const float m0 = max(max(r0.x, r0.y), max(r0.z, r0.w));
+        const float m1 = max(max(r1.x, r1.y), max(r1.z, r1.w));
+        const float m2 = max(max(r2.x, r2.y), max(r2.z, r2.w));
+        const float m3 = max(max(r3.x, r3.y), max(r3.z, r3.w));
+        r0 = exp(r0 - m0);
+        r1 = exp(r1 - m1);
+        r2 = exp(r2 - m2);
+        r3 = exp(r3 - m3);
+        r0 = r0 * (1.0f / (r0.x + r0.y + r0.z + r0.w)) + epsv;
+        r1 = r1 * (1.0f / (r1.x + r1.y + r1.z + r1.w)) + epsv;
+        r2 = r2 * (1.0f / (r2.x + r2.y + r2.z + r2.w)) + epsv;
+        r3 = r3 * (1.0f / (r3.x + r3.y + r3.z + r3.w)) + epsv;
+        float4 col_inv = 1.0f / (r0 + r1 + r2 + r3 + epsv);
+        r0 *= col_inv;
+        r1 *= col_inv;
+        r2 *= col_inv;
+        r3 *= col_inv;
+        for (int iter = 1; iter < split_args.sinkhorn_iters; ++iter) {
+            r0 *= 1.0f / (r0.x + r0.y + r0.z + r0.w + epsv);
+            r1 *= 1.0f / (r1.x + r1.y + r1.z + r1.w + epsv);
+            r2 *= 1.0f / (r2.x + r2.y + r2.z + r2.w + epsv);
+            r3 *= 1.0f / (r3.x + r3.y + r3.z + r3.w + epsv);
+            col_inv = 1.0f / (r0 + r1 + r2 + r3 + epsv);
+            r0 *= col_inv;
+            r1 *= col_inv;
+            r2 *= col_inv;
+            r3 *= col_inv;
+        }
+        *((device float4 *)(out + 8)) = r0;
+        *((device float4 *)(out + 12)) = r1;
+        *((device float4 *)(out + 16)) = r2;
+        *((device float4 *)(out + 20)) = r3;
     }
     const float total = simd_sum(dsv41_coherent_load(partials + tiisg));
     const float norm_arg = total / float(n_embd) + split_args.norm_eps;
@@ -1151,7 +1535,99 @@ kernel void kernel_dsv4_hc_rms_norm_mix_f16_cluster2(
         uint3  tgpig [[threadgroup_position_in_grid]],
         ushort tiisg [[thread_index_in_simdgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]]) {
-    dsv4_hc_rms_norm_mix_body<2,false,2>(args, x, weight, dst, shmem, tgpig, tiisg, sgitg);
+    constexpr short NSG_CLUSTER = 8;
+    constexpr short NCLUSTER = 2;
+    constexpr short NSG_TOTAL = NSG_CLUSTER * NCLUSTER;
+    constexpr short NW = N_SIMDWIDTH;
+    constexpr short NR0 = 2;
+    constexpr short NB = 32;
+    constexpr short NF = 16;
+    constexpr short NF4 = NF/4;
+    constexpr uint VTHREADS = 1024u;
+    constexpr short VSLICES = VTHREADS/(NSG_TOTAL*NW);
+
+    const uint n = (uint)args.n;
+    const uint n4 = n >> 2;
+    device const float4 *x4 = (device const float4 *)x;
+    threadgroup float *norm_shmem = (threadgroup float *)shmem;
+    threadgroup float *mv_shmem = norm_shmem + NW;
+
+    // Exact 1024-virtual-thread RMS reduction, now folded two ways over
+    // the 16 physical simdgroups instead of four ways over eight.
+    for (short v = 0; v < VSLICES; ++v) {
+        const uint vt = (uint)(sgitg + NSG_TOTAL*v)*NW + tiisg;
+        float sumf = 0.0f;
+        for (uint i00 = vt; i00 < n4; i00 += VTHREADS) {
+            sumf += dot(x4[i00], x4[i00]);
+        }
+        sumf = simd_sum(sumf);
+        if (tiisg == 0) {
+            norm_shmem[sgitg + NSG_TOTAL*v] = sumf;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float total = norm_shmem[tiisg];
+    total = simd_sum(total);
+    const float mean = total/(float)args.n;
+    const float scale = 1.0f/sqrt(mean + args.eps);
+
+    // Two independent eight-simdgroup clusters reproduce two original
+    // NR0=2 matvec threadgroups inside this 512-thread threadgroup.
+    const short cluster = sgitg / NSG_CLUSTER;
+    const short local_sg = sgitg - cluster*NSG_CLUSTER;
+    const int nb = args.n/NB;
+    const int r0 = (int)tgpig.x*(NCLUSTER*NR0) + cluster*NR0;
+
+    device const half4 *ax4[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        ax4[row] = (device const half4 *)
+            (weight + (uint64_t)(r0 + row)*(uint64_t)n*sizeof(half));
+    }
+
+    float sumf_mv[NR0] = { 0.f };
+    const short ix = tiisg/(NW/NF);
+    const short il = tiisg%(NW/NF);
+    const int ib0 = local_sg*NF + ix;
+    for (int ib = ib0; ib < nb; ib += NSG_CLUSTER*NF) {
+        float4 yl4[NF4];
+        FOR_UNROLL (short i = 0; i < NF4; ++i) {
+            yl4[i] = x4[(ib*NB + il*NF)/4 + i]*scale;
+        }
+        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+            device const half4 *xb4 = ax4[row] + (ib*NB + il*NF)/4;
+            float sumq = 0.f;
+            FOR_UNROLL (short i = 0; i < NF4; ++i) {
+                sumq += dot(float4(xb4[i]), yl4[i]);
+            }
+            sumf_mv[row] += sumq;
+        }
+    }
+
+    threadgroup float *cluster_shmem[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        cluster_shmem[row] = mv_shmem +
+            ((uint)cluster*NR0 + row)*NW;
+        if (local_sg == 0) {
+            cluster_shmem[row][tiisg] = 0.0f;
+        }
+        sumf_mv[row] = simd_sum(sumf_mv[row]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        if (tiisg == 0) {
+            cluster_shmem[row][local_sg] = sumf_mv[row];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device float *mixes_f32 = (device float *)dst;
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        const float tot = simd_sum(cluster_shmem[row][tiisg]);
+        if (tiisg == 0 && local_sg == 0 && r0 + row < args.out_dim) {
+            mixes_f32[r0 + row] = tot;
+        }
+    }
 }
 
 static inline void ds4_hc_rms_norm_mix_cluster2_pre_norm_body(
@@ -1171,18 +1647,110 @@ static inline void ds4_hc_rms_norm_mix_cluster2_pre_norm_body(
         uint3  tgpig,
         ushort tiisg,
         ushort sgitg) {
-    dsv4_hc_rms_norm_mix_body<2,false,2>(args, x, weight, dst, shmem, tgpig, tiisg, sgitg);
+    constexpr short NSG_CLUSTER = 8;
+    constexpr short NCLUSTER = 2;
+    constexpr short NSG_TOTAL = NSG_CLUSTER * NCLUSTER;
     constexpr short NW = N_SIMDWIDTH;
+    constexpr short NR0 = 2;
+    constexpr short NB = 32;
+    constexpr short NF = 16;
+    constexpr short NF4 = NF/4;
+    constexpr uint VTHREADS = 1024u;
+    constexpr short VSLICES = VTHREADS/(NSG_TOTAL*NW);
+
+    const uint n = (uint)args.n;
+    const uint n4 = n >> 2;
+    device const float4 *x4 = (device const float4 *)x;
     threadgroup float *norm_shmem = (threadgroup float *)shmem;
-    device volatile float *mixes_f32 = (device volatile float *)dst;
+    threadgroup float *mv_shmem = norm_shmem + NW;
+
+    // Exact 1024-virtual-thread RMS reduction, now folded two ways over
+    // the 16 physical simdgroups instead of four ways over eight.
+    for (short v = 0; v < VSLICES; ++v) {
+        const uint vt = (uint)(sgitg + NSG_TOTAL*v)*NW + tiisg;
+        float sumf = 0.0f;
+        for (uint i00 = vt; i00 < n4; i00 += VTHREADS) {
+            sumf += dot(x4[i00], x4[i00]);
+        }
+        sumf = simd_sum(sumf);
+        if (tiisg == 0) {
+            norm_shmem[sgitg + NSG_TOTAL*v] = sumf;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float total = norm_shmem[tiisg];
+    total = simd_sum(total);
+    const float mean = total/(float)args.n;
+    const float scale = 1.0f/sqrt(mean + args.eps);
+
+    // Two independent eight-simdgroup clusters reproduce two original
+    // NR0=2 matvec threadgroups inside this 512-thread threadgroup.
+    const short cluster = sgitg / NSG_CLUSTER;
+    const short local_sg = sgitg - cluster*NSG_CLUSTER;
+    const int nb = args.n/NB;
+    const int r0 = (int)tgpig.x*(NCLUSTER*NR0) + cluster*NR0;
+
+    device const half4 *ax4[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        ax4[row] = (device const half4 *)
+            (weight + (uint64_t)(r0 + row)*(uint64_t)n*sizeof(half));
+    }
+
+    float sumf_mv[NR0] = { 0.f };
+    const short ix = tiisg/(NW/NF);
+    const short il = tiisg%(NW/NF);
+    const int ib0 = local_sg*NF + ix;
+    for (int ib = ib0; ib < nb; ib += NSG_CLUSTER*NF) {
+        float4 yl4[NF4];
+        FOR_UNROLL (short i = 0; i < NF4; ++i) {
+            yl4[i] = x4[(ib*NB + il*NF)/4 + i]*scale;
+        }
+        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+            device const half4 *xb4 = ax4[row] + (ib*NB + il*NF)/4;
+            float sumq = 0.f;
+            FOR_UNROLL (short i = 0; i < NF4; ++i) {
+                sumq += dot(float4(xb4[i]), yl4[i]);
+            }
+            sumf_mv[row] += sumq;
+        }
+    }
+
+    threadgroup float *cluster_shmem[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        cluster_shmem[row] = mv_shmem +
+            ((uint)cluster*NR0 + row)*NW;
+        if (local_sg == 0) {
+            cluster_shmem[row][tiisg] = 0.0f;
+        }
+        sumf_mv[row] = simd_sum(sumf_mv[row]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        if (tiisg == 0) {
+            cluster_shmem[row][local_sg] = sumf_mv[row];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device volatile float *mixes_f32 =
+        (device volatile float *)dst;
+    if (local_sg == 0) {
+        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+            const float tot = simd_sum(cluster_shmem[row][tiisg]);
+            if (tiisg == 0 && r0 + row < args.out_dim) {
+                mixes_f32[r0 + row] = tot;
+            }
+        }
+    }
 
     // The first producer group owns mix[0:4].  After materializing and
     // reloading those values, fold the established 1024-thread HC collapse
     // and RMS reduction over this group's 512 physical threads as two
     // independent virtual slices.  This retains the original 32-partial tree.
-    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_device_and_threadgroup);
     const uint tid = (uint)sgitg * (uint)NW + (uint)tiisg;
-    threadgroup float *pre_shmem = norm_shmem;
+    threadgroup float *pre_shmem = norm_shmem + 32u + 4u*NW;
     threadgroup float *sum_shmem = pre_shmem + 4;
 
     if (tgpig.x == 0) {
@@ -1301,5 +1869,76 @@ kernel void kernel_dsv4_hc_rms_norm_mix_f16_cluster2_pre_norm(
         uint3  tgpig [[threadgroup_position_in_grid]],
         ushort tiisg [[thread_index_in_simdgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    ds4_hc_rms_norm_mix_cluster2_pre_norm_body(args, split_args, x, weight, dst, hc_scale, hc_base, split, collapse_dst, norm_weight, norm_dst, completion, shmem, tgpig, tiisg, sgitg);
+}
+
+/* Decode-time fusion of the HC post/expand that follows a TP combine with the
+ * compound HC producer above. Phase 0 spreads kernel_dsv4_hc_expand4 (one
+ * token, HC=4, same per-stream accumulation order) over the six
+ * threadgroups and writes the expanded residual x; a device-scope barrier
+ * across the co-resident threadgroups then orders every read of post/comb
+ * and every write of x before the producer overwrites split and reads x.
+ * The barrier counter is monotonic; the host passes 6 * dispatch count. */
+kernel void kernel_dsv4_hc_expand4_rms_norm_mix_f16_cluster2_pre_norm(
+        constant ds4_metal_args_hc_norm_mix & args,
+        constant ds4_metal_args_dsv4_hc_split_weighted_sum_norm & split_args,
+        constant ds4_metal_args_dsv4_hc_expand & ex,
+        constant uint & barrier_target,
+        device       char  * x,
+        device const char  * weight,
+        device       char  * dst,
+        device const float * hc_scale,
+        device const float * hc_base,
+        device       char  * split,
+        device       char  * collapse_dst,
+        device const char  * norm_weight,
+        device       char  * norm_dst,
+        device atomic_uint * completion,
+        device atomic_uint * barrier,
+        device const char  * block_out,
+        device const char  * block_add,
+        device const char  * residual_prev,
+        device const char  * post,
+        device const char  * comb,
+        threadgroup  char  * shmem [[threadgroup(0)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        uint3  tgpg  [[threadgroups_per_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    if (ex.n_hc == 4 && ex.n_tokens == 1) {
+        const uint nthreads = tgpg.x * 512u;
+        for (uint d = tgpig.x * 512u + (uint)tiitg; d < (uint)ex.n_embd; d += nthreads) {
+            float block_v = *((device const float *)(block_out + d*ex.nb_block0));
+            if (ex.has_add) {
+                block_v += *((device const float *)(block_add + d*ex.nb_add0));
+            }
+            const float r0 = *((device const float *)(residual_prev + d*ex.nb_res0 + 0*ex.nb_res1));
+            const float r1 = *((device const float *)(residual_prev + d*ex.nb_res0 + 1*ex.nb_res1));
+            const float r2 = *((device const float *)(residual_prev + d*ex.nb_res0 + 2*ex.nb_res1));
+            const float r3 = *((device const float *)(residual_prev + d*ex.nb_res0 + 3*ex.nb_res1));
+            for (int64_t dst_hc = 0; dst_hc < 4; ++dst_hc) {
+                float acc = block_v * *((device const float *)(post + dst_hc*ex.nb_post0));
+                acc += *((device const float *)(comb + dst_hc*ex.nb_comb0 + 0*ex.nb_comb1)) * r0;
+                acc += *((device const float *)(comb + dst_hc*ex.nb_comb0 + 1*ex.nb_comb1)) * r1;
+                acc += *((device const float *)(comb + dst_hc*ex.nb_comb0 + 2*ex.nb_comb1)) * r2;
+                acc += *((device const float *)(comb + dst_hc*ex.nb_comb0 + 3*ex.nb_comb1)) * r3;
+                *((device float *)(x + d*ex.nb0 + dst_hc*ex.nb1)) = acc;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device_and_threadgroup);
+    if (tiitg == 0) {
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst,
+                            thread_scope_device);
+        atomic_fetch_add_explicit(barrier, 1u, memory_order_relaxed);
+        uint spins = 0u;
+        while (atomic_load_explicit(barrier, memory_order_relaxed) < barrier_target) {
+            if (++spins > 100000000u) break; /* never expected; avoids a GPU hang */
+        }
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst,
+                            thread_scope_device);
+    }
+    threadgroup_barrier(mem_flags::mem_device_and_threadgroup);
     ds4_hc_rms_norm_mix_cluster2_pre_norm_body(args, split_args, x, weight, dst, hc_scale, hc_base, split, collapse_dst, norm_weight, norm_dst, completion, shmem, tgpig, tiisg, sgitg);
 }

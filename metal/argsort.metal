@@ -1,23 +1,41 @@
-// All clients sort contiguous rows. The first pass produces block prefixes.
-// pitch is the output stride, keep is a rank bound, and len is the run stride.
 struct ds4_metal_args_argsort {
-    int cols, rows, packed, block, take, keep, len, pitch;
-    uint start, ratio, span;
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne02;
+    int32_t  ne03;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  ne0;
+    int32_t  ne1;
+    int32_t  ne2;
+    int32_t  ne3;
+    int32_t  top_k;
+    uint32_t causal_start;
+    uint32_t causal_ratio;
 };
 
-static inline uint ds4_group_prefix(uint n, uint tid, uint threads, threadgroup uint *totals) {
-    uint lane = tid & 31u, sg = tid >> 5;
-    uint off = simd_prefix_exclusive_sum(n);
-    if (lane == 31u) totals[sg] = off + n;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (!sg) {
-        uint first = simd_prefix_exclusive_sum(lane < threads/32 ? totals[lane] : 0u);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        if (lane < threads/32) totals[lane] = first;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    return totals[sg] + off;
-}
+struct ds4_metal_args_argsort_merge {
+    int64_t  ne00;
+    int64_t  ne01;
+    int64_t  ne02;
+    int64_t  ne03;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  ne0;
+    int32_t  ne1;
+    int32_t  ne2;
+    int32_t  ne3;
+    int32_t  top_k;
+    int32_t  len;
+    uint32_t causal_start;
+    uint32_t causal_ratio;
+    uint32_t block_width;
+    uint32_t block_top_k;
+};
 
 typedef void (argsort_t)(
         constant   ds4_metal_args_argsort & args,
@@ -28,8 +46,9 @@ typedef void (argsort_t)(
         ushort3 tpitg[[thread_position_in_threadgroup]],
         ushort3   ntg[[threads_per_threadgroup]]);
 
-// Padding sorts last. Preserve the network's tie order inside each block.
-template<bool causal, bool shuffle, bool expand = false>
+// Sort one float row into an index row. DS4 only exports the descending
+// instance because router and indexer selection both need top-k order.
+template<ds4_sort_order order, bool causal = false, bool shuffle = false>
 kernel void kernel_argsort_f32_i32(
         constant   ds4_metal_args_argsort & args,
         device   const char * src0,
@@ -38,12 +57,21 @@ kernel void kernel_argsort_f32_i32(
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort3 tpitg[[thread_position_in_threadgroup]],
         ushort3   ntg[[threads_per_threadgroup]]) {
-    const int col = tpitg.x, ib = tgpig.x / args.rows, row = tgpig.x % args.rows;
-    const int i00 = ib * ntg.x;
-    const uint pos = args.start + uint(row) + 1u;
-    const int width = causal ? min(args.cols, int(pos / args.ratio)) : args.cols;
+    // bitonic sort
+    const int col = tpitg[0];
+    const int ib  = tgpig[0] / args.ne01;
+
+    const int i00 = ib*ntg.x;
+    const int i01 = tgpig[0] % args.ne01;
+    const int i02 = tgpig[1];
+    const int i03 = tgpig[2];
+    const int width = causal ? min(args.ne00,
+        int((args.causal_start + uint(i01) + 1u) / args.causal_ratio)) : args.ne00;
     if (i00 >= width) return;
-    device const float *src0_row = (device const float *)src0 + (ulong)row * args.cols;
+    const int work_width = causal ?
+        ((width - 1) / ntg.x) * args.top_k + min((width - 1) % ntg.x + 1, args.top_k) : args.ne0;
+
+    device const float * src0_row = (device const float *) (src0 + args.nb01*i01 + args.nb02*i02 + args.nb03*i03);
 
     // initialize indices
     shmem_i32[col] = i00 + col;
@@ -72,18 +100,34 @@ kernel void kernel_argsort_f32_i32(
                 const float value = simd_shuffle_xor(reg_value, j);
                 const bool first = ((col & k) == 0) == ((col & j) == 0);
                 const bool exchange = first ?
-                    (reg_idx >= width || (other < width && reg_value < value)) :
-                    (other >= width || (reg_idx < width && reg_value > value));
+                    (reg_idx >= width || (other < width && (order == DS4_SORT_ORDER_ASC ?
+                        reg_value > value : reg_value < value))) :
+                    (other >= width || (reg_idx < width && (order == DS4_SORT_ORDER_ASC ?
+                        reg_value < value : reg_value > value)));
                 if (exchange) { reg_idx = other; reg_value = value; }
                 continue;
             }
             int ixj = col ^ j;
             if (ixj > col) {
-                const int a = shmem_i32[(col & k) ? ixj : col];
-                const int b = shmem_i32[(col & k) ? col : ixj];
-                if (a >= width || (b < width && shmem_f32[a-i00] < shmem_f32[b-i00]))
-                    SWAP(shmem_i32[col], shmem_i32[ixj]);
+                if ((col & k) == 0) {
+                    if (shmem_i32[col] >= width ||
+                       (shmem_i32[ixj] <  width && (order == DS4_SORT_ORDER_ASC ?
+                            shmem_f32[shmem_i32[col] - i00] > shmem_f32[shmem_i32[ixj] - i00] :
+                            shmem_f32[shmem_i32[col] - i00] < shmem_f32[shmem_i32[ixj] - i00]))
+                    ) {
+                        SWAP(shmem_i32[col], shmem_i32[ixj]);
+                    }
+                } else {
+                    if (shmem_i32[ixj] >= width ||
+                       (shmem_i32[col] <  width && (order == DS4_SORT_ORDER_ASC ?
+                            shmem_f32[shmem_i32[col] - i00] < shmem_f32[shmem_i32[ixj] - i00] :
+                            shmem_f32[shmem_i32[col] - i00] > shmem_f32[shmem_i32[ixj] - i00]))
+                    ) {
+                        SWAP(shmem_i32[col], shmem_i32[ixj]);
+                    }
+                }
             }
+
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         if (shuffle && k >= 32) {
@@ -92,107 +136,197 @@ kernel void kernel_argsort_f32_i32(
         }
     }
 
-    if (expand) {
-        // A single block already holds the whole permutation. Transpose the
-        // first k membership bits back into key order, then expand in place.
-        shmem_i32[reg_idx] = col < args.keep;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint live = uint(shmem_i32[col]);
-        uint rank = ds4_group_prefix(live, col, ntg.x, (threadgroup uint *)shmem_f32);
-        dst += (ulong)row * args.span;
-        if (live) for (uint j = 0; j < args.ratio; j++)
-            dst[rank*args.ratio+j] = col*args.ratio+j;
-        for (uint j = col; j <= pos%args.ratio; j += ntg.x)
-            dst[args.keep*args.ratio+j] = width*args.ratio+j;
-    } else if (col < args.take && i00 + col < width) {
-        dst[(ulong)row * args.packed + ib * args.take + col] = shuffle ? reg_idx : shmem_i32[col];
+    const int64_t i0 = ib*args.top_k;
+
+    // copy the result to dst without the padding
+    if (i0 + col < work_width && col < args.top_k) {
+        dst += i0 + args.ne0*i01 + args.ne0*args.ne1*i02 + args.ne0*args.ne1*args.ne2*i03;
+
+        dst[col] = shuffle ? reg_idx : shmem_i32[col];
     }
 }
 
-template [[host_name("kernel_argsort_f32_i32_desc")]] kernel argsort_t kernel_argsort_f32_i32<false,true>;
-template [[host_name("kernel_argsort_f32_i32_desc_causal")]] kernel argsort_t kernel_argsort_f32_i32<true,false>;
-template [[host_name("kernel_argsort_f32_i32_desc_causal_shuffle")]] kernel argsort_t kernel_argsort_f32_i32<true,true>;
-template [[host_name("kernel_hy4_rank_rows")]] kernel argsort_t kernel_argsort_f32_i32<true,true,true>;
+// Host-visible sort variant used by DS4 top-k selection. Uses the register/
+// simd_shuffle_xor network for the j < 32 stages; output is identical to the
+// threadgroup-memory network.
+template [[host_name("kernel_argsort_f32_i32_desc")]] kernel argsort_t kernel_argsort_f32_i32<DS4_SORT_ORDER_DESC, false, true>;
+template [[host_name("kernel_argsort_f32_i32_desc_causal")]] kernel argsort_t kernel_argsort_f32_i32<DS4_SORT_ORDER_DESC, true>;
+template [[host_name("kernel_argsort_f32_i32_desc_causal_shuffle")]] kernel argsort_t kernel_argsort_f32_i32<DS4_SORT_ORDER_DESC, true, true>;
 
-static inline int ds4_rank_width(constant ds4_metal_args_argsort &a, uint row) {
-    return a.ratio ? min(a.cols, int((a.start + row + 1u) / a.ratio)) : a.cols;
-}
-static inline int ds4_rank_packed(constant ds4_metal_args_argsort &a, int width) {
-    return width / a.block * a.take + min(width % a.block, a.take);
-}
+typedef void (argsort_merge_t)(
+        constant   ds4_metal_args_argsort_merge & args,
+        device const char    * src0,
+        device const int32_t * tmp,
+        device       int32_t * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]);
 
-// A run can contribute at most k entries. Keep its original start offset,
-// but never read, compare or write a discarded suffix. Ties go to the left.
-kernel void kernel_argsort_merge_f32_i32_desc(
-        constant ds4_metal_args_argsort &a,
-        device const float *scores, device const int *tmp, device int *dst,
-        uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-        uint threads [[threads_per_threadgroup]]) {
-    uint row = tg % a.rows;
-    int start = (tg / a.rows) * (2 * a.len);
-    int count = ds4_rank_packed(a, ds4_rank_width(a, row)) - start;
-    int cap = min(a.keep, a.len);
-    int m = clamp(count, 0, cap), n = clamp(count-a.len, 0, cap);
-    int total = min(a.keep, m+n);
-    int chunk = (total + int(threads)-1) / int(threads);
-    int first = int(tid) * chunk, last = min(first + chunk, total);
-    if (first >= last) return;
-    scores += (ulong)row * a.cols;
-    device const int *x = tmp + (ulong)row * a.packed + start;
-    device const int *y = n ? x+a.len : x;
-    dst += (ulong)row * a.pitch + start;
-    int i = max(0, first-n), hi = min(first, m);
-    while (i < hi) {
-        int mid = (i+hi)/2;
-        if (scores[x[mid]] >= scores[y[first-mid-1]]) i=mid+1;
-        else hi=mid;
+// Merges sorted index runs produced by kernel_argsort_f32_i32. In the DS4 graph
+// this finishes top-k over router or compressed-attention score rows.
+template<ds4_sort_order order, bool causal = false, bool prefix = false>
+kernel void kernel_argsort_merge_f32_i32(
+        constant   ds4_metal_args_argsort_merge & args,
+        device const char    * src0,
+        device const int32_t * tmp,
+        device       int32_t * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+
+    const int im  = tgpig[0] / args.ne01;
+    const int i01 = tgpig[0] % args.ne01;
+    const int i02 = tgpig[1];
+    const int i03 = tgpig[2];
+
+    const int start = im * (2 * args.len);
+    const uint width = causal ? min(uint(args.ne00),
+        (args.causal_start + uint(i01) + 1u) / args.causal_ratio) : 0u;
+    const int work_width = causal ? int(((width - 1u) / args.block_width) * args.block_top_k +
+        min((width - 1u) % args.block_width + 1u, args.block_top_k)) : args.ne0;
+
+    // A merged run can contribute at most 512 entries to the final result.
+    // Keep the original run offsets so the comparison and tie order agree.
+    const int read_limit = prefix ? min(args.len, 512) : args.len;
+    const int len0 = MIN(read_limit, MAX(0, work_width - start));
+    const int len1 = MIN(read_limit, MAX(0, work_width - (start + args.len)));
+
+    const int total = len0 + len1;
+
+    device const int32_t * tmp0 = tmp + start
+        + i01*args.ne0
+        + i02*args.ne0*args.ne01
+        + i03*args.ne0*args.ne01*args.ne02;
+
+    device const int32_t * tmp1 = tmp0 + args.len;
+
+    dst += start
+        + i01*args.top_k
+        + i02*args.top_k*args.ne01
+        + i03*args.top_k*args.ne01*args.ne02;
+
+    device const float * src0_row = (device const float *)(src0
+        + args.nb01*i01
+        + args.nb02*i02
+        + args.nb03*i03);
+
+    if (total == 0) {
+        return;
     }
-    int j = first-i;
-    for (int k=first; k<last; ++k)
-        dst[k] = (j == n || (i < m && scores[x[i]] >= scores[y[j]])) ? x[i++] : y[j++];
-}
 
-// Attention consumes a set in chronological order. For two sorted runs A,B
-// and zero-based ranks i+j=k-1, exactly one of A[i], B[j] belongs to the
-// first k of their stable merge. Compare the pair once. A wins equal scores.
-kernel void kernel_hy4_merge_rows(
-        constant ds4_metal_args_argsort &a,
-        device const float *scores, device const int *tmp, device int *dst,
-        threadgroup atomic_uint *bits [[threadgroup(0)]],
-        uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    const uint pos=a.start+row+1, width=pos/a.ratio, words=(width+31)/32;
-    const int packed=ds4_rank_packed(a, int(width));
-    const int m=min(a.len, packed), n=packed-m;
-    scores += (ulong)row*a.cols;
-    tmp += (ulong)row*a.packed;
-    dst += (ulong)row*a.span;
-    for (uint i=tid; i<words; i+=256) atomic_store_explicit(bits+i,0u,memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int i=int(tid); i<a.keep; i+=256) {
-        int j=a.keep-1-i;
-        int left=i<m ? tmp[i] : -1;
-        int right=j<n ? tmp[a.len+j] : -1;
-        uint group=uint(right<0 || (left>=0 && scores[left]>=scores[right]) ? left : right);
-        atomic_fetch_or_explicit(bits+(group>>5),1u<<(group&31),memory_order_relaxed);
+    const int chunk = (total + ntg.x - 1) / ntg.x;
+
+    const int k0 = tpitg.x * chunk;
+    const int limit = prefix ? min(args.top_k, 512) : args.top_k;
+    const int k1 = MIN(MIN(k0 + chunk, total), limit);
+
+    if (k0 >= limit) {
+        return;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint step=(words+255)/256, begin=tid*step, end=min(begin+step,words), hits=0;
-    for (uint i=begin; i<end; ++i) hits+=popcount(atomic_load_explicit(bits+i,memory_order_relaxed));
-    threadgroup uint totals[8];
-    uint offset=ds4_group_prefix(hits,tid,256,totals)*a.ratio;
-    for (uint i=begin; i<end; ++i) {
-        uint mask=atomic_load_explicit(bits+i,memory_order_relaxed);
-        for (;mask;mask&=mask-1) {
-            uint first=(32*i+ctz(mask))*a.ratio;
-            for (uint j=0;j<a.ratio;++j) dst[offset++]=first+j;
+
+    if (k0 >= total) {
+        return;
+    }
+
+    int low  = k0 > len1 ? k0 - len1 : 0;
+    int high = MIN(k0, len0);
+
+    // binary-search partition (i, j) such that i + j = k
+    while (low < high) {
+        const int mid = (low + high) >> 1;
+
+        const int32_t idx0 = tmp0[mid];
+        const int32_t idx1 = tmp1[k0 - mid - 1];
+
+        const float val0 = src0_row[idx0];
+        const float val1 = src0_row[idx1];
+
+        bool take_left;
+        if (order == DS4_SORT_ORDER_ASC) {
+            take_left = (val0 <= val1);
+        } else {
+            take_left = (val0 >= val1);
+        }
+
+        if (take_left) {
+            low = mid + 1;
+        } else {
+            high = mid;
         }
     }
-    for (uint i=tid;i<=pos%a.ratio;i+=256) dst[a.keep*a.ratio+i]=width*a.ratio+i;
+
+    int i = low;
+    int j = k0 - i;
+
+    // keep the merge fronts into registers
+    int32_t idx0 = 0;
+    float   val0 = 0.0f;
+    if (i < len0) {
+        idx0 = tmp0[i];
+        val0 = src0_row[idx0];
+    }
+
+    int32_t idx1 = 0;
+    float   val1 = 0.0f;
+    if (j < len1) {
+        idx1 = tmp1[j];
+        val1 = src0_row[idx1];
+    }
+
+    for (int k = k0; k < k1; ++k) {
+        int32_t out_idx;
+
+        if (i >= len0) {
+            while (k < k1) {
+                dst[k++] = tmp1[j++];
+            }
+            break;
+        } else if (j >= len1) {
+            while (k < k1) {
+                dst[k++] = tmp0[i++];
+            }
+            break;
+        } else {
+            bool take_left;
+
+            if (order == DS4_SORT_ORDER_ASC) {
+                take_left = (val0 <= val1);
+            } else {
+                take_left = (val0 >= val1);
+            }
+
+            if (take_left) {
+                out_idx = idx0;
+                ++i;
+                if (i < len0) {
+                    idx0 = tmp0[i];
+                    val0 = src0_row[idx0];
+                }
+            } else {
+                out_idx = idx1;
+                ++j;
+                if (j < len1) {
+                    idx1 = tmp1[j];
+                    val1 = src0_row[idx1];
+                }
+            }
+        }
+
+        dst[k] = out_idx;
+    }
 }
+
+// Host-visible merge variant used by DS4 top-k selection.
+template [[host_name("kernel_argsort_merge_f32_i32_desc")]] kernel argsort_merge_t kernel_argsort_merge_f32_i32<DS4_SORT_ORDER_DESC>;
+template [[host_name("kernel_argsort_merge_f32_i32_desc_causal")]] kernel argsort_merge_t kernel_argsort_merge_f32_i32<DS4_SORT_ORDER_DESC, true>;
+template [[host_name("kernel_argsort_merge_f32_i32_desc_causal_prefix")]] kernel argsort_merge_t kernel_argsort_merge_f32_i32<DS4_SORT_ORDER_DESC, true, true>;
+// The decode merge (one row, k = 512) keeps only the ordered top 512 of every merged pair: the same comparisons and
+// tie order on NaN-free rows.
+template [[host_name("kernel_argsort_merge_f32_i32_desc_prefix")]] kernel argsort_merge_t kernel_argsort_merge_f32_i32<DS4_SORT_ORDER_DESC, false, true>;
 
 // The same merge with both runs and their scores staged in threadgroup memory first (at most 512 threads, 8 KB).
 kernel void kernel_argsort_merge_f32_i32_desc_prefix_staged(
-        constant   ds4_metal_args_argsort & args,
+        constant   ds4_metal_args_argsort_merge & args,
         device const char    * src0,
         device const int32_t * tmp,
         device       int32_t * dst,
@@ -200,15 +334,31 @@ kernel void kernel_argsort_merge_f32_i32_desc_prefix_staged(
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort3 tpitg[[thread_position_in_threadgroup]],
         ushort3   ntg[[threads_per_threadgroup]]) {
-    const int start = tgpig.x * (2 * args.len);
-    const int cap = min(args.len, 512);
-    const int len0 = clamp(args.packed - start, 0, cap);
-    const int len1 = clamp(args.packed - start - args.len, 0, cap);
+    const int im  = tgpig[0] / args.ne01;
+    const int i01 = tgpig[0] % args.ne01;
+    const int i02 = tgpig[1];
+    const int i03 = tgpig[2];
+
+    const int start = im * (2 * args.len);
+    const int work_width = args.ne0;
+    const int read_limit = min(args.len, 512);
+    const int len0 = MIN(read_limit, MAX(0, work_width - start));
+    const int len1 = MIN(read_limit, MAX(0, work_width - (start + args.len)));
     const int total = len0 + len1;
-    device const int32_t *tmp0 = tmp + start;
-    device const int32_t *tmp1 = len1 ? tmp0 + args.len : tmp0;
-    dst += start;
-    device const float *src0_row = (device const float *)src0;
+
+    device const int32_t * tmp0 = tmp + start
+        + i01*args.ne0
+        + i02*args.ne0*args.ne01
+        + i03*args.ne0*args.ne01*args.ne02;
+    device const int32_t * tmp1 = tmp0 + args.len;
+    dst += start
+        + i01*args.top_k
+        + i02*args.top_k*args.ne01
+        + i03*args.top_k*args.ne01*args.ne02;
+    device const float * src0_row = (device const float *)(src0
+        + args.nb01*i01
+        + args.nb02*i02
+        + args.nb03*i03);
 
     if (total == 0) {
         return;   /* uniform over the threadgroup */
@@ -224,7 +374,7 @@ kernel void kernel_argsort_merge_f32_i32_desc_prefix_staged(
 
     const int chunk = (total + ntg.x - 1) / ntg.x;
     const int k0 = tpitg.x * chunk;
-    const int limit = min(args.pitch, 512);
+    const int limit = min(args.top_k, 512);
     const int k1 = MIN(MIN(k0 + chunk, total), limit);
     if (k0 >= limit) return;
     if (k0 >= total) return;
@@ -269,7 +419,7 @@ kernel void kernel_argsort_merge_f32_i32_desc_prefix_staged(
 // The last levels of that ladder (at most ten runs of 512) in one threadgroup: each level emulates the dispatch's
 // groups and threads chunk for chunk, so its output equals the dispatch's. One row, 1024 threads, ne00 <= 65536.
 kernel void kernel_argsort_merge_f32_i32_desc_prefix_fused(
-        constant   ds4_metal_args_argsort & args,
+        constant   ds4_metal_args_argsort_merge & args,
         constant   uint    & mt,
         device const char    * src0,
         device const int32_t * tmp,
@@ -277,7 +427,7 @@ kernel void kernel_argsort_merge_f32_i32_desc_prefix_fused(
         threadgroup  char    * shmem [[threadgroup(0)]],
         ushort tid [[thread_position_in_threadgroup]],
         ushort ntg [[threads_per_threadgroup]]) {
-    const int ww = args.packed;
+    const int ww = args.ne0;
     int len = args.len;
     const int nruns = (ww + len - 1) / len;
     threadgroup float  * sv = (threadgroup float *)shmem;
@@ -300,7 +450,7 @@ kernel void kernel_argsort_merge_f32_i32_desc_prefix_fused(
         const bool last = nm == 1;
         const int rl = min(len, 512);
         const int vth = min((int)mt, len);
-        const int limit = min(last ? args.pitch : ww, 512);
+        const int limit = min(last ? args.top_k : ww, 512);
         int   okk[8];
         int   oix[8];
         float ov[8];

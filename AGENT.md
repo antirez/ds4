@@ -23,6 +23,13 @@ Objective-C only where Metal requires it and Metal kernels under `metal/`.
 - Do not add permanent semantic variants behind flags. Diagnostic switches are fine when they validate the one release path.
 - Do not introduce C++.
 
+## Checkpoint updates
+
+Whenever we publish a new DeepSeek V4.1 Flash checkpoint, also build and
+publish its BF16 vision encoder from the same revision. Follow the
+[checkpoint checklist](QA_BEFORE_RELEASES.md#updating-the-v41-flash-checkpoint)
+before changing the default downloads.
+
 ## Safety
 
 - Avoid large CPU inference runs on macOS; the CPU path has previously exposed kernel VM failures with very large mappings.

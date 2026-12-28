@@ -1320,8 +1320,7 @@ kernel void kernel_qwen4_router_topk(
             cv[j] = c < n_cand ? cand_v[c] : -1.0f;
             ci[j] = c < n_cand ? cand_i[c] : 0x7fffffff;
         }
-        float wsum = 0.0f, weight = 0.0f;
-        int winner = 0;
+        float wsum = 0.0f;
         for (uint r = 0; r < args.n_used; r++) {
             float bv = -1.0f;
             int bi = 0x7fffffff;
@@ -1334,14 +1333,13 @@ kernel void kernel_qwen4_router_topk(
                 if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
             }
             for (uint j = 0; j < 4; j++) if (ci[j] == bi) cv[j] = -1.0f;
-            if (tiisg == r) { winner=bi; weight=bv; }
+            if (tiisg == 0) {
+                selected[(uint64_t)tok * args.n_used + r] = bi;
+                weights[(uint64_t)tok * args.n_used + r] = bv;
+            }
             wsum += bv;
         }
-        if (tiisg < args.n_used) {
-            const ulong slot=(ulong)tok*args.n_used+tiisg;
-            selected[slot]=winner;
-            weights[slot]=weight/wsum;
-        }
+        if (tiisg < args.n_used) weights[(uint64_t)tok * args.n_used + tiisg] /= wsum;
     }
 }
 
@@ -1366,15 +1364,17 @@ struct ds4_metal_args_qwen4_attn_prep {
 
 /* Interleaved multimodal NeoX rope: pair i takes the (t, h, w) position
  * component i % 3.  Text tokens carry one position in all three lanes. */
-static inline void qwen4_rope_neox(threadgroup float *x, uint n_rot, uint4 pos,
-        constant float *freq, float mscale, uint i) {
-    const uint pairs=n_rot/2;
-    if (i>=pairs) return;
-    const float theta=float(pos[i%3])*freq[i];
-    const float c=cos(theta)*mscale, s=sin(theta)*mscale;
-    const float x0=x[i], x1=x[i+pairs];
-    x[i]=x0*c-x1*s;
-    x[i+pairs]=x0*s+x1*c;
+static inline void qwen4_rope_neox(thread float *x, uint n_rot, uint4 p3, constant float *freq, float mscale) {
+    const uint nh = n_rot / 2;
+    for (uint i = 0; i < nh; i++) {
+        const uint m = i % 3;
+        const uint pos = m == 0 ? p3.x : (m == 1 ? p3.y : p3.z);
+        const float theta = (float)pos * freq[i];
+        const float c = cos(theta) * mscale, s = sin(theta) * mscale;
+        const float x0 = x[i], x1 = x[i + nh];
+        x[i] = x0 * c - x1 * s;
+        x[i + nh] = x0 * s + x1 * c;
+    }
 }
 
 /* One row of a decode batch for the *_rows attention kernels.  The caches
@@ -1407,6 +1407,7 @@ static inline void qwen4_attn_prep_slot(
     const uint H = args.n_head, Hkv = args.n_head_kv, D = args.head_dim;
     const uint Hi = args.n_idx_head, Di = args.idx_dim;
     float v[8];   /* D/32 <= 8 */
+    float tmp[64];
 
     if (slot < H) {
         const uint npt = D / 32;
@@ -1419,7 +1420,11 @@ static inline void qwen4_attn_prep_slot(
         /* rope needs the pairs (i, i+n_rot/2): stage through threadgroup memory */
         for (uint i = 0; i < npt; i++) row[tiisg * npt + i] = v[i];
         simdgroup_barrier(mem_flags::mem_threadgroup);
-        qwen4_rope_neox(row,args.n_rot,p3,args.rope_freq,args.rope_mscale,tiisg);
+        if (tiisg == 0) {
+            for (uint i = 0; i < args.n_rot; i++) tmp[i] = row[i];
+            qwen4_rope_neox(tmp, args.n_rot, p3, args.rope_freq, args.rope_mscale);
+            for (uint i = 0; i < args.n_rot; i++) row[i] = tmp[i];
+        }
         simdgroup_barrier(mem_flags::mem_threadgroup);
         device float *dq = q_out + ((uint64_t)tok * H + slot) * D;
         device float *dg = gate_out + ((uint64_t)tok * H + slot) * D;
@@ -1441,7 +1446,11 @@ static inline void qwen4_attn_prep_slot(
         for (uint i = 0; i < npt; i++) v[i] = v[i] * r * g_k[tiisg * npt + i];
         for (uint i = 0; i < npt; i++) row[tiisg * npt + i] = v[i];
         simdgroup_barrier(mem_flags::mem_threadgroup);
-        qwen4_rope_neox(row,args.n_rot,p3,args.rope_freq,args.rope_mscale,tiisg);
+        if (tiisg == 0) {
+            for (uint i = 0; i < args.n_rot; i++) tmp[i] = row[i];
+            qwen4_rope_neox(tmp, args.n_rot, p3, args.rope_freq, args.rope_mscale);
+            for (uint i = 0; i < args.n_rot; i++) row[i] = tmp[i];
+        }
         simdgroup_barrier(mem_flags::mem_threadgroup);
         device half *dk = k_cache + ((uint64_t)pos * Hkv + h) * D;
         device half *dv = v_cache + ((uint64_t)pos * Hkv + h) * D;
@@ -1462,7 +1471,11 @@ static inline void qwen4_attn_prep_slot(
         for (uint i = 0; i < npt; i++) v[i] = v[i] * r * g_iq[tiisg * npt + i];
         for (uint i = 0; i < npt; i++) row[tiisg * npt + i] = v[i];
         simdgroup_barrier(mem_flags::mem_threadgroup);
-        qwen4_rope_neox(row,args.n_rot,p3,args.rope_freq,args.rope_mscale,tiisg);
+        if (tiisg == 0) {
+            for (uint i = 0; i < args.n_rot; i++) tmp[i] = row[i];
+            qwen4_rope_neox(tmp, args.n_rot, p3, args.rope_freq, args.rope_mscale);
+            for (uint i = 0; i < args.n_rot; i++) row[i] = tmp[i];
+        }
         simdgroup_barrier(mem_flags::mem_threadgroup);
         device float *dq = iq_out + ((uint64_t)tok * Hi + h) * Di;
         for (uint i = 0; i < npt; i++) dq[tiisg * npt + i] = row[tiisg * npt + i];
@@ -1496,6 +1509,7 @@ kernel void kernel_qwen4_attn_cache_prep(
     const uint pos = args.pos0 + tok;
     float v[8];
     threadgroup float row[576];
+    float tmp[64];
     if (slot < Hkv) {
         const uint h = slot;
         const uint npt = D / 32;
@@ -1509,7 +1523,11 @@ kernel void kernel_qwen4_attn_cache_prep(
         for (uint i = 0; i < npt; i++) v[i] = v[i] * r * g_k[tiisg * npt + i];
         for (uint i = 0; i < npt; i++) row[tiisg * npt + i] = v[i];
         simdgroup_barrier(mem_flags::mem_threadgroup);
-        qwen4_rope_neox(row,args.n_rot,p3,args.rope_freq,args.rope_mscale,tiisg);
+        if (tiisg == 0) {
+            for (uint i = 0; i < args.n_rot; i++) tmp[i] = row[i];
+            qwen4_rope_neox(tmp, args.n_rot, p3, args.rope_freq, args.rope_mscale);
+            for (uint i = 0; i < args.n_rot; i++) row[i] = tmp[i];
+        }
         simdgroup_barrier(mem_flags::mem_threadgroup);
         device half *dk = k_cache + ((uint64_t)pos * Hkv + h) * D;
         device half *dv = v_cache + ((uint64_t)pos * Hkv + h) * D;
@@ -1605,6 +1623,7 @@ static inline void qwen4_idx_block_key_one(
     const uint Di = args.idx_dim;
     const uint npt = Di / 32;
     float v[4];
+    float tmp[64];
     for (uint i = 0; i < npt; i++) {
         float acc = 0.0f;
         for (uint t = 0; t < args.ratio; t++) acc += ik_cache[((uint64_t)b * args.ratio + t) * Di + tiisg * npt + i];
@@ -1616,7 +1635,11 @@ static inline void qwen4_idx_block_key_one(
     const float r = rsqrt(ss / (float)Di + args.eps);
     for (uint i = 0; i < npt; i++) row[tiisg * npt + i] = v[i] * r * g_ik[tiisg * npt + i];
     simdgroup_barrier(mem_flags::mem_threadgroup);
-    qwen4_rope_neox(row,args.n_rot,pos3[b * args.ratio],args.rope_freq,args.rope_mscale,tiisg);
+    if (tiisg == 0) {
+        for (uint i = 0; i < args.n_rot; i++) tmp[i] = row[i];
+        qwen4_rope_neox(tmp, args.n_rot, pos3[b * args.ratio], args.rope_freq, args.rope_mscale);
+        for (uint i = 0; i < args.n_rot; i++) row[i] = tmp[i];
+    }
     simdgroup_barrier(mem_flags::mem_threadgroup);
     device half *dst = block_key + (uint64_t)b * Di;
     for (uint i = 0; i < npt; i++) dst[tiisg * npt + i] = (half)row[tiisg * npt + i];
@@ -1664,26 +1687,34 @@ struct ds4_metal_args_qwen4_idx_score {
     uint32_t pad1;
 };
 
-// Incomplete blocks sort last. Keep scalar and staged scorers consistent
-// even where a query exceeds the 512-float staging area.
-inline float qwen4_idx_dot(constant ds4_metal_args_qwen4_idx_score &a,
-        device const float *q, device const half *key) {
-    float sum=0.0f;
-    for (uint h=0;h<a.n_idx_head;h++) {
-        float dot=0.0f;
-        for (uint d=0;d<a.idx_dim;d++) dot+=q[h*a.idx_dim+d]*float(key[d]);
-        sum+=max(dot,0.0f);
+/* score[tok][b] = sum over indexer heads of relu(q_h . key_b); blocks not
+ * yet complete for the token's position score -inf.  One lane per block. */
+kernel void kernel_qwen4_idx_score(
+        constant ds4_metal_args_qwen4_idx_score & args,
+        device const float *iq,          /* [T][Hi*Di] */
+        device const half  *block_key,   /* [n_blocks][Di] */
+        device float       *score,       /* [T][n_blocks] */
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort3 ntg [[threads_per_threadgroup]]) {
+    const uint b = tgpig.x * ntg.x + tid;
+    const uint tok = tgpig.y;
+    if (b >= args.n_blocks || tok >= args.n_tokens) return;
+    const uint Di = args.idx_dim;
+    const uint visible = (args.pos0 + tok + 1) / args.ratio;
+    if (b >= visible) {
+        score[(uint64_t)tok * args.n_blocks + b] = -3.0e38f;
+        return;
     }
-    return sum;
-}
-
-kernel void kernel_qwen4_idx_score(constant ds4_metal_args_qwen4_idx_score &a,
-        device const float *iq, device const half *key, device float *score,
-        uint3 p [[thread_position_in_grid]]) {
-    if (p.x>=a.n_blocks) return;
-    const bool live=p.x<((ulong)a.pos0+p.y+1)/a.ratio;
-    score[(ulong)p.y*a.n_blocks+p.x]=live ? qwen4_idx_dot(a,
-        iq+(ulong)p.y*a.n_idx_head*a.idx_dim,key+(ulong)p.x*a.idx_dim) : -3.e38f;
+    device const half *key = block_key + (uint64_t)b * Di;
+    device const float *q = iq + (uint64_t)tok * args.n_idx_head * Di;
+    float sum = 0.0f;
+    for (uint h = 0; h < args.n_idx_head; h++) {
+        float dot = 0.0f;
+        for (uint d = 0; d < Di; d++) dot += q[h * Di + d] * (float)key[d];
+        sum += max(dot, 0.0f);
+    }
+    score[(uint64_t)tok * args.n_blocks + b] = sum;
 }
 
 /* Same scores with the token's query rows staged once per threadgroup and
@@ -1695,15 +1726,11 @@ static inline void qwen4_idx_score_vec_row(
         threadgroup float *qs, ushort tid, ushort3 ntg, ushort tiisg) {
     const uint Di = args.idx_dim;
     const uint nq = args.n_idx_head * Di;
-    const bool staged = nq<=512 && !(Di&3);
+    for (uint i = tid; i < nq; i += ntg.x) qs[i] = q[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     const bool live = b < n_blocks && b < visible;
     float sum = -3.0e38f;
-    if (staged) {
-        for (uint i=tid;i<nq;i+=ntg.x) qs[i]=q[i];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (live && !staged) sum=qwen4_idx_dot(args,q,block_key+(ulong)b*Di);
-    if (live && staged) {
+    if (live) {
         device const half4 *key = (device const half4 *)(block_key + (uint64_t)b * Di);
         sum = 0.0f;
         for (uint h = 0; h < args.n_idx_head; h++) {
@@ -1744,9 +1771,9 @@ kernel void kernel_qwen4_idx_score_vec(
     threadgroup float qs[4 * 128];
     const uint tok = tgpig.y;
     const uint nq = args.n_idx_head * args.idx_dim;
-    if (tok >= args.n_tokens) return;
+    if (tok >= args.n_tokens || nq > 4u * 128u || (args.idx_dim & 3u) != 0u) return;
     const uint n_tiles = (args.n_blocks + 7u) / 8u;
-    qwen4_idx_score_vec_row(args, tgpig.x * ntg.x + tid, args.n_blocks, min((ulong)args.n_blocks,((ulong)args.pos0+tok+1)/args.ratio),
+    qwen4_idx_score_vec_row(args, tgpig.x * ntg.x + tid, args.n_blocks, (args.pos0 + tok + 1) / args.ratio,
                             iq + (uint64_t)tok * nq, block_key, score + (uint64_t)tok * args.n_blocks,
                             tile_max + (uint64_t)tok * n_tiles, qs, tid, ntg, tiisg);
 }
@@ -1828,7 +1855,7 @@ kernel void kernel_qwen4_idx_score_mm(
     for (uint i = tid; i < 16 * 64; i += 128) {
         const uint lt = i >> 6, lb = i & 63, tok = t0 + lt, gb = b0 + lb;
         if (tok >= args.n_tokens || gb >= args.n_blocks) continue;
-        const uint visible = min((ulong)args.n_blocks,((ulong)args.pos0+tok+1)/args.ratio);
+        const uint visible = (args.pos0 + tok + 1) / args.ratio;
         float sum = -3.0e38f;
         if (gb < visible) {
             sum = 0.0f;
@@ -3362,8 +3389,7 @@ static inline void qwen4_moe_mid_q4k_pass(
             device const uchar *bg = (device const uchar *)(gate_base + off);
             device const uchar *bu = (device const uchar *)(up_base + off);
             const uint dg2 = *(device const uint *)bg, du2 = *(device const uint *)bu;
-            const uint3 scg = uint3(*(device const packed_uint3 *)(bg + 4));
-            const uint3 scu = uint3(*(device const packed_uint3 *)(bu + 4));
+            const uint3 scg = *(device const uint3 *)(bg + 4), scu = *(device const uint3 *)(bu + 4);
             const uint2 qg2 = *(device const uint2 *)(bg + 16 + (group >> 1) * 32 + l);
             const uint2 qu2 = *(device const uint2 *)(bu + 16 + (group >> 1) * 32 + l);
             const float dg = (float)as_type<half>((ushort)(dg2 & 0xFFFFu));
@@ -4948,8 +4974,8 @@ kernel void kernel_qwen4_moe_mm_mid_nax_t(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);   /* previous tile's C tile consumed */
         const bool a_row = row0 + ar < args.out_rows;
-        device const char *grow = gbase + (uint64_t)min(row0 + ar, args.out_rows - 1u) * args.row_bytes;
-        device const char *urow = ubase + (uint64_t)min(row0 + ar, args.out_rows - 1u) * args.row_bytes;
+        device const char *grow = gbase + (uint64_t)(row0 + min(ar, args.out_rows - 1u)) * args.row_bytes;
+        device const char *urow = ubase + (uint64_t)(row0 + min(ar, args.out_rows - 1u)) * args.row_bytes;
         qwen4_raw16 rg = qwen4_load_raw16(grow, 0, aq * 2, type), ru = qwen4_load_raw16(urow, 0, aq * 2, type);
         for (uint kb = 0; kb < nk; kb++) {
             {
@@ -5108,7 +5134,7 @@ kernel void kernel_qwen4_moe_mm_down_nax_t(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const bool a_row = row0 + ar < args.out_rows;
-        device const char *drow = dbase + (uint64_t)min(row0 + ar, args.out_rows - 1u) * args.row_bytes;
+        device const char *drow = dbase + (uint64_t)(row0 + min(ar, args.out_rows - 1u)) * args.row_bytes;
         qwen4_raw16 rd = qwen4_load_raw16(drow, 0, aq * 2, type);
         for (uint kb = 0; kb < nk; kb++) {
             {

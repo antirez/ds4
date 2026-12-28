@@ -84,44 +84,91 @@ struct ds4_metal_args_mul_mv_ext {
     int16_t r3;
 };
 
-// Each logical group publishes exactly one value per output. The second
-// simd_sum keeps the original lane order and supplies positive-zero padding
-// from registers. Only group zero consumes the totals. A caller reusing
-// the same storage for another fold must separate the two with a barrier.
-template<short R>
-static inline void ds4_mv_fold(thread float *v, threadgroup char *sm,
-                               ushort lane, ushort sg, ushort ns) {
-    threadgroup float *part=(threadgroup float *)sm;
-    FOR_UNROLL (short i=0;i<R;i++) {
-        v[i]=simd_sum(v[i]);
-        if (ns>1 && lane==0) part[i*ns+sg]=v[i];
+template<short NR0, bool ROUND = false>
+static inline void helper_mv_reduce_and_write(
+        device float * dst_f32,
+        float sumf[NR0],
+        const int r0,
+        const int ne01,
+        ushort tiisg,
+        ushort sgitg,
+        threadgroup char * shmem) {
+    constexpr short NW = N_SIMDWIDTH;
+
+    threadgroup float * shmem_f32[NR0];
+
+    for (short row = 0; row < NR0; ++row) {
+        shmem_f32[row] = (threadgroup float *) shmem + NW*row;
+
+        if (sgitg == 0) {
+            shmem_f32[row][tiisg] = 0.0f;
+        }
+
+        sumf[row] = simd_sum(sumf[row]);
     }
-    if (ns>1) threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg==0) {
-        FOR_UNROLL (short i=0;i<R;i++) {
-            float f=0.f;
-            if (lane<ns) f=ns==1 ? v[i] : part[i*ns+lane];
-            v[i]=simd_sum(f);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (short row = 0; row < NR0; ++row) {
+        if (tiisg == 0) {
+            shmem_f32[row][sgitg] = sumf[row];
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (short row = 0; row < NR0 && r0 + row < ne01; ++row) {
+        float tot = simd_sum(shmem_f32[row][tiisg]);
+
+        if (tiisg == 0 && sgitg == 0) {
+            dst_f32[r0 + row] = ROUND ? ds4_bf16_round(tot) : tot;
         }
     }
 }
 
-template<short R>
-static inline void ds4_mv_pair(thread float *a, thread float *b,
-        threadgroup char *sm, ushort lane, ushort sg, ushort ns) {
-    float both[2*R];
-    FOR_UNROLL (short i=0;i<R;i++) { both[i]=a[i]; both[R+i]=b[i]; }
-    ds4_mv_fold<2*R>(both,sm,lane,sg,ns);
-    FOR_UNROLL (short i=0;i<R;i++) { a[i]=both[i]; b[i]=both[R+i]; }
-}
+// Q8's single-use reduction keeps the same two simd_sum stages and the
+// same positive-zero lanes as helper_mv_reduce_and_write. Each SIMD group
+// publishes only its own partial; padding is supplied in registers instead
+// of clearing shared memory before a separate barrier. Only group 0 needs
+// the final reduction. No caller may reuse this scratch before another
+// threadgroup barrier: the other groups can finish before group 0 reads it.
+template<short NR0>
+static inline void helper_q8_mv_reduce_and_write(
+        device float * dst_f32,
+        float sumf[NR0],
+        const int r0,
+        const int ne01,
+        ushort tiisg,
+        ushort sgitg,
+        threadgroup char * shmem) {
+    constexpr short NW = N_SIMDWIDTH;
+    const short NSG = FC_mul_mv_nsg;
+    threadgroup float * partials = (threadgroup float *) shmem;
 
-template<short R, bool Round=false>
-static inline void helper_mv_reduce_and_write(
-        device float *dst, thread float *v, int r, int n,
-        ushort lane, ushort sg, threadgroup char *sm, ushort ns) {
-    ds4_mv_fold<R>(v,sm,lane,sg,ns);
-    if (lane || sg) return;
-    for (short i=0;i<R && r+i<n;i++) dst[r+i]=Round ? ds4_bf16_round(v[i]) : v[i];
+    for (short row = 0; row < NR0; ++row) {
+        sumf[row] = simd_sum(sumf[row]);
+        if (NSG > 1 && tiisg == 0) {
+            partials[NW*row + sgitg] = sumf[row];
+        }
+    }
+
+    if (NSG > 1) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (sgitg == 0) {
+        for (short row = 0; row < NR0 && r0 + row < ne01; ++row) {
+            // Preserve the second reduction even for NSG=1, including its
+            // positive-zero padding rather than directly storing sumf.
+            float value = 0.0f;
+            if (NSG == 1) {
+                if (tiisg == 0) value = sumf[row];
+            } else if (tiisg < NSG) {
+                value = partials[NW*row + tiisg];
+            }
+            const float tot = simd_sum(value);
+            if (tiisg == 0) dst_f32[r0 + row] = tot;
+        }
+    }
 }
 
 template<short NR0, typename args_t>
@@ -154,7 +201,7 @@ void kernel_mul_mv_q8_0_f32_plain_impl(
 
     device const block_q8_0 * ax[NR0];
     FOR_UNROLL (short row = 0; row < NR0; ++row) {
-        const uint64_t offset0 = min(r0 + int(row), int(args.ne01)-1)*args.nb01 + (i12/args.r2)*args.nb02 + (i13/args.r3)*args.nb03;
+        const uint64_t offset0 = (r0 + row)*args.nb01 + (i12/args.r2)*args.nb02 + (i13/args.r3)*args.nb03;
 
         ax[row] = (device const block_q8_0 *) ((device char *) src0 + offset0);
     }
@@ -199,7 +246,7 @@ void kernel_mul_mv_q8_0_f32_plain_impl(
 
     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
 
-    helper_mv_reduce_and_write<NR0>(dst_f32, sumf, r0, args.ne01, tiisg, sgitg, shmem, NSG);
+    helper_q8_mv_reduce_and_write<NR0>(dst_f32, sumf, r0, args.ne01, tiisg, sgitg, shmem);
 }
 
 // Rope folded into a matvec: the last 64 columns of every `width`-wide head
@@ -215,7 +262,7 @@ struct ds4_metal_args_mv_rope {
 template<short NR0>
 static inline void helper_mv_reduce_and_write_rope(
         device float * dst_f32,
-        thread float *sumf,
+        float sumf[NR0],
         const int r0,
         const int ne01,
         ushort tiisg,
@@ -223,10 +270,36 @@ static inline void helper_mv_reduce_and_write_rope(
         threadgroup char * shmem,
         constant ds4_metal_args_mv_rope & rope) {
     static_assert(NR0 % 2 == 0, "rope pairs are adjacent output rows");
-    ds4_mv_fold<NR0>(sumf,shmem,tiisg,sgitg,FC_mul_mv_nsg);
+    constexpr short NW = N_SIMDWIDTH;
+
+    threadgroup float * shmem_f32[NR0];
+
+    for (short row = 0; row < NR0; ++row) {
+        shmem_f32[row] = (threadgroup float *) shmem + NW*row;
+
+        if (sgitg == 0) {
+            shmem_f32[row][tiisg] = 0.0f;
+        }
+
+        sumf[row] = simd_sum(sumf[row]);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (short row = 0; row < NR0; ++row) {
+        if (tiisg == 0) {
+            shmem_f32[row][sgitg] = sumf[row];
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float tot[NR0];
+    for (short row = 0; row < NR0; ++row) {
+        tot[row] = ds4_bf16_round(simd_sum(shmem_f32[row][tiisg]));
+    }
+
     if (tiisg == 0 && sgitg == 0) {
-        float tot[NR0];
-        for (short r=0;r<NR0;r++) tot[r]=ds4_bf16_round(sumf[r]);
         for (short p = 0; p < NR0 && r0 + p + 1 < ne01; p += 2) {
             const uint col = (uint)(r0 + p) % rope.width;
             if (col >= rope.width - 64u) {
@@ -256,7 +329,7 @@ struct ds4_metal_args_mv_hc_expand4 {
 template<short NR0>
 static inline void helper_mv_reduce_and_write_hc_expand4(
         device float * dst_f32,
-        thread float *sumf,
+        float sumf[NR0],
         const int r0,
         const int ne01,
         ushort tiisg,
@@ -267,10 +340,34 @@ static inline void helper_mv_reduce_and_write_hc_expand4(
         device const float * residual,
         device const float * post,
         device const float * comb) {
-    ds4_mv_fold<NR0>(sumf,shmem,tiisg,sgitg,FC_mul_mv_nsg);
-    if (!tiisg && !sgitg) {
-        for (short row=0;row<NR0 && r0+row<ne01;row++) {
-            float block_v=ds4_bf16_round(sumf[row]);
+    constexpr short NW = N_SIMDWIDTH;
+
+    threadgroup float * shmem_f32[NR0];
+
+    for (short row = 0; row < NR0; ++row) {
+        shmem_f32[row] = (threadgroup float *) shmem + NW*row;
+
+        if (sgitg == 0) {
+            shmem_f32[row][tiisg] = 0.0f;
+        }
+
+        sumf[row] = simd_sum(sumf[row]);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (short row = 0; row < NR0; ++row) {
+        if (tiisg == 0) {
+            shmem_f32[row][sgitg] = sumf[row];
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (short row = 0; row < NR0 && r0 + row < ne01; ++row) {
+        float block_v = ds4_bf16_round(simd_sum(shmem_f32[row][tiisg]));
+
+        if (tiisg == 0 && sgitg == 0) {
             const int d = r0 + row;
             if (hc.has_add) {
                 block_v += add[d];
@@ -332,7 +429,7 @@ void kernel_mul_mv_q8_0_f32_rope_impl(
 
     device const block_q8_0 * ax[NR0];
     FOR_UNROLL (short row = 0; row < NR0; ++row) {
-        const uint64_t offset0 = min(r0 + int(row), int(args.ne01)-1)*args.nb01 + (i12/args.r2)*args.nb02 + (i13/args.r3)*args.nb03;
+        const uint64_t offset0 = (r0 + row)*args.nb01 + (i12/args.r2)*args.nb02 + (i13/args.r3)*args.nb03;
 
         ax[row] = (device const block_q8_0 *) ((device char *) src0 + offset0);
     }
@@ -391,7 +488,7 @@ void kernel_mul_mv_q8_0_f32_rope_impl(
     } else if (ROPE_OUT) {
         helper_mv_reduce_and_write_rope<NR0>(dst_f32, sumf, r0, args.ne01, tiisg, sgitg, shmem, *rope);
     } else {
-        helper_mv_reduce_and_write<NR0, ROUND>(dst_f32, sumf, r0, args.ne01, tiisg, sgitg, shmem, NSG);
+        helper_mv_reduce_and_write<NR0, ROUND>(dst_f32, sumf, r0, args.ne01, tiisg, sgitg, shmem);
     }
 }
 
@@ -442,15 +539,123 @@ static inline float ds4_q8_short_value(
     return ds4_bf16_round(value);
 }
 
-// Side-by-side token rows own disjoint ranges of partials.
-template<short NR0, typename args_t, bool ROUND=false, bool ROUND_IN=false>
+// One simdgroup group per activation row, each running the single-row
+// kernel's walk over the same weight blocks: every row's result matches the
+// one-row kernel, and the rows share the weight loads through the cache.
+template<short NR0, bool ROUND = false>
+static inline void helper_mv_reduce_and_write_rows(
+        device float * dst_f32,
+        float sumf[NR0],
+        const int r0,
+        const int ne01,
+        ushort tiisg,
+        ushort sg,
+        short r1,
+        threadgroup char * shmem) {
+    constexpr short NW = N_SIMDWIDTH;
+
+    threadgroup float * shmem_f32[NR0];
+
+    for (short row = 0; row < NR0; ++row) {
+        shmem_f32[row] = (threadgroup float *) shmem + NW*(r1*NR0 + row);
+
+        if (sg == 0) {
+            shmem_f32[row][tiisg] = 0.0f;
+        }
+
+        sumf[row] = simd_sum(sumf[row]);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (short row = 0; row < NR0; ++row) {
+        if (tiisg == 0) {
+            shmem_f32[row][sg] = sumf[row];
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (short row = 0; row < NR0 && r0 + row < ne01; ++row) {
+        float tot = simd_sum(shmem_f32[row][tiisg]);
+
+        if (tiisg == 0 && sg == 0) {
+            dst_f32[r0 + row] = ROUND ? ds4_bf16_round(tot) : tot;
+        }
+    }
+}
+
+// A few rows side by side: one simdgroup group per row in the threadgroup,
+// each with the single-row K walk and reduction.
+template<short NR0, typename args_t, bool ROUND = false, bool ROUND_IN = false>
 void kernel_mul_mv_q8_0_f32_rows_impl(
-        args_t args, device const char *w, device const char *x, device char *dst,
-        threadgroup char *sm, uint3 pos, ushort lane, ushort sg) {
-    const ushort ns=FC_mul_mv_nsg;
-    pos.y=sg/ns;
-    kernel_mul_mv_q8_0_f32_impl<NR0,args_t,ROUND,ROUND_IN>(
-            args,w,x,dst,sm+pos.y*NR0*ns*sizeof(float),pos,lane,sg%ns);
+        args_t args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    const short NSG = FC_mul_mv_nsg;
+
+    constexpr short NW = N_SIMDWIDTH;
+    constexpr short NQ = 8;
+
+    const int nb = args.ne00/QK8_0;
+
+    const int r0 = tgpig.x*NR0;
+    const int r1 = sgitg/NSG;
+    const ushort sg = sgitg%NSG;
+    const int im = tgpig.z;
+
+    const uint i12 = im%args.ne12;
+    const uint i13 = im/args.ne12;
+
+    const uint64_t offset1 = r1*args.nb11 + (i12)*args.nb12 + (i13)*args.nb13;
+
+    device const float * y = (device const float *) (src1 + offset1);
+
+    device const block_q8_0 * ax[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        const uint64_t offset0 = (r0 + row)*args.nb01 + (i12/args.r2)*args.nb02 + (i13/args.r3)*args.nb03;
+
+        ax[row] = (device const block_q8_0 *) ((device char *) src0 + offset0);
+    }
+
+    float sumf[NR0] = { 0.f };
+
+    const short ix = tiisg/(NW/NQ);
+    const short il = tiisg%(NW/NQ);
+
+    const int ib0 = sg*NQ + ix;
+
+    float yl[NQ];
+
+    device const float * yb = y + ib0*QK8_0 + il*NQ;
+
+    for (int ib = ib0; ib < nb; ib += NSG*NQ) {
+        for (short i = 0; i < NQ; ++i) {
+            yl[i] = ROUND_IN ? ds4_bf16_round(yb[i]) : yb[i];
+        }
+
+        for (short row = 0; row < NR0; row++) {
+            device const int8_t * qs = ax[row][ib].qs + il*NQ;
+
+            float sumq = 0.f;
+            FOR_UNROLL (short i = 0; i < NQ; ++i) {
+                sumq += qs[i] * yl[i];
+            }
+
+            sumf[row] += sumq*ax[row][ib].d;
+        }
+
+        yb += NSG*NQ*QK8_0;
+    }
+
+    device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
+
+    helper_mv_reduce_and_write_rows<NR0, ROUND>(dst_f32, sumf, r0, args.ne01, tiisg, sg, (short)r1, shmem);
 }
 
 // The rows one after another on the single-row simdgroup layout: the
@@ -481,7 +686,7 @@ void kernel_mul_mv_q8_0_f32_rows_seq_impl(
     const uint i13 = im/args.ne12;
     device const block_q8_0 * ax[NR0];
     FOR_UNROLL (short row = 0; row < NR0; ++row) {
-        const uint64_t offset0 = min(r0 + int(row), int(args.ne01)-1)*args.nb01 + (i12/args.r2)*args.nb02 + (i13/args.r3)*args.nb03;
+        const uint64_t offset0 = (r0 + row)*args.nb01 + (i12/args.r2)*args.nb02 + (i13/args.r3)*args.nb03;
         ax[row] = (device const block_q8_0 *) ((device char *) src0 + offset0);
     }
     const short ix = tiisg/(NW/NQ);
@@ -514,7 +719,7 @@ void kernel_mul_mv_q8_0_f32_rows_seq_impl(
                 hc_post + r1*stride, hc_comb + r1*stride);
         } else {
             device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
-            helper_mv_reduce_and_write<NR0, ROUND>(dst_f32, sumf, r0, args.ne01, tiisg, sgitg, shmem, NSG);
+            helper_mv_reduce_and_write<NR0, ROUND>(dst_f32, sumf, r0, args.ne01, tiisg, sgitg, shmem);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);   /* the reduce scratch is reused */
     }
@@ -543,7 +748,7 @@ void kernel_mul_mv_q8_0_f32_rows_tok_impl(
     const int nt = min((int)NT, args.ne11 - t0);
     device const block_q8_0 * ax[NR0];
     FOR_UNROLL (short row = 0; row < NR0; ++row) {
-        ax[row] = (device const block_q8_0 *) ((device char *) src0 + (uint64_t)min(r0 + row,args.ne01-1)*args.nb01);
+        ax[row] = (device const block_q8_0 *) ((device char *) src0 + (uint64_t)(r0 + row)*args.nb01);
     }
     const short ix = tiisg/(NW/NQ);
     const short il = tiisg%(NW/NQ);
@@ -575,7 +780,7 @@ void kernel_mul_mv_q8_0_f32_rows_tok_impl(
     }
     for (short t = 0; t < nt; ++t) {
         device float * dst_f32 = (device float *) dst + (uint64_t)(t0 + t)*args.ne0;
-        helper_mv_reduce_and_write<NR0, false>(dst_f32, sumf[t], r0, args.ne01, tiisg, sgitg, shmem, NSG);
+        helper_mv_reduce_and_write<NR0, false>(dst_f32, sumf[t], r0, args.ne01, tiisg, sgitg, shmem);
         threadgroup_barrier(mem_flags::mem_threadgroup);   /* the reduce scratch is reused */
     }
 }
@@ -653,8 +858,9 @@ kernel void kernel_mul_mv_q8_0_f32(
 
 // Four output rows reuse each activation load. The K walk, eight-term
 // quantized dot and reduction tree are exactly the same as the two-row
-// specialization above. Duplicate the last weight on inactive lanes of
-// a partial tile. Only live rows write outputs. Scratch is 4*32 floats.
+// specialization above. Callers must provide complete four-row weight tiles
+// (or explicitly padded weights): the shared implementation reads all NR0
+// rows before its output bounds check. This needs 4*32*sizeof(float) scratch.
 [[host_name("kernel_mul_mv_q8_0_f32_nr4")]]
 kernel void kernel_mul_mv_q8_0_f32_nr4(
         constant ds4_metal_args_mul_mv & args,
@@ -879,7 +1085,7 @@ void kernel_dsv4_mul_mv_q8_0_f32_tp_flag_impl(
 
     device const block_q8_0 * ax[NR0];
     FOR_UNROLL (short row = 0; row < NR0; ++row) {
-        const uint64_t offset0 = min(r0 + row,args.ne01-1)*args.nb01 + (i12/args.r2)*args.nb02 + (i13/args.r3)*args.nb03;
+        const uint64_t offset0 = (r0 + row)*args.nb01 + (i12/args.r2)*args.nb02 + (i13/args.r3)*args.nb03;
 
         ax[row] = (device const block_q8_0 *) ((device char *) src0 + offset0);
     }
@@ -916,13 +1122,31 @@ void kernel_dsv4_mul_mv_q8_0_f32_tp_flag_impl(
 
     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
 
+    // Reduce and write exactly as the plain kernel does, keeping the stored
+    // words for the checksum.
     {
-        ds4_mv_fold<NR0>(sumf,shmem,tiisg,sgitg,NSG);
-        uint words=0;
-        if (!sgitg && !tiisg) {
-            for (short r=0;r<NR0 && r0+r<args.ne01;r++) {
-                dst_f32[r0+r]=sumf[r];
-                words+=as_type<uint>(sumf[r]);
+        constexpr short NWR = N_SIMDWIDTH;
+        threadgroup float * shmem_f32[NR0];
+        for (short row = 0; row < NR0; ++row) {
+            shmem_f32[row] = (threadgroup float *) shmem + NWR*row;
+            if (sgitg == 0) {
+                shmem_f32[row][tiisg] = 0.0f;
+            }
+            sumf[row] = simd_sum(sumf[row]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (short row = 0; row < NR0; ++row) {
+            if (tiisg == 0) {
+                shmem_f32[row][sgitg] = sumf[row];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint words = 0u;
+        for (short row = 0; row < NR0 && r0 + row < args.ne01; ++row) {
+            float tot = simd_sum(shmem_f32[row][tiisg]);
+            if (tiisg == 0 && sgitg == 0) {
+                dst_f32[r0 + row] = tot;
+                words += as_type<uint>(tot);
             }
         }
         // Publish: accumulate this threadgroup's words, then arrive; the
@@ -966,19 +1190,30 @@ kernel void kernel_dsv4_mul_mv_q8_0_f32_tp_flag_checked(
             ctl_shmem, tgpig, tiisg, sgitg);
 }
 
-// Each logical Q8 projection pair owns a slice of partials. The spare
-// half of an odd final physical group still participates in the barrier.
-static inline void ds4_q8_pair(
-        constant ds4_metal_args_mul_mv &args0, constant ds4_metal_args_mul_mv &args1,
-        device const char *src0_a, device const char *src0_b, device const char *src1,
-        device char *dst_a, device char *dst_b, threadgroup char *shmem,
-        uint tile, bool valid, ushort tiisg, ushort sgitg, short NSG) {
+// Decode Q-A/KV pair. Both projections consume the same activation row but
+// have independent weight ranges and output extents. Keep the standalone Q8_0
+// lane/block traversal and two-stage reduction verbatim for each bank; only
+// the activation load and threadgroup scheduling are shared.
+[[host_name("kernel_mul_mv_q8_0_f32_pair")]]
+kernel void kernel_mul_mv_q8_0_f32_pair(
+        constant ds4_metal_args_mul_mv & args0,
+        constant ds4_metal_args_mul_mv & args1,
+        device const char * src0_a,
+        device const char * src0_b,
+        device const char * src1,
+        device       char * dst_a,
+        device       char * dst_b,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const short NSG = FC_mul_mv_nsg;
     constexpr short NW = N_SIMDWIDTH;
     constexpr short NQ = 8;
     constexpr short NR0 = N_R0_Q8_0;
 
-    const int nb = valid ? args0.ne00 / QK8_0 : 0;
-    const int r0 = tile * NR0;
+    const int nb = args0.ne00 / QK8_0;
+    const int r0 = tgpig.x * NR0;
     const bool active_a = r0 < args0.ne01;
     const bool active_b = r0 < args1.ne01;
 
@@ -1032,30 +1267,47 @@ static inline void ds4_q8_pair(
         yb += NSG * NQ * QK8_0;
     }
 
-    ds4_mv_pair<NR0>(suma,sumb,shmem,tiisg,sgitg,NSG);
-    if (tiisg || sgitg || !valid) return;
-    FOR_UNROLL (short r=0;r<NR0;r++) {
-        const int i=r0+r;
-        if (i<args0.ne01) ((device float *)dst_a)[i]=suma[r];
-        if (i<args1.ne01) ((device float *)dst_b)[i]=sumb[r];
+    threadgroup float *shared = (threadgroup float *)shmem;
+    threadgroup float *sha[NR0];
+    threadgroup float *shb[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        sha[row] = shared + NW * row;
+        shb[row] = shared + NW * (NR0 + row);
+        if (sgitg == 0) {
+            sha[row][tiisg] = 0.0f;
+            if (active_b) shb[row][tiisg] = 0.0f;
+        }
+        suma[row] = simd_sum(suma[row]);
+        if (active_b) sumb[row] = simd_sum(sumb[row]);
     }
-}
 
-[[host_name("kernel_mul_mv_q8_0_f32_pair")]]
-kernel void kernel_mul_mv_q8_0_f32_pair(
-        constant ds4_metal_args_mul_mv & args0,
-        constant ds4_metal_args_mul_mv & args1,
-        device const char * src0_a,
-        device const char * src0_b,
-        device const char * src1,
-        device       char * dst_a,
-        device       char * dst_b,
-        threadgroup  char * shmem [[threadgroup(0)]],
-        uint3  tgpig[[threadgroup_position_in_grid]],
-        ushort tiisg[[thread_index_in_simdgroup]],
-        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
-    ds4_q8_pair(args0,args1,src0_a,src0_b,src1,dst_a,dst_b,shmem,
-                tgpig.x,true,tiisg,sgitg,FC_mul_mv_nsg);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        if (tiisg == 0) {
+            sha[row][sgitg] = suma[row];
+            if (active_b) shb[row][sgitg] = sumb[row];
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device float *out_a = (device float *)dst_a;
+    device float *out_b = (device float *)dst_b;
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        const float total_a = simd_sum(sha[row][tiisg]);
+        if (tiisg == 0 && sgitg == 0) {
+            const int out_row = r0 + row;
+            if (active_a && out_row < args0.ne01) out_a[out_row] = total_a;
+        }
+        if (active_b) {
+            const float total_b = simd_sum(shb[row][tiisg]);
+            if (tiisg == 0 && sgitg == 0) {
+                const int out_row = r0 + row;
+                if (out_row < args1.ne01) out_b[out_row] = total_b;
+            }
+        }
+    }
 }
 
 // Decode shared-expert gate/up projections followed by SwiGLU:
@@ -1081,8 +1333,8 @@ void kernel_dsv4_shared_gate_up_swiglu_q8_0_impl(
         threadgroup  char * shmem,
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiisg[[thread_index_in_simdgroup]],
-        ushort sgitg[[simdgroup_index_in_threadgroup]],
-        const short NSG, const int rows) {
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const short NSG = FC_mul_mv_nsg;
     constexpr short NW = N_SIMDWIDTH;
     constexpr short NQ = 8;
 
@@ -1099,7 +1351,7 @@ void kernel_dsv4_shared_gate_up_swiglu_q8_0_impl(
     device const block_q8_0 *ag[NR0];
     device const block_q8_0 *au[NR0];
     FOR_UNROLL (short row = 0; row < NR0; ++row) {
-        const uint64_t offset0 = min(r0 + int(row), rows-1) * args.nb01 +
+        const uint64_t offset0 = (r0 + row) * args.nb01 +
                                  (i12 / args.r2) * args.nb02 +
                                  (i13 / args.r3) * args.nb03;
         ag[row] = (device const block_q8_0 *)((device const char *)src0_gate + offset0);
@@ -1138,7 +1390,30 @@ void kernel_dsv4_shared_gate_up_swiglu_q8_0_impl(
         yb += NSG * NQ * QK8_0;
     }
 
-    ds4_mv_pair<NR0>(sumg,sumu,shmem,tiisg,sgitg,NSG);
+    threadgroup float *shmem_f32 = (threadgroup float *)shmem;
+    threadgroup float *sh_gate[NR0];
+    threadgroup float *sh_up[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        sh_gate[row] = shmem_f32 + NW * row;
+        sh_up[row]   = shmem_f32 + NW * (NR0 + row);
+        if (sgitg == 0) {
+            sh_gate[row][tiisg] = 0.0f;
+            sh_up[row][tiisg] = 0.0f;
+        }
+        sumg[row] = simd_sum(sumg[row]);
+        sumu[row] = simd_sum(sumu[row]);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        if (tiisg == 0) {
+            sh_gate[row][sgitg] = sumg[row];
+            sh_up[row][sgitg] = sumu[row];
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     device float *gate_f32 = (device float *)dst_gate +
         (uint64_t)im * args.ne0 * args.ne1 + (uint64_t)r1 * args.ne0;
@@ -1147,9 +1422,9 @@ void kernel_dsv4_shared_gate_up_swiglu_q8_0_impl(
     device float *mid_f32 = (device float *)dst_mid +
         (uint64_t)im * args.ne0 * args.ne1 + (uint64_t)r1 * args.ne0;
 
-    FOR_UNROLL (short row = 0; row < NR0 && r0 + row < rows; ++row) {
-        const float gate = sumg[row];
-        const float up = sumu[row];
+    FOR_UNROLL (short row = 0; row < NR0 && r0 + row < args.ne01; ++row) {
+        const float gate = simd_sum(sh_gate[row][tiisg]);
+        const float up = simd_sum(sh_up[row][tiisg]);
         if (tiisg == 0 && sgitg == 0) {
             const uint out_row = r0 + row;
             if (STORE_GATE_UP) {
@@ -1184,7 +1459,134 @@ kernel void kernel_dsv4_shared_gate_up_swiglu_q8_0(
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
     kernel_dsv4_shared_gate_up_swiglu_q8_0_impl<N_R0_Q8_0, true>(
             args, src0_gate, src0_up, src1, dst_gate, dst_up, dst_mid,
-            clamp_value, shmem, tgpig, tiisg, sgitg, FC_mul_mv_nsg, args.ne01);
+            clamp_value, shmem, tgpig, tiisg, sgitg);
+}
+
+// Same body as kernel_dsv4_shared_gate_up_swiglu_q8_0_impl with the row
+// bound taken from a thread value instead of args.ne01 (GPU-decided lane
+// count).  Arguments stay in constant memory.
+template<short NR0, bool STORE_GATE_UP>
+void kernel_dsv4_shared_gate_up_swiglu_q8_0_rows_impl(
+        const int row_count,
+        constant ds4_metal_args_mul_mv & args,
+        device const char * src0_gate,
+        device const char * src0_up,
+        device const char * src1,
+        device       char * dst_gate,
+        device       char * dst_up,
+        device       char * dst_mid,
+        constant     float &clamp_value,
+        threadgroup  char * shmem,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const short NSG = FC_mul_mv_nsg;
+    constexpr short NW = N_SIMDWIDTH;
+    constexpr short NQ = 8;
+
+    const int nb = args.ne00 / QK8_0;
+    const int r0 = tgpig.x * NR0;
+    const int r1 = tgpig.y;
+    const int im = tgpig.z;
+
+    const uint i12 = im % args.ne12;
+    const uint i13 = im / args.ne12;
+    const uint64_t offset1 = r1 * args.nb11 + i12 * args.nb12 + i13 * args.nb13;
+    device const float *y = (device const float *)(src1 + offset1);
+
+    device const block_q8_0 *ag[NR0];
+    device const block_q8_0 *au[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        const uint64_t offset0 = (r0 + row) * args.nb01 +
+                                 (i12 / args.r2) * args.nb02 +
+                                 (i13 / args.r3) * args.nb03;
+        ag[row] = (device const block_q8_0 *)((device const char *)src0_gate + offset0);
+        au[row] = (device const block_q8_0 *)((device const char *)src0_up   + offset0);
+    }
+
+    float sumg[NR0] = { 0.f };
+    float sumu[NR0] = { 0.f };
+
+    const short ix = tiisg / (NW / NQ);
+    const short il = tiisg % (NW / NQ);
+    const int ib0 = sgitg * NQ + ix;
+    float yl[NQ];
+    device const float *yb = y + ib0 * QK8_0 + il * NQ;
+
+    for (int ib = ib0; ib < nb; ib += NSG * NQ) {
+        FOR_UNROLL (short i = 0; i < NQ; ++i) {
+            yl[i] = yb[i];
+        }
+
+        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+            device const int8_t *qg = ag[row][ib].qs + il * NQ;
+            device const int8_t *qu = au[row][ib].qs + il * NQ;
+
+            float sg = 0.f;
+            float su = 0.f;
+            FOR_UNROLL (short i = 0; i < NQ; ++i) {
+                sg += qg[i] * yl[i];
+                su += qu[i] * yl[i];
+            }
+
+            sumg[row] += sg * ag[row][ib].d;
+            sumu[row] += su * au[row][ib].d;
+        }
+
+        yb += NSG * NQ * QK8_0;
+    }
+
+    threadgroup float *shmem_f32 = (threadgroup float *)shmem;
+    threadgroup float *sh_gate[NR0];
+    threadgroup float *sh_up[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        sh_gate[row] = shmem_f32 + NW * row;
+        sh_up[row]   = shmem_f32 + NW * (NR0 + row);
+        if (sgitg == 0) {
+            sh_gate[row][tiisg] = 0.0f;
+            sh_up[row][tiisg] = 0.0f;
+        }
+        sumg[row] = simd_sum(sumg[row]);
+        sumu[row] = simd_sum(sumu[row]);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        if (tiisg == 0) {
+            sh_gate[row][sgitg] = sumg[row];
+            sh_up[row][sgitg] = sumu[row];
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device float *gate_f32 = (device float *)dst_gate +
+        (uint64_t)im * args.ne0 * args.ne1 + (uint64_t)r1 * args.ne0;
+    device float *up_f32 = (device float *)dst_up +
+        (uint64_t)im * args.ne0 * args.ne1 + (uint64_t)r1 * args.ne0;
+    device float *mid_f32 = (device float *)dst_mid +
+        (uint64_t)im * args.ne0 * args.ne1 + (uint64_t)r1 * args.ne0;
+
+    FOR_UNROLL (short row = 0; row < NR0 && r0 + row < row_count; ++row) {
+        const float gate = simd_sum(sh_gate[row][tiisg]);
+        const float up = simd_sum(sh_up[row][tiisg]);
+        if (tiisg == 0 && sgitg == 0) {
+            const uint out_row = r0 + row;
+            if (STORE_GATE_UP) {
+                gate_f32[out_row] = gate;
+                up_f32[out_row] = up;
+            }
+            float g = gate;
+            float u = up;
+            if (clamp_value > 1.0e-6f) {
+                g = min(g, clamp_value);
+                u = clamp(u, -clamp_value, clamp_value);
+            }
+            const float silu = g / (1.0f + exp(-g));
+            mid_f32[out_row] = silu * u;
+        }
+    }
 }
 
 // Same K walk and reduction tree as kernel_mul_mv_q8_0_f32_impl with the
@@ -1221,7 +1623,7 @@ void kernel_dsv4_shared_down_q8_0_k_impl(
 
     device const block_q8_0 * ax[NR0];
     FOR_UNROLL (short row = 0; row < NR0; ++row) {
-        const uint64_t offset0 = min(r0 + row,args.ne01-1)*args.nb01 + (i12/args.r2)*args.nb02 + (i13/args.r3)*args.nb03;
+        const uint64_t offset0 = (r0 + row)*args.nb01 + (i12/args.r2)*args.nb02 + (i13/args.r3)*args.nb03;
 
         ax[row] = (device const block_q8_0 *) ((device char *) src0 + offset0);
     }
@@ -1258,7 +1660,7 @@ void kernel_dsv4_shared_down_q8_0_k_impl(
 
     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
 
-    helper_mv_reduce_and_write<NR0>(dst_f32, sumf, r0, args.ne01, tiisg, sgitg, shmem, NSG);
+    helper_mv_reduce_and_write<NR0>(dst_f32, sumf, r0, args.ne01, tiisg, sgitg, shmem);
 }
 
 // GPU-decided shared-expert lane split for two-rank TP decode.
@@ -1341,10 +1743,10 @@ kernel void kernel_dsv4_shared_gate_up_swiglu_q8_0_split(
     // any barrier.  The grid always covers the full shared width.
     if ((int)tgpig.x * N_R0_Q8_0 >= count) return;
     const uint64_t lane_bytes = (uint64_t)base * (uint64_t)args.nb01;
-    kernel_dsv4_shared_gate_up_swiglu_q8_0_impl<N_R0_Q8_0, true>(
-            args, src0_gate + lane_bytes, src0_up + lane_bytes, src1,
+    kernel_dsv4_shared_gate_up_swiglu_q8_0_rows_impl<N_R0_Q8_0, true>(
+            count, args, src0_gate + lane_bytes, src0_up + lane_bytes, src1,
             dst_gate, dst_up, dst_mid, clamp_value, shmem,
-            tgpig, tiisg, sgitg, FC_mul_mv_nsg, count);
+            tgpig, tiisg, sgitg);
 }
 
 // Shared-expert down projection over this rank's lane range: the K slice
@@ -1414,7 +1816,7 @@ kernel void kernel_dsv4_router_shared_gate_up_q8_0(
         device const half4 * ax4[NR0];
         FOR_UNROLL (short row = 0; row < NR0; ++row) {
             ax4[row] = (device const half4 *)
-                (src0_router + (uint64_t)min(r0 + row,args.ne01-1)*args.nb01);
+                (src0_router + (uint64_t)(r0 + row)*args.nb01);
         }
 
         float sumf[NR0] = { 0.f };
@@ -1447,17 +1849,113 @@ kernel void kernel_dsv4_router_shared_gate_up_q8_0(
 
         device float * dst_f32 = (device float *) dst_router;
         helper_mv_reduce_and_write<NR0>(dst_f32, sumf, r0, args.ne01,
-                                        tiisg, sgitg, shmem, NSG);
+                                        tiisg, sgitg, shmem);
         return;
     }
 
-    // One pair of independent four-group shared projections per tile.
-    const uint cohort=sgitg/4;
-    tgpig.x=(tgpig.x-router_tgs)*2+cohort;
-    kernel_dsv4_shared_gate_up_swiglu_q8_0_impl<2,true>(
-        sargs,src0_gate,src0_up,src1,dst_gate,dst_up,dst_mid,clamp_value,
-        shmem+cohort*2*2*4*sizeof(float),tgpig,tiisg,sgitg%4,4,sargs.ne01);
+    // Shared-expert part: two virtual nsg=4 cohorts per threadgroup, each an
+    // exact replica of kernel_dsv4_shared_gate_up_swiglu_q8_0 (NR0=2).
+    constexpr short NSG = 4;
+    constexpr short NR0 = 2;
+    constexpr short NQ  = 8;
+
+    const uint   cohort = sgitg >> 2;
+    const ushort vsg    = sgitg & 3u;
+    const uint   vt     = (tgpig.x - router_tgs) * 2u + cohort;
+
+    const int nb = sargs.ne00 / QK8_0;
+    const int r0 = vt * NR0;
+
+    device const float *y = (device const float *) src1;
+
+    device const block_q8_0 *ag[NR0];
+    device const block_q8_0 *au[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        const uint64_t offset0 = (uint64_t)(r0 + row) * sargs.nb01;
+        ag[row] = (device const block_q8_0 *)(src0_gate + offset0);
+        au[row] = (device const block_q8_0 *)(src0_up   + offset0);
+    }
+
+    float sumg[NR0] = { 0.f };
+    float sumu[NR0] = { 0.f };
+
+    const short ix = tiisg / (NW / NQ);
+    const short il = tiisg % (NW / NQ);
+    const int ib0 = vsg * NQ + ix;
+    float yl[NQ];
+    device const float *yb = y + ib0 * QK8_0 + il * NQ;
+
+    for (int ib = ib0; ib < nb; ib += NSG * NQ) {
+        FOR_UNROLL (short i = 0; i < NQ; ++i) {
+            yl[i] = yb[i];
+        }
+
+        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+            device const int8_t *qg = ag[row][ib].qs + il * NQ;
+            device const int8_t *qu = au[row][ib].qs + il * NQ;
+
+            float sg = 0.f;
+            float su = 0.f;
+            FOR_UNROLL (short i = 0; i < NQ; ++i) {
+                sg += qg[i] * yl[i];
+                su += qu[i] * yl[i];
+            }
+
+            sumg[row] += sg * ag[row][ib].d;
+            sumu[row] += su * au[row][ib].d;
+        }
+
+        yb += NSG * NQ * QK8_0;
+    }
+
+    threadgroup float *shmem_f32 = (threadgroup float *)shmem + cohort * (2*NR0*NW);
+    threadgroup float *sh_gate[NR0];
+    threadgroup float *sh_up[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        sh_gate[row] = shmem_f32 + NW * row;
+        sh_up[row]   = shmem_f32 + NW * (NR0 + row);
+        if (vsg == 0) {
+            sh_gate[row][tiisg] = 0.0f;
+            sh_up[row][tiisg] = 0.0f;
+        }
+        sumg[row] = simd_sum(sumg[row]);
+        sumu[row] = simd_sum(sumu[row]);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        if (tiisg == 0) {
+            sh_gate[row][vsg] = sumg[row];
+            sh_up[row][vsg] = sumu[row];
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device float *gate_f32 = (device float *)dst_gate;
+    device float *up_f32   = (device float *)dst_up;
+    device float *mid_f32  = (device float *)dst_mid;
+
+    FOR_UNROLL (short row = 0; row < NR0 && r0 + row < sargs.ne01; ++row) {
+        const float gate = simd_sum(sh_gate[row][tiisg]);
+        const float up = simd_sum(sh_up[row][tiisg]);
+        if (tiisg == 0 && vsg == 0) {
+            const uint out_row = r0 + row;
+            gate_f32[out_row] = gate;
+            up_f32[out_row] = up;
+            float g = gate;
+            float u = up;
+            if (clamp_value > 1.0e-6f) {
+                g = min(g, clamp_value);
+                u = clamp(u, -clamp_value, clamp_value);
+            }
+            const float silu = g / (1.0f + exp(-g));
+            mid_f32[out_row] = silu * u;
+        }
+    }
 }
+
 
 [[host_name("kernel_dsv4_shared_mid_swiglu_q8_0")]]
 kernel void kernel_dsv4_shared_mid_swiglu_q8_0(
@@ -1475,7 +1973,7 @@ kernel void kernel_dsv4_shared_mid_swiglu_q8_0(
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
     kernel_dsv4_shared_gate_up_swiglu_q8_0_impl<N_R0_Q8_0, false>(
             args, src0_gate, src0_up, src1, dst_gate, dst_up, dst_mid,
-            clamp_value, shmem, tgpig, tiisg, sgitg, FC_mul_mv_nsg, args.ne01);
+            clamp_value, shmem, tgpig, tiisg, sgitg);
 }
 
 // The gate and up sums round to bf16 before the SwiGLU, as the separate
@@ -1496,7 +1994,7 @@ kernel void kernel_dsv4_shared_mid_swiglu_q8_0_bf16(
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
     kernel_dsv4_shared_gate_up_swiglu_q8_0_impl<N_R0_Q8_0, false, true>(
             args, src0_gate, src0_up, src1, dst_gate, dst_up, dst_mid,
-            clamp_value, shmem, tgpig, tiisg, sgitg, FC_mul_mv_nsg, args.ne01);
+            clamp_value, shmem, tgpig, tiisg, sgitg);
 }
 
 // A few rows of the bf16 shared expert: grid x is the row so that the rows'
@@ -1517,7 +2015,7 @@ kernel void kernel_dsv4_shared_mid_swiglu_q8_0_bf16_rows(
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
     kernel_dsv4_shared_gate_up_swiglu_q8_0_impl<N_R0_Q8_0, false, true>(
             args, src0_gate, src0_up, src1, dst_gate, dst_up, dst_mid,
-            clamp_value, shmem, uint3(tgpig.y, tgpig.x, tgpig.z), tiisg, sgitg, FC_mul_mv_nsg, args.ne01);
+            clamp_value, shmem, uint3(tgpig.y, tgpig.x, tgpig.z), tiisg, sgitg);
 }
 
 template<typename T0, typename T1, short NR0, typename args_t>
@@ -1551,7 +2049,7 @@ void kernel_mul_mv_t_t_impl(
 
     device const T0 * ax[NR0];
     FOR_UNROLL (short row = 0; row < NR0; ++row) {
-        const uint64_t offset0 = min(r0 + row,args.ne01-1)*args.nb01 + (i12/args.r2)*args.nb02 + (i13/args.r3)*args.nb03;
+        const uint64_t offset0 = (r0 + row)*args.nb01 + (i12/args.r2)*args.nb02 + (i13/args.r3)*args.nb03;
 
         ax[row] = (device const T0 *) ((device char *) src0 + offset0);
     }
@@ -1594,7 +2092,7 @@ void kernel_mul_mv_t_t_impl(
 
     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
 
-    helper_mv_reduce_and_write<NR0>(dst_f32, sumf, r0, args.ne01, tiisg, sgitg, shmem, NSG);
+    helper_mv_reduce_and_write<NR0>(dst_f32, sumf, r0, args.ne01, tiisg, sgitg, shmem);
 }
 
 template<typename T0, typename T1, typename args_t>
@@ -1668,7 +2166,7 @@ void kernel_mul_mv_t_t_4_impl(
     device const T0  * ax [NR0];
     device const T04 * ax4[NR0];
     FOR_UNROLL (short row = 0; row < NR0; ++row) {
-        const uint64_t offset0 = min(r0 + row,args.ne01-1)*args.nb01 + (i12/args.r2)*args.nb02 + (i13/args.r3)*args.nb03;
+        const uint64_t offset0 = (r0 + row)*args.nb01 + (i12/args.r2)*args.nb02 + (i13/args.r3)*args.nb03;
 
         ax [row] = (device const T0  *) ((device char *) src0 + offset0);
         ax4[row] = (device const T04 *) ((device char *) src0 + offset0);
@@ -1712,7 +2210,7 @@ void kernel_mul_mv_t_t_4_impl(
 
     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
 
-    helper_mv_reduce_and_write<NR0, ROUND>(dst_f32, sumf, r0, args.ne01, tiisg, sgitg, shmem, NSG);
+    helper_mv_reduce_and_write<NR0, ROUND>(dst_f32, sumf, r0, args.ne01, tiisg, sgitg, shmem);
 }
 
 template<typename T0, typename T04, typename T1, typename T14, typename args_t, bool ROUND = false>
@@ -1819,7 +2317,7 @@ void kernel_mul_mv_e4m3_f32_4_impl(
         yb4 += NSG*NF*NW/4;
     }
 
-    helper_mv_reduce_and_write<NR0, ROUND>((device float *) dst, sumf, r0, args.ne01, tiisg, sgitg, shmem, NSG);
+    helper_mv_reduce_and_write<NR0, ROUND>((device float *) dst, sumf, r0, args.ne01, tiisg, sgitg, shmem);
 }
 
 template<bool ROUND>
@@ -1893,7 +2391,7 @@ kernel void kernel_router_blend_r1(
         yb4 += NSG*NF*NW/4;
     }
 
-    helper_mv_reduce_and_write<1, false>((device float *) dst, sumf, r0, args.ne01, tiisg, sgitg, shmem, NSG);
+    helper_mv_reduce_and_write<1, false>((device float *) dst, sumf, r0, args.ne01, tiisg, sgitg, shmem);
 }
 
 /* E4M3 codes in bytes 0..3 as value / 256, two per half2. */
@@ -1956,7 +2454,7 @@ kernel void kernel_e4m3_blend_r2_bf16(
         yb4 += NSG*NF*NW/4;
     }
 
-    helper_mv_reduce_and_write<NR0, true>((device float *) dst, sumf, r0, args.ne01, tiisg, sgitg, shmem, NSG);
+    helper_mv_reduce_and_write<NR0, true>((device float *) dst, sumf, r0, args.ne01, tiisg, sgitg, shmem);
 }
 
 /* The same where each lane owns at most one 32-column block, dispatched with only the owning simdgroups (the others
@@ -2008,7 +2506,7 @@ kernel void kernel_e4m3_blend_owner_r2_bf16(
         }
     }
 
-    helper_mv_reduce_and_write<NR0, true>((device float *) dst, sumf, r0, args.ne01, tiisg, sgitg, shmem, FC_mul_mv_nsg);
+    helper_mv_reduce_and_write<NR0, true>((device float *) dst, sumf, r0, args.ne01, tiisg, sgitg, shmem);
 }
 
 // The same matvec with its output rounded to bf16.
@@ -2029,15 +2527,88 @@ typedef decltype(kernel_mul_mv_t_t_4_bf16<half, half4, half, half4>) mul_mv_t_t_
 
 template [[host_name("kernel_mul_mv_f16_f32_4_bf16")]] kernel mul_mv_t_t_4_bf16 kernel_mul_mv_t_t_4_bf16<half, half4, float, float4>;
 
-// Use the single-row implementation on each cohort's input and scratch.
-template<typename T0, typename T04, typename T1, typename T14, short NR0, typename args_t, bool ROUND=false>
+// The rows form of the vectorized dense matvec: one simdgroup group per
+// activation row, each with the single-row kernel's K walk and reduction.
+template<typename T0, typename T04, typename T1, typename T14, short NR0, typename args_t, bool ROUND = false>
 void kernel_mul_mv_t_t_4_rows_impl(
-        args_t args, device const char *w, device const char *x, device char *dst,
-        threadgroup char *sm, uint3 pos, ushort lane, ushort sg) {
-    const ushort ns=FC_mul_mv_nsg;
-    pos.y=sg/ns;
-    kernel_mul_mv_t_t_4_impl<T0,T04,T1,T14,NR0,args_t,ROUND>(
-            args,w,x,dst,sm+pos.y*NR0*ns*sizeof(float),pos,lane,sg%ns);
+        args_t args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    const short NSG = FC_mul_mv_nsg;
+
+    constexpr short NW = N_SIMDWIDTH;
+    constexpr short NB  = 32;
+    constexpr short NF  = 16;
+    constexpr short NF4 = NF/4;
+
+    const int nb = args.ne00/NB;
+
+    const int r0 = tgpig.x*NR0;
+    const int r1 = sgitg/NSG;
+    const ushort sg = sgitg%NSG;
+    const int im = tgpig.z;
+
+    const uint i12 = im%args.ne12;
+    const uint i13 = im/args.ne12;
+
+    const uint64_t offset1 = r1*args.nb11 + (i12)*args.nb12 + (i13)*args.nb13;
+
+    device const T1  * y  = (device const T1  *) (src1 + offset1);
+    device const T14 * y4 = (device const T14 *) (src1 + offset1);
+
+    device const T0  * ax [NR0];
+    device const T04 * ax4[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        const uint64_t offset0 = (r0 + row)*args.nb01 + (i12/args.r2)*args.nb02 + (i13/args.r3)*args.nb03;
+
+        ax [row] = (device const T0  *) ((device char *) src0 + offset0);
+        ax4[row] = (device const T04 *) ((device char *) src0 + offset0);
+    }
+
+    float sumf[NR0] = { 0.f };
+
+    const short ix = tiisg/(NW/NF);
+    const short il = tiisg%(NW/NF);
+
+    const int ib0 = sg*NF + ix;
+
+    T14 yl4[NF4];
+
+    device const T14 * yb4 = y4 + (ib0*NB + il*NF)/4;
+
+    for (int ib = ib0; ib < nb; ib += NSG*NF) {
+        for (short i = 0; i < NF4; ++i) {
+            yl4[i] = yb4[i];
+        }
+
+        for (short row = 0; row < NR0; row++) {
+            device const T04 * xb4 = ax4[row] + (ib*NB + il*NF)/4;
+
+            float sumq = 0.f;
+            FOR_UNROLL (short i = 0; i < NF4; ++i) {
+                sumq += dot(float4(xb4[i]), float4(yl4[i]));
+            }
+
+            sumf[row] += sumq;
+        }
+
+        yb4 += NSG*NF*NW/4;
+    }
+
+    for (int i = nb*NB + sg*NW + tiisg; i < args.ne00; i += NW*NSG) {
+        for (short row = 0; row < NR0; row++) {
+            sumf[row] += ax[row][i] * y[i];
+        }
+    }
+
+    device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
+
+    helper_mv_reduce_and_write_rows<NR0, ROUND>(dst_f32, sumf, r0, args.ne01, tiisg, sg, (short)r1, shmem);
 }
 
 template<typename T0, typename T04, typename T1, typename T14>
@@ -2097,10 +2668,7 @@ void kernel_mul_mv_f16_f32_pair_4_impl(
         threadgroup  char * shmem,
         uint3  tgpig,
         ushort tiisg,
-        ushort sgitg,
-        constant ds4_metal_args_compressor_pair_store *store=nullptr,
-        device const char *ape=nullptr,
-        device float *state_kv=nullptr, device float *state_score=nullptr) {
+        ushort sgitg) {
     const short NSG = FC_mul_mv_nsg;
 
     constexpr short NW = N_SIMDWIDTH;
@@ -2127,7 +2695,7 @@ void kernel_mul_mv_f16_f32_pair_4_impl(
     device const half  * ax_b [NR0];
     device const half4 * ax4_b[NR0];
     FOR_UNROLL (short row = 0; row < NR0; ++row) {
-        const uint64_t offset0 = min(r0 + row,args.ne01-1)*args.nb01 + (i12/args.r2)*args.nb02 + (i13/args.r3)*args.nb03;
+        const uint64_t offset0 = (r0 + row)*args.nb01 + (i12/args.r2)*args.nb02 + (i13/args.r3)*args.nb03;
 
         ax_a [row] = (device const half  *) ((device char *) src0_a + offset0);
         ax4_a[row] = (device const half4 *) ((device char *) src0_a + offset0);
@@ -2182,22 +2750,9 @@ void kernel_mul_mv_f16_f32_pair_4_impl(
     device float * dst_a_f32 = (device float *) dst_a + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
     device float * dst_b_f32 = (device float *) dst_b + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
 
-    // The host uses at most eight groups. Both folds together fit in
-    // 2 * NR0 * 8 words. Keep the two output copies for their other readers.
-    ds4_mv_pair<NR0>(sum_a,sum_b,shmem,tiisg,sgitg,NSG);
-    if (tiisg || sgitg) return;
-    for (short r=0;r<NR0 && r0+r<args.ne01;r++) {
-        const uint c=r0+r;
-        dst_a_f32[c]=sum_a[r];
-        dst_b_f32[c]=sum_b[r];
-        if (!store || c>=store->width || !store->ratio) continue;
-        const uint i=(store->pos%store->ratio)*store->width+c;
-        const uint d=i+(store->ratio==4 ? 4*store->width : 0);
-        const float v=store->ape_type==1 ? float(((device const half *)ape)[i])
-                                         : ((device const float *)ape)[i];
-        state_kv[d]=sum_a[r];
-        state_score[d]=sum_b[r]+v;
-    }
+    helper_mv_reduce_and_write<NR0>(dst_a_f32, sum_a, r0, args.ne01, tiisg, sgitg, shmem);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    helper_mv_reduce_and_write<NR0>(dst_b_f32, sum_b, r0, args.ne01, tiisg, sgitg, shmem);
 }
 
 template<typename args_t>
@@ -2211,13 +2766,10 @@ void kernel_mul_mv_f16_f32_pair_4_disp(
         threadgroup  char * shmem,
         uint3  tgpig,
         ushort tiisg,
-        ushort sgitg,
-        constant ds4_metal_args_compressor_pair_store *store=nullptr,
-        device const char *ape=nullptr,
-        device float *state_kv=nullptr, device float *state_score=nullptr) {
+        ushort sgitg) {
     switch (args.nr0) {
-        case 2: kernel_mul_mv_f16_f32_pair_4_impl<2>(args, src0_a, src0_b, src1, dst_a, dst_b, shmem, tgpig, tiisg, sgitg, store, ape, state_kv, state_score); break;
-        case 4: kernel_mul_mv_f16_f32_pair_4_impl<4>(args, src0_a, src0_b, src1, dst_a, dst_b, shmem, tgpig, tiisg, sgitg, store, ape, state_kv, state_score); break;
+        case 2: kernel_mul_mv_f16_f32_pair_4_impl<2>(args, src0_a, src0_b, src1, dst_a, dst_b, shmem, tgpig, tiisg, sgitg); break;
+        case 4: kernel_mul_mv_f16_f32_pair_4_impl<4>(args, src0_a, src0_b, src1, dst_a, dst_b, shmem, tgpig, tiisg, sgitg); break;
     }
 }
 
@@ -2236,8 +2788,11 @@ kernel void kernel_mul_mv_f16_f32_pair_4(
             args, src0_a, src0_b, src1, dst_a, dst_b, shmem, tgpig, tiisg, sgitg);
 }
 
-// The paired projections own their output rows and the corresponding
-// recurrent entries. A single writer emits both without a device reload.
+// Decode compressor projection plus recurrent-state append. The paired
+// matvec remains unchanged and still materializes both F32 outputs. After a
+// device-memory barrier, the first NR0 threads reload those exact stored bits
+// and perform the same state write and score+APE addition as
+// kernel_dsv4_compressor_store_one.
 kernel void kernel_mul_mv_f16_f32_pair_compressor_store_4(
         constant ds4_metal_args_mul_mv & args,
         constant ds4_metal_args_compressor_pair_store & store,
@@ -2255,32 +2810,46 @@ kernel void kernel_mul_mv_f16_f32_pair_compressor_store_4(
         ushort tiisg [[thread_index_in_simdgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]]) {
     kernel_mul_mv_f16_f32_pair_4_disp<constant ds4_metal_args_mul_mv &>(
-            args,src0_a,src0_b,src1,dst_a,dst_b,shmem,tgpig,tiisg,sgitg,
-            &store,ape,state_kv,state_score);
+            args, src0_a, src0_b, src1, dst_a, dst_b,
+            shmem, tgpig, tiisg, sgitg);
+
+    threadgroup_barrier(mem_flags::mem_device);
+
+    if (tiitg >= args.nr0 || store.width == 0u || store.ratio == 0u) {
+        return;
+    }
+    const uint col = tgpig.x * (uint)args.nr0 + tiitg;
+    if (col >= store.width) return;
+
+    const uint pos_mod = store.pos % store.ratio;
+    const uint dst_row = store.ratio == 4u ? store.ratio + pos_mod : pos_mod;
+    const uint dst = dst_row * store.width + col;
+    const uint ape_i = pos_mod * store.width + col;
+
+    device volatile const float * projected_kv =
+            (device volatile const float *)dst_a;
+    device volatile const float * projected_score =
+            (device volatile const float *)dst_b;
+    float ape_v;
+    if (store.ape_type == 1u) {
+        ape_v = (float)(((device const half *)ape)[ape_i]);
+    } else {
+        ape_v = ((device const float *)ape)[ape_i];
+    }
+
+    state_kv[dst] = projected_kv[col];
+    state_score[dst] = projected_score[col] + ape_v;
 }
 
-// Position x concatenates attention and indexer compressor tiles.
-static inline void ds4_mv_quad(
-        constant ds4_metal_args_mul_mv &args,
-        constant ds4_metal_args_compressor_pair_store &s0,
-        constant ds4_metal_args_compressor_pair_store &s1,
-        device const char *a0, device const char *b0,
-        device const char *a1, device const char *b1, device const char *x,
-        device char *y0, device char *z0, device char *y1, device char *z1,
-        device const char *ape0, device const char *ape1,
-        device float *kv0, device float *sc0, device float *kv1, device float *sc1,
-        threadgroup char *sm, uint3 pos, ushort lane, ushort sg) {
-    const uint pivot=(s0.width+1)/2;
-    const bool right=pos.x>=pivot;
-    if (right) pos.x-=pivot;
-    ds4_metal_args_mul_mv a=args;
-    a.nr0=2;
-    a.ne01=right ? s1.width : s0.width;
-    kernel_mul_mv_f16_f32_pair_4_impl<2>(
-            a,right?a1:a0,right?b1:b0,x,right?y1:y0,right?z1:z0,sm,pos,lane,sg,
-            right?&s1:&s0,right?ape1:ape0,right?kv1:kv0,right?sc1:sc0);
-}
-
+// Decode compressor + indexer-compressor projection in one dispatch.  Both
+// pairs read the same normalized activation with the same F16 matvec shape,
+// so one launch covers all four matrices: threadgroups below the first
+// range boundary run the exact paired matvec + state store of
+// kernel_mul_mv_f16_f32_pair_compressor_store_4 for the attention
+// compressor, the rest for the indexer compressor.  Per-row reduction trees
+// and the per-threadgroup state stores are unchanged, keeping the fused
+// result bit-identical to the two separate dispatches while removing one
+// dispatch per decode layer.
 kernel void kernel_mul_mv_f16_f32_quad_compressor_store_4(
         constant ds4_metal_args_mul_mv & args,
         constant ds4_metal_args_compressor_pair_store & store0,
@@ -2305,13 +2874,73 @@ kernel void kernel_mul_mv_f16_f32_quad_compressor_store_4(
         ushort tiitg  [[thread_index_in_threadgroup]],
         ushort tiisg  [[thread_index_in_simdgroup]],
         ushort sgitg  [[simdgroup_index_in_threadgroup]]) {
-    ds4_mv_quad(args,store0,store1,src0_a0,src0_b0,src0_a1,src0_b1,src1,
-                dst_a0,dst_b0,dst_a1,dst_b1,ape0,ape1,
-                state0_kv,state0_score,state1_kv,state1_score,shmem,tgpig,tiisg,sgitg);
+    constexpr short NR0 = 2;
+    const uint tgs0 = ((uint)store0.width + NR0 - 1u) / NR0;
+    const bool second = tgpig.x >= tgs0;
+
+    uint3 local_tgpig = tgpig;
+    if (second) local_tgpig.x = tgpig.x - tgs0;
+
+    ds4_metal_args_mul_mv largs = args;
+    largs.nr0 = NR0;
+    largs.ne01 = second ? (int32_t)store1.width : (int32_t)store0.width;
+
+    if (!second) {
+        kernel_mul_mv_f16_f32_pair_4_impl<NR0>(
+                largs, src0_a0, src0_b0, src1, dst_a0, dst_b0,
+                shmem, local_tgpig, tiisg, sgitg);
+    } else {
+        kernel_mul_mv_f16_f32_pair_4_impl<NR0>(
+                largs, src0_a1, src0_b1, src1, dst_a1, dst_b1,
+                shmem, local_tgpig, tiisg, sgitg);
+    }
+
+    threadgroup_barrier(mem_flags::mem_device);
+
+    // State append: identical to the paired store kernel, scoped to the
+    // range this threadgroup just projected (its own outputs only).
+    constant ds4_metal_args_compressor_pair_store & store = second ? store1 : store0;
+    if (tiitg >= NR0 || store.width == 0u || store.ratio == 0u) {
+        return;
+    }
+    const uint col = local_tgpig.x * (uint)NR0 + tiitg;
+    if (col >= store.width) return;
+
+    const uint pos_mod = store.pos % store.ratio;
+    const uint dst_row = store.ratio == 4u ? store.ratio + pos_mod : pos_mod;
+    const uint dst = dst_row * store.width + col;
+    const uint ape_i = pos_mod * store.width + col;
+
+    device volatile const float * projected_kv = second
+        ? (device volatile const float *)dst_a1
+        : (device volatile const float *)dst_a0;
+    device volatile const float * projected_score = second
+        ? (device volatile const float *)dst_b1
+        : (device volatile const float *)dst_b0;
+    device const char * ape = second ? ape1 : ape0;
+    device float * state_kv = second ? state1_kv : state0_kv;
+    device float * state_score = second ? state1_score : state0_score;
+
+    float ape_v;
+    if (store.ape_type == 1u) {
+        ape_v = (float)(((device const half *)ape)[ape_i]);
+    } else {
+        ape_v = ((device const float *)ape)[ape_i];
+    }
+
+    state_kv[dst] = projected_kv[col];
+    state_score[dst] = projected_score[col] + ape_v;
 }
 
-// The first groups each project two Q8 pairs. The rest append two
-// compressor projections with the same epilogue as the standalone pair.
+/* Decode-only fusion: one dispatch covers the q_a/kv Q8 pair projection and
+ * the four F16 compressor projections (attention + indexer) with their
+ * state-store epilogue.  Both stages read the same normalized attention
+ * input and write disjoint outputs.  The q_a/kv range hosts two virtual
+ * NSG=4 cohorts per threadgroup, each an exact replica of
+ * kernel_mul_mv_q8_0_f32_pair (same per-lane K walk and reduction tree, cf.
+ * kernel_dsv4_router_shared_gate_up_q8_0); the compressor ranges run
+ * kernel_mul_mv_f16_f32_pair_4_impl<2> and the paired store epilogue
+ * verbatim, so every output bit matches the two separate dispatches. */
 kernel void kernel_dsv4_qkv_pair_quad_compressor_store_q8_0(
         constant ds4_metal_args_mul_mv & args0,
         constant ds4_metal_args_mul_mv & args1,
@@ -2343,18 +2972,178 @@ kernel void kernel_dsv4_qkv_pair_quad_compressor_store_q8_0(
         ushort tiitg  [[thread_index_in_threadgroup]],
         ushort tiisg  [[thread_index_in_simdgroup]],
         ushort sgitg  [[simdgroup_index_in_threadgroup]]) {
-    const uint pair_ctgs=(pair_vtgs+1u)/2u;
-    if (tgpig.x<pair_ctgs) {
-        const uint cohort=sgitg/4, tile=tgpig.x*2+cohort;
-        ds4_q8_pair(args0,args1,qw0,qw1,src1,dst0,dst1,
-                    shmem+cohort*2*N_R0_Q8_0*4*sizeof(float),
-                    tile,tile<pair_vtgs,tiisg,sgitg%4,4);
+    constexpr short NW = N_SIMDWIDTH;
+    const uint pair_ctgs = (pair_vtgs + 1u) / 2u;
+
+    if (tgpig.x < pair_ctgs) {
+        /* Q8 pair range: cohort c of threadgroup t runs virtual pair
+         * threadgroup 2t+c with the original NSG=4 mapping. */
+        constexpr short NSG = 4;
+        constexpr short NQ  = 8;
+        constexpr short NR0 = 2;
+        const uint   cohort = sgitg >> 2;
+        const ushort vsg    = sgitg & 3u;
+        const uint   vt     = tgpig.x * 2u + cohort;
+        const bool   valid  = vt < pair_vtgs;
+
+        const int r0 = vt * NR0;
+        const bool active_a = valid && r0 < args0.ne01;
+        const bool active_b = valid && r0 < args1.ne01;
+        const int nb = args0.ne00 / QK8_0;
+
+        device const float *y = (device const float *)src1;
+        device const block_q8_0 *ax_a[NR0];
+        device const block_q8_0 *ax_b[NR0];
+        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+            const int out_row = r0 + row;
+            ax_a[row] = active_a && out_row < args0.ne01
+                ? (device const block_q8_0 *)(qw0 + (uint64_t)out_row * args0.nb01)
+                : (device const block_q8_0 *)qw0;
+            ax_b[row] = active_b && out_row < args1.ne01
+                ? (device const block_q8_0 *)(qw1 + (uint64_t)out_row * args1.nb01)
+                : (device const block_q8_0 *)qw1;
+        }
+
+        float suma[NR0] = { 0.f };
+        float sumb[NR0] = { 0.f };
+        const short ix = tiisg / (NW / NQ);
+        const short il = tiisg % (NW / NQ);
+        const int ib0 = vsg * NQ + ix;
+        float yl[NQ];
+        device const float *yb = y + ib0 * QK8_0 + il * NQ;
+
+        if (valid) {
+            for (int ib = ib0; ib < nb; ib += NSG * NQ) {
+                FOR_UNROLL (short i = 0; i < NQ; ++i) {
+                    yl[i] = yb[i];
+                }
+                FOR_UNROLL (short row = 0; row < NR0; ++row) {
+                    const int out_row = r0 + row;
+                    if (active_a && out_row < args0.ne01) {
+                        device const int8_t *qs = ax_a[row][ib].qs + il * NQ;
+                        float sumq = 0.f;
+                        FOR_UNROLL (short i = 0; i < NQ; ++i) {
+                            sumq += qs[i] * yl[i];
+                        }
+                        suma[row] += sumq * ax_a[row][ib].d;
+                    }
+                    if (active_b && out_row < args1.ne01) {
+                        device const int8_t *qs = ax_b[row][ib].qs + il * NQ;
+                        float sumq = 0.f;
+                        FOR_UNROLL (short i = 0; i < NQ; ++i) {
+                            sumq += qs[i] * yl[i];
+                        }
+                        sumb[row] += sumq * ax_b[row][ib].d;
+                    }
+                }
+                yb += NSG * NQ * QK8_0;
+            }
+        }
+
+        threadgroup float *shared =
+            (threadgroup float *)shmem + cohort * (2 * NR0 * NW);
+        threadgroup float *sha[NR0];
+        threadgroup float *shb[NR0];
+        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+            sha[row] = shared + NW * row;
+            shb[row] = shared + NW * (NR0 + row);
+            if (vsg == 0) {
+                sha[row][tiisg] = 0.0f;
+                if (active_b) shb[row][tiisg] = 0.0f;
+            }
+            suma[row] = simd_sum(suma[row]);
+            if (active_b) sumb[row] = simd_sum(sumb[row]);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+            if (tiisg == 0) {
+                sha[row][vsg] = suma[row];
+                if (active_b) shb[row][vsg] = sumb[row];
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        device float *out_a = (device float *)dst0;
+        device float *out_b = (device float *)dst1;
+        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+            const float total_a = simd_sum(sha[row][tiisg]);
+            if (tiisg == 0 && vsg == 0) {
+                const int out_row = r0 + row;
+                if (active_a && out_row < args0.ne01) out_a[out_row] = total_a;
+            }
+            if (active_b) {
+                const float total_b = simd_sum(shb[row][tiisg]);
+                if (tiisg == 0 && vsg == 0) {
+                    const int out_row = r0 + row;
+                    if (out_row < args1.ne01) out_b[out_row] = total_b;
+                }
+            }
+        }
         return;
     }
-    tgpig.x-=pair_ctgs;
-    ds4_mv_quad(cargs,store0,store1,cw0a,cw0b,cw1a,cw1b,src1,
-                cdst_a0,cdst_b0,cdst_a1,cdst_b1,ape0,ape1,
-                state0_kv,state0_score,state1_kv,state1_score,shmem,tgpig,tiisg,sgitg);
+
+    /* Compressor quad range: verbatim body of
+     * kernel_mul_mv_f16_f32_quad_compressor_store_4 on the shifted grid. */
+    constexpr short NR0 = 2;
+    const uint lx = tgpig.x - pair_ctgs;
+    const uint tgs0 = ((uint)store0.width + NR0 - 1u) / NR0;
+    const bool second = lx >= tgs0;
+
+    uint3 local_tgpig = tgpig;
+    local_tgpig.x = second ? lx - tgs0 : lx;
+
+    ds4_metal_args_mul_mv largs = cargs;
+    largs.nr0 = NR0;
+    largs.ne01 = second ? (int32_t)store1.width : (int32_t)store0.width;
+
+    if (!second) {
+        kernel_mul_mv_f16_f32_pair_4_impl<NR0>(
+                largs, cw0a, cw0b, src1, cdst_a0, cdst_b0,
+                shmem, local_tgpig, tiisg, sgitg);
+    } else {
+        kernel_mul_mv_f16_f32_pair_4_impl<NR0>(
+                largs, cw1a, cw1b, src1, cdst_a1, cdst_b1,
+                shmem, local_tgpig, tiisg, sgitg);
+    }
+
+    threadgroup_barrier(mem_flags::mem_device);
+
+    // State append: identical to the paired store kernel, scoped to the
+    // range this threadgroup just projected (its own outputs only).
+    constant ds4_metal_args_compressor_pair_store & store = second ? store1 : store0;
+    if (tiitg >= NR0 || store.width == 0u || store.ratio == 0u) {
+        return;
+    }
+    const uint col = local_tgpig.x * (uint)NR0 + tiitg;
+    if (col >= store.width) return;
+
+    const uint pos_mod = store.pos % store.ratio;
+    const uint dst_row = store.ratio == 4u ? store.ratio + pos_mod : pos_mod;
+    const uint dst = dst_row * store.width + col;
+    const uint ape_i = pos_mod * store.width + col;
+
+    device volatile const float * projected_kv = second
+        ? (device volatile const float *)cdst_a1
+        : (device volatile const float *)cdst_a0;
+    device volatile const float * projected_score = second
+        ? (device volatile const float *)cdst_b1
+        : (device volatile const float *)cdst_b0;
+    device const char * ape = second ? ape1 : ape0;
+    device float * state_kv = second ? state1_kv : state0_kv;
+    device float * state_score = second ? state1_score : state0_score;
+
+    float ape_v;
+    if (store.ape_type == 1u) {
+        ape_v = (float)(((device const half *)ape)[ape_i]);
+    } else {
+        ape_v = ((device const float *)ape)[ape_i];
+    }
+
+    state_kv[dst] = projected_kv[col];
+    state_score[dst] = projected_score[col] + ape_v;
 }
 
 template<typename T0, typename T1, typename args_t>
@@ -2685,16 +3474,10 @@ typedef decltype(kernel_mul_mv_ext_q4_f32_disp<2, block_q8_0, 32, dequantize_q8_
 
 // Host-visible small-batch variants for r1=2..5 during tiny prompt/support
 // paths.
-/* llms 12-08 (HY4_ROWS_EXACT): the one-row instance of the same template */
-template [[host_name("kernel_mul_mv_ext_f32_f32_r1_1")]]  kernel mul_mv_ext_q4_f32_t kernel_mul_mv_ext_q4_f32_disp<1, float4,     4,  dequantize_f32_t4>;
 template [[host_name("kernel_mul_mv_ext_f32_f32_r1_2")]]  kernel mul_mv_ext_q4_f32_t kernel_mul_mv_ext_q4_f32_disp<2, float4,     4,  dequantize_f32_t4>;
 template [[host_name("kernel_mul_mv_ext_f32_f32_r1_3")]]  kernel mul_mv_ext_q4_f32_t kernel_mul_mv_ext_q4_f32_disp<3, float4,     4,  dequantize_f32_t4>;
 template [[host_name("kernel_mul_mv_ext_f32_f32_r1_4")]]  kernel mul_mv_ext_q4_f32_t kernel_mul_mv_ext_q4_f32_disp<4, float4,     4,  dequantize_f32_t4>;
 template [[host_name("kernel_mul_mv_ext_f32_f32_r1_5")]]  kernel mul_mv_ext_q4_f32_t kernel_mul_mv_ext_q4_f32_disp<5, float4,     4,  dequantize_f32_t4>;
-/* llms 12-08 (HY4_EXT_R1MAX): 6-8 rows of the F32 products in one threadgroup column */
-template [[host_name("kernel_mul_mv_ext_f32_f32_r1_6")]]  kernel mul_mv_ext_q4_f32_t kernel_mul_mv_ext_q4_f32_disp<6, float4,     4,  dequantize_f32_t4>;
-template [[host_name("kernel_mul_mv_ext_f32_f32_r1_7")]]  kernel mul_mv_ext_q4_f32_t kernel_mul_mv_ext_q4_f32_disp<7, float4,     4,  dequantize_f32_t4>;
-template [[host_name("kernel_mul_mv_ext_f32_f32_r1_8")]]  kernel mul_mv_ext_q4_f32_t kernel_mul_mv_ext_q4_f32_disp<8, float4,     4,  dequantize_f32_t4>;
 
 template<short r1ptg>
 void kernel_mul_mv_ext_q8_0_pair_swiglu_f32_impl(
@@ -2855,17 +3638,10 @@ template [[host_name("kernel_mul_mv_ext_f16_f32_r1_3")]]  kernel mul_mv_ext_q4_f
 template [[host_name("kernel_mul_mv_ext_f16_f32_r1_4")]]  kernel mul_mv_ext_q4_f32_t kernel_mul_mv_ext_q4_f32_disp<4, half4,      4,  dequantize_f16_t4>;
 template [[host_name("kernel_mul_mv_ext_f16_f32_r1_5")]]  kernel mul_mv_ext_q4_f32_t kernel_mul_mv_ext_q4_f32_disp<5, half4,      4,  dequantize_f16_t4>;
 
-/* llms 12-08 (HY4_ROWS_EXACT): the one-row instance of the same template */
-template [[host_name("kernel_mul_mv_ext_q8_0_f32_r1_1")]] kernel mul_mv_ext_q4_f32_t kernel_mul_mv_ext_q4_f32_disp<1, block_q8_0, 32, dequantize_q8_0_t4>;
 template [[host_name("kernel_mul_mv_ext_q8_0_f32_r1_2")]] kernel mul_mv_ext_q4_f32_t kernel_mul_mv_ext_q4_f32_disp<2, block_q8_0, 32, dequantize_q8_0_t4>;
 template [[host_name("kernel_mul_mv_ext_q8_0_f32_r1_3")]] kernel mul_mv_ext_q4_f32_t kernel_mul_mv_ext_q4_f32_disp<3, block_q8_0, 32, dequantize_q8_0_t4>;
 template [[host_name("kernel_mul_mv_ext_q8_0_f32_r1_4")]] kernel mul_mv_ext_q4_f32_t kernel_mul_mv_ext_q4_f32_disp<4, block_q8_0, 32, dequantize_q8_0_t4>;
 template [[host_name("kernel_mul_mv_ext_q8_0_f32_r1_5")]] kernel mul_mv_ext_q4_f32_t kernel_mul_mv_ext_q4_f32_disp<5, block_q8_0, 32, dequantize_q8_0_t4>;
-/* llms 12-08 (HY4_EXT_R1MAX): 6-8 rows in one threadgroup column -- the weights read once for an 8-row verify instead of twice (r1 4 + 4); a row's
- * accumulator does not depend on r1ptg, so these round as r1 1 does */
-template [[host_name("kernel_mul_mv_ext_q8_0_f32_r1_6")]] kernel mul_mv_ext_q4_f32_t kernel_mul_mv_ext_q4_f32_disp<6, block_q8_0, 32, dequantize_q8_0_t4>;
-template [[host_name("kernel_mul_mv_ext_q8_0_f32_r1_7")]] kernel mul_mv_ext_q4_f32_t kernel_mul_mv_ext_q4_f32_disp<7, block_q8_0, 32, dequantize_q8_0_t4>;
-template [[host_name("kernel_mul_mv_ext_q8_0_f32_r1_8")]] kernel mul_mv_ext_q4_f32_t kernel_mul_mv_ext_q4_f32_disp<8, block_q8_0, 32, dequantize_q8_0_t4>;
 
 template [[host_name("kernel_mul_mv_ext_q4_0_f32_r1_1")]] kernel mul_mv_ext_q4_f32_t kernel_mul_mv_ext_q4_f32_disp<1, ds4_dense_block_q4_0, 32,  dequantize_dense_q4_0_t4>;
 template [[host_name("kernel_mul_mv_ext_q4_0_f32_r1_2")]] kernel mul_mv_ext_q4_f32_t kernel_mul_mv_ext_q4_f32_disp<2, ds4_dense_block_q4_0, 32,  dequantize_dense_q4_0_t4>;
@@ -3022,98 +3798,9 @@ template [[host_name("kernel_mul_mm_q8_0_f32_nax_direct_rhs_n64")]] kernel mul_m
 template [[host_name("kernel_mul_mm_q8_0_f32_nax_direct_rhs_n128")]] kernel mul_mm_mpp_direct_rhs_t kernel_mul_mm_mpp_direct_rhs<128, half, half4x4, block_q8_0, 2, dequantize_q8_0_pairs, float, float4x4, float>;
 #endif
 
-// The 64x32 projection and 32x16 HC projection share the same K32 stage.
-// Each simdgroup owns M/16 columns of 8x8 tiles by two rows. Full output
-// tiles store directly even in the last workgroup. An incomplete tile
-// borrows 64 floats from the retired input stage, private to that SIMD group.
-template<int M, bool Scaled, typename S0, typename A4, typename A8,
-         typename S1, typename B4, typename B8, typename Block, short nl,
-         void (*unpack)(device const Block *, short, thread A4 &),
-         typename T, typename W4, typename X, typename X4>
-static inline void ds4_dense_tile(
-        constant ds4_metal_args_mul_mm &a,
-        device const char *weights, device const char *inputs, device char *dst,
-        device const float *scales, threadgroup char *sm,
-        uint3 pos, ushort tid, ushort sg) {
-    constexpr int N=M/2, C=M/16;
-    threadgroup S0 *A=(threadgroup S0 *)sm;
-    threadgroup S1 *B=(threadgroup S1 *)(sm+M*32*sizeof(S0));
-    const int col=pos.y*M, row=pos.x*N;
-    const int m=min(M,a.ne0-col), n=min(N,a.ne1-row);
-    const int i=pos.z%a.ne12, j=pos.z/a.ne12;
-    const int wi=tid/2, xi=tid/4;
-    const int wx=tid%2, xx=tid%4;
-    const int p=col+min(wi,m-1), q=row+min(xi,n-1);
-    device const char *w=weights+(i/a.r2)*a.nb02+(j/a.r3)*a.nb03+p*a.nb01;
-    device const X *x=(device const X *)(inputs+i*a.nb12+j*a.nb13+q*a.nb11+8*xx*a.nb10);
-    const float scale=Scaled ? scales[q] : 1.f;
-    const int dc=(sg&1)*C*8, dr=(sg>>1)*16;
-    simdgroup_float8x8 acc[C*2];
-    FOR_UNROLL (int b=0;b<C*2;b++) acc[b]=make_filled_simdgroup_matrix<float,8>(0.f);
-    for (int k=0;k<a.ne00;k+=32) {
-        const int z=k/16+wx;
-        A4 tile;
-        if (is_same<W4,Block>::value && FC_mul_mm_bc_inp) {
-            FOR_UNROLL (short l=0;l<16;l++) {
-                const int at=z*16+l;
-                tile[l/4][l%4]=at<a.ne00 ? (S0)((device const T *)w)[at] : (S0)0;
-            }
-        } else {
-            unpack((device const Block *)w+z/nl,z%nl,tile);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        FOR_UNROLL (short l=0;l<16;l++) {
-            const int block=(2*wx+l/8)*(M/8)+wi/8;
-            *(A+64*block+8*(l%8)+wi%8)=tile[l/4][l%4];
-        }
-        threadgroup S1 *bp=B+64*(xx*(N/8)+xi/8)+8*(xi%8);
-        if (FC_mul_mm_bc_inp) {
-            FOR_UNROLL (short l=0;l<8;l++) {
-                float v=k+8*xx+l<a.ne00 ? x[k+l] : 0.f;
-                bp[l]=(S1)(Scaled ? v*scale : v);
-            }
-        } else {
-            X4 v=*((device const X4 *)(x+k));
-            if (Scaled) { v[0]*=scale; v[1]*=scale; }
-            *((threadgroup B4 *)bp)=(B4)v;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (!FC_mul_mm_bc_out || (dc<m && dr<n)) {
-            FOR_UNROLL (short step=0;step<4;step++) {
-                A8 left[C]; B8 right[2];
-                FOR_UNROLL (short l=0;l<C;l++)
-                    simdgroup_load(left[l],A+64*(step*(M/8)+dc/8+l),8,0,false);
-                FOR_UNROLL (short l=0;l<2;l++)
-                    simdgroup_load(right[l],B+64*(step*(N/8)+dr/8+l),8,0,false);
-                FOR_UNROLL (short b=0;b<C*2;b++)
-                    simdgroup_multiply_accumulate(acc[b],right[b/C],left[b%C],acc[b]);
-            }
-        }
-    }
-    device float *out=(device float *)dst+((ulong)pos.z*a.ne1+row)*a.ne0+col;
-    if (!FC_mul_mm_bc_out || (m==M && n==N)) {
-        FOR_UNROLL (short b=0;b<2*C;b++)
-            simdgroup_store(acc[b],out+dc+8*(b%C)+(dr+8*(b/C))*(ulong)a.ne0,a.ne0,0,false);
-        return;
-    }
-    if ((m|n)&7) threadgroup_barrier(mem_flags::mem_threadgroup);
-    threadgroup float *edge=(threadgroup float *)sm+sg*64;
-    FOR_UNROLL (short b=0;b<2*C;b++) {
-        int u=dc+8*(b%C), v=dr+8*(b/C);
-        if (u>=m || v>=n) continue;
-        if (u+8<=m && v+8<=n) {
-            simdgroup_store(acc[b],out+u+(ulong)v*a.ne0,a.ne0,0,false);
-        } else {
-            simdgroup_store(acc[b],edge,8,0,false);
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            for (int l=tid%32;l<64;l+=32)
-                if (u+l%8<m && v+l/8<n)
-                    out[u+l%8+(ulong)(v+l/8)*a.ne0]=edge[l];
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-        }
-    }
-}
-
+// Tiled matrix-matrix kernel used for prompt batches larger than 8. DS4 uses
+// this to turn prefill into large simdgroup matrix operations; each block_q
+// contains 16*nl weights.
 template<typename S0, typename S0_4x4, typename S0_8x8, typename S1, typename S1_2x4, typename S1_8x8, typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread S0_4x4 &), typename T0, typename T0_4x4, typename T1, typename T1_2x4>
 kernel void kernel_mul_mm(
         constant ds4_metal_args_mul_mm & args,
@@ -3124,10 +3811,203 @@ kernel void kernel_mul_mm(
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
-    ds4_dense_tile<64,false,S0,S0_4x4,S0_8x8,S1,S1_2x4,S1_8x8,block_q,nl,dequantize_func,T0,T0_4x4,T1,T1_2x4>
-        (args,src0,src1,dst,nullptr,shmem,tgpig,tiitg,sgitg);
+
+    threadgroup S0 * sa = (threadgroup S0 *)(shmem);
+    threadgroup S1 * sb = (threadgroup S1 *)(shmem + 64u*32u*sizeof(S0));
+
+    constexpr int NR0 = 64;
+    constexpr int NR1 = 32;
+
+    constexpr int NK  = 32;
+    constexpr int NL0 = NK/16;
+    constexpr int NL1 = NK/8;
+
+    const int im = tgpig.z;
+    const int r0 = tgpig.y*NR0;
+    const int r1 = tgpig.x*NR1;
+
+    // if this block is of 64x32 shape or smaller
+    const short nr0 = (args.ne0 - r0 < NR0) ? (args.ne0 - r0) : NR0;
+    const short nr1 = (args.ne1 - r1 < NR1) ? (args.ne1 - r1) : NR1;
+
+    // a thread shouldn't load data outside of the matrix
+    const short lr0 = ((short)tiitg/NL0) < nr0 ? ((short)tiitg/NL0) : nr0 - 1; // 0 .. 63
+    const short lr1 = ((short)tiitg/NL1) < nr1 ? ((short)tiitg/NL1) : nr1 - 1; // 0 .. 31
+
+    const short il0 = (tiitg % NL0);
+
+    short il = il0;
+
+    const int i12 = im%args.ne12;
+    const int i13 = im/args.ne12;
+
+    const uint64_t offset0 = (i12/args.r2)*args.nb02 + (i13/args.r3)*args.nb03;
+    const short    offset1 = il0/nl;
+
+    device const block_q * x = (device const block_q *)(src0 + args.nb01*(r0 + lr0) + offset0) + offset1;
+
+    const short iy = 8*(tiitg % NL1);
+
+    device const T1 * y = (device const T1 *)(src1
+        + args.nb13*i13
+        + args.nb12*i12
+        + args.nb11*(r1 + lr1)
+        + args.nb10*iy);
+
+    S0_8x8 ma[4];
+    S1_8x8 mb[2];
+
+    simdgroup_float8x8 mc[8];
+
+    for (short i = 0; i < 8; i++){
+        mc[i] = make_filled_simdgroup_matrix<float, 8>(0.f);
+    }
+
+    for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
+        // load data and store to threadgroup memory
+        if (is_same<T0_4x4, block_q>::value && FC_mul_mm_bc_inp) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // no need for dequantization
+            for (short i = 0; i < 16; i++) {
+                const short sx = 2*il0 + i/8;
+                const short sy = (tiitg/NL0)/8;
+
+                const short lx = (tiitg/NL0)%8;
+                const short ly = i%8;
+
+                const short ib = 8*sx + sy;
+
+                *(sa + 64*ib + 8*ly + lx) = loop_k + 16*il + i < args.ne00 ? *((device T0 *) x + i) : 0;
+            }
+        } else {
+            S0_4x4 temp_a;
+            dequantize_func(x, il, temp_a);
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            FOR_UNROLL (short i = 0; i < 16; i++) {
+                const short sx = 2*il0 + i/8;
+                const short sy = (tiitg/NL0)/8;
+
+                const short lx = (tiitg/NL0)%8;
+                const short ly = i%8;
+
+                const short ib = 8*sx + sy;
+
+                // Pointer-form store avoids a slower address-lowering path in
+                // current Apple Metal compilers for this dequantized tile write.
+                *(sa + 64*ib + 8*ly + lx) = temp_a[i/4][i%4];
+            }
+        }
+
+        if (FC_mul_mm_bc_inp) {
+            for (short i = 0; i < 8; ++i) {
+                const short sx = (tiitg%NL1);
+                const short sy = (tiitg/NL1)/8;
+
+                const short lx = i;
+                const short ly = (tiitg/NL1)%8;
+
+                const short ib = 4*sx + sy;
+
+                *(sb + 64*ib + 8*ly + lx) = loop_k + iy + i < args.ne00 ? (S1) *((device T1 *) y + i) : 0;
+            }
+        } else {
+            const short sx = (tiitg%NL1);
+            const short sy = (tiitg/NL1)/8;
+
+            const short ly = (tiitg/NL1)%8;
+
+            const short ib = 4*sx + sy;
+
+            *(threadgroup S1_2x4 *)(sb + 64*ib + 8*ly) = (S1_2x4)(*((device T1_2x4 *) y));
+        }
+
+        il = (il + 2 < nl) ? il + 2 : il % 2;
+        x  = (il < 2) ? x + (2 + nl - 1)/nl : x;
+
+        y += NK;
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // load matrices from threadgroup memory and conduct outer products
+        threadgroup const S0 * lsma = (sa + 4*64*(sgitg%2));
+        threadgroup const S1 * lsmb = (sb + 2*64*(sgitg/2));
+
+        FOR_UNROLL (short ik = 0; ik < NK/8; ik++) {
+            simdgroup_barrier(mem_flags::mem_none);
+
+            FOR_UNROLL (short i = 0; i < 4; i++) {
+                simdgroup_load(ma[i], lsma + 64*i, 8, 0, false);
+            }
+
+            simdgroup_barrier(mem_flags::mem_none);
+
+            FOR_UNROLL (short i = 0; i < 2; i++) {
+                simdgroup_load(mb[i], lsmb + 64*i, 8, 0, false);
+            }
+
+            simdgroup_barrier(mem_flags::mem_none);
+
+            FOR_UNROLL (short i = 0; i < 8; i++){
+                simdgroup_multiply_accumulate(mc[i], mb[i/4], ma[i%4], mc[i]);
+            }
+
+            lsma += 8*64;
+            lsmb += 4*64;
+        }
+    }
+
+    if (!FC_mul_mm_bc_out || (r0 + NR0 <= args.ne0 && r1 + NR1 <= args.ne1)) {
+        // if no bounds checks on the output are needed, we can directly write to device memory
+        device float * C = (device float *) dst +
+            (r0 + 32*(sgitg &  1)) + \
+            (r1 + 16*(sgitg >> 1)) * args.ne0 + im*args.ne1*args.ne0;
+
+        for (short i = 0; i < 8; i++) {
+            simdgroup_store(mc[i], C + 8*(i%4) + 8*args.ne0*(i/4), args.ne0, 0, false);
+        }
+    } else {
+        // block is smaller than 64x32, we should avoid writing data outside of the matrix
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        threadgroup float * temp_str = ((threadgroup float *) shmem) + 32*(sgitg&1) + (16*(sgitg >> 1))*NR0;
+
+        for (short i = 0; i < 8; i++) {
+            simdgroup_store(mc[i], temp_str + 8*(i%4) + 8*NR0*(i/4), NR0, 0, false);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sgitg == 0) {
+            for (int j = tiitg; j < nr1; j += NR1) {
+                device float  * D  = (device float  *) dst + r0 + (r1 + j)*args.ne0 + im*args.ne1*args.ne0;
+                device float4 * D4 = (device float4 *) D;
+
+                threadgroup float  * C  = temp_str + (j*NR0);
+                threadgroup float4 * C4 = (threadgroup float4 *) C;
+
+                int i = 0;
+                for (; i < nr0/4; i++) {
+                    *(D4 + i) = *(C4 + i);
+                }
+
+                i *= 4;
+                for (; i < nr0; i++) {
+                    *(D + i) = *(C + i);
+                }
+            }
+        }
+    }
 }
 
+/* Narrow HC-down prefill on M1 Max: a 32-channel x 16-token tile gives
+ * four times as many independent threadgroups as the generic 64 x 32 tile.
+ * Launch exactly 64 threads and 3072 bytes of shared memory. Keep the same
+ * half RHS staging and four K8 MMA updates per K32 step as kernel_mul_mm;
+ * no split-K or new reduction is introduced. The host limits this tradeoff
+ * to measured HC-down shapes; larger GEMMs retain their wider reuse tile. */
 template<typename S0, typename S0_4x4, typename S0_8x8, typename S1, typename S1_2x4, typename S1_8x8, typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread S0_4x4 &), typename T0, typename T0_4x4, typename T1, typename T1_2x4>
 kernel void kernel_qwen4_hc_down_mm32x16(
         constant ds4_metal_args_mul_mm & args,
@@ -3138,13 +4018,205 @@ kernel void kernel_qwen4_hc_down_mm32x16(
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
-    ds4_dense_tile<32,false,S0,S0_4x4,S0_8x8,S1,S1_2x4,S1_8x8,block_q,nl,dequantize_func,T0,T0_4x4,T1,T1_2x4>
-        (args,src0,src1,dst,nullptr,shmem,tgpig,tiitg,sgitg);
+
+    threadgroup S0 * sa = (threadgroup S0 *)(shmem);
+    threadgroup S1 * sb = (threadgroup S1 *)(shmem + 32u*32u*sizeof(S0));
+
+    constexpr int NR0 = 32;
+    constexpr int NR1 = 16;
+
+    constexpr int NK  = 32;
+    constexpr int NL0 = NK/16;
+    constexpr int NL1 = NK/8;
+
+    const int im = tgpig.z;
+    const int r0 = tgpig.y*NR0;
+    const int r1 = tgpig.x*NR1;
+
+    // if this block is of 32x16 shape or smaller
+    const short nr0 = (args.ne0 - r0 < NR0) ? (args.ne0 - r0) : NR0;
+    const short nr1 = (args.ne1 - r1 < NR1) ? (args.ne1 - r1) : NR1;
+
+    // a thread shouldn't load data outside of the matrix
+    const short lr0 = ((short)tiitg/NL0) < nr0 ? ((short)tiitg/NL0) : nr0 - 1; // 0 .. 31
+    const short lr1 = ((short)tiitg/NL1) < nr1 ? ((short)tiitg/NL1) : nr1 - 1; // 0 .. 15
+
+    const short il0 = (tiitg % NL0);
+
+    short il = il0;
+
+    const int i12 = im%args.ne12;
+    const int i13 = im/args.ne12;
+
+    const uint64_t offset0 = (i12/args.r2)*args.nb02 + (i13/args.r3)*args.nb03;
+    const short    offset1 = il0/nl;
+
+    device const block_q * x = (device const block_q *)(src0 + args.nb01*(r0 + lr0) + offset0) + offset1;
+
+    const short iy = 8*(tiitg % NL1);
+
+    device const T1 * y = (device const T1 *)(src1
+        + args.nb13*i13
+        + args.nb12*i12
+        + args.nb11*(r1 + lr1)
+        + args.nb10*iy);
+
+    S0_8x8 ma[2];
+    S1_8x8 mb[2];
+
+    simdgroup_float8x8 mc[4];
+
+    for (short i = 0; i < 4; i++){
+        mc[i] = make_filled_simdgroup_matrix<float, 8>(0.f);
+    }
+
+    for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
+        // load data and store to threadgroup memory
+        if (is_same<T0_4x4, block_q>::value && FC_mul_mm_bc_inp) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // no need for dequantization
+            for (short i = 0; i < 16; i++) {
+                const short sx = 2*il0 + i/8;
+                const short sy = (tiitg/NL0)/8;
+
+                const short lx = (tiitg/NL0)%8;
+                const short ly = i%8;
+
+                const short ib = 4*sx + sy;
+
+                *(sa + 64*ib + 8*ly + lx) = loop_k + 16*il + i < args.ne00 ? *((device T0 *) x + i) : 0;
+            }
+        } else {
+            S0_4x4 temp_a;
+            dequantize_func(x, il, temp_a);
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            FOR_UNROLL (short i = 0; i < 16; i++) {
+                const short sx = 2*il0 + i/8;
+                const short sy = (tiitg/NL0)/8;
+
+                const short lx = (tiitg/NL0)%8;
+                const short ly = i%8;
+
+                const short ib = 4*sx + sy;
+
+                // Pointer-form store avoids a slower address-lowering path in
+                // current Apple Metal compilers for this dequantized tile write.
+                *(sa + 64*ib + 8*ly + lx) = temp_a[i/4][i%4];
+            }
+        }
+
+        if (FC_mul_mm_bc_inp) {
+            for (short i = 0; i < 8; ++i) {
+                const short sx = (tiitg%NL1);
+                const short sy = (tiitg/NL1)/8;
+
+                const short lx = i;
+                const short ly = (tiitg/NL1)%8;
+
+                const short ib = 2*sx + sy;
+
+                *(sb + 64*ib + 8*ly + lx) = loop_k + iy + i < args.ne00 ? (S1) *((device T1 *) y + i) : 0;
+            }
+        } else {
+            const short sx = (tiitg%NL1);
+            const short sy = (tiitg/NL1)/8;
+
+            const short ly = (tiitg/NL1)%8;
+
+            const short ib = 2*sx + sy;
+
+            *(threadgroup S1_2x4 *)(sb + 64*ib + 8*ly) = (S1_2x4)(*((device T1_2x4 *) y));
+        }
+
+        il = (il + 2 < nl) ? il + 2 : il % 2;
+        x  = (il < 2) ? x + (2 + nl - 1)/nl : x;
+
+        y += NK;
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // load matrices from threadgroup memory and conduct outer products
+        threadgroup const S0 * lsma = (sa + 2*64*(sgitg%2));
+        threadgroup const S1 * lsmb = sb;
+
+        FOR_UNROLL (short ik = 0; ik < NK/8; ik++) {
+            simdgroup_barrier(mem_flags::mem_none);
+
+            FOR_UNROLL (short i = 0; i < 2; i++) {
+                simdgroup_load(ma[i], lsma + 64*i, 8, 0, false);
+            }
+
+            simdgroup_barrier(mem_flags::mem_none);
+
+            FOR_UNROLL (short i = 0; i < 2; i++) {
+                simdgroup_load(mb[i], lsmb + 64*i, 8, 0, false);
+            }
+
+            simdgroup_barrier(mem_flags::mem_none);
+
+            FOR_UNROLL (short i = 0; i < 4; i++){
+                simdgroup_multiply_accumulate(mc[i], mb[i/2], ma[i%2], mc[i]);
+            }
+
+            lsma += 4*64;
+            lsmb += 2*64;
+        }
+    }
+
+    if (!FC_mul_mm_bc_out || (r0 + NR0 <= args.ne0 && r1 + NR1 <= args.ne1)) {
+        // if no bounds checks on the output are needed, we can directly write to device memory
+        device float * C = (device float *) dst +
+            (r0 + 16*(sgitg &  1)) + \
+            r1 * args.ne0 + im*args.ne1*args.ne0;
+
+        for (short i = 0; i < 4; i++) {
+            simdgroup_store(mc[i], C + 8*(i%2) + 8*args.ne0*(i/2), args.ne0, 0, false);
+        }
+    } else {
+        // block is smaller than 32x16, we should avoid writing data outside of the matrix
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        threadgroup float * temp_str = ((threadgroup float *) shmem) + 16*(sgitg&1);
+
+        for (short i = 0; i < 4; i++) {
+            simdgroup_store(mc[i], temp_str + 8*(i%2) + 8*NR0*(i/2), NR0, 0, false);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sgitg == 0) {
+            for (int j = tiitg; j < nr1; j += 32) {
+                device float  * D  = (device float  *) dst + r0 + (r1 + j)*args.ne0 + im*args.ne1*args.ne0;
+                device float4 * D4 = (device float4 *) D;
+
+                threadgroup float  * C  = temp_str + (j*NR0);
+                threadgroup float4 * C4 = (threadgroup float4 *) C;
+
+                int i = 0;
+                for (; i < nr0/4; i++) {
+                    *(D4 + i) = *(C4 + i);
+                }
+
+                i *= 4;
+                for (; i < nr0; i++) {
+                    *(D + i) = *(C + i);
+                }
+            }
+        }
+    }
 }
 
 typedef decltype(kernel_qwen4_hc_down_mm32x16<half, half4x4, simdgroup_half8x8, half, half2x4, simdgroup_half8x8, half4x4, 1, dequantize_f16, half, half4x4, float, float2x4>) qwen4_hc_down_mm_t;
 template [[host_name("kernel_qwen4_hc_down_mm_f16")]] kernel qwen4_hc_down_mm_t kernel_qwen4_hc_down_mm32x16<half, half4x4, simdgroup_half8x8, half, half2x4, simdgroup_half8x8, half4x4, 1, dequantize_f16, half, half4x4, float, float2x4>;
 
+// Legacy F16-weight/F32-RHS prefill matmul with a per-row RMS scale applied at
+// the existing F32-to-F16 RHS staging boundary.  The tile layout, half inputs,
+// float accumulators, and output path intentionally mirror kernel_mul_mm so the
+// only arithmetic change versus materializing RMSNorm first is where x*scale is
+// rounded from F32 to F16.
 kernel void kernel_mul_mm_f16_f32_scaled(
         constant ds4_metal_args_mul_mm & args,
         device const char * src0,
@@ -3155,9 +4227,200 @@ kernel void kernel_mul_mm_f16_f32_scaled(
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
-    ds4_dense_tile<64,true,half,half4x4,simdgroup_half8x8,half,half2x4,simdgroup_half8x8,
-                   half4x4,1,dequantize_f16,half,half4x4,float,float2x4>
-        (args,src0,src1,dst,scales,shmem,tgpig,tiitg,sgitg);
+
+    threadgroup half * sa = (threadgroup half *)(shmem);
+    threadgroup half * sb = (threadgroup half *)(shmem + 4096);
+
+    constexpr int NR0 = 64;
+    constexpr int NR1 = 32;
+
+    constexpr int NK  = 32;
+    constexpr int NL0 = NK/16;
+    constexpr int NL1 = NK/8;
+
+    const int im = tgpig.z;
+    const int r0 = tgpig.y*NR0;
+    const int r1 = tgpig.x*NR1;
+
+    // if this block is of 64x32 shape or smaller
+    const short nr0 = (args.ne0 - r0 < NR0) ? (args.ne0 - r0) : NR0;
+    const short nr1 = (args.ne1 - r1 < NR1) ? (args.ne1 - r1) : NR1;
+
+    // a thread shouldn't load data outside of the matrix
+    const short lr0 = ((short)tiitg/NL0) < nr0 ? ((short)tiitg/NL0) : nr0 - 1; // 0 .. 63
+    const short lr1 = ((short)tiitg/NL1) < nr1 ? ((short)tiitg/NL1) : nr1 - 1; // 0 .. 31
+
+    const short il0 = (tiitg % NL0);
+
+    short il = il0;
+
+    const int i12 = im%args.ne12;
+    const int i13 = im/args.ne12;
+
+    const uint64_t offset0 = (i12/args.r2)*args.nb02 + (i13/args.r3)*args.nb03;
+    const short    offset1 = il0;
+
+    device const half4x4 * x = (device const half4x4 *)(src0 + args.nb01*(r0 + lr0) + offset0) + offset1;
+
+    const short iy = 8*(tiitg % NL1);
+
+    device const float * y = (device const float *)(src1
+        + args.nb13*i13
+        + args.nb12*i12
+        + args.nb11*(r1 + lr1)
+        + args.nb10*iy);
+    const float row_scale = scales[r1 + lr1];
+
+    simdgroup_half8x8 ma[4];
+    simdgroup_half8x8 mb[2];
+
+    simdgroup_float8x8 mc[8];
+
+    for (short i = 0; i < 8; i++){
+        mc[i] = make_filled_simdgroup_matrix<float, 8>(0.f);
+    }
+
+    for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
+        // load data and store to threadgroup memory
+        if (FC_mul_mm_bc_inp) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // no need for dequantization
+            for (short i = 0; i < 16; i++) {
+                const short sx = 2*il0 + i/8;
+                const short sy = (tiitg/NL0)/8;
+
+                const short lx = (tiitg/NL0)%8;
+                const short ly = i%8;
+
+                const short ib = 8*sx + sy;
+
+                *(sa + 64*ib + 8*ly + lx) = loop_k + 16*il + i < args.ne00 ? *((device half *) x + i) : 0;
+            }
+        } else {
+            half4x4 temp_a;
+            dequantize_f16(x, il, temp_a);
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            FOR_UNROLL (short i = 0; i < 16; i++) {
+                const short sx = 2*il0 + i/8;
+                const short sy = (tiitg/NL0)/8;
+
+                const short lx = (tiitg/NL0)%8;
+                const short ly = i%8;
+
+                const short ib = 8*sx + sy;
+
+                // Pointer-form store matches the legacy F16 tile layout.
+                *(sa + 64*ib + 8*ly + lx) = temp_a[i/4][i%4];
+            }
+        }
+
+        if (FC_mul_mm_bc_inp) {
+            for (short i = 0; i < 8; ++i) {
+                const short sx = (tiitg%NL1);
+                const short sy = (tiitg/NL1)/8;
+
+                const short lx = i;
+                const short ly = (tiitg/NL1)%8;
+
+                const short ib = 4*sx + sy;
+                const float scaled = loop_k + iy + i < args.ne00 ? y[i] * row_scale : 0.0f;
+
+                *(sb + 64*ib + 8*ly + lx) = (half)scaled;
+            }
+        } else {
+            const short sx = (tiitg%NL1);
+            const short sy = (tiitg/NL1)/8;
+
+            const short ly = (tiitg/NL1)%8;
+
+            const short ib = 4*sx + sy;
+
+            const float2x4 raw = *((device const float2x4 *) y);
+            float2x4 scaled;
+            scaled[0] = raw[0] * row_scale;
+            scaled[1] = raw[1] * row_scale;
+            *(threadgroup half2x4 *)(sb + 64*ib + 8*ly) = (half2x4)scaled;
+        }
+
+        il = (il + 2 < 1) ? il + 2 : il % 2;
+        x  = (il < 2) ? x + 2 : x;
+
+        y += NK;
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // load matrices from threadgroup memory and conduct outer products
+        threadgroup const half * lsma = (sa + 4*64*(sgitg%2));
+        threadgroup const half * lsmb = (sb + 2*64*(sgitg/2));
+
+        FOR_UNROLL (short ik = 0; ik < NK/8; ik++) {
+            simdgroup_barrier(mem_flags::mem_none);
+
+            FOR_UNROLL (short i = 0; i < 4; i++) {
+                simdgroup_load(ma[i], lsma + 64*i, 8, 0, false);
+            }
+
+            simdgroup_barrier(mem_flags::mem_none);
+
+            FOR_UNROLL (short i = 0; i < 2; i++) {
+                simdgroup_load(mb[i], lsmb + 64*i, 8, 0, false);
+            }
+
+            simdgroup_barrier(mem_flags::mem_none);
+
+            FOR_UNROLL (short i = 0; i < 8; i++){
+                simdgroup_multiply_accumulate(mc[i], mb[i/4], ma[i%4], mc[i]);
+            }
+
+            lsma += 8*64;
+            lsmb += 4*64;
+        }
+    }
+
+    if (!FC_mul_mm_bc_out || (r0 + NR0 <= args.ne0 && r1 + NR1 <= args.ne1)) {
+        // if no bounds checks on the output are needed, we can directly write to device memory
+        device float * C = (device float *) dst +
+            (r0 + 32*(sgitg &  1)) + \
+            (r1 + 16*(sgitg >> 1)) * args.ne0 + im*args.ne1*args.ne0;
+
+        for (short i = 0; i < 8; i++) {
+            simdgroup_store(mc[i], C + 8*(i%4) + 8*args.ne0*(i/4), args.ne0, 0, false);
+        }
+    } else {
+        // block is smaller than 64x32, we should avoid writing data outside of the matrix
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        threadgroup float * temp_str = ((threadgroup float *) shmem) + 32*(sgitg&1) + (16*(sgitg >> 1))*NR0;
+
+        for (short i = 0; i < 8; i++) {
+            simdgroup_store(mc[i], temp_str + 8*(i%4) + 8*NR0*(i/4), NR0, 0, false);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sgitg == 0) {
+            for (int j = tiitg; j < nr1; j += NR1) {
+                device float  * D  = (device float  *) dst + r0 + (r1 + j)*args.ne0 + im*args.ne1*args.ne0;
+                device float4 * D4 = (device float4 *) D;
+
+                threadgroup float  * C  = temp_str + (j*NR0);
+                threadgroup float4 * C4 = (threadgroup float4 *) C;
+
+                int i = 0;
+                for (; i < nr0/4; i++) {
+                    *(D4 + i) = *(C4 + i);
+                }
+
+                i *= 4;
+                for (; i < nr0; i++) {
+                    *(D + i) = *(C + i);
+                }
+            }
+        }
+    }
 }
 
 typedef decltype(kernel_mul_mm<half, half4x4, simdgroup_half8x8, half, half2x4, simdgroup_half8x8, float4x4, 1, dequantize_f32, float, float4x4, float, float2x4>) mul_mm_t;
@@ -3166,7 +4429,5 @@ typedef decltype(kernel_mul_mm<half, half4x4, simdgroup_half8x8, half, half2x4, 
 template [[host_name("kernel_mul_mm_f32_f32_full")]] kernel mul_mm_t kernel_mul_mm<float, float4x4, simdgroup_float8x8, float, float2x4, simdgroup_float8x8, float4x4, 1, dequantize_f32, float, float4x4, float, float2x4>;
 template [[host_name("kernel_mul_mm_f16_f32")]]  kernel mul_mm_t kernel_mul_mm<half, half4x4, simdgroup_half8x8, half, half2x4, simdgroup_half8x8, half4x4, 1, dequantize_f16,  half,  half4x4,  float, float2x4>;
 template [[host_name("kernel_mul_mm_q8_0_f32")]] kernel mul_mm_t kernel_mul_mm<half, half4x4, simdgroup_half8x8, half, half2x4, simdgroup_half8x8, block_q8_0, 2, dequantize_q8_0, float, float4x4, float, float2x4>;
-/* llms 12-08 (HY4_MM_WIDE): the same tiles in FLOAT -- dequantize_q8_0 forms qs x d in float, so the A tile holds the weights exactly */
-template [[host_name("kernel_mul_mm_q8_0_f32_full")]] kernel mul_mm_t kernel_mul_mm<float, float4x4, simdgroup_float8x8, float, float2x4, simdgroup_float8x8, block_q8_0, 2, dequantize_q8_0, float, float4x4, float, float2x4>;
 template [[host_name("kernel_mul_mm_q4_0_f32")]] kernel mul_mm_t kernel_mul_mm<half, half4x4, simdgroup_half8x8, half, half2x4, simdgroup_half8x8, ds4_dense_block_q4_0, 2, dequantize_dense_q4_0, float, float4x4, float, float2x4>;
 template [[host_name("kernel_mul_mm_q4_K_f32")]] kernel mul_mm_t kernel_mul_mm<half, half4x4, simdgroup_half8x8, half, half2x4, simdgroup_half8x8, ds4_dense_block_q4_K, 16, dequantize_dense_q4_K, float, float4x4, float, float2x4>;

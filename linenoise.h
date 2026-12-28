@@ -59,20 +59,7 @@ typedef int(linenoiseLayoutCallback)(struct linenoiseState *l,
 /* The linenoiseState structure represents the state during line editing.
  * We pass this state to functions implementing specific editing
  * functionalities. */
-struct linenoiseInput {
-    char *data;
-    size_t pos, len, cap;
-};
-
-typedef struct linenoiseCompletions {
-  size_t len;
-  char **cvec;
-} linenoiseCompletions;
-
 struct linenoiseState {
-    linenoiseCompletions choices; /* Fixed until accepting or leaving this menu. */
-    char *render;       /* Folded preview, only while editing. */
-    size_t render_cap, status_cap;
     int in_completion;  /* The user pressed TAB and we are now in completion
                          * mode, so input is handled by completeLine(). */
     size_t completion_idx; /* Index of next completion to propose. */
@@ -91,10 +78,8 @@ struct linenoiseState {
     size_t oldstatusrows; /* Extra status rows used by last refresh. */
     int oldrpos;        /* Cursor row from last refresh (for multiline clearing). */
     int history_index;  /* The history index we are currently editing. */
-    char *draft;       /* Unsaved edit while browsing history. */
     int fold_count;    /* Number of folded ranges. */
     size_t fold_start[LINENOISE_MAX_FOLDS]; /* Folded range start offsets. */
-    size_t fold_lines[LINENOISE_MAX_FOLDS];
     size_t fold_end[LINENOISE_MAX_FOLDS];   /* Folded range end offsets. */
     char *status;       /* Optional status/footer rendered below the prompt. */
     char *status_start; /* Optional escape sequence emitted before status. */
@@ -103,14 +88,21 @@ struct linenoiseState {
     void *layout_privdata;
     int screen_cursor_row; /* Absolute terminal cursor row after last refresh. */
     int screen_cursor_col; /* Absolute terminal cursor col after last refresh. */
-    struct linenoiseInput input; /* Owned until taken by the outer event loop. */
+    char *queued_input; /* Bytes already read by an outer event loop. */
+    size_t queued_input_len;
+    size_t queued_input_pos;
+    size_t queued_input_cap;
     char pending_key[32]; /* Incomplete UTF-8 or escape sequence. */
     size_t pending_key_len;
-    int queued_only; /* An outer poll loop owns the input fd. */
     char *paste_buf;
     size_t paste_len, paste_cap, paste_match;
     int paste_active, paste_overflowed;
 };
+
+typedef struct linenoiseCompletions {
+  size_t len;
+  char **cvec;
+} linenoiseCompletions;
 
 /* Non blocking API. */
 int linenoiseEditStart(struct linenoiseState *l, int stdin_fd, int stdout_fd, char *buf, size_t buflen, const char *prompt);

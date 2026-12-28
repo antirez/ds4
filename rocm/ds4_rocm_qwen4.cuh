@@ -1179,19 +1179,23 @@ __global__ void router_logits(float *out, const float *w, const float *x) {
 }
 
 template<unsigned ROWS>
-__global__ void matvec_q8(float *out, const char *w, const float *x,
+__global__ void matvec_q8(float *out, const char *__restrict__ w, const float *__restrict__ x,
         unsigned T, unsigned K, unsigned M, uint64_t stride) {
     const unsigned row = blockIdx.x*4+threadIdx.x/32, lane = threadIdx.x&31;
     if (row >= M) return;
     const char *wr = w+(uint64_t)row*stride;
     float acc[ROWS] = {};
+    /* The one- and two-token launches are exact fits. Keeping a runtime
+     * tail check in their inner loop stalls the next weight loads on RDNA. */
+    constexpr int unroll = ROWS <= 2 ? 4 : 1;
+    #pragma unroll unroll
     for (unsigned i = lane*4; i < K; i += 128) {
         const char *b = wr+(i/32)*34;
         const float scale = __half2float(*(const __half *)b);
         const uint16_t *q = (const uint16_t *)(b+2+i%32);
         const unsigned q01 = q[0], q23 = q[1];
         #pragma unroll
-        for (unsigned t = 0; t < ROWS; t++) if (t < T) {
+        for (unsigned t = 0; t < ROWS; t++) if (ROWS <= 2 || t < T) {
             const float4 v = *(const float4 *)(x+(uint64_t)t*K+i);
             float part = (float)(int8_t)q01*v.x;
             part += (float)(int8_t)(q01>>8)*v.y;
@@ -1201,7 +1205,7 @@ __global__ void matvec_q8(float *out, const char *w, const float *x,
         }
     }
     #pragma unroll
-    for (unsigned t = 0; t < ROWS; t++) if (t < T) {
+    for (unsigned t = 0; t < ROWS; t++) if (ROWS <= 2 || t < T) {
         const float v = sum(acc[t]);
         if (!lane) out[(uint64_t)t*M+row] = v;
     }

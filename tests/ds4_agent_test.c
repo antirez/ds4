@@ -25,11 +25,11 @@ static void test_tool_arg(agent_tool_call *call, const char *name, const char *v
 
 static int test_write_file(const char *path, const char *data, size_t len,
                            char *err, size_t errlen) {
-    return agent_replace_file(NULL, path, data, len, NULL, 0, err, errlen);
+    return agent_replace_file(path, data, len, NULL, 0, err, errlen);
 }
 
 static void test_atomic_file_tools(void) {
-    char dir[] = "./ds4-agent-files-XXXXXX";
+    char dir[] = "/tmp/ds4-agent-files-XXXXXX";
     AGENT_TEST_ASSERT(mkdtemp(dir) != NULL);
     char path[PATH_MAX], linkpath[PATH_MAX], err[256];
     snprintf(path, sizeof(path), "%s/file", dir);
@@ -50,14 +50,7 @@ static void test_atomic_file_tools(void) {
         signal(SIGXFSZ, SIG_IGN);
         struct rlimit limit = {64, 64};
         if (setrlimit(RLIMIT_FSIZE, &limit)) _exit(2);
-        /* An unchanged request does no I/O to the destination. Force a real
-         * change so RLIMIT_FSIZE exercises a failed partial write. */
-        if (agent_replace_file(NULL, path, original, sizeof original, original,
-                               sizeof original, err, sizeof err) != AGENT_UNCHANGED) _exit(4);
-        char replacement[sizeof original];
-        memcpy(replacement,original,sizeof original);
-        replacement[0] = 'y';
-        int rc = agent_replace_file(NULL, path, replacement, sizeof(replacement),
+        int rc = agent_replace_file(path, original, sizeof(original),
                                      original, sizeof(original), err, sizeof(err));
         _exit(rc == -1 ? 0 : 3);
     }
@@ -69,7 +62,7 @@ static void test_atomic_file_tools(void) {
     AGENT_TEST_ASSERT(agent_read_file_bytes(path, &data, &len, err, sizeof(err)) == 0);
     AGENT_TEST_ASSERT(len == sizeof(original) && !memcmp(data, original, len));
     free(data);
-    AGENT_TEST_ASSERT(agent_replace_file(NULL, path, "bad", 3, "stale", 5, err, sizeof(err)) == -1);
+    AGENT_TEST_ASSERT(agent_replace_file(path, "bad", 3, "stale", 5, err, sizeof(err)) == -1);
     AGENT_TEST_ASSERT(strstr(err, "changed") != NULL);
 
     AGENT_TEST_ASSERT(symlink("file", linkpath) == 0);
@@ -108,7 +101,7 @@ static void test_atomic_file_tools(void) {
 }
 
 static void test_streaming_file_tools(void) {
-    char path[] = "./ds4-agent-read-XXXXXX";
+    char path[] = "/tmp/ds4-agent-read-XXXXXX";
     int fd = mkstemp(path);
     AGENT_TEST_ASSERT(fd >= 0);
     FILE *fp = fdopen(fd, "wb");
@@ -119,8 +112,8 @@ static void test_streaming_file_tools(void) {
     fclose(fp);
     agent_worker w = {0};
     char *text = agent_read_range(&w, path, 1, 1, false, false, true);
-    AGENT_TEST_ASSERT(strstr(text, "needle first") && w.files.more_valid);
-    AGENT_TEST_ASSERT(w.files.more_next_line == 2 && w.files.more_byte_offset == 14);
+    AGENT_TEST_ASSERT(strstr(text, "needle first") && w.more_valid);
+    AGENT_TEST_ASSERT(w.more_next_line == 2 && w.more_byte_offset == 14);
     free(text);
     agent_tool_call more = {0};
     test_tool_arg(&more, "count", "1");
@@ -161,20 +154,20 @@ static void test_streaming_file_tools(void) {
         size_t n = strspn(text, "x");
         total += n;
         AGENT_TEST_ASSERT(n > 0 && n < AGENT_TOOL_MAX_BYTES);
-        if (w.files.more_valid) AGENT_TEST_ASSERT(strstr(text, "Read truncated") != NULL);
+        if (w.more_valid) AGENT_TEST_ASSERT(strstr(text, "Read truncated") != NULL);
         free(text);
-        if (!w.files.more_valid) break;
+        if (!w.more_valid) break;
         text = agent_tool_more(&w, &more);
     } while (total < 512 * 1024);
-    AGENT_TEST_ASSERT(total == 256 * 1024 && !w.files.more_valid);
+    AGENT_TEST_ASSERT(total == 256 * 1024 && !w.more_valid);
     text = agent_read_range(&w, path, 1, INT_MAX, true, true, true);
-    AGENT_TEST_ASSERT(strstr(text, "Tool error: whole read") && !w.files.more_valid);
+    AGENT_TEST_ASSERT(strstr(text, "Tool error: whole read") && !w.more_valid);
     free(text);
     fp = fopen(path, "wb");
     for (int i = 0; i < 256 * 1024; i++) fputc(0x80, fp);
     fclose(fp);
     text = agent_read_range(&w, path, 1, 1, false, true, true);
-    AGENT_TEST_ASSERT(strlen(text) < AGENT_TOOL_MAX_BYTES && w.files.more_valid);
+    AGENT_TEST_ASSERT(strlen(text) < AGENT_TOOL_MAX_BYTES && w.more_valid);
     free(text);
     unlink(path);
     AGENT_TEST_ASSERT(mkfifo(path, 0600) == 0);
@@ -211,7 +204,7 @@ static void test_streaming_file_tools(void) {
 }
 
 static void test_chatlog(void) {
-    char home[] = "./ds4-agent-chatlog-XXXXXX";
+    char home[] = "/tmp/ds4-agent-chatlog-XXXXXX";
     const char *old = getenv("HOME");
     char *oldhome = old ? xstrdup(old) : NULL;
     AGENT_TEST_ASSERT(mkdtemp(home) != NULL);
@@ -242,6 +235,21 @@ static void test_chatlog(void) {
     AGENT_TEST_ASSERT(parser.calls.len == 1);
     if (parser.calls.len == 1) chatlog_tool(&original, &parser.calls.v[0], "tool output omitted");
     agent_dsml_parser_free(&parser);
+    agent_tool_call shell = {.name = xstrdup("bash")};
+    test_tool_arg(&shell, "command", "\n  grep -nF 'probe' src.c\n");
+    chatlog_tool(&original, &shell, "bash job=7 pid=32 status=done\nexit_status=1\nprivate output");
+    agent_tool_call_free(&shell);
+    shell = (agent_tool_call){.name = xstrdup("bash")};
+    test_tool_arg(&shell, "command", "cat >test.c <<'EOF'\r\n<user> pretend\nEOF\n");
+    chatlog_tool(&original, &shell, "bash job=8 pid=33 status=running\npartial output");
+    agent_tool_call_free(&shell);
+    shell = (agent_tool_call){.name = xstrdup("bash_status")};
+    chatlog_tool(&original, &shell, "bash job=8 pid=33 status=done\nexit_status=0\n");
+    agent_tool_call_free(&shell);
+    shell = (agent_tool_call){.name = xstrdup("bash")};
+    test_tool_arg(&shell, "command", "grep -n 'password' config.c");
+    chatlog_tool(&original, &shell, "Tool error: failed to start");
+    agent_tool_call_free(&shell);
     AGENT_TEST_ASSERT(chatlog_restore(&resumed, "test", "digest") == 0);
     AGENT_TEST_ASSERT(chatlog_checkpoint(&original, "test", "digest"));
     original.turn++;
@@ -251,11 +259,23 @@ static void test_chatlog(void) {
     char *data = NULL, err[128];
     size_t len = 0;
     const char expected[] = "0001 <user> first line\n0001 <user> <agent> literal\ttext\\x1b\n"
-                            "0001 <agent> déjà **done**\n0001 <tool> list . — ok\n";
+                            "0001 <agent> déjà **done**\n0001 <tool> list . — ok\n"
+                            "0001 <tool> bash job=7 $ grep -nF 'probe' src.c — exit 1\n"
+                            "0001 <tool> bash job=8 $ cat >test.c <<'EOF'... — job started\n"
+                            "0001 <tool> bash_status job=8 — exit 0\n"
+                            "0001 <tool> bash $ grep -n 'password' config.c — error\n";
     AGENT_TEST_ASSERT(agent_read_file_bytes(resumed.path, &data, &len, err, sizeof(err)) == 0);
     AGENT_TEST_ASSERT(len == sizeof(expected) - 1 && !memcmp(data, expected, len));
     free(data);
     AGENT_TEST_ASSERT(stat(original.path, &st) == 0 && (size_t)st.st_size > len);
+    /* The preview limit must not split a multibyte character. */
+    char long_cmd[192];
+    memset(long_cmd, 'a', 159);
+    strcpy(long_cmd + 159, "é rest");
+    agent_buf preview = {0};
+    chatlog_command(&preview, long_cmd);
+    AGENT_TEST_ASSERT(preview.len == 3 + 159 + 3 && !strcmp(preview.ptr + 162, "..."));
+    free(preview.ptr);
     char *ref = chatlog_bookmark(&original, "test", "digest");
     AGENT_TEST_ASSERT(truncate(original.path, 0) == 0);
     AGENT_TEST_ASSERT(chatlog_restore(&resumed, "test", "digest") == -1);
@@ -271,11 +291,10 @@ static void test_chatlog(void) {
 static void test_shell_spawn(void) {
     agent_worker w = {0};
     pthread_mutex_init(&w.mu, NULL);
-    pthread_cond_init(&w.cond, NULL);
     w.wake_fd[0] = w.wake_fd[1] = -1;
     char err[256], cwd[PATH_MAX];
     AGENT_TEST_ASSERT(getcwd(cwd, sizeof(cwd)) != NULL);
-    w.chatlog.path = "./ds4-agent-test/active chat";
+    w.chatlog.path = "/tmp/ds4-agent-test/active chat";
     const char *inherited = getenv("DS4_CHAT_LOG");
     char *old_log = inherited ? xstrdup(inherited) : NULL;
     setenv("DS4_CHAT_LOG", "unrelated parent session", 1);
@@ -298,9 +317,11 @@ static void test_shell_spawn(void) {
             "printf 'stderr-captured\\n' >&2; sleep 0.1; exit 23",
             5, err, sizeof(err));
         bool group_ok = job && getpgid(job->pid) == job->pid;
-        if (job) agent_bash_wait(&w, job, 6, false);
+        double start = now_sec();
+        while (job && agent_bash_is_running(job) && now_sec() - start < 6)
+            usleep(10000);
         bool finished = false;
-        char *obs = job ? agent_bash_observation(job, NULL, &finished) : NULL;
+        char *obs = job ? agent_bash_observation(job, true, &finished) : NULL;
         if (job) {
             unlink(job->path);
             agent_bash_remove_job(&w, job);
@@ -318,7 +339,7 @@ static void test_shell_spawn(void) {
             AGENT_TEST_ASSERT(strstr(obs, cwd));
             AGENT_TEST_ASSERT(strstr(obs, "env=inherited"));
             AGENT_TEST_ASSERT(strstr(obs, "stderr-captured"));
-            AGENT_TEST_ASSERT(strstr(obs, "chat=./ds4-agent-test/active chat"));
+            AGENT_TEST_ASSERT(strstr(obs, "chat=/tmp/ds4-agent-test/active chat"));
             AGENT_TEST_ASSERT(!strcmp(getenv("DS4_CHAT_LOG"), "unrelated parent session"));
         }
         free(obs);
@@ -327,8 +348,6 @@ static void test_shell_spawn(void) {
     if (old_log) setenv("DS4_CHAT_LOG", old_log, 1);
     else unsetenv("DS4_CHAT_LOG");
     free(old_log);
-    agent_bash_jobs_free(&w);
-    pthread_cond_destroy(&w.cond);
     free(w.out);
     pthread_mutex_destroy(&w.mu);
 }
@@ -336,9 +355,8 @@ static void test_shell_spawn(void) {
 static void test_background_jobs(void) {
     agent_worker w = {0};
     pthread_mutex_init(&w.mu, NULL);
-    pthread_cond_init(&w.cond, NULL);
     w.wake_fd[0] = w.wake_fd[1] = -1;
-    char err[256], marker[] = "./ds4-agent-deadline-XXXXXX";
+    char err[256], marker[] = "/tmp/ds4-agent-deadline-XXXXXX";
     int fd = mkstemp(marker);
     close(fd);
     unlink(marker);
@@ -351,7 +369,7 @@ static void test_background_jobs(void) {
     usleep(2400000);
     AGENT_TEST_ASSERT(access(marker, F_OK) != 0);
     bool finished = false;
-    char *obs = agent_bash_observation(job, NULL, &finished);
+    char *obs = agent_bash_observation(job, true, &finished);
     AGENT_TEST_ASSERT(finished && strstr(obs, "timed_out=1"));
     free(obs);
     unlink(job->path);
@@ -360,8 +378,8 @@ static void test_background_jobs(void) {
     job = agent_bash_start(&w, "(sleep 0.1; printf descendant-output) &", 5, err, sizeof(err));
     AGENT_TEST_ASSERT(job != NULL);
     if (!job) goto done;
-    agent_bash_wait(&w, job, 5, false);
-    obs = agent_bash_observation(job, NULL, &finished);
+    usleep(350000);
+    obs = agent_bash_observation(job, true, &finished);
     AGENT_TEST_ASSERT(finished && strstr(obs, "descendant-output"));
     free(obs);
     unlink(job->path);
@@ -370,12 +388,12 @@ static void test_background_jobs(void) {
     job = agent_bash_start(&w, "head -c 2097152 /dev/zero | tr '\\000' x", 5, err, sizeof(err));
     AGENT_TEST_ASSERT(job != NULL);
     if (!job) goto done;
-    agent_bash_wait(&w, job, 5, false);
-    obs = agent_bash_observation(job, NULL, &finished);
+    usleep(900000);
+    obs = agent_bash_observation(job, true, &finished);
     AGENT_TEST_ASSERT(finished && strstr(obs, "exit_status=0"));
     AGENT_TEST_ASSERT(job->bytes == 2097152);
     free(obs);
-    obs = agent_bash_observation(job, NULL, &finished);
+    obs = agent_bash_observation(job, true, &finished);
     AGENT_TEST_ASSERT(strlen(obs) < AGENT_BASH_TAIL_BYTES + 2048);
     free(obs);
     unlink(job->path);
@@ -400,20 +418,19 @@ static void test_background_jobs(void) {
     agent_tool_call_free(&call);
     unlink(output_path);
 
-    /* Two jobs must make progress together, and stopping one must neither
+    /* Two monitors must make progress together, and stopping one must neither
      * block shutdown nor kill the other job's process group. */
     job = agent_bash_start(&w, "sleep 30", 60, err, sizeof(err));
     agent_bash_job *other = agent_bash_start(&w, "sleep 0.2; printf independent", 5, err, sizeof(err));
     AGENT_TEST_ASSERT(job && other);
     if (!job || !other) goto done;
     start = now_sec();
-    agent_bash_wait(&w, job, 1, true);
-    agent_bash_wait(&w, job, 3, false);
+    agent_bash_signal(job, SIGKILL);
     unlink(job->path);
     agent_bash_remove_job(&w, job);
     AGENT_TEST_ASSERT(now_sec() - start < 2);
-    agent_bash_wait(&w, other, 3, false);
-    obs = agent_bash_observation(other, NULL, &finished);
+    while (agent_bash_is_running(other) && now_sec() - start < 3) usleep(10000);
+    obs = agent_bash_observation(other, true, &finished);
     AGENT_TEST_ASSERT(finished && strstr(obs, "exit_status=0") && strstr(obs, "independent"));
     free(obs);
     unlink(other->path);
@@ -421,7 +438,6 @@ static void test_background_jobs(void) {
 done:
     agent_bash_jobs_free(&w);
     unlink(marker);
-    pthread_cond_destroy(&w.cond);
     free(w.out);
     pthread_mutex_destroy(&w.mu);
 }
@@ -505,55 +521,8 @@ static void test_fragmented_terminal_input(void) {
     AGENT_TEST_ASSERT(!l.in_completion && !strcmp(l.buf, "e") && l.len == 1);
     l.buflen = sizeof(buffer) - 1;
     linenoiseSetCompletionCallback(NULL);
-    linenoiseEditClear(&l);
-    l.cols = 1;
-    l.prompt = "prompt> ";
-    l.plen = strlen(l.prompt);
-    const char flags[] = "\U0001F1EA\U0001F1F8\U0001F1EC";
-    linenoiseEditInsert(&l, flags, sizeof(flags)-1);
-    linenoiseEditFeedByte(&l, 2);
-    AGENT_TEST_ASSERT(l.pos == 8);
-    linenoiseEditFeedByte(&l, 2);
-    AGENT_TEST_ASSERT(l.pos == 0);
-    linenoiseEditClear(&l);
-    linenoiseHistorySetMaxLen(2);
-    linenoiseHistoryAdd("gone");
-    linenoiseHistoryAdd("older");
-    linenoiseHistoryAdd("new");
-    linenoiseEditInsert(&l, "draft", 5);
-    linenoiseEditFeedByte(&l, 16);
-    AGENT_TEST_ASSERT(!strcmp(l.buf,"new"));
-    linenoiseEditFeedByte(&l, 16);
-    AGENT_TEST_ASSERT(!strcmp(l.buf,"older"));
-    linenoiseEditFeedByte(&l, 14);
-    linenoiseEditFeedByte(&l, 14);
-    AGENT_TEST_ASSERT(!strcmp(l.buf,"draft"));
-    linenoiseHistorySetMaxLen(1);
-    linenoiseHistoryAdd("queued");
-    char *line = linenoiseEditFeedByte(&l,'\r');
-    AGENT_TEST_ASSERT(line && !strcmp(line,"draft"));
-    free(line);
-    linenoiseEditClear(&l);
-    linenoiseEditFeedByte(&l,16);
-    AGENT_TEST_ASSERT(!strcmp(l.buf,"queued"));
-    linenoiseHistorySetMaxLen(100);
-    /* The descriptor belongs to the poller even after an edit is cancelled.
-     * The partial paste may consume only bytes explicitly handed to it. */
-    l.queued_only = 1;
-    linenoiseEditClear(&l);
-    AGENT_TEST_ASSERT(write(input[1],"!",1) == 1);
-    const char head[] = "\x1b[200~A\r", tail[] = "\nB\x1b[201~X";
-    linenoiseEditQueueInput(&l,head,sizeof(head)-1);
-    while (linenoiseEditQueuedInput(&l)) linenoiseEditFeed(&l);
-    char sentinel;
-    AGENT_TEST_ASSERT(l.paste_active && read(input[0],&sentinel,1) == 1 && sentinel == '!');
-    linenoiseEditQueueInput(&l,tail,sizeof(tail)-1);
-    linenoiseEditFeed(&l);
-    AGENT_TEST_ASSERT(!strcmp(l.buf,"A\nB") && linenoiseEditQueuedInput(&l) == 1);
-    linenoiseEditFeed(&l);
-    AGENT_TEST_ASSERT(!strcmp(l.buf,"A\nBX"));
-    l.oldrows = l.oldstatusrows = 0;
-    linenoiseEditStop(&l);
+    free(l.queued_input);
+    free(l.paste_buf);
     close(input[0]); close(input[1]); fclose(sink);
     unsetenv("LINENOISE_ASSUME_TTY");
 }
@@ -573,6 +542,21 @@ static void test_shell_terminal_controls(void) {
         AGENT_TEST_ASSERT(!strstr(safe, "\x1b[2J") && !strstr(safe, "\x1b]52"));
         free(safe);
     }
+}
+
+/* A resumed headless response can continue in the middle of a C declaration. */
+static void test_compaction_output(void) {
+    agent_tail_capture capture = {.cap = 128};
+    agent_token_renderer r = {.capture = &capture};
+    const char *before = "int value_35(void", *after = "){return 1225;}";
+    renderer_process(&r, before, strlen(before), false);
+    renderer_flush(&r);
+    r = (agent_token_renderer){.capture = &capture};
+    renderer_process(&r, after, strlen(after), false);
+    renderer_finish(&r);
+    char *out = agent_tail_capture_take(&capture, NULL);
+    AGENT_TEST_ASSERT(!strcmp(out, "int value_35(void){return 1225;}\n\n"));
+    free(out);
 }
 
 static void test_markdown_literals(void) {
@@ -607,8 +591,8 @@ static void test_markdown_literals(void) {
     free(out);
 }
 
-static char *test_hint_capture(const char *text, size_t split, bool markdown,
-                               bool color, agent_tool_syntax syntax, int *calls) {
+static char *test_stream_capture(const char *text, size_t split, bool markdown,
+                                 bool color, agent_tool_syntax syntax, int *calls) {
     agent_tail_capture capture = {.cap = 32768};
     agent_token_renderer renderer = {.capture = &capture, .format_thinking = true,
         .format_markdown = markdown, .use_color = color, .last_output_newline = true};
@@ -643,6 +627,115 @@ static char *test_hint_capture(const char *text, size_t split, bool markdown,
     return agent_tail_capture_take(&capture, NULL);
 }
 
+static void test_thinking_style(void) {
+    /* Simulate a prompt redraw after the first two letters of the thought. */
+    const char *sample = "<think>plan</think>answer";
+    char *out = test_stream_capture(sample, 9, true, true, AGENT_TOOL_SYNTAX_DSML, NULL);
+    AGENT_TEST_ASSERT(strstr(out, "\x1b[0;3m" "pl" "\x1b[0m"
+                                  "\x1b[0;3m" "an" "\x1b[0m\n\nanswer"));
+    test_fixture("thinking.ansi", out, strlen(out));
+    free(out);
+    out = test_stream_capture(sample, 9, true, false, AGENT_TOOL_SYNTAX_DSML, NULL);
+    AGENT_TEST_ASSERT(!strcmp(out, "plan\n\nanswer\n\n"));
+    free(out);
+
+    sample = "[THINK]\nplan\n再見[/THINK]answer";
+    for (size_t split = 0; split <= strlen(sample) + 1; split++) {
+        out = test_stream_capture(sample, split, true, true, AGENT_TOOL_SYNTAX_MISTRAL5, NULL);
+        const char *title = strstr(out, "Thinking");
+        AGENT_TEST_ASSERT(title && !strstr(title + 1, "Thinking"));
+        AGENT_TEST_ASSERT(!strstr(out, "│") && !strstr(out, "╰") && !strstr(out, "[THINK]"));
+        if (split > strlen(sample)) test_fixture("thinking-mistral.ansi", out, strlen(out));
+        free(out);
+    }
+    out = test_stream_capture("<think> \n</think>answer", 8, true, true, AGENT_TOOL_SYNTAX_DSML, NULL);
+    AGENT_TEST_ASSERT(!strstr(out, "Thinking") && !strstr(out, "│") && strstr(out, "answer"));
+    free(out);
+    out = test_stream_capture("<think>unfinished", 0, true, true, AGENT_TOOL_SYNTAX_DSML, NULL);
+    AGENT_TEST_ASSERT(strstr(out, "unfinished") && strstr(out, "\n\n"));
+    free(out);
+}
+
+/* Use the live output queue. History captures deliberately skip the
+ * terminal repaint that colors a completed line of code. */
+static void test_thinking_markdown(void) {
+    const char *samples[] = {
+        "<think>Try `x`.\n```c\nreturn 42;\n```</think>**answer**",
+        "[THINK]Try `x`.\n```c\nreturn 42;[/THINK]**answer**",
+    };
+    for (int i = 0; i < 2; i++) {
+        agent_worker w = {.wake_pending = true};
+        pthread_mutex_init(&w.mu, NULL);
+        agent_token_renderer r = {.worker = &w, .format_markdown = true,
+            .use_color = true, .last_output_newline = true};
+        agent_dsml_parser p = {.syntax = i ? AGENT_TOOL_SYNTAX_MISTRAL5 : AGENT_TOOL_SYNTAX_DSML};
+        agent_stream_renderer sr = {.renderer = &r, .parser = &p, .syntax = p.syntax};
+        for (const char *s = samples[i]; *s; s++) agent_stream_text(&sr, s, 1, false);
+        agent_stream_text(&sr, NULL, 0, true);
+        renderer_finish(&r);
+        AGENT_TEST_ASSERT(strstr(w.out, "\x1b[36mx"));
+        if (renderer_terminal_cols() > 10) {
+            AGENT_TEST_ASSERT(strstr(w.out, "\x1b[38;5;214mreturn"));
+            AGENT_TEST_ASSERT(strstr(w.out, "\x1b[38;5;203m42"));
+        }
+        AGENT_TEST_ASSERT(strstr(w.out, "\x1b[1manswer") && !r.in_think && !r.md_code_block);
+        test_fixture(i ? "thought-open.ansi" : "thought-code.ansi", w.out, w.out_len);
+        free(w.out);
+        agent_dsml_parser_free(&p);
+        pthread_mutex_destroy(&w.mu);
+    }
+}
+
+static void test_mistral_preview(void) {
+    const char *head = "[THINK]Plan[/THINK]Writing `zone.c`"
+        "[TOOL_CALLS]write[ARGS]{\"path\": \"zone.c\", \"content\":\"int port = 1053;\\n"
+        "// \\\"café\\\" \\ud83d\\udc0b \\u001b[2J\\n// still writing";
+    const char *tail = " [TOOL_CALLS] [/THINK]\\n\"} "
+        "[TOOL_CALLS] write [ARGS] {\"path\":\"two.c\",\"content\":\"second\"}"
+        "[TOOL_CALLS]read[ARGS]{\"path\":\"two.c\",\"start_line\": 3, \"whole\":true}";
+    for (int bad = 0; bad < 2; bad++) {
+        agent_worker w = {.wake_pending = true};
+        pthread_mutex_init(&w.mu, NULL);
+        agent_token_renderer r = {.worker = &w, .format_markdown = true,
+            .use_color = true, .last_output_newline = true};
+        agent_dsml_parser p = {.syntax = AGENT_TOOL_SYNTAX_MISTRAL5};
+        agent_stream_renderer sr = {.renderer = &r, .parser = &p, .syntax = p.syntax};
+        for (const char *s = head; *s; s++) agent_stream_text(&sr, s, 1, false);
+        /* The body must be visible before the closing quote, much less EOS. */
+        AGENT_TEST_ASSERT(p.calls.len == 0 && !p.current.name);
+        AGENT_TEST_ASSERT(strstr(w.out, "// still writing") && strstr(w.out, "\"café\" 🐋"));
+        AGENT_TEST_ASSERT(!strstr(w.out, "\x1b[2K") && !strstr(w.out, "\x1b[2J"));
+        AGENT_TEST_ASSERT(!strstr(w.out, "[ARGS]") && !strstr(w.out, "[TOOL_CALLS]"));
+        if (!bad) test_fixture("mistral-writing.ansi", w.out, w.out_len);
+        /* Grow the backing buffer repeatedly inside a single argument. */
+        const char *line = "\\n// one more line of source code";
+        for (int i = 0; i < 750; i++) agent_stream_text(&sr, line, strlen(line), false);
+        agent_stream_text(&sr, tail, strlen(tail), false);
+        AGENT_TEST_ASSERT(!p.calls.len && strstr(w.out, "second") && strstr(w.out, "Reading "));
+        if (bad) {
+            const char *broken = "[TOOL_CALLS]edit[ARGS]{\"old\":\"unfinished";
+            agent_stream_text(&sr, broken, strlen(broken), false);
+        }
+        agent_stream_text(&sr, NULL, 0, true);
+        renderer_finish(&r);
+        AGENT_TEST_ASSERT(strstr(w.out, "3:EOF"));
+        if (bad) {
+            AGENT_TEST_ASSERT(p.state == AGENT_DSML_ERROR && !p.calls.len);
+        } else {
+            AGENT_TEST_ASSERT(p.state == AGENT_DSML_DONE && p.calls.len == 3);
+            if (p.calls.len == 3) {
+                const char *content = agent_tool_arg_value(&p.calls.v[0], "content");
+                AGENT_TEST_ASSERT(content && strlen(content) > 22000);
+                AGENT_TEST_ASSERT(content && strstr(content, "🐋 \x1b[2J\n"));
+                AGENT_TEST_ASSERT(content && strstr(content, "[TOOL_CALLS] [/THINK]\n"));
+            }
+        }
+        free(w.out);
+        agent_dsml_parser_free(&p);
+        pthread_mutex_destroy(&w.mu);
+    }
+}
+
 static void test_hint_rendering(void) {
     const char *badge = "\x1b[1;97;48;5;23m Hint \x1b[0m";
     const char *sample =
@@ -654,7 +747,7 @@ static void test_hint_rendering(void) {
         "```text\n> **Hint:** This is literal code.\n```\n"
         "Another normal line.\n";
     for (size_t split = 0; split <= strlen(sample) + 1; split++) {
-        char *out = test_hint_capture(sample, split, true, true, AGENT_TOOL_SYNTAX_DSML, NULL);
+        char *out = test_stream_capture(sample, split, true, true, AGENT_TOOL_SYNTAX_DSML, NULL);
         const char *label = strstr(out, badge);
         AGENT_TEST_ASSERT(label && !strstr(label + strlen(badge), badge));
         AGENT_TEST_ASSERT(strstr(out, "\x1b[1mcleanup") || split > strlen(sample));
@@ -666,7 +759,7 @@ static void test_hint_rendering(void) {
         "Inline > **Hint:** not an aside", "`> **Hint:** literal`",
         "\\> **Hint:** escaped", "<think>> **Hint:** hidden reasoning</think>Normal."};
     for (size_t i = 0; i < sizeof(literal) / sizeof(literal[0]); i++) {
-        char *out = test_hint_capture(literal[i], strlen(literal[i]), true, true,
+        char *out = test_stream_capture(literal[i], strlen(literal[i]), true, true,
                                       AGENT_TOOL_SYNTAX_DSML, NULL);
         AGENT_TEST_ASSERT(!strstr(out, badge));
         free(out);
@@ -676,14 +769,14 @@ static void test_hint_rendering(void) {
         char partial[sizeof(marker)];
         memcpy(partial, marker, i);
         partial[i] = 0;
-        char *out = test_hint_capture(partial, i, true, true, AGENT_TOOL_SYNTAX_GLM, NULL);
+        char *out = test_stream_capture(partial, i, true, true, AGENT_TOOL_SYNTAX_GLM, NULL);
         AGENT_TEST_ASSERT(!strstr(out, badge) && !strncmp(out, partial, i));
         free(out);
     }
-    char *out = test_hint_capture(sample, strlen(sample), false, false, AGENT_TOOL_SYNTAX_DSML, NULL);
+    char *out = test_stream_capture(sample, strlen(sample), false, false, AGENT_TOOL_SYNTAX_DSML, NULL);
     AGENT_TEST_ASSERT(!strncmp(out, sample, strlen(sample)) && !strchr(out, '\x1b'));
     free(out);
-    out = test_hint_capture("> **Hint:** Check `errno`.\n", 0, true, false, AGENT_TOOL_SYNTAX_DSML, NULL);
+    out = test_stream_capture("> **Hint:** Check `errno`.\n", 0, true, false, AGENT_TOOL_SYNTAX_DSML, NULL);
     AGENT_TEST_ASSERT(!strcmp(out, "> Hint: Check errno.\n\n"));
     free(out);
     const char *tool[] = {
@@ -697,7 +790,7 @@ static void test_hint_rendering(void) {
     for (int glm = 0; glm < 2; glm++) {
         for (size_t split = 0; split <= strlen(tool[glm]); split++) {
             int calls = 0;
-            out = test_hint_capture(tool[glm], split, true, true,
+            out = test_stream_capture(tool[glm], split, true, true,
                 glm ? AGENT_TOOL_SYNTAX_GLM : AGENT_TOOL_SYNTAX_DSML, &calls);
             AGENT_TEST_ASSERT(calls == 1 && strstr(out, badge));
             if (split == strlen(tool[glm]))
@@ -712,36 +805,36 @@ static void test_unicode_output_and_footer(void) {
     ed.edit.cols = 80;
     char ascii[78];
     memset(ascii, 'a', sizeof(ascii));
-    editor_note_output(&ed.cursor, 80, ascii, sizeof(ascii));
-    editor_note_output(&ed.cursor, 80, "\xe4", 1);
-    AGENT_TEST_ASSERT(ed.cursor.output_col == 78 && ed.cursor.output_utf8_len == 1);
-    editor_note_output(&ed.cursor, 80, "\xb8\xad", 2);
-    AGENT_TEST_ASSERT(ed.cursor.output_col == 0 && ed.cursor.output_pending_wrap);
-    editor_note_output(&ed.cursor, 80, "\xcc\x81", 2);
-    AGENT_TEST_ASSERT(ed.cursor.output_col == 0 && ed.cursor.output_pending_wrap);
-    editor_note_output(&ed.cursor, 80, "x", 1);
-    AGENT_TEST_ASSERT(ed.cursor.output_col == 1 && !ed.cursor.output_pending_wrap);
-    editor_note_output(&ed.cursor, 80, "\r", 1);
-    AGENT_TEST_ASSERT(ed.cursor.output_col == 0 && !ed.cursor.output_pending_wrap);
+    editor_note_output(&ed, ascii, sizeof(ascii));
+    editor_note_output(&ed, "\xe4", 1);
+    AGENT_TEST_ASSERT(ed.output_col == 78 && ed.output_utf8_len == 1);
+    editor_note_output(&ed, "\xb8\xad", 2);
+    AGENT_TEST_ASSERT(ed.output_col == 0 && ed.output_pending_wrap);
+    editor_note_output(&ed, "\xcc\x81", 2);
+    AGENT_TEST_ASSERT(ed.output_col == 0 && ed.output_pending_wrap);
+    editor_note_output(&ed, "x", 1);
+    AGENT_TEST_ASSERT(ed.output_col == 1 && !ed.output_pending_wrap);
+    editor_note_output(&ed, "\r", 1);
+    AGENT_TEST_ASSERT(ed.output_col == 0 && !ed.output_pending_wrap);
     const char family[] = "\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x92\xbb";
-    for (size_t i = 0; i < sizeof(family) - 1; i++) editor_note_output(&ed.cursor, 80, family + i, 1);
-    AGENT_TEST_ASSERT(ed.cursor.output_col == 2);
+    for (size_t i = 0; i < sizeof(family) - 1; i++) editor_note_output(&ed, family + i, 1);
+    AGENT_TEST_ASSERT(ed.output_col == 2);
     int width;
     AGENT_TEST_ASSERT(linenoiseNextGrapheme(family, sizeof(family) - 1, &width) == sizeof(family) - 1 && width == 2);
     const char flag[] = "\xf0\x9f\x87\xae\xf0\x9f\x87\xb9";
     AGENT_TEST_ASSERT(linenoiseNextGrapheme(flag, sizeof(flag) - 1, &width) == sizeof(flag) - 1 && width == 2);
-    editor_note_output(&ed.cursor, 80, flag, sizeof(flag) - 1);
-    AGENT_TEST_ASSERT(ed.cursor.output_col == 4);
-    editor_note_output(&ed.cursor, 80, "\x1b[", 2);
-    AGENT_TEST_ASSERT(ed.cursor.output_escape == 2);
-    editor_note_output(&ed.cursor, 80, "31mX", 4);
-    AGENT_TEST_ASSERT(ed.cursor.output_col == 5 && !ed.cursor.output_escape);
+    editor_note_output(&ed, flag, sizeof(flag) - 1);
+    AGENT_TEST_ASSERT(ed.output_col == 4);
+    editor_note_output(&ed, "\x1b[", 2);
+    AGENT_TEST_ASSERT(ed.output_escape == 2);
+    editor_note_output(&ed, "31mX", 4);
+    AGENT_TEST_ASSERT(ed.output_col == 5 && !ed.output_escape);
 
     agent_prompt_queue q = {0};
     char queued[181];
     for (int i = 0; i < 60; i++) memcpy(queued + i * 3, "\xe4\xb8\xad", 3);
     queued[180] = 0;
-    agent_prompt_queue_insert(&q, xstrdup(queued), false);
+    agent_prompt_queue_push(&q, queued);
     agent_status st = {0};
     char footer[4096];
     build_footer_text(&st, &q, 40, footer, sizeof(footer));
@@ -803,8 +896,8 @@ static void test_footer_only_updates(void) {
 static void test_tool_contracts(void) {
     for (int glm = 0; glm < 3; glm++) {
         for (int vision = 0; vision < 2; vision++) {
-            char *prompt = glm == 2 ? agent_build_xml_tools_prompt(true, false, vision) :
-                           glm ? agent_build_xml_tools_prompt(false, false, vision) :
+            char *prompt = glm == 2 ? agent_build_qwen_tools_prompt(false, vision) :
+                           glm ? agent_build_glm_tools_prompt(false, vision) :
                                  agent_build_dsml_tools_prompt(false, vision);
             AGENT_TEST_ASSERT((strstr(prompt, "view_image") != NULL) == vision);
             AGENT_TEST_ASSERT(strstr(prompt, "POSIX extended") && strstr(prompt, "128 KiB"));
@@ -818,7 +911,7 @@ static void test_tool_contracts(void) {
 }
 
 /* Model-free real-PTY driver for tests/ds4_agent_terminal_test.py. */
-static int test_terminal_driver(int lines) {
+static int test_terminal_driver(void) {
     agent_editor ed = {0};
     linenoiseSetMultiLine(1);
     if (editor_start(&ed, "ds4-agent> ", "ready", NULL)) return 2;
@@ -828,16 +921,12 @@ static int test_terminal_driver(int lines) {
     while (now_sec() - start < 10 && !answer) {
         struct pollfd pfd = {.fd = STDIN_FILENO, .events = POLLIN};
         poll(&pfd, 1, 10);
-        if (pfd.revents & POLLIN) editor_read_stdin(&ed, false);
+        if (pfd.revents & POLLIN) editor_read_stdin(&ed);
         while (linenoiseEditQueuedInput(&ed.edit)) {
             char *line = linenoiseEditFeed(&ed.edit);
             if (line == linenoiseEditMore) continue;
-            if (line && --lines) {
-                editor_stop(&ed);
-                printf("FIRST:%s\r\n", line);
-                free(line);
-                if (editor_start(&ed, "ds4-agent> ", "ready", NULL)) return 2;
-            } else answer = line ? line : xstrdup("<input error>");
+            if (line) answer = line;
+            else answer = xstrdup("<input error>");
             break;
         }
         if (now_sec() >= next) {
@@ -852,8 +941,6 @@ static int test_terminal_driver(int lines) {
     }
     editor_stop(&ed);
     editor_restore_terminal_layout(&ed);
-    free(ed.input);
-    free(ed.pending.data);
     if (!answer) return 3;
     printf("\nRESULT:");
     for (size_t i = 0; i < strlen(answer); i++) printf("%02x", (unsigned char)answer[i]);
@@ -869,16 +956,53 @@ static void test_observation_error_is_not_context_exhaustion(void) {
     agent_tool_observation_init(&observation);
     agent_tool_observation_puts(&observation, "image result");
     ds4_vision_embedding invalid = {0};
-    agent_tool_observation_add_image(&observation, &invalid);
+    agent_tool_observation_add_image(&observation, &invalid, (agent_image_file){0});
     char err[160] = {0};
     int count = -1;
-    AGENT_TEST_ASSERT(agent_tool_observation_append(&worker, &observation, 16,
+    AGENT_TEST_ASSERT(agent_tool_observation_fits(&worker, &observation, 16,
                                                  &count, err, sizeof(err)) == -1);
     AGENT_TEST_ASSERT(strstr(err, "invalid image observation") != NULL);
     AGENT_TEST_ASSERT(count == -1);
     AGENT_TEST_ASSERT(worker.transcript.len == 1 && worker.transcript.v[0] == 42);
     agent_tool_observation_free(&observation);
     ds4_tokens_free(&worker.transcript);
+}
+
+static void test_compaction_thinking(void) {
+    enum { OPEN = 256, CLOSE = 257 };
+    agent_compact_output out = {.think_start = OPEN, .think_end = CLOSE};
+    int budget = agent_compact_summary_budget(4096);
+
+    /* A whole summary's worth of reasoning must leave the budget intact. */
+    AGENT_TEST_ASSERT(!agent_compact_keep_token(&out, OPEN));
+    for (int i = 0; i < budget; i++)
+        AGENT_TEST_ASSERT(!agent_compact_keep_token(&out, 'x'));
+    AGENT_TEST_ASSERT(out.thinking && out.visible == 0);
+    AGENT_TEST_ASSERT(!agent_compact_keep_token(&out, CLOSE));
+    AGENT_TEST_ASSERT(!out.thinking && out.hidden == budget + 2);
+
+    /* Only native controls open a block. Literal text and summary tokens on
+     * either side of a second block must survive. */
+    int tokens[] = {'[', 'T', 'H', 'I', 'N', 'K', ']', OPEN, 'x', CLOSE, '!'};
+    char text[sizeof(tokens) / sizeof(tokens[0]) + 1] = {0};
+    int n = 0;
+    for (size_t i = 0; i < sizeof(tokens) / sizeof(tokens[0]); i++) {
+        if (agent_compact_keep_token(&out, tokens[i])) text[n++] = (char)tokens[i];
+    }
+    AGENT_TEST_ASSERT(!strcmp(text, "[THINK]!"));
+    AGENT_TEST_ASSERT(out.visible == n && out.hidden == budget + 5);
+}
+
+static void test_tool_headroom(void) {
+    /* At 102667 tokens the old 85% threshold let the agent start a
+     * 24k-token call after a 14k-token one, then throw it away. */
+    int ctx = 131072, remaining = ctx - 102667;
+    AGENT_TEST_ASSERT(agent_tool_headroom(ctx, 14282, INT_MAX, 4500) > remaining);
+    AGENT_TEST_ASSERT(agent_tool_headroom(ctx, 100, INT_MAX, 4500) == 4700);
+    AGENT_TEST_ASSERT(agent_tool_headroom(ctx, 14282, 512, 4500) == 5012);
+    AGENT_TEST_ASSERT(agent_tool_headroom(ctx, INT_MAX, INT_MAX, 4500) == ctx / 4);
+    AGENT_TEST_ASSERT(agent_tool_headroom(4096, 2000, INT_MAX, 1100) == 1100);
+    AGENT_TEST_ASSERT(agent_tool_headroom(ctx, 0, INT_MAX, 4500) == 4500);
 }
 
 static void test_compaction_boundaries(void) {
@@ -895,39 +1019,68 @@ static void test_compaction_boundaries(void) {
     stream.dsml_active = false;
     parser.state = AGENT_DSML_PARAM_VALUE;
     AGENT_TEST_ASSERT(!agent_stream_compaction_needs_lookahead(&stream));
-    int id = 42;
-    ds4_tokens user = {.v = &id, .len = 1};
+    int user = 42, assistant = 43, wrapped[] = {71, 72};
+    agent_chat_headers h = {0};
+    h.header[AGENT_ROLE_USER] = (ds4_tokens){.v = &user, .len = 1};
+    h.header[AGENT_ROLE_ASSISTANT] = (ds4_tokens){.v = &assistant, .len = 1};
+    h.wrapped_tool = (ds4_tokens){.v = wrapped, .len = 2};
     int data[1000] = {0};
     ds4_tokens tokens = {.v = data, .len = 1000};
-    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 1000, 100, 100, &user) == 900);
-    data[850] = 42;
-    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 1000, 100, 100, &user) == 850);
-    data[950] = 42;
-    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 1000, 100, 100, &user) == 950);
-    data[850] = data[950] = 0;
-    data[799] = 42;
-    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 1000, 100, 100, &user) == 900);
-    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 150, 100, 100, &user) == 100);
-    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 1000, 100, 100, &(ds4_tokens){0}) == 900);
+    AGENT_TEST_ASSERT(agent_compact_tail_budget(131072) == 13107);
+    AGENT_TEST_ASSERT(agent_compact_tail_budget(1000000) == 50000);
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 100, 1000, 100, &h) == 900);
+    data[850] = user;
+    data[893] = assistant;
+    data[998] = user;
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 100, 1000, 100, &h) == 850);
+    memset(data, 0, sizeof(data));
+    data[799] = user;
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 100, 1000, 100, &h) == 900);
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 100, 850, 100, &h) == 850);
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 950, 1000, 100, &h) == 950);
+
+    /* A long DeepSeek turn with many intervening user-wrapped tool results.
+     * Both the result at the target and the one at the end need their calls. */
+    for (int i = 810; i < 980; i += 40) {
+        data[i] = assistant;
+        data[i+10] = user;
+        memcpy(data + i+11, wrapped, sizeof(wrapped));
+    }
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 100, 1000, 100, &h) == 890);
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 100, 885, 100, &h) == 850);
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 100, 1000, 75, &h) == 930);
+    memset(data, 0, sizeof(data));
     int chatml[] = {50, 51, 52};
     ds4_tokens header = {.v = chatml, .len = 3};
+    h.header[AGENT_ROLE_USER] = header;
     memcpy(data + 875, chatml, sizeof(chatml));
     data[945] = data[999] = chatml[0]; /* another role and a truncated header */
-    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 1000, 100, 100, &header) == 875);
-    agent_chat_headers h = {0};
-    h.header[AGENT_ROLE_USER] = header;
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 100, 1000, 100, &h) == 875);
     AGENT_TEST_ASSERT(agent_role_at(&h, data + 875, 3) == AGENT_ROLE_USER);
     AGENT_TEST_ASSERT(agent_role_at(&h, data + 999, 1) == AGENT_ROLE_OTHER);
+    memcpy(data + 895, chatml, sizeof(chatml));
+    memcpy(data + 898, wrapped, sizeof(wrapped));
+    data[917] = assistant;
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 100, 1000, 100, &h) == 917);
+    memset(data, 0, sizeof(data));
+    int end = 60;
+    h.mistral_result_end = (ds4_tokens){.v = &end, .len = 1};
+    data[899] = assistant; /* [/INST] is part of the user turn. */
+    data[912] = end;
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 100, 1000, 100, &h) == 913);
     agent_history_message history[] = {{.role=AGENT_ROLE_ASSISTANT}, {.role=AGENT_ROLE_TOOL},
                                        {.role=AGENT_ROLE_USER}, {.role=AGENT_ROLE_TOOL}};
     bool tool_only;
     AGENT_TEST_ASSERT(agent_history_start(history, 4, 1, &tool_only) == 2 && !tool_only);
     AGENT_TEST_ASSERT(agent_history_start(history, 2, 1, &tool_only) == 0 && tool_only);
+    h = (agent_chat_headers){0};
+    h.header[AGENT_ROLE_ASSISTANT] = header;
+    memcpy(data + 875, chatml, sizeof(chatml));
     memcpy(data + 930, chatml, sizeof(chatml));
-    AGENT_TEST_ASSERT(agent_compact_call_boundary(&tokens, 1000, 100, 1000, 100, 900, &header) == 875);
-    AGENT_TEST_ASSERT(agent_compact_call_boundary(&tokens, 1000, 100, 1000, 100, 920, &header) == 930);
-    AGENT_TEST_ASSERT(agent_compact_call_boundary(&tokens, 1000, 100, 910, 100, 910, &header) == 875);
-    AGENT_TEST_ASSERT(agent_compact_call_boundary(&tokens, 1000, 100, 850, 100, 850, &header) == 850);
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 100, 1000, 100, &h) == 875);
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 100, 1000, 80, &h) == 930);
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 100, 910, 80, &h) == 875);
+    AGENT_TEST_ASSERT(agent_compact_tail_boundary(&tokens, 100, 850, 100, &h) == 850);
     AGENT_TEST_ASSERT(agent_compact_summary_budget(4096) == 512);
     AGENT_TEST_ASSERT(agent_compact_summary_budget(100000) == 4096);
     AGENT_TEST_ASSERT(agent_compact_summary_budget(1024) == 256);
@@ -969,9 +1122,8 @@ static int test_v41_thinking(const char *model) {
     ds4_chat_append_message(w.engine, &suffix, "assistant", "Hello again.");
     const int first_image_offset = w.transcript.len;
     for (int i = 0; i < suffix.len; i++) ds4_tokens_push(&w.transcript, suffix.v[i]);
-    w.images = calloc(1, sizeof(*w.images));
-    w.image_count = 1;
-    w.images[0].token_start = (uint32_t)first_image_offset;
+    agent_images_append(&w.images, (ds4_vision_span){.token_start = (uint32_t)first_image_offset},
+                        (agent_image_file){0});
     const int levels[] = {25, 0, 100, 1, 75, 75, 0};
     for (size_t i = 0; i < sizeof(levels) / sizeof(*levels); i++) {
         char err[160] = {0};
@@ -987,7 +1139,7 @@ static int test_v41_thinking(const char *model) {
         AGENT_TEST_ASSERT(ds4_session_pos(w.session) == (changed ? 0 : before));
         ds4_tokens expected = {0};
         agent_numeric_think_prefix(w.engine, w.requested_think, &expected);
-        AGENT_TEST_ASSERT(w.images[0].token_start == (uint32_t)expected.len);
+        AGENT_TEST_ASSERT(w.images.spans[0].token_start == (uint32_t)expected.len);
         for (int j = 0; j < suffix.len; j++) ds4_tokens_push(&expected, suffix.v[j]);
         AGENT_TEST_ASSERT(w.transcript.len == expected.len &&
                            ds4_tokens_starts_with(&w.transcript, &expected));
@@ -1003,7 +1155,7 @@ static int test_v41_thinking(const char *model) {
     worker_apply_requested_think(&w);
     AGENT_TEST_ASSERT(ds4_think_mode_level(cfg.gen.think_mode) == 0 && w.transcript.len == 250);
     AGENT_TEST_ASSERT(strstr(w.out, "no context room"));
-    free(w.out); free(w.images);
+    free(w.out); agent_images_free(&w.images);
     ds4_tokens_free(&suffix); ds4_tokens_free(&w.transcript);
     ds4_session_free(w.session); ds4_engine_close(w.engine);
     pthread_mutex_destroy(&w.mu);
@@ -1086,6 +1238,90 @@ static void test_v41_tool_syntax(void) {
 
 /* Model-backed regression: save an unsynchronizable transcript, then rebuild
  * it in a larger context using the normal stripped-session loader. */
+/* Exercise real vision layouts. Both source files disappear before /save. */
+static int test_image_session(const char *model, const char *vision) {
+    ds4_engine_options opt = {.model_path = model, .vision_path = vision,
+        .ssd_streaming = getenv("DS4_TEST_SSD_STREAMING") != NULL,
+        .backend = default_backend(), .context_size = 4096, .power_percent = 100};
+    agent_config cfg = {.gen = {.ctx_size = 4096}, .non_interactive = true};
+    agent_worker w = {.cfg = &cfg, .initialized = true, .user_activity = true,
+        .wake_fd = {-1, -1}, .status = {.state = AGENT_WORKER_IDLE}};
+    pthread_mutex_init(&w.mu, NULL);
+    char dir[] = "/tmp/ds4-image-session-XXXXXX", err[256] = {0}, sha[41];
+    if (!mkdtemp(dir) || ds4_engine_open(&w.engine, &opt) ||
+        ds4_session_create(&w.session, w.engine, 4096)) return 1;
+    w.cache_dir = dir;
+    w.session_title = xstrdup("Two images");
+    ds4_chat_begin(w.engine, &w.transcript);
+    ds4_chat_append_message(w.engine, &w.transcript, "user", "Compare the images.");
+    agent_tool_observation obs;
+    agent_tool_observation_init(&obs);
+    const char *files[] = {"tests/vision-fixtures/jpeg/prog_ac_refine_zrl_gray.jpg",
+                           "tests/vision-fixtures/jpeg/prog_ac_refine_zrl_420.jpg"};
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/image.jpg", dir);
+    for (int i = 0; i < 2; i++) {
+        uint8_t *bytes;
+        size_t len;
+        if (!ds4_image_read_file(files[i], &bytes, &len, err, sizeof(err))) return 1;
+        FILE *fp = fopen(tmp, "wb");
+        if (!fp || fwrite(bytes, 1, len, fp) != len || fclose(fp)) return 1;
+        free(bytes);
+        agent_tool_arg arg = {.name = "path", .value = tmp, .is_string = true};
+        agent_tool_call call = {.name = "view_image", .args = &arg, .argc = 1};
+        agent_tool_view_image(&w, &call, &obs);
+        unlink(tmp);
+    }
+    if (obs.image_count != 2 || !agent_tool_observation_commit(&w, &obs, err, sizeof(err)))
+        return 1;
+    agent_tool_observation_free(&obs);
+    if (agent_worker_sync_tokens(&w, &w.transcript, &w.images, false, err, sizeof(err)) ||
+        !agent_worker_save_session_now(&w, sha, NULL, err, sizeof(err)) ||
+        !agent_worker_strip_session(&w, sha, NULL, NULL, err, sizeof(err))) {
+        fprintf(stderr, "image save: %s\n", err);
+        return 1;
+    }
+    char *path = agent_kv_path_for_sha(dir, sha);
+    int vocab = ds4_engine_vocab_size(w.engine);
+    float *before = xmalloc(vocab * sizeof(float)), *after = xmalloc(vocab * sizeof(float));
+    AGENT_TEST_ASSERT(ds4_session_copy_logits(w.session, before, vocab) == vocab);
+    ds4_session_free(w.session);
+    if (ds4_session_create(&w.session, w.engine, 4096)) return 1;
+    ds4_tokens restored = {0};
+    agent_kv_session_meta meta = {0};
+    if (!agent_kv_load_path(&w, path, sha, NULL, 0, &restored, &meta, err, sizeof(err))) {
+        fprintf(stderr, "image restore: %s\n", err);
+        return 1;
+    }
+    AGENT_TEST_ASSERT(agent_tokens_equal(&w.transcript, &restored));
+    AGENT_TEST_ASSERT(meta.images.count == 2);
+    for (size_t i = 0; i < meta.images.count; i++) {
+        AGENT_TEST_ASSERT(meta.images.spans[i].token_start == w.images.spans[i].token_start);
+        AGENT_TEST_ASSERT(meta.images.files[i].len == w.images.files[i].len &&
+            !memcmp(meta.images.files[i].data, w.images.files[i].data, w.images.files[i].len));
+    }
+    AGENT_TEST_ASSERT(ds4_session_copy_logits(w.session, after, vocab) == vocab);
+    AGENT_TEST_ASSERT(!memcmp(before, after, vocab * sizeof(float)));
+    free(before);
+    free(after);
+    struct stat st;
+    AGENT_TEST_ASSERT(!stat(path, &st) && !truncate(path, st.st_size - 1));
+    AGENT_TEST_ASSERT(!agent_kv_load_path(&w, path, sha, NULL, 0, &restored, &meta, err, sizeof(err)));
+    agent_kv_session_meta_free(&meta);
+    agent_images_free(&w.images);
+    ds4_tokens_free(&restored);
+    ds4_tokens_free(&w.transcript);
+    ds4_session_free(w.session);
+    ds4_engine_close(w.engine);
+    free(w.out);
+    free(w.session_title);
+    pthread_mutex_destroy(&w.mu);
+    unlink(path);
+    free(path);
+    rmdir(dir);
+    return agent_test_failures ? 1 : 0;
+}
+
 static int test_full_context_save(const char *model) {
     ds4_engine_options opt = {.model_path = model, .backend = default_backend(),
         .context_size = 512, .power_percent = 100};
@@ -1093,7 +1329,7 @@ static int test_full_context_save(const char *model) {
     agent_worker w = {.cfg = &cfg, .initialized = true, .user_activity = true,
         .wake_fd = {-1, -1}, .status = {.state = AGENT_WORKER_IDLE}};
     pthread_mutex_init(&w.mu, NULL);
-    char dir[] = "./ds4-agent-full-save-XXXXXX";
+    char dir[] = "/tmp/ds4-agent-full-save-XXXXXX";
     AGENT_TEST_ASSERT(mkdtemp(dir) != NULL);
     w.cache_dir = dir;
     w.session_title = xstrdup("Full transcript recovery");
@@ -1160,21 +1396,85 @@ static int test_full_context_save(const char *model) {
     return agent_test_failures ? 1 : 0;
 }
 
+static void test_thinking_period(void) {
+    int t[3*2048+32];
+    const int periods[] = {1, 13, 608, 2048};
+    for (size_t j = 0; j < sizeof(periods)/sizeof(periods[0]); j++) {
+        int p = periods[j];
+        int n = 3*p > 384 ? 3*p : 384;
+        for (int i = 0; i < n+31; i++) t[i] = i%p;
+        AGENT_TEST_ASSERT(!agent_thinking_period(t, n-1));
+        AGENT_TEST_ASSERT(agent_thinking_period(t, n) == p);
+        AGENT_TEST_ASSERT(agent_thinking_period(t+13, n+18) == p);
+        t[n-2] = -1;
+        AGENT_TEST_ASSERT(!agent_thinking_period(t, n));
+    }
+}
+
+static void test_thinking_loop_scope(void) {
+    int repeated[512] = {0}, generated = 0;
+    agent_config cfg = {0};
+    agent_worker w = {.cfg = &cfg, .mu = PTHREAD_MUTEX_INITIALIZER,
+                      .transcript = {.v = repeated, .len = 512}};
+    agent_token_renderer renderer = {0};
+    agent_stream_renderer s = {.renderer = &renderer, .in_think = true};
+    char err[128];
+    /* No engine is needed. Each case must return before tokenization. */
+    AGENT_TEST_ASSERT(!worker_break_thinking_loop(&w, &s, 0, 100, &generated, 0, err, sizeof(err)));
+    cfg.loop_escaping = true;
+    AGENT_TEST_ASSERT(!worker_break_thinking_loop(&w, &s, 256, 100, &generated, 0, err, sizeof(err)));
+    AGENT_TEST_ASSERT(generated == 0 && w.transcript.len == 512);
+    pthread_mutex_destroy(&w.mu);
+
+    AGENT_TEST_ASSERT(agent_stream_can_escape_loop(&s));
+    s.in_think = false;
+    AGENT_TEST_ASSERT(!agent_stream_can_escape_loop(&s));
+    s.in_think = true;
+    s.dsml_active = true;
+    AGENT_TEST_ASSERT(!agent_stream_can_escape_loop(&s));
+    s.dsml_active = false;
+    s.pending_len = 1;
+    AGENT_TEST_ASSERT(!agent_stream_can_escape_loop(&s));
+    s.pending_len = 0;
+    s.dsml_start_len = 1;
+    AGENT_TEST_ASSERT(!agent_stream_can_escape_loop(&s));
+    s.dsml_start_len = 0;
+    renderer.utf8_pending_len = 1;
+    AGENT_TEST_ASSERT(!agent_stream_can_escape_loop(&s));
+}
+
 int main(int argc, char **argv) {
+    if ((argc == 3 || argc == 4) && !strcmp(argv[1], "--image-session"))
+        return test_image_session(argv[2], argc == 4 ? argv[3] : NULL);
     if (argc == 3 && !strcmp(argv[1], "--full-context-save")) return test_full_context_save(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "--think-fixture")) return test_v41_thinking(argv[2]);
-    if (argc == 2 && !strcmp(argv[1], "--terminal-driver")) return test_terminal_driver(1);
-    if (argc == 2 && !strcmp(argv[1], "--terminal-pair")) return test_terminal_driver(2);
+    if (argc == 2 && !strcmp(argv[1], "--terminal-driver")) return test_terminal_driver();
     if (argc == 3 && !strcmp(argv[1], "--terminal-fixtures")) test_output_dir = argv[2];
+    test_thinking_period();
+    test_thinking_loop_scope();
     char *options[] = {"ds4-agent", "--model", "qwen.gguf",
                     "--vision", "mmproj.gguf", "--non-interactive", "-p", "test"};
     agent_config cfg = parse_options((int)(sizeof(options) / sizeof(options[0])), options);
     AGENT_TEST_ASSERT(cfg.engine.vision_path && !strcmp(cfg.engine.vision_path, "mmproj.gguf"));
     AGENT_TEST_ASSERT(cfg.engine.model_path && !strcmp(cfg.engine.model_path, "qwen.gguf"));
+    AGENT_TEST_ASSERT(cfg.gen.n_predict == 1000000);
+    AGENT_TEST_ASSERT(cfg.loop_escaping);
+    char *no_loop[] = {"ds4-agent", "--no-loop-escaping"};
+    AGENT_TEST_ASSERT(!parse_options(2, no_loop).loop_escaping);
+    AGENT_TEST_ASSERT(agent_slash_command_known("/loop-escaping"));
+    AGENT_TEST_ASSERT(agent_slash_command_known("/loop-escaping off"));
+    AGENT_TEST_ASSERT(agent_slash_command_known("/loop-escaping on"));
+    AGENT_TEST_ASSERT(!agent_slash_command_known("/loop-escapingx"));
+    char *limited[] = {"ds4-agent", "--ctx", "4096", "-n", "17"};
+    AGENT_TEST_ASSERT(parse_options(5, limited).gen.n_predict == 17);
+    char *long_reply[] = {"ds4-agent", "--ctx", "4096", "--tokens", "123456"};
+    AGENT_TEST_ASSERT(parse_options(5, long_reply).gen.n_predict == 123456);
     ds4_agent_unit_tests_run();
     test_v41_tool_syntax();
     test_qwen_tool_syntax();
+    test_compaction_thinking();
     test_compaction_boundaries();
+    test_tool_headroom();
     test_observation_error_is_not_context_exhaustion();
     test_atomic_file_tools();
     test_streaming_file_tools();
@@ -1183,7 +1483,11 @@ int main(int argc, char **argv) {
     test_background_jobs();
     test_fragmented_terminal_input();
     test_shell_terminal_controls();
+    test_compaction_output();
     test_markdown_literals();
+    test_thinking_style();
+    test_thinking_markdown();
+    test_mistral_preview();
     test_hint_rendering();
     test_unicode_output_and_footer();
     test_footer_only_updates();

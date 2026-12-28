@@ -1,5 +1,0 @@
-Hy4-flash Apple Silicon tester preview
-
-This distribution modifies Tencent Hy4-flash as packaged by AngelSlim in Hy4-flash-GGUF. Hy4-flash-parity-q4all-00001-of-00002.gguf is a modified first shard. Its 443 converted dense projections use a grouped four-bit layout. The tensor lists and vocabulary mask are specific to this runner. The AngelSlim IQ2_AH second shard is unchanged. Tencent Hy License version 1.0 covers the model.
-
-The Apple Silicon port modifies the ds4 sources for this conversion. It includes speculative decoding, Metal kernels, SSD expert streaming, a native coding agent and a local HTTP server. The source repository includes the original copyright and license notices. AI tools assisted development and testing.

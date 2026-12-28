@@ -1,0 +1,6 @@
+/ds4
+/ds4-agent
+/ds4-server
+/hands
+*.d
+/prompt_state/

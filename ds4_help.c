@@ -146,15 +146,9 @@ static const char *tool_summary(ds4_help_tool tool) {
 static void print_model_runtime(FILE *fp, const help_colors *c,
                                 ds4_help_tool tool, bool full) {
     title(fp, c, "Model And Runtime");
-#if defined(__APPLE__) && !defined(DS4_NO_GPU)
-    if (tool == DS4_HELP_AGENT || tool == DS4_HELP_SERVER) {
-        opt(fp, c, "--deepseek", "DeepSeek V4.1 Flash 1017. Use this flag first. Set up with make deepseek-setup.");
-        opt(fp, c, "--hy4", "Tencent Hy4-flash. Use this flag first. Set up with make hy4-setup.");
-    }
-#endif
     opt(fp, c, "-m, --model FILE", "GGUF model path. Default: ds4flash.gguf");
     if (tool == DS4_HELP_DS4 || tool == DS4_HELP_AGENT || tool == DS4_HELP_SERVER) {
-        opt(fp, c, "--vision FILE", "Supply a vision encoder GGUF or override the one built into Qwen4-35B.");
+        opt(fp, c, "--vision FILE", "Supply a vision encoder GGUF or override the one built into Qwen4-35B or Mistral 5.");
     }
 #ifdef DS4_ROCM_BUILD
     opt(fp, c, "--metal | --rocm | --cpu", "Select the backend explicitly.");
@@ -213,7 +207,9 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
 
 static void print_sampling(FILE *fp, const help_colors *c, bool full, ds4_help_tool tool) {
     title(fp, c, "Prompt And Sampling");
-    opt(fp, c, "-n, --tokens N", "Maximum generated tokens.");
+    opt(fp, c, "-n, --tokens N", tool == DS4_HELP_AGENT ?
+        "Limit each reply to N tokens, including thinking. Defaults to 1,000,000. Compaction preserves the count." :
+        "Maximum generated tokens.");
     opt(fp, c, "--temp F", "Sampling temperature. 0 is greedy/deterministic.");
     opt(fp, c, "--top-k N", "Keep the N most likely tokens (0 disables).");
     opt(fp, c, "--presence-penalty F", "Subtract F from the score of each token already generated in this reply (-2 to 2).");
@@ -223,6 +219,7 @@ static void print_sampling(FILE *fp, const help_colors *c, bool full, ds4_help_t
     para(fp, c, "Qwen4-35B uses top-k 20 and min-p 0. Thinking uses temperature 1 and top-p 0.95. Direct replies use temperature 0.7, top-p 0.8, and presence penalty 1.5.");
     para(fp, c, "GLM CLI and agent runs default to temperature 1.0, top-p 0.95, and min-p 0 unless those options are set explicitly.");
     opt(fp, c, "--think", "Use normal thinking mode (V4.1: effort 75).");
+    opt(fp, c, "--think-low", "Use low reasoning effort on Mistral 5 or Qwen.");
     opt(fp, c, "--think-max", "Use maximum thinking (V4.1: 100; V4: requires ctx >= 393216).");
     if (tool == DS4_HELP_DS4 || tool == DS4_HELP_AGENT)
         opt(fp, c, "--think-level N", "V4.1 thinking effort, 1..100; 0 disables thinking.");
@@ -280,6 +277,8 @@ static void print_cli_specific(FILE *fp, const help_colors *c, bool full) {
     opt(fp, c, "ds4 -p TEXT", "Run one prompt and exit.");
     opt(fp, c, "ds4 --prompt-file FILE", "Run a long prompt from a file and exit.");
     opt(fp, c, "--prefix-file FILE", "Preload complete alternating USER:/ASSISTANT: turns before the live conversation.");
+    opt(fp, c, "--inject TEXT", "Start each reply with TEXT. With thinking enabled it starts the reasoning.");
+    opt(fp, c, "--dir-steering-fade N", "Fade FFN steering linearly to zero over the first N generated tokens of each reply.");
     fputc('\n', fp);
     if (full) {
         print_cli_diagnostics(fp, c);
@@ -329,6 +328,7 @@ static void print_agent_specific(FILE *fp, const help_colors *c) {
     opt(fp, c, "--non-interactive", "Run without TUI. With an initial prompt: one turn; otherwise: repeated stdin prompts.");
     opt(fp, c, "--raw-prompt", "Non-interactive initial prompt only: omit agent chat/tool text.");
     opt(fp, c, "--edit-upto", "Enable anchored [upto] edits and automatic marker insertion.");
+    opt(fp, c, "--no-loop-escaping", "Disable automatic escape from repeated passages while thinking. Enabled by default for all models.");
     opt(fp, c, "-sys, --system TEXT", "Extra system prompt. Empty disables extra text.");
     opt(fp, c, "--trace FILE", "Write prompt, token, and DSML debug trace.");
     opt(fp, c, "--chdir DIR", "Change working directory before loading runtime assets.");
@@ -345,6 +345,7 @@ static void print_agent_sessions(FILE *fp, const help_colors *c) {
     opt(fp, c, "/strip ID", "Remove KV payload; the text history can be rebuilt later.");
     opt(fp, c, "/history [N]", "Show N recent user turns from the current session.");
     opt(fp, c, "/hints on|off", "Enable or disable brief programming hints. New and resumed sessions start off.");
+    opt(fp, c, "/loop-escaping [on|off]", "Show or change loop escaping, even during generation.");
     opt(fp, c, "/think [N]", "V4.1: set effort 0..100 (default 75) after this turn; rebuilds the prefix.");
     opt(fp, c, "/power N", "Set GPU duty cycle percentage, 1..100.");
     opt(fp, c, "/new", "Start a fresh session from the system prompt.");
@@ -519,17 +520,9 @@ static void print_examples(FILE *fp, const help_colors *c, ds4_help_tool tool, c
     } else if (topic_is(topic, "steering")) {
         opt(fp, c, "steer FFN", "./ds4 -p \"Write tersely\" --dir-steering-file dir.bin --dir-steering-ffn 0.8");
     } else if (tool == DS4_HELP_SERVER || topic_is(topic, "api") || topic_is(topic, "kv-cache")) {
-#if defined(__APPLE__) && !defined(DS4_NO_GPU)
-        opt(fp, c, "DeepSeek V4.1 Flash", "./ds4-server --deepseek");
-        opt(fp, c, "Hy4-flash", "./ds4-server --hy4");
-#endif
         opt(fp, c, "local API", "./ds4-server --ctx 100000 --kv-disk-dir ~/.ds4/server-kv --kv-disk-space-mb 8192");
         opt(fp, c, "curl", "curl http://127.0.0.1:8000/v1/models");
     } else if (tool == DS4_HELP_AGENT || topic_is(topic, "sessions") || topic_is(topic, "tools")) {
-#if defined(__APPLE__) && !defined(DS4_NO_GPU)
-        opt(fp, c, "DeepSeek V4.1 Flash", "./ds4-agent --deepseek");
-        opt(fp, c, "Hy4-flash", "./ds4-agent --hy4");
-#endif
         opt(fp, c, "interactive", "./ds4-agent");
         opt(fp, c, "one shot", "./ds4-agent --non-interactive -p \"Create /tmp/hello.c\"");
     } else if (tool == DS4_HELP_BENCH || topic_is(topic, "benchmark")) {

@@ -24,7 +24,9 @@ __device__ static float dsv41_bf16(float x) {
     return __uint_as_float(bits & 0xffff0000u);
 }
 
-#ifndef __HIP_PLATFORM_AMD__
+#ifdef __HIP_PLATFORM_AMD__
+#include "rocm/ds4_rocm_v41.cuh"
+#else
 extern "C" int ds4_gpu_dsv41_norm(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         const void *map, uint64_t size, uint64_t offset,
         uint32_t width, uint32_t rows, float eps) {
@@ -670,6 +672,13 @@ extern "C" int ds4_gpu_dsv41_indexer_scores_batch(ds4_gpu_tensor *scores,
         !dsv41_has_floats(q, (uint64_t)rows * 32u * 128u) ||
         !dsv41_has_floats(weights, (uint64_t)rows * 32u) ||
         !dsv41_has_floats(keys, (uint64_t)source_rows * 128u)) return 0;
+#ifdef __HIP_PLATFORM_AMD__
+    if (!g_quality_mode && g_cublas_ready && ds4_rocm_is_gfx1151() &&
+        rows >= 31u && rows <= 32u && source_rows >= 16384u && source_rows <= 65536u &&
+        (start + 1u) / ratio >= source_rows - source_rows / 8u)
+        return v41_indexer_head_gemm((float *)scores->ptr, (const float *)q->ptr,
+            (const float *)weights->ptr, (const float *)keys->ptr, source_rows, rows, start, ratio);
+#endif
     /* FP4 with power-of-two scales can exceed FP16's exponent range.
      * Do not pass these already-quantized values through the GLM FP16 tile. */
     if (rows == 1 && (start + 1u) / ratio == source_rows && dsv41_group_index_keys(source_rows))
@@ -703,9 +712,11 @@ extern "C" int ds4_gpu_dsv41_indexer_scores_packed(ds4_gpu_tensor *, const ds4_g
                                                    const ds4_gpu_tensor *, const ds4_gpu_tensor *,
                                                    const ds4_gpu_tensor *, uint32_t, uint32_t,
                                                    uint32_t, uint32_t, uint32_t, uint32_t) { return 0; }
+#ifndef __HIP_PLATFORM_AMD__
 extern "C" int ds4_gpu_dsv41_project_pair_q8(ds4_gpu_tensor *, ds4_gpu_tensor *, const void *, uint64_t,
                                              uint64_t, uint64_t, uint32_t, uint32_t, uint32_t,
                                              const ds4_gpu_tensor *) { return 0; }
+#endif
 extern "C" int ds4_gpu_dsv41_shared_swiglu(ds4_gpu_tensor *, ds4_gpu_tensor *, ds4_gpu_tensor *, const void *,
                                            uint64_t, uint64_t, uint64_t, uint32_t, uint32_t,
                                            const ds4_gpu_tensor *, float, uint32_t) { return 0; }
@@ -770,6 +781,9 @@ extern "C" int ds4_gpu_dsv41_indexer_topk_batch(ds4_gpu_tensor *selected, const 
 #ifdef __HIP_PLATFORM_AMD__
     if (rows > 1u) {
         if (rows > 65535u) return 0;
+        if (rows <= 32u && width <= 65536u && (start + 1u) / ratio > 8192u &&
+            ds4_rocm_is_gfx1151())
+            return indexer_topk_tree<true>(selected, scores, width, rows, 512u, start, ratio);
         /* The generic sorter already batches rows. Pack their causal prefixes
          * without changing the caller's scores or using its sort scratch. */
         const uint32_t packed_width = (start + rows) / ratio;
@@ -850,7 +864,26 @@ extern "C" int ds4_gpu_dsv41_projection_rows(ds4_gpu_tensor *out, const void *mo
     if (!width || !outputs || !rows || rows > 8192u || !model_map ||
         !dsv41_has_floats(in, (uint64_t)width * rows) ||
         !dsv41_has_floats(out, (uint64_t)outputs * rows)) return 0;
-#ifndef __HIP_PLATFORM_AMD__
+#ifdef __HIP_PLATFORM_AMD__
+    const bool index = width == 5120u && (outputs == 32u || outputs == 512u) && rows >= 32u;
+    const bool engram = width == 6144u && outputs == 25600u && rows >= 2u && rows <= 6u;
+    if ((index || engram) && ds4_rocm_is_gfx1151()) {
+        const uint64_t bytes = (uint64_t)width * outputs * sizeof(__half);
+        if (!cuda_model_range_fits(model_size, weight_offset, bytes)) return 0;
+        const __half *w = (const __half *)cuda_model_range_ptr(
+            model_map, weight_offset, bytes, "V4.1 batched F16 projection");
+        if (!w) return 0;
+        if (engram)
+            v41_engram_projection((float *)out->ptr, w, (const float *)in->ptr, rows);
+        else if (outputs == 32u)
+            v41_launch_f16_sharedx_token_reuse<4, 512>(
+                (float *)out->ptr, w, (const float *)in->ptr, width, outputs, rows);
+        else
+            v41_launch_f16_sharedx_token_reuse<4, 128>(
+                (float *)out->ptr, w, (const float *)in->ptr, width, outputs, rows);
+        return cuda_ok(cudaGetLastError(), "V4.1 batched F16 projection");
+    }
+#else
     if (rows > 1u && outputs <= 128u && g_cublas_ready && !g_quality_mode &&
         !getenv("DS4_CUDA_SERIAL_F16_MATMUL") && !getenv("DS4_CUDA_NO_F16_CUBLAS_ONE") &&
         !getenv("DS4_CUDA_SERIAL_ROUTER") && !getenv("DS4_CUDA_F16_SMALL_OUT")) {

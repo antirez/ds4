@@ -1,7 +1,40 @@
+constant float dsv4_e4m3fn_exp_scale[16] = {
+    0.0f, 0.015625f, 0.03125f, 0.0625f,
+    0.125f, 0.25f, 0.5f, 1.0f,
+    2.0f, 4.0f, 8.0f, 16.0f,
+    32.0f, 64.0f, 128.0f, 256.0f,
+};
+
+constant float dsv4_e2m1fn_values[8] = {
+    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+};
+
+struct ds4_metal_args_dsv4_fp8_kv_quantize {
+    int64_t ne00;
+    int64_t ne01;
+    int64_t ne02;
+    int64_t ne03;
+    ulong nb00;
+    ulong nb01;
+    ulong nb02;
+    ulong nb03;
+    ulong nb0;
+    ulong nb1;
+    ulong nb2;
+    ulong nb3;
+    int n_rot;
+};
+
 struct ds4_metal_args_dsv4_kv_fp8_store {
     int32_t head_dim;
     int32_t n_rot;
     int32_t raw_row;
+};
+
+struct ds4_metal_args_dsv4_indexer_qat {
+    uint32_t n_rows;
+    uint32_t head_dim;
+    uint64_t row_stride;
 };
 
 struct ds4_metal_args_dsv4_ratio4_shift {
@@ -22,88 +55,296 @@ struct ds4_metal_args_dsv4_compressor_store_one {
     uint32_t ape_type;
 };
 
-// Normal magnitudes share the IEEE exponent. Drop 23-M bits with
-// nearest-even carry. Below the first normal the grid is uniform.
-template<uint M>
-static inline float ds4_small_float(float x, float peak, float step) {
-    const float a = min(abs(x), peak);
-    const uint drop = 23u - M, bits = as_type<uint>(a);
-    const uint rounded = bits + ((1u << (drop-1)) - 1u) + ((bits >> drop) & 1u);
-    const float v = a < step * float(1u << M)
-        ? rint(a / step) * step : as_type<float>(rounded & (~0u << drop));
-    return x < 0.f ? -v : v;
+static inline float dsv4_e4m3fn_value(int i) {
+    const int exp  = (i >> 3) & 0x0f;
+    const int mant = i & 0x07;
+    return exp == 0
+        ? float(mant) * 0.001953125f
+        : (1.0f + float(mant) * 0.125f) * dsv4_e4m3fn_exp_scale[exp];
 }
 
-static inline float dsv4_e4m3fn_dequant(float x) { return ds4_small_float<3>(x,448.f,1.f/512.f); }
-static inline float dsv4_e2m1fn_dequant(float x) { return ds4_small_float<1>(x,6.f,0.5f); }
+static inline float dsv4_e4m3fn_dequant(float x) {
+    const float sign = x < 0.0f ? -1.0f : 1.0f;
+    const float ax = min(abs(x), 448.0f);
 
-static inline float2 ds4_fp8_pair(float a, float b) {
-    const float amax = max(simd_max(max(abs(a),abs(b))), 1.e-4f);
-    const float scale = exp2(ceil(log2(amax / 448.f)));
-    return float2(dsv4_e4m3fn_dequant(a/scale),dsv4_e4m3fn_dequant(b/scale))*scale;
+    int lo = 0;
+    int hi = 126;
+    while (lo < hi) {
+        const int mid = (lo + hi + 1) >> 1;
+        if (dsv4_e4m3fn_value(mid) <= ax) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+
+    int best = lo;
+    if (best < 126) {
+        const float best_diff = abs(ax - dsv4_e4m3fn_value(best));
+        const float next_diff = abs(ax - dsv4_e4m3fn_value(best + 1));
+        if (next_diff < best_diff || (next_diff == best_diff && ((best + 1) & 1) == 0 && (best & 1) != 0)) {
+            best = best + 1;
+        }
+    }
+
+    return sign * dsv4_e4m3fn_value(best);
 }
 
-static inline float ds4_cache_raw(float value) {
-#ifdef DS4_METAL_KV_RAW_F32
-    return value;
-#else
-    return float(half(value));
-#endif
+static inline float dsv4_e2m1fn_dequant(float x) {
+    const float sign = x < 0.0f ? -1.0f : 1.0f;
+    const float ax = min(abs(x), 6.0f);
+    int best = 0;
+    float best_diff = abs(ax - dsv4_e2m1fn_values[0]);
+    for (int i = 1; i < 8; i++) {
+        const float diff = abs(ax - dsv4_e2m1fn_values[i]);
+        if (diff < best_diff || (diff == best_diff && ((i & 1) == 0) && ((best & 1) != 0))) {
+            best = i;
+            best_diff = diff;
+        }
+    }
+    return sign * dsv4_e2m1fn_values[best];
 }
 
-// One SIMD group per independent 64-value block. A partial block ends
-// before the rotary suffix. Only the cache path needs to read that suffix.
-kernel void kernel_dsv4_kv_fp8_store_f32(
-        constant ds4_metal_args_dsv4_kv_fp8_store &args,
-        device float *kv, device float *raw_cache,
-        uint2 block [[threadgroup_position_in_grid]],
-        uint lane [[thread_index_in_simdgroup]]) {
-    const uint head = args.head_dim, end = head - args.n_rot;
-    const uint i = block.y * 64u + lane;
-    kv += (ulong)block.x * head;
-    float a = i < end ? kv[i] : 0.f;
-    float b = i+32u < end ? kv[i+32u] : 0.f;
-    const float2 pair = ds4_fp8_pair(a,b);
-    FOR_UNROLL (uint j = 0; j < 2; ++j) {
-        const uint col = i + 32u*j;
-        if (col >= head) continue;
-        float q;
-        if (col < end) {
-            q = pair[j];
-            kv[col] = q;
-        } else if (args.raw_row >= 0) {
-            q = kv[col];
-        } else continue;
-        if (args.raw_row >= 0)
-            raw_cache[(ulong)args.raw_row * head + col] = ds4_cache_raw(q);
+// Quantizes the non-RoPE part of a KV row through E4M3FN and writes the
+// dequantized value back as float. DS4 uses this to match the FP8 KV-cache
+// semantics while keeping the Metal graph's cache buffers float-addressable.
+kernel void kernel_dsv4_fp8_kv_quantize_f32(
+        constant ds4_metal_args_dsv4_fp8_kv_quantize & args,
+        device  const char * src0,
+        device        char * dst,
+        threadgroup  float * scratch [[threadgroup(0)]],
+        uint row [[threadgroup_position_in_grid]],
+        uint tid [[thread_position_in_threadgroup]]) {
+    const int64_t n_rows = args.ne01 * args.ne02 * args.ne03;
+    if ((int64_t) row >= n_rows) {
+        return;
+    }
+
+    const int64_t i1 = row % args.ne01;
+    const int64_t i2 = (row / args.ne01) % args.ne02;
+    const int64_t i3 = row / (args.ne01 * args.ne02);
+
+    device const char * src_base = src0 + i1*args.nb01 + i2*args.nb02 + i3*args.nb03;
+    device       char * dst_base = dst  + i1*args.nb1  + i2*args.nb2  + i3*args.nb3;
+
+    const int64_t n_nope = args.ne00 - args.n_rot;
+
+    for (int64_t off = 0; off < n_nope; off += 64) {
+        float v = 0.0f;
+        if (tid < 64) {
+            v = *((device const float *) (src_base + (off + tid)*args.nb00));
+            scratch[tid] = abs(v);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint stride = 32; stride > 0; stride >>= 1) {
+            if (tid < stride) {
+                scratch[tid] = max(scratch[tid], scratch[tid + stride]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        const float amax = max(scratch[0], 1.0e-4f);
+        const float scale = exp2(ceil(log2(amax / 448.0f)));
+        if (tid < 64) {
+            const float q = dsv4_e4m3fn_dequant(clamp(v / scale, -448.0f, 448.0f)) * scale;
+            *((device float *) (dst_base + (off + tid)*args.nb0)) = q;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (int64_t i = n_nope + tid; i < args.ne00; i += 64) {
+        *((device float *) (dst_base + i*args.nb0)) = *((device const float *) (src_base + i*args.nb00));
     }
 }
 
-// One lane holds the same coordinate of four 32-wide quantization
-// blocks. The last two Hadamard butterflies are register operations.
-static inline float4 ds4_qat128(float4 v, uint lane) {
-    FOR_UNROLL (ushort j = 0; j < 5; ++j) {
-        const ushort mask = 1u << j;
-        const float4 p = simd_shuffle_xor(v, mask);
-        v = (lane & mask) ? p - v : v + p;
-    }
-    const float4 h = float4(v.x+v.y, v.x-v.y, v.z+v.w, v.z-v.w);
-    v = float4(h.xy+h.zw,h.xy-h.zw) * 0.08838834764831845f;
-    FOR_UNROLL (uint i = 0; i < 4; ++i) {
-        const float amax = max(simd_max(abs(v[i])), 7.052966104933725e-38f);
-        const float scale = exp2(ceil(log2(amax / 6.f)));
-        // Preserve the reference sign of zero even on flushed empty blocks.
-        v[i] = dsv4_e2m1fn_dequant(clamp(v[i] / scale, -6.f, 6.f)) * scale;
-    }
-    return v;
-}
-
+// The official DS4 indexer applies a 128-wide Hadamard rotation and then an
+// inplace FP4 activation-simulation pass to both indexer Q and indexer KV.
 kernel void kernel_dsv4_indexer_hadamard_fp4_f32(
-        device float *x, uint row [[threadgroup_position_in_grid]],
-        uint lane [[thread_index_in_simdgroup]]) {
-    x += (ulong)row * 128u + lane;
-    float4 v = ds4_qat128(float4(x[0],x[32],x[64],x[96]),lane);
-    x[0]=v.x; x[32]=v.y; x[64]=v.z; x[96]=v.w;
+        constant ds4_metal_args_dsv4_indexer_qat & args,
+        device   char  * x,
+        threadgroup float * scratch [[threadgroup(0)]],
+        uint row [[threadgroup_position_in_grid]],
+        uint tid [[thread_position_in_threadgroup]]) {
+    if (row >= args.n_rows || args.head_dim != 128u || tid >= 128u) {
+        return;
+    }
+
+    threadgroup float *vals = scratch;
+    threadgroup float *absbuf = scratch + 128;
+    device float *xr = (device float *)(x + (uint64_t)row * args.row_stride);
+
+    vals[tid] = xr[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint stride = 1u; stride < 128u; stride <<= 1u) {
+        if ((tid & stride) == 0u) {
+            const uint base = (tid & ~(2u * stride - 1u)) + (tid & (stride - 1u));
+            const float a = vals[base];
+            const float b = vals[base + stride];
+            vals[base] = a + b;
+            vals[base + stride] = a - b;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    float v = vals[tid] * 0.08838834764831845f;
+    const uint block = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint block_base = block * 32u;
+    absbuf[tid] = abs(v);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+        if (lane < stride) {
+            absbuf[block_base + lane] = max(absbuf[block_base + lane],
+                                            absbuf[block_base + lane + stride]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const float amax = max(absbuf[block_base], 7.052966104933725e-38f);
+    const float scale = exp2(ceil(log2(amax / 6.0f)));
+    xr[tid] = dsv4_e2m1fn_dequant(clamp(v / scale, -6.0f, 6.0f)) * scale;
+}
+
+// Decode-side KV finalizer after RoPE. The normal RoPE kernel intentionally
+// remains separate because tiny trigonometric codegen changes can flip later
+// sampled tokens. This kernel only fuses the FP8 round-trip for the non-RoPE
+// prefix with the F16-rounded raw-cache row used by FlashAttention.
+kernel void kernel_dsv4_kv_fp8_store_f32(
+        constant ds4_metal_args_dsv4_kv_fp8_store & args,
+        device        float * kv,
+        device        float * raw_cache,
+        threadgroup   float * scratch [[threadgroup(0)]],
+        uint tid [[thread_position_in_threadgroup]]) {
+    const int head_dim = args.head_dim;
+    const int n_rot = args.n_rot;
+    const int n_nope = head_dim - n_rot;
+    if (head_dim <= 0 || n_rot < 0 || n_nope < 0 || tid >= 64) {
+        return;
+    }
+
+    device float * raw = raw_cache + (int64_t)args.raw_row * head_dim;
+
+    for (int off = 0; off < n_nope; off += 64) {
+        float v = 0.0f;
+        if (off + (int)tid < n_nope) {
+            v = kv[off + tid];
+            scratch[tid] = abs(v);
+        } else {
+            scratch[tid] = 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint stride = 32; stride > 0; stride >>= 1) {
+            if (tid < stride) {
+                scratch[tid] = max(scratch[tid], scratch[tid + stride]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        const float amax = max(scratch[0], 1.0e-4f);
+        const float fp8_scale = exp2(ceil(log2(amax / 448.0f)));
+        if (off + (int)tid < n_nope) {
+            const float q = dsv4_e4m3fn_dequant(clamp(v / fp8_scale, -448.0f, 448.0f)) * fp8_scale;
+            kv[off + tid] = q;
+            // Diagnostic only: skip the FP16 round-trip that normally matches the
+            // half-typed FlashAttention KV buffer's precision. With this enabled the
+            // indexer will see higher-precision raw values than FlashAttention does,
+            // which is informative but not a production-ready setting.
+#ifdef DS4_METAL_KV_RAW_F32
+            raw[off + tid] = q;
+#else
+            raw[off + tid] = (float)((half)q);
+#endif
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (int i = n_nope + tid; i < head_dim; i += 64) {
+#ifdef DS4_METAL_KV_RAW_F32
+        raw[i] = kv[i];
+#else
+        raw[i] = (float)((half)kv[i]);
+#endif
+    }
+}
+
+// Builds the two ratio-4 softmax-pool packs together. Each output plane holds
+// four previous-half rows followed by four current-half rows. Normal prefill
+// seeds plane zero with 0/-inf; replay seeds it from the previous compressor
+// state. Later planes take their previous half from the prior input group.
+kernel void kernel_dsv4_compressor_pack_ratio4(
+        constant ds4_metal_args_dsv4_compressor_pack_ratio4 & args,
+        device const uint * kv,
+        device const uint * score,
+        device const uint * state_kv,
+        device const uint * state_score,
+        device       uint * packed_kv,
+        device       uint * packed_score,
+        uint2 group [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]]) {
+    if (group.x >= args.n_comp || group.y >= 8u ||
+        args.head_dim == 0u || args.n_threads == 0u) {
+        return;
+    }
+
+    const uint plane = group.x;
+    const uint row = group.y;
+    const uint64_t input_row_stride = 2ull * args.head_dim;
+    const uint64_t dst_row = ((uint64_t)plane * 8u + row) * args.head_dim;
+
+    for (uint col = tid; col < args.head_dim; col += args.n_threads) {
+        const uint64_t dst = dst_row + col;
+        if (row >= 4u) {
+            const uint token = plane * 4u + (row - 4u);
+            const uint64_t src = (uint64_t)token * input_row_stride +
+                                 args.head_dim + col;
+            packed_kv[dst] = kv[src];
+            packed_score[dst] = score[src];
+        } else if (plane != 0u) {
+            const uint token = (plane - 1u) * 4u + row;
+            const uint64_t src = (uint64_t)token * input_row_stride + col;
+            packed_kv[dst] = kv[src];
+            packed_score[dst] = score[src];
+        } else if (args.replay != 0u) {
+            const uint64_t src = (uint64_t)row * input_row_stride + col;
+            packed_kv[dst] = state_kv[src];
+            packed_score[dst] = state_score[src];
+        } else {
+            packed_kv[dst] = 0u;
+            packed_score[dst] = 0xff800000u;
+        }
+    }
+}
+
+// Decode already holds the complete ratio-4 recurrent window in state layout:
+// eight rows of two head_dim planes. Pack the previous plane from rows 0..3
+// and the current plane from rows 4..7 directly into the transposed [head_dim,
+// 8] layout consumed by the exact GGML softmax/multiply/sum sequence. KV and
+// score move together; no arithmetic or reduction order changes.
+kernel void kernel_dsv4_compressor_pack_ratio4_decode_ggml(
+        constant ds4_metal_args_dsv4_compressor_pack_ratio4 & args,
+        device const uint * state_kv,
+        device const uint * state_score,
+        device       uint * packed_kv,
+        device       uint * packed_score,
+        uint row [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]]) {
+    if (row >= 8u || args.head_dim == 0u || args.n_threads == 0u) {
+        return;
+    }
+
+    const uint64_t state_row_stride = 2ull * args.head_dim;
+    const uint64_t src_plane = row >= 4u ? args.head_dim : 0u;
+    for (uint col = tid; col < args.head_dim; col += args.n_threads) {
+        const uint64_t src = (uint64_t)row * state_row_stride +
+                             src_plane + col;
+        const uint64_t dst = (uint64_t)col * 8u + row;
+        packed_kv[dst] = state_kv[src];
+        packed_score[dst] = state_score[src];
+    }
 }
 
 // Exact decode specialization for the first two operations in GGML's
@@ -316,18 +557,11 @@ kernel void kernel_dsv4_ratio4_shift_f32(
     state_score[gid] = state_score[n + gid];
 }
 
-// The host passes only the final min(rows,cap) writers, with the first
-// slot already reduced. No two threads in a column can write the same slot.
-kernel void kernel_ds4_raw_kv_ring(constant uint4 & a,
-        device const float * src, device float * dst,
-        uint2 p [[thread_position_in_grid]]) {
-    if (p.x >= a.x) return;
-    uint row = a.z + p.y;
-    if (row >= a.y) row -= a.y;
-    dst[(ulong)row*a.x + p.x] = (float)(half)src[(ulong)p.y*a.x + p.x];
-}
-
-// The projection fusions also use the one-row argument layout.
+// One-token compressor frontier update. Decode appends exactly one projected KV
+// row and one score row into a small recurrent state. The generic batch helper
+// expresses this as APE copy, score add, and two set_rows operations; this
+// kernel writes both state tensors directly while preserving the same
+// score + APE arithmetic.
 kernel void kernel_dsv4_compressor_store_one(
         constant ds4_metal_args_dsv4_compressor_store_one & args,
         device const float * kv,
@@ -335,14 +569,15 @@ kernel void kernel_dsv4_compressor_store_one(
         device const char  * ape,
         device       float * state_kv,
         device       float * state_score,
-        uint2 p [[thread_position_in_grid]]) {
-    if (p.x >= args.width) return;
-    uint pos_mod = args.pos + p.y;
-    if (pos_mod >= args.ratio) pos_mod -= args.ratio;
+        uint gid [[thread_position_in_grid]]) {
+    if (gid >= args.width || args.width == 0 || args.ratio == 0) {
+        return;
+    }
+
+    const uint pos_mod = args.pos % args.ratio;
     const uint dst_row = args.ratio == 4u ? args.ratio + pos_mod : pos_mod;
-    const ulong dst = (ulong)dst_row * args.width + p.x;
-    const ulong ape_i = (ulong)pos_mod * args.width + p.x;
-    const ulong src = (ulong)p.y * args.width + p.x;
+    const uint dst = dst_row * args.width + gid;
+    const uint ape_i = pos_mod * args.width + gid;
 
     float ape_v;
     if (args.ape_type == 1u) {
@@ -351,6 +586,6 @@ kernel void kernel_dsv4_compressor_store_one(
         ape_v = ((device const float *)ape)[ape_i];
     }
 
-    state_kv[dst] = kv[src];
-    state_score[dst] = score[src] + ape_v;
+    state_kv[dst] = kv[gid];
+    state_score[dst] = score[gid] + ape_v;
 }

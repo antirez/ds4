@@ -102,7 +102,7 @@ static DS4_MAYBE_UNUSED ds41_dspark *ds41_dspark_alloc(const ds4_dspark_weights 
     DS41_DRAFT_A(verify_pre, (DS41_VERIFY_ROWS + 1u) * DS4_N_HC)
     DS41_DRAFT_A(verify_logits, (DS41_VERIFY_ROWS + 1u) * DS4_N_VOCAB)
     DS41_DRAFT_A(verify_pool, (DS41_VERIFY_ROWS + 1u) * 8u * DS4_N_HEAD_DIM)
-    DS41_DRAFT_A(old_raw, (sizeof g->window / sizeof g->window[0]) * DS41_VERIFY_ROWS * DS4_N_HEAD_DIM)
+    DS41_DRAFT_A(old_raw, 40u * DS41_VERIFY_ROWS * DS4_N_HEAD_DIM)
     DS41_DRAFT_A(old_features, 3u * DS41_VERIFY_ROWS * DS4_N_EMBD)
 #undef DS41_DRAFT_A
     d->host_logits = malloc((uint64_t)DS41_DRAFT_ROWS * DS4_N_VOCAB * sizeof(float));
@@ -346,37 +346,9 @@ static DS4_MAYBE_UNUSED bool ds41_dspark_markov(ds41_dspark *d, const ds4_model 
     return ok;
 }
 
-/* The speculative range is shorter than a ring, so every layer has
- * one contiguous run, or two when it wraps. Saving and restoring use
- * exactly the same addresses, including the first rejected slot where
- * a correction can later be written. */
-static bool ds41_dspark_window(ds41_dspark *d, ds41_gpu_graph *g,
-                               uint32_t first, uint32_t end, bool restore) {
-    const unsigned layers = sizeof g->window / sizeof g->window[0];
-    while (first < end) {
-        uint32_t slot = (d->verify_start + first) % DS41_DRAFT_WINDOW;
-        uint32_t n = DS41_DRAFT_WINDOW - slot;
-        if (n > end - first) n = end - first;
-        for (unsigned j = 0; j < layers + 3; ++j) {
-            bool raw = j < layers;
-            unsigned k = raw ? j : j - layers;
-            uint64_t stride = (raw ? DS4_N_HEAD_DIM : DS4_N_EMBD) * sizeof(float);
-            ds4_gpu_tensor *ring = raw ? g->window[k] : d->target[k];
-            ds4_gpu_tensor *old = raw ? d->old_raw : d->old_features;
-            uint64_t at = slot * stride, saved = (k * DS41_VERIFY_ROWS + first) * stride;
-            if (!(restore ? ds4_gpu_tensor_copy(ring, at, old, saved, n * stride)
-                          : ds4_gpu_tensor_copy(old, saved, ring, at, n * stride))) return false;
-            if (!raw) {
-                uint32_t *active = &d->positions[k][slot], *prior = &d->old_positions[k][first];
-                if (restore) memcpy(active, prior, n * sizeof(*active));
-                else memcpy(prior, active, n * sizeof(*prior));
-            }
-        }
-        first += n;
-    }
-    return true;
-}
-
+/* Cache appends beyond the accepted frontier are invisible. Only the six
+ * overwritten raw-ring slots and pooling carries need rollback; no compressed
+ * cache proportional to the context is copied. */
 static DS4_MAYBE_UNUSED bool ds41_dspark_verify(ds41_dspark *d, ds41_gpu_graph *g,
         const ds4_model *m, const ds4_weights *w, const int *tokens, uint32_t count) {
     if (!d || !g->valid || count < 2 || count > DS41_VERIFY_ROWS ||
@@ -394,9 +366,17 @@ static DS4_MAYBE_UNUSED bool ds41_dspark_verify(ds41_dspark *d, ds41_gpu_graph *
     d->verify_start = g->pos;
     d->verify_count = 0;
     d->rewind_end = 0;
-    if (ok) ok = ds41_dspark_window(d, g, 0, count, false);
-    for (uint32_t j = 0; ok && j <= count; j++) {
-        uint32_t i = j < count ? j : DS41_VERIFY_ROWS;
+    for (uint32_t i = 0; ok && i <= DS41_VERIFY_ROWS; i++) {
+        if (i >= count && i != DS41_VERIFY_ROWS) continue;
+        const uint32_t slot = (g->pos + i) % DS41_DRAFT_WINDOW;
+        for (uint32_t il = 0; ok && i < count && il < 40; il++)
+            ok = ds4_gpu_tensor_copy(d->old_raw, (il * DS41_VERIFY_ROWS + i) * kv,
+                g->window[il], slot * kv, kv);
+        for (uint32_t stage = 0; ok && i < count && stage < 3; stage++) {
+            d->old_positions[stage][i] = d->positions[stage][slot];
+            ok = ds4_gpu_tensor_copy(d->old_features, (stage * DS41_VERIFY_ROWS + i) * feature,
+                d->target[stage], slot * feature, feature);
+        }
         ds41_gpu_graph *row = &d->verified[i];
         ds4_gpu_tensor *res = row->residual, *pre = row->pre, *logits = row->logits;
         ds4_gpu_tensor *half = row->tp_logits_half;
@@ -461,7 +441,17 @@ static DS4_MAYBE_UNUSED bool ds41_dspark_commit(ds41_dspark *d, ds41_gpu_graph *
     const uint32_t row = keep ? keep - 1u : DS41_VERIFY_ROWS;
     ds41_gpu_graph *last = &d->verified[row];
     bool ok = ds4_gpu_begin_commands();
-    if (ok) ok = ds41_dspark_window(d, g, keep, d->verify_count, true);
+    for (uint32_t i = keep; ok && i < d->verify_count; i++) {
+        const uint32_t slot = (d->verify_start + i) % DS41_DRAFT_WINDOW;
+        for (uint32_t il = 0; ok && il < 40; il++)
+            ok = ds4_gpu_tensor_copy(g->window[il], slot * kv,
+                d->old_raw, (il * DS41_VERIFY_ROWS + i) * kv, kv);
+        for (uint32_t stage = 0; ok && stage < 3; stage++) {
+            ok = ds4_gpu_tensor_copy(d->target[stage], slot * feature,
+                d->old_features, (stage * DS41_VERIFY_ROWS + i) * feature, feature);
+            d->positions[stage][slot] = d->old_positions[stage][i];
+        }
+    }
     for (uint32_t owner = 0; ok && owner < 4; owner++)
         ok = ds4_gpu_tensor_copy(g->previous_kv[owner], 0, last->verify_previous_kv[owner], 0, kv) &&
             ds4_gpu_tensor_copy(g->previous_score[owner], 0, last->verify_previous_score[owner], 0, kv);

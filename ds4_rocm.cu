@@ -162,7 +162,9 @@ extern "C" int ds4_gpu_dspark_gfx1151_fast_path(void) {
 #include "rocm/ds4_rocm_router.cuh"
 
 #include "rocm/ds4_rocm_moe.cuh"
+#include "rocm/ds4_rocm_v41_gate_up.cuh"
 
+#include "ds4_trellis.cuh"
 #include "rocm/ds4_rocm_moe_launch.cuh"
 
 #include "rocm/ds4_rocm_glm.cuh"
@@ -177,6 +179,7 @@ extern "C" int ds4_gpu_dspark_gfx1151_fast_path(void) {
 #include "ds4_deepseek41_cuda.cuh"
 
 #include "rocm/ds4_rocm_qwen4.cuh"
+#include "ds4_mistral5_cuda.cuh"
 
 /* Tensor-parallel gates are Metal-only; stubs keep shared graph code
  * linkable (TP option validation rejects non-Metal backends). */

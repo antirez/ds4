@@ -1,86 +1,78 @@
-# ds4-m1
+# ds4-m1: DeepSeek V4.1 Flash 1214 on one 64 GB Mac
 
-**Two models, one 64 GB Mac.** Run **DeepSeek V4.1 Flash 1017** or **Tencent Hy4-flash** as a local coding agent or a streaming API. Both use Metal and stream expert weights from your SSD.
+**A model of 544 billion expert weights as a coding agent in your terminal, and as a local server, on one M1 Max with 64 GB.** At two bits a weight its 15,360 experts take 137 GB, twice the memory of the machine. The engine keeps the experts your work uses in memory and reads the others from the SSD while the GPU computes.
 
-## Measured agent speed on M1 Max
+| On an M1 Max with 64 GB, 28 December 2026 | |
+| --- | --- |
+| Writing | 36.7 tok/s inside a thought, 45.6 in commands and answers, the GPU at 1085 of 1,296 MHz (3.4 and 4.2 per 100 MHz) |
+| Reading | 335 to 443 tok/s in long pieces, 270 at 800 to 1,600 tokens |
+| Requests in plain words that no build had met before | 38 of 42 right (builds of 26 and 27 December; the full model as an agent: 36 to 38) |
+| Bug fixes merged into public projects after the model came out | 10 of 10 (builds of 26 December), some 160 s and 3,600 tokens each in the mean |
+| A small order (rename a port in five files, sum a list, unpack and sort an archive) | 9 to 24 s from the return key |
+| A new feature in a library somebody else wrote | 3 of 4 right, in 81, 110 and 181 s; the fourth said it was done and was wrong |
+| A kept conversation of 175,000 tokens | back in half a second, first word in about one |
+| Endless repetition | 16 of 16 recorded loops end by themselves |
 
-| Model and workload | Decode (tok/s) | Prefill (tok/s) | Result |
-| --- | ---: | ---: | --- |
-| [DeepSeek V4.1 Flash 1017](docs/DEEPSEEK_M1.md#speed-m1-max-64-gb) · Nov 19, 1,045 MHz | **41.1** | **312.5** | 15/15 coding tasks · 17.9 s per task |
-| [Hy4-flash](docs/PERFORMANCE.md#hy4-on-m1-max) · three LiveCodeBench Hard repairs | **28.3** | **191.2** | 3/3 solved · 69.83–77.94 s per task |
-| [Hy4-flash](HY4.md#review-a-checked-proposal) · short booking edit, two runs | **57.7** | **210.9** | Both passed 157,781 histories · 6.67 s and 9.63 s |
+## Start
 
-**Decode** measures output speed. **Prefill** measures how fast the model reads input. The models ran different workloads. [See token counts, timings and checks](docs/PERFORMANCE.md).
-
-## Choose your model
-
-Use an arm64 macOS terminal with Xcode Command Line Tools and Python 3. Clone once, with full history.
+You need a Mac with an M1 Max and 64 GB (nothing else has been measured), the Xcode Command Line Tools and 270 GB free on the internal SSD.
 
 ```sh
 git clone https://github.com/ivp5/ds4-m1.git
 cd ds4-m1
+make deepseek-setup
 ```
 
-Run the setup command for the model you want. Then choose the agent or the server in the same row.
+This builds three programs, fetches the [model pack](https://huggingface.co/ivp5/DeepSeek-V4.1-Flash-1214-ds4m1) (262 GB) and checks every file against its SHA-256. Interrupted, it goes on where it stopped. `make deepseek-plan` only says what is missing, `DEEPSEEK_MODEL_DIR=/path make deepseek-setup` puts the pack somewhere else.
 
-| Model | One-time setup | Coding agent | Local API |
-| --- | --- | --- | --- |
-| [DeepSeek V4.1 Flash 1017](docs/DEEPSEEK_M1.md) | `make -j2 deepseek-setup` | `./ds4-agent --deepseek` | `./ds4-server --deepseek` |
-| [Tencent Hy4-flash](HY4.md) | `make -j2 hy4-setup` | `./ds4-agent --hy4` | `./ds4-server --hy4` |
+**The agent.** In the directory of a project:
 
-**Switch models** by leaving the agent with `/quit` or stopping the server with Ctrl-C, then running the other row’s command. Put the model flag first. Once both are set up, switching needs no rebuild or download.
+```sh
+~/ds4-m1/m1max/ds4-agent
+```
 
-- **Agent** · Add `--chdir /path/to/project` to work in a project. The agent can edit files, so start with a disposable checkout.
-- **Server** · Point your client at `http://127.0.0.1:8000/v1`. Use model ID `deepseek-v4.1-flash` or `hy4-flash`. Check the running model with `curl http://127.0.0.1:8000/v1/models`.
+Say in plain words what you want. It reads, searches, edits and runs what your project runs, shows every change, and "undo" takes back what the last request changed. Files it deletes go to the Trash. `/new`, `/save`, `/list`, `/switch`, `/compact`, `/help`; Esc stops it. The first start compiles the programs for the Neural Engine and takes longer.
 
-### Before the download
+**The server** speaks the interfaces of OpenAI (chat, completions, responses) and Anthropic (messages), streamed, with tools:
 
-| Weights | Local SSD space | Preview missing files | Reuse an existing folder |
-| --- | --- | --- | --- |
-| [DeepSeek](https://huggingface.co/ivp5/DeepSeek-V4.1-Flash-1017-ds4m1) | 291.96 GB + 18.41 GB on first run | `make deepseek-plan` | `DEEPSEEK_MODEL_DIR` |
-| [Hy4-flash](https://huggingface.co/ivp5/Hy4-flash-ds4-m1) | 110.69 GB including the n-gram shard | `make hy4-plan` | `HY4_MODEL_DIR` |
+```sh
+~/ds4-m1/m1max/ds4-server --port 8000
+```
 
-Setup builds both commands, resumes interrupted downloads and checks SHA-256. Allow extra room for the build. If you keep weights elsewhere, export the corresponding variable before setup and launch. To build without downloading weights, use `make -j2 deepseek`, `make -j2 hy4` or `make -j2 m1` for both.
+| Program | Command, in your project |
+| --- | --- |
+| Claude Code | `ANTHROPIC_BASE_URL=http://127.0.0.1:8000 ANTHROPIC_AUTH_TOKEN=local ANTHROPIC_MODEL=deepseek ANTHROPIC_SMALL_FAST_MODEL=deepseek ANTHROPIC_DEFAULT_HAIKU_MODEL=deepseek ANTHROPIC_DEFAULT_SONNET_MODEL=deepseek ANTHROPIC_DEFAULT_OPUS_MODEL=deepseek CLAUDE_CODE_MAX_CONTEXT_TOKENS=393216 claude` |
+| Codex | `codex -m deepseek -c 'model_provider="ds4"' -c 'model_providers.ds4={name="ds4",base_url="http://127.0.0.1:8000/v1",wire_api="responses"}' -c model_context_window=393216` |
+| OpenCode | `OPENCODE_CONFIG_CONTENT='{"provider":{"ds4":{"npm":"@ai-sdk/openai-compatible","options":{"baseURL":"http://127.0.0.1:8000/v1","apiKey":"local"},"models":{"deepseek":{"limit":{"context":393216,"output":32768}}}}}}' opencode -m ds4/deepseek` |
 
-## Results on a 64 GB M1 Max
+On small tasks (a port in five files, an option of a C program, dates in a text) Claude Code was right in 13 of 14, Codex in 5 of 6, OpenCode in 2 of 2. With long instructions of its own the first task in a project takes Claude Code two minutes, the next ones less than one: what stands in front of your words is read once.
 
-### DeepSeek V4.1 Flash 1017
+One engine at a time: agent and server do not run beside each other. When other programs need the memory the engine gives experts back, and it refuses to start, or ends itself, when the Mac runs short. The experts of a session stay in memory for the next start, at most six hours without use.
 
-The November 19 release cut the average from 822 to **595 tokens per solved task** on the same 15 coding tasks. The published results below are from that build.
+## Loops
 
-| Task set | Solved | Tokens per solution | Seconds per solution |
-|---|---:|---:|---:|
-| 2026-11-19: 15 coding-agent tasks (Python modules with pytest suites) | 15 / 15 | 595 | 17.9 |
-| 2026-11-19: 10 freshly generated bug-fix tasks | 10 / 10 | 2,369 | 108.6 |
-| 2026-11-08: the same 15 coding-agent tasks | 15 / 15 | 822 | 20.1 |
+The full model does not leave a circle by itself: with every identical round the next one becomes likelier. Two changes in how the engine computes take the cause away; nothing is inserted into a thought and no answer is cut off.
 
-The November 19 build sustained **41.1 tok/s decode and 312.5 tok/s prefill** at 1,045 MHz. The session ran one warm-up followed by 15 scored tasks in one process. At the full 1,296 MHz clock, the [projected rates](docs/DEEPSEEK_M1.md#earlier-release) are about 48 and 378 tok/s.
+- **In the attention.** Sixteen tokens that come again, unasked, lose their older place among the 512 the model may look back at, and when a whole round has come again the window reads one round only. The next copy no longer finds more evidence for itself.
+- **In the draw.** The engine keeps the surprise of every word. A copied passage that has gone round *k* times is left with probability 1 − (1 − u)<sup>k</sup>, where *u* is the largest doubt the model itself had in that passage when it wrote it first. A list whose lines have become foretellable may end at every new line with the best chance its end has had.
 
-[Speed by context and GPU clock](docs/DEEPSEEK_M1.md#speed-m1-max-64-gb) · [Fidelity and perplexity](docs/DEEPSEEK_M1.md#fidelity) · [All DeepSeek results](docs/DEEPSEEK_M1.md#earlier-release)
+A repetition you ask for is not touched, because the model has no doubt about it. Sixteen recorded loops without an end (the longest 13,820 words), forced into their third round and let go, all ended by themselves. Of sixteen wanted repetitions fourteen came out exactly, among them seventy rows copied with one of them changed; the other two miscounted (125 words for 100, 61 lines for 60).
 
-### Tencent Hy4-flash
+## How it fits
 
-Try `make hy4-demo` after setup. It gives the agent a fresh ticket, then checks its file edit and reply. You can also [review a checked proposal](HY4.md#review-a-checked-proposal) before applying it. The agent also solved the following repairs through the same native interface.
+- **Two bits, twelve taps.** An expert's weight is a filter over two planes of signs; the GPU counts bits instead of multiplying. Every expert is written against the full model's own activations on some two million tokens of agent sessions, code, conversations and documents.
+- **Experts are paid for.** A missing expert is read (8.9 MB) while the GPU works on what is there. A pass waits for it only when its share of the answer is worth the milliseconds. A learned map names the experts of the next layers ahead of time.
+- **A draft model** taught on the agent's own sessions proposes up to three tokens, the large model checks them in one pass, and every draw follows the large model's own distribution.
+- **Neural Engine and processor** take their part of a long read: the shared experts and the attention's matrices of twenty layers.
+- **Conversations stay.** Their state is kept on the SSD; one of 175,000 tokens is back in half a second.
 
-| Task | Correctness | Decode (tok/s) | Prefill (tok/s) | Output tokens | Elapsed |
-| --- | --- | ---: | ---: | ---: | ---: |
-| Booking repair | 4/4 visible, 157,781/157,781 histories | 56.6 | 197.4 | 138 | 6.67 s |
-| Booking, shared launcher | Same file, same checks passed | 59.0 | 226.3 | 138 | 9.63 s |
-| Subsequence powers · Hard 3345 | 28/28 checks | 28.0 | 240.0 | 1,775 | 69.83 s |
-| Subarray boundaries · Hard 3382 | 28/28 checks | 27.0 | 134.1 | 1,791 | 77.94 s |
-| Staircase paths · Hard 3414, new contest | 27/27 checks | 30.0 | 259.9 | 1,878 | 70.06 s |
 
-Elapsed time runs from process launch to the agent’s result, including its visible checks. We graded the proposed files separately. The booking checks cover one business rule. The three hard examples are LiveCodeBench repairs with public test feedback. We fixed the code and grader before drawing 3414 from a separate contest. These examples and the DeepSeek task sets measure different work.
+## antirez/ds4
 
-The Hy4 server passed 8/8 live checks, including tool calls, stop strings and matching streamed replies. [Prefill, decode and earlier failures](docs/PERFORMANCE.md#hy4-on-m1-max) · [Agent and server examples](HY4.md)
-
-## Upstream DwarfStar
-
-This fork builds on [antirez/ds4](https://github.com/antirez/ds4). The two Mac presets above pair each model with its own weights and kernels. The upstream reference below covers additional hardware and models.
+Everything outside `m1max/` is [antirez/ds4](https://github.com/antirez/ds4) as of `f2593ef8` (27 December 2026), unchanged: his engine for other machines and models, with Metal, CUDA and ROCm. `m1max/` grew out of it and is a program of its own for one model and one machine. The presets of this repository for DeepSeek V4.1 Flash 1017 and Tencent Hy4-flash are on the branch [1017-hy4](https://github.com/ivp5/ds4-m1/tree/1017-hy4), as they were.
 
 <details>
-<summary>Show upstream commands, models and benchmarks</summary>
-
+<summary>The README of antirez/ds4</summary>
 
 <p align="center">
   <img src="logo.svg" alt="DwarfStar logo" width="220">
@@ -91,11 +83,9 @@ language models on consumer hardware (that is, hardware that people
 can actually own). To reach this goal, we are building
 a small native inference engine optimized first for
 **DeepSeek V4 Flash** (including the experimental vision model),
-**DeepSeek V4.1 Flash** (Metal, and text inference on CUDA),
-and additionally **GLM 5.2 and 5.3**, **GLM 5.3 Flash** and
-**DeepSeek V4 PRO**, and **Qwen3.8 Flash Next** (Metal, CUDA and ROCm on Strix Halo).
-If you want a smaller model that answers quickly, we also support
-**Qwen4-35B-A3B** for text and images on Metal, CUDA and ROCm.
+**DeepSeek V4.1 Flash**, **[Mistral 5 Nano and Flash](docs/MODELS.md#mistral-5)**,
+**GLM 5.3 and 5.3 Flash** and **Qwen4-35B-A3B**. You can still run existing
+DeepSeek V4 PRO, GLM 5.2 and Qwen3.8 Flash Next files.
 The code is self-contained and
 deliberately narrow, not a general GGUF runner: you need to use the
 GGUF files the project produces, that are part of the project
@@ -107,7 +97,7 @@ The repository also includes tools and data for GGUF, imatrix, quality, and spee
 
 ## Supported hardware
 
-* **Metal**, the primary target, on Macs with 64 GB (for Qwen Flash next) and 96 GB or more (for DeepSeek and GLM). Smaller machines can use SSD streaming. SSD streaming is also needed in order to run very large models such as full GLM 5.x (not Flash) on 128GB systems.
+* **Metal**, the primary target, on Macs with 64 GB (for Qwen4 or Mistral 5 Nano) and 96 GB or more (for DeepSeek and GLM). Smaller machines can use SSD streaming. SSD streaming is also needed in order to run very large models such as full GLM 5.x (not Flash) on 128GB systems.
 * **NVIDIA CUDA**, the DGX Spark is our main gaol. DwarfStar also supports multi-GPU systems that are not supported by other backends, for instance it can run DeepSeek v4 Flash on Ada Lovelace cards.
 * **ROCm** on Strix Halo systems such as the Framework Desktop.
 
@@ -123,13 +113,13 @@ workstations. A model may be removed when a better replacement arrives.
 
 * You can run a very capable models in your consumer hardware, a MacBook, a DGX Spark, or a Strix Halo for example. Even if you have not enough RAM, with SSD streaming, you can run it at a decent speed.
 * You can use multiple CUDA cards as a multi-user LLM server. Ada Lovelace, including L40S, is supported: newer models can run here even when their other inference implementations require newer GPUs. Our eight-L40S Flash setup has reached about 126 t/s aggregate generation with 16 sessions.
-* Using two 128 GB Macs connected with RDMA, you can run 4-bit DeepSeek Flash or GLM 5.3 Flash with tensor parallelism. Larger GLM 5.2 quants need larger machines, such as Mac Studios.
+* Using two 128 GB Macs connected with RDMA, you can run 4-bit DeepSeek Flash or GLM 5.3 Flash with tensor parallelism.
 * You can also use pipeline paralellism to glue together multiple systems to sum their RAM and run larger models.
 
 ## Motivations
 
 * Capable open-weight models now fit on high-end personal machines.
-* DeepSeek V4 Flash and PRO, GLM 5.2, tolerate aggressive routed-expert quantization.
+* DeepSeek V4 and V4.1 Flash tolerate aggressive routed-expert quantization.
 * Compressed KV caches and fast local SSDs make long contexts practical.
 * The idea of an inference system specialized for a few models.
 
@@ -149,6 +139,31 @@ Some source-level pieces are retained or adapted here under the MIT license: GGU
 quant layouts and tables, CPU quant/dot logic, and certain kernels. For this
 reason, and because we are genuinely grateful, we keep the GGML authors copyright
 notice in our `LICENSE` file.
+
+## Two-bit experts
+
+For DeepSeek V4.1 Flash and Mistral 5 Nano and Flash we tried the
+trellis quantization technique described by Liu Liu ([@liuliu](https://x.com/liuliu/status/2135233272477331671))
+in *LLM & Quantization*. Two bits per weight needn't limit you to four
+possible values. The bits used for the previous weights help select the
+value of the current one. When making the GGUF we pick the best sequence
+of codes for 16 weights at a time. At inference time the GPU can look up
+each weight independently.
+
+We keep the old encoding for any block where it does a better job.
+This gave us lower perplexity for exactly the same number of bytes.
+If you want the smallest file for one of these models,
+I would get the TQ2 version. Pick one of the following commands.
+
+```sh
+./download_model.sh ds41f-tq2
+./download_model.sh mistral5-nano-tq2
+./download_model.sh mistral5-flash-tq2
+```
+
+These files use two new DwarfStar tensor types, so rebuild before
+using them. The old GGUFs still work. For DeepSeek on two DGX Sparks
+use `ds41f-q2`. See the [recipe and measurements](gguf-tools/ds41-fit/README.md).
 
 ## Status
 
@@ -226,12 +241,26 @@ behind the work, and `/hints off` to stop them. Changes take effect at the next
 conversation boundary without rebuilding the cached context. New and resumed
 sessions start with hints off.
 
+Sometimes a model gets stuck repeating the same passage while thinking.
+The agent looks for passages up to 2,048 tokens long that repeat verbatim
+at least three times and cover at least 384 tokens in a row. When it finds
+one, it adds a short sentence pointing out the loop and closes the thinking
+block. The model can then reply or call a tool. The agent checks again in
+each new thinking block. It leaves replies and tool arguments alone.
+
+Loop escaping is on by default for all models. Use `--no-loop-escaping` to
+start with it off. You can also type `/loop-escaping off` or
+`/loop-escaping on` while the model is working, or just `/loop-escaping`
+to check the current setting.
+
 The agent can look up an earlier exchange with ordinary shell commands. For
 example, `grep -nF 'build failed' "$DS4_CHAT_LOG"` finds the original lines
 even after context compaction. The file lives under `~/.ds4/chatlogs/` and
 records each line of your messages and the agent's replies with a turn number
-and a speaker. Tool entries give the name, path when available, and outcome.
-Private reasoning and tool output are omitted.
+and a speaker. Tool entries include the name, path when available, and outcome.
+For shell commands you can also grep for the job number and up to 160 bytes
+of the first command line. Any credentials in that preview stay in the log
+in plain text. The log omits private reasoning and tool output.
 
 Each new chat gets its own file. When you resume a saved session, the new log
 starts with the history up to that save. For sessions saved by older versions,
@@ -249,8 +278,12 @@ Sessions are stored in `~/.ds4/kvcache`:
 | `/strip <sha>` | Keep text and title, removing the large KV payload |
 
 Compatible local KV snapshots avoid rebuilding the prompt. Stripped sessions
-and network TP restores require prefill. Sessions containing images cannot yet
-be saved. Saved conversations and traces may contain private information.
+and network TP restores require prefill. When the current context contains
+images, `/save` stores their original bytes in the session file along with
+the tokens, skipping the KV snapshot. `/switch` runs the vision encoder and
+prefills the conversation again. You need the same model with vision enabled,
+but you can move or delete the original images. Saved conversations and
+traces may contain private information.
 
 For Pi, OpenCode, Codex CLI, or Claude Code, use `ds4-server` instead and follow
 the [client setup guide](docs/CLIENTS.md).
@@ -259,12 +292,12 @@ the [client setup guide](docs/CLIENTS.md).
 
 [Models and vision](docs/MODELS.md) lists the supported downloads and memory
 requirements. DeepSeek Vision Experimental uses a different checkpoint from
-Flash 0731; GLM 5.3 Flash and Qwen3.8 Flash Next add vision to the same text
-model through a separate encoder.
+Flash 0731. GLM 5.3 Flash and DeepSeek V4.1 Flash use separate image encoders.
 
-DeepSeek V4.1 Flash text and vision run on Metal; text also runs on a DGX Spark.
-Q2 runs with SSD streaming on one 128 GB Mac or Spark, or resident across two
-Macs or two Sparks using RDMA. Q4 needs SSD streaming or a 512 GB Mac.
+DeepSeek V4.1 Flash runs on Metal, CUDA and ROCm. Use Metal for vision.
+For one 128 GB machine use `ds41f-tq2` with `--ssd-streaming`. With RDMA
+you can keep the experts resident on two Macs (`ds41f-tq2`) or two
+Sparks (`ds41f-q2`).
 Engram tables remain on disk in every mode, so use a fast
 local SSD. See the [model guide](docs/MODELS.md#deepseek-v41-flash) for downloads
 and setup.
@@ -272,22 +305,10 @@ and setup.
 With the matching encoder passed as `--vision FILE`, use `/read image.png`
 in the CLI or `view_image` in the native agent.
 
-Qwen3.8's smaller Q2 release has **41.73 GiB** of main/MTP weights,
-with imatrix IQ2_XXS gate/up experts and padded Q2_K down projections.
-It is the starting option for 64 GB Macs.
-The GGUF also contains 95.37 GiB of original BF16 n-grams, read directly
-from disk rather than loaded into RAM. Keep it on a fast SSD. Start with 8K context:
-
-```sh
-./download_model.sh qwen38-q2
-./ds4 --ctx 8192 --prefill-chunk 1024
-```
-
-The download fetches one 137.10 GiB file and updates `ds4flash.gguf`.
-Add `--mtp` for speculative decoding. The larger
-`qwen38-q4k` target is also available. Download the optional vision encoder
-with `./download_model.sh qwen38-vision` and pass it with `--vision`.
-See [Qwen setup](docs/QWEN38_FLASH_NEXT.md) for details.
+For [Mistral 5](docs/MODELS.md#mistral-5), run `./download_model.sh mistral5`
+to compare the files before downloading anything. On a 128 GB machine
+I'd start with `./download_model.sh mistral5-nano-best`. On a 64 GB Mac
+I'd use `mistral5-nano-balanced`. Both have the image encoder built in.
 
 In the Q4 version of **Qwen4-35B-A3B** only the routed experts are quantized.
 The n-gram table takes up 38 GiB of the 62 GiB GGUF, but you can leave it
@@ -346,14 +367,20 @@ The normal sampling defaults are temperature 1, top-p 1, and min-p 0.05;
 For DeepSeek V4, `--power N` trades throughput for lower sustained GPU load.
 The default is 100. V4.1 and GLM currently require `--power 100`.
 
-DeepSeek V4 Flash and GLM 5.3 Flash also support directional steering. Load a
-vector with `--dir-steering-file FILE`; `/steer F` adjusts its scale for
-subsequent tokens in a local CLI or agent session, without rebuilding the
-existing KV cache. See [steering documentation](dir-steering/README.md).
+You can steer DeepSeek V4 Flash, V4.1 Flash, GLM 5.3 Flash and Qwen3.8
+Flash Next with `--dir-steering-file FILE`. In the CLI and the local agent,
+`/steer F` changes the strength for subsequent tokens without rebuilding
+the KV cache. The CLI can also ease off automatically. For instance,
+`--dir-steering-fade 32` brings FFN steering down to zero over the first
+32 tokens of each reply. The [steering guide](dir-steering/README.md)
+includes a [V4.1 Flash 1214 vector and examples](dir-steering/README.md#deepseek-v41-flash)
+for direct replies and thinking mode.
 
 `--prefix-file FILE` preloads complete `USER:` / `ASSISTANT:` pairs before
 the live conversation. A turn marker must start a line, roles must alternate,
-and the last turn must be `ASSISTANT:`.
+and the last turn must be `ASSISTANT:`. To supply just the first few words
+of each reply, try `./ds4 --nothink --inject "Once upon a time" -p "Tell me a story."`
+With thinking enabled, `--inject` starts the reasoning.
 
 ### Perplexity
 

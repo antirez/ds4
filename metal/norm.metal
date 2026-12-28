@@ -1,141 +1,385 @@
-// Strides count float4 vectors. All weight rows are broadcast and
-// every head is just another contiguous row.
 struct ds4_metal_args_norm {
-    uint n;
-    float eps;
-    ulong in_stride, out_stride;
+    int32_t  ne00;
+    int32_t  ne00_t;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    float    eps;
+    int32_t  nef1[3];
+    int32_t  nef2[3];
+    int32_t  nef3[3];
+    uint64_t nbf1[3];
+    uint64_t nbf2[3];
+    uint64_t nbf3[3];
 };
 
-// One SIMD reduction, then at most 32 group partials. A short last
-// SIMD group may have fewer lanes than partials. Only in this case
-// does the first group publish the final sum for its peers.
-static inline float ds4_rms_sum(float s, threadgroup float *part, uint tid, uint threads) {
-    s=simd_sum(s);
-    if (threads<=32) return s;
-    const uint sg=tid/32, lane=tid%32, groups=(threads+31)/32;
-    if (!lane) part[sg]=s;
+// RMSNorm over one activation row, optionally fusing the learned weight
+// multiply. DS4 calls this before attention, before the FFN, and for plain
+// diagnostics that need normalized but unweighted rows.
+template <typename T, short F, bool R = false>
+kernel void kernel_rms_norm_fuse_impl(
+        constant ds4_metal_args_norm & args,
+        device const char * src0,
+        device const char * src1_0,
+        device const char * src1_1,
+        device       char * dst,
+        threadgroup float * shmem_f32 [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    if (sgitg == 0) {
+        shmem_f32[tiisg] = 0.0f;
+    }
+
+    const int i01 = tgpig.x;
+    const int i02 = tgpig.y;
+    const int i03 = tgpig.z;
+
+    device const T * x = (device const T *) (src0 + i03*args.nbf3[0] + i02*args.nbf2[0] + i01*args.nbf1[0]);
+
+    device const T * f0 = (device const T *) (src1_0 + (i03%args.nef3[1])*args.nbf3[1] + (i02%args.nef2[1])*args.nbf2[1] + (i01%args.nef1[1])*args.nbf1[1]);
+    device const T * f1 = (device const T *) (src1_1 + (i03%args.nef3[2])*args.nbf3[2] + (i02%args.nef2[2])*args.nbf2[2] + (i01%args.nef1[2])*args.nbf1[2]);
+
+    float sumf = 0.0f;
+
+    // parallel sum
+    for (int i00 = tpitg.x; i00 < args.ne00_t; i00 += ntg.x) {
+        sumf += dot(x[i00], x[i00]);
+    }
+    sumf = simd_sum(sumf);
+
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (threads%32 && threads%32<groups) {
-        if (!sg) {
-            const float total=simd_sum(lane<groups ? part[lane] : 0.f);
-            if (!lane) part[0]=total;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        return part[0];
-    }
-    return simd_sum(lane<groups ? part[lane] : 0.f);
-}
 
-// Keep the first vector in registers. Widths through 4096 have no spill
-// to a second walk. For longer rows the residual is already available.
-template<bool add=false>
-static inline float ds4_rms_factor(device const float4 *x, device const float4 *b,
-        device float4 *res, uint n, float eps, threadgroup float *part,
-        uint tid, uint threads, thread float4 &first, bool qkv=false) {
-    float s=0;
-    for (uint j=tid;j<n/4;j+=threads) {
-        float4 v=x[j];
-        if (add) { v+=b[j]; res[j]=v; }
-        if (j==tid) first=v;
-        s+=dot(v,v);
+    if (tiisg == 0) {
+        shmem_f32[sgitg] = sumf;
     }
-    const float d=ds4_rms_sum(s,part,tid,threads)/float(n)+eps;
-#ifndef DS4_METAL_NORM_RSQRT_DISABLE
-    if (qkv) return rsqrt(d);
-#endif
-    return 1.f/sqrt(d);
-}
 
-template<bool weighted, bool bf16=false>
-static inline void ds4_rms_row(device const float4 *x, device const float4 *w, device float4 *y,
-        uint n, float eps, threadgroup float *part, uint tid, uint threads, bool qkv=false) {
-    float4 first=0;
-    const float scale=ds4_rms_factor(x,nullptr,nullptr,n,eps,part,tid,threads,first,qkv);
-    for (uint j=tid;j<n/4;j+=threads) {
-        float4 v=(j==tid ? first : x[j])*scale;
-        if (weighted) v*=w[j];
-        y[j]=bf16 ? ds4_bf16_round(v) : v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    sumf = shmem_f32[tiisg];
+    sumf = simd_sum(sumf);
+
+    const float mean  = sumf/args.ne00;
+    const float scale = 1.0f/sqrt(mean + args.eps);
+
+    device T * y = (device T *) (dst + i03*args.nb3 + i02*args.nb2 + i01*args.nb1);
+    for (int i00 = tpitg.x; i00 < args.ne00_t; i00 += ntg.x) {
+        T v = x[i00]*scale;
+        if (F == 2) v = v*f0[i00];
+        if (F == 3) v = v*f0[i00] + f1[i00];
+        y[i00] = R ? ds4_bf16_round(v) : v;
     }
 }
 
-kernel void kernel_rms_norm_f32_4(
-        constant ds4_metal_args_norm &a, device const float4 *x, device float4 *y,
-        threadgroup float *part [[threadgroup(0)]], uint r [[threadgroup_position_in_grid]],
-        uint tid [[thread_index_in_threadgroup]], uint threads [[threads_per_threadgroup]]) {
-    ds4_rms_row<false>(x+r*a.in_stride,nullptr,y+r*a.out_stride,a.n,a.eps,part,tid,threads);
-}
+typedef decltype(kernel_rms_norm_fuse_impl<float4, 1>) kernel_rms_norm_fuse_t;
 
-template<bool bf16>
-kernel void ds4_rms_weight(constant ds4_metal_args_norm &a, device const float4 *x,
-        device const float4 *w, device float4 *y, threadgroup float *part [[threadgroup(0)]],
-        uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-        uint threads [[threads_per_threadgroup]]) {
-    ds4_rms_row<true,bf16>(x+r*a.in_stride,w,y+r*a.out_stride,a.n,a.eps,part,tid,threads);
-}
-typedef decltype(ds4_rms_weight<false>) ds4_rms_weight_t;
-template [[host_name("kernel_rms_norm_mul_f32_4")]] kernel ds4_rms_weight_t ds4_rms_weight<false>;
-template [[host_name("kernel_rms_norm_mul_f32_4_bf16")]] kernel ds4_rms_weight_t ds4_rms_weight<true>;
+// Host-visible RMSNorm variants: plain norm and norm multiplied by weight.
+template [[host_name("kernel_rms_norm_f32_4")]]     kernel kernel_rms_norm_fuse_t kernel_rms_norm_fuse_impl<float4, 1>;
+template [[host_name("kernel_rms_norm_mul_f32_4")]] kernel kernel_rms_norm_fuse_t kernel_rms_norm_fuse_impl<float4, 2>;
+template [[host_name("kernel_rms_norm_mul_f32_4_bf16")]] kernel kernel_rms_norm_fuse_t kernel_rms_norm_fuse_impl<float4, 2, true>;
 
 kernel void kernel_add_rms_norm_mul_f32_4(
-        constant ds4_metal_args_norm &a, device const float4 *x, device const float4 *b,
-        device const float4 *w, device float4 *res, device float4 *y,
-        threadgroup float *part [[threadgroup(0)]], uint r [[threadgroup_position_in_grid]],
-        uint tid [[thread_index_in_threadgroup]], uint threads [[threads_per_threadgroup]]) {
-    res+=r*a.out_stride;
-    y+=r*a.out_stride;
-    float4 first=0;
-    const float scale=ds4_rms_factor<true>(x+r*a.in_stride,b+r*a.in_stride,res,a.n,a.eps,part,tid,threads,first);
-    for (uint j=tid;j<a.n/4;j+=threads) y[j]=((j==tid ? first : res[j])*scale)*w[j];
+        constant ds4_metal_args_norm & args,
+        device const char * src0,
+        device const char * src1,
+        device const char * weight,
+        device       char * sum_dst,
+        device       char * norm_dst,
+        threadgroup float * shmem_f32 [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3 ntg[[threads_per_threadgroup]]) {
+    if (sgitg == 0) shmem_f32[tiisg] = 0.0f;
+
+    const int i01 = tgpig.x;
+    const int i02 = tgpig.y;
+    const int i03 = tgpig.z;
+    device const float4 *a = (device const float4 *)
+        (src0 + i03*args.nbf3[0] + i02*args.nbf2[0] + i01*args.nbf1[0]);
+    device const float4 *b = (device const float4 *)
+        (src1 + i03*args.nbf3[0] + i02*args.nbf2[0] + i01*args.nbf1[0]);
+    device const float4 *w = (device const float4 *)
+        (weight + (i03%args.nef3[1])*args.nbf3[1] + (i02%args.nef2[1])*args.nbf2[1] + (i01%args.nef1[1])*args.nbf1[1]);
+    device float4 *sum = (device float4 *)
+        (sum_dst + i03*args.nb3 + i02*args.nb2 + i01*args.nb1);
+    device float4 *norm = (device float4 *)
+        (norm_dst + i03*args.nb3 + i02*args.nb2 + i01*args.nb1);
+
+    float sumf = 0.0f;
+    for (int i00 = tpitg.x; i00 < args.ne00_t; i00 += ntg.x) {
+        const float4 v = a[i00] + b[i00];
+        sum[i00] = v;
+        sumf += dot(v, v);
+    }
+    sumf = simd_sum(sumf);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tiisg == 0) shmem_f32[sgitg] = sumf;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sumf = simd_sum(shmem_f32[tiisg]);
+
+    const float mean = sumf / args.ne00;
+    const float scale = 1.0f / sqrt(mean + args.eps);
+    for (int i00 = tpitg.x; i00 < args.ne00_t; i00 += ntg.x) {
+        norm[i00] = (sum[i00] * scale) * w[i00];
+    }
 }
 
+// RMSNorm reduction used when the following F16 matmul applies the row scale
+// while staging its RHS tile.
 kernel void kernel_rms_norm_scale_f32_4(
-        constant ds4_metal_args_norm &a, device const float4 *x, device float *out,
-        threadgroup float *part [[threadgroup(0)]], uint r [[threadgroup_position_in_grid]],
-        uint tid [[thread_index_in_threadgroup]], uint threads [[threads_per_threadgroup]]) {
-    float4 first=0;
-    const float scale=ds4_rms_factor(x+r*a.in_stride,nullptr,nullptr,a.n,a.eps,part,tid,threads,first);
-    if (!tid) out[r]=scale;
+        constant ds4_metal_args_norm & args,
+        device const char * src0,
+        device       float * dst_scale,
+        threadgroup float * shmem_f32 [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3 ntg[[threads_per_threadgroup]]) {
+    if (sgitg == 0) shmem_f32[tiisg] = 0.0f;
+
+    const int i01 = tgpig.x;
+    const int i02 = tgpig.y;
+    const int i03 = tgpig.z;
+    device const float4 *x = (device const float4 *)
+        (src0 + i03*args.nbf3[0] + i02*args.nbf2[0] + i01*args.nbf1[0]);
+
+    float sumf = 0.0f;
+    for (int i00 = tpitg.x; i00 < args.ne00_t; i00 += ntg.x) {
+        sumf += dot(x[i00], x[i00]);
+    }
+    sumf = simd_sum(sumf);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tiisg == 0) shmem_f32[sgitg] = sumf;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sumf = simd_sum(shmem_f32[tiisg]);
+
+    const float mean = sumf / args.ne00;
+    const float scale = 1.0f / sqrt(mean + args.eps);
+    if (tpitg.x == 0) dst_scale[i01] = scale;
 }
 
 struct ds4_metal_args_qkv_rms_norm {
-    uint q_n, kv_n;
-    float eps;
-    uint joined, kv_only;
+    int32_t  q_n;
+    int32_t  q_n4;
+    int32_t  kv_n;
+    int32_t  kv_n4;
+    uint64_t q_row_stride;
+    uint64_t kv_row_stride;
+    float    eps;
+    uint32_t tasks;   /* bit 0: q task, bit 1: kv task (0 = both) */
 };
 
+// Normalizes DS4's q-lora row and KV row in one dispatch.  The two reductions
+// deliberately mirror kernel_rms_norm_mul_f32_4: Q uses the full 256-thread
+// row shape for 1024 floats, while KV only has work in the first 128 lanes for
+// its 512 floats.  This keeps the q/kv normalization math aligned with the
+// standalone kernels while removing one tiny launch from the attention setup.
 kernel void kernel_dsv4_qkv_rms_norm_f32_4(
-        constant ds4_metal_args_qkv_rms_norm &a,
-        device const float4 *x, device const float4 *w, device float4 *y,
-        device const float4 *v, device const float4 *u, device float4 *z,
-        threadgroup float *part [[threadgroup(0)]], uint2 row [[threadgroup_position_in_grid]],
-        uint tid [[thread_index_in_threadgroup]], uint2 size [[threads_per_threadgroup]]) {
-    const uint threads=size.x;
-    const uint n=row.y ? a.kv_n : a.q_n;
-    const ulong offset=ulong(row.x)*(n/4);
-    ds4_rms_row<true>((row.y ? v : x)+offset,row.y ? u : w,(row.y ? z : y)+offset*(1+a.joined),
-                      n,a.eps,part,tid,threads,!a.joined);
+        constant ds4_metal_args_qkv_rms_norm & args,
+        device const float4 * q_src,
+        device const float4 * q_weight,
+        device       float4 * q_dst,
+        device const float4 * kv_src,
+        device const float4 * kv_weight,
+        device       float4 * kv_dst,
+        threadgroup float * shmem_f32 [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3 ntg[[threads_per_threadgroup]]) {
+    if (sgitg == 0) {
+        shmem_f32[tiisg] = 0.0f;
+    }
+
+    const uint row = tgpig.x;
+    const bool kv_task = tgpig.y != 0;
+    const int n = kv_task ? args.kv_n : args.q_n;
+    const int n4 = kv_task ? args.kv_n4 : args.q_n4;
+    const uint64_t row_stride4 = (kv_task ? args.kv_row_stride : args.q_row_stride) / sizeof(float4);
+
+    device const float4 * x = kv_task ? kv_src + row * row_stride4 : q_src + row * row_stride4;
+    device const float4 * w = kv_task ? kv_weight : q_weight;
+    device       float4 * y = kv_task ? kv_dst + row * row_stride4 : q_dst + row * row_stride4;
+
+    float sumf = 0.0f;
+    for (int i = tpitg.x; i < n4; i += ntg.x) {
+        const float4 v = x[i];
+        sumf += dot(v, v);
+    }
+    sumf = simd_sum(sumf);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tiisg == 0) {
+        shmem_f32[sgitg] = sumf;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    sumf = shmem_f32[tiisg];
+    sumf = simd_sum(sumf);
+
+#ifdef DS4_METAL_NORM_RSQRT_DISABLE
+    // Match the formula used by kernel_rms_norm_fuse_impl above so both RMSNorm
+    // entry points produce bit-identical scales. Hardware rsqrt() and 1.0f/sqrt()
+    // can differ by ~1 ULP and that difference compounds across 43 layers.
+    const float scale = 1.0f / sqrt(sumf / float(n) + args.eps);
+#else
+    const float scale = rsqrt(sumf / float(n) + args.eps);
+#endif
+
+    for (int i = tpitg.x; i < n4; i += ntg.x) {
+        y[i] = (x[i] * scale) * w[i];
+    }
 }
 
-// Single row, with deferred KV work using the very same finalizer.
-// Prefix blocks and the rotary tail each have one owning SIMD group.
+// Decode-only triple fusion: the q/kv RMS norm, the KV RoPE tail, and the
+// FP8/raw finalizer were three back-to-back dispatches on the same rows.
+// The q threadgroup is byte-identical to kernel_dsv4_qkv_rms_norm_f32_4.
+// The kv threadgroup continues with the shared affine-row RoPE helper (lane
+// mapping preserved: r == lane on the first 64 lanes) and a verbatim copy of
+// kernel_dsv4_kv_fp8_store_f32 with its work predicated to the first 64
+// lanes (barriers stay uniform across the whole threadgroup).  Arithmetic,
+// order and rounding are unchanged; gated and verified against
+// full-vocabulary logits before promotion.
 kernel void kernel_dsv4_qkv_rms_norm_kv_rope_fp8_store_f32(
-        constant ds4_metal_args_qkv_rms_norm &a,
-        constant ds4_metal_args_dsv4_rope_affine_pair &rope,
-        constant uint &raw_row,
-        device const float4 *x, device const float4 *w, device float4 *y,
-        device const float4 *v, device const float4 *u, device float4 *z,
-        device float *raw,
-        threadgroup float *part [[threadgroup(0)]], uint2 row [[threadgroup_position_in_grid]],
-        uint tid [[thread_index_in_threadgroup]], uint2 size [[threads_per_threadgroup]]) {
-    const uint threads=size.x;
-    if (!a.kv_only && !row.y) {
-        ds4_rms_row<true>(x,w,y,a.q_n,a.eps,part,tid,threads,true);
+        constant ds4_metal_args_qkv_rms_norm & args,
+        constant ds4_metal_args_dsv4_rope_affine_pair & rope,
+        constant ds4_metal_args_dsv4_kv_fp8_store & store,
+        device const float4 * q_src,
+        device const float4 * q_weight,
+        device       float4 * q_dst,
+        device const float4 * kv_src,
+        device const float4 * kv_weight,
+        device       float4 * kv_dst,
+        device       float  * raw_cache,
+        threadgroup float * shmem_f32 [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3 ntg[[threads_per_threadgroup]]) {
+    if (sgitg == 0) {
+        shmem_f32[tiisg] = 0.0f;
+    }
+
+    const uint row = tgpig.x;
+    const bool kv_task = tgpig.y != 0;
+    if (args.tasks != 0u && (args.tasks & (kv_task ? 2u : 1u)) == 0u) {
         return;
     }
-    ds4_rms_row<true>(v,u,z,a.kv_n,a.eps,part,tid,threads,true);
-    threadgroup_barrier(mem_flags::mem_device);
-    const uint end=a.kv_n-rope.n_dims;
-    if (tid/32>=threads/32) return;
-    for (uint block=tid/32;block<=(end+63)/64;block+=threads/32)
-        ds4_kv_finish_block(rope,(device float *)z,raw,raw_row,block,tid%32);
+    const int n = kv_task ? args.kv_n : args.q_n;
+    const int n4 = kv_task ? args.kv_n4 : args.q_n4;
+    const uint64_t row_stride4 = (kv_task ? args.kv_row_stride : args.q_row_stride) / sizeof(float4);
+
+    device const float4 * x = kv_task ? kv_src + row * row_stride4 : q_src + row * row_stride4;
+    device const float4 * w = kv_task ? kv_weight : q_weight;
+    device       float4 * y = kv_task ? kv_dst + row * row_stride4 : q_dst + row * row_stride4;
+
+    float sumf = 0.0f;
+    for (int i = tpitg.x; i < n4; i += ntg.x) {
+        const float4 v = x[i];
+        sumf += dot(v, v);
+    }
+    sumf = simd_sum(sumf);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tiisg == 0) {
+        shmem_f32[sgitg] = sumf;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    sumf = shmem_f32[tiisg];
+    sumf = simd_sum(sumf);
+
+#ifdef DS4_METAL_NORM_RSQRT_DISABLE
+    const float scale = 1.0f / sqrt(sumf / float(n) + args.eps);
+#else
+    const float scale = rsqrt(sumf / float(n) + args.eps);
+#endif
+
+    for (int i = tpitg.x; i < n4; i += ntg.x) {
+        y[i] = (x[i] * scale) * w[i];
+    }
+
+    if (!kv_task) {
+        return;
+    }
+
+    // KV RoPE tail in place, then the FP8/raw finalizer (verbatim bodies).
+    threadgroup_barrier(mem_flags::mem_device_and_threadgroup);
+
+    device char *kv_row = (device char *)(kv_dst + row * row_stride4);
+    const int rope_n_nope = rope.head_dim - rope.n_dims;
+    if (rope_n_nope < 0) {
+        return;
+    }
+    ds4_rope_tail_pair_affine_row(rope,
+                                  (device const char *)kv_row,
+                                  kv_row,
+                                  rope_n_nope,
+                                  rope.pos0,
+                                  tpitg.x,
+                                  ntg.x);
+
+    threadgroup_barrier(mem_flags::mem_device_and_threadgroup);
+
+    const int head_dim = store.head_dim;
+    const int n_rot = store.n_rot;
+    const int n_nope = head_dim - n_rot;
+    if (head_dim <= 0 || n_rot < 0 || n_nope < 0) {
+        return;
+    }
+    const uint tid = tpitg.x;
+
+    device float *kv = (device float *)kv_row;
+    device float *raw = raw_cache + (int64_t)store.raw_row * head_dim;
+    threadgroup float *scratch = shmem_f32 + 32;
+
+    for (int off = 0; off < n_nope; off += 64) {
+        float v = 0.0f;
+        if (tid < 64u && off + (int)tid < n_nope) {
+            v = kv[off + tid];
+            scratch[tid] = abs(v);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint stride = 32; stride > 0; stride >>= 1) {
+            if (tid < stride) {
+                scratch[tid] = max(scratch[tid], scratch[tid + stride]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        const float amax = max(scratch[0], 1.0e-4f);
+        const float fp8_scale = exp2(ceil(log2(amax / 448.0f)));
+        if (tid < 64u && off + (int)tid < n_nope) {
+            const float q = dsv4_e4m3fn_dequant(clamp(v / fp8_scale, -448.0f, 448.0f)) * fp8_scale;
+            kv[off + tid] = q;
+#ifdef DS4_METAL_KV_RAW_F32
+            raw[off + tid] = q;
+#else
+            raw[off + tid] = (float)((half)q);
+#endif
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid < 64u) {
+        for (int i = n_nope + tid; i < head_dim; i += 64) {
+#ifdef DS4_METAL_KV_RAW_F32
+            raw[i] = kv[i];
+#else
+            raw[i] = (float)((half)kv[i]);
+#endif
+        }
+    }
 }

@@ -287,7 +287,7 @@ int main(int argc, char **argv) {
                                      NULL, error, sizeof(error)));
     CHECK(ds4_tp_agree_execution_mode(tp, DS4_TP_MODE_V41_SHARED_OWNER |
                                      DS4_TP_MODE_V41_SHARED_BALANCE, NULL, error, sizeof(error)));
-    CHECK(ds4_tp_agree_execution_mode(tp, DS4_TP_MODE_V41_DSPARK |
+    CHECK(ds4_tp_agree_execution_mode(tp, DS4_TP_MODE_V41_DSPARK | DS4_TP_MODE_V41_SPLIT_HEAD |
                                      DS4_TP_MODE_V41_SHARED_OWNER, NULL, error, sizeof(error)));
     for (unsigned mask = 0; mask < 4; mask++) {
         bool full = (mask & (1u << rank)) != 0;
@@ -297,7 +297,8 @@ int main(int argc, char **argv) {
     }
     if (getenv("DS4_TEST_TP_MODE_MISMATCH")) {
         const int test = atoi(getenv("DS4_TEST_TP_MODE_MISMATCH"));
-        const uint32_t mode = test == 3 ? DS4_TP_MODE_V41_DSPARK :
+        const uint32_t mode = test == 4 ? DS4_TP_MODE_V41_SPLIT_HEAD :
+            test == 3 ? DS4_TP_MODE_V41_DSPARK :
             test == 2 ? DS4_TP_MODE_V41_SHARED_BALANCE : DS4_TP_MODE_EXPERT_INTERMEDIATE_SPLIT;
         CHECK(!ds4_tp_agree_execution_mode(tp, rank ?
             mode : 0, NULL, error, sizeof(error)));

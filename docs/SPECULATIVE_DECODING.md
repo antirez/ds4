@@ -58,7 +58,7 @@ and uses a different draft graph from V4 Flash. Do not interchange the files.
 See [conversion](../gguf-tools/README.md#convert-v41-dspark) to build it.
 
 ```sh
-./ds4 -m gguf/DeepSeek-V4.1-Flash-Q2.gguf \
+./ds4 -m gguf/DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf \
   --ssd-streaming --dspark \
   --mtp-model gguf/DeepSeek-V4.1-Flash-DSpark.gguf
 ```
@@ -106,11 +106,10 @@ how this adapts to the text and how to measure the difference.
 
 ## Qwen3.8: built-in MTP
 
-Both Qwen3.8 downloads include MTP and native BF16 n-grams in the main GGUF.
+Existing Qwen3.8 Q2 and Q4 files include MTP and native BF16 n-grams in the main GGUF.
 
 ```sh
-./download_model.sh qwen38-q4k
-./ds4 --mtp
+./ds4 -m gguf/Qwen3.8-Flash-Next-Q4.gguf --mtp
 ```
 
 Ordinary decode uses the same file with `--mtp` omitted. For non-zero

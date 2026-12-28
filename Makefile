@@ -79,9 +79,6 @@ all: ds4 ds4-server ds4-bench ds4-eval ds4-agent
 
 help:
 	@echo "DS4 build targets:"
-	@echo "  make hy4-setup      Build the agent and server and fetch Hy4 Flash"
-	@echo "  make hy4            Build the native Hy4 Flash commands without downloading"
-	@echo "  make hy4-demo       Check a live Hy4 Flash file edit"
 	@echo "  make              Build Metal ./ds4, ./ds4-server, ./ds4-bench, ./ds4-eval, and ./ds4-agent"
 	@echo "  make cpu          Build CPU-only ./ds4, ./ds4-server, ./ds4-bench, ./ds4-eval, and ./ds4-agent"
 	@echo "  make test         Build and run tests"
@@ -138,6 +135,26 @@ test-v41-ssd-lookahead: ds4-bench
 	    test "$$(grep -c '^ds4-bench: decode-hash ' "$$dir/$$mode.log")" = 8; \
 	done; \
 	test -s "$$dir/0.bin" && cmp "$$dir/0.bin" "$$dir/1.bin"
+
+# Compare every logit with the previous streaming path. A cold,
+# small cache exercises both newly loaded and already resident experts.
+.PHONY: test-v41-ssd-pairs
+test-v41-ssd-pairs: ds4-bench
+	@set -e; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
+	for mode in reference progressive; do \
+	    unset DS4_METAL_DISABLE_V41_STREAM_PAIRS; \
+	    if test "$$mode" = reference; then export DS4_METAL_DISABLE_V41_STREAM_PAIRS=1; fi; \
+	    DS4_METAL_V41_SSD_LOOKAHEAD=1 DS4_METAL_STREAMING_EXPERT_SPLIT_PROFILE=1 \
+	    DS4_BENCH_DECODE_LOGITS_HASH=1 \
+	    DS4_BENCH_DECODE_LOGITS_DUMP="$$dir/$$mode.bin" ./ds4-bench --metal -m "$(V41_GGUF)" \
+	        --ssd-streaming --ssd-streaming-cold --ssd-streaming-cache-experts 16GB \
+	        --ctx-start 64 --ctx-max 64 --gen-tokens 16 --teacher-forced-decode \
+	        --prompt-file speed-bench/promessi_sposi.txt \
+	        --csv "$$dir/$$mode.csv" 2>"$$dir/$$mode.log" || { cat "$$dir/$$mode.log"; exit 1; }; \
+	    test "$$(grep -c '^ds4-bench: decode-hash ' "$$dir/$$mode.log")" -eq 16; \
+	done; \
+	grep -q 'Metal V4.1 streaming pairs' "$$dir/progressive.log" || { echo "Progressive path was not exercised"; exit 1; }; \
+	test -s "$$dir/reference.bin" && cmp "$$dir/reference.bin" "$$dir/progressive.bin"
 
 tests/test_v41_indexer_score.o: tests/test_v41_indexer_score.c ds4_gpu.h
 	$(CC) $(CFLAGS) -I. -c -o $@ $<
@@ -823,7 +840,7 @@ cuda-regression: tests/cuda_long_context_smoke
 	./tests/cuda_long_context_smoke
 
 tests/test_mxfp4_cuda: tests/test_mxfp4_cuda.cu $(MMQ_OBJS)
-	$(NVCC) $(NVCCFLAGS) -std=c++17 $(MMQ_INCLUDES) -o $@ $^ $(CUDA_LDLIBS)
+	$(NVCC) $(NVCCFLAGS) -std=c++17 $(MMQ_INCLUDES) -o $@ $^ $(CUDA_LDLIBS) -lcuda
 
 test-mxfp4-cuda: tests/test_mxfp4_cuda
 	./tests/test_mxfp4_cuda
@@ -882,7 +899,7 @@ test-qwen4-cuda-production: tests/test_qwen4_cuda_production
 	@for rows in 33 769 2049 8193; do ./tests/test_qwen4_cuda_production Q4-35B $$rows || exit 1; done
 endif
 
-ds4.o: ds4.c ds4.h ds4_ssd.h ds4_distributed.h ds4_gpu.h ds4_gpu_copy.h ds4_gpu_tp.h ds4_deepseek41_gpu.h ds4_deepseek41_dspark.h ds4_linux_memory.h ds4_engram.h
+ds4.o: ds4.c ds4.h metal/trellis.h ds4_ssd.h ds4_distributed.h ds4_gpu.h ds4_gpu_copy.h ds4_gpu_tp.h ds4_deepseek41_gpu.h ds4_deepseek41_dspark.h ds4_linux_memory.h ds4_engram.h
 	$(CC) $(CFLAGS) -c -o $@ ds4.c
 
 ds4_image.o: ds4_image.c ds4_image.h third_party/iris/jpeg.h third_party/iris/png.h
@@ -912,7 +929,7 @@ ds4_prompt_prefix.o: ds4_prompt_prefix.c ds4_prompt_prefix.h ds4.h
 ds4_gpu_args.o: ds4_gpu_args.c ds4_gpu_args.h ds4_gpu_mgpu.h
 	$(CC) $(CFLAGS) -c -o $@ ds4_gpu_args.c
 
-ds4_server.o: ds4_server.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_kvstore.h rax.h
+ds4_server.o: ds4_server.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_kvstore.h rax.h ds4_json.h
 	$(CC) $(CFLAGS) -c -o $@ ds4_server.c
 
 ds4_bench.o: ds4_bench.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h
@@ -924,7 +941,7 @@ ds4_eval.o: ds4_eval.c ds4_eval_cases.h ds4.h ds4_ssd.h ds4_distributed.h ds4_he
 ds4_eval_cases.o: ds4_eval_cases.c ds4_eval_cases.h
 	$(CC) $(CFLAGS) -c -o $@ ds4_eval_cases.c
 
-ds4_agent.o: ds4_agent.c ds4.h ds4_ssd.h ds4_distributed.h ds4_tp.h ds4_help.h ds4_prompt_prefix.h ds4_kvstore.h ds4_web.h linenoise.h
+ds4_agent.o: ds4_agent.c ds4.h ds4_image.h ds4_ssd.h ds4_distributed.h ds4_tp.h ds4_help.h ds4_prompt_prefix.h ds4_kvstore.h ds4_web.h linenoise.h ds4_json.h
 	$(CC) $(CFLAGS) -c -o $@ ds4_agent.c
 
 ds4_web.o: ds4_web.c ds4_web.h
@@ -933,10 +950,10 @@ ds4_web.o: ds4_web.c ds4_web.h
 ds4_kvstore.o: ds4_kvstore.c ds4_kvstore.h ds4.h ds4_ssd.h
 	$(CC) $(CFLAGS) -c -o $@ ds4_kvstore.c
 
-ds4_test.o: tests/ds4_test.c ds4_server.c ds4.h ds4_image.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_kvstore.h rax.h ds4_prompt_prefix.h
+ds4_test.o: tests/ds4_test.c ds4_server.c ds4.h ds4_image.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_kvstore.h rax.h ds4_prompt_prefix.h ds4_json.h
 	$(CC) $(CFLAGS) -Wno-unused-function -c -o $@ tests/ds4_test.c
 
-ds4_agent_test.o: tests/ds4_agent_test.c ds4_agent.c ds4.h ds4_ssd.h ds4_distributed.h ds4_tp.h ds4_help.h ds4_prompt_prefix.h ds4_kvstore.h ds4_web.h linenoise.h
+ds4_agent_test.o: tests/ds4_agent_test.c ds4_agent.c ds4.h ds4_image.h ds4_ssd.h ds4_distributed.h ds4_tp.h ds4_help.h ds4_prompt_prefix.h ds4_kvstore.h ds4_web.h linenoise.h ds4_json.h
 	$(CC) $(CFLAGS) -Wno-unused-function -c -o $@ tests/ds4_agent_test.c
 
 tests/cuda_long_context_smoke.o: tests/cuda_long_context_smoke.c ds4_gpu.h
@@ -948,7 +965,7 @@ rax.o: rax.c rax.h rax_malloc.h
 linenoise.o: linenoise.c linenoise.h
 	$(CC) $(CFLAGS) -c -o $@ linenoise.c
 
-ds4_cpu.o: ds4.c ds4.h ds4_ssd.h ds4_distributed.h ds4_gpu.h ds4_gpu_tp.h
+ds4_cpu.o: ds4.c ds4.h metal/trellis.h ds4_ssd.h ds4_distributed.h ds4_gpu.h ds4_gpu_tp.h
 	$(CC) $(CFLAGS) -Wno-unused-function -DDS4_NO_GPU -c -o $@ ds4.c
 
 ds4_cli_cpu.o: ds4_cli.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_prompt_prefix.h linenoise.h
@@ -957,7 +974,7 @@ ds4_cli_cpu.o: ds4_cli.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_prompt
 ds4_gpu_args_cpu.o: ds4_gpu_args.c ds4_gpu_args.h ds4_gpu_mgpu.h
 	$(CC) $(CFLAGS) -DDS4_NO_GPU -c -o $@ ds4_gpu_args.c
 
-ds4_server_cpu.o: ds4_server.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_kvstore.h rax.h
+ds4_server_cpu.o: ds4_server.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_kvstore.h rax.h ds4_json.h
 	$(CC) $(CFLAGS) -DDS4_NO_GPU -c -o $@ ds4_server.c
 
 ds4_bench_cpu.o: ds4_bench.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h
@@ -966,7 +983,7 @@ ds4_bench_cpu.o: ds4_bench.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h
 ds4_eval_cpu.o: ds4_eval.c ds4_eval_cases.h ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h
 	$(CC) $(CFLAGS) -DDS4_NO_GPU -c -o $@ ds4_eval.c
 
-ds4_agent_cpu.o: ds4_agent.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_prompt_prefix.h ds4_kvstore.h ds4_web.h linenoise.h
+ds4_agent_cpu.o: ds4_agent.c ds4.h ds4_image.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_prompt_prefix.h ds4_kvstore.h ds4_web.h linenoise.h ds4_json.h
 	$(CC) $(CFLAGS) -DDS4_NO_GPU -c -o $@ ds4_agent.c
 
 ds4_metal.o: ds4_metal.m ds4_metal_device.h ds4.h ds4_gpu.h ds4_gpu_tp.h ds4_deepseek41_gpu.h ds4_image.h $(METAL_SRCS)
@@ -1088,7 +1105,7 @@ tests/test_linux_memory: tests/test_linux_memory.c ds4_linux_memory.h
 	$(CC) $(CFLAGS) -I. -o $@ $<
 
 tests/test_rocm_memory: tests/test_rocm_memory.cu ds4_rocm_memory.h ds4_linux_memory.h
-	$(HIPCC) $(ROCM_CFLAGS) -I. -o $@ $<
+	$(HIPCC) $(ROCM_CFLAGS) -I. -o $@ $< $(ROCM_LDLIBS)
 
 .PHONY: test-linux-memory test-rocm-memory
 test-linux-memory: tests/test_linux_memory
@@ -1142,7 +1159,7 @@ tests/test_engram: tests/test_engram.c ds4_engram.c ds4_engram.h
 test-engram: tests/test_engram
 	./tests/test_engram
 
-tests/test_deepseek41_gguf.o: tests/test_deepseek41_gguf.c ds4.c ds4.h ds4_engram.h
+tests/test_deepseek41_gguf.o: tests/test_deepseek41_gguf.c ds4.c ds4.h ds4_engram.h metal/trellis.h
 	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -Wno-unused-function -DDS4_NO_GPU -I. -c -o $@ $<
 
 tests/test_deepseek41_gguf: tests/test_deepseek41_gguf.o ds4_engram.c $(filter-out ds4_cpu.o,$(CPU_CORE_OBJS))
@@ -1245,7 +1262,7 @@ endif
 
 ds4.o ds4_cpu.o ds4_cpu_test_hooks.o ds4_cuda_test_hooks.o ds4_metal.o ds4_cuda.o ds4_rocm.o tests/test_qwen4_cuda.o tests/test_qwen4_kernels.o tests/test_qwen4_ngram_state.o tests/test_qwen4_mtp_prefill.o tests/test_qwen4_mtp_policy.o tests/test_qwen4_memory.o: ds4_qwen4_vision.h
 
-ds4_cuda.o: ds4_cuda.cu ds4_gpu.h ds4_gpu_copy.h ds4_gpu_tp.h ds4_gpu_mgpu.h ds4_linux_memory.h ds4_deepseek41_gpu.h ds4_deepseek41_cuda.cuh ds4_glm53_vision_gpu.cuh ds4_deepseek4_vision_gpu.cuh ds4_qwen4_cuda.cuh ds4_image.h ds4_iq2_tables_cuda.inc cuda/mmq/ds4_mmq.h ds4_qwen4_index.cuh ds4_qwen4_conv.cuh
+ds4_cuda.o: ds4_cuda.cu ds4_trellis.cuh metal/trellis.h ds4_gpu.h ds4_gpu_copy.h ds4_gpu_tp.h ds4_gpu_mgpu.h ds4_linux_memory.h ds4_deepseek41_gpu.h ds4_deepseek41_cuda.cuh ds4_glm53_vision_gpu.cuh ds4_deepseek4_vision_gpu.cuh ds4_qwen4_cuda.cuh ds4_mistral5_cuda.cuh ds4_image.h ds4_iq2_tables_cuda.inc cuda/mmq/ds4_mmq.h ds4_qwen4_index.cuh ds4_qwen4_conv.cuh
 	$(NVCC) $(NVCCFLAGS) -c -o $@ ds4_cuda.cu
 
 # Vendored mmq pieces (see cuda/mmq/VENDOR.md).  ds4_mmq.cu transitively
@@ -1272,7 +1289,7 @@ cuda/mmq/mmvq.o: cuda/mmq/mmvq.cu cuda/mmq/mmvq.cuh cuda/mmq/common.cuh cuda/mmq
 cuda/mmq/ds4_repack.o: cuda/mmq/ds4_repack.cu cuda/mmq/ds4_repack.h
 	$(NVCC) $(NVCCFLAGS) -std=c++17 -c -o $@ $<
 
-ds4_rocm.o: ds4_rocm.cu ds4_rocm.h ds4_rocm_memory.h ds4_linux_memory.h ds4_gpu.h ds4_gpu_tp.h ds4_deepseek41_gpu.h ds4_deepseek41_cuda.cuh ds4_glm53_vision_gpu.cuh ds4_deepseek4_vision_gpu.cuh ds4_image.h ds4_qwen4_vision.h ds4_iq2_tables_cuda.inc $(ROCM_SRCS) ds4_qwen4_index.cuh ds4_qwen4_conv.cuh
+ds4_rocm.o: ds4_rocm.cu ds4_trellis.cuh metal/trellis.h ds4_rocm.h ds4_rocm_memory.h ds4_linux_memory.h ds4_gpu.h ds4_gpu_tp.h ds4_deepseek41_gpu.h ds4_deepseek41_cuda.cuh ds4_glm53_vision_gpu.cuh ds4_deepseek4_vision_gpu.cuh ds4_mistral5_cuda.cuh ds4_image.h ds4_qwen4_vision.h ds4_iq2_tables_cuda.inc $(ROCM_SRCS) ds4_qwen4_index.cuh ds4_qwen4_conv.cuh
 	$(HIPCC) $(ROCM_CFLAGS) -c -o $@ ds4_rocm.cu
 
 cuda/mmq/ds4_ggml_stubs.rocm.o: cuda/mmq/ds4_ggml_stubs.cu cuda/mmq/ds4_ggml_stubs.h cuda/mmq/common.cuh cuda/mmq/vendors/hip.h ds4_rocm_memory.h ds4_linux_memory.h
@@ -1329,7 +1346,7 @@ tests/test_gpu_args.o: tests/test_gpu_args.c ds4_gpu_args.h ds4_gpu_mgpu.h
 tests/test_gpu_args: tests/test_gpu_args.o ds4_gpu_args_cpu.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-ds4_cpu_test_hooks.o: ds4.c ds4.h ds4_image.h ds4_gpu.h ds4_gpu_mgpu.h ds4_layer_pack.h
+ds4_cpu_test_hooks.o: ds4.c ds4.h metal/trellis.h ds4_image.h ds4_gpu.h ds4_gpu_mgpu.h ds4_layer_pack.h
 	$(CC) $(CFLAGS) -Wno-unused-function -DDS4_NO_GPU -DDS4_TEST_HOOKS -c -o $@ ds4.c
 
 tests/test_engine_mgpu_placement.o: tests/test_engine_mgpu_placement.c ds4.h ds4_gpu_mgpu.h ds4_layer_pack.h
@@ -1420,7 +1437,7 @@ tests/test_gpu_lookup_cache_strict.o: tests/test_gpu_lookup_cache_strict.c ds4_g
 tests/test_gpu_lookup_cache_strict: tests/test_gpu_lookup_cache_strict.o ds4_cuda.o ds4_image.o $(MMQ_OBJS)
 	$(NVCC) $(NVCCFLAGS) -o $@ $^ $(CUDA_LDLIBS)
 
-ds4_cuda_test_hooks.o: ds4.c ds4.h ds4_gpu.h ds4_gpu_mgpu.h ds4_gpu_tp.h ds4_layer_pack.h
+ds4_cuda_test_hooks.o: ds4.c ds4.h metal/trellis.h ds4_gpu.h ds4_gpu_mgpu.h ds4_gpu_tp.h ds4_layer_pack.h
 	$(CC) $(CFLAGS) -Wno-unused-function -DDS4_TEST_HOOKS -I$(CUDA_HOME)/include -c -o $@ ds4.c
 
 tests/test_engine_mgpu_refusal.o: tests/test_engine_mgpu_refusal.c ds4.h ds4_gpu_mgpu.h
@@ -1467,11 +1484,11 @@ else
 	$(DS4_LINK) -o $@ ds4_test.o ds4_help.o ds4_kvstore.o rax.o $(CORE_OBJS) $(DS4_LINK_LIBS)
 endif
 
-ds4_agent_test: ds4_agent_test.o ds4_help.o ds4_prompt_prefix.o ds4_web.o ds4_kvstore.o linenoise.o ds4_gpu_args.o $(CORE_OBJS)
+ds4_agent_test: ds4_agent_test.o ds4_help.o ds4_prompt_prefix.o ds4_web.o ds4_kvstore.o linenoise.o $(CORE_OBJS)
 ifeq ($(UNAME_S),Darwin)
-	$(CC) $(CFLAGS) -o $@ $^ $(METAL_LDLIBS)
+	$(CC) $(CFLAGS) -o $@ ds4_agent_test.o ds4_help.o ds4_prompt_prefix.o ds4_web.o ds4_kvstore.o linenoise.o $(CORE_OBJS) $(METAL_LDLIBS)
 else
-	$(DS4_LINK) -o $@ $^ $(DS4_LINK_LIBS)
+	$(DS4_LINK) -o $@ ds4_agent_test.o ds4_help.o ds4_prompt_prefix.o ds4_web.o ds4_kvstore.o linenoise.o $(CORE_OBJS) $(DS4_LINK_LIBS)
 endif
 
 tests/test_prompt_prefix.o: tests/test_prompt_prefix.c ds4_prompt_prefix.h
@@ -1544,6 +1561,11 @@ mxfp4-dot-test: tests/test_mxfp4_dot.c
 .PHONY: test-download-model
 test-download-model:
 	python3 tests/test_model_download.py
+
+.PHONY: test-mistral5
+test-mistral5: ds4
+	$(MAKE) -C gguf-tools quants-shared
+	python3 tests/test_mistral5_parity.py
 
 .PHONY: test-quality-api
 # Only the scorer's JSON parser is needed; discard the unused engine entry point.
@@ -1634,9 +1656,9 @@ clean:
 	rm -f tests/test_metal_qwen4_mxfp4_stage
 
 # The active tokenizer includes generated Unicode classes.
-ds4.o ds4_cpu.o ds4_cpu_test_hooks.o: ds4_qwen4_unicode.inc ds4_streaming_hotlist.inc ds4_streaming_hotlist_glm52.inc
+ds4.o ds4_cpu.o ds4_cpu_test_hooks.o: ds4_qwen4_unicode.inc
 
-ds4_verify_test_hooks.o: ds4.c ds4.h ds4_deepseek41_dspark.h ds4_gpu.h
+ds4_verify_test_hooks.o: ds4.c ds4.h metal/trellis.h ds4_deepseek41_dspark.h ds4_gpu.h
 	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -DDS4_TEST_HOOKS -Wno-unused-function -c -o $@ $<
 
 gguf-tools/quality-testing/score_official_verify.o: gguf-tools/quality-testing/score_official.c ds4.h
@@ -1686,76 +1708,11 @@ qwen4-rocm-qa-build:
 		DS4_LINK_LIBS="$(ROCM_LDLIBS)" \
 		NVCC="$(HIPCC)" NVCCFLAGS="$(ROCM_CFLAGS)" CUDA_LDLIBS="$(ROCM_LDLIBS)"
 
-# Hy4 uses this checkout. Keep the DeepSeek M1 engine and its matched
-# Metal sources together at the published revision in this repository.
-DS4_M1_REV := 6c165638bcdccf4f9fd29f4e9adaced0c8e064c4
-.PHONY: hy4 deepseek test-hy4 hy4-setup hy4-weights hy4-plan hy4-demo
-.PHONY: m1 deepseek-setup deepseek-plan deepseek-weights
-hy4 deepseek m1: DEBUG_FLAGS =
-hy4: hy4dsserve ds4-agent ds4-server
-m1: hy4 deepseek
-ds4_agent.o ds4_agent_test.o ds4_server.o ds4_test.o: m1_entry.h
-
-deepseek-setup: deepseek deepseek-weights
-	@echo 'Ready. Run ./ds4-agent --deepseek or ./ds4-server --deepseek.'
-
-deepseek-weights deepseek-plan:
-	python3 -B hy4/get_model.py ivp5/DeepSeek-V4.1-Flash-1017-ds4m1 "$${DEEPSEEK_MODEL_DIR:-models/deepseek_m1}" $(if $(filter deepseek-plan,$@),--plan)
-
-# Only setup and weights targets download files. The agent and
-# the installer use the same model directory, including paths with spaces.
-hy4-setup: hy4-weights hy4
-	@echo 'Ready. Run ./ds4-agent --hy4 or ./ds4-server --hy4. Try make hy4-demo for a checked file edit.'
-
-hy4-weights hy4-plan:
-	python3 -B hy4/get_model.py ivp5/Hy4-flash-ds4-m1 "$${HY4_MODEL_DIR:-models/hy4_served}" $(if $(filter hy4-plan,$@),--plan)
-
-hy4-demo: hy4
-	./tests/hy4-agent.sh
-
-ds4_agent.o ds4_agent_test.o: ds4_gpu_args.h ds4_gpu_mgpu.h ds4_tool_text.h agent_check.h agent_trial_options.h agent_workspace.h agent_workspace.inc agent_file_tools.h
-ds4_agent.o: hy4/agent.inc hy4/agent.h hy4/chat.h
-ds4_server.o ds4_test.o: hy4/agent.h hy4/chat.h hy4/server.inc ds4_gpu_args.h ds4_tool_text.h
-
-hy4dsserve: ds4
-	ln -f ds4 $@
-
-ds4.o ds4_cpu.o: ds4_hy4.h hy4/memory_guard.h hy4/row_mask.h hy4/agent.h hy4/tiles.h hy4/refill.h
-ds4_metal.o: ds4_metal_hy4.inc hy4/tiles.h hy4/refill.h
-
-test-hy4:
-	python3 -B -m unittest discover -s hy4 -p 'test_*.py'
-	python3 -B examples/replay.py --all
-
-# Recreate the matching source set together. Archives preserve old mtimes,
-# so refresh all patched inputs before asking the nested make to rebuild.
-DS4_M1_PATCHES := docs/deepseek-memory.patch docs/deepseek-prefill.patch docs/deepseek-check.patch docs/deepseek-shared.patch
-build/deepseek/.trained-$(DS4_M1_REV): $(DS4_M1_PATCHES)
-	git cat-file -e $(DS4_M1_REV)^{commit} || { echo "Fetch DeepSeek sources with git fetch origin $(DS4_M1_REV)"; exit 1; }
-	mkdir -p build/deepseek
-	/bin/bash -o pipefail -c 'git archive --format=tar $(DS4_M1_REV) | tar -xf - -C build/deepseek'
-	@for patch in $(DS4_M1_PATCHES); do git apply --directory=build/deepseek "$$patch" || exit 1; done
-	touch build/deepseek/ds4.c build/deepseek/ds4_help.c build/deepseek/ds4_agent.c build/deepseek/ds4_metal.m
-	touch $@
-
-deepseek: ds4-agent ds4-server build/deepseek/.trained-$(DS4_M1_REV)
-	$(MAKE) -C build/deepseek DEBUG_FLAGS="$(DEBUG_FLAGS)" ds4_agent.o
-	$(MAKE) -C build/deepseek DEBUG_FLAGS="$(DEBUG_FLAGS)" LDLIBS="$(LDLIBS) -Wl,-dead_strip" ds4 ds4-agent ds4-server
-
-.PHONY: test-hy4-agent
-test-hy4-agent: ds4-agent test-hy4-row-mask test-hy4-refill
-	mkdir -p build
-	$(CC) $(CFLAGS) -Wno-unused-function -o build/hy4_agent_test tests/hy4_agent_test.c $(CORE_OBJS) ds4_help.o ds4_prompt_prefix.o ds4_web.o ds4_kvstore.o linenoise.o ds4_gpu_args.o $(METAL_LDLIBS)
-	./build/hy4_agent_test
-
-.PHONY: test-hy4-refill
-test-hy4-refill:
-	mkdir -p build
-	$(CC) $(CFLAGS) -UNDEBUG -o build/hy4_refill_test tests/hy4_refill_test.c
-	@dir=$$(mktemp -d build/refill.XXXXXXXX) && cd "$$dir" && ../hy4_refill_test
-
-.PHONY: test-hy4-row-mask
-test-hy4-row-mask:
-	mkdir -p build
-	$(CC) $(CFLAGS) -o build/hy4_row_mask_test tests/hy4_row_mask_test.c
-	./build/hy4_row_mask_test
+# DeepSeek V4.1 Flash 1214 on an M1 Max with 64 GB, a program of its own in m1max/
+.PHONY: deepseek deepseek-setup deepseek-plan
+deepseek:
+	$(MAKE) -C m1max
+deepseek-setup: deepseek
+	@python3 -B m1max/setup.py
+deepseek-plan:
+	@python3 -B m1max/setup.py plan

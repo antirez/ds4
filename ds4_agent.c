@@ -1,4 +1,5 @@
 #include "ds4.h"
+#include "ds4_image.h"
 #include "ds4_tool_text.h"
 #include "ds4_distributed.h"
 #include "ds4_gpu_args.h"
@@ -35,7 +36,6 @@
 #include <unistd.h>
 #ifdef __APPLE__
 #include <copyfile.h>
-#include <mach-o/dyld.h>
 #elif defined(__linux__)
 #include <sys/xattr.h>
 #endif
@@ -47,9 +47,13 @@ extern char **environ;
  * after Enter is pressed while the model is still busy. */
 int linenoiseEditInsert(struct linenoiseState *l, const char *c, size_t clen);
 
+static int set_nonblock(int fd, bool on, int *old_flags);
 static bool agent_parse_bool_default(const char *s, bool def);
 static int agent_read_file_bytes(const char *path, char **data, size_t *len,
                                  char *err, size_t errlen);
+static int agent_replace_file(const char *path, const char *data, size_t len,
+                              const char *expected, size_t expected_len,
+                              char *err, size_t errlen);
 
 /* ============================================================================
  * Configuration, Worker State, And Streaming Types
@@ -81,15 +85,9 @@ typedef struct {
     const char *gpu_vram_arg;
     const char *gpu_devices_arg;
     const char *chdir_path;
-    const char *check_path;
-    bool finish_on_check;
-    const char *trial_file;
-    const char *candidate;
-    const char *prepare;
-    const char *if_passing;
-    bool check_edits;
     bool non_interactive;
     bool edit_upto;
+    bool loop_escaping;
 } agent_config;
 
 typedef enum {
@@ -110,6 +108,7 @@ typedef struct {
     unsigned prefill_label;
     double prefill_tps;
     int generated;
+    bool compact_thinking;
     double gen_tps;
     bool greedy_sampling;
     int ctx_used;
@@ -141,16 +140,24 @@ typedef struct {
 
 static void chatlog_byte(agent_chatlog *log, const char *role, unsigned char c);
 
-#include "agent_workspace.h"
+/* Keep the bytes we saw, even when the tool's path is reused or deleted. */
+typedef struct {
+    uint8_t *data;
+    size_t len;
+} agent_image_file;
+
+typedef struct {
+    ds4_vision_span *spans;
+    agent_image_file *files;
+    size_t count, cap;
+} agent_images;
 
 typedef struct {
     ds4_engine *engine;
     agent_config *cfg;
     ds4_session *session;
     ds4_tokens transcript;
-    ds4_vision_span *images;
-    size_t image_count;
-    size_t image_cap;
+    agent_images images;
     agent_chatlog chatlog;
     bool chatlog_needs_prompt;
     char *cache_dir;
@@ -161,16 +168,15 @@ typedef struct {
     char *legacy_session_path_to_delete;
     bool user_activity;
     bool session_dirty;
-    int compact_prompt_tokens;
     pthread_t thread;
     pthread_mutex_t mu;
     pthread_cond_t cond;
     int wake_fd[2];
     FILE *trace;
-    bool wake_pending, foreground;
+    bool wake_pending;
     bool stop;
     bool interrupt;
-    bool initialized, dispatching;
+    bool initialized;
     bool save_requested;
     bool compact_requested;
     bool power_requested;
@@ -185,8 +191,6 @@ typedef struct {
     char *out;
     size_t out_len;
     size_t out_cap;
-    char *display;
-    size_t display_cap;
     ds4_web *web;
     bool web_approval_pending;
     bool web_approval_answered;
@@ -199,13 +203,13 @@ typedef struct {
     bool datetime_context_injected;
     agent_hints hints;
     int last_system_prompt_reminder_at;
-    agent_workspace files;
-    bool check_retried, check_complete;
-    const char *preparing;
-    agent_bash_job *bash_jobs, *shell_io;
-    pthread_t shell_thread;
-    int shell_fd[2];
-    bool shell_started, shell_stop;
+    char more_path[PATH_MAX];
+    int more_next_line;
+    off_t more_byte_offset;
+    bool more_mid_line;
+    bool more_bare;
+    bool more_valid;
+    agent_bash_job *bash_jobs;
     int next_bash_job_id;
     bool raw_mode_needs_restore;
 } agent_worker;
@@ -235,6 +239,7 @@ typedef struct {
     bool format_thinking;
     bool format_markdown;
     bool in_think;
+    bool think_block_open;
     bool color_open;
     bool use_color;
     bool last_output_newline;
@@ -247,7 +252,7 @@ typedef struct {
     char md_hint_prefix[sizeof("> **Hint:**") - 1];
     size_t md_hint_prefix_len;
     char md_inline[4096];
-    size_t md_inline_len, md_inline_open;
+    size_t md_inline_len;
     bool md_escape;
     bool md_code_block;
     bool md_fence_info;
@@ -304,6 +309,7 @@ typedef struct {
     size_t part_count;
     size_t part_cap;
     ds4_vision_embedding *images;
+    agent_image_file *files;
     size_t image_count;
     size_t image_cap;
 } agent_tool_observation;
@@ -313,6 +319,7 @@ typedef enum {
     AGENT_TOOL_SYNTAX_GLM,
     AGENT_TOOL_SYNTAX_DSML41,
     AGENT_TOOL_SYNTAX_QWEN,
+    AGENT_TOOL_SYNTAX_MISTRAL5,
 } agent_tool_syntax;
 
 typedef enum {
@@ -326,6 +333,7 @@ typedef enum {
 typedef struct {
     agent_tool_syntax syntax;
     agent_dsml_state state;
+    char search_tail[64];
     size_t search_len;
     char *raw;
     size_t raw_len;
@@ -335,10 +343,8 @@ typedef struct {
     char *param_name;
     bool param_is_string;
     size_t param_value_start;
-    size_t close_at;
-    unsigned bar_len;
     bool param_close_prefix;
-    bool glm_after_call, glm_in_key, qwen_closed;
+    bool glm_after_call;
     agent_tool_calls calls;
     char error[160];
 } agent_dsml_parser;
@@ -362,7 +368,8 @@ typedef struct {
     agent_tool_param_kind param_kind;
     char tool_name[64];
     char param_name[64];
-    size_t shown, field_len;
+    char param_end_tail[64];
+    size_t param_end_len;
     bool read_style;
     bool read_prefix_rendered;
     bool read_line_rendered;
@@ -372,9 +379,17 @@ typedef struct {
     char read_whole[8];
     char tool_path[512];
     bool code_param_active;
+    enum {
+        M5_VIZ_CALL, M5_VIZ_KEY, M5_VIZ_VALUE, M5_VIZ_STRING,
+        M5_VIZ_AFTER_VALUE, M5_VIZ_STOP
+    } mistral_state;
+    size_t mistral_pos;
 } agent_tool_visualizer;
 
-typedef uint32_t agent_dsml_marker_detector;
+typedef struct {
+    char tail[32];
+    size_t len;
+} agent_dsml_marker_detector;
 
 typedef struct {
     agent_token_renderer *renderer;
@@ -399,12 +414,11 @@ typedef struct {
 } agent_stream_renderer;
 
 typedef struct {
-    size_t start, seen, through;
-    int lines;
-    bool text, done;
+    bool active;
+    bool done;
 } agent_edit_upto_forcer;
 
-static volatile sig_atomic_t agent_sigint, agent_signal_writer = -1;
+static volatile sig_atomic_t agent_sigint;
 static agent_worker *agent_completion_worker;
 
 static void worker_apply_pending_power(agent_worker *w);
@@ -418,14 +432,15 @@ static int agent_web_confirm(void *privdata, const char *message,
 static void agent_web_log(void *privdata, const char *message);
 static bool agent_preflight_edit_old(agent_worker *w, const agent_tool_call *call,
                                      char *err, size_t err_len);
-enum { AGENT_SYNC_NEW = -2, AGENT_SYNC_CURRENT = -1 };
 static int agent_worker_sync_tokens(agent_worker *w, const ds4_tokens *tokens,
-                                    bool publish_progress, int round,
+                                    const agent_images *images,
+                                    bool publish_progress,
                                     char *err, size_t err_len);
 static int agent_read_default_lines(agent_worker *w);
 static int agent_compact_reserve_tokens(agent_worker *w);
 
 static agent_tool_syntax agent_tool_syntax_for_engine(ds4_engine *engine) {
+    if (ds4_engine_is_mistral5(engine)) return AGENT_TOOL_SYNTAX_MISTRAL5;
     if (ds4_engine_is_qwen4(engine)) return AGENT_TOOL_SYNTAX_QWEN;
     return ds4_engine_is_glm_dsa(engine) ? AGENT_TOOL_SYNTAX_GLM
          : ds4_engine_is_deepseek41(engine) ? AGENT_TOOL_SYNTAX_DSML41
@@ -440,6 +455,7 @@ static const char *agent_dsml_tag_name(agent_tool_syntax syntax, const char *nam
 }
 
 static const char *agent_tool_start(agent_tool_syntax syntax) {
+    if (syntax == AGENT_TOOL_SYNTAX_MISTRAL5) return "[TOOL_CALLS]";
     if (syntax == AGENT_TOOL_SYNTAX_GLM || syntax == AGENT_TOOL_SYNTAX_QWEN) return "<tool_call>";
     return syntax == AGENT_TOOL_SYNTAX_DSML41 ? "<｜DSML｜ calls>" : "<｜DSML｜tool_calls>";
 }
@@ -478,10 +494,8 @@ static int agent_worker_effective_ctx_size(const agent_worker *w) {
  */
 
 static void agent_sigint_handler(int sig) {
-    int saved = errno, fd = agent_signal_writer;
-    if (sig == SIGINT) agent_sigint = 1;
-    if (fd >= 0) while (write(fd, "!", 1) < 0 && errno == EINTR) {}
-    errno = saved;
+    (void)sig;
+    agent_sigint = 1;
 }
 
 static void *xmalloc(size_t n) {
@@ -517,40 +531,26 @@ static void *xrealloc(void *ptr, size_t n) {
     return p;
 }
 
-static void agent_worker_images_clear(agent_worker *w) {
-    if (!w) return;
-    for (size_t i = 0; i < w->image_count; i++)
-        ds4_vision_embedding_free(&w->images[i].embedding);
-    free(w->images);
-    w->images = NULL;
-    w->image_count = 0;
-    w->image_cap = 0;
+static void agent_images_free(agent_images *images) {
+    for (size_t i = 0; i < images->count; i++) {
+        ds4_vision_embedding_free(&images->spans[i].embedding);
+        free(images->files[i].data);
+    }
+    free(images->files);
+    free(images->spans);
+    memset(images, 0, sizeof(*images));
 }
 
-static void agent_worker_images_append(agent_worker *w,
-                                       ds4_vision_span *spans,
-                                       size_t count) {
-    if (!count) return;
-    if (w->image_count + count > w->image_cap) {
-        size_t cap = w->image_cap ? w->image_cap : 4;
-        while (cap < w->image_count + count) cap *= 2;
-        w->images = xrealloc(w->images, cap * sizeof(w->images[0]));
-        w->image_cap = cap;
+static void agent_images_append(agent_images *images, ds4_vision_span span,
+                                agent_image_file file) {
+    if (images->count == images->cap) {
+        size_t cap = images->cap ? images->cap * 2 : 4;
+        images->spans = xrealloc(images->spans, cap * sizeof(*images->spans));
+        images->files = xrealloc(images->files, cap * sizeof(*images->files));
+        images->cap = cap;
     }
-    memcpy(w->images + w->image_count, spans, count * sizeof(spans[0]));
-    w->image_count += count;
-    memset(spans, 0, count * sizeof(spans[0]));
-}
-
-static bool agent_worker_images_fit_tokens(const agent_worker *w,
-                                           const ds4_tokens *tokens) {
-    if (!w || !tokens) return false;
-    for (size_t i = 0; i < w->image_count; i++) {
-        uint64_t end = (uint64_t)w->images[i].token_start +
-                       w->images[i].embedding.token_count;
-        if (end > (uint64_t)tokens->len) return false;
-    }
-    return true;
+    images->spans[images->count] = span;
+    images->files[images->count++] = file;
 }
 
 static void write_all(int fd, const char *p, size_t n) {
@@ -573,84 +573,51 @@ typedef struct {
     char *ptr;
     size_t len;
     size_t cap;
-    size_t limit;
-    bool truncated;
-} agent_buf;
+} agent_input_buf;
 
-#define AGENT_TOOL_MAX_BYTES (128 * 1024)
-
-/* Every streaming buffer grows geometrically, including one fed one byte
- * at a time. Keep the limit (and its UTF-8 policy) in agent_buf_append. */
-static void append_bytes(char **data, size_t *len, size_t *cap, const char *s, size_t n) {
+static void agent_input_buf_append(agent_input_buf *b, const char *s, size_t n) {
     if (!n) return;
-    size_t need = *len + n + 1;
-    if (need > *cap) {
-        size_t next = *cap ? 2 * *cap : 256;
-        *cap = need > next ? need : next;
-        *data = xrealloc(*data, *cap);
+    if (b->len + n + 1 > b->cap) {
+        size_t cap = b->cap ? b->cap * 2 : 4096;
+        while (cap < b->len + n + 1) cap *= 2;
+        b->ptr = xrealloc(b->ptr, cap);
+        b->cap = cap;
     }
-    memcpy(*data + *len, s, n);
-    *len += n;
-    (*data)[*len] = '\0';
+    memcpy(b->ptr + b->len, s, n);
+    b->len += n;
+    b->ptr[b->len] = '\0';
 }
 
-static size_t agent_utf8_need(unsigned char c) {
-    if (c < 0x80) return 1;
-    if (c >= 0xc2 && c <= 0xdf) return 2;
-    if (c >= 0xe0 && c <= 0xef) return 3;
-    if (c >= 0xf0 && c <= 0xf4) return 4;
-    return 1;
-}
-
-static void agent_buf_append(agent_buf *b, const char *s, size_t n) {
-    if (!n || b->truncated) return;
-    const size_t max = b->limit ? b->limit : SIZE_MAX - 1;
-    size_t room = max > b->len ? max - b->len : 0;
-    append_bytes(&b->ptr, &b->len, &b->cap, s, n < room ? n : room);
-    if (n <= room) return;
-    b->truncated = true;
-    /* A character can start in the previous chunk, even when room is zero. */
-    for (size_t k = 1; k <= b->len && k <= 3; k++) {
-        unsigned char c = b->ptr[b->len - k];
-        if ((c & 0xc0) == 0x80) continue;
-        if (agent_utf8_need(c) > k) b->ptr[b->len -= k] = 0;
-        break;
-    }
-}
-
-static void agent_buf_puts(agent_buf *b, const char *s) {
-    agent_buf_append(b, s, strlen(s));
-}
-
-static char *agent_buf_take(agent_buf *b) {
-    if (b->truncated) {
-        b->truncated = false;
-        b->limit = 0;
-        agent_buf_puts(b, "\n[Output truncated at the tool byte limit. Narrow the request.]\n");
-    }
-    char *p = b->ptr ? b->ptr : xstrdup("");
+static char *agent_input_buf_take(agent_input_buf *b) {
+    if (!b->ptr) return xstrdup("");
+    char *p = b->ptr;
     memset(b, 0, sizeof(*b));
     return p;
 }
 
-static void agent_buf_free(agent_buf *b) {
+static void agent_input_buf_free(agent_input_buf *b) {
     free(b->ptr);
     memset(b, 0, sizeof(*b));
 }
 
-static uint64_t parse_uint_range(const char *s, const char *opt, uint64_t min, uint64_t max) {
-    char *end;
-    errno = 0;
-    unsigned long long v = strtoull(s, &end, 10);
-    if (end == s || *end || errno == ERANGE || strchr(s, '-') || v < min || v > max) {
+static int parse_int(const char *s, const char *opt) {
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (s[0] == '\0' || *end != '\0' || v <= 0 || v > INT32_MAX) {
         fprintf(stderr, "ds4-agent: invalid value for %s: %s\n", opt, s);
         exit(2);
     }
-    return (uint64_t)v;
+    return (int)v;
 }
 
-static int parse_int(const char *s, const char *opt) {
-    return (int)parse_uint_range(s, opt, 1, INT_MAX);
+static int parse_nonnegative_int(const char *s, const char *opt) {
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (s[0] == '\0' || *end != '\0' || v < 0 || v > INT32_MAX) {
+        fprintf(stderr, "ds4-agent: invalid value for %s: %s\n", opt, s);
+        exit(2);
+    }
+    return (int)v;
 }
 
 static bool parse_power_percent(const char *arg, int *out) {
@@ -691,10 +658,21 @@ static bool agent_slash_command_known(const char *cmd) {
            agent_slash_command_with_args(cmd, "/think") ||
            agent_slash_command_with_args(cmd, "/steer") ||
            agent_slash_command_with_args(cmd, "/hints") ||
+           agent_slash_command_with_args(cmd, "/loop-escaping") ||
            agent_slash_command_with_args(cmd, "/switch") ||
            agent_slash_command_with_args(cmd, "/del") ||
            agent_slash_command_with_args(cmd, "/strip") ||
            agent_slash_command_with_args(cmd, "/history");
+}
+
+static uint64_t parse_u64(const char *s, const char *opt) {
+    char *end = NULL;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (s[0] == '\0' || *end != '\0' || v == 0) {
+        fprintf(stderr, "ds4-agent: invalid value for %s: %s\n", opt, s);
+        exit(2);
+    }
+    return (uint64_t)v;
 }
 
 static float parse_float_range(const char *s, const char *opt, float min, float max) {
@@ -740,33 +718,7 @@ static double now_sec(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1.0e-9;
 }
 
-static const char hy_controls[] =
-    "  /new, /clear  Discard this conversation and read cursor. Startup context and files remain.\n"
-    "  /read FILE.ext REQUEST   Read one small local file before the first model call.\n"
-    "  /quit, /exit  Leave the agent.    /help  Show these controls.\n"
-    "  /apply        In preview mode only, authorize one new turn after a preview.\n"
-    "Start a request with a word, e.g. 'Read src/file.c'. Other slash commands stay local.\n";
-
 static void usage(FILE *fp, const char *topic) {
-    const char *serve=getenv("HY4_SERVE");
-    if (serve && !strcmp(serve,"agent")) {
-        fputs("Usage: ./ds4-agent --hy4 [--chdir DIR] [-p REQUEST] [-n TOKEN_LIMIT]\n"
-              "The agent can change files directly. Its working directory is not a sandbox.\n"
-              "  --propose FILE --check TEST -p REQUEST [--chdir EMPTY_DIR]\n"
-              "      Check a copy in a fresh directory. Leave the original alone.\n"
-              "      PROPOSED means the copy changed and passed your test. Inspect the diff.\n"
-              "      UNCHANGED means the original passed. Neither reply proves the model ran.\n"
-              "  --candidate /FILE   Try before inference. Repeat once for two isolated checks.\n"
-              "  --prepare /EXEC     With --propose, run a local fixer beside the first check.\n"
-              "  --trial-file /FILE  Replace the original on success. See HY4.md for options.\n"
-              "  --prefix-file FILE  Preload alternating USER: and ASSISTANT: turns.\n"
-              "  --check /TEST       Run a project check before each interactive answer.\n"
-              "  --finish-on-check   End each repair at its first passing edit.\n"
-              "  --non-interactive   Use with -p for a single request.\n"
-              "Without -p, enter one request per line.\n",fp);
-        fputs(hy_controls,fp);
-        return;
-    }
     ds4_help_print(fp, DS4_HELP_AGENT, topic);
 }
 
@@ -778,17 +730,9 @@ static const char *need_arg(int *i, int argc, char **argv, const char *opt) {
     return argv[++(*i)];
 }
 
-static const char *agent_focus_file;
-static const char *agent_receipt[2]; /* unchanged, changed */
-#include "agent_trial_options.h"
-
-static const char agent_builtin_system[]="You are a helpful coding assistant running inside ds4-agent.";
 static agent_config parse_options(int argc, char **argv) {
-    agent_review_only = false;
-    agent_other_candidate = NULL;
-    agent_focus_file = NULL;
-    agent_receipt[0] = agent_receipt[1] = NULL;
     agent_config c = {
+        .loop_escaping = true,
         .engine = {
             .model_path = "ds4flash.gguf",
             .backend = default_backend(),
@@ -796,8 +740,9 @@ static agent_config parse_options(int argc, char **argv) {
             .mtp_margin = 3.0f,
         },
         .gen = {
-            .system = agent_builtin_system,
-            .n_predict = 50000,
+            .system = "You are a helpful coding assistant running inside ds4-agent.",
+            /* A single reply can span several context compactions. */
+            .n_predict = 1000000,
             .ctx_size = 100000,
             .sampling.temperature = DS4_DEFAULT_TEMPERATURE,
             .sampling.top_p = DS4_DEFAULT_TOP_P,
@@ -894,6 +839,8 @@ static agent_config parse_options(int argc, char **argv) {
             c.gen.raw_prompt = true;
         } else if (!strcmp(arg, "--edit-upto")) {
             c.edit_upto = true;
+        } else if (!strcmp(arg, "--no-loop-escaping")) {
+            c.loop_escaping = false;
         } else if (!strcmp(arg, "-sys") || !strcmp(arg, "--system")) {
             c.gen.system = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--trace")) {
@@ -933,7 +880,7 @@ static agent_config parse_options(int argc, char **argv) {
             c.gen.sampling.temperature = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 100.0f);
             c.gen.sampling.temperature_set = true;
         } else if (!strcmp(arg, "--top-k")) {
-            c.gen.sampling.top_k = (int)parse_uint_range(need_arg(&i, argc, argv, arg), arg, 0, INT_MAX);
+            c.gen.sampling.top_k = parse_nonnegative_int(need_arg(&i, argc, argv, arg), arg);
             c.gen.sampling.top_k_set = true;
         } else if (!strcmp(arg, "--presence-penalty")) {
             c.gen.sampling.presence_penalty = parse_float_range(need_arg(&i, argc, argv, arg), arg, -2.0f, 2.0f);
@@ -945,7 +892,7 @@ static agent_config parse_options(int argc, char **argv) {
             c.gen.sampling.min_p = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
             c.gen.sampling.min_p_set = true;
         } else if (!strcmp(arg, "--seed")) {
-            c.gen.seed = parse_uint_range(need_arg(&i, argc, argv, arg), arg, 1, UINT64_MAX);
+            c.gen.seed = parse_u64(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--think-level")) {
             if (!ds4_think_mode_parse_level(need_arg(&i, argc, argv, arg), &c.gen.think_mode)) {
                 fprintf(stderr, "ds4-agent: --think-level requires an integer from 0 to 100\n");
@@ -953,6 +900,8 @@ static agent_config parse_options(int argc, char **argv) {
             }
         } else if (!strcmp(arg, "--think")) {
             c.gen.think_mode = DS4_THINK_HIGH;
+        } else if (!strcmp(arg, "--think-low")) {
+            c.gen.think_mode = DS4_THINK_LOW;
         } else if (!strcmp(arg, "--think-max")) {
             c.gen.think_mode = DS4_THINK_MAX;
         } else if (!strcmp(arg, "--nothink")) {
@@ -980,10 +929,6 @@ static agent_config parse_options(int argc, char **argv) {
             c.engine.n_threads = parse_int(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--chdir")) {
             c.chdir_path = need_arg(&i, argc, argv, arg);
-        } else if (agent_trial_arg(&c,&i,argc,argv,arg)) {
-            continue;
-        } else if (!strcmp(arg, "--check-edits")) {
-            c.check_edits = true;
         } else if (!strcmp(arg, "--quality")) {
             c.engine.quality = true;
         } else if (!strcmp(arg, "--ngrams-in-ram")) {
@@ -1004,11 +949,16 @@ static agent_config parse_options(int argc, char **argv) {
             c.engine.ssd_streaming_cache_experts = experts;
             c.engine.ssd_streaming_cache_bytes = bytes;
         } else if (!strcmp(arg, "--ssd-streaming-full-layers")) {
-            int v = (int)parse_uint_range(need_arg(&i, argc, argv, arg), arg, 0, INT_MAX);
+            int v = parse_nonnegative_int(need_arg(&i, argc, argv, arg), arg);
             c.engine.ssd_streaming_full_layers = (uint32_t)v;
             c.engine.ssd_streaming_full_layers_set = true;
         } else if (!strcmp(arg, "--ssd-streaming-preload-experts")) {
-            c.engine.ssd_streaming_preload_experts = (uint32_t)parse_int(need_arg(&i, argc, argv, arg), arg);
+            int v = parse_int(need_arg(&i, argc, argv, arg), arg);
+            if (v <= 0) {
+                fprintf(stderr, "ds4-agent: --ssd-streaming-preload-experts must be positive\n");
+                exit(2);
+            }
+            c.engine.ssd_streaming_preload_experts = (uint32_t)v;
         } else if (!strcmp(arg, "--simulate-used-memory")) {
             if (!ds4_parse_gib_arg(need_arg(&i, argc, argv, arg),
                                    &c.engine.simulate_used_memory_bytes)) {
@@ -1017,7 +967,12 @@ static agent_config parse_options(int argc, char **argv) {
                 exit(2);
             }
         } else if (!strcmp(arg, "--prefill-chunk")) {
-            c.engine.prefill_chunk = (uint32_t)parse_int(need_arg(&i, argc, argv, arg), arg);
+            int v = parse_int(need_arg(&i, argc, argv, arg), arg);
+            if (v <= 0) {
+                fprintf(stderr, "ds4-agent: --prefill-chunk must be positive\n");
+                exit(2);
+            }
+            c.engine.prefill_chunk = (uint32_t)v;
         } else if (!strcmp(arg, "--power")) {
             c.engine.power_percent = parse_int(need_arg(&i, argc, argv, arg), arg);
             if (c.engine.power_percent < 1 || c.engine.power_percent > 100) {
@@ -1069,27 +1024,6 @@ static agent_config parse_options(int argc, char **argv) {
         c.engine.tp.role == DS4_TP_WORKER) {
         fprintf(stderr, "ds4-agent: --role worker is a serving mode; start workers with ./ds4\n");
         exit(2);
-    }
-    agent_finish_trial_options(&c);
-    if (agent_focus_file && (!c.non_interactive || !c.gen.prompt || c.gen.raw_prompt || c.edit_upto ||
-            !getenv("HY4_SERVE") || strcmp(getenv("HY4_SERVE"), "agent") ||
-            (getenv("DS4_M1_PREVIEW") && !strcmp(getenv("DS4_M1_PREVIEW"), "1")))) {
-        fprintf(stderr,"ds4-agent: --focus FILE needs --hy4 --non-interactive -p, without preview mode\n");
-        exit(2);
-    }
-    if (c.trial_file && (!c.check_path || !c.chdir_path || c.trial_file[0] != '/' ||
-                         !getenv("HY4_SERVE") || strcmp(getenv("HY4_SERVE"), "agent"))) {
-        fprintf(stderr, "ds4-agent: --trial-file needs --hy4, an absolute file, --chdir and --check\n");
-        exit(2);
-    }
-    if (c.check_path) {
-        const char *preview = getenv("DS4_M1_PREVIEW");
-        if ((!agent_session_check(&c) && (!c.non_interactive || !c.gen.prompt)) || c.gen.raw_prompt ||
-            (preview && !strcmp(preview, "1")) || c.check_path[0] != '/' ||
-            access(c.check_path, X_OK) != 0) {
-            fprintf(stderr, "ds4-agent: --check needs an executable and interactive --hy4 or --non-interactive -p, without raw or preview mode\n");
-            exit(2);
-        }
     }
     if (c.gen.raw_prompt && (!c.non_interactive || !c.gen.prompt)) {
         fprintf(stderr,
@@ -1392,20 +1326,22 @@ static const char agent_vision_tool_schema[] =
     "{\"name\":\"view_image\",\"description\":\"Open a local PNG or JPEG as a visual observation.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}";
 
 static char *agent_build_dsml_tools_prompt(bool edit_upto, bool vision) {
-    agent_buf out = {0};
-    agent_buf_puts(&out, agent_tools_prompt_intro);
-    agent_buf_puts(&out, edit_upto ? agent_tools_prompt_edit_upto : agent_tools_prompt_edit_exact);
-    const char *rest = agent_tools_prompt_after_edit;
-    if (vision) {
-        const char *rules = strstr(rest, "\n# Rules\n");
-        agent_buf_append(&out, rest, (size_t)(rules - rest));
-        agent_buf_puts(&out, "\n{\"type\":\"function\",\"function\":");
-        agent_buf_puts(&out, agent_vision_tool_schema);
-        agent_buf_puts(&out, "}\n");
-        rest = rules;
-    }
-    agent_buf_puts(&out, rest);
-    return agent_buf_take(&out);
+    const char *edit = edit_upto ? agent_tools_prompt_edit_upto
+                                 : agent_tools_prompt_edit_exact;
+    size_t a = strlen(agent_tools_prompt_intro);
+    size_t b = strlen(edit);
+    size_t c = strlen(agent_tools_prompt_after_edit);
+    const char *vision_start = "\n{\"type\":\"function\",\"function\":";
+    size_t v = vision ? strlen(vision_start) + strlen(agent_vision_tool_schema) + 2 : 0;
+    char *out = xmalloc(a + b + c + v + 1);
+    memcpy(out, agent_tools_prompt_intro, a);
+    memcpy(out + a, edit, b);
+    const char *rules = strstr(agent_tools_prompt_after_edit, "\n# Rules\n");
+    size_t schemas = (size_t)(rules - agent_tools_prompt_after_edit);
+    memcpy(out + a + b, agent_tools_prompt_after_edit, schemas);
+    if (vision) snprintf(out + a + b + schemas, v + 1, "%s%s}\n", vision_start, agent_vision_tool_schema);
+    memcpy(out + a + b + schemas + v, rules, c - schemas + 1);
+    return out;
 }
 
 static const char agent_glm_tools_prompt_intro[] =
@@ -1456,6 +1392,27 @@ static const char agent_glm_tool_schemas[] =
     "{\"name\":\"search\",\"description\":\"Search files.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"literal\",\"regex\"]},\"glob\":{\"type\":\"string\"},\"context\":{\"type\":\"integer\"},\"max_results\":{\"type\":\"integer\"},\"case_sensitive\":{\"type\":\"boolean\"}},\"required\":[\"query\"]}}\n"
     "{\"name\":\"list\",\"description\":\"List one directory.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}\n";
 
+static char *agent_build_glm_tools_prompt(bool edit_upto, bool vision) {
+    size_t schemas_len = strlen(agent_glm_tool_schemas);
+    const char *schemas = agent_glm_tool_schemas;
+    const char *edit = edit_upto ? agent_glm_tools_prompt_edit_upto
+                                 : agent_glm_tools_prompt_edit_exact;
+    size_t a = strlen(agent_glm_tools_prompt_intro);
+    size_t v = vision ? strlen(agent_vision_tool_schema) + 1 : 0;
+    size_t b = schemas_len + v;
+    size_t c = strlen(agent_glm_tools_prompt_after_schemas);
+    size_t d = strlen(edit);
+    size_t e = strlen(agent_glm_tools_prompt_rules_tail);
+    char *out = xmalloc(a + b + c + d + e + 1);
+    memcpy(out, agent_glm_tools_prompt_intro, a);
+    memcpy(out + a, schemas, schemas_len);
+    if (vision) snprintf(out + a + schemas_len, v + 1, "%s\n", agent_vision_tool_schema);
+    memcpy(out + a + b, agent_glm_tools_prompt_after_schemas, c);
+    memcpy(out + a + b + c, edit, d);
+    memcpy(out + a + b + c + d, agent_glm_tools_prompt_rules_tail, e + 1);
+    return out;
+}
+
 static const char agent_qwen_tools_prompt_intro[] =
     "You are a coding agent running in a local workspace. Use tools for local file and system work. "
     "Avoid printing large file contents or large code blocks as answers; create or edit files with tools, "
@@ -1487,29 +1444,31 @@ static const char agent_qwen_tools_prompt_after_schemas[] =
     "- Use whole=true only when the user explicitly asks for the complete file contents or when bounded chunks are insufficient for the task; add raw=true only when line numbers would corrupt the payload.\n"
     "- " AGENT_EDIT_TARGET_RULE "\n";
 
-/* Qwen wraps each line of the same GLM schema list. */
-static char *agent_build_xml_tools_prompt(bool qwen, bool edit_upto, bool vision) {
-    agent_buf out = {0};
-    agent_buf_puts(&out, qwen ? agent_qwen_tools_prompt_intro : agent_glm_tools_prompt_intro);
-    const char *schema = agent_glm_tool_schemas;
-    while (*schema) {
-        size_t len = strcspn(schema, "\n");
-        if (len) {
-            if (qwen) agent_buf_puts(&out, "\n{\"type\": \"function\", \"function\": ");
-            agent_buf_append(&out, schema, len);
-            agent_buf_puts(&out, qwen ? "}" : "\n");
-        }
-        schema += len;
-        if (*schema) schema++;
-        if (!*schema && vision) {
-            schema = agent_vision_tool_schema;
-            vision = false;
-        }
+/* the GLM schema list, each line wrapped as {"type": "function", "function": ...} */
+static char *agent_build_qwen_tools_prompt(bool edit_upto, bool vision) {
+    static const char wrap[] = "\n{\"type\": \"function\", \"function\": ";
+    const char *edit = edit_upto ? agent_glm_tools_prompt_edit_upto
+                                 : agent_glm_tools_prompt_edit_exact;
+    size_t lines = 1;
+    for (const char *q = agent_glm_tool_schemas; *q; q++) lines += *q == '\n';
+    size_t cap = strlen(agent_qwen_tools_prompt_intro) +
+                 strlen(agent_glm_tool_schemas) + lines * sizeof(wrap) +
+                 strlen(agent_qwen_tools_prompt_after_schemas) + strlen(edit) +
+                 strlen(agent_glm_tools_prompt_rules_tail) + 1;
+    if (vision) cap += strlen(wrap) + strlen(agent_vision_tool_schema) + 1;
+    char *out = xmalloc(cap);
+    size_t n = (size_t)snprintf(out, cap, "%s", agent_qwen_tools_prompt_intro);
+    const char *p = agent_glm_tool_schemas;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        if (len) n += (size_t)snprintf(out + n, cap - n, "%s%.*s}", wrap, (int)len, p);
+        p += len + (nl ? 1 : 0);
     }
-    agent_buf_puts(&out, qwen ? agent_qwen_tools_prompt_after_schemas : agent_glm_tools_prompt_after_schemas);
-    agent_buf_puts(&out, edit_upto ? agent_glm_tools_prompt_edit_upto : agent_glm_tools_prompt_edit_exact);
-    agent_buf_puts(&out, agent_glm_tools_prompt_rules_tail);
-    return agent_buf_take(&out);
+    if (vision) n += (size_t)snprintf(out + n, cap - n, "%s%s}", wrap, agent_vision_tool_schema);
+    snprintf(out + n, cap - n, "%s%s%s", agent_qwen_tools_prompt_after_schemas, edit,
+             agent_glm_tools_prompt_rules_tail);
+    return out;
 }
 
 static char *agent_dsml41_tools_prompt(const char *source);
@@ -1519,13 +1478,52 @@ static const char chatlog_instruction[] =
     "It keeps earlier turns across compaction. Use grep -nF or tail to recall them. "
     "Each line starts with a turn number and <user>, <agent>, <tool>, or <event>.\n";
 
+/* Tekken separates the system instructions from a JSON array of tools.
+ * Only the delimiters are control tokens. Schema strings and user-supplied
+ * system text must stay ordinary text, even when they mention a delimiter. */
+static void agent_mistral_tools(ds4_engine *engine, ds4_tokens *tokens) {
+    agent_input_buf b = {0};
+    const char *wrap = "{\"type\": \"function\", \"function\": ";
+    const char *schemas[] = {agent_glm_tool_schemas, agent_vision_tool_schema};
+    agent_input_buf_append(&b, "[", 1);
+    int count = ds4_engine_has_vision(engine) ? 2 : 1;
+    for (int i = 0; i < count; i++) {
+        const char *p = schemas[i];
+        while (*p) {
+            size_t n = strcspn(p, "\n");
+            if (n) {
+                if (b.len > 1) agent_input_buf_append(&b, ", ", 2);
+                agent_input_buf_append(&b, wrap, strlen(wrap));
+                agent_input_buf_append(&b, p, n);
+                agent_input_buf_append(&b, "}", 1);
+            }
+            p += n;
+            if (*p) p++;
+        }
+    }
+    agent_input_buf_append(&b, "]", 1);
+    ds4_tokenize_rendered_chat(engine, "[AVAILABLE_TOOLS]", tokens);
+    ds4_tokenize_text(engine, b.ptr, tokens);
+    ds4_tokenize_rendered_chat(engine, "[/AVAILABLE_TOOLS]", tokens);
+    agent_input_buf_free(&b);
+}
+
 static char *agent_model_tools_prompt(ds4_engine *engine, bool edit_upto) {
-    agent_tool_syntax syntax = agent_tool_syntax_for_engine(engine);
-    bool vision = ds4_engine_has_vision(engine);
-    if (agent_syntax_is_xml_tool_call(syntax))
-        return agent_build_xml_tools_prompt(syntax == AGENT_TOOL_SYNTAX_QWEN, edit_upto, vision);
-    char *prompt = agent_build_dsml_tools_prompt(edit_upto, vision);
-    if (syntax == AGENT_TOOL_SYNTAX_DSML41) {
+    if (ds4_engine_is_mistral5(engine)) {
+        const char *edit = edit_upto ? agent_glm_tools_prompt_edit_upto : agent_glm_tools_prompt_edit_exact;
+        const char *rules = "You are a coding agent. Use the available tools to complete the task.\n"
+                            "- " AGENT_EDIT_TARGET_RULE "\n";
+        size_t n = strlen(rules) + strlen(edit) + sizeof(agent_glm_tools_prompt_rules_tail);
+        char *prompt = xmalloc(n);
+        snprintf(prompt, n, "%s%s%s", rules, edit, agent_glm_tools_prompt_rules_tail);
+        return prompt;
+    }
+    if (agent_tool_syntax_for_engine(engine) == AGENT_TOOL_SYNTAX_QWEN)
+        return agent_build_qwen_tools_prompt(edit_upto, ds4_engine_has_vision(engine));
+    if (agent_tool_syntax_for_engine(engine) == AGENT_TOOL_SYNTAX_GLM)
+        return agent_build_glm_tools_prompt(edit_upto, ds4_engine_has_vision(engine));
+    char *prompt = agent_build_dsml_tools_prompt(edit_upto, ds4_engine_has_vision(engine));
+    if (ds4_engine_is_deepseek41(engine)) {
         char *next = agent_dsml41_tools_prompt(prompt);
         free(prompt);
         prompt = next;
@@ -1581,7 +1579,7 @@ static const char agent_hints_prompt[] =
     "without waiting for an answer. Later system notes may enable or disable "
     "hints; follow the latest setting.\n";
 
-static bool agent_parse_hints(const char *arg, bool *enabled) {
+static bool agent_parse_on_off(const char *arg, bool *enabled) {
     if (!strcmp(arg, "on")) *enabled = true;
     else if (!strcmp(arg, "off")) *enabled = false;
     else return false;
@@ -1645,6 +1643,18 @@ static void agent_append_system_prompt(ds4_engine *engine, ds4_tokens *tokens,
      * supplied -sys text: arbitrary user text containing <｜User｜>, <think>, or
      * ｜DSML｜ must remain plain content, not control tokens. */
     char *tools_prompt = agent_build_tools_prompt(engine, edit_upto);
+    if (ds4_engine_is_mistral5(engine)) {
+        if (extra && *extra) {
+            size_t len = strlen(tools_prompt);
+            tools_prompt = xrealloc(tools_prompt, len + strlen(extra) + 3);
+            strcpy(tools_prompt + len, "\n\n");
+            strcpy(tools_prompt + len + 2, extra);
+        }
+        ds4_chat_append_message(engine, tokens, "system", tools_prompt);
+        agent_mistral_tools(engine, tokens);
+        free(tools_prompt);
+        return;
+    }
     if (agent_syntax_is_xml_tool_call(agent_tool_syntax_for_engine(engine)))
         ds4_chat_append_message(engine, tokens, "system", tools_prompt);
     else {
@@ -1702,7 +1712,8 @@ static void agent_worker_maybe_append_system_prompt_reminder(agent_worker *w) {
     agent_publish_system_status(w, "Re-injecting system prompt reminder...");
     agent_trace(w, "system prompt reminder injected at transcript=%d",
                 w->transcript.len);
-    if (agent_syntax_is_xml_tool_call(agent_tool_syntax_for_engine(w->engine))) {
+    if (ds4_engine_is_mistral5(w->engine) ||
+        agent_syntax_is_xml_tool_call(agent_tool_syntax_for_engine(w->engine))) {
         ds4_chat_append_message(w->engine, &w->transcript, "system", reminder);
     } else {
         ds4_tokenize_rendered_chat(w->engine, reminder, &w->transcript);
@@ -1720,26 +1731,34 @@ static void agent_worker_maybe_append_system_prompt_reminder(agent_worker *w) {
  * wake_fd is level-triggered with wake_pending so bursts of sampled tokens do
  * not flood the pipe. */
 static void agent_wake_locked(agent_worker *w) {
-    if (w->foreground || w->wake_pending) return;
-    ssize_t n;
-    do n = write(w->wake_fd[1], "x", 1); while (n < 0 && errno == EINTR);
-    w->wake_pending = n == 1 || (n < 0 && errno == EAGAIN);
+    if (w->wake_pending) return;
+    w->wake_pending = true;
+    char c = 'x';
+    ssize_t wr = write(w->wake_fd[1], &c, 1);
+    (void)wr;
 }
 
-/* The one-shot owner drains its own buffer once per block. With --check
- * keep it private until the checker decides where it should go. */
-static void agent_drain_output(agent_worker *w, int fd) {
-    if (w->out_len) write_all(fd, w->out, w->out_len);
-    w->out_len = 0;
-}
+/* Queue rendered output for the UI thread.  The worker never writes directly
+ * to the terminal, which keeps linenoise redraws serialized in one place. */
 static void agent_publish(agent_worker *w, const char *s, size_t n) {
     if (!n) return;
-    if (!w->foreground) pthread_mutex_lock(&w->mu);
-    append_bytes(&w->out, &w->out_len, &w->out_cap, s, n);
-    if (!w->foreground) {
-        agent_wake_locked(w);
-        pthread_mutex_unlock(&w->mu);
+    pthread_mutex_lock(&w->mu);
+    if (w->out_len + n + 1 > w->out_cap) {
+        size_t cap = w->out_cap ? w->out_cap * 2 : 4096;
+        while (cap < w->out_len + n + 1) cap *= 2;
+        char *p = realloc(w->out, cap);
+        if (!p) {
+            pthread_mutex_unlock(&w->mu);
+            return;
+        }
+        w->out = p;
+        w->out_cap = cap;
     }
+    memcpy(w->out + w->out_len, s, n);
+    w->out_len += n;
+    w->out[w->out_len] = '\0';
+    agent_wake_locked(w);
+    pthread_mutex_unlock(&w->mu);
 }
 
 static void agent_publishf(agent_worker *w, const char *fmt, ...) {
@@ -1767,7 +1786,6 @@ static bool worker_is_idle(agent_worker *w);
 static void agent_set_status(agent_worker *w, agent_worker_state state) {
     pthread_mutex_lock(&w->mu);
     w->status.state = state;
-    w->status.ctx_used = w->transcript.len;
     if (state != AGENT_WORKER_PREFILL)
         w->status.prefill_tps = 0.0;
     if (state != AGENT_WORKER_GENERATING)
@@ -1779,7 +1797,6 @@ static void agent_set_status(agent_worker *w, agent_worker_state state) {
 static void agent_set_error(agent_worker *w, const char *msg) {
     pthread_mutex_lock(&w->mu);
     w->status.state = AGENT_WORKER_ERROR;
-    w->status.ctx_used = w->transcript.len;
     w->status.prefill_tps = 0.0;
     w->status.greedy_sampling = false;
     snprintf(w->status.error, sizeof(w->status.error), "%s", msg ? msg : "unknown error");
@@ -1914,20 +1931,19 @@ static void agent_tool_calls_free(agent_tool_calls *calls) {
     memset(calls, 0, sizeof(*calls));
 }
 
-static void agent_tool_take_arg(agent_tool_call *c, char *name, char *value,
-                                bool is_string, const char *end_tag) {
+static void agent_tool_call_add_arg(agent_tool_call *c, const char *name,
+                                    const char *value, size_t value_len,
+                                    bool is_string, const char *end_tag) {
     if (c->argc == c->argcap) {
         c->argcap = c->argcap ? c->argcap * 2 : 4;
         c->args = xrealloc(c->args, (size_t)c->argcap * sizeof(c->args[0]));
     }
-    if (is_string) ds4_tool_text_unescape(value, end_tag);
-    c->args[c->argc++] = (agent_tool_arg){.name=name, .value=value, .is_string=is_string};
-}
-
-static void agent_tool_call_add_arg(agent_tool_call *c, const char *name,
-                                    const char *value, size_t value_len,
-                                    bool is_string, const char *end_tag) {
-    agent_tool_take_arg(c,xstrdup(name),xstrndup(value,value_len),is_string,end_tag);
+    c->args[c->argc++] = (agent_tool_arg){
+        .name = xstrdup(name),
+        .value = xstrndup(value, value_len),
+        .is_string = is_string,
+    };
+    if (is_string && end_tag) ds4_tool_text_unescape(c->args[c->argc - 1].value, end_tag);
 }
 
 static void agent_tool_calls_push(agent_tool_calls *calls, agent_tool_call *call) {
@@ -1965,31 +1981,27 @@ static void agent_dsml_parser_reset(agent_dsml_parser *p) {
 }
 
 static void agent_dsml_raw_append(agent_dsml_parser *p, const char *s, size_t n) {
-    append_bytes(&p->raw, &p->raw_len, &p->raw_cap, s, n);
+    if (!n) return;
+    if (p->raw_len + n + 1 > p->raw_cap) {
+        size_t cap = p->raw_cap ? p->raw_cap * 2 : 512;
+        while (cap < p->raw_len + n + 1) cap *= 2;
+        p->raw = xrealloc(p->raw, cap);
+        p->raw_cap = cap;
+    }
+    memcpy(p->raw + p->raw_len, s, n);
+    p->raw_len += n;
+    p->raw[p->raw_len] = '\0';
 }
 
 static char *agent_parse_attr(const char *tag, const char *name) {
-    size_t n = strlen(name);
-    const char *p = tag, *value = NULL;
-    size_t len = 0;
-    while (*p) {
-        p += strcspn(p, " \t\r\n\"");
-        if (*p == '"') {
-            p = strchr(p + 1, '"');
-            if (!p) return NULL;
-            p++;
-        } else if (*p) {
-            p += strspn(p, " \t\r\n");
-            if (!strncmp(p, name, n) && p[n] == '=' && p[n+1] == '"') {
-                if (value) return NULL;
-                value = p + n + 2;
-                p = strchr(value, '"');
-                if (!p) return NULL;
-                len = (size_t)(p++ - value);
-            }
-        }
-    }
-    return len ? xstrndup(value, len) : NULL;
+    char pat[64];
+    snprintf(pat, sizeof(pat), "%s=\"", name);
+    const char *p = strstr(tag, pat);
+    if (!p) return NULL;
+    p += strlen(pat);
+    const char *end = strchr(p, '"');
+    if (!end) return NULL;
+    return xstrndup(p, (size_t)(end - p));
 }
 
 static void agent_dsml_set_error(agent_dsml_parser *p, const char *msg) {
@@ -2035,6 +2047,240 @@ static bool agent_dsml_close_tag_at(const char *s, const char *name, size_t *tag
     return true;
 }
 
+/* Recognize a streamed parameter close tag prefix.  Full close detection is
+ * handled by agent_dsml_close_tag_at(); this helper exists for online behavior:
+ * terminal rendering must hide partial close tags without waiting for the whole
+ * parameter to finish. */
+static bool agent_dsml_parameter_close_tail(agent_tool_syntax syntax, const char *tail, size_t len,
+                                            bool *complete) {
+    const char *prefix = agent_dsml_param_close(syntax);
+    static const char dsml_bar[] = "｜";
+    const size_t prefix_len = strlen(prefix) - 1;
+    const size_t bar_len = sizeof(dsml_bar) - 1;
+    *complete = false;
+    if (len <= prefix_len) return memcmp(prefix, tail, len) == 0;
+    if (memcmp(prefix, tail, prefix_len) != 0) return false;
+    size_t i = prefix_len;
+    while (i < len && (tail[i] == ' ' || tail[i] == '\t' ||
+                       tail[i] == '\r' || tail[i] == '\n')) i++;
+    if (i < len && len - i <= bar_len) {
+        if (memcmp(dsml_bar, tail + i, len - i) == 0) return true;
+    }
+    if (i + bar_len <= len && memcmp(tail + i, dsml_bar, bar_len) == 0)
+        i += bar_len;
+    for (; i < len; i++) {
+        if (tail[i] == '>') {
+            *complete = i == len - 1;
+            return *complete;
+        }
+        if (tail[i] != ' ' && tail[i] != '\t' && tail[i] != '\r' && tail[i] != '\n')
+            return false;
+    }
+    return true;
+}
+
+static bool agent_glm_arg_value_close_tail(const char *tail, size_t len,
+                                           bool *complete) {
+    static const char close[] = "</arg_value>";
+    *complete = false;
+    size_t close_len = sizeof(close) - 1;
+    if (len <= close_len && memcmp(close, tail, len) == 0) {
+        *complete = len == close_len;
+        return true;
+    }
+    return false;
+}
+
+static bool agent_qwen_param_close_tail(const char *tail, size_t len, bool *complete) {
+    static const char close[] = "</parameter>";
+    *complete = false;
+    size_t close_len = sizeof(close) - 1;
+    if (len <= close_len && memcmp(close, tail, len) == 0) {
+        *complete = len == close_len;
+        return true;
+    }
+    return false;
+}
+
+static bool agent_tool_value_close_tail(agent_tool_syntax syntax,
+                                        const char *tail, size_t len,
+                                        bool *complete) {
+    if (syntax == AGENT_TOOL_SYNTAX_QWEN)
+        return agent_qwen_param_close_tail(tail, len, complete);
+    if (syntax == AGENT_TOOL_SYNTAX_GLM)
+        return agent_glm_arg_value_close_tail(tail, len, complete);
+    return agent_dsml_parameter_close_tail(syntax, tail, len, complete);
+}
+
+static void agent_dsml_update_param_close_prefix(agent_dsml_parser *p) {
+    p->param_close_prefix = false;
+    if (p->state != AGENT_DSML_PARAM_VALUE || p->raw_len <= p->param_value_start)
+        return;
+
+    const char *value = p->raw + p->param_value_start;
+    const char *end = p->raw + p->raw_len;
+    const char *lt = end;
+    while (lt > value) {
+        lt--;
+        if (*lt == '<') break;
+    }
+    if (lt < value || *lt != '<') return;
+
+    size_t tail_len = (size_t)(end - lt);
+    if (tail_len > 64) return;
+    bool complete = false;
+    p->param_close_prefix =
+        agent_tool_value_close_tail(p->syntax, lt, tail_len, &complete) &&
+        !complete;
+}
+
+/* Find a DSML closing tag while accepting the few harmless closing-tag variants
+ * the model has been observed to emit.  Opening tags stay strict so accidental
+ * prose does not become a tool call. */
+static char *agent_dsml_find_close_tag(const char *s, const char *name, size_t *tag_len) {
+    const char *p = s;
+    while ((p = strstr(p, "</｜DSML｜")) != NULL) {
+        if (agent_dsml_close_tag_at(p, name, tag_len)) return (char *)p;
+        p++;
+    }
+    return NULL;
+}
+
+static bool agent_bytes_starts_with(const char *p, const char *end,
+                                    const char *prefix) {
+    size_t n = strlen(prefix);
+    return (size_t)(end - p) >= n && memcmp(p, prefix, n) == 0;
+}
+
+static bool agent_bytes_partial_prefix_at(const char *p, const char *end,
+                                          const char *prefix) {
+    return bytes_is_partial_prefix(p, (size_t)(end - p), prefix);
+}
+
+static void agent_glm_tool_parse(agent_dsml_parser *p) {
+    static const char start[] = "<tool_call>";
+    static const char close[] = "</tool_call>";
+    static const char arg_key[] = "<arg_key>";
+    static const char arg_key_close[] = "</arg_key>";
+    static const char arg_value[] = "<arg_value>";
+    static const char arg_value_close[] = "</arg_value>";
+
+    if (p->raw_len < sizeof(start) - 1 ||
+        memcmp(p->raw, start, sizeof(start) - 1) != 0) {
+        return;
+    }
+
+    while (p->state == AGENT_DSML_STRUCTURAL ||
+           p->state == AGENT_DSML_PARAM_VALUE)
+    {
+        const char *raw = p->raw;
+        const char *end = p->raw + p->raw_len;
+        if (p->state == AGENT_DSML_PARAM_VALUE) {
+            const char *value_end = strstr(raw + p->param_value_start, arg_value_close);
+            if (!value_end) return;
+            agent_tool_call_add_arg(&p->current, p->param_name ? p->param_name : "",
+                                    raw + p->param_value_start,
+                                    (size_t)(value_end - (raw + p->param_value_start)),
+                                    true, arg_value_close);
+            free(p->param_name);
+            p->param_name = NULL;
+            p->param_close_prefix = false;
+            p->parse_pos = (size_t)(value_end - raw) + sizeof(arg_value_close) - 1;
+            p->state = AGENT_DSML_STRUCTURAL;
+            continue;
+        }
+
+        while (p->parse_pos < p->raw_len &&
+               (p->raw[p->parse_pos] == ' ' || p->raw[p->parse_pos] == '\t' ||
+                p->raw[p->parse_pos] == '\r' || p->raw[p->parse_pos] == '\n'))
+            p->parse_pos++;
+        if (p->parse_pos >= p->raw_len) return;
+
+        const char *cur = raw + p->parse_pos;
+        if (p->glm_after_call) {
+            if (agent_bytes_starts_with(cur, end, start)) {
+                p->parse_pos += sizeof(start) - 1;
+                p->glm_after_call = false;
+                continue;
+            }
+            if (agent_bytes_partial_prefix_at(cur, end, start)) return;
+            p->glm_after_call = false;
+            p->state = AGENT_DSML_DONE;
+            return;
+        }
+
+        if (!p->current.name) {
+            const char *name_start = agent_skip_ascii_space(cur, end);
+            const char *lt = memchr(name_start, '<', (size_t)(end - name_start));
+            if (!lt) return;
+            bool at_arg = agent_bytes_starts_with(lt, end, arg_key);
+            bool at_close = agent_bytes_starts_with(lt, end, close);
+            if (!at_arg && !at_close) {
+                if (agent_bytes_partial_prefix_at(lt, end, arg_key) ||
+                    agent_bytes_partial_prefix_at(lt, end, close))
+                    return;
+                agent_dsml_set_error(p, "expected <arg_key> or </tool_call> in GLM tool call");
+                return;
+            }
+            const char *name_end = lt;
+            agent_trim_span(&name_start, &name_end);
+            if (name_start >= name_end) {
+                agent_dsml_set_error(p, "GLM tool call without function name");
+                return;
+            }
+            agent_tool_call_free(&p->current);
+            p->current.name = xstrndup(name_start, (size_t)(name_end - name_start));
+            p->parse_pos = (size_t)(lt - raw);
+            cur = raw + p->parse_pos;
+        }
+
+        if (agent_bytes_starts_with(cur, end, close)) {
+            p->parse_pos += sizeof(close) - 1;
+            agent_tool_calls_push(&p->calls, &p->current);
+            p->glm_after_call = true;
+            continue;
+        }
+        if (agent_bytes_partial_prefix_at(cur, end, close)) return;
+
+        if (!agent_bytes_starts_with(cur, end, arg_key)) {
+            if (agent_bytes_partial_prefix_at(cur, end, arg_key)) return;
+            agent_dsml_set_error(p, "expected <arg_key> in GLM tool call");
+            return;
+        }
+        cur += sizeof(arg_key) - 1;
+        const char *key_end_mut = strstr(cur, arg_key_close);
+        if (!key_end_mut) return;
+        const char *key_start = cur;
+        const char *key_end = key_end_mut;
+        agent_trim_span(&key_start, &key_end);
+        if (key_start >= key_end) {
+            agent_dsml_set_error(p, "empty <arg_key> in GLM tool call");
+            return;
+        }
+        char *key = xstrndup(key_start, (size_t)(key_end - key_start));
+        ds4_tool_text_unescape(key, arg_key_close);
+        cur = key_end_mut + sizeof(arg_key_close) - 1;
+        cur = agent_skip_ascii_space(cur, end);
+        if (!agent_bytes_starts_with(cur, end, arg_value)) {
+            if (agent_bytes_partial_prefix_at(cur, end, arg_value)) {
+                free(key);
+                return;
+            }
+            free(key);
+            agent_dsml_set_error(p, "expected <arg_value> in GLM tool call");
+            return;
+        }
+        cur += sizeof(arg_value) - 1;
+        free(p->param_name);
+        p->param_name = key;
+        p->param_is_string = true;
+        p->param_value_start = (size_t)(cur - raw);
+        p->parse_pos = p->param_value_start;
+        p->param_close_prefix = false;
+        p->state = AGENT_DSML_PARAM_VALUE;
+    }
+}
+
 /* A Qwen parameter value is JSON when it is a number, true/false/null, or a
  * bracketed object/array; everything else stays a string. */
 static bool agent_qwen_value_is_json(const char *v, size_t n) {
@@ -2054,180 +2300,284 @@ static bool agent_qwen_value_is_json(const char *v, size_t n) {
     return endp && *endp == '\0' && endp != tmp;
 }
 
-/* A value terminator can only begin at the last '<'. Save its offset, never
- * a pointer into a growing buffer. Until the candidate fails the UI may show
- * exactly raw[value_start:close_at]. No second parser or 64-byte cutoff. */
-static void agent_value_byte(agent_dsml_parser *p, char c) {
-    static const char bar[] = "｜";
-    const char *end_tag = p->syntax == AGENT_TOOL_SYNTAX_GLM ? "</arg_value>" :
-                          p->syntax == AGENT_TOOL_SYNTAX_QWEN ? "</parameter>" :
-                          agent_dsml_param_close(p->syntax);
-    if (c == '<') {
-        p->param_close_prefix = true;
-        p->close_at = p->raw_len - 1;
-        p->bar_len = 0;
-        return;
-    }
-    if (!p->param_close_prefix) return;
-    size_t i = p->raw_len - 1 - p->close_at;
-    if (i < strlen(end_tag) - 1) {
-        p->param_close_prefix = end_tag[i] == c;
-        return;
-    }
+/* Streaming parser for <tool_call>\n<function=NAME>\n<parameter=K>\nV\n</parameter>
+ * ...</function>\n</tool_call>; incomplete input waits, malformed input errors. */
+static void agent_qwen_tool_parse(agent_dsml_parser *p) {
+    static const char start[] = "<tool_call>";
+    static const char close[] = "</tool_call>";
+    static const char fn_open[] = "<function=";
+    static const char fn_close[] = "</function>";
+    static const char param_open[] = "<parameter=";
+    static const char param_close[] = "</parameter>";
 
-    /* DSML allows whitespace and one optional full-width bar before '>'. */
-    if (!agent_syntax_is_xml_tool_call(p->syntax)) {
-        if (p->bar_len < sizeof(bar) - 1 && c == bar[p->bar_len]) {
-            p->bar_len++;
-            return;
-        }
-        if (p->bar_len && p->bar_len != sizeof(bar) - 1) {
+    if (p->raw_len < sizeof(start) - 1 ||
+        memcmp(p->raw, start, sizeof(start) - 1) != 0) {
+        return;
+    }
+    while (p->state == AGENT_DSML_STRUCTURAL ||
+           p->state == AGENT_DSML_PARAM_VALUE)
+    {
+        const char *raw = p->raw;
+        const char *end = p->raw + p->raw_len;
+        if (p->state == AGENT_DSML_PARAM_VALUE) {
+            const char *value_end = strstr(raw + p->param_value_start, param_close);
+            /* The value may contain literal tool/reasoning tags. Wait for
+             * its own delimiter; an unfinished value is rejected at EOF. */
+            if (!value_end) return;
+            const char *vs = raw + p->param_value_start;
+            const char *ve = value_end;
+            if (vs < ve && *vs == '\n') vs++;
+            if (ve > vs && ve[-1] == '\n') ve--;
+            const bool is_json = agent_qwen_value_is_json(vs, (size_t)(ve - vs));
+            agent_tool_call_add_arg(&p->current, p->param_name ? p->param_name : "",
+                                    vs, (size_t)(ve - vs), !is_json, "</parameter>");
+            free(p->param_name);
+            p->param_name = NULL;
             p->param_close_prefix = false;
-            return;
+            p->parse_pos = (size_t)(value_end - raw) + sizeof(param_close) - 1;
+            p->state = AGENT_DSML_STRUCTURAL;
+            continue;
         }
-        if (strchr(" \t\r\n", c)) return;
-    }
-    p->param_close_prefix = false;
-    if (c != '>') return;
 
-    const char *begin = p->raw + p->param_value_start;
-    const char *end = p->raw + p->close_at;
-    if (p->syntax == AGENT_TOOL_SYNTAX_QWEN) {
-        if (begin < end && *begin == '\n') begin++;
-        if (end > begin && end[-1] == '\n') end--;
-        p->param_is_string = !agent_qwen_value_is_json(begin, (size_t)(end - begin));
-    }
-    agent_tool_take_arg(&p->current, p->param_name, xstrndup(begin, (size_t)(end - begin)),
-                        p->param_is_string, end_tag);
-    p->param_name = NULL;
-    p->parse_pos = p->raw_len;
-    p->state = AGENT_DSML_STRUCTURAL;
-}
+        while (p->parse_pos < p->raw_len &&
+               (p->raw[p->parse_pos] == ' ' || p->raw[p->parse_pos] == '\t' ||
+                p->raw[p->parse_pos] == '\r' || p->raw[p->parse_pos] == '\n'))
+            p->parse_pos++;
+        if (p->parse_pos >= p->raw_len) return;
 
-static char *agent_xml_name(const char *start, const char *end) {
-    agent_trim_span(&start, &end);
-    return start == end ? NULL : xstrndup(start, (size_t)(end - start));
-}
-
-/* Consume one complete structural tag. Only GLM writes free text outside
- * values, namely the function name before its first tag and the key. */
-static void agent_xml_tag(agent_dsml_parser *p, const char *tag, const char *end) {
-    const bool qwen = p->syntax == AGENT_TOOL_SYNTAX_QWEN;
-    if (!p->current.name) {
-        if (qwen) {
-            static const char fn[] = "<function=";
-            if (!strncmp(tag, fn, sizeof(fn) - 1))
-                p->current.name = agent_xml_name(tag + sizeof(fn) - 1, end - 1);
-            if (!p->current.name) agent_dsml_set_error(p, "expected <function=...> in Qwen tool call");
-            return;
-        }
-        const char *lt = strchr(tag, '<');
-        if (!lt || !(p->current.name = agent_xml_name(tag, lt))) {
-            agent_dsml_set_error(p, "GLM tool call without function name");
-            return;
-        }
-        tag = lt;
-    }
-    if (!strcmp(tag, "</tool_call>") && (!qwen || p->qwen_closed) && !p->param_name) {
-        agent_tool_calls_push(&p->calls, &p->current);
-        p->qwen_closed = false;
-        p->glm_after_call = true;
-        return;
-    }
-    p->param_is_string = true;
-    if (qwen) {
-        static const char param[] = "<parameter=";
-        if (p->qwen_closed) {
-            agent_dsml_set_error(p, "expected </tool_call> after </function>");
-            return;
-        }
-        if (!strcmp(tag, "</function>")) {
-            p->qwen_closed = true;
-            return;
-        }
-        if (!strncmp(tag, param, sizeof(param) - 1))
-            p->param_name = agent_xml_name(tag + sizeof(param) - 1, end - 1);
-        if (!p->param_name) {
-            agent_dsml_set_error(p, "expected <parameter=...> or </function> in Qwen tool call");
-            return;
-        }
-    } else if (!p->param_name) {
-        if (!strcmp(tag, "<arg_key>")) p->glm_in_key = true;
-        else agent_dsml_set_error(p, "expected <arg_key> in GLM tool call");
-        return;
-    } else if (strcmp(tag, "<arg_value>")) {
-        agent_dsml_set_error(p, "expected <arg_value> in GLM tool call");
-        return;
-    }
-    p->param_value_start = p->raw_len;
-    p->state = AGENT_DSML_PARAM_VALUE;
-}
-
-static void agent_dsml_tag(agent_dsml_parser *p, const char *tag) {
-    const char *calls = agent_dsml_tag_name(p->syntax, "tool_calls");
-    const char *invoke = agent_dsml_tag_name(p->syntax, "invoke");
-    const char *parameter = agent_dsml_tag_name(p->syntax, "parameter");
-    if (agent_dsml_close_tag_at(tag, calls, NULL)) {
-        agent_tool_calls_push(&p->calls, &p->current);
-        p->state = AGENT_DSML_DONE;
-    } else if (agent_dsml_close_tag_at(tag, invoke, NULL)) {
-        agent_tool_calls_push(&p->calls, &p->current);
-    } else if (!p->current.name && agent_dsml_open_tag_is(tag, invoke)) {
-        p->current.name = agent_parse_attr(tag, "name");
-        if (!p->current.name) agent_dsml_set_error(p, "tool invoke without name");
-    } else if (p->current.name && agent_dsml_open_tag_is(tag, parameter)) {
-        p->param_name = agent_parse_attr(tag, "name");
-        if (!p->param_name) {
-            agent_dsml_set_error(p, "tool parameter without name");
-            return;
-        }
-        char *s = agent_parse_attr(tag, "string");
-        p->param_is_string = s && !strcmp(s, "true");
-        free(s);
-        p->param_value_start = p->raw_len;
-        p->state = AGENT_DSML_PARAM_VALUE;
-    } else {
-        snprintf(p->error, sizeof(p->error), "unexpected DSML tag: %.80s", tag);
-        p->state = AGENT_DSML_ERROR;
-    }
-}
-
-static void agent_dsml_finish(agent_dsml_parser *p) {
-    if (p && p->state == AGENT_DSML_STRUCTURAL && p->glm_after_call &&
-        p->parse_pos == p->raw_len) {
-        p->glm_after_call = false;
-        p->state = AGENT_DSML_DONE;
-    }
-}
-
-static void agent_structural_byte(agent_dsml_parser *p, char c) {
-    const char *start = p->raw + p->parse_pos;
-    const char *end = p->raw + p->raw_len;
-    size_t n = p->raw_len - p->parse_pos;
-    if (p->glm_in_key) {
-        static const char close[] = "</arg_key>";
-        if (c != '>' || n < sizeof(close) - 1 || memcmp(end - (sizeof(close) - 1), close, sizeof(close) - 1))
-            return;
-        p->param_name = agent_xml_name(start, end - (sizeof(close) - 1));
-        if (!p->param_name) agent_dsml_set_error(p, "empty <arg_key> in GLM tool call");
-        else ds4_tool_text_unescape(p->param_name, close);
-        p->glm_in_key = false;
-    } else if (n == 1 && strchr(" \t\r\n", c)) {
-        /* Skip inter-tag whitespace, including after a complete XML call. */
-    } else if (p->glm_after_call) {
-        const char *next = "<tool_call>";
-        if (bytes_is_partial_prefix(start, n, next)) return;
-        p->glm_after_call = false;
-        if (strcmp(start, next)) {
+        const char *cur = raw + p->parse_pos;
+        if (p->glm_after_call) {
+            if (agent_bytes_starts_with(cur, end, start)) {
+                p->parse_pos += sizeof(start) - 1;
+                p->glm_after_call = false;
+                continue;
+            }
+            if (agent_bytes_partial_prefix_at(cur, end, start)) return;
+            p->glm_after_call = false;
             p->state = AGENT_DSML_DONE;
             return;
         }
-    } else {
-        if (c != '>') return;
-        if (agent_syntax_is_xml_tool_call(p->syntax)) agent_xml_tag(p, start, end);
-        else agent_dsml_tag(p, start);
+
+        if (!p->current.name) {
+            if (!agent_bytes_starts_with(cur, end, fn_open)) {
+                if (agent_bytes_partial_prefix_at(cur, end, fn_open)) return;
+                agent_dsml_set_error(p, "expected <function=...> in Qwen tool call");
+                return;
+            }
+            const char *name_start = cur + sizeof(fn_open) - 1;
+            const char *gt = memchr(name_start, '>', (size_t)(end - name_start));
+            if (!gt) return;
+            const char *name_end = gt;
+            agent_trim_span(&name_start, &name_end);
+            if (name_start >= name_end) {
+                agent_dsml_set_error(p, "Qwen tool call without function name");
+                return;
+            }
+            agent_tool_call_free(&p->current);
+            p->current.name = xstrndup(name_start, (size_t)(name_end - name_start));
+            p->parse_pos = (size_t)(gt + 1 - raw);
+            continue;
+        }
+
+        if (agent_bytes_starts_with(cur, end, fn_close)) {
+            const char *after = agent_skip_ascii_space(cur + sizeof(fn_close) - 1, end);
+            if (after >= end || agent_bytes_partial_prefix_at(after, end, close)) return;
+            if (!agent_bytes_starts_with(after, end, close)) {
+                agent_dsml_set_error(p, "expected </tool_call> after </function>");
+                return;
+            }
+            p->parse_pos = (size_t)(after - raw) + sizeof(close) - 1;
+            agent_tool_calls_push(&p->calls, &p->current);
+            p->glm_after_call = true;
+            continue;
+        }
+        if (agent_bytes_partial_prefix_at(cur, end, fn_close)) return;
+
+        if (!agent_bytes_starts_with(cur, end, param_open)) {
+            if (agent_bytes_partial_prefix_at(cur, end, param_open)) return;
+            agent_dsml_set_error(p, "expected <parameter=...> or </function> in Qwen tool call");
+            return;
+        }
+        const char *key_start = cur + sizeof(param_open) - 1;
+        const char *gt = memchr(key_start, '>', (size_t)(end - key_start));
+        if (!gt) return;
+        const char *key_end = gt;
+        agent_trim_span(&key_start, &key_end);
+        if (key_start >= key_end) {
+            agent_dsml_set_error(p, "empty <parameter=> name in Qwen tool call");
+            return;
+        }
+        free(p->param_name);
+        p->param_name = xstrndup(key_start, (size_t)(key_end - key_start));
+        p->param_is_string = true;
+        p->param_value_start = (size_t)(gt + 1 - raw);
+        p->parse_pos = p->param_value_start;
+        p->param_close_prefix = false;
+        p->state = AGENT_DSML_PARAM_VALUE;
     }
-    p->parse_pos = p->raw_len;
+}
+
+#include "ds4_json.h"
+
+/* A single end-of-turn token commits all calls. Parse once, after it arrives,
+ * so a large write costs linear time and a broken second call cannot execute
+ * a valid first one. */
+static bool agent_mistral_args(agent_tool_call *call, const char *s) {
+    if (!json_lit(&s, "{")) return false;
+    json_ws(&s);
+    if (*s == '}') return true;
+    for (;;) {
+        char *key = NULL, *value = NULL;
+        if (!json_string(&s, &key)) return false;
+        json_ws(&s);
+        if (!*key || agent_tool_arg_value(call, key) || !json_lit(&s, ":")) {
+            free(key);
+            return false;
+        }
+        json_ws(&s);
+        bool string = *s == '"';
+        if (!(string ? json_string(&s, &value) : json_raw_value(&s, &value))) {
+            free(key);
+            return false;
+        }
+        agent_tool_call_add_arg(call, key, value, strlen(value), string, NULL);
+        free(key);
+        free(value);
+        json_ws(&s);
+        if (*s == '}') return true;
+        if (!json_lit(&s, ",")) return false;
+    }
+}
+
+static void agent_mistral_finish(agent_dsml_parser *p) {
+    const char *s = p->raw;
+    while (*s) {
+        char *args = NULL;
+        if (!json_mistral_call(&s, &p->current.name, &args) ||
+            !agent_mistral_args(&p->current, args)) {
+            free(args);
+            agent_tool_calls_free(&p->calls);
+            agent_dsml_set_error(p, "expected [TOOL_CALLS]name[ARGS] followed by one JSON object");
+            return;
+        }
+        free(args);
+        agent_tool_calls_push(&p->calls, &p->current);
+    }
+    p->state = AGENT_DSML_DONE;
+}
+
+static void agent_dsml_finish(agent_dsml_parser *p) {
+    if (!p || p->state == AGENT_DSML_DONE || p->state == AGENT_DSML_ERROR)
+        return;
+    if (p->syntax == AGENT_TOOL_SYNTAX_MISTRAL5 && p->raw) {
+        agent_mistral_finish(p);
+        return;
+    }
+    if (!agent_syntax_is_xml_tool_call(p->syntax) || !p->glm_after_call)
+        return;
+
+    while (p->parse_pos < p->raw_len &&
+           (p->raw[p->parse_pos] == ' ' || p->raw[p->parse_pos] == '\t' ||
+            p->raw[p->parse_pos] == '\r' || p->raw[p->parse_pos] == '\n'))
+        p->parse_pos++;
+    if (p->parse_pos >= p->raw_len) {
+        p->glm_after_call = false;
+        p->state = AGENT_DSML_DONE;
+    }
+}
+
+/* Parse as much of the accumulated DSML buffer as possible.  The parser can be
+ * called after every streamed byte: incomplete input leaves state unchanged
+ * until enough bytes arrive, while malformed completed input switches to
+ * AGENT_DSML_ERROR so the model gets a retryable tool error. */
+static void agent_dsml_parse(agent_dsml_parser *p) {
+    if (p->syntax == AGENT_TOOL_SYNTAX_QWEN) {
+        agent_qwen_tool_parse(p);
+        return;
+    }
+    if (p->syntax == AGENT_TOOL_SYNTAX_GLM) {
+        agent_glm_tool_parse(p);
+        return;
+    }
+
+    const char *calls = agent_dsml_tag_name(p->syntax, "tool_calls");
+    const char *invoke = agent_dsml_tag_name(p->syntax, "invoke");
+    const char *parameter = agent_dsml_tag_name(p->syntax, "parameter");
+    while (p->state == AGENT_DSML_STRUCTURAL || p->state == AGENT_DSML_PARAM_VALUE) {
+        if (p->state == AGENT_DSML_PARAM_VALUE) {
+            size_t end_tag_len = 0;
+            char *end = agent_dsml_find_close_tag(p->raw + p->param_value_start,
+                                                  parameter, &end_tag_len);
+            if (!end) return;
+            agent_tool_call_add_arg(&p->current, p->param_name ? p->param_name : "",
+                                    p->raw + p->param_value_start,
+                                    (size_t)(end - (p->raw + p->param_value_start)),
+                                    p->param_is_string, agent_dsml_param_close(p->syntax));
+            p->param_close_prefix = false;
+            free(p->param_name);
+            p->param_name = NULL;
+            p->parse_pos = (size_t)(end - p->raw) + end_tag_len;
+            p->state = AGENT_DSML_STRUCTURAL;
+            continue;
+        }
+
+        while (p->parse_pos < p->raw_len &&
+               (p->raw[p->parse_pos] == ' ' || p->raw[p->parse_pos] == '\t' ||
+                p->raw[p->parse_pos] == '\r' || p->raw[p->parse_pos] == '\n'))
+            p->parse_pos++;
+        if (p->parse_pos >= p->raw_len) return;
+
+        size_t close_len = 0;
+        if (agent_dsml_close_tag_at(p->raw + p->parse_pos, calls, &close_len)) {
+            agent_tool_calls_push(&p->calls, &p->current);
+            p->parse_pos += close_len;
+            p->state = AGENT_DSML_DONE;
+            return;
+        }
+        if (agent_dsml_close_tag_at(p->raw + p->parse_pos, invoke, &close_len)) {
+            agent_tool_calls_push(&p->calls, &p->current);
+            p->parse_pos += close_len;
+            continue;
+        }
+
+        char *tag_end = strchr(p->raw + p->parse_pos, '>');
+        if (!tag_end) return;
+        size_t tag_len = (size_t)(tag_end - (p->raw + p->parse_pos)) + 1;
+        char *tag = xstrndup(p->raw + p->parse_pos, tag_len);
+
+        if (agent_dsml_open_tag_is(tag, invoke)) {
+            agent_tool_call_free(&p->current);
+            p->current.name = agent_parse_attr(tag, "name");
+            if (!p->current.name) {
+                free(tag);
+                agent_dsml_set_error(p, "tool invoke without name");
+                return;
+            }
+            p->parse_pos += tag_len;
+        } else if (agent_dsml_open_tag_is(tag, parameter)) {
+            free(p->param_name);
+            p->param_name = agent_parse_attr(tag, "name");
+            char *is_string = agent_parse_attr(tag, "string");
+            p->param_is_string = is_string && !strcmp(is_string, "true");
+            free(is_string);
+            if (!p->param_name) {
+                free(tag);
+                agent_dsml_set_error(p, "tool parameter without name");
+                return;
+            }
+            p->parse_pos += tag_len;
+            p->param_value_start = p->parse_pos;
+            p->param_close_prefix = false;
+            p->state = AGENT_DSML_PARAM_VALUE;
+        } else {
+            snprintf(p->error, sizeof(p->error), "unexpected DSML tag: %.*s",
+                     (int)(tag_len > 80 ? 80 : tag_len), tag);
+            free(tag);
+            p->state = AGENT_DSML_ERROR;
+            return;
+        }
+        free(tag);
+    }
 }
 
 static void agent_dsml_start(agent_dsml_parser *p) {
@@ -2235,27 +2585,34 @@ static void agent_dsml_start(agent_dsml_parser *p) {
     p->state = AGENT_DSML_STRUCTURAL;
     p->search_len = 0;
     agent_dsml_raw_append(p, start, strlen(start));
-    p->parse_pos = p->raw_len;
+    p->parse_pos = strlen(start);
 }
 
 static void agent_dsml_feed(agent_dsml_parser *p, const char *s, size_t n) {
     const char *start = agent_tool_start(p->syntax);
+    const size_t start_len = strlen(start);
     if (p->state == AGENT_DSML_DONE || p->state == AGENT_DSML_ERROR) return;
 
     for (size_t i = 0; i < n; i++) {
         char c = s[i];
         if (p->state == AGENT_DSML_SEARCH) {
-            /* Every opening tag contains exactly one '<', at offset zero. */
-            p->search_len = c == start[p->search_len] ? p->search_len + 1 : c == '<';
-            if (!start[p->search_len]) agent_dsml_start(p);
+            if (p->search_len == sizeof(p->search_tail)) {
+                memmove(p->search_tail, p->search_tail + 1, --p->search_len);
+            }
+            p->search_tail[p->search_len++] = c;
+            if (p->search_len >= start_len &&
+                memcmp(p->search_tail + p->search_len - start_len, start, start_len) == 0)
+                agent_dsml_start(p);
             continue;
         }
 
         agent_dsml_raw_append(p, &c, 1);
-        if (!c) agent_dsml_set_error(p, "NUL in tool call");
-        else if (p->state == AGENT_DSML_PARAM_VALUE) agent_value_byte(p, c);
-        else agent_structural_byte(p, c);
-        if (p->state == AGENT_DSML_DONE || p->state == AGENT_DSML_ERROR) break;
+        if (p->syntax == AGENT_TOOL_SYNTAX_MISTRAL5) continue;
+        agent_dsml_parse(p);
+        if (p->state == AGENT_DSML_PARAM_VALUE)
+            agent_dsml_update_param_close_prefix(p);
+        else
+            p->param_close_prefix = false;
     }
 }
 
@@ -2282,19 +2639,32 @@ static void agent_tail_capture_append(agent_tail_capture *t,
         return;
     }
 
-    size_t pos = (t->start + t->len) % t->cap;
-    size_t first = n < t->cap - pos ? n : t->cap - pos;
-    memcpy(t->buf + pos, s, first);
-    if (first < n) memcpy(t->buf, s + first, n - first);
-    t->len += n;
-    if (t->len > t->cap) {
-        t->start = (pos + n) % t->cap;
-        t->len = t->cap;
+    if (t->len < t->cap) {
+        size_t free_tail = t->cap - t->len;
+        size_t first = n < free_tail ? n : free_tail;
+        size_t pos = (t->start + t->len) % t->cap;
+        size_t right = t->cap - pos;
+        size_t chunk = first < right ? first : right;
+        memcpy(t->buf + pos, s, chunk);
+        if (first > chunk) memcpy(t->buf, s + chunk, first - chunk);
+        t->len += first;
+        s += first;
+        n -= first;
+    }
+
+    while (n) {
+        size_t pos = (t->start + t->len) % t->cap;
+        size_t right = t->cap - pos;
+        size_t chunk = n < right ? n : right;
+        memcpy(t->buf + pos, s, chunk);
+        t->start = (t->start + chunk) % t->cap;
+        s += chunk;
+        n -= chunk;
     }
 }
 
 static char *agent_tail_capture_take(agent_tail_capture *t, size_t *len) {
-    size_t n = t->len;
+    size_t n = t ? t->len : 0;
     char *out = xmalloc(n + 1);
     if (n) {
         size_t right = t->cap - t->start;
@@ -2315,13 +2685,17 @@ static void renderer_write(agent_token_renderer *r, const char *s, size_t n) {
     else agent_publish(r->worker, s, n);
 }
 
-static void renderer_set_grey(agent_token_renderer *r) {
-    if (r->use_color) renderer_write(r, "\x1b[38;5;245m", 11);
-}
-
 static void renderer_reset_color(agent_token_renderer *r) {
     if (r->use_color) renderer_write(r, "\x1b[0m", 4);
     r->color_open = false;
+}
+
+static size_t renderer_utf8_need(unsigned char c) {
+    if (c < 0x80) return 1;
+    if (c >= 0xc2 && c <= 0xdf) return 2;
+    if (c >= 0xe0 && c <= 0xef) return 3;
+    if (c >= 0xf0 && c <= 0xf4) return 4;
+    return 1;
 }
 
 static bool renderer_has_text_attrs(agent_token_renderer *r) {
@@ -2332,13 +2706,13 @@ static bool renderer_has_text_attrs(agent_token_renderer *r) {
 static void renderer_set_text_attrs(agent_token_renderer *r) {
     if (!r->use_color) return;
     if (r->in_think) {
-        renderer_set_grey(r);
-        return;
-    }
-    if (r->md_code_block) {
+        /* Use the reader's foreground and background, even after a redraw. */
+        renderer_write(r, "\x1b[0;3m", 6);
+    } else if (r->md_code_block) {
         renderer_write(r, "\x1b[38;5;75m", 10);
         return;
-    } else if (r->md_inline_code) {
+    }
+    if (r->md_inline_code) {
         renderer_write(r, "\x1b[36m", 5);
     }
     if (r->md_bold) renderer_write(r, "\x1b[1m", 4);
@@ -2351,6 +2725,16 @@ static void renderer_restore_text_attrs(agent_token_renderer *r) {
 }
 
 static void renderer_write_complete_char_raw(agent_token_renderer *r, const char *s, size_t n) {
+    /* Label a visible thought once, even on terminals without italics.
+     * Keep the full row available for code and terminal wrapping. */
+    if (r->in_think && r->use_color && !r->think_block_open) {
+        if (n == 1 && isspace((unsigned char)s[0])) return;
+        if (!r->last_output_newline) renderer_write(r, "\n", 1);
+        const char title[] = "\x1b[0;1mThinking\x1b[0m\n";
+        renderer_write(r, title, sizeof(title) - 1);
+        r->think_block_open = true;
+        r->color_open = false;
+    }
     bool styled = r->use_color && renderer_has_text_attrs(r);
     if (styled && !r->color_open) {
         renderer_set_text_attrs(r);
@@ -2382,7 +2766,7 @@ static void renderer_write_char_raw(agent_token_renderer *r, char c) {
         renderer_flush_utf8(r);
     }
 
-    size_t need = agent_utf8_need(uc);
+    size_t need = renderer_utf8_need(uc);
     if (need == 1) {
         renderer_write_complete_char_raw(r, &c, 1);
         return;
@@ -2706,7 +3090,8 @@ static const agent_syntax *agent_syntax_for_path(const char *path) {
     if (!path || !path[0]) return agent_syntax_for_lang(NULL);
     const char *base = strrchr(path, '/');
     base = base ? base + 1 : path;
-    if (!strcasecmp(base, "Dockerfile") || !strcasecmp(base, "Makefile"))
+    if (!strcasecmp(base, "Dockerfile")) return agent_syntax_for_lang("sh");
+    if (!strcasecmp(base, "Makefile") || !strcasecmp(base, "makefile"))
         return agent_syntax_for_lang("sh");
     const char *dot = strrchr(base, '.');
     if (!dot || !dot[1]) return agent_syntax_for_lang(NULL);
@@ -2718,13 +3103,15 @@ static bool agent_syntax_separator(char c) {
     return c == '\0' || isspace(uc) || strchr(",.()+-/*=~%[]{}<>:;!&|^?", c) != NULL;
 }
 
-static bool agent_syntax_line_comment(const agent_syntax *syn, const char *p, const char *end) {
+static const char *agent_syntax_line_comment(const agent_syntax *syn,
+                                             const char *p) {
+    if (!syn) return NULL;
     for (int i = 0; i < 3 && syn->singleline_comments[i]; i++) {
         const char *m = syn->singleline_comments[i];
         size_t mlen = strlen(m);
-        if (mlen <= (size_t)(end - p) && !memcmp(p, m, mlen)) return true;
+        if (mlen && !strncmp(p, m, mlen)) return m;
     }
-    return false;
+    return NULL;
 }
 
 static int agent_syntax_color(int hl) {
@@ -2791,7 +3178,7 @@ static bool agent_syntax_match_keyword(const agent_syntax *syn,
             !strncasecmp(p, syn->keywords[i], klen) :
             !strncmp(p, syn->keywords[i], klen);
         if (!match) continue;
-        if (p + klen < line_end && !agent_syntax_separator(p[klen])) continue;
+        if (!agent_syntax_separator(p[klen])) continue;
         *out_len = klen;
         *out_hl = secondary ? AGENT_HL_KEYWORD2 : AGENT_HL_KEYWORD1;
         return true;
@@ -2824,6 +3211,7 @@ static void renderer_syntax_emit_line(agent_token_renderer *r,
     const char *end = line + len;
     bool prev_sep = true;
     int prev_hl = AGENT_HL_NORMAL;
+    int in_string = 0;
 
     while (p < end) {
         if (r->md_code_highlight_upto &&
@@ -2858,13 +3246,14 @@ static void renderer_syntax_emit_line(agent_token_renderer *r,
             return;
         }
 
-        if (agent_syntax_line_comment(syn, p, end)) {
+        const char *scs = agent_syntax_line_comment(syn, p);
+        if (!in_string && scs) {
             renderer_syntax_write(r, AGENT_HL_COMMENT, p, (size_t)(end - p));
             return;
         }
 
-        if (syn->multiline_start && syn->multiline_end &&
-            bytes_has_prefix(p, (size_t)(end - p), syn->multiline_start)) {
+        if (!in_string && syn->multiline_start && syn->multiline_end &&
+            !strncmp(p, syn->multiline_start, strlen(syn->multiline_start))) {
             size_t mlen = strlen(syn->multiline_start);
             const char *q = p + mlen;
             size_t elen = strlen(syn->multiline_end);
@@ -2876,6 +3265,26 @@ static void renderer_syntax_emit_line(agent_token_renderer *r,
             p = q;
             prev_sep = false;
             prev_hl = AGENT_HL_COMMENT;
+            continue;
+        }
+
+        if ((syn->flags & AGENT_SYNTAX_STRINGS) && in_string) {
+            const char *q = p;
+            while (q < end) {
+                if (*q == '\\' && q + 1 < end) {
+                    q += 2;
+                    continue;
+                }
+                q++;
+                if (q[-1] == in_string) {
+                    in_string = 0;
+                    break;
+                }
+            }
+            renderer_syntax_write(r, AGENT_HL_STRING, p, (size_t)(q - p));
+            p = q;
+            prev_sep = false;
+            prev_hl = AGENT_HL_STRING;
             continue;
         }
 
@@ -2932,7 +3341,16 @@ static void renderer_syntax_emit_line(agent_token_renderer *r,
 
 static void renderer_code_line_append(agent_token_renderer *r,
                                       const char *s, size_t n) {
-    append_bytes(&r->md_code_line, &r->md_code_line_len, &r->md_code_line_cap, s, n);
+    if (!n) return;
+    if (r->md_code_line_len + n + 1 > r->md_code_line_cap) {
+        size_t cap = r->md_code_line_cap ? r->md_code_line_cap * 2 : 256;
+        while (cap < r->md_code_line_len + n + 1) cap *= 2;
+        r->md_code_line = xrealloc(r->md_code_line, cap);
+        r->md_code_line_cap = cap;
+    }
+    memcpy(r->md_code_line + r->md_code_line_len, s, n);
+    r->md_code_line_len += n;
+    r->md_code_line[r->md_code_line_len] = '\0';
 }
 
 static int renderer_terminal_cols(void) {
@@ -2969,32 +3387,54 @@ static void renderer_code_write_line_prefix(agent_token_renderer *r) {
     r->color_open = false;
 }
 
-/* Each token is already visible. Scan a line once and send a single
- * repaint only if it has highlights and fits on this terminal row. */
+/* Run the syntax highlighter in silent mode to learn whether the already
+ * streamed line would change if repainted, while preserving the multiline
+ * comment state until the caller decides whether repaint is safe. */
+static bool renderer_code_scan_line(agent_token_renderer *r,
+                                    bool *final_ml_comment) {
+    bool old_silent = r->md_syntax_silent;
+    bool old_highlight = r->md_syntax_has_highlight;
+    bool old_ml_comment = r->md_code_in_ml_comment;
+
+    r->md_syntax_silent = true;
+    r->md_syntax_has_highlight = false;
+    renderer_syntax_emit_line(r, r->md_code_line, r->md_code_line_len);
+    bool changed = r->md_syntax_has_highlight;
+    *final_ml_comment = r->md_code_in_ml_comment;
+
+    r->md_code_in_ml_comment = old_ml_comment;
+    r->md_syntax_silent = old_silent;
+    r->md_syntax_has_highlight = old_highlight;
+    return changed;
+}
+
+/* Code is shown as soon as bytes arrive.  At end-of-line we can cheaply
+ * replace only that terminal row with syntax-highlighted text, but only for
+ * simple one-row ASCII lines; long, tabbed, escaped, or UTF-8 lines are left
+ * as streamed and only advance the highlighter state. */
 static void renderer_code_emit_buffered_line(agent_token_renderer *r,
                                              bool with_newline) {
-    if (r->md_code_line_len) {
-        if (renderer_code_line_can_repaint(r)) {
-            char local[4096];
-            size_t cap = 24 * r->md_code_line_len + 256;
-            agent_tail_capture frame = {.cap=cap, .buf=cap <= sizeof(local) ? local : xmalloc(cap)};
-            bool color = r->color_open;
-            r->capture = &frame;
-            r->md_syntax_has_highlight = false;
-            renderer_reset_color(r);
-            renderer_write(r, "\r\x1b[0K", 5);
-            renderer_code_write_line_prefix(r);
-            renderer_syntax_emit_line(r, r->md_code_line, r->md_code_line_len);
-            r->capture = NULL;
-            if (r->md_syntax_has_highlight && frame.len == frame.total)
-                renderer_write(r, frame.buf, frame.len);
-            else r->color_open = color;
-            if (frame.buf != local) free(frame.buf);
-        } else {
-            r->md_syntax_silent = true;
-            renderer_syntax_emit_line(r, r->md_code_line, r->md_code_line_len);
-            r->md_syntax_silent = false;
-        }
+    bool final_ml_comment = r->md_code_in_ml_comment;
+    bool changed = renderer_code_scan_line(r, &final_ml_comment);
+    bool repaint = changed && renderer_code_line_can_repaint(r);
+    if (repaint) {
+        agent_tail_capture frame = {
+            .cap = 64 * (r->md_code_line_len +
+                         (r->md_code_line_prefix ? strlen(r->md_code_line_prefix) : 0) + 1) + 256
+        };
+        agent_tail_capture *capture = r->capture;
+        r->capture = &frame;
+        renderer_reset_color(r);
+        renderer_write(r, "\r\x1b[0K", 5);
+        renderer_code_write_line_prefix(r);
+        renderer_syntax_emit_line(r, r->md_code_line, r->md_code_line_len);
+        r->capture = capture;
+        size_t len;
+        char *text = agent_tail_capture_take(&frame, &len);
+        renderer_write(r, text, len);
+        free(text);
+    } else {
+        r->md_code_in_ml_comment = final_ml_comment;
     }
     r->md_code_line_len = 0;
     if (with_newline) {
@@ -3010,7 +3450,7 @@ static void renderer_code_byte(agent_token_renderer *r, char c) {
         renderer_code_emit_buffered_line(r, true);
         return;
     }
-    if (r->use_color && !r->capture && !r->log_only) renderer_code_line_append(r, &c, 1);
+    renderer_code_line_append(r, &c, 1);
     renderer_write_plain_byte(r, c);
     if (c != ' ' && c != '\t' && c != '\r') r->md_code_line_start = false;
 }
@@ -3018,6 +3458,22 @@ static void renderer_code_byte(agent_token_renderer *r, char c) {
 static void renderer_code_emit_backtick_literals(agent_token_renderer *r,
                                                  size_t count) {
     for (size_t i = 0; i < count; i++) renderer_code_byte(r, '`');
+}
+
+static void renderer_code_begin(agent_token_renderer *r) {
+    renderer_reset_color(r);
+    r->md_code_block = true;
+    r->md_inline_code = false;
+    r->md_fence_info = true;
+    r->md_code_line_start = true;
+    r->md_code_in_ml_comment = false;
+    r->md_syntax = agent_syntax_for_lang(NULL);
+    r->md_fence_lang_len = 0;
+    r->md_fence_lang[0] = '\0';
+    r->md_code_line_prefix = NULL;
+    r->md_code_line_prefix_color = NULL;
+    r->md_code_highlight_upto = false;
+    r->md_code_line_len = 0;
 }
 
 static void renderer_code_stream_begin(agent_token_renderer *r,
@@ -3035,11 +3491,6 @@ static void renderer_code_stream_begin(agent_token_renderer *r,
     r->md_code_line_prefix_color = NULL;
     r->md_code_highlight_upto = false;
     r->md_code_line_len = 0;
-}
-
-static void renderer_code_begin(agent_token_renderer *r) {
-    renderer_code_stream_begin(r, NULL);
-    r->md_fence_info = true;
 }
 
 static void renderer_code_stream_set_prefix(agent_token_renderer *r,
@@ -3086,12 +3537,12 @@ static void renderer_markdown_clear_pending(agent_token_renderer *r) {
 }
 
 static bool renderer_markdown_inline_pair(agent_token_renderer *r, size_t *delimiter) {
-    size_t n = r->md_inline_len, open = r->md_inline_open, close = 0;
+    size_t n = r->md_inline_len, open = 1, close = 0;
     char ch = r->md_inline[0];
-    if (open > 2 || r->md_inline[n - 1] != ch) return false;
+    while (open < n && r->md_inline[open] == ch) open++;
     while (close < n && r->md_inline[n - close - 1] == ch) close++;
     *delimiter = open;
-    if (close != open || n <= open + close) return false;
+    if (open > 2 || close != open || n <= open + close) return false;
     if (ch == '*') {
         if (isspace((unsigned char)r->md_inline[open]) ||
             isspace((unsigned char)r->md_inline[n - close - 1])) return false;
@@ -3106,6 +3557,7 @@ static void renderer_markdown_inline_flush(agent_token_renderer *r, bool format)
     size_t n = r->md_inline_len, delimiter = 0;
     if (!n) return;
     bool paired = format && renderer_markdown_inline_pair(r, &delimiter);
+    if (paired && r->color_open) renderer_reset_color(r);
     bool code = r->md_inline[0] == '`' && paired;
     r->md_inline_code = code;
     r->md_bold = paired && !code && delimiter == 2;
@@ -3200,7 +3652,8 @@ static void renderer_markdown_feed(agent_token_renderer *r, char c) {
             renderer_markdown_feed(r, c);
             return;
         }
-        size_t n = r->md_inline_len, run = r->md_inline_open;
+        size_t n = r->md_inline_len, run = 0;
+        while (run < n && r->md_inline[run] == r->md_inline[0]) run++;
         if (run == n && c != r->md_inline[0]) {
             if (r->md_inline[0] == '`' && run >= 3) {
                 r->md_inline_len = 0;
@@ -3220,7 +3673,6 @@ static void renderer_markdown_feed(agent_token_renderer *r, char c) {
             renderer_markdown_feed(r, c);
             return;
         }
-        if (run == n && c == r->md_inline[0]) r->md_inline_open++;
         r->md_inline[r->md_inline_len++] = c;
         return;
     }
@@ -3232,7 +3684,7 @@ static void renderer_markdown_feed(agent_token_renderer *r, char c) {
     if (c == '\\') { r->md_escape = true; return; }
     if (c == '*' || c == '`') {
         r->md_inline[0] = c;
-        r->md_inline_len = r->md_inline_open = 1;
+        r->md_inline_len = 1;
         return;
     }
     renderer_write_char_raw(r, c);
@@ -3274,7 +3726,7 @@ static void renderer_markdown_finish(agent_token_renderer *r) {
 static void renderer_write_char(agent_token_renderer *r, char c) {
     if (r->chatlog && !r->in_think) chatlog_byte(r->chatlog, "agent", (unsigned char)c);
     if (r->log_only) return;
-    if (!r->format_markdown || r->in_think) {
+    if (!r->format_markdown || (r->in_think && !r->use_color)) {
         renderer_markdown_emit_pending_literals(r);
         renderer_hint_end(r);
         renderer_write_char_raw(r, c);
@@ -3283,7 +3735,7 @@ static void renderer_write_char(agent_token_renderer *r, char c) {
     /* Recognize only the advertised hint marker at a prose line boundary.
      * Hold at most that short prefix; ordinary text still streams immediately.
      * Explicit quote lines continue the aside. No width-dependent repainting. */
-    if (r->use_color && !r->md_line_started && !r->md_code_block &&
+    if (r->use_color && !r->in_think && !r->md_line_started && !r->md_code_block &&
         !r->md_fence_info && !r->md_inline_len && !r->md_escape &&
         r->md_pending == AGENT_MD_PENDING_NONE) {
         const char *prefix = r->md_hint ? "> " : "> **Hint:**";
@@ -3317,69 +3769,82 @@ static void renderer_write_char(agent_token_renderer *r, char c) {
     renderer_markdown_feed(r, c);
 }
 
-static void agent_stream_normal_byte(agent_stream_renderer *sr, char c);
-static void agent_stream_feed_dsml_byte(agent_stream_renderer *sr, char c);
-static void agent_stream_flush_start_tail(agent_stream_renderer *sr);
-
-static void renderer_body_byte(agent_token_renderer *r, agent_stream_renderer *sr, char c) {
-    if (!sr) renderer_write_char(r, c);
-    else if (sr->dsml_active) agent_stream_feed_dsml_byte(sr, c);
-    else agent_stream_normal_byte(sr, c);
+/* Each side of a thinking tag owns its Markdown state. In particular,
+ * an unfinished fence or inline span must never swallow the reply. */
+static void renderer_begin_thinking(agent_token_renderer *r) {
+    renderer_markdown_finish(r);
+    renderer_flush_utf8(r);
+    if (r->color_open) renderer_reset_color(r);
+    r->in_think = true;
 }
 
-/* One recognizer for history and live output. Neither tag contains a
- * second '<', so after a mismatch only the newest byte can start a tag. */
-static void renderer_input(agent_token_renderer *r, agent_stream_renderer *sr,
-                           const char *text, size_t len, bool finish) {
-    char *tail = sr ? sr->pending : r->pending;
-    size_t *n = sr ? &sr->pending_len : &r->pending_len;
-    for (size_t i = 0; i < len; i++) {
-        char c = text[i];
-        if (*n) {
-            const char *tag = (*n == 1 ? c : tail[1]) == '/' ? "</think>" : "<think>";
-            if (tag[*n] == c) {
-                tail[(*n)++] = c;
-                if (tag[*n]) continue;
-                *n = 0;
-                if (sr) agent_stream_flush_start_tail(sr);
-                renderer_hint_end(r);
-                r->in_think = tag[1] != '/';
-                if (sr) {
-                    sr->in_think = r->in_think;
-                    sr->post_think_gap = !r->in_think;
-                }
-                if (!r->in_think) {
-                    renderer_reset_color(r);
-                    if (!r->last_output_newline) renderer_write(r, "\n", 1);
-                    renderer_write(r, "\n", 1);
-                    r->last_output_newline = true;
-                }
-                continue;
-            }
-            for (size_t j = 0; j < *n; j++) renderer_body_byte(r, sr, tail[j]);
-            *n = 0;
-        }
-        if (c == '<' && (!sr || !sr->dsml_active)) tail[(*n)++] = c;
-        else renderer_body_byte(r, sr, c);
-    }
-    if (finish) {
-        for (size_t j = 0; j < *n; j++) renderer_body_byte(r, sr, tail[j]);
-        *n = 0;
-    }
+static void renderer_end_thinking(agent_token_renderer *r) {
+    renderer_markdown_finish(r);
+    renderer_flush_utf8(r);
+    r->in_think = false;
+    renderer_reset_color(r);
+    if (!r->last_output_newline) renderer_write(r, "\n", 1);
+    if (r->think_block_open || !r->use_color) renderer_write(r, "\n", 1);
+    r->think_block_open = false;
+    r->last_output_newline = true;
 }
 
+/* Render assistant text while hiding <think> tags and italicizing thoughts.
+ * The function is also responsible for not prematurely emitting a partial
+ * control tag split across model tokens. */
 static void renderer_process(agent_token_renderer *r, const char *text, size_t len, bool finish) {
-    renderer_input(r, NULL, text, len, finish);
+    bool mistral = r->worker && ds4_engine_is_mistral5(r->worker->engine);
+    const char *think_open = mistral ? "[THINK]" : "<think>";
+    const char *think_close = mistral ? "[/THINK]" : "</think>";
+    size_t total = r->pending_len + len;
+    char *buf = xmalloc(total ? total : 1);
+    if (r->pending_len) memcpy(buf, r->pending, r->pending_len);
+    if (len) memcpy(buf + r->pending_len, text, len);
+    r->pending_len = 0;
+
+    size_t i = 0;
+    while (i < total) {
+        const char *cur = buf + i;
+        size_t rem = total - i;
+        if (bytes_has_prefix(cur, rem, think_open)) {
+            renderer_begin_thinking(r);
+            i += strlen(think_open);
+            continue;
+        }
+        if (bytes_has_prefix(cur, rem, think_close)) {
+            renderer_end_thinking(r);
+            i += strlen(think_close);
+            continue;
+        }
+        if (!finish && cur[0] == think_open[0] &&
+            (bytes_is_partial_prefix(cur, rem, think_open) ||
+             bytes_is_partial_prefix(cur, rem, think_close)))
+        {
+            if (rem < sizeof(r->pending)) {
+                memcpy(r->pending, cur, rem);
+                r->pending_len = rem;
+            }
+            break;
+        }
+        renderer_write_char(r, cur[0]);
+        i++;
+    }
+    free(buf);
 }
 
-static void renderer_finish(agent_token_renderer *r) {
+static void renderer_flush(agent_token_renderer *r) {
     if (r->format_thinking) {
         renderer_process(r, NULL, 0, true);
     }
     renderer_markdown_finish(r);
     renderer_flush_utf8(r);
     renderer_reset_color(r);
-    if (r->wrote_visible_output) {
+}
+
+static void renderer_finish(agent_token_renderer *r) {
+    renderer_flush(r);
+    if (r->think_block_open) renderer_end_thinking(r);
+    else if (r->wrote_visible_output) {
         if (!r->last_output_newline) renderer_write(r, "\n", 1);
         renderer_write(r, "\n", 1);
         r->last_output_newline = true;
@@ -3454,7 +3919,7 @@ static const char *agent_tool_param_color(agent_tool_param_kind kind) {
 
 static void agent_tool_viz_write(agent_stream_renderer *sr, const char *s, size_t n) {
     renderer_plain(sr->renderer, s, n);
-    if (n) sr->viz.last_output_newline = s[n - 1] == '\n';
+    for (size_t i = 0; i < n; i++) sr->viz.last_output_newline = s[i] == '\n';
 }
 
 static void agent_tool_viz_puts(agent_stream_renderer *sr, const char *s) {
@@ -3463,22 +3928,14 @@ static void agent_tool_viz_puts(agent_stream_renderer *sr, const char *s) {
 
 static void agent_tool_viz_start(agent_stream_renderer *sr) {
     agent_tool_visualizer *v = &sr->viz;
-    bool line_open = !sr->renderer->last_output_newline;
+    /* The marker was withheld by the detector. Everything on the current
+     * row belongs to the reply, including any pending inline Markdown. */
+    renderer_flush(sr->renderer);
     memset(v, 0, sizeof(*v));
     v->active = true;
     v->at_line_start = true;
     v->last_output_newline = true;
-    if (sr->replay) {
-        if (line_open) agent_tool_viz_puts(sr, "\n");
-    } else if (sr->renderer->use_color) {
-        /* The raw DSML start marker may arrive after ordinary text on the
-         * current row.  Clear that row only for the live terminal UI; plain
-         * stdout mode must never leak cursor-control escapes into pipes. */
-        agent_tool_viz_puts(sr, "\r\x1b[2K");
-    } else if (line_open) {
-        agent_tool_viz_puts(sr, "\n");
-    }
-    v->last_output_newline = true;
+    if (!sr->renderer->last_output_newline) agent_tool_viz_puts(sr, "\n");
 }
 
 static void agent_tool_viz_line_prefix(agent_stream_renderer *sr) {
@@ -3526,23 +3983,24 @@ static void agent_tool_viz_tool(agent_stream_renderer *sr, const char *name) {
     renderer_color(sr->renderer, "\x1b[0m");
 }
 
-static void agent_tool_viz_append(agent_tool_visualizer *v, char *dst, size_t cap, char c) {
-    if (v->field_len + 1 >= cap) return;
-    dst[v->field_len++] = c;
-    dst[v->field_len] = '\0';
+static void agent_tool_viz_append(char *dst, size_t cap, char c) {
+    size_t len = strlen(dst);
+    if (len + 1 >= cap) return;
+    dst[len] = c;
+    dst[len + 1] = '\0';
 }
 
 static void agent_tool_viz_read_value_byte(agent_stream_renderer *sr, char c) {
     agent_tool_visualizer *v = &sr->viz;
     if (!strcmp(v->param_name, "path")) {
-        agent_tool_viz_append(v, v->read_path, sizeof(v->read_path), c);
+        agent_tool_viz_append(v->read_path, sizeof(v->read_path), c);
         if (v->read_prefix_rendered) agent_tool_viz_write(sr, &c, 1);
     } else if (!strcmp(v->param_name, "start_line")) {
-        agent_tool_viz_append(v, v->read_start, sizeof(v->read_start), c);
+        agent_tool_viz_append(v->read_start, sizeof(v->read_start), c);
     } else if (!strcmp(v->param_name, "max_lines")) {
-        agent_tool_viz_append(v, v->read_max, sizeof(v->read_max), c);
+        agent_tool_viz_append(v->read_max, sizeof(v->read_max), c);
     } else if (!strcmp(v->param_name, "whole")) {
-        agent_tool_viz_append(v, v->read_whole, sizeof(v->read_whole), c);
+        agent_tool_viz_append(v->read_whole, sizeof(v->read_whole), c);
     }
 }
 
@@ -3671,8 +4129,7 @@ static void agent_tool_viz_param_begin(agent_stream_renderer *sr, const char *na
     snprintf(v->param_name, sizeof(v->param_name), "%s", name ? name : "");
     v->param_kind = agent_tool_param_kind_for(v->tool_name, v->param_name);
     v->param_active = true;
-    v->shown = sr->parser->param_value_start;
-    v->field_len = 0;
+    v->param_end_len = 0;
 
     if (v->read_style) return;
 
@@ -3715,6 +4172,7 @@ static void agent_tool_viz_param_begin(agent_stream_renderer *sr, const char *na
 
 static void agent_tool_viz_param_end(agent_stream_renderer *sr) {
     agent_tool_visualizer *v = &sr->viz;
+    v->param_end_len = 0;
     if (v->code_param_active) agent_tool_viz_code_end(sr);
     if (!v->read_style) renderer_color(sr->renderer, "\x1b[0m");
     v->param_active = false;
@@ -3728,7 +4186,7 @@ static void agent_tool_viz_param_raw_byte(agent_stream_renderer *sr, char c) {
         return;
     }
     if (v->param_kind == AGENT_TOOL_PARAM_PATH) {
-        agent_tool_viz_append(v, v->tool_path, sizeof(v->tool_path), c);
+        agent_tool_viz_append(v->tool_path, sizeof(v->tool_path), c);
     }
     if (v->code_param_active) {
         agent_tool_viz_code_byte(sr, c);
@@ -3752,8 +4210,44 @@ static void agent_tool_viz_param_raw_byte(agent_stream_renderer *sr, char c) {
 
 static void agent_tool_viz_restore_param_color(agent_stream_renderer *sr) {
     agent_tool_visualizer *v = &sr->viz;
-    if (!v->active || !v->param_active || v->read_style) return;
+    if (!v->active || !v->param_active || v->read_style || v->code_param_active) return;
     renderer_color(sr->renderer, agent_tool_param_color(v->param_kind));
+}
+
+/* Stream one DSML parameter byte into the visualizer.  The visualizer must not
+ * wait for the whole parameter: large write/edit contents should show progress
+ * as the model emits them, while still detecting the closing parameter tag. */
+static void agent_tool_viz_param_value_byte(agent_stream_renderer *sr, char c) {
+    agent_tool_visualizer *v = &sr->viz;
+
+    if (v->param_end_len || c == '<') {
+        if (v->param_end_len == sizeof(v->param_end_tail)) {
+            size_t keep = v->param_end_len;
+            v->param_end_len = 0;
+            for (size_t i = 0; i < keep; i++)
+                agent_tool_viz_param_raw_byte(sr, v->param_end_tail[i]);
+            if (c != '<') {
+                agent_tool_viz_param_raw_byte(sr, c);
+                return;
+            }
+        }
+        if (v->param_end_len < sizeof(v->param_end_tail))
+            v->param_end_tail[v->param_end_len++] = c;
+        bool complete = false;
+        if (agent_tool_value_close_tail(sr->parser->syntax,
+                                        v->param_end_tail,
+                                        v->param_end_len,
+                                        &complete)) {
+            if (complete) agent_tool_viz_param_end(sr);
+            return;
+        }
+        size_t keep = v->param_end_len;
+        v->param_end_len = 0;
+        for (size_t i = 0; i < keep; i++)
+            agent_tool_viz_param_raw_byte(sr, v->param_end_tail[i]);
+        return;
+    }
+    agent_tool_viz_param_raw_byte(sr, c);
 }
 
 static void agent_tool_viz_finish(agent_stream_renderer *sr, const char *status) {
@@ -3771,6 +4265,127 @@ static void agent_tool_viz_finish(agent_stream_renderer *sr, const char *status)
     v->active = false;
 }
 
+/* Do not interleave terminal attributes with a partial UTF-8 character.
+ * An unmatched high surrogate may need a look ahead into the next escape,
+ * so advance only by the bytes the shared JSON decoder consumed. */
+static void agent_mistral_preview_string(agent_stream_renderer *sr) {
+    agent_tool_visualizer *v = &sr->viz;
+    const agent_dsml_parser *p = sr->parser;
+    while (v->mistral_pos < p->raw_len) {
+        const char *s = p->raw + v->mistral_pos;
+        size_t left = p->raw_len - v->mistral_pos;
+        if (*s == '"') {
+            agent_tool_viz_param_end(sr);
+            v->mistral_pos++;
+            v->mistral_state = M5_VIZ_AFTER_VALUE;
+            return;
+        }
+        char bytes[4]; /* One Unicode scalar, at most four UTF-8 bytes. */
+        size_t len = renderer_utf8_need((unsigned char)*s);
+        if (*s == '\\') {
+            json_bytes b = {.data = bytes, .cap = sizeof(bytes)};
+            const char *end = s;
+            if (!json_string_escape(&end, &b)) {
+                if (left >= 12) v->mistral_state = M5_VIZ_STOP;
+                return;
+            }
+            len = (size_t)(end - s);
+            v->mistral_pos += len;
+            /* Leave terminal controls escaped, even if written as Unicode. */
+            if (!iscntrl((unsigned char)*bytes) || *bytes == '\n' || *bytes == '\t') {
+                s = bytes;
+                len = b.len;
+            }
+        } else {
+            if (left < len) return;
+            for (size_t i = 0; i < len; i++) {
+                if (iscntrl((unsigned char)s[i])) {
+                    v->mistral_state = M5_VIZ_STOP;
+                    return;
+                }
+            }
+            v->mistral_pos += len;
+        }
+        for (size_t i = 0; i < len; i++) agent_tool_viz_param_raw_byte(sr, s[i]);
+    }
+}
+
+/* Mistral commits all calls at EOS. Show the flat arguments in our tool
+ * schemas as they arrive, without touching the execution parser. Keep offsets
+ * into its growing buffer so even a long write is displayed in linear time. */
+static void agent_mistral_preview(agent_stream_renderer *sr, char c) {
+    agent_tool_visualizer *v = &sr->viz;
+    const agent_dsml_parser *p = sr->parser;
+    const char *s = p->raw + v->mistral_pos;
+
+    switch (v->mistral_state) {
+    case M5_VIZ_CALL: {
+        if (c != '{') return;
+        const char *name;
+        size_t len;
+        if (!json_mistral_header(&s, &name, &len) || len >= sizeof(v->tool_name)) goto stop;
+        for (size_t i = 0; i < len; i++) if (iscntrl((unsigned char)name[i])) goto stop;
+        if (v->tool_announced) {
+            agent_tool_viz_finish(sr, NULL);
+            agent_tool_viz_start(sr);
+        }
+        char tool[sizeof(v->tool_name)];
+        memcpy(tool, name, len);
+        tool[len] = '\0';
+        agent_tool_viz_tool(sr, tool);
+        v->mistral_state = M5_VIZ_KEY;
+        break;
+    }
+    case M5_VIZ_KEY: {
+        if (c == '}') {
+            v->mistral_state = M5_VIZ_CALL;
+            break;
+        }
+        if (c != ':') return;
+        char *key;
+        if (!json_string(&s, &key)) goto stop;
+        json_ws(&s);
+        bool valid = *s == ':' && *key && strlen(key) < sizeof(v->param_name);
+        for (char *k = key; *k; k++) if (iscntrl((unsigned char)*k)) valid = false;
+        if (valid) agent_tool_viz_param_begin(sr, key);
+        free(key);
+        if (!valid) goto stop;
+        v->mistral_state = M5_VIZ_VALUE;
+        break;
+    }
+    case M5_VIZ_VALUE: {
+        if (c == '"') {
+            v->mistral_state = M5_VIZ_STRING;
+            break;
+        }
+        /* The remaining tool parameters are numbers or booleans. */
+        if (c == '[' || c == '{') goto stop;
+        if (c != ',' && c != '}') return;
+        json_ws(&s);
+        const char *start = s;
+        if (!json_skip_value(&s)) goto stop;
+        while (start < s) agent_tool_viz_param_raw_byte(sr, *start++);
+        agent_tool_viz_param_end(sr);
+    }
+        /* fall through */
+    case M5_VIZ_AFTER_VALUE:
+        if (isspace((unsigned char)c)) return;
+        if (c != ',' && c != '}') goto stop;
+        v->mistral_state = c == ',' ? M5_VIZ_KEY : M5_VIZ_CALL;
+        break;
+    case M5_VIZ_STRING:
+        agent_mistral_preview_string(sr);
+        return;
+    case M5_VIZ_STOP:
+        return;
+    }
+    v->mistral_pos = p->raw_len;
+    return;
+stop:
+    /* Let the full parser report any error at the end of the turn. */
+    v->mistral_state = M5_VIZ_STOP;
+}
+
 static void agent_tool_viz_dump_invalid_dsml(agent_stream_renderer *sr) {
     agent_tool_visualizer *v = &sr->viz;
     if (!v->active) return;
@@ -3780,6 +4395,7 @@ static void agent_tool_viz_dump_invalid_dsml(agent_stream_renderer *sr) {
      * on evidence instead of guessing from the projection. */
     if (v->param_active) {
         v->param_active = false;
+        v->param_end_len = 0;
         v->param_name[0] = '\0';
     }
     if (!v->last_output_newline) agent_tool_viz_puts(sr, "\n");
@@ -3838,11 +4454,14 @@ static void agent_stream_tool_events(agent_stream_renderer *sr) {
     if (v->tool_announced && !p->current.name && !v->param_active) {
         agent_tool_viz_render_read(sr);
         if (!v->last_output_newline) agent_tool_viz_puts(sr, "\n");
-        bool active = v->active;
-        memset(v, 0, sizeof(*v));
-        v->active = active;
-        v->last_output_newline = true;
-        v->at_line_start = true;
+        v->read_style = false;
+        v->read_prefix_rendered = false;
+        v->read_line_rendered = false;
+        v->read_path[0] = '\0';
+        v->read_start[0] = '\0';
+        v->read_max[0] = '\0';
+        v->read_whole[0] = '\0';
+        v->tool_announced = false;
     }
     if (!v->param_active && p->state == AGENT_DSML_PARAM_VALUE && p->param_name)
         agent_tool_viz_param_begin(sr, p->param_name);
@@ -3852,8 +4471,10 @@ static void agent_stream_preflight_closed_param(agent_stream_renderer *sr) {
     if (!sr || sr->replay || sr->dsml_ignored || sr->tool_preflight_error)
         return;
     agent_dsml_parser *p = sr->parser;
-    if (p->calls.len || !p->current.name || strcmp(p->current.name, "edit") || !p->current.argc ||
-        strcmp(p->current.args[p->current.argc - 1].name, "old"))
+    agent_tool_visualizer *v = &sr->viz;
+    if (!p || !v->param_active || strcmp(v->param_name, "old") != 0)
+        return;
+    if (!p->current.name || strcmp(p->current.name, "edit") != 0)
         return;
 
     char err[256] = {0};
@@ -3870,19 +4491,18 @@ static void agent_stream_preflight_closed_param(agent_stream_renderer *sr) {
 }
 
 static void agent_stream_feed_dsml_byte(agent_stream_renderer *sr, char c) {
-    agent_dsml_parser *p = sr->parser;
-    bool was_param = p->state == AGENT_DSML_PARAM_VALUE;
-    agent_dsml_feed(p, &c, 1);
-    if (!sr->dsml_ignored) {
-        if (was_param && p->state == AGENT_DSML_STRUCTURAL)
+    bool was_param = !sr->dsml_ignored && sr->viz.param_active;
+    agent_dsml_feed(sr->parser, &c, 1);
+    if (!sr->dsml_ignored && sr->syntax == AGENT_TOOL_SYNTAX_MISTRAL5) {
+        if (sr->renderer->use_color) agent_mistral_preview(sr, c);
+    } else if (!sr->dsml_ignored) {
+        agent_stream_tool_events(sr);
+        if (was_param) agent_tool_viz_param_value_byte(sr, c);
+        if (was_param && sr->parser->state != AGENT_DSML_PARAM_VALUE &&
+            sr->viz.param_active)
+        {
             agent_stream_preflight_closed_param(sr);
-        if (!was_param) agent_stream_tool_events(sr);
-        else if (p->state != AGENT_DSML_PARAM_VALUE)
             agent_tool_viz_param_end(sr);
-        else {
-            size_t ready = p->param_close_prefix ? p->close_at : p->raw_len;
-            while (sr->viz.shown < ready)
-                agent_tool_viz_param_raw_byte(sr, p->raw[sr->viz.shown++]);
         }
     }
     if (sr->parser->state == AGENT_DSML_DONE) {
@@ -3949,12 +4569,12 @@ static bool agent_stream_dsml_start_match(agent_tool_syntax syntax,
                                           const char *tail, size_t len,
                                           bool *complete,
                                           bool *implicit_invoke) {
-    if (agent_syntax_is_xml_tool_call(syntax)) {
-        static const char glm_call[] = "<tool_call>";
-        size_t form_len = sizeof(glm_call) - 1;
+    if (agent_syntax_is_xml_tool_call(syntax) || syntax == AGENT_TOOL_SYNTAX_MISTRAL5) {
+        const char *marker = agent_tool_start(syntax);
+        size_t form_len = strlen(marker);
         *complete = false;
         *implicit_invoke = false;
-        if (len <= form_len && memcmp(glm_call, tail, len) == 0) {
+        if (len <= form_len && memcmp(marker, tail, len) == 0) {
             *complete = len == form_len;
             return true;
         }
@@ -3988,20 +4608,37 @@ static bool agent_stream_dsml_start_match(agent_tool_syntax syntax,
     return false;
 }
 
-/* Shift-And. One bit per matched byte of ｜DSML｜ or |DSML|, low bit
- * first. A leading < or </ may stand in for the first full-width bar.
- * Keep all matching suffixes, including a closing bar that starts a new tag. */
-static bool agent_dsml_marker_detector_feed(agent_dsml_marker_detector *d, char c) {
-    enum { W = 1, A = 1 << 10, TAG = 1 << 16, D = (W << 3) | (A << 1) };
-    static const uint32_t match[256] = {
-        [0xef] = W | (W << 7), [0xbd] = (W << 1) | (W << 8),
-        [0x9c] = (W << 2) | (W << 9), ['|'] = A | (A << 5),
-        ['D'] = D, ['S'] = D << 1, ['M'] = D << 2, ['L'] = D << 3,
-        ['<'] = TAG, ['/'] = TAG << 1
-    };
-    uint32_t m = ((*d << 1) | W | A | TAG) & match[(unsigned char)c];
-    *d = m | ((m & (TAG | (TAG << 1))) ? W << 2 : 0);
-    return m & ((W << 9) | (A << 5));
+static bool agent_tail_matches(const char *tail, size_t len,
+                               const char *needle, size_t needle_len) {
+    return len >= needle_len &&
+           memcmp(tail + len - needle_len, needle, needle_len) == 0;
+}
+
+/* Detect DSML-looking control markers in text that is not currently owned by
+ * the executable DSML parser.  This helper intentionally has no policy: inside
+ * <think> the marker means "tool call attempted too early", while in normal
+ * assistant output it means malformed DSML that the model should see as a tool
+ * error. */
+static bool agent_dsml_marker_detector_feed(agent_dsml_marker_detector *d,
+                                            char c) {
+    if (d->len == sizeof(d->tail)) {
+        memmove(d->tail, d->tail + 1, sizeof(d->tail) - 1);
+        d->len--;
+    }
+    d->tail[d->len++] = c;
+
+    static const char fullwidth_marker[] = "｜DSML｜";
+    static const char ascii_marker[] = "|DSML|";
+    static const char missing_open[] = "<DSML｜";
+    static const char missing_close[] = "</DSML｜";
+    return agent_tail_matches(d->tail, d->len,
+                              fullwidth_marker, sizeof(fullwidth_marker) - 1) ||
+           agent_tail_matches(d->tail, d->len,
+                              ascii_marker, sizeof(ascii_marker) - 1) ||
+           agent_tail_matches(d->tail, d->len,
+                              missing_open, sizeof(missing_open) - 1) ||
+           agent_tail_matches(d->tail, d->len,
+                              missing_close, sizeof(missing_close) - 1);
 }
 
 static void agent_stream_note_thinking_dsml_byte(agent_stream_renderer *sr,
@@ -4099,6 +4736,15 @@ static void agent_stream_normal_byte(agent_stream_renderer *sr, char c) {
  * from parser state changes.  The sampled transcript remains unchanged: only
  * the terminal projection is rewritten. */
 static void agent_stream_text(agent_stream_renderer *sr, const char *text, size_t len, bool finish) {
+    bool mistral = sr->syntax == AGENT_TOOL_SYNTAX_MISTRAL5;
+    const char *think_open = mistral ? "[THINK]" : "<think>";
+    const char *think_close = mistral ? "[/THINK]" : "</think>";
+    size_t total = sr->pending_len + len;
+    char *buf = xmalloc(total ? total : 1);
+    if (sr->pending_len) memcpy(buf, sr->pending, sr->pending_len);
+    if (len) memcpy(buf + sr->pending_len, text, len);
+    sr->pending_len = 0;
+
     /* The UI may reset terminal attributes while redrawing the editable prompt
      * between generated chunks.  If a DSML parameter is still streaming, make
      * each new token fragment self-contained by restoring the active parameter
@@ -4107,7 +4753,52 @@ static void agent_stream_text(agent_stream_renderer *sr, const char *text, size_
     if (len) agent_tool_viz_restore_param_color(sr);
     if (len && !sr->dsml_active) renderer_restore_text_attrs(sr->renderer);
 
-    renderer_input(sr->renderer, sr, text, len, finish);
+    size_t i = 0;
+    while (i < total) {
+        char *cur = buf + i;
+        size_t rem = total - i;
+        if (!sr->dsml_active && bytes_has_prefix(cur, rem, think_open)) {
+            agent_stream_flush_start_tail(sr);
+            renderer_begin_thinking(sr->renderer);
+            sr->post_think_gap = false;
+            sr->in_think = true;
+            i += strlen(think_open);
+            continue;
+        }
+        if (!sr->dsml_active && bytes_has_prefix(cur, rem, think_close)) {
+            agent_stream_flush_start_tail(sr);
+            sr->in_think = false;
+            renderer_end_thinking(sr->renderer);
+            sr->post_think_gap = true;
+            i += strlen(think_close);
+            continue;
+        }
+        if (!finish && !sr->dsml_active && cur[0] == think_open[0] &&
+            (bytes_is_partial_prefix(cur, rem, think_open) ||
+             bytes_is_partial_prefix(cur, rem, think_close)))
+        {
+            if (rem < sizeof(sr->pending)) {
+                memcpy(sr->pending, cur, rem);
+                sr->pending_len = rem;
+            }
+            break;
+        }
+
+        if (sr->dsml_active) {
+            agent_stream_feed_dsml_byte(sr, cur[0]);
+        } else if (sr->in_think) {
+            /* Tool calls are executable only after thinking has closed.  Still
+             * route thinking bytes through the DSML start detector so an
+             * accidental in-think tool stanza can be suppressed cleanly instead
+             * of being shown as raw markup or, worse, executed. */
+            agent_stream_normal_byte(sr, cur[0]);
+        } else {
+            agent_stream_normal_byte(sr, cur[0]);
+        }
+        i++;
+    }
+    free(buf);
+
     if (finish) {
         agent_stream_flush_start_tail(sr);
         sr->post_think_gap = false;
@@ -4206,6 +4897,52 @@ static bool worker_cancel_session_cb(void *ud) {
     return worker_should_interrupt(ud);
 }
 
+typedef struct {
+    char *ptr;
+    size_t len;
+    size_t cap;
+    size_t limit;
+    bool truncated;
+} agent_buf;
+
+#define AGENT_TOOL_MAX_BYTES (128 * 1024)
+
+static void agent_buf_append(agent_buf *b, const char *s, size_t n) {
+    if (!n || b->truncated) return;
+    const size_t max = b->limit ? b->limit : SIZE_MAX - 1;
+    if (n > max - b->len) {
+        n = max > b->len ? max - b->len : 0;
+        while (n && ((unsigned char)s[n] & 0xc0) == 0x80) n--;
+        b->truncated = true;
+    }
+    if (!n) return;
+    if (b->len + n + 1 > b->cap) {
+        size_t cap = b->cap ? b->cap * 2 : 4096;
+        while (cap < b->len + n + 1) cap *= 2;
+        b->ptr = xrealloc(b->ptr, cap);
+        b->cap = cap;
+    }
+    memcpy(b->ptr + b->len, s, n);
+    b->len += n;
+    b->ptr[b->len] = '\0';
+}
+
+static void agent_buf_puts(agent_buf *b, const char *s) {
+    agent_buf_append(b, s, strlen(s));
+}
+
+static char *agent_buf_take(agent_buf *b) {
+    if (b->truncated) {
+        b->truncated = false;
+        b->limit = 0;
+        agent_buf_puts(b, "\n[Output truncated at the tool byte limit. Narrow the request.]\n");
+    }
+    if (!b->ptr) return xstrdup("");
+    char *p = b->ptr;
+    memset(b, 0, sizeof(*b));
+    return p;
+}
+
 /* Adapt only our trusted examples, including their escaped closing tags.
  * Never translate sampled text or user/tool payloads between model formats. */
 static char *agent_dsml41_tools_prompt(const char *source) {
@@ -4232,7 +4969,10 @@ static char *agent_dsml41_tools_prompt(const char *source) {
 
 static bool agent_tokens_equal(const ds4_tokens *a, const ds4_tokens *b) {
     if (!a || !b || a->len != b->len) return false;
-    return !a->len || !memcmp(a->v, b->v, (size_t)a->len * sizeof(a->v[0]));
+    for (int i = 0; i < a->len; i++) {
+        if (a->v[i] != b->v[i]) return false;
+    }
+    return true;
 }
 
 static bool agent_mkdir_p(const char *path) {
@@ -4388,7 +5128,11 @@ static int chatlog_restore(agent_chatlog *log, const char *id, const char *diges
 static char *agent_default_cache_dir(void) {
     const char *home = getenv("HOME");
     if (!home || !home[0]) home = ".";
-    return ds4_kvstore_path_join(home, ".ds4/kvcache");
+    agent_buf b = {0};
+    agent_buf_puts(&b, home);
+    if (b.len == 0 || b.ptr[b.len - 1] != '/') agent_buf_puts(&b, "/");
+    agent_buf_puts(&b, ".ds4/kvcache");
+    return agent_buf_take(&b);
 }
 
 static char *agent_kv_path_for_sha(const char *dir, const char sha[41]) {
@@ -4431,12 +5175,14 @@ typedef struct {
     bool has_chatlog_prompt;
     bool has_title_trailer;
     bool legacy_identity;
+    agent_images images;
     char *title;
     uint64_t created_at;
     char sha[41];
 } agent_kv_session_meta;
 
 static void agent_kv_session_meta_free(agent_kv_session_meta *m) {
+    agent_images_free(&m->images);
     free(m->title);
     memset(m, 0, sizeof(*m));
 }
@@ -4468,9 +5214,10 @@ static char *agent_session_title_from_text(const char *text, size_t text_len,
  * allocating, so a tiny cache file can't drive a multi-GB xmalloc. */
 static bool agent_fp_remaining(FILE *fp, uint64_t *out) {
     off_t pos = ftello(fp);
-    struct stat st;
-    if (pos < 0 || fstat(fileno(fp), &st) || st.st_size < pos) return false;
-    *out = (uint64_t)(st.st_size - pos);
+    if (pos < 0 || fseeko(fp, 0, SEEK_END) != 0) return false;
+    off_t end = ftello(fp);
+    if (end < 0 || fseeko(fp, pos, SEEK_SET) != 0) return false;
+    *out = end > pos ? (uint64_t)(end - pos) : 0;
     return true;
 }
 
@@ -4508,9 +5255,8 @@ static bool agent_kv_write_title_trailer(FILE *fp, const char *title,
            fwrite(title ? title : "", 1, title_len, fp) == title_len;
 }
 
-/* Read the optional agent title trailer without disturbing the payload cursor.
- * The caller is positioned just after rendered text, which is also the payload
- * start expected by ds4_session_load_payload(). */
+/* Start just after the rendered text. Leave the cursor at the KV payload
+ * or, for image sessions, at the replay stream following the title. */
 static bool agent_kv_read_title_trailer(FILE *fp, const ds4_kvstore_entry *hdr,
                                         char **title_out,
                                         char *err, size_t err_len) {
@@ -4533,19 +5279,120 @@ static bool agent_kv_read_title_trailer(FILE *fp, const ds4_kvstore_entry *hdr,
         return false;
     }
     uint32_t title_bytes = ds4_kvstore_le_get32(tb);
-    char *title = NULL;
-    if (!agent_kv_read_text(fp, title_bytes, &title, err, err_len)) {
+    /* Same cap as agent_kv_read_text: reject a title length larger than the
+     * bytes left in the file before allocating. */
+    uint64_t title_remaining = 0;
+    if (!agent_fp_remaining(fp, &title_remaining) || title_bytes > title_remaining) {
         if (err && err_len) snprintf(err, err_len, "truncated agent session title trailer");
         fseeko(fp, payload_pos, SEEK_SET);
         return false;
     }
-    if (fseeko(fp, payload_pos, SEEK_SET) != 0) {
+    char *title = xmalloc((size_t)title_bytes + 1);
+    if (fread(title, 1, title_bytes, fp) != title_bytes) {
+        if (err && err_len) snprintf(err, err_len, "truncated agent session title trailer");
+        free(title);
+        fseeko(fp, payload_pos, SEEK_SET);
+        return false;
+    }
+    title[title_bytes] = '\0';
+    /* With images the replay stream starts here, immediately after the title. */
+    if (!(hdr->ext_flags & DS4_KVSTORE_EXT_SESSION_IMAGES) &&
+        fseeko(fp, payload_pos, SEEK_SET) != 0) {
         if (err && err_len) snprintf(err, err_len, "%s", strerror(errno));
         free(title);
         return false;
     }
     *title_out = title;
     return true;
+}
+
+/* Image sessions have no KV payload. After the title, store the exact token
+ * stream as little-endian IDs, replacing each image span with UINT32_MAX,
+ * its token count, file length and original encoded bytes. Rendered text
+ * alone loses image positions (and some models use IDs outside the vocab). */
+static bool agent_put_u32(FILE *fp, uint32_t v) {
+    uint8_t bytes[4];
+    ds4_kvstore_le_put32(bytes, v);
+    return fwrite(bytes, 1, sizeof(bytes), fp) == sizeof(bytes);
+}
+
+static bool agent_get_u32(FILE *fp, uint32_t *v) {
+    uint8_t bytes[4];
+    if (fread(bytes, 1, sizeof(bytes), fp) != sizeof(bytes)) return false;
+    *v = ds4_kvstore_le_get32(bytes);
+    return true;
+}
+
+static bool agent_write_image_session(FILE *fp, const ds4_tokens *tokens,
+                                      const agent_images *images) {
+    size_t i = 0;
+    for (uint32_t pos = 0; pos < (uint32_t)tokens->len;) {
+        if (i < images->count && images->spans[i].token_start == pos) {
+            uint32_t n = images->spans[i].embedding.token_count;
+            const agent_image_file *file = &images->files[i++];
+            if (!n || n > (uint32_t)tokens->len - pos || !file->data ||
+                !file->len || file->len > DS4_IMAGE_MAX_ENCODED_BYTES ||
+                !agent_put_u32(fp, UINT32_MAX) || !agent_put_u32(fp, n) ||
+                !agent_put_u32(fp, (uint32_t)file->len) ||
+                fwrite(file->data, 1, file->len, fp) != file->len) return false;
+            pos += n;
+        } else if (!agent_put_u32(fp, tokens->v[pos++])) {
+            return false;
+        }
+    }
+    return i == images->count;
+}
+
+static bool agent_read_image_session(FILE *fp, ds4_engine *engine, uint32_t total,
+                                     ds4_tokens *tokens, agent_images *images,
+                                     char *err, size_t err_len) {
+    const uint32_t vocab = ds4_engine_vocab_size(engine);
+    while ((uint32_t)tokens->len < total) {
+        uint32_t id, n, len;
+        if (!agent_get_u32(fp, &id)) goto invalid;
+        if (id != UINT32_MAX) {
+            if (id >= vocab) goto invalid;
+            ds4_tokens_push(tokens, (int)id);
+            continue;
+        }
+        uint64_t remaining;
+        if (!agent_get_u32(fp, &n) || !n || n > total - tokens->len ||
+            !agent_get_u32(fp, &len) || !len || len > DS4_IMAGE_MAX_ENCODED_BYTES ||
+            !agent_fp_remaining(fp, &remaining) || len > remaining) goto invalid;
+        agent_image_file file = {xmalloc(len), len};
+        if (fread(file.data, 1, len, fp) != len) {
+            free(file.data);
+            goto invalid;
+        }
+        ds4_vision_embedding embedding = {0};
+        ds4_vision_span span = {0};
+        ds4_tokens layout = {0};
+        if (!ds4_engine_vision_encode_memory(engine, file.data, len, &embedding, err, err_len) ||
+            !ds4_prompt_append_vision(engine, &layout, &span, &embedding, err, err_len)) {
+            ds4_vision_embedding_free(&embedding);
+            ds4_tokens_free(&layout);
+            free(file.data);
+            return false;
+        }
+        /* Some models add start/end tokens outside the span. Those are
+         * ordinary IDs in the saved stream and must not be added twice. */
+        if (span.embedding.token_count != n || (uint64_t)span.token_start + n > (uint32_t)layout.len) {
+            ds4_vision_embedding_free(&span.embedding);
+            ds4_tokens_free(&layout);
+            free(file.data);
+            goto invalid;
+        }
+        uint32_t start = (uint32_t)tokens->len;
+        for (uint32_t j = 0; j < n; j++)
+            ds4_tokens_push(tokens, layout.v[span.token_start + j]);
+        ds4_tokens_free(&layout);
+        span.token_start = start;
+        agent_images_append(images, span, file);
+    }
+    if (images->count && fgetc(fp) == EOF && !ferror(fp)) return true;
+invalid:
+    snprintf(err, err_len, "invalid or truncated image session");
+    return false;
 }
 
 static void agent_kv_identity_sha(const ds4_kvstore_entry *hdr,
@@ -4594,7 +5441,20 @@ static bool agent_kv_load_path(agent_worker *w, const char *path,
     if (has_title)
         ok = agent_kv_read_title_trailer(fp, &hdr, &title, err, err_len);
     uint32_t expected_tokens = hdr.tokens;
-    if (ok && hdr.payload_bytes != 0 &&
+    bool has_images = ok && (hdr.ext_flags & DS4_KVSTORE_EXT_SESSION_IMAGES);
+    if (has_images && (!has_title || hdr.payload_bytes || !meta_out)) {
+        snprintf(err, err_len, "invalid image session header");
+        ok = false;
+    }
+    if (has_images && !ds4_engine_has_vision(w->engine)) {
+        snprintf(err, err_len, "image session requires a vision-enabled model");
+        ok = false;
+    }
+    if (has_images && hdr.tokens >= (uint32_t)agent_worker_effective_ctx_size(w)) {
+        snprintf(err, err_len, "image session needs a larger --ctx (%u tokens)", hdr.tokens);
+        ok = false;
+    }
+    if (ok && (has_images || hdr.payload_bytes != 0) &&
         hdr.model_id != (uint8_t)ds4_engine_model_id(w->engine))
     {
         snprintf(err, err_len, "KV checkpoint was written for a different model");
@@ -4607,7 +5467,7 @@ static bool agent_kv_load_path(agent_worker *w, const char *path,
         ok = false;
     }
     if (ok && expected_text) {
-        if (!hdr.payload_bytes || (size_t)text_bytes != expected_text_len ||
+        if ((size_t)text_bytes != expected_text_len ||
             memcmp(text, expected_text, expected_text_len) != 0)
         {
             snprintf(err, err_len, "cached text does not match current system prompt");
@@ -4624,14 +5484,19 @@ static bool agent_kv_load_path(agent_worker *w, const char *path,
     }
 
     char load_err[160] = {0};
+    agent_images images = {0};
     if (ok && agent_kv_payload_requires_rebuild(w, hdr.payload_bytes)) {
         /* A saved payload contains only the leader's graph state. Rebuild from
          * rendered text under TP so session_sync mirrors the same token prefix
          * to the worker before either rank resumes decoding. */
         ds4_tokens rebuilt = {0};
-        ds4_tokenize_rendered_chat(w->engine, text, &rebuilt);
+        if (has_images)
+            ok = agent_read_image_session(fp, w->engine, hdr.tokens, &rebuilt,
+                                          &images, err, err_len);
+        else
+            ds4_tokenize_rendered_chat(w->engine, text, &rebuilt);
         expected_tokens = (uint32_t)rebuilt.len;
-        if (agent_worker_sync_tokens(w, &rebuilt, true, AGENT_SYNC_NEW, err, err_len) != 0) {
+        if (ok && agent_worker_sync_tokens(w, &rebuilt, &images, true, err, err_len) != 0) {
             ds4_session_invalidate(w->session);
             ok = false;
         }
@@ -4658,6 +5523,8 @@ static bool agent_kv_load_path(agent_worker *w, const char *path,
         }
         if (ok && meta_out) {
             agent_kv_session_meta_free(meta_out);
+            meta_out->images = images;
+            images = (agent_images){0};
             ds4_kvstore_sha1_bytes_hex(text, text_bytes, meta_out->text_digest);
             meta_out->has_chatlog_prompt = strstr(text, chatlog_instruction) != NULL;
             meta_out->has_title_trailer = has_title;
@@ -4669,17 +5536,71 @@ static bool agent_kv_load_path(agent_worker *w, const char *path,
                 agent_session_title_from_text(text, text_bytes, 0);
         }
     }
+    agent_images_free(&images);
     free(title);
     free(text);
     return ok;
 }
 
-/* Both a normal save and a strip replace the complete file atomically.
- * The caller owns the rendered key and the optional payload. */
-static bool agent_kv_replace(const char *path, const uint8_t *header, const char *text,
-                             uint32_t text_len, const char *title,
-                             const ds4_session_payload_file *staged, char *err, size_t err_len) {
+/* Save the current live KV under the rendered transcript identity.  The caller
+ * decides the policy: fixed sysprompt path or SHA-named session path. */
+static bool agent_kv_save_path(agent_worker *w, const char *path,
+                               const ds4_tokens *tokens,
+                               const char *reason,
+                               char sha_out[41],
+                               const char *session_title,
+                               uint64_t session_created_at,
+                               char *err, size_t err_len) {
+    /* Image sessions rebuild from their original inputs. A full context
+     * also needs a rebuild, since syncing it requires generation room. */
+    const bool has_images = session_title && w->images.count;
+    const bool skip_kv = has_images || (session_title &&
+        tokens->len >= agent_worker_effective_ctx_size(w));
+    const ds4_tokens *live = ds4_session_tokens(w->session);
+    if (!skip_kv && !agent_tokens_equal(live, tokens)) {
+        snprintf(err, err_len, "live KV state does not match session transcript");
+        return false;
+    }
+    const int quant_bits = ds4_engine_routed_quant_bits(w->engine);
+    if (!ds4_kvstore_quant_bits_supported(quant_bits)) {
+        snprintf(err, err_len, "unsupported routed quantization for KV save");
+        return false;
+    }
+    const int model_id = ds4_engine_model_id(w->engine);
+
+    size_t text_len = 0;
+    char *text = ds4_kvstore_render_tokens_text(w->engine, tokens, &text_len);
+    if (!text) {
+        snprintf(err, err_len, "failed to render KV text key");
+        return false;
+    }
+    if (text_len > UINT32_MAX) {
+        snprintf(err, err_len, "rendered KV text key is too large");
+        free(text);
+        return false;
+    }
+    const bool session_identity = session_title != NULL;
+    uint64_t now = (uint64_t)time(NULL);
+    uint64_t created_at = session_identity && session_created_at ?
+        session_created_at : now;
+    char sha[41];
+    if (session_identity)
+        agent_session_identity_sha(session_title, created_at, sha);
+    else
+        ds4_kvstore_sha1_bytes_hex(text, text_len, sha);
+    if (sha_out) memcpy(sha_out, sha, sizeof(sha));
+
+    ds4_session_payload_file staged = {0};
     char save_err[160] = {0};
+    if (!skip_kv && ds4_session_stage_payload(w->session, &staged,
+                                  save_err, sizeof(save_err)) != 0) {
+        snprintf(err, err_len, "%s",
+                 save_err[0] ? save_err : "session has no valid KV payload");
+        free(text);
+        return false;
+    }
+    uint64_t payload_bytes = staged.bytes;
+
     agent_buf tmpl = {0};
     agent_buf_puts(&tmpl, path);
     agent_buf_puts(&tmpl, ".tmp.XXXXXX");
@@ -4687,7 +5608,9 @@ static bool agent_kv_replace(const char *path, const uint8_t *header, const char
     int fd = mkstemp(tmp);
     if (fd < 0) {
         snprintf(err, err_len, "%s", strerror(errno));
+        ds4_session_payload_file_free(&staged);
         free(tmp);
+        free(text);
         return false;
     }
 
@@ -4696,22 +5619,33 @@ static bool agent_kv_replace(const char *path, const uint8_t *header, const char
         snprintf(err, err_len, "%s", strerror(errno));
         close(fd);
         unlink(tmp);
+        ds4_session_payload_file_free(&staged);
         free(tmp);
+        free(text);
         return false;
     }
 
+    uint8_t h[DS4_KVSTORE_FIXED_HEADER];
+    ds4_kvstore_fill_header(h, (uint8_t)model_id, (uint8_t)quant_bits,
+                            ds4_kvstore_reason_code(reason),
+                            (session_identity ? DS4_KVSTORE_EXT_SESSION_TITLE : 0) |
+                            (has_images ? DS4_KVSTORE_EXT_SESSION_IMAGES : 0),
+                            (uint32_t)tokens->len, 0,
+                            (uint32_t)ds4_session_ctx(w->session),
+                            created_at, now, payload_bytes);
     uint8_t tb[4];
     ds4_kvstore_le_put32(tb, (uint32_t)text_len);
 
     errno = 0;
-    bool ok = fwrite(header, 1, DS4_KVSTORE_FIXED_HEADER, fp) == DS4_KVSTORE_FIXED_HEADER &&
+    bool ok = fwrite(h, 1, sizeof(h), fp) == sizeof(h) &&
               fwrite(tb, 1, sizeof(tb), fp) == sizeof(tb) &&
               fwrite(text, 1, text_len, fp) == text_len &&
-              (!staged || ds4_session_write_staged_payload(staged, fp,
+              (skip_kv || ds4_session_write_staged_payload(&staged, fp,
                                                save_err, sizeof(save_err)) == 0) &&
-              (!title ||
-               agent_kv_write_title_trailer(fp, title,
+              (!session_identity ||
+               agent_kv_write_title_trailer(fp, session_title,
                                             save_err, sizeof(save_err))) &&
+              (!has_images || agent_write_image_session(fp, tokens, &w->images)) &&
               fflush(fp) == 0;
     int saved_errno = errno;
     if (fclose(fp) != 0) {
@@ -4729,63 +5663,9 @@ static bool agent_kv_replace(const char *path, const uint8_t *header, const char
         unlink(tmp);
     }
 
-    free(tmp);
-    return ok;
-}
-
-/* Save the current live KV under the rendered transcript identity.  The caller
- * decides the policy: fixed sysprompt path or SHA-named session path. */
-static bool agent_kv_save_path(agent_worker *w, const char *path,
-                               const ds4_tokens *tokens,
-                               const char *reason,
-                               const char *text, size_t text_len,
-                               const char *session_title,
-                               uint64_t session_created_at,
-                               char *err, size_t err_len) {
-    /* A full transcript cannot be synced: the backend needs generation room.
-     * Named sessions can still use the existing text-only stripped format. */
-    const bool text_only = session_title != NULL &&
-        tokens->len >= agent_worker_effective_ctx_size(w);
-    const ds4_tokens *live = ds4_session_tokens(w->session);
-    if (!text_only && !agent_tokens_equal(live, tokens)) {
-        snprintf(err, err_len, "live KV state does not match session transcript");
-        return false;
-    }
-    const int quant_bits = ds4_engine_routed_quant_bits(w->engine);
-    if (!ds4_kvstore_quant_bits_supported(quant_bits)) {
-        snprintf(err, err_len, "unsupported routed quantization for KV save");
-        return false;
-    }
-    const int model_id = ds4_engine_model_id(w->engine);
-
-    if (text_len > UINT32_MAX) {
-        snprintf(err, err_len, "rendered KV text key is too large");
-        return false;
-    }
-    const bool session_identity = session_title != NULL;
-    uint64_t now = (uint64_t)time(NULL);
-    uint64_t created_at = session_identity && session_created_at ?
-        session_created_at : now;
-    ds4_session_payload_file staged = {0};
-    char save_err[160] = {0};
-    if (!text_only && ds4_session_stage_payload(w->session, &staged,
-                                  save_err, sizeof(save_err)) != 0) {
-        snprintf(err, err_len, "%s",
-                 save_err[0] ? save_err : "session has no valid KV payload");
-        return false;
-    }
-    uint64_t payload_bytes = staged.bytes;
-
-    uint8_t h[DS4_KVSTORE_FIXED_HEADER];
-    ds4_kvstore_fill_header(h, (uint8_t)model_id, (uint8_t)quant_bits,
-                            ds4_kvstore_reason_code(reason),
-                            session_identity ? DS4_KVSTORE_EXT_SESSION_TITLE : 0,
-                            (uint32_t)tokens->len, 0,
-                            (uint32_t)ds4_session_ctx(w->session),
-                            created_at, now, payload_bytes);
-    bool ok = agent_kv_replace(path, h, text, (uint32_t)text_len, session_title,
-                               text_only ? NULL : &staged, err, err_len);
     ds4_session_payload_file_free(&staged);
+    free(tmp);
+    free(text);
     return ok;
 }
 
@@ -4795,11 +5675,12 @@ static void agent_worker_build_system_tokens(agent_worker *w, ds4_tokens *out) {
     if (ds4_engine_is_qwen4(w->engine)) {
         const char *effort = ds4_qwen4_reasoning_effort_text(think_mode);
         if (effort) ds4_chat_append_message(w->engine, out, "system", effort);
-    } else {
+    } else if (!ds4_engine_is_mistral5(w->engine)) {
         ds4_chat_append_think_prefix(w->engine, out, think_mode);
     }
     agent_append_system_prompt(w->engine, out, w->cfg->gen.system,
                                w->cfg->edit_upto);
+    if (ds4_engine_is_mistral5(w->engine)) ds4_chat_append_think_prefix(w->engine, out, think_mode);
     ds4_prompt_prefix_append(w->engine, out, &w->cfg->gen.prefix);
 }
 
@@ -4913,7 +5794,6 @@ static void worker_answer_web_approval(agent_worker *w, bool allow,
  * after the tool result is appended, so the next model input can contain both
  * the tool observation and the user's pending correction. */
 static char *worker_request_queued_user_drain(agent_worker *w) {
-    if (w->cfg->non_interactive && w->cfg->gen.prompt) return NULL;
     pthread_mutex_lock(&w->mu);
     w->queued_user_drain_pending = true;
     w->queued_user_drain_answered = false;
@@ -4954,18 +5834,14 @@ static void worker_answer_queued_user_drain(agent_worker *w, char *text) {
  * only the suffix is prefetched; otherwise the DS4 session rebuilds from the
  * longest common prefix it can retain. */
 static int agent_worker_sync_tokens(agent_worker *w, const ds4_tokens *tokens,
-                                    bool publish_progress, int round,
+                                    const agent_images *images,
+                                    bool publish_progress,
                                     char *err, size_t err_len) {
     int old_pos = ds4_session_pos(w->session);
     int common = ds4_session_common_prefix(w->session, tokens);
     int cached = common == old_pos && tokens->len >= old_pos ? common : 0;
     int suffix = tokens->len - cached;
-    if (round >= 0 && w->trace) {
-        agent_trace(w, "prefill tool_round=%d transcript=%d prompt=%d cached=%d suffix=%d think=%s",
-                    round, tokens->len, tokens->len, cached, suffix,
-                    ds4_think_mode_name(effective_think_mode(w->cfg)));
-        agent_trace_tokens(w, "prefill_suffix", tokens, cached);
-    }
+    if (suffix < 0) suffix = tokens->len;
 
     if (publish_progress) {
         pthread_mutex_lock(&w->mu);
@@ -4981,8 +5857,6 @@ static int agent_worker_sync_tokens(agent_worker *w, const ds4_tokens *tokens,
         w->status.prefill_tps = 0.0;
         w->status.generated = 0;
         w->status.gen_tps = 0.0;
-        w->status.greedy_sampling = false;
-        w->status.ctx_used = w->transcript.len;
         agent_wake_locked(w);
         pthread_mutex_unlock(&w->mu);
     }
@@ -4994,79 +5868,92 @@ static int agent_worker_sync_tokens(agent_worker *w, const ds4_tokens *tokens,
                                      publish_progress ? w : NULL);
     ds4_session_set_cancel(w->session, worker_cancel_session_cb, w);
     double t_sync0 = now_sec();
-    int rc;
-    if (round != AGENT_SYNC_NEW && w->image_count) {
-        if (!agent_worker_images_fit_tokens(w, tokens)) {
-            snprintf(err, err_len, "image spans do not fit the agent transcript");
-            rc = 1;
-        } else {
-            rc = ds4_session_sync_multimodal(w->session, tokens,
-                                             w->images, w->image_count,
-                                             err, err_len);
-        }
-    } else {
-        rc = ds4_session_sync(w->session, tokens, err, err_len);
-    }
+    int rc = images->count ?
+        ds4_session_sync_multimodal(w->session, tokens, images->spans, images->count,
+                                    err, err_len) :
+        ds4_session_sync(w->session, tokens, err, err_len);
     double t_sync1 = now_sec();
     ds4_session_set_cancel(w->session, NULL, NULL);
     ds4_session_set_progress(w->session, NULL, NULL);
     ds4_session_set_display_progress(w->session, NULL, NULL);
-    agent_trace(w, "prefill sync done tool_round=%d prompt=%d cached=%d suffix=%d rc=%d %.3f ms",
-                round, tokens->len, cached, suffix, rc, (t_sync1 - t_sync0) * 1000.0);
+    agent_trace(w, "prefill sync done prompt=%d cached=%d suffix=%d rc=%d %.3f ms",
+                tokens->len, cached, suffix, rc, (t_sync1 - t_sync0) * 1000.0);
     return rc;
 }
 
-#include "agent_workspace.inc"
-
-/* A control token and literal text can render alike. Restore only the
- * exact IDs. A TP worker has no saved graph, so sync those IDs directly
- * instead of reading, retokenizing and rewriting a leader-only file. */
+/* Start a new session at the system/tool prompt.  A fixed sysprompt.kv
+ * checkpoint avoids paying this prefill cost repeatedly, but only when the
+ * rendered prompt text still matches the file.  The same fixed path is shared
+ * by Flash and Pro; agent_kv_load_path() checks the model id, so switching
+ * model families rebuilds this cache instead of restoring incompatible KV. */
 static bool agent_worker_reset_to_sysprompt(agent_worker *w, char *err, size_t err_len) {
+    agent_images_free(&w->images);
     ds4_tokens sys = {0};
     agent_worker_build_system_tokens(w, &sys);
-    const char *path = ds4_tp_enabled(&w->cfg->engine.tp) ? NULL : w->sysprompt_path;
+
     size_t text_len = 0;
-    char *text = path ? ds4_kvstore_render_tokens_text(w->engine, &sys, &text_len) : NULL;
-    char cache_err[160] = {0};
-    bool hit = text && agent_kv_load_path(w, path, NULL, text, text_len, NULL, NULL,
-                                           cache_err, sizeof(cache_err));
-    if (hit && !agent_tokens_equal(ds4_session_tokens(w->session), &sys)) {
-        ds4_session_invalidate(w->session);
-        hit = false;
+    char *text = ds4_kvstore_render_tokens_text(w->engine, &sys, &text_len);
+    if (!text) {
+        snprintf(err, err_len, "failed to render system prompt");
+        ds4_tokens_free(&sys);
+        return false;
     }
-    if (hit) {
-        agent_trace(w, "sysprompt kv hit file=%s tokens=%d", path, sys.len);
-    } else {
-        if (text) agent_publish_system_status(w, "Updating system prompt cache...");
-        if (agent_worker_sync_tokens(w, &sys, true, AGENT_SYNC_NEW, err, err_len) != 0) {
-            ds4_session_invalidate(w->session);
-            agent_set_status(w, AGENT_WORKER_IDLE);
+
+    bool loaded = false;
+    char load_err[160] = {0};
+    if (w->sysprompt_path) {
+        loaded = agent_kv_load_path(w, w->sysprompt_path, NULL,
+                                    text, text_len, &w->transcript,
+                                    NULL,
+                                    load_err, sizeof(load_err));
+        if (loaded) {
+            agent_trace(w, "sysprompt kv hit file=%s tokens=%d",
+                        w->sysprompt_path, w->transcript.len);
+        }
+    }
+
+    if (!loaded) {
+        if (w->sysprompt_path)
+            agent_publish_system_status(w, "Updating system prompt cache...");
+        ds4_tokens_free(&w->transcript);
+        ds4_tokens_copy(&w->transcript, &sys);
+        if (agent_worker_sync_tokens(w, &w->transcript, &w->images, true, err, err_len) != 0) {
             free(text);
             ds4_tokens_free(&sys);
             return false;
         }
-        if (text && agent_kv_save_path(w, path, &sys, "agent-system", text, text_len, NULL, 0,
-                                       cache_err, sizeof(cache_err))) {
-            agent_trace(w, "sysprompt kv stored file=%s tokens=%d", path, sys.len);
-        } else if (path) {
-            const char *why = text ? cache_err : "cannot render system prompt";
-            if (w->cfg->non_interactive)
-                fprintf(stderr, "ds4-agent: failed to save system prompt KV: %s\n", why);
-            else
-                agent_publishf(w, "\nds4-agent: failed to save system prompt KV: %s\n", why);
+        if (w->sysprompt_path) {
+            char save_err[160] = {0};
+            char ignored_sha[41];
+            if (!agent_kv_save_path(w, w->sysprompt_path, &w->transcript,
+                                    "agent-system", ignored_sha,
+                                    NULL, 0,
+                                    save_err, sizeof(save_err)))
+            {
+                if (w->cfg->non_interactive) {
+                    fprintf(stderr, "ds4-agent: failed to save system prompt KV: %s\n",
+                            save_err);
+                } else {
+                    agent_buf b = {0};
+                    agent_buf_puts(&b, "\nds4-agent: failed to save system prompt KV: ");
+                    agent_buf_puts(&b, save_err);
+                    agent_buf_puts(&b, "\n");
+                    char *msg = agent_buf_take(&b);
+                    agent_publish(w, msg, strlen(msg));
+                    free(msg);
+                }
+            } else {
+                agent_trace(w, "sysprompt kv stored file=%s tokens=%d",
+                            w->sysprompt_path, w->transcript.len);
+            }
         }
     }
-    free(text);
-    ds4_tokens_free(&w->transcript);
-    w->transcript = sys;
-    agent_clear_versions(w);
-    agent_worker_images_clear(w);
+
     agent_worker_note_system_prompt_seen(w);
     pthread_mutex_lock(&w->mu);
     w->user_activity = false;
     w->session_dirty = false;
     w->status.state = AGENT_WORKER_IDLE;
-    w->status.ctx_used = w->transcript.len;
     w->progress_direct = false;
     w->status.prefill_done = 0;
     w->status.prefill_total = 0;
@@ -5082,6 +5969,8 @@ static bool agent_worker_reset_to_sysprompt(agent_worker *w, char *err, size_t e
     chatlog_close(&w->chatlog);
     w->chatlog_needs_prompt = false;
     agent_worker_clear_session_identity(w);
+    free(text);
+    ds4_tokens_free(&sys);
     return true;
 }
 
@@ -5158,15 +6047,10 @@ static bool agent_worker_save_session_now(agent_worker *w, char sha_out[41],
         snprintf(err, err_len, "nothing to save");
         return false;
     }
-    if (w->image_count) {
-        snprintf(err, err_len,
-                 "sessions containing images cannot be saved yet");
-        return false;
-    }
 
     const bool text_only = w->transcript.len >= agent_worker_effective_ctx_size(w);
-    if (!text_only &&
-        agent_worker_sync_tokens(w, &w->transcript, false, AGENT_SYNC_CURRENT, err, err_len) != 0)
+    if (!text_only && !w->images.count &&
+        agent_worker_sync_tokens(w, &w->transcript, &w->images, false, err, err_len) != 0)
         return false;
     if (!agent_mkdir_p(w->cache_dir)) {
         snprintf(err, err_len, "failed to create %s", w->cache_dir);
@@ -5199,12 +6083,11 @@ static bool agent_worker_save_session_now(agent_worker *w, char sha_out[41],
         return false;
     }
     bool ok = agent_kv_save_path(w, path, &w->transcript,
-                                 "agent-session", text, text_len,
+                                 "agent-session", sha_out,
                                  w->session_title, w->session_created_at,
                                  err, err_len);
     if (ok) {
         memcpy(w->session_sha, sha, sizeof(w->session_sha));
-        if (sha_out) memcpy(sha_out, sha, sizeof(sha));
         if (text_only)
             agent_publishf(w, "Saved full transcript without KV; restart with a larger --ctx, then /switch %.8s and /compact.\n", sha);
         if (w->legacy_session_path_to_delete &&
@@ -5268,16 +6151,15 @@ static char *agent_session_title_from_span(const char *p, const char *end,
             space = b.len != 0;
             continue;
         }
-        size_t n = 1;
-        while (s+n < end && ((unsigned char)s[n] & 0xc0) == 0x80) n++;
-        if (limited && b.len + n + space > max_bytes-3) {
+        if (space && (!limited || b.len + 4 < max_bytes)) {
+            agent_buf_puts(&b, " ");
+            space = false;
+        }
+        if (limited && b.len + 4 > max_bytes) {
             truncated = true;
             break;
         }
-        if (space) agent_buf_puts(&b, " ");
-        space = false;
-        agent_buf_append(&b, s, n);
-        s += n-1;
+        agent_buf_append(&b, s, 1);
     }
     if (truncated) agent_buf_puts(&b, "...");
     if (!b.ptr || !b.len) {
@@ -5319,21 +6201,23 @@ static char *agent_session_title_clip(const char *title, size_t max_bytes) {
     if (max_bytes == 0 || len <= max_bytes) return xstrdup(title);
     if (max_bytes < 4) max_bytes = 4;
     agent_buf b = {0};
-    size_t n = max_bytes - 3;
-    while (n && ((unsigned char)title[n] & 0xc0) == 0x80) n--;
-    agent_buf_append(&b, title, n);
+    agent_buf_append(&b, title, max_bytes - 3);
     agent_buf_puts(&b, "...");
     return agent_buf_take(&b);
 }
 
-static char *agent_session_title_read(FILE *fp, const ds4_kvstore_entry *e,
-                                      size_t max_bytes) {
-    uint32_t text_bytes = (uint32_t)e->text_bytes;
-    char *text = NULL, *trailer_title = NULL;
-    bool ok = (e->ext_flags & DS4_KVSTORE_EXT_SESSION_TITLE) ?
-        fseeko(fp, (off_t)text_bytes, SEEK_CUR) == 0 &&
-        agent_kv_read_title_trailer(fp, e, &trailer_title, NULL, 0) :
-        agent_kv_read_text(fp, text_bytes, &text, NULL, 0);
+static char *agent_session_title_from_file(const char *path, size_t max_bytes) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return xstrdup("(unreadable session)");
+    ds4_kvstore_entry hdr = {0};
+    uint32_t text_bytes = 0;
+    char *text = NULL;
+    char *trailer_title = NULL;
+    bool ok = ds4_kvstore_read_header(fp, &hdr, &text_bytes) &&
+              agent_kv_read_text(fp, text_bytes, &text, NULL, 0);
+    if (ok && (hdr.ext_flags & DS4_KVSTORE_EXT_SESSION_TITLE))
+        ok = agent_kv_read_title_trailer(fp, &hdr, &trailer_title, NULL, 0);
+    fclose(fp);
     char *title = ok ?
         (trailer_title ?
             agent_session_title_clip(trailer_title, max_bytes) :
@@ -5358,6 +6242,8 @@ typedef enum {
  * ChatML spellings. A Qwen opening header includes the role and newline. */
 typedef struct {
     ds4_tokens header[AGENT_ROLE_COUNT];
+    ds4_tokens wrapped_tool;   /* Tool result immediately after a user header. */
+    ds4_tokens mistral_result_end;
 } agent_chat_headers;
 
 static agent_chat_headers agent_get_chat_headers(ds4_engine *engine) {
@@ -5367,14 +6253,20 @@ static agent_chat_headers agent_get_chat_headers(ds4_engine *engine) {
         ds4_tokenize_rendered_chat(engine, "<|im_start|>assistant\n", &h.header[AGENT_ROLE_ASSISTANT]);
         ds4_tokenize_rendered_chat(engine, "<|im_start|>tool\n", &h.header[AGENT_ROLE_TOOL]);
         ds4_tokenize_rendered_chat(engine, "<|im_start|>system\n", &h.header[AGENT_ROLE_SYSTEM]);
+        if (!ds4_engine_is_qwen4_35b(engine))
+            ds4_tokenize_text(engine, "<tool_response>\n", &h.wrapped_tool);
     } else {
         ds4_tokens_push(&h.header[AGENT_ROLE_USER], ds4_token_user(engine));
         ds4_tokens_push(&h.header[AGENT_ROLE_ASSISTANT], ds4_token_assistant(engine));
         if (ds4_engine_is_glm_dsa(engine)) {
             ds4_tokenize_rendered_chat(engine, "<|observation|>", &h.header[AGENT_ROLE_TOOL]);
             ds4_tokenize_rendered_chat(engine, "<|system|>", &h.header[AGENT_ROLE_SYSTEM]);
-        } else if (ds4_engine_is_deepseek41(engine)) {
-            ds4_tokenize_rendered_chat(engine, "<｜System｜>", &h.header[AGENT_ROLE_SYSTEM]);
+        } else if (ds4_engine_is_mistral5(engine)) {
+            ds4_tokenize_rendered_chat(engine, "[/TOOL_RESULTS]", &h.mistral_result_end);
+        } else {
+            ds4_tokenize_text(engine, "<tool_result>", &h.wrapped_tool);
+            if (ds4_engine_is_deepseek41(engine))
+                ds4_tokenize_rendered_chat(engine, "<｜System｜>", &h.header[AGENT_ROLE_SYSTEM]);
         }
     }
     ds4_tokens_push(&h.header[AGENT_ROLE_END], ds4_token_eos(engine));
@@ -5383,6 +6275,8 @@ static agent_chat_headers agent_get_chat_headers(ds4_engine *engine) {
 
 static void agent_free_chat_headers(agent_chat_headers *h) {
     for (int role = 0; role < AGENT_ROLE_COUNT; role++) ds4_tokens_free(&h->header[role]);
+    ds4_tokens_free(&h->wrapped_tool);
+    ds4_tokens_free(&h->mistral_result_end);
 }
 
 static bool agent_header_matches(const ds4_tokens *header, const int *at, int left) {
@@ -5402,79 +6296,17 @@ typedef struct {
     size_t start, end;
 } agent_history_message;
 
-/* Critical factorization for linear worst-case literal search with
- * constant scratch. Both lexicographic orders matter on periodic runs. */
-typedef struct {
-    const unsigned char *q;
-    size_t n, cut, period, retain;
-    bool fold;
-} agent_literal;
-
-static unsigned char agent_fold(unsigned char c, bool fold) {
-    return fold ? (unsigned char)tolower(c) : c;
-}
-
-static agent_literal agent_pattern(const char *text, size_t n, bool fold) {
-    const unsigned char *q = (const unsigned char *)text;
-    agent_literal pat = { .q=q, .n=n, .fold=fold };
-    if (!n) return pat;
-    for (int order = 0; order < 2; order++) {
-        size_t cut = 0, j = 1, k = 0, p = 1;
-        while (j+k < n) {
-            unsigned a = agent_fold(q[cut+k], fold), b = agent_fold(q[j+k], fold);
-            if (a == b) {
-                if (++k == p) { j += p; k = 0; }
-            } else if (order ? a < b : a > b) {
-                j += k + 1;
-                k = 0;
-                p = j - cut;
-            } else {
-                cut = j++;
-                k = 0;
-                p = 1;
-            }
-        }
-        if (!order || cut > pat.cut) { pat.cut = cut; pat.period = p; }
-    }
-    size_t i = 0;
-    while (i < pat.cut && i + pat.period < n &&
-           agent_fold(q[i], fold) == agent_fold(q[i+pat.period], fold)) i++;
-    if (i == pat.cut) pat.retain = n - pat.period;
-    else pat.period = pat.cut > n - pat.cut ? pat.cut : n - pat.cut + 1;
-    return pat;
-}
-
-static const char *agent_match(const agent_literal *p, const char *s, size_t n) {
-    if (!p->n) return s;
-    if (p->n == 1 && !p->fold) return memchr(s, p->q[0], n);
-    size_t known = 0;
-    while (n >= p->n) {
-        size_t i = known > p->cut ? known : p->cut;
-        if (!p->fold && !known) {
-            const char *hit = memchr(s+i, p->q[i], n - p->n + 1);
-            if (!hit) return NULL;
-            n -= (size_t)(hit - (s+i));
-            s = hit - i;
-            i++;
-        }
-        while (i < p->n && agent_fold(s[i],p->fold) == agent_fold(p->q[i],p->fold)) i++;
-        size_t skip;
-        if (i < p->n) {
-            skip = i - p->cut + 1;
-            known = 0;
-        } else {
-            i = p->cut;
-            while (i > known && agent_fold(s[i-1],p->fold) == agent_fold(p->q[i-1],p->fold)) i--;
-            if (i <= known) return s;
-            known = p->retain;
-            skip = p->period;
-        }
-        s += skip;
-        n -= skip;
+static const char *agent_memmem(const char *hay, size_t hay_len,
+                                const char *needle, size_t needle_len) {
+    if (!needle_len) return hay;
+    if (needle_len > hay_len) return NULL;
+    const char first = needle[0];
+    const char *end = hay + hay_len - needle_len + 1;
+    for (const char *p = hay; p < end; p++) {
+        if (*p == first && memcmp(p, needle, needle_len) == 0) return p;
     }
     return NULL;
 }
-
 
 static void agent_history_trim(const char **p, const char **end) {
     while (*p < *end && isspace((unsigned char)**p)) (*p)++;
@@ -5546,17 +6378,17 @@ static bool agent_history_latest_compaction_summary(const char *text,
         "[ds4-agent compacted earlier conversation. Durable task-state summary follows.]";
     static const char end_mark[] =
         "[End compacted summary. Recent conversation continues verbatim below.]";
-    agent_literal start_pat = agent_pattern(start_mark, sizeof(start_mark)-1, false);
-    agent_literal end_pat = agent_pattern(end_mark, sizeof(end_mark)-1, false);
     const char *end = text + len;
     const char *scan = text;
     const char *best_start = NULL;
     const char *best_end = NULL;
     while (scan < end) {
-        const char *s = agent_match(&start_pat, scan, (size_t)(end - scan));
+        const char *s = agent_memmem(scan, (size_t)(end - scan),
+                                     start_mark, sizeof(start_mark) - 1);
         if (!s) break;
         const char *content = s + sizeof(start_mark) - 1;
-        const char *e = agent_match(&end_pat, content, (size_t)(end - content));
+        const char *e = agent_memmem(content, (size_t)(end - content),
+                                     end_mark, sizeof(end_mark) - 1);
         if (!e) break;
         best_start = content;
         best_end = e;
@@ -5698,14 +6530,14 @@ static void agent_history_render_assistant(agent_worker *w, agent_chatlog *log,
                                      AGENT_HISTORY_ASSISTANT_MAX_LINES,
                                      AGENT_HISTORY_ASSISTANT_MAX_BYTES,
                                      &line_truncated);
-        if (use_color) agent_publish(w, "\x1b[90m", 5);
+        if (use_color) agent_publish(w, "\x1b[0;3m", 6);
         agent_publish(w,
                       "\n... earlier assistant history truncated; showing tail ...\n",
                       strlen("\n... earlier assistant history truncated; showing tail ...\n"));
+        if (use_color) agent_publish(w, "\x1b[0m", 4);
         (void)rendered_truncated;
         agent_publish(w, tail_start, (size_t)(tail_text + tail_len - tail_start));
         if (tail_len && tail_text[tail_len - 1] != '\n') agent_publish(w, "\n", 1);
-        if (use_color) agent_publish(w, "\x1b[0m", 4);
         free(tail_text);
     }
 }
@@ -5820,9 +6652,7 @@ static void agent_read_chat_history(agent_worker *w, const ds4_tokens *t, int us
             start = text.len;
         } else {
             size_t bytes = 0;
-            int first = i++;
-            while (i < t->len && agent_role_at(&h, t->v+i, t->len-i) == AGENT_ROLE_OTHER) i++;
-            char *piece = ds4_decode_span(w->engine, t->v+first, i-first, &bytes);
+            char *piece = ds4_token_text(w->engine, t->v[i++], &bytes);
             agent_buf_append(&text, piece, bytes);
             free(piece);
         }
@@ -5866,81 +6696,79 @@ static bool agent_worker_show_history(agent_worker *w, int user_turns,
 typedef struct {
     ds4_kvstore_entry entry;
     char *title;
-    int width;
-} agent_session_item;
+} agent_session_list_item;
 
-static int agent_session_by_id(const void *a, const void *b) {
-    const agent_session_item *x=a, *y=b;
-    return strcmp(x->entry.sha,y->entry.sha);
+static int agent_session_list_cmp_recent(const void *a, const void *b) {
+    const agent_session_list_item *sa = a, *sb = b;
+    uint64_t ta = sa->entry.last_used ? sa->entry.last_used : sa->entry.created_at;
+    uint64_t tb = sb->entry.last_used ? sb->entry.last_used : sb->entry.created_at;
+    if (ta < tb) return 1;
+    if (ta > tb) return -1;
+    return strcmp(sa->entry.sha, sb->entry.sha);
 }
 
-static int agent_session_by_time(const void *a, const void *b) {
-    const agent_session_item *x=a, *y=b;
-    uint64_t u=x->entry.last_used, v=y->entry.last_used;
-    if (!u) u=x->entry.created_at;
-    if (!v) v=y->entry.created_at;
-    return u==v ? agent_session_by_id(a,b) : u>v ? -1 : 1;
+static void agent_session_list_free(agent_session_list_item *v, int n) {
+    for (int i = 0; i < n; i++) {
+        ds4_kvstore_entry_free(&v[i].entry);
+        free(v[i].title);
+    }
+    free(v);
 }
 
-/* One directory walk for listing, completion and unique lookup. Read each
- * candidate once, including its title if requested. A second hit decides
- * ambiguity. Keep the original filename even on case-sensitive volumes. */
-static int agent_sessions(agent_worker *w, const char *prefix, size_t plen,
-                          size_t budget, agent_session_item **items,
-                          ds4_kvstore_entry *one) {
-    DIR *d=opendir(w->cache_dir);
-    if (!d) return -1;
-    int n=0, cap=0;
-    const uint8_t model=(uint8_t)ds4_engine_model_id(w->engine);
-    agent_session_item *v=NULL;
+static void agent_session_list_push(agent_session_list_item **v, int *len,
+                                    int *cap, ds4_kvstore_entry entry,
+                                    char *title) {
+    if (*len == *cap) {
+        *cap = *cap ? *cap * 2 : 16;
+        *v = xrealloc(*v, (size_t)*cap * sizeof((*v)[0]));
+    }
+    (*v)[(*len)++] = (agent_session_list_item){
+        .entry = entry,
+        .title = title,
+    };
+}
+
+/* Print resumable sessions from ~/.ds4/kvcache.  sysprompt.kv is intentionally
+ * ignored because it is an implementation cache, not a user session. */
+static void agent_worker_list_sessions(agent_worker *w) {
+    DIR *d = opendir(w->cache_dir);
+    if (!d) {
+        printf("no sessions: %s\n", strerror(errno));
+        return;
+    }
+
+    int cols = renderer_terminal_cols();
+    size_t title_budget = cols > 16 ? (size_t)(cols - 12) : 20;
+    if (title_budget > 160) title_budget = 160;
+
+    agent_session_list_item *sessions = NULL;
+    int sessions_len = 0, sessions_cap = 0;
+    const uint8_t model_id = (uint8_t)ds4_engine_model_id(w->engine);
     struct dirent *de;
-    while ((de=readdir(d))) {
-        ds4_kvstore_entry e={0};
-        if (!ds4_kvstore_sha_hex_name(de->d_name,e.sha) ||
-            strncasecmp(e.sha,prefix,plen)) continue;
-        int fd=openat(dirfd(d),de->d_name,O_RDONLY|O_CLOEXEC|O_NONBLOCK);
-        if (fd<0) continue;
-        FILE *fp=fdopen(fd,"rb");
-        if (!fp) { close(fd); continue; }
-        bool ok=ds4_kvstore_read_sized(fp,&e) && e.model_id==model;
-        char *title=ok && budget ? agent_session_title_read(fp,&e,budget) : NULL;
-        fclose(fp);
-        if (!ok) continue;
-        if (one) {
-            if (++n==2) { ds4_kvstore_entry_free(one); break; }
-            *one=e;
-            one->path=ds4_kvstore_path_join(w->cache_dir,de->d_name);
-            continue;
+    while ((de = readdir(d)) != NULL) {
+        char sha[41];
+        if (!ds4_kvstore_sha_hex_name(de->d_name, sha)) continue;
+        char *path = ds4_kvstore_path_join(w->cache_dir, de->d_name);
+        ds4_kvstore_entry e = {0};
+        if (ds4_kvstore_read_entry_file(path, sha, &e)) {
+            if (e.model_id == model_id) {
+                char *title = agent_session_title_from_file(path, title_budget);
+                agent_session_list_push(&sessions, &sessions_len, &sessions_cap,
+                                        e, title);
+            } else {
+                ds4_kvstore_entry_free(&e);
+            }
         }
-        if (n==cap) {
-            cap=cap ? 2*cap : 16;
-            v=xrealloc(v,(size_t)cap*sizeof(*v));
-        }
-        v[n++]=(agent_session_item){e,title,plen>8 ? 40 : 8};
+        free(path);
     }
     closedir(d);
-    if (one) return n;
-    /* A copied or completed id must resolve. Only neighbours in lexical
-     * order can share a prefix without another member between them. */
-    if (n>1) {
-        if (plen<8) {
-            qsort(v,n,sizeof(*v),agent_session_by_id);
-            for (int i=1;i<n;i++) if (!memcmp(v[i-1].entry.sha,v[i].entry.sha,8))
-                v[i-1].width=v[i].width=40;
-        } else for (int i=0;i<n;i++) v[i].width=40;
-        qsort(v,n,sizeof(*v),agent_session_by_time);
+    if (!sessions_len) {
+        printf("no saved sessions\n");
+        return;
     }
-    *items=v;
-    return n;
-}
 
-static void agent_worker_list_sessions(agent_worker *w) {
-    int cols=renderer_terminal_cols();
-    size_t budget=cols>16 ? (size_t)(cols-12) : 20;
-    agent_session_item *sessions;
-    int sessions_len=agent_sessions(w,"",0,budget>160 ? 160 : budget,&sessions,NULL);
-    if (sessions_len<0) { printf("no sessions: %s\n",strerror(errno)); return; }
-    if (!sessions_len) { printf("no saved sessions\n"); return; }
+    qsort(sessions, (size_t)sessions_len, sizeof(sessions[0]),
+          agent_session_list_cmp_recent);
 
     bool color = isatty(STDOUT_FILENO) != 0;
     const char *sha_on = color ? "\x1b[1;96m" : "";
@@ -5954,10 +6782,9 @@ static void agent_worker_list_sessions(agent_worker *w) {
         char age[32];
         agent_format_age(e->last_used ? e->last_used : e->created_at,
                          age, sizeof(age));
-        printf("%s%.*s%s %s>%s %s%s%s\n",
-               sha_on, sessions[i].width, e->sha, reset, dim, reset,
+        printf("%s%.8s%s %s>%s %s%s%s\n",
+               sha_on, e->sha, reset, dim, reset,
                title_on, sessions[i].title, reset);
-        free(sessions[i].title);
         printf("         %s> %s, %u tokens, %.2f MB%s%s\n\n",
                dim, age, e->tokens,
                (double)e->file_size / (1024.0 * 1024.0),
@@ -5967,13 +6794,37 @@ static void agent_worker_list_sessions(agent_worker *w) {
     printf("%sUse /switch <id> to select a session, /del <id> to remove, "
            "/strip <id> to strip KV cache.%s\n",
            help_on, reset);
-    free(sessions);
+    agent_session_list_free(sessions, sessions_len);
 }
 
-static bool agent_valid_prefix(const char *p, size_t n) {
-    if (n>40) return false;
-    for (size_t i=0;i<n;i++) if (!isxdigit((unsigned char)p[i])) return false;
-    return true;
+typedef struct {
+    char sha[41];
+    uint64_t last_used;
+} agent_completion_session;
+
+typedef struct {
+    agent_completion_session *v;
+    int len;
+    int cap;
+} agent_completion_sessions;
+
+static void agent_completion_sessions_push(agent_completion_sessions *s,
+                                           const char sha[41],
+                                           uint64_t last_used) {
+    if (s->len == s->cap) {
+        s->cap = s->cap ? s->cap * 2 : 16;
+        s->v = xrealloc(s->v, (size_t)s->cap * sizeof(s->v[0]));
+    }
+    memcpy(s->v[s->len].sha, sha, 41);
+    s->v[s->len].last_used = last_used;
+    s->len++;
+}
+
+static int agent_completion_session_cmp(const void *a, const void *b) {
+    const agent_completion_session *sa = a, *sb = b;
+    if (sa->last_used < sb->last_used) return 1;
+    if (sa->last_used > sb->last_used) return -1;
+    return strcmp(sa->sha, sb->sha);
 }
 
 /* Tab completion for /switch.  Suggestions are sorted by recent use and accept
@@ -5989,39 +6840,112 @@ static void agent_switch_completion_callback(const char *buf,
     if (*p && *p != ' ' && *p != '\t') return;
     while (*p == ' ' || *p == '\t') p++;
 
-    size_t plen=strlen(p);
-    if (!agent_valid_prefix(p,plen)) return;
-    agent_session_item *v;
-    int n=agent_sessions(w,p,plen,0,&v,NULL);
-    if (n<0) return;
-    for (int i=0;i<n;i++) {
-        char line[64];
-        snprintf(line,sizeof(line),"/switch %.*s",v[i].width,v[i].entry.sha);
-        linenoiseAddCompletion(lc,line);
+    const char *prefix = p;
+    size_t prefix_len = strlen(prefix);
+    for (size_t i = 0; i < prefix_len; i++) {
+        if (!isxdigit((unsigned char)prefix[i])) return;
     }
-    free(v);
+    if (prefix_len > 40) return;
+
+    DIR *d = opendir(w->cache_dir);
+    if (!d) return;
+
+    agent_completion_sessions sessions = {0};
+    const uint8_t model_id = (uint8_t)ds4_engine_model_id(w->engine);
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        char sha[41];
+        if (!ds4_kvstore_sha_hex_name(de->d_name, sha)) continue;
+        if (prefix_len && strncasecmp(sha, prefix, prefix_len) != 0) continue;
+
+        uint64_t last_used = 0;
+        char *path = ds4_kvstore_path_join(w->cache_dir, de->d_name);
+        ds4_kvstore_entry e = {0};
+        if (ds4_kvstore_read_entry_file(path, sha, &e)) {
+            if (e.model_id == model_id) last_used = e.last_used;
+            else last_used = UINT64_MAX;
+            ds4_kvstore_entry_free(&e);
+        } else {
+            last_used = UINT64_MAX;
+        }
+        free(path);
+        if (last_used == UINT64_MAX) continue;
+        agent_completion_sessions_push(&sessions, sha, last_used);
+    }
+    closedir(d);
+
+    qsort(sessions.v, (size_t)sessions.len, sizeof(sessions.v[0]),
+          agent_completion_session_cmp);
+    for (int i = 0; i < sessions.len; i++) {
+        char line[64];
+        int sha_chars = prefix_len > 8 ? 40 : 8;
+        snprintf(line, sizeof(line), "/switch %.*s",
+                 sha_chars, sessions.v[i].sha);
+        linenoiseAddCompletion(lc, line);
+    }
+    free(sessions.v);
 }
 
+/* Resolve a user-provided SHA prefix to exactly one saved session file. */
 static bool agent_worker_find_session(agent_worker *w, const char *prefix,
-                                      char sha[41], char **path, bool *stripped,
+                                      char sha_out[41], char **path_out,
                                       char *err, size_t err_len) {
-    size_t n=strlen(prefix);
-    if (!n || !agent_valid_prefix(prefix,n)) {
-        snprintf(err,err_len,"invalid session SHA prefix");
+    size_t plen = strlen(prefix);
+    if (plen == 0 || plen > 40) {
+        snprintf(err, err_len, "invalid session SHA prefix");
         return false;
     }
-    ds4_kvstore_entry e;
-    int count=agent_sessions(w,prefix,n,0,NULL,&e);
-    if (count==1) {
-        memcpy(sha,e.sha,41);
-        *path=e.path;
-        if (stripped) *stripped=!e.payload_bytes;
-        return true;
+    for (size_t i = 0; i < plen; i++) {
+        if (!isxdigit((unsigned char)prefix[i])) {
+            snprintf(err, err_len, "invalid session SHA prefix");
+            return false;
+        }
     }
-    if (count<0) snprintf(err,err_len,"%s",strerror(errno));
-    else snprintf(err,err_len,count ? "session prefix %.40s is ambiguous" :
-                                      "no saved session matches %.40s",prefix);
-    return false;
+
+    DIR *d = opendir(w->cache_dir);
+    if (!d) {
+        snprintf(err, err_len, "%s", strerror(errno));
+        return false;
+    }
+    int matches = 0;
+    char match_sha[41] = {0};
+    char *match_path = NULL;
+    const uint8_t model_id = (uint8_t)ds4_engine_model_id(w->engine);
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        char sha[41];
+        if (!ds4_kvstore_sha_hex_name(de->d_name, sha)) continue;
+        if (strncasecmp(sha, prefix, plen) != 0) continue;
+        char *path = ds4_kvstore_path_join(w->cache_dir, de->d_name);
+        ds4_kvstore_entry e = {0};
+        bool same_model = ds4_kvstore_read_entry_file(path, sha, &e) &&
+                          e.model_id == model_id;
+        ds4_kvstore_entry_free(&e);
+        if (!same_model) {
+            free(path);
+            continue;
+        }
+        matches++;
+        if (matches == 1) {
+            memcpy(match_sha, sha, sizeof(match_sha));
+            match_path = path;
+        } else {
+            free(path);
+        }
+    }
+    closedir(d);
+    if (matches == 0) {
+        snprintf(err, err_len, "no saved session matches %.40s", prefix);
+        return false;
+    }
+    if (matches > 1) {
+        snprintf(err, err_len, "session prefix %.40s is ambiguous", prefix);
+        free(match_path);
+        return false;
+    }
+    memcpy(sha_out, match_sha, 41);
+    *path_out = match_path;
+    return true;
 }
 
 static bool agent_worker_delete_session(agent_worker *w, const char *prefix,
@@ -6029,7 +6953,7 @@ static bool agent_worker_delete_session(agent_worker *w, const char *prefix,
                                         char *err, size_t err_len) {
     char sha[41];
     char *path = NULL;
-    if (!agent_worker_find_session(w, prefix, sha, &path, NULL, err, err_len))
+    if (!agent_worker_find_session(w, prefix, sha, &path, err, err_len))
         return false;
     if (unlink(path) != 0) {
         snprintf(err, err_len, "%s", strerror(errno));
@@ -6051,7 +6975,7 @@ static bool agent_worker_strip_session(agent_worker *w, const char *prefix,
     if (err && err_len) err[0] = '\0';
     char sha[41];
     char *path = NULL;
-    if (!agent_worker_find_session(w, prefix, sha, &path, NULL, err, err_len))
+    if (!agent_worker_find_session(w, prefix, sha, &path, err, err_len))
         return false;
 
     FILE *fp = fopen(path, "rb");
@@ -6088,21 +7012,80 @@ static bool agent_worker_strip_session(agent_worker *w, const char *prefix,
         return false;
     }
 
+    /* Image sessions already omit the KV payload. Rewriting just the
+     * rendered text and title would discard their replay stream. */
+    if (hdr.ext_flags & DS4_KVSTORE_EXT_SESSION_IMAGES) {
+        if (sha_out) memcpy(sha_out, sha, 41);
+        if (tokens_out) *tokens_out = hdr.tokens;
+        free(title);
+        free(text);
+        free(path);
+        return true;
+    }
+
     ds4_tokens stripped_tokens = {0};
     ds4_tokenize_rendered_chat(w->engine, text, &stripped_tokens);
     uint32_t stripped_token_count = (uint32_t)stripped_tokens.len;
     ds4_tokens_free(&stripped_tokens);
+
+    agent_buf tmpl = {0};
+    agent_buf_puts(&tmpl, path);
+    agent_buf_puts(&tmpl, ".tmp.XXXXXX");
+    char *tmp = agent_buf_take(&tmpl);
+    int fd = mkstemp(tmp);
+    if (fd < 0) {
+        snprintf(err, err_len, "%s", strerror(errno));
+        free(tmp);
+        free(text);
+        free(path);
+        return false;
+    }
+
+    fp = fdopen(fd, "wb");
+    if (!fp) {
+        snprintf(err, err_len, "%s", strerror(errno));
+        close(fd);
+        unlink(tmp);
+        free(tmp);
+        free(text);
+        free(path);
+        return false;
+    }
 
     uint8_t h[DS4_KVSTORE_FIXED_HEADER];
     uint64_t now = (uint64_t)time(NULL);
     ds4_kvstore_fill_header(h, hdr.model_id, hdr.quant_bits, hdr.reason, hdr.ext_flags,
                             stripped_token_count, hdr.hits, hdr.ctx_size,
                             hdr.created_at, now, 0);
-    ok = agent_kv_replace(path, h, text, text_bytes, title, NULL, err, err_len);
-    if (ok) {
+    uint8_t tb[4];
+    ds4_kvstore_le_put32(tb, text_bytes);
+
+    errno = 0;
+    ok = fwrite(h, 1, sizeof(h), fp) == sizeof(h) &&
+         fwrite(tb, 1, sizeof(tb), fp) == sizeof(tb) &&
+         fwrite(text, 1, text_bytes, fp) == text_bytes &&
+         (!(hdr.ext_flags & DS4_KVSTORE_EXT_SESSION_TITLE) ||
+          agent_kv_write_title_trailer(fp, title, err, err_len)) &&
+         fflush(fp) == 0;
+    int saved_errno = errno;
+    if (fclose(fp) != 0) {
+        if (!saved_errno) saved_errno = errno;
+        ok = false;
+    }
+    if (ok && rename(tmp, path) != 0) {
+        saved_errno = errno;
+        ok = false;
+    }
+    if (!ok) {
+        snprintf(err, err_len, "%s",
+                 saved_errno ? strerror(saved_errno) : "failed to write stripped session");
+        unlink(tmp);
+    } else {
         if (sha_out) memcpy(sha_out, sha, 41);
         if (tokens_out) *tokens_out = stripped_token_count;
     }
+
+    free(tmp);
     free(title);
     free(text);
     free(path);
@@ -6120,11 +7103,17 @@ static bool agent_worker_switch_session(agent_worker *w, const char *prefix,
     }
     char sha[41];
     char *path = NULL;
-    bool stripped;
-    if (!agent_worker_find_session(w,prefix,sha,&path,&stripped,err,err_len))
+    if (!agent_worker_find_session(w, prefix, sha, &path, err, err_len))
         return false;
+
+    bool stripped = false;
+    ds4_kvstore_entry entry = {0};
+    if (ds4_kvstore_read_entry_file(path, sha, &entry)) {
+        stripped = entry.payload_bytes == 0;
+        ds4_kvstore_entry_free(&entry);
+    }
     if (stripped) {
-        printf("rebuilding stripped session %.8s from rendered text...\n", sha);
+        printf("rebuilding session %.8s...\n", sha);
         fflush(stdout);
     }
 
@@ -6140,7 +7129,6 @@ static bool agent_worker_switch_session(agent_worker *w, const char *prefix,
             snprintf(err, err_len, "restoring chat log: %s", strerror(errno));
             if (log.path) unlink(log.path);
             chatlog_close(&log);
-            ds4_session_invalidate(w->session);
             ok = false;
         }
     }
@@ -6148,13 +7136,13 @@ static bool agent_worker_switch_session(agent_worker *w, const char *prefix,
         chatlog_close(&w->chatlog);
         w->chatlog = log;
         w->chatlog_needs_prompt = !meta.has_chatlog_prompt;
-        agent_clear_versions(w);
-        agent_worker_images_clear(w);
+        agent_images_free(&w->images);
+        w->images = meta.images;
+        meta.images = (agent_images){0};
         ds4_tokens_free(&w->transcript);
         w->transcript = loaded;
         free(w->session_title);
-        w->session_title = meta.title ? meta.title : xstrdup("(no user prompt)");
-        meta.title = NULL;
+        w->session_title = meta.title ? xstrdup(meta.title) : xstrdup("(no user prompt)");
         w->session_created_at = meta.created_at ? meta.created_at : (uint64_t)time(NULL);
         memcpy(w->session_sha, sha, sizeof(w->session_sha));
         free(w->legacy_session_path_to_delete);
@@ -6173,12 +7161,11 @@ static bool agent_worker_switch_session(agent_worker *w, const char *prefix,
         agent_wake_locked(w);
         pthread_mutex_unlock(&w->mu);
         printf("switched to session %.8s (%d tokens%s)\n",
-               sha, w->transcript.len, stripped ? ", rebuilt from text" : "");
+               sha, w->transcript.len, stripped ? ", rebuilt" : "");
         if (history_turns > 0)
             (void)agent_worker_show_history(w, history_turns, err, err_len);
     } else {
         ds4_tokens_free(&loaded);
-        agent_set_status(w, AGENT_WORKER_IDLE);
     }
     agent_kv_session_meta_free(&meta);
     free(path);
@@ -6235,17 +7222,56 @@ static bool agent_parse_bool_default(const char *s, bool def) {
 #define AGENT_COMPACT_TAIL_DIVISOR 10
 #define AGENT_COMPACT_TAIL_CAP_TOKENS 50000
 #define AGENT_COMPACT_SUMMARY_MAX_TOKENS 4096
+#define AGENT_COMPACT_THINK_MAX_TOKENS 4096
 
-/* A line ends at LF, at CR not followed by LF, or at the final byte.
- * Only the replacement and its left neighbour can change this indicator. */
-static int agent_line_ends(const char *s, size_t len, size_t lo, size_t hi) {
-    int n = 0;
-    for (size_t i = lo; i < hi; i++)
-        n += s[i] == '\n' || i + 1 == len || (s[i] == '\r' && s[i+1] != '\n');
-    return n;
+typedef struct {
+    size_t start;
+    size_t content_end;
+    size_t end;
+} agent_line_span;
+
+typedef struct {
+    agent_line_span *v;
+    int len;
+    int cap;
+} agent_line_spans;
+
+static void agent_line_spans_free(agent_line_spans *spans) {
+    free(spans->v);
+    memset(spans, 0, sizeof(*spans));
 }
 
-static FILE *agent_open_sized(const char *path, size_t *size) {
+static void agent_line_spans_push(agent_line_spans *spans, agent_line_span span) {
+    if (spans->len == spans->cap) {
+        spans->cap = spans->cap ? spans->cap * 2 : 128;
+        spans->v = xrealloc(spans->v, (size_t)spans->cap * sizeof(spans->v[0]));
+    }
+    spans->v[spans->len++] = span;
+}
+
+/* Split a text buffer into line spans.  content_end excludes CR/LF so callers
+ * can print or compare line content without newline spelling differences. */
+static void agent_split_lines(const char *data, size_t len, agent_line_spans *spans) {
+    size_t pos = 0;
+    while (pos < len) {
+        size_t start = pos;
+        while (pos < len && data[pos] != '\n' && data[pos] != '\r') pos++;
+        size_t content_end = pos;
+        if (pos < len) {
+            if (data[pos] == '\r' && pos + 1 < len && data[pos + 1] == '\n')
+                pos += 2;
+            else
+                pos++;
+        }
+        agent_line_spans_push(spans, (agent_line_span){
+            .start = start,
+            .content_end = content_end,
+            .end = pos,
+        });
+    }
+}
+
+static FILE *agent_open_regular_file(const char *path) {
     int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return NULL;
     struct stat st;
@@ -6256,74 +7282,100 @@ static FILE *agent_open_sized(const char *path, size_t *size) {
         errno = saved;
         return NULL;
     }
-    if (size) *size = st.st_size > 0 ? (size_t)st.st_size : 0;
     FILE *fp = fdopen(fd, "rb");
     if (!fp) { int saved = errno; close(fd); errno = saved; }
     return fp;
 }
 
-static FILE *agent_open_regular_file(const char *path) {
-    return agent_open_sized(path, NULL);
-}
-
 static int agent_read_file_bytes(const char *path, char **data, size_t *len,
                                  char *err, size_t errlen) {
-    size_t cap;
-    FILE *fp = agent_open_sized(path, &cap);
+    FILE *fp = agent_open_regular_file(path);
     if (!fp) {
         snprintf(err, errlen, "open %s: %s", path, strerror(errno));
         return -1;
     }
-    size_t used = 0;
     char *buf = NULL;
-    for (;;) {
-        if (cap > AGENT_FILE_MAX_BYTES) {
-            snprintf(err, errlen, "file too large: %s exceeds %d bytes", path, AGENT_FILE_MAX_BYTES);
+    size_t used = 0, cap = 0;
+    char tmp[8192];
+    while (true) {
+        size_t n = fread(tmp, 1, sizeof(tmp), fp);
+        if (n) {
+            if (used + n > AGENT_FILE_MAX_BYTES) {
+                fclose(fp);
+                free(buf);
+                snprintf(err, errlen, "file too large: %s exceeds %d bytes",
+                         path, AGENT_FILE_MAX_BYTES);
+                return -1;
+            }
+            if (used + n + 1 > cap) {
+                cap = cap ? cap * 2 : 8192;
+                while (cap < used + n + 1) cap *= 2;
+                buf = xrealloc(buf, cap);
+            }
+            memcpy(buf + used, tmp, n);
+            used += n;
+            buf[used] = '\0';
+        }
+        if (n < sizeof(tmp)) {
+            if (ferror(fp)) {
+                snprintf(err, errlen, "read %s: %s", path, strerror(errno));
+                fclose(fp);
+                free(buf);
+                return -1;
+            }
             break;
         }
-        /* The extra byte detects growth, even at the exact size limit. */
-        buf = xrealloc(buf, cap + 1);
-        used += fread(buf + used, 1, cap + 1 - used, fp);
-        if (ferror(fp)) {
-            snprintf(err, errlen, "read %s: %s", path, strerror(errno));
-            break;
-        }
-        if (used <= cap) {
-            buf[used] = 0;
-            *data = buf;
-            *len = used;
-            fclose(fp);
-            return 0;
-        }
-        cap = used > AGENT_FILE_MAX_BYTES ? used :
-              cap < 4096 ? 8192 : cap < AGENT_FILE_MAX_BYTES / 2 ? cap * 2 : AGENT_FILE_MAX_BYTES;
     }
     fclose(fp);
-    free(buf);
-    return -1;
+    if (!buf) buf = xstrdup("");
+    *data = buf;
+    *len = used;
+    return 0;
+}
+
+static int agent_line_for_offset(const agent_line_spans *spans, size_t offset) {
+    if (!spans || spans->len <= 0) return 1;
+    for (int i = 0; i < spans->len; i++) {
+        if (offset < spans->v[i].end) return i + 1;
+    }
+    return spans->len;
+}
+
+static bool agent_old_new_line_effect(const char *old_data, size_t old_len,
+                                      const char *new_data, size_t new_len,
+                                      size_t edit_offset, size_t replaced_len,
+                                      int *start_line, int *end_line,
+                                      int *delta) {
+    agent_line_spans old_spans = {0};
+    agent_line_spans new_spans = {0};
+    agent_split_lines(old_data, old_len, &old_spans);
+    agent_split_lines(new_data, new_len, &new_spans);
+    bool ok = old_spans.len > 0;
+    if (ok) {
+        size_t old_last = edit_offset;
+        if (replaced_len > 0) old_last = edit_offset + replaced_len - 1;
+        if (old_last >= old_len) old_last = old_len ? old_len - 1 : 0;
+        if (start_line) *start_line = agent_line_for_offset(&old_spans, edit_offset);
+        if (end_line) *end_line = agent_line_for_offset(&old_spans, old_last);
+        if (delta) *delta = new_spans.len - old_spans.len;
+    }
+    agent_line_spans_free(&old_spans);
+    agent_line_spans_free(&new_spans);
+    return ok;
 }
 
 static void agent_edit_result_append_context(agent_buf *b,
                                              const char *path,
-                                             const char *data, size_t len, int lines,
+                                             const char *data, size_t len,
                                              int anchor_start,
                                              int anchor_end);
 
 static char *agent_edit_result(const char *path,
                                        int start_line, int end_line, int delta,
-                                       const char *new_data, size_t new_len, int lines,
+                                       const char *new_data, size_t new_len,
                                        const char *kind) {
     agent_buf b = {.limit = AGENT_TOOL_MAX_BYTES};
     char msg[PATH_MAX + 180];
-    /* VERDICT 12-13 (JOURNAL 06:50) The receipt applies after a write.
-     * Keep line-shift context and never treat an answer as an edit. */
-    if (getenv("DS4_COMPACT_EDIT") && !strcmp(getenv("DS4_COMPACT_EDIT"),"1")
-        && start_line > 0 && end_line >= start_line && delta == 0
-        && !strcmp(kind,"old/new replacement")) {
-        snprintf(msg,sizeof(msg),"Edited %s lines %d-%d.\n",path,start_line,end_line);
-        agent_buf_puts(&b,msg);
-        return agent_buf_take(&b);
-    }
     snprintf(msg, sizeof(msg), "Edited %s using %s\n", path, kind);
     agent_buf_puts(&b, msg);
     if (start_line > 0 && end_line >= start_line) {
@@ -6337,14 +7389,26 @@ static char *agent_edit_result(const char *path,
                      end_line, delta, end_line + 1, end_line + 1 + delta);
             agent_buf_puts(&b, msg);
         }
+    }
+    if (start_line > 0 && end_line >= start_line) {
         int new_anchor_end = end_line + delta;
         if (new_anchor_end < start_line) new_anchor_end = start_line;
-        agent_edit_result_append_context(&b, path, new_data, new_len, lines,
+        agent_edit_result_append_context(&b, path, new_data, new_len,
                                          start_line, new_anchor_end);
     }
     return agent_buf_take(&b);
 }
 
+static void agent_worker_set_more(agent_worker *w, const char *path,
+                                  int next_line, bool bare) {
+    if (path != w->more_path)
+        snprintf(w->more_path, sizeof(w->more_path), "%s", path ? path : "");
+    w->more_next_line = next_line;
+    w->more_bare = bare;
+    w->more_valid = path && path[0] && next_line > 0;
+    w->more_byte_offset = 0;
+    w->more_mid_line = false;
+}
 
 static int agent_tool_result_reserve_tokens(agent_worker *w) {
     int ctx = agent_worker_effective_ctx_size(w);
@@ -6370,108 +7434,75 @@ static int agent_read_default_lines(agent_worker *w) {
 /* Read file text for the model.  Normal mode shows plain line numbers.  Raw
  * mode is reserved for cases where line decoration would corrupt the payload
  * being inspected. */
-/* Only the session owner runs file tools. A chunk ends before the next
- * CR/LF pair or at the buffer boundary. Its bytes are borrowed until refill. */
-enum { AGENT_SEARCH_RING = 6 };
-static char agent_search_lines[AGENT_SEARCH_RING][AGENT_TOOL_MAX_BYTES + 1];
-static char agent_file_block[32768];
-
-typedef struct {
-    FILE *fp;
-    size_t pos, end;
-    off_t offset;
-} agent_reader;
-
-static bool agent_more_data(agent_reader *r) {
-    size_t n = r->end - r->pos;
-    if (n <= 1 && !feof(r->fp) && !ferror(r->fp)) {
-        if (n) agent_file_block[0] = agent_file_block[r->pos];
-        r->pos = 0;
-        r->end = n + fread(agent_file_block + n, 1, sizeof(agent_file_block) - n, r->fp);
-    }
-    return r->pos < r->end;
-}
-
-/* End an input record at LF, CR or CRLF, including a pair split over
- * two reads. Leave an ambiguous final CR for the next refill. */
-static size_t agent_record_part(agent_reader *r, size_t *eol) {
-    const char *s = agent_file_block + r->pos;
-    size_t n = r->end - r->pos, i = 0;
-    while (i < n && s[i] != '\n' && s[i] != '\r') i++;
-    *eol = i != n;
-    if (i < n && s[i] == '\r') {
-        if (i+1 < n) *eol += s[i+1] == '\n';
-        else if (!feof(r->fp) && !ferror(r->fp)) *eol = 0;
-    }
-    return i;
-}
-
-static void agent_skip_part(agent_reader *r, size_t n) {
-    r->pos += n;
-    r->offset += (off_t)n;
-}
-
-static char *agent_read_stream(FILE *fp, agent_worker *w, const char *path, int start_line,
+static char *agent_read_range_from(agent_worker *w, const char *path, int start_line,
                               int max_lines, bool whole_file, bool bare,
                               bool set_more, off_t offset, bool mid_line) {
+    if (!path || !path[0]) return xstrdup("Tool error: read requires path\n");
     agent_buf out = {0}, body = {0};
+    FILE *fp = agent_open_regular_file(path);
     if (!fp) goto failed;
     struct stat st;
     if (fstat(fileno(fp), &st) != 0) goto failed;
     if (!S_ISREG(st.st_mode)) { errno = EINVAL; goto failed; }
-    if (offset > 0 && w->files.more_valid && !agent_same_file_version(&w->files.more_stamp, &st)) {
-        agent_buf_puts(&out, "Tool error: file changed since the previous page. Read it again.\n");
-        goto done;
-    }
     if (start_line < 1) start_line = 1;
     if (max_lines <= 0) max_lines = agent_read_default_lines(w);
-    if (offset > 0 && fseeko(fp, offset, SEEK_SET) != 0) goto failed;
-    agent_reader r = {.fp = fp, .offset = offset};
-    int line = offset > 0 ? start_line : 1, lines = 0, last_line = 0;
+    int c, line = 1, lines = 0;
+    if (offset > 0) {
+        if (fseeko(fp, offset, SEEK_SET) != 0) goto failed;
+        line = start_line;
+    }
+    while (line < start_line && (c = fgetc(fp)) != EOF) {
+        if (c == '\r') {
+            int next = fgetc(fp);
+            if (next != '\n' && next != EOF) ungetc(next, fp);
+        }
+        if (c == '\n' || c == '\r') line++;
+    }
     bool beginning = !mid_line, prefix = true;
-    enum { page = AGENT_TOOL_MAX_BYTES - 4096 };
-    while ((whole_file || lines < max_lines) && agent_more_data(&r)) {
-        const char *s = agent_file_block + r.pos;
-        size_t eol, n = agent_record_part(&r, &eol);
-        if (line < start_line) {
-            agent_skip_part(&r, n + eol);
-            if (eol) line++;
-            continue;
+    int last_line = 0;
+    while ((whole_file || lines < max_lines) && (c = fgetc(fp)) != EOF) {
+        if (body.len >= AGENT_TOOL_MAX_BYTES - 4096 &&
+            ((c & 0xc0) != 0x80 || body.len >= AGENT_TOOL_MAX_BYTES - 4096 + 3)) {
+            ungetc(c, fp);
+            break;
         }
-        if (body.len >= page && (prefix || ((unsigned char)*s & 0xc0) != 0x80)) break;
-        const size_t before_label = body.len;
-        if (prefix && !bare) {
-            char label[48];
-            snprintf(label, sizeof(label), "%d%s ", line, beginning ? "" : " (continued)");
-            agent_buf_puts(&body, label);
-        }
-        size_t take = body.len < page ? page - body.len : 1;
-        if (take > n) take = n;
-        /* Finish the current UTF-8 code point, even across a refill. */
-        while (take < n && before_label + take < page + 3 &&
-               ((unsigned char)s[take] & 0xc0) == 0x80) take++;
-        if (take < n && !take && !prefix) break;
-        if (memchr(s, 0, take)) {
+        if (!c) {
             agent_buf_puts(&out, "Tool error: read encountered binary data\n");
             goto done;
         }
         last_line = line;
-        prefix = beginning = false;
-        agent_buf_append(&body, s, take);
-        agent_skip_part(&r, take);
-        if (take < n || (body.len >= page && eol && n)) break;
-        if (eol) {
-            if (bare) agent_buf_append(&body, s+n, eol);
-            else agent_buf_puts(&body, "\n");
-            agent_skip_part(&r, eol);
+        if (prefix && !bare) {
+            char label[80];
+            snprintf(label, sizeof(label), "%d%s ", line, beginning ? "" : " (continued)");
+            agent_buf_puts(&body, label);
+        }
+        prefix = false;
+        beginning = false;
+        char ch = (char)c;
+        if (c == '\r') {
+            int next = fgetc(fp);
+            if (bare) agent_buf_append(&body, &ch, 1);
+            if (next == '\n') {
+                ch = '\n';
+            } else {
+                if (next != EOF) ungetc(next, fp);
+                if (bare) ch = 0;
+                else ch = '\n';
+            }
+        }
+        if (ch) agent_buf_append(&body, &ch, 1);
+        if (c == '\n' || c == '\r') {
             if (line == INT_MAX) { errno = EOVERFLOW; goto failed; }
             line++;
             lines++;
             beginning = prefix = true;
         }
     }
-    bool more = agent_more_data(&r);
-    off_t next_offset = r.offset;
+    if (ferror(fp)) goto failed;
+    off_t next_offset = ftello(fp);
+    if (next_offset < 0) goto failed;
+    c = fgetc(fp);
+    bool more = c != EOF;
     if (ferror(fp)) goto failed;
     if (whole_file && more) {
         agent_buf_puts(&out, "Tool error: whole read exceeds the 128 KiB output limit; use read and more for chunks\n");
@@ -6491,11 +7522,9 @@ static char *agent_read_stream(FILE *fp, agent_worker *w, const char *path, int 
         agent_buf_puts(&out, note);
     }
     if (set_more) {
-        agent_observe(w, path, &st);
-        if (more) w->files.more_stamp = st;
         agent_worker_set_more(w, more ? path : NULL, more ? line : 0, bare);
-        w->files.more_byte_offset = next_offset;
-        w->files.more_mid_line = !beginning;
+        w->more_byte_offset = next_offset;
+        w->more_mid_line = !beginning;
     }
     free(body.ptr);
     fclose(fp);
@@ -6509,14 +7538,6 @@ done:
     free(body.ptr);
     if (set_more) agent_worker_set_more(w, NULL, 0, false);
     return agent_buf_take(&out);
-}
-
-static char *agent_read_range_from(agent_worker *w, const char *path, int start_line,
-                              int max_lines, bool whole_file, bool bare,
-                              bool set_more, off_t offset, bool mid_line) {
-    if (!path || !path[0]) return xstrdup("Tool error: read requires path\n");
-    return agent_read_stream(agent_open_regular_file(path),w,path,start_line,max_lines,
-                             whole_file,bare,set_more,offset,mid_line);
 }
 
 static char *agent_read_range(agent_worker *w, const char *path, int start_line,
@@ -6540,21 +7561,20 @@ static char *agent_tool_read(agent_worker *w, const agent_tool_call *call) {
 static char *agent_tool_more(agent_worker *w, const agent_tool_call *call) {
     int count = agent_parse_int_default(agent_tool_arg_value(call, "count"),
                                         agent_read_default_lines(w), 1, INT_MAX);
-    if (!w->files.more_valid) return xstrdup("Tool error: no previous output to continue\n");
-    return agent_read_range_from(w, w->files.more_path, w->files.more_next_line, count, false,
-                                 w->files.more_bare, true, w->files.more_byte_offset, w->files.more_mid_line);
+    if (!w->more_valid) return xstrdup("Tool error: no previous output to continue\n");
+    return agent_read_range_from(w, w->more_path, w->more_next_line, count, false,
+                                 w->more_bare, true, w->more_byte_offset, w->more_mid_line);
 }
 
 static char *agent_tool_write(agent_worker *w, const agent_tool_call *call) {
+    (void)w;
     const char *path = agent_tool_arg_value(call, "path");
     const char *content = agent_tool_arg_value(call, "content");
     if (!path || !path[0]) return xstrdup("Tool error: write requires path\n");
     if (!content) return xstrdup("Tool error: write requires content\n");
     size_t len = strlen(content);
     char err[256];
-    int rc = agent_replace_file(w, path, content, len, NULL, 0, err, sizeof(err));
-    if (rc == AGENT_UNCHANGED) return agent_unchanged(path);
-    if (rc == AGENT_REPLACE_ERROR) {
+    if (agent_replace_file(path, content, len, NULL, 0, err, sizeof(err)) != 0) {
         agent_buf b = {0};
         agent_buf_puts(&b, "Tool error: ");
         agent_buf_puts(&b, err);
@@ -6566,8 +7586,7 @@ static char *agent_tool_write(agent_worker *w, const agent_tool_call *call) {
     return xstrdup(msg);
 }
 
-static char *agent_tool_list(agent_worker *w, const agent_tool_call *call) {
-    (void)w;
+static char *agent_tool_list(const agent_tool_call *call) {
     const char *path = agent_tool_arg_value(call, "path");
     if (!path || !path[0]) path = ".";
     DIR *dir = opendir(path);
@@ -6586,8 +7605,10 @@ static char *agent_tool_list(agent_worker *w, const agent_tool_call *call) {
     int shown = 0;
     while ((de = readdir(dir)) != NULL && shown < 300) {
         if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        char full[PATH_MAX];
+        snprintf(full, sizeof(full), "%s/%s", path, de->d_name);
         struct stat st;
-        if (fstatat(dirfd(dir), de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+        if (lstat(full, &st) != 0) continue;
         char type = S_ISDIR(st.st_mode) ? 'd' :
                     S_ISLNK(st.st_mode) ? 'l' :
                     S_ISREG(st.st_mode) ? '-' : '?';
@@ -6607,12 +7628,170 @@ static char *agent_tool_list(agent_worker *w, const agent_tool_call *call) {
  * ============================================================================
  */
 
+static bool agent_same_file_version(const struct stat *a, const struct stat *b) {
+#ifdef __APPLE__
+    struct timespec am = a->st_mtimespec, bm = b->st_mtimespec;
+    struct timespec ac = a->st_ctimespec, bc = b->st_ctimespec;
+#else
+    struct timespec am = a->st_mtim, bm = b->st_mtim;
+    struct timespec ac = a->st_ctim, bc = b->st_ctim;
+#endif
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
+           a->st_size == b->st_size && a->st_nlink == b->st_nlink &&
+           am.tv_sec == bm.tv_sec && am.tv_nsec == bm.tv_nsec &&
+           ac.tv_sec == bc.tv_sec && ac.tv_nsec == bc.tv_nsec;
+}
+
+#ifdef __linux__
+/* Linux stores ACLs as xattrs too. A metadata copy failure must abort the
+ * replacement, not silently remove access rules from the edited file. */
+static int agent_copy_file_xattrs(int src, int dst) {
+    if (fremovexattr(dst, "system.posix_acl_access") != 0 &&
+        errno != ENODATA && errno != ENOTSUP) return -1;
+    ssize_t count = flistxattr(src, NULL, 0);
+    if (count < 0) return errno == ENOTSUP ? 0 : -1;
+    if (!count) return 0;
+    char *names = xmalloc((size_t)count);
+    count = flistxattr(src, names, (size_t)count);
+    int rc = -1, saved_errno;
+    if (count < 0) goto done;
+    for (ssize_t pos = 0; pos < count;) {
+        const char *name = names + pos;
+        ssize_t len = fgetxattr(src, name, NULL, 0);
+        if (len < 0) goto done;
+        void *value = xmalloc(len ? (size_t)len : 1);
+        ssize_t readlen = fgetxattr(src, name, value, (size_t)len);
+        int copied = readlen < 0 ? -1 : fsetxattr(dst, name, value, (size_t)readlen, 0);
+        int saved_errno = errno;
+        free(value);
+        errno = saved_errno;
+        if (copied != 0) goto done;
+        pos += (ssize_t)strlen(name) + 1;
+    }
+    rc = 0;
+done:
+    saved_errno = errno;
+    free(names);
+    errno = saved_errno;
+    return rc;
+}
+#endif
+
+/* Commit only complete files. Follow existing symlinks, but refuse hard links:
+ * an atomic rename cannot preserve their shared-inode semantics. The version
+ * checks catch concurrent edits, though unrelated writers do not take a lock. */
+static int agent_replace_file(const char *path, const char *data, size_t len,
+                              const char *expected, size_t expected_len,
+                              char *err, size_t errlen) {
+    char target[PATH_MAX], temp[PATH_MAX] = "";
+    struct stat before, after;
+    int src = -1, fd = -1, rc = -1;
+    bool exists = lstat(path, &before) == 0;
+    if (!exists && errno != ENOENT) goto failed;
+    if (exists) {
+        if (!realpath(path, target)) goto failed;
+        src = open(target, O_RDWR | O_NONBLOCK | O_NOFOLLOW);
+        if (src < 0 || fstat(src, &before) != 0) goto failed;
+        if (!S_ISREG(before.st_mode) || before.st_nlink != 1) {
+            snprintf(err, errlen, "refusing to replace non-regular or hard-linked file: %s", path);
+            goto done;
+        }
+        if (expected) {
+            if (before.st_size < 0 || (uintmax_t)before.st_size != expected_len)
+                goto changed;
+            char buf[8192];
+            size_t pos = 0;
+            while (pos < expected_len) {
+                size_t count = expected_len - pos;
+                if (count > sizeof(buf)) count = sizeof(buf);
+                ssize_t n = read(src, buf, count);
+                if (n < 0 && errno == EINTR) continue;
+                if (n < 0) goto failed;
+                if (!n || memcmp(buf, expected + pos, (size_t)n)) goto changed;
+                pos += (size_t)n;
+            }
+        }
+    } else {
+        if (expected) goto changed;
+        if (snprintf(target, sizeof(target), "%s", path) >= (int)sizeof(target)) {
+            errno = ENAMETOOLONG;
+            goto failed;
+        }
+    }
+    if (snprintf(temp, sizeof(temp), "%s.ds4-XXXXXX", target) >= (int)sizeof(temp)) {
+        temp[0] = 0;
+        errno = ENAMETOOLONG;
+        goto failed;
+    }
+    fd = mkstemp(temp);
+    if (fd < 0) { temp[0] = 0; goto failed; }
+    if (!exists) {
+        /* Let open apply the process umask without changing it in this thread. */
+        if (unlink(temp) != 0) goto failed;
+        close(fd);
+        fd = open(temp, O_WRONLY | O_CREAT | O_EXCL, 0666);
+        if (fd < 0) { temp[0] = 0; goto failed; }
+    }
+    for (size_t pos = 0; pos < len;) {
+        ssize_t n = write(fd, data + pos, len - pos);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { if (!n) errno = EIO; goto failed; }
+        pos += (size_t)n;
+    }
+    if (exists) {
+        if (fchown(fd, before.st_uid, before.st_gid) != 0) goto failed;
+        if (fchmod(fd, before.st_mode & 07777) != 0) goto failed;
+#ifdef __APPLE__
+        if (fcopyfile(src, fd, NULL, COPYFILE_ACL | COPYFILE_XATTR) != 0) goto failed;
+#elif defined(__linux__)
+        if (agent_copy_file_xattrs(src, fd) != 0) goto failed;
+#endif
+    }
+    if (fsync(fd) != 0) goto failed;
+    if (close(fd) != 0) { fd = -1; goto failed; }
+    fd = -1;
+    if (exists) {
+        char resolved[PATH_MAX];
+        if (!realpath(path, resolved) || strcmp(resolved, target) ||
+            stat(target, &after) != 0 || !agent_same_file_version(&before, &after))
+            goto changed;
+        if (rename(temp, target) != 0) goto failed;
+    } else {
+        /* Unlike rename, link will not overwrite a concurrently created file. */
+        if (link(temp, target) != 0) goto failed;
+        unlink(temp);
+    }
+    temp[0] = 0;
+    rc = 0;
+    goto done;
+changed:
+    snprintf(err, errlen, "file changed while editing; read it again: %s", path);
+    goto done;
+failed:
+    snprintf(err, errlen, "replace %s: %s", path, strerror(errno));
+done:
+    if (fd >= 0) close(fd);
+    if (src >= 0) close(src);
+    if (temp[0]) unlink(temp);
+    return rc;
+}
+
+static void agent_edit_result_append_line(agent_buf *b, const char *data,
+                                          const agent_line_span *sp,
+                                          int line) {
+    char prefix[64];
+    snprintf(prefix, sizeof(prefix), "%d ", line);
+    agent_buf_puts(b, prefix);
+    agent_buf_append(b, data + sp->start, sp->content_end - sp->start);
+    agent_buf_puts(b, "\n");
+}
+
 /* Successful edits return the nearby post-edit file shape.  This spends cheap
  * prefill tokens to save expensive model retries: the model immediately sees
  * shifted line numbers, braces, semicolons, and accidental duplication. */
 static void agent_edit_result_append_context(agent_buf *b,
                                              const char *path,
-                                             const char *data, size_t len, int lines,
+                                             const char *data, size_t len,
                                              int anchor_start,
                                              int anchor_end) {
     enum {
@@ -6622,68 +7801,139 @@ static void agent_edit_result_append_context(agent_buf *b,
         EDITED_CONTEXT_TAIL = 18
     };
 
-    if (!lines) return;
+    agent_line_spans spans = {0};
+    agent_split_lines(data, len, &spans);
+    if (spans.len <= 0) {
+        agent_line_spans_free(&spans);
+        return;
+    }
+
     if (anchor_start < 1) anchor_start = 1;
-    if (anchor_start > lines) anchor_start = lines;
+    if (anchor_start > spans.len) anchor_start = spans.len;
     if (anchor_end < anchor_start) anchor_end = anchor_start;
-    if (anchor_end > lines) anchor_end = lines;
+    if (anchor_end > spans.len) anchor_end = spans.len;
 
     int ctx_start = anchor_start - CONTEXT_BEFORE;
     if (ctx_start < 1) ctx_start = 1;
     int ctx_end = anchor_end + CONTEXT_AFTER;
-    if (ctx_end > lines) ctx_end = lines;
+    if (ctx_end > spans.len) ctx_end = spans.len;
 
     char hdr[PATH_MAX + 160];
     snprintf(hdr, sizeof(hdr),
              "Current file around edit: %s lines %d-%d of %d\n",
-             path, ctx_start, ctx_end, lines);
+             path, ctx_start, ctx_end, spans.len);
     agent_buf_puts(b, hdr);
 
-    const int head_end = anchor_start + EDITED_CONTEXT_HEAD - 1;
-    const int tail_start = anchor_end - EDITED_CONTEXT_TAIL + 1;
-    size_t pos = 0;
-    for (int i = 1; i <= ctx_end && !b->truncated; i++) {
-        size_t start = pos;
-        while (pos < len && data[pos] != '\r' && data[pos] != '\n') pos++;
-        size_t stop = pos;
-        if (pos < len && data[pos] == '\r') pos++;
-        if (pos < len && data[pos] == '\n') pos++;
-        if (i < ctx_start) continue;
-        if (head_end < i && i < tail_start) {
-            if (i == head_end + 1) {
-                snprintf(hdr, sizeof(hdr), "... %d edited lines omitted ...\n", tail_start - i);
-                agent_buf_puts(b, hdr);
-            }
-            continue;
-        }
-        snprintf(hdr, sizeof(hdr), "%d ", i);
+    int edited_lines = anchor_end - anchor_start + 1;
+    if (edited_lines <= EDITED_CONTEXT_HEAD + EDITED_CONTEXT_TAIL) {
+        for (int line = ctx_start; line <= ctx_end; line++)
+            agent_edit_result_append_line(b, data, &spans.v[line - 1], line);
+    } else {
+        int head_end = anchor_start + EDITED_CONTEXT_HEAD - 1;
+        int tail_start = anchor_end - EDITED_CONTEXT_TAIL + 1;
+        for (int line = ctx_start; line <= head_end; line++)
+            agent_edit_result_append_line(b, data, &spans.v[line - 1], line);
+        snprintf(hdr, sizeof(hdr),
+                 "... %d edited lines omitted ...\n",
+                 tail_start - head_end - 1);
         agent_buf_puts(b, hdr);
-        agent_buf_append(b, data + start, stop - start);
-        agent_buf_puts(b, "\n");
+        for (int line = tail_start; line <= ctx_end; line++)
+            agent_edit_result_append_line(b, data, &spans.v[line - 1], line);
     }
+
+    agent_line_spans_free(&spans);
+}
+
+static const char *agent_memmem_simple(const char *hay, size_t hay_len,
+                                       const char *needle, size_t needle_len) {
+    if (!needle_len) return hay;
+    if (needle_len > hay_len) return NULL;
+    size_t last = hay_len - needle_len;
+    for (size_t i = 0; i <= last; i++) {
+        if (hay[i] == needle[0] && !memcmp(hay + i, needle, needle_len))
+            return hay + i;
+    }
+    return NULL;
 }
 
 static bool agent_find_unique(const char *data, size_t len,
                               const char *needle, size_t needle_len,
-                              const char **match, const char *label, bool suffix,
+                              const char **match, const char *label,
                               char *err, size_t err_len) {
     if (!needle || needle_len == 0) {
         snprintf(err, err_len, "%s anchor is empty", label);
         return false;
     }
-    agent_literal p = agent_pattern(needle, needle_len, false);
-    const char *where = suffix ? " after old head" : "";
-    const char *first = agent_match(&p, data, len);
+    const char *first = agent_memmem_simple(data, len, needle, needle_len);
     if (!first) {
-        snprintf(err, err_len, "%s anchor not found%s", label, where);
+        snprintf(err, err_len, "%s anchor not found", label);
         return false;
     }
     size_t after_first = (size_t)(first - data) + 1;
-    if (agent_match(&p, data + after_first, len - after_first)) {
-        snprintf(err, err_len, "%s anchor is not unique%s", label, where);
+    const char *second = after_first <= len ?
+        agent_memmem_simple(data + after_first, len - after_first,
+                            needle, needle_len) : NULL;
+    if (second) {
+        snprintf(err, err_len, "%s anchor is not unique", label);
         return false;
     }
     *match = first;
+    return true;
+}
+
+/* Find an anchor only in the suffix after start.
+ *
+ * Anchored edits use "head [upto] tail": the head fixes the edit start, and
+ * the tail should delimit the first unique end point after that start. A tail
+ * may legitimately appear earlier in the file, so checking global uniqueness
+ * would reject valid edits.
+ */
+static bool agent_find_unique_after(const char *data, size_t len,
+                                    const char *start,
+                                    const char *needle, size_t needle_len,
+                                    const char **match, const char *label,
+                                    char *err, size_t err_len) {
+    if (!needle || needle_len == 0) {
+        snprintf(err, err_len, "%s anchor is empty", label);
+        return false;
+    }
+    if (start < data || start > data + len) {
+        snprintf(err, err_len, "%s search starts outside file", label);
+        return false;
+    }
+    size_t off = (size_t)(start - data);
+    const char *first = agent_memmem_simple(data + off, len - off,
+                                            needle, needle_len);
+    if (!first) {
+        snprintf(err, err_len, "%s anchor not found after old head", label);
+        return false;
+    }
+    size_t after_first = (size_t)(first - data) + 1;
+    const char *second = after_first <= len ?
+        agent_memmem_simple(data + after_first, len - after_first,
+                            needle, needle_len) : NULL;
+    if (second) {
+        snprintf(err, err_len, "%s anchor is not unique after old head", label);
+        return false;
+    }
+    *match = first;
+    return true;
+}
+
+static bool agent_edit_old_may_be_closing_tag(const char *text, size_t len) {
+    size_t i = 0;
+    while (i < len && (text[i] == ' ' || text[i] == '\t' ||
+                       text[i] == '\r' || text[i] == '\n'))
+        i++;
+    return i < len && text[i] == '<';
+}
+
+static bool agent_edit_old_is_only_space(const char *text, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        if (text[i] != ' ' && text[i] != '\t' &&
+            text[i] != '\r' && text[i] != '\n')
+            return false;
+    }
     return true;
 }
 
@@ -6692,6 +7942,31 @@ static bool agent_span_has_nonspace(const char *s, size_t len) {
         if (!isspace((unsigned char)s[i])) return true;
     }
     return false;
+}
+
+static bool agent_edit_old_prefix_mature_for_upto(const char *old, size_t old_len) {
+    if (old_len < AGENT_EDIT_UPTO_MIN_PREFIX_BYTES) return false;
+    int nonempty_lines = 0;
+    bool line_has_text = false;
+    for (size_t i = 0; i < old_len; i++) {
+        if (old[i] == '\n') {
+            if (line_has_text) nonempty_lines++;
+            line_has_text = false;
+        } else if (!isspace((unsigned char)old[i])) {
+            line_has_text = true;
+        }
+    }
+    return nonempty_lines >= AGENT_EDIT_UPTO_MIN_PREFIX_LINES;
+}
+
+static bool agent_edit_old_ready_for_upto(const char *old, size_t old_len) {
+    if (!old_len || strstr(old, "[upto]")) return false;
+    if (!agent_edit_old_prefix_mature_for_upto(old, old_len)) return false;
+    size_t end = old_len;
+    while (end > 0 && (old[end - 1] == ' ' || old[end - 1] == '\t' ||
+                       old[end - 1] == '\r'))
+        end--;
+    return end > 0 && old[end - 1] == '\n';
 }
 
 /* While the model streams an edit old=... argument, stop it from retyping a
@@ -6707,30 +7982,27 @@ static bool agent_edit_upto_forcer_should_replace(agent_edit_upto_forcer *forcer
     bool in_edit_old = p->state == AGENT_DSML_PARAM_VALUE &&
         p->current.name && strcmp(p->current.name, "edit") == 0 &&
         p->param_name && strcmp(p->param_name, "old") == 0;
-    if (!in_edit_old || p->calls.len || p->param_value_start > p->raw_len) return false;
-    if (forcer->start != p->param_value_start)
-        *forcer = (agent_edit_upto_forcer){.start = p->param_value_start};
-    if (forcer->done) return false;
-    const char *old = p->raw + forcer->start;
-    size_t old_len = p->raw_len - forcer->start;
-    while (forcer->seen < old_len) {
-        unsigned char c = old[forcer->seen++];
-        if (c == ']' && forcer->seen >= 6 && !memcmp(old+forcer->seen-6, "[upto]", 6)) {
-            forcer->done = true;
-            return false;
-        }
-        if (c == '\n') {
-            forcer->lines += forcer->text;
-            forcer->text = false;
-        } else if (!isspace(c)) forcer->text = true;
+    if (!in_edit_old) {
+        forcer->active = false;
+        forcer->done = false;
+        return false;
     }
-    if (old_len < AGENT_EDIT_UPTO_MIN_PREFIX_BYTES || old_len <= forcer->through ||
-        forcer->lines < AGENT_EDIT_UPTO_MIN_PREFIX_LINES || forcer->text) return false;
-    size_t j = 0;
-    while (j < next_len && strchr(" \t\r\n", next_text[j])) j++;
-    if (j == next_len || next_text[j] == '<') return false;
+    if (!forcer->active) {
+        forcer->active = true;
+        forcer->done = false;
+    }
+    if (forcer->done)
+        return false;
+    if (agent_edit_old_may_be_closing_tag(next_text, next_len) ||
+        agent_edit_old_is_only_space(next_text, next_len))
+        return false;
+
     const char *path = agent_tool_arg_value(&p->current, "path");
-    if (!path || !*path) return false;
+    if (!path || !path[0] || p->param_value_start > p->raw_len) return false;
+
+    const char *old = p->raw + p->param_value_start;
+    size_t old_len = p->raw_len - p->param_value_start;
+    if (!agent_edit_old_ready_for_upto(old, old_len)) return false;
 
     char err[256];
     char *data = NULL;
@@ -6738,18 +8010,15 @@ static bool agent_edit_upto_forcer_should_replace(agent_edit_upto_forcer *forcer
     if (agent_read_file_bytes(path, &data, &len, err, sizeof(err)) != 0)
         return false;
 
-    agent_literal pat = agent_pattern(old, old_len, false);
-    const char *a = agent_match(&pat, data, len), *end = data + len;
-    const char *b = a ? agent_match(&pat, a+1, (size_t)(end-(a+1))) : NULL;
-    bool unique = a && !b;
-    if (b) {
-        /* These two witnesses disprove uniqueness through their common prefix. */
-        forcer->through = old_len;
-        while (forcer->through < (size_t)(end-b) &&
-               a[forcer->through] == b[forcer->through]) forcer->through++;
-    } else forcer->done = true;
+    const char *match = NULL;
+    bool unique = agent_find_unique(data, len, old, old_len, &match,
+                                    "old prefix", err, sizeof(err));
     free(data);
-    return unique;
+    if (unique) {
+        forcer->done = true;
+        return true;
+    }
+    return false;
 }
 
 static bool agent_edit_find_old_span(const char *data, size_t len,
@@ -6762,7 +8031,7 @@ static bool agent_edit_find_old_span(const char *data, size_t len,
     const char *upto = strstr(old, marker);
     if (!allow_upto || !upto) {
         *anchored = false;
-        if (!agent_find_unique(data, len, old, old_len, match, "old text", false,
+        if (!agent_find_unique(data, len, old, old_len, match, "old text",
                                err, err_len))
             return false;
         *match_len = old_len;
@@ -6791,13 +8060,12 @@ static bool agent_edit_find_old_span(const char *data, size_t len,
     }
     const char *head_pos = NULL;
     const char *tail_pos = NULL;
-    if (!agent_find_unique(data, len, old, head_len, &head_pos, "old head", false,
+    if (!agent_find_unique(data, len, old, head_len, &head_pos, "old head",
                            err, err_len))
         return false;
-    /* The tail need only be unique after the head. */
-    const char *after = head_pos + head_len;
-    if (!agent_find_unique(after, len - (size_t)(after-data), tail, tail_len,
-                           &tail_pos, "old tail", true, err, err_len))
+    if (!agent_find_unique_after(data, len, head_pos + head_len,
+                                 tail, tail_len, &tail_pos, "old tail",
+                                 err, err_len))
         return false;
     *anchored = true;
     *match = head_pos;
@@ -6903,6 +8171,32 @@ static char *agent_test_stream_capture(agent_tool_syntax syntax,
     renderer_finish(&renderer);
     if (dsml_in_think) *dsml_in_think = stream.dsml_in_think;
     return agent_tail_capture_take(&tail, NULL);
+}
+
+static void test_agent_mistral_tool_calls(void) {
+    const char *chunks[] = {"[TH", "INK]plan[/TH", "INK][TOOL_", "CALLS]bash[AR",
+        "GS]{\"command\":\"echo \\\"[TOOL_CALLS]\\\"\\n\",\"refresh_sec\": 2}",
+        "[TOOL_CALLS]read[ARGS]{\"path\":\"README.md\"}"};
+    agent_dsml_parser p;
+    char *out = agent_test_stream_capture(AGENT_TOOL_SYNTAX_MISTRAL5, chunks,
+                                          sizeof(chunks)/sizeof(chunks[0]), &p, NULL);
+    AGENT_TEST_ASSERT(p.state == AGENT_DSML_DONE && p.calls.len == 2);
+    AGENT_TEST_ASSERT(!strcmp(agent_tool_arg_value(&p.calls.v[0], "command"), "echo \"[TOOL_CALLS]\"\n"));
+    AGENT_TEST_ASSERT(!strcmp(agent_tool_arg_value(&p.calls.v[0], "refresh_sec"), "2"));
+    AGENT_TEST_ASSERT(!strcmp(p.calls.v[1].name, "read"));
+    AGENT_TEST_ASSERT(!strstr(out, "[TOOL_CALLS]"));
+    free(out);
+    agent_dsml_parser_free(&p);
+
+    const char *bad[] = {"[TOOL_CALLS]bash[ARGS]{}[TOOL_CALLS]edit[ARGS]{",
+                         "[TOOL_CALLS]bash[ARGS]{\"command\":\"ok\",\"command\":\"bad\"}",
+                         "[TOOL_CALLS]bash[ARGS]{\"command\":\"one\\u0000two\"}"};
+    for (size_t i = 0; i < sizeof(bad)/sizeof(*bad); i++) {
+        out = agent_test_stream_capture(AGENT_TOOL_SYNTAX_MISTRAL5, bad+i, 1, &p, NULL);
+        AGENT_TEST_ASSERT(p.state == AGENT_DSML_ERROR && p.calls.len == 0);
+        free(out);
+        agent_dsml_parser_free(&p);
+    }
 }
 
 static void test_agent_qwen_tool_parser_chunked_multi_arg(void) {
@@ -7281,8 +8575,8 @@ static void test_agent_glm_tool_parser_rejects_missing_value(void) {
 static void test_agent_edit_upto_prompt_is_opt_in(void) {
     char *dsml_default = agent_build_dsml_tools_prompt(false, false);
     char *dsml_upto = agent_build_dsml_tools_prompt(true, false);
-    char *glm_default = agent_build_xml_tools_prompt(false, false, false);
-    char *glm_upto = agent_build_xml_tools_prompt(false, true, false);
+    char *glm_default = agent_build_glm_tools_prompt(false, false);
+    char *glm_upto = agent_build_glm_tools_prompt(true, false);
 
     AGENT_TEST_ASSERT(strstr(dsml_default, "[upto]") == NULL);
     AGENT_TEST_ASSERT(strstr(dsml_upto, "[upto]") != NULL);
@@ -7296,7 +8590,7 @@ static void test_agent_edit_upto_prompt_is_opt_in(void) {
 }
 
 static void test_agent_glm_tools_prompt_is_native(void) {
-    char *prompt = agent_build_xml_tools_prompt(false, false, true);
+    char *prompt = agent_build_glm_tools_prompt(false, true);
 
     AGENT_TEST_ASSERT(strstr(prompt, "<tools>") != NULL);
     AGENT_TEST_ASSERT(strstr(prompt, "<tool_call>") != NULL);
@@ -7407,11 +8701,11 @@ static void test_agent_terminal_wrap_output_is_deferred(void);
 
 static void test_agent_hints_state(void) {
     bool enabled = false;
-    AGENT_TEST_ASSERT(agent_parse_hints("on", &enabled) && enabled);
-    AGENT_TEST_ASSERT(agent_parse_hints("off", &enabled) && !enabled);
-    AGENT_TEST_ASSERT(!agent_parse_hints("", &enabled));
-    AGENT_TEST_ASSERT(!agent_parse_hints("toggle", &enabled));
-    AGENT_TEST_ASSERT(!agent_parse_hints("on off", &enabled));
+    AGENT_TEST_ASSERT(agent_parse_on_off("on", &enabled) && enabled);
+    AGENT_TEST_ASSERT(agent_parse_on_off("off", &enabled) && !enabled);
+    AGENT_TEST_ASSERT(!agent_parse_on_off("", &enabled));
+    AGENT_TEST_ASSERT(!agent_parse_on_off("toggle", &enabled));
+    AGENT_TEST_ASSERT(!agent_parse_on_off("on off", &enabled));
     AGENT_TEST_ASSERT(agent_slash_command_known("/hints on"));
     AGENT_TEST_ASSERT(!agent_slash_command_known("/hintson"));
 
@@ -7458,7 +8752,7 @@ static void test_agent_hints_state(void) {
     AGENT_TEST_ASSERT(agent_hints_note(&h) == NULL);
 
     char *dsml = agent_build_dsml_tools_prompt(false, false);
-    char *glm = agent_build_xml_tools_prompt(false, false, false);
+    char *glm = agent_build_glm_tools_prompt(false, false);
     AGENT_TEST_ASSERT(strstr(dsml, "programming hints") == NULL);
     AGENT_TEST_ASSERT(strstr(glm, "programming hints") == NULL);
     free(dsml);
@@ -7482,6 +8776,7 @@ static void ds4_agent_unit_tests_run(void) {
     test_agent_glm_tool_parser_multiple_adjacent_calls();
     test_agent_glm_stream_tool_call_chunked();
     test_agent_tool_argument_literal_markup();
+    test_agent_mistral_tool_calls();
     test_agent_qwen_tool_parser_chunked_multi_arg();
     test_agent_qwen_tool_parser_two_calls_and_error();
     test_agent_qwen_stream_tool_call_chunked();
@@ -7521,18 +8816,23 @@ static bool agent_preflight_edit_old(agent_worker *w, const agent_tool_call *cal
     return ok;
 }
 
-static char *agent_apply_file_splice(agent_worker *w, const char *path,
+static char *agent_apply_file_splice(const char *path,
                                      const char *data, size_t len,
                                      size_t offset, size_t remove_len,
                                      const char *insert, const char *kind) {
     char err[256];
     if (!insert) insert = "";
     size_t insert_len = strlen(insert);
-    size_t out_len = len - remove_len + insert_len;
-    char *out = agent_splice_bytes(data, len, offset, remove_len, insert, insert_len);
-    int rc = agent_replace_file(w, path, out ? out : data, out_len, data, len, err, sizeof(err));
-    if (rc == AGENT_UNCHANGED) { free(out); return agent_unchanged(path); }
-    if (rc == AGENT_REPLACE_ERROR) {
+    size_t out_len = offset + insert_len + (len - offset - remove_len);
+    char *out = xmalloc(out_len + 1);
+    memcpy(out, data, offset);
+    memcpy(out + offset, insert, insert_len);
+    memcpy(out + offset + insert_len, data + offset + remove_len,
+           len - offset - remove_len);
+    out[out_len] = '\0';
+
+    int rc = agent_replace_file(path, out, out_len, data, len, err, sizeof(err));
+    if (rc != 0) {
         free(out);
         agent_buf b = {0};
         agent_buf_puts(&b, "Tool error: ");
@@ -7541,16 +8841,11 @@ static char *agent_apply_file_splice(agent_worker *w, const char *path,
         return agent_buf_take(&b);
     }
 
-    size_t last = offset + (remove_len ? remove_len - 1 : 0);
-    if (len && last >= len) last = len - 1;
-    size_t first = offset < len ? offset : last;
-    int start = len ? 1 + agent_line_ends(data, len, 0, first) : 0;
-    int end = start + agent_line_ends(data, len, first, last);
-    size_t left = offset ? offset - 1 : 0;
-    int delta = agent_line_ends(out, out_len, left, offset + insert_len)
-              - agent_line_ends(data, len, left, offset + remove_len);
-    int lines = agent_line_ends(out, out_len, 0, out_len);
-    char *result = agent_edit_result(path, start, end, delta, out, out_len, lines, kind);
+    int start_line = 0, end_line = 0, delta = 0;
+    agent_old_new_line_effect(data, len, out, out_len, offset, remove_len,
+                              &start_line, &end_line, &delta);
+    char *result = agent_edit_result(path, start_line, end_line, delta,
+                                     out, out_len, kind);
     free(out);
     return result;
 }
@@ -7594,7 +8889,7 @@ static char *agent_tool_edit(agent_worker *w, const agent_tool_call *call) {
         return agent_buf_take(&b);
     }
 
-    char *result = agent_apply_file_splice(w, path, data, len,
+    char *result = agent_apply_file_splice(path, data, len,
                                            (size_t)(match - data), match_len,
                                            new_text,
                                            anchored ? "anchored old/new replacement"
@@ -7604,12 +8899,11 @@ static char *agent_tool_edit(agent_worker *w, const agent_tool_call *call) {
 }
 
 typedef struct {
-    agent_worker *worker;
     const char *query;
     const char *glob;
     regex_t regex;
     bool use_regex;
-    agent_literal pattern;
+    bool regex_ready;
     bool case_sensitive;
     int context;
     int max_results;
@@ -7618,6 +8912,40 @@ typedef struct {
     char first_skip[PATH_MAX + 128];
     agent_buf out;
 } agent_search_ctx;
+
+static bool agent_literal_match(const char *s, size_t n, const char *q,
+                                bool case_sensitive) {
+    size_t qn = strlen(q);
+    if (!qn) return true;
+    if (qn > n) return false;
+    for (size_t i = 0; i + qn <= n; i++) {
+        bool ok = true;
+        for (size_t j = 0; j < qn; j++) {
+            unsigned char a = (unsigned char)s[i + j];
+            unsigned char b = (unsigned char)q[j];
+            if (!case_sensitive) {
+                a = (unsigned char)tolower(a);
+                b = (unsigned char)tolower(b);
+            }
+            if (a != b) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
+static bool agent_search_line_matches(agent_search_ctx *ctx, const char *s, size_t n) {
+    if (ctx->use_regex) {
+        char *line = xstrndup(s, n);
+        int rc = regexec(&ctx->regex, line, 0, NULL, 0);
+        free(line);
+        return rc == 0;
+    }
+    return agent_literal_match(s, n, ctx->query, ctx->case_sensitive);
+}
 
 static void agent_search_emit_line(agent_search_ctx *ctx, const char *data,
                                    int line_no) {
@@ -7634,71 +8962,30 @@ static void agent_search_skip(agent_search_ctx *ctx, const char *path, const cha
         snprintf(ctx->first_skip, sizeof(ctx->first_skip), "%s: %s", path, why);
 }
 
-/* Consume an already-open regular file, including descriptors opened
- * without following links by the native read-ahead path. */
-static void agent_search_stream(agent_search_ctx *ctx, const char *path, FILE *fp) {
-    struct stat start;
-    bool observe = ctx->worker && fstat(fileno(fp), &start) == 0;
-    agent_reader r = {.fp=fp};
-    if (!ctx->use_regex && !ctx->pattern.q)
-        ctx->pattern = agent_pattern(ctx->query, strlen(ctx->query), !ctx->case_sensitive);
-    bool printed_file = false;
-    int line = 0, last_emitted = 0, after = 0;
-    while ((ctx->results < ctx->max_results || after) && !ctx->out.truncated) {
-        if (!agent_more_data(&r)) {
-            if (ferror(fp)) agent_search_skip(ctx, path, strerror(errno));
-            break;
+/* A file can be arbitrarily large; only the current line and a small context
+ * ring are resident. Oversized or binary lines are reported, never ignored. */
+static int agent_search_read_line(FILE *fp, char **text) {
+    agent_buf line = {0};
+    int c;
+    while ((c = fgetc(fp)) != EOF) {
+        if (!c || line.len == AGENT_TOOL_MAX_BYTES) {
+            free(line.ptr);
+            return -2;
         }
-        if (line == INT_MAX) {
-            agent_search_skip(ctx, path, "line number limit reached");
-            break;
-        }
-        char *text = agent_search_lines[++line % AGENT_SEARCH_RING];
-        size_t size = 0;
-        do {
-            size_t eol, n = agent_record_part(&r, &eol);
-            const char *s = agent_file_block + r.pos;
-            if (n > AGENT_TOOL_MAX_BYTES - size || memchr(s, 0, n)) {
-                agent_search_skip(ctx, path, "binary data or line exceeds 128 KiB");
-                goto finish;
+        if (c == '\n' || c == '\r') {
+            if (c == '\r') {
+                int next = fgetc(fp);
+                if (next != '\n' && next != EOF) ungetc(next, fp);
             }
-            memcpy(text + size, s, n);
-            size += n;
-            agent_skip_part(&r, n + eol);
-            if (eol) break;
-        } while (agent_more_data(&r));
-        if (ferror(fp)) { agent_search_skip(ctx, path, strerror(errno)); break; }
-        text[size] = 0;
-        bool match = ctx->results < ctx->max_results &&
-                     (ctx->use_regex ? regexec(&ctx->regex, text, 0, NULL, 0) == 0 :
-                      agent_match(&ctx->pattern, text, size) != NULL);
-        if (match && !printed_file) {
-            agent_buf_puts(&ctx->out, path);
-            agent_buf_puts(&ctx->out, "\n");
-            printed_file = true;
+            break;
         }
-        if (match) {
-            int from = line - ctx->context;
-            if (from <= last_emitted) from = last_emitted + 1;
-            for (int j = from; j < line; j++)
-                agent_search_emit_line(ctx, agent_search_lines[j % AGENT_SEARCH_RING], j);
-            agent_search_emit_line(ctx, text, line);
-            last_emitted = line;
-            after = ctx->context;
-            ctx->results++;
-        } else if (after) {
-            agent_search_emit_line(ctx, text, line);
-            last_emitted = line;
-            after--;
-        }
+        char ch = (char)c;
+        agent_buf_append(&line, &ch, 1);
     }
-finish:
-    if (printed_file) {
-        agent_buf_puts(&ctx->out, "\n");
-        if (observe && !agent_version_for(ctx->worker, path, false))
-            agent_observe(ctx->worker, path, &start);
-    }
-    fclose(fp);
+    if (ferror(fp)) { free(line.ptr); return -1; }
+    if (c == EOF && !line.len) { free(line.ptr); return 0; }
+    *text = agent_buf_take(&line);
+    return 1;
 }
 
 /* Search one text file and emit matching lines with plain line numbers. */
@@ -7712,7 +8999,49 @@ static void agent_search_file(agent_search_ctx *ctx, const char *path) {
     }
     FILE *fp = agent_open_regular_file(path);
     if (!fp) { agent_search_skip(ctx, path, strerror(errno)); return; }
-    agent_search_stream(ctx, path, fp);
+    char *ring[6] = {0};
+    bool printed_file = false;
+    int line = 0, last_emitted = 0, after = 0;
+    while ((ctx->results < ctx->max_results || after) && !ctx->out.truncated) {
+        char *text = NULL;
+        int rc = agent_search_read_line(fp, &text);
+        if (!rc) break;
+        if (rc < 0) {
+            agent_search_skip(ctx, path, rc == -2 ? "binary data or line exceeds 128 KiB" : strerror(errno));
+            break;
+        }
+        if (line == INT_MAX) {
+            free(text);
+            agent_search_skip(ctx, path, "line number limit reached");
+            break;
+        }
+        line++;
+        free(ring[line % 6]);
+        ring[line % 6] = text;
+        bool match = ctx->results < ctx->max_results &&
+                     agent_search_line_matches(ctx, text, strlen(text));
+        if (match && !printed_file) {
+            agent_buf_puts(&ctx->out, path);
+            agent_buf_puts(&ctx->out, "\n");
+            printed_file = true;
+        }
+        if (match) {
+            int from = line - ctx->context;
+            if (from <= last_emitted) from = last_emitted + 1;
+            for (int j = from; j <= line; j++)
+                agent_search_emit_line(ctx, ring[j % 6], j);
+            last_emitted = line;
+            after = ctx->context;
+            ctx->results++;
+        } else if (after) {
+            agent_search_emit_line(ctx, text, line);
+            last_emitted = line;
+            after--;
+        }
+    }
+    if (printed_file) agent_buf_puts(&ctx->out, "\n");
+    for (int i = 0; i < 6; i++) free(ring[i]);
+    fclose(fp);
 }
 
 /* Recursively search a file or directory, avoiding .git and stopping once the
@@ -7755,36 +9084,9 @@ static void agent_search_path(agent_search_ctx *ctx, const char *path, int depth
     closedir(dir);
 }
 
-static char *agent_search_take(agent_search_ctx *ctx) {
-    if (!ctx->out.ptr) agent_buf_puts(&ctx->out, "No matches in searched text\n");
-    else {
-        char hdr[96];
-        snprintf(hdr, sizeof(hdr), "%d match%s shown\n\n",
-                 ctx->results, ctx->results == 1 ? "" : "es");
-        size_t hdr_len = strlen(hdr);
-        if (ctx->out.len + hdr_len + 1 > ctx->out.cap) {
-            ctx->out.cap = ctx->out.len + hdr_len + 1;
-            ctx->out.ptr = xrealloc(ctx->out.ptr, ctx->out.cap);
-        }
-        memmove(ctx->out.ptr + hdr_len, ctx->out.ptr, ctx->out.len + 1);
-        memcpy(ctx->out.ptr, hdr, hdr_len);
-        ctx->out.len += hdr_len;
-    }
-    ctx->out.limit = 0;
-    if (ctx->skipped || ctx->results >= ctx->max_results) {
-        bool truncated = ctx->out.truncated;
-        ctx->out.truncated = false;
-        char note[PATH_MAX + 256];
-        snprintf(note, sizeof(note), "\nSearch incomplete: %zu skipped paths%s. %s\n",
-                 ctx->skipped, ctx->results >= ctx->max_results ? "; match limit reached" : "", ctx->first_skip);
-        agent_buf_puts(&ctx->out, note);
-        ctx->out.truncated = truncated;
-    }
-    return agent_buf_take(&ctx->out);
-}
-
 /* Implement the search tool using either literal matching or POSIX regex. */
 static char *agent_tool_search(agent_worker *w, const agent_tool_call *call) {
+    (void)w;
     const char *query = agent_tool_arg_value(call, "query");
     if (!query || !query[0]) return xstrdup("Tool error: search requires query\n");
     const char *path = agent_tool_arg_value(call, "path");
@@ -7801,7 +9103,6 @@ static char *agent_tool_search(agent_worker *w, const agent_tool_call *call) {
         return agent_buf_take(&error);
     }
     agent_search_ctx ctx = {
-        .worker = w,
         .query = query,
         .glob = agent_tool_arg_value(call, "glob"),
         .use_regex = mode && !strcmp(mode, "regex"),
@@ -7823,10 +9124,35 @@ static char *agent_tool_search(agent_worker *w, const agent_tool_call *call) {
             agent_buf_puts(&b, "\n");
             return agent_buf_take(&b);
         }
+        ctx.regex_ready = true;
     }
     agent_search_path(&ctx, path, 0);
-    if (ctx.use_regex) regfree(&ctx.regex);
-    return agent_search_take(&ctx);
+    if (ctx.regex_ready) regfree(&ctx.regex);
+    if (!ctx.out.ptr) agent_buf_puts(&ctx.out, "No matches in searched text\n");
+    else {
+        char hdr[96];
+        snprintf(hdr, sizeof(hdr), "%d match%s shown\n\n",
+                 ctx.results, ctx.results == 1 ? "" : "es");
+        size_t hdr_len = strlen(hdr);
+        if (ctx.out.len + hdr_len + 1 > ctx.out.cap) {
+            ctx.out.cap = ctx.out.len + hdr_len + 1;
+            ctx.out.ptr = xrealloc(ctx.out.ptr, ctx.out.cap);
+        }
+        memmove(ctx.out.ptr + hdr_len, ctx.out.ptr, ctx.out.len + 1);
+        memcpy(ctx.out.ptr, hdr, hdr_len);
+        ctx.out.len += hdr_len;
+    }
+    ctx.out.limit = 0;
+    if (ctx.skipped || ctx.results >= ctx.max_results) {
+        bool truncated = ctx.out.truncated;
+        ctx.out.truncated = false;
+        char note[PATH_MAX + 256];
+        snprintf(note, sizeof(note), "\nSearch incomplete: %zu skipped paths%s. %s\n",
+                 ctx.skipped, ctx.results >= ctx.max_results ? "; match limit reached" : "", ctx.first_skip);
+        agent_buf_puts(&ctx.out, note);
+        ctx.out.truncated = truncated;
+    }
+    return agent_buf_take(&ctx.out);
 }
 
 /* ============================================================================
@@ -7842,11 +9168,13 @@ static char *agent_tool_search(agent_worker *w, const agent_tool_call *call) {
 #define AGENT_WEB_HEAD_LINES 100
 
 static int agent_count_lines(const char *s) {
-    if (!s) return 0;
-    const char *p = s;
+    if (!s || !s[0]) return 0;
     int lines = 0;
-    for (; *p; p++) lines += *p == '\n';
-    return lines + (p != s && p[-1] != '\n');
+    for (const char *p = s; *p; p++) {
+        if (*p == '\n') lines++;
+    }
+    if (s[strlen(s) - 1] != '\n') lines++;
+    return lines;
 }
 
 static char *agent_string_head(const char *s, int max_lines, size_t max_bytes,
@@ -7860,28 +9188,17 @@ static char *agent_string_head(const char *s, int max_lines, size_t max_bytes,
         if (s[used++] == '\n') lines++;
     }
     if (s[used] && used >= max_bytes && byte_limited) *byte_limited = true;
-    while (used && ((unsigned char)s[used] & 0xc0) == 0x80) used--;
     if (used && s[used - 1] != '\n' && lines < max_lines) lines++;
     if (lines_read) *lines_read = lines;
     return xstrndup(s, used);
-}
-
-static int agent_temp_output(char path[PATH_MAX], const char *prefix) {
-    const char *dir = getenv("TMPDIR");
-    if (!dir || !*dir) dir = P_tmpdir;
-    if (snprintf(path, PATH_MAX, "%s%s%s_XXXXXX", dir,
-                 dir[strlen(dir)-1] == '/' ? "" : "/", prefix) >= PATH_MAX) {
-        errno = ENAMETOOLONG;
-        return -1;
-    }
-    return mkstemp(path);
 }
 
 static bool agent_write_temp_text(const char *prefix, const char *text,
                                   char *path, size_t path_len,
                                   char *err, size_t err_len) {
     char tmpl[PATH_MAX];
-    int fd = agent_temp_output(tmpl, prefix);
+    snprintf(tmpl, sizeof(tmpl), "/tmp/%s_XXXXXX", prefix);
+    int fd = mkstemp(tmpl);
     if (fd < 0) {
         snprintf(err, err_len, "failed to create temporary file: %s", strerror(errno));
         return false;
@@ -7988,8 +9305,10 @@ static char *agent_tool_visit_page(agent_worker *w, const agent_tool_call *call)
  * Asynchronous Bash Jobs
  * ============================================================================
  *
- * One poll loop handles capture and deadlines for all asynchronous shells.
- * The first observation shows the head. Later observations show the tail.
+ * Bash commands are tracked jobs, not blocking one-shot calls.  Each job owns a
+ * process, a pipe, and a secure /tmp output file.  The first observation is
+ * head-biased so headers and early errors are visible; later progress updates
+ * are tail-biased and report the total captured output size.
  */
 
 #define AGENT_BASH_HEAD_BYTES (8*1024)
@@ -7999,6 +9318,9 @@ static char *agent_tool_visit_page(agent_worker *w, const agent_tool_call *call)
 #define AGENT_BASH_FINAL_TAIL_LINES 20
 
 struct agent_bash_job {
+    pthread_t thread;
+    pthread_mutex_t mu;
+    bool thread_started;
     int id;
     pid_t pid;
     int pipe_fd;
@@ -8015,10 +9337,11 @@ struct agent_bash_job {
     int exit_status;
     bool running;
     bool timed_out;
-    bool pipe_eof;
+    bool reaped, pipe_eof;
+    int child_status;
     int output_error;
     struct agent_bash_job *next;
-    agent_worker *worker;
+    agent_worker *worker;  /* back-pointer for terminal state restoration */
 };
 
 static int agent_bash_display_lines(const agent_bash_job *job) {
@@ -8034,36 +9357,36 @@ static void agent_bash_note_output(agent_bash_job *job, const char *s, size_t n)
     job->bytes += n;
 }
 
-static void drain_wake_fd(int fd);
-static void agent_shell_notify(agent_worker *w);
+static bool agent_bash_is_running(agent_bash_job *job) {
+    pthread_mutex_lock(&job->mu);
+    bool running = job->running;
+    pthread_mutex_unlock(&job->mu);
+    return running;
+}
 
 static void agent_bash_signal(agent_bash_job *job, int sig) {
+    pthread_mutex_lock(&job->mu);
     if (job->running) {
         if (sig == SIGKILL && !job->stop_deadline) job->stop_deadline = now_sec() + 1;
-        if (kill(-job->pid, sig) && errno == ESRCH) kill(job->pid, sig);
+        kill(-job->pid, sig);
+        if (!job->reaped) kill(job->pid, sig);
     }
+    pthread_mutex_unlock(&job->mu);
 }
 
 static void agent_bash_job_free(agent_bash_job *job) {
     if (!job) return;
     agent_bash_signal(job, SIGKILL);
-    if (job->running && job->pid > 0)
+    if (job->thread_started) pthread_join(job->thread, NULL);
+    else if (job->pid > 0)
         while (waitpid(job->pid, NULL, 0) < 0 && errno == EINTR) {}
     if (job->pipe_fd >= 0) close(job->pipe_fd);
     if (job->tmp_fd >= 0) close(job->tmp_fd);
+    pthread_mutex_destroy(&job->mu);
     free(job);
 }
 
 static void agent_bash_jobs_free(agent_worker *w) {
-    if (w->shell_started) {
-        pthread_mutex_lock(&w->mu);
-        w->shell_stop = true;
-        pthread_mutex_unlock(&w->mu);
-        agent_shell_notify(w);
-        pthread_join(w->shell_thread, NULL);
-        close(w->shell_fd[0]); close(w->shell_fd[1]);
-        w->shell_started = w->shell_stop = false;
-    }
     agent_bash_job *job = w->bash_jobs;
     while (job) {
         agent_bash_job *next = job->next;
@@ -8082,17 +9405,20 @@ static agent_bash_job *agent_bash_find_job(agent_worker *w, int id, pid_t pid) {
 }
 
 static void agent_bash_remove_job(agent_worker *w, agent_bash_job *target) {
-    pthread_mutex_lock(&w->mu);
     agent_bash_job **link = &w->bash_jobs;
-    while (*link && *link != target) link = &(*link)->next;
-    bool found = *link != NULL;
-    if (found) *link = target->next;
-    pthread_mutex_unlock(&w->mu);
-    if (found) agent_bash_job_free(target);
+    while (*link) {
+        if (*link == target) {
+            *link = target->next;
+            target->next = NULL;
+            agent_bash_job_free(target);
+            return;
+        }
+        link = &(*link)->next;
+    }
 }
 
 static void agent_bash_drain(agent_bash_job *job) {
-    if (!job || job->pipe_fd < 0 || job->pipe_eof || job->output_error) return;
+    if (!job || job->pipe_fd < 0) return;
     char tmp[4096];
     /* Yield even for an endless writer, so its deadline is still checked. */
     for (size_t drained = 0; drained < 256 * 1024;) {
@@ -8120,7 +9446,15 @@ static void agent_bash_drain(agent_bash_job *job) {
     }
 }
 
+static void agent_worker_note_terminal_mode_may_have_changed(agent_worker *w) {
+    if (!w) return;
+    pthread_mutex_lock(&w->mu);
+    w->raw_mode_needs_restore = true;
+    pthread_mutex_unlock(&w->mu);
+}
+
 static void agent_bash_finalize(agent_bash_job *job, int status) {
+    agent_bash_drain(job);
     if (job->pipe_fd >= 0) {
         close(job->pipe_fd);
         job->pipe_fd = -1;
@@ -8134,108 +9468,82 @@ static void agent_bash_finalize(agent_bash_job *job, int status) {
     else job->exit_status = -1;
     job->running = false;
     job->end_time = now_sec();
+    /* A child can still open /dev/tty directly and alter terminal state even
+     * though its stdin is /dev/null.  Ask the UI thread to verify raw mode at
+     * a safe point instead of touching linenoise from the worker path. */
+    agent_worker_note_terminal_mode_may_have_changed(job->worker);
 }
 
+/* The monitor owns the descriptors and child reaping. Tool observations take
+ * the job mutex; the model worker owns only the list and observation cursors. */
 static void agent_bash_poll(agent_bash_job *job) {
     if (!job || !job->running) return;
     agent_bash_drain(job);
 
-    /* Keep the group leader unreaped until the last writer closes. No
-     * signal can target a recycled pid while a descendant owns the pipe. */
-    double now = now_sec();
-    if (job->pipe_eof || (job->stop_deadline && (job->output_error || now >= job->stop_deadline))) {
-        int status;
-        pid_t rc;
-        do rc = waitpid(job->pid, &status, WNOHANG);
-        while (rc < 0 && errno == EINTR);
-        if (rc != 0) {
-            if (!job->pipe_eof && !job->output_error) job->output_error = EIO;
-            agent_bash_finalize(job, rc > 0 ? status : 0);
-            if (rc < 0) job->exit_status = -1;
-            return;
-        }
+    int status = 0;
+    pid_t rc = job->reaped ? 0 : waitpid(job->pid, &status, WNOHANG);
+    if (rc == job->pid) {
+        job->reaped = true;
+        job->child_status = status;
     }
-    if (!job->stop_deadline && (job->output_error || now - job->start_time >= job->timeout_sec)) {
+    if (rc < 0 && errno != EINTR) {
+        job->exit_status = -1;
+        job->running = false;
+        job->end_time = now_sec();
+        if (job->pipe_fd >= 0) {
+            close(job->pipe_fd);
+            job->pipe_fd = -1;
+        }
+        if (job->tmp_fd >= 0) {
+            close(job->tmp_fd);
+            job->tmp_fd = -1;
+        }
+        agent_worker_note_terminal_mode_may_have_changed(job->worker);
+        return;
+    }
+    if (job->reaped && job->pipe_eof) {
+        agent_bash_finalize(job, job->child_status);
+        return;
+    }
+    if (!job->timed_out && (job->output_error || now_sec() - job->start_time >= job->timeout_sec)) {
         job->timed_out = !job->output_error;
-        agent_bash_signal(job, SIGKILL);
+        kill(-job->pid, SIGKILL);
+        if (!job->reaped) {
+            kill(job->pid, SIGKILL);
+            while (waitpid(job->pid, &status, 0) < 0 && errno == EINTR) {}
+            job->reaped = true;
+            job->child_status = status;
+        }
+    }
+    if (job->output_error || (job->timed_out && now_sec() - job->start_time > job->timeout_sec + 1) ||
+        (job->stop_deadline && now_sec() >= job->stop_deadline)) {
+        /* A descendant can deliberately escape the shell process group. Do
+         * not let its inherited stdout prevent bounded job cleanup. */
+        if (!job->output_error && !job->pipe_eof) job->output_error = EIO;
+        agent_bash_finalize(job, job->child_status);
     }
 }
 
-static double agent_shell_due(const agent_bash_job *j) {
-    return j->stop_deadline ? j->stop_deadline : j->start_time + j->timeout_sec;
-}
-
-static int agent_shell_watch(agent_bash_job *j, struct pollfd *p, double now) {
-    bool closed = j->pipe_eof || j->output_error;
-    *p = (struct pollfd){.fd=closed ? -1 : j->pipe_fd, .events=POLLIN};
-    int ms = (int)ceil(fmax(0, agent_shell_due(j)-now)*1000);
-    /* A process can outlive stdout. */
-    return (closed && ms>10) || (j->stop_deadline && !ms) ? 10 : ms;
-}
-
-/* One lazy owner for all shell pipes, even when both the GPU worker and
- * terminal are blocked. Only this loop reads, closes and reaps. A command
- * has no thread or lock. The worker removes jobs only after publication. */
-static void *agent_shell_events(void *arg) {
-    agent_worker *w = arg;
-    struct pollfd *fds = NULL;
-    agent_bash_job **jobs = NULL;
-    size_t cap = 0;
-    struct pollfd wake = {.fd=w->shell_fd[0], .events=POLLIN};
+static void *agent_bash_monitor(void *arg) {
+    agent_bash_job *job = arg;
     for (;;) {
-        pthread_mutex_lock(&w->mu);
-        if (w->shell_stop) {
-            pthread_mutex_unlock(&w->mu);
-            break;
-        }
-        size_t n = 1;
-        double now = now_sec();
-        int timeout = -1;
-        for (agent_bash_job *j = w->bash_jobs; j; j = j->next) {
-            if (!j->running) continue;
-            if (n >= cap) {
-                cap = 2 * n + 4;
-                fds = xrealloc(fds, cap * sizeof(*fds));
-                jobs = xrealloc(jobs, cap * sizeof(*jobs));
-            }
-            jobs[n] = j;
-            int ms = agent_shell_watch(j, &fds[n++], now);
-            if (timeout < 0 || timeout > ms) timeout = ms;
-        }
-        pthread_mutex_unlock(&w->mu);
-        if (fds) fds[0] = wake;
-        int rc = poll(fds ? fds : &wake, (nfds_t)n, timeout);
-        if (rc < 0 && errno == EINTR) continue;
-        if (rc > 0 && (!fds || fds[0].revents)) drain_wake_fd(w->shell_fd[0]);
-        pthread_mutex_lock(&w->mu);
-        for (size_t i = 1; i < n; i++) {
-            agent_bash_job *j = jobs[i];
-            if (rc < 0) j->output_error = EIO;
-            if (rc > 0 && !fds[i].revents && !j->pipe_eof &&
-                now_sec() < agent_shell_due(j)) continue;
-            w->shell_io = j;
-            pthread_mutex_unlock(&w->mu);
-            agent_bash_poll(j);
-            pthread_mutex_lock(&w->mu);
-            w->shell_io = NULL;
-            if (!j->running) {
-                w->raw_mode_needs_restore = true;
-                agent_wake_locked(w);
-            }
-            pthread_cond_signal(&w->cond);
-        }
-        pthread_mutex_unlock(&w->mu);
+        pthread_mutex_lock(&job->mu);
+        agent_bash_poll(job);
+        bool running = job->running;
+        int fd = job->pipe_fd;
+        pthread_mutex_unlock(&job->mu);
+        if (!running) break;
+        struct pollfd pfd = {.fd = fd, .events = POLLIN};
+        int rc = poll(&pfd, 1, 50);
+        /* A closed stdout must not turn the deadline monitor into a busy loop. */
+        if (rc > 0 && (pfd.revents & POLLHUP) && !(pfd.revents & POLLIN))
+            usleep(50000);
     }
-    free(jobs);
-    free(fds);
     return NULL;
 }
 
-static void agent_shell_notify(agent_worker *w) {
-    while (write(w->shell_fd[1], "!", 1) < 0 && errno == EINTR) {}
-}
-
-/* Spawn without copying the engine's wired mappings. */
+/* Do not fork the inference process: copying its wired, private model mappings
+ * can exhaust memory before the child gets to exec, even with copy-on-write. */
 static int agent_bash_spawn(pid_t *pid, int tmpfd, const int pipefd[2], const char *log_path,
                             const char *cmd) {
     posix_spawnattr_t attr;
@@ -8279,41 +9587,35 @@ static int agent_bash_spawn(pid_t *pid, int tmpfd, const int pipefd[2], const ch
     return rc;
 }
 
-static int agent_background_shells(agent_worker *w) {
-    if (agent_pipe(w->shell_fd, true)) return errno;
-    int rc = pthread_create(&w->shell_thread, NULL, agent_shell_events, w);
-    if (rc) {
-        close(w->shell_fd[0]); close(w->shell_fd[1]);
-    } else w->shell_started = true;
-    return rc;
-}
-
 /* Spawn a shell command into its own process group so bash_stop/timeout can
  * kill grandchildren created by the shell, not just the /bin/sh wrapper. */
 static agent_bash_job *agent_bash_start(agent_worker *w, const char *cmd,
                                         int timeout_sec, char *err, size_t err_len) {
-    if (!w->shell_started && (!w->foreground || w->bash_jobs)) {
-        int rc = agent_background_shells(w);
-        if (rc) {
-            snprintf(err, err_len, "failed to start shell event loop: %s", strerror(rc));
-            return NULL;
-        }
-    }
-    char tmp_path[PATH_MAX];
-    int tmpfd = agent_temp_output(tmp_path, "ds4_agent_output");
+    char tmp_path[] = "/tmp/ds4_agent_output_XXXXXX";
+    int tmpfd = mkstemp(tmp_path);
     if (tmpfd < 0) {
         snprintf(err, err_len, "failed to create temporary output file: %s", strerror(errno));
         return NULL;
     }
 
     int pipefd[2];
-    if (agent_pipe(pipefd, false) != 0) {
+    if (pipe(pipefd) != 0) {
         snprintf(err, err_len, "failed to create pipe: %s", strerror(errno));
         close(tmpfd);
         unlink(tmp_path);
         return NULL;
     }
-    int rc = fcntl(tmpfd, F_SETFD, FD_CLOEXEC) < 0 ? errno : 0;
+    int rc = 0;
+    /* Keep the source for both dup2 actions out of the standard fd range,
+     * including when the agent itself was started with closed descriptors. */
+    if (pipefd[1] <= STDERR_FILENO) {
+        int fd = fcntl(pipefd[1], F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+        if (fd < 0) rc = errno;
+        else { close(pipefd[1]); pipefd[1] = fd; }
+    }
+    if (!rc && (fcntl(tmpfd, F_SETFD, FD_CLOEXEC) < 0 ||
+                fcntl(pipefd[0], F_SETFD, FD_CLOEXEC) < 0 ||
+                fcntl(pipefd[1], F_SETFD, FD_CLOEXEC) < 0)) rc = errno;
     pid_t pid;
     if (!rc) rc = agent_bash_spawn(&pid, tmpfd, pipefd, w->chatlog.path, cmd);
     if (rc) {
@@ -8325,9 +9627,12 @@ static agent_bash_job *agent_bash_start(agent_worker *w, const char *cmd,
         return NULL;
     }
     close(pipefd[1]);
+    int old_flags;
+    set_nonblock(pipefd[0], true, &old_flags);
 
     agent_bash_job *job = xmalloc(sizeof(*job));
     memset(job, 0, sizeof(*job));
+    pthread_mutex_init(&job->mu, NULL);
     if (w->next_bash_job_id <= 0) w->next_bash_job_id = 1;
     job->id = w->next_bash_job_id++;
     job->pid = pid;
@@ -8339,89 +9644,120 @@ static agent_bash_job *agent_bash_start(agent_worker *w, const char *cmd,
     job->exit_status = -1;
     job->running = true;
     job->worker = w;
-    pthread_mutex_lock(&w->mu);
+    int thread_rc = pthread_create(&job->thread, NULL, agent_bash_monitor, job);
+    if (thread_rc != 0) {
+        snprintf(err, err_len, "failed to monitor shell command: %s", strerror(thread_rc));
+        agent_bash_job_free(job);
+        unlink(tmp_path);
+        return NULL;
+    }
+    job->thread_started = true;
     job->next = w->bash_jobs;
     w->bash_jobs = job;
-    pthread_mutex_unlock(&w->mu);
-    if (w->shell_started) agent_shell_notify(w);
     return job;
 }
 
-/* Observe exactly the captured prefix. stdout may contain NUL, forged
- * exit codes and literal closing tags. Rendering never reparses it. */
-static char *agent_terminal_safe_text(const char *, size_t);
-static char agent_shell_bytes[AGENT_BASH_TAIL_BYTES + 1];
+/* Read the first max_lines from the output file, with a byte cap to avoid a
+ * pathological single long line flooding the next model turn. */
+static char *agent_bash_read_head(const agent_bash_job *job, int max_lines,
+                                  size_t max_bytes, int *lines_read,
+                                  bool *byte_limited) {
+    if (lines_read) *lines_read = 0;
+    if (byte_limited) *byte_limited = false;
+    if (!job || !job->path[0] || job->bytes == 0) return xstrdup("");
+    FILE *fp = fopen(job->path, "rb");
+    if (!fp) return xstrdup("<failed to reopen output file>\n");
 
-static void agent_bash_output(const agent_bash_job *job, agent_buf *out, agent_worker *ui) {
-    bool head = !job->observed_once;
-    size_t cap = head ? AGENT_BASH_HEAD_BYTES : AGENT_BASH_TAIL_BYTES;
-    size_t len = job->bytes < cap ? job->bytes : cap;
-    int lines = head ? AGENT_BASH_HEAD_LINES :
-                job->running ? AGENT_BASH_PROGRESS_TAIL_LINES : AGENT_BASH_FINAL_TAIL_LINES;
-    char *s = agent_shell_bytes;
-    size_t lo = 0, hi = len;
-    if (len) {
-        FILE *fp = fopen(job->path, "rb");
-        bool ok = fp && (head || !fseeko(fp, (off_t)(job->bytes-len), SEEK_SET)) &&
-                  fread(s, 1, len, fp) == len;
-        if (fp) fclose(fp);
-        if (!ok) {
-            agent_buf_puts(out, "Tool error: unable to read captured output\n");
-            return;
+    agent_buf out = {0};
+    int lines = 0;
+    size_t available = job->bytes < max_bytes ? job->bytes : max_bytes;
+    while (lines < max_lines && out.len < available) {
+        int c = fgetc(fp);
+        if (c == EOF) {
+            if (ferror(fp) && errno == EINTR) {
+                clearerr(fp);
+                continue;
+            }
+            break;
         }
-        if (head) {
-            int count = 0;
-            for (size_t i = 0; i < hi; i++)
-                if (s[i] == '\n' && ++count == lines) hi = i+1;
-        } else {
-            int count = s[len-1] != '\n';
-            for (size_t i = len; i; i--)
-                if (s[i-1] == '\n' && ++count > lines) { lo = i; break; }
-            if (len < job->bytes)
-                while (lo < hi && ((unsigned char)s[lo] & 0xc0) == 0x80) lo++;
-        }
+        char ch = (char)c;
+        agent_buf_append(&out, &ch, 1);
+        if (ch == '\n') lines++;
     }
-    bool partial = job->bytes && (!head || job->running || hi < job->bytes);
-    char tag[2 * PATH_MAX + 192];
-    if (partial) {
-        snprintf(tag, sizeof(tag), "output_path=%s (%zu bytes, %d lines)\n<%s -%d %s>\n",
-                 job->path, job->bytes, agent_bash_display_lines(job), head ? "head" : "tail", lines, job->path);
-        agent_buf_puts(out, tag);
-    } else agent_buf_puts(out, "<output>\n");
-    if (ui && partial)
-        agent_publishf(ui, "\x1b[90m[showing %s output lines]\n\x1b[0m", head ? "first" : "last");
-    if (ui && hi > lo) {
-        char *safe = agent_terminal_safe_text(s + lo, hi - lo);
-        size_t n = strlen(safe);
-        bool failed = job->output_error || job->timed_out || (!job->running && job->exit_status);
-        agent_publishf(ui, "%s%s%s\x1b[0m", failed ? "\x1b[38;5;208m" : "", safe,
-                       n && safe[n-1] != '\n' ? "\n" : "");
-        free(safe);
-    }
-    while (lo < hi) {
-        const char *nul = memchr(s+lo, 0, hi-lo);
-        size_t end = nul ? (size_t)(nul-s) : hi;
-        agent_buf_append(out, s+lo, end-lo);
-        if (nul) agent_buf_puts(out, "\\x00");
-        lo = end + 1;
-    }
-    if (hi && s[hi-1] != '\n') agent_buf_puts(out, "\n");
-    agent_buf_puts(out, partial ? (head ? "</head>\n" : "</tail>\n") : "</output>\n");
+    if (out.len >= max_bytes && out.len < job->bytes && byte_limited) *byte_limited = true;
+    fclose(fp);
+    if (lines_read) *lines_read = lines + (out.len && out.ptr[out.len - 1] != '\n');
+    if (!out.ptr) return xstrdup("");
+    return agent_buf_take(&out);
 }
 
-static void agent_shell_lock(agent_worker *w, agent_bash_job *job) {
-    pthread_mutex_lock(&w->mu);
-    while (w->shell_io == job) pthread_cond_wait(&w->cond, &w->mu);
+/* Read the last max_lines from the full output file.  The model-visible label
+ * says "tail -N <file>" so it is clear this is not the complete output. */
+static char *agent_bash_read_tail_lines(const agent_bash_job *job, int max_lines) {
+    if (!job || !job->path[0] || job->bytes == 0) return xstrdup("");
+    FILE *fp = fopen(job->path, "rb");
+    if (!fp) return xstrdup("<failed to reopen output file>\n");
+
+    agent_buf tail = {0};
+    size_t bytes = job->bytes;
+    size_t take = bytes < AGENT_BASH_TAIL_BYTES ? bytes : AGENT_BASH_TAIL_BYTES;
+    if (fseeko(fp, (off_t)(bytes - take), SEEK_SET) != 0) {
+        fclose(fp);
+        return xstrdup("<failed to seek output file>\n");
+    }
+    char tmp[2048];
+    while (take) {
+        size_t want = take < sizeof(tmp) ? take : sizeof(tmp);
+        size_t n = fread(tmp, 1, want, fp);
+        if (n) agent_buf_append(&tail, tmp, n);
+        take -= n;
+        if (n < want) {
+            if (ferror(fp) && errno == EINTR) {
+                clearerr(fp);
+                continue;
+            }
+            break;
+        }
+    }
+    fclose(fp);
+    if (!tail.ptr) return xstrdup("");
+
+    char *start = tail.ptr;
+    int newlines = tail.ptr[tail.len - 1] == '\n' ? 0 : 1;
+    for (char *p = tail.ptr + tail.len; p > tail.ptr; p--) {
+        if (p[-1] == '\n' && ++newlines > max_lines) {
+            start = p;
+            break;
+        }
+    }
+    /* A byte-limited tail may begin inside a UTF-8 character. */
+    while (((unsigned char)*start & 0xc0) == 0x80) start++;
+    char *out = xstrdup(start);
+    free(tail.ptr);
+    return out;
 }
 
-static char *agent_bash_observation(agent_bash_job *job, agent_worker *ui, bool *done) {
-    agent_worker *w = job->worker;
-    agent_shell_lock(w, job);
-    agent_bash_job snapshot = *job;
-    job->observed_once = true;
-    pthread_mutex_unlock(&w->mu);
+/* The first observation uses the head; subsequent ones use a bounded tail. */
+static char *agent_bash_observation(agent_bash_job *job, bool mark_observed, bool *done) {
+    pthread_mutex_lock(&job->mu);
+    agent_bash_job snapshot = {
+        .id = job->id, .pid = job->pid,
+        .start_time = job->start_time, .end_time = job->end_time,
+        .timeout_sec = job->timeout_sec, .bytes = job->bytes,
+        .newline_count = job->newline_count, .last_byte = job->last_byte,
+        .observed_once = job->observed_once, .exit_status = job->exit_status,
+        .running = job->running, .timed_out = job->timed_out,
+        .output_error = job->output_error,
+    };
+    memcpy(snapshot.path, job->path, sizeof(snapshot.path));
+    if (mark_observed) job->observed_once = true;
+    pthread_mutex_unlock(&job->mu);
+    /* Disk reads must not hold up the monitor's deadline checks. Only the
+     * immutable observation fields above are read from this local snapshot. */
     job = &snapshot;
-    *done = !job->running;
+    if (done) *done = !snapshot.running;
+    bool first_observation = !job->observed_once;
+    int display_lines = agent_bash_display_lines(job);
     double elapsed = (job->running ? now_sec() : job->end_time) - job->start_time;
 
     agent_buf out = {0};
@@ -8446,7 +9782,51 @@ static char *agent_bash_observation(agent_bash_job *job, agent_worker *ui, bool 
         agent_buf_puts(&out, "\n");
     }
 
-    agent_bash_output(job, &out, ui);
+    if (job->bytes == 0) {
+        agent_buf_puts(&out, "<output>\n</output>\n");
+    } else if (first_observation) {
+        int shown_lines = 0;
+        bool byte_limited = false;
+        char *head = agent_bash_read_head(job, AGENT_BASH_HEAD_LINES,
+                                          AGENT_BASH_HEAD_BYTES,
+                                          &shown_lines, &byte_limited);
+        bool truncated = byte_limited || display_lines > shown_lines;
+        if (!job->running && !truncated) {
+            agent_buf_puts(&out, "<output>\n");
+            agent_buf_puts(&out, head);
+            if (head[0] && head[strlen(head) - 1] != '\n') agent_buf_puts(&out, "\n");
+            agent_buf_puts(&out, "</output>\n");
+        } else {
+            snprintf(line, sizeof(line),
+                     "output_path=%s (%zu bytes, %d lines)\n",
+                     job->path[0] ? job->path : "<unavailable>",
+                     job->bytes, display_lines);
+            agent_buf_puts(&out, line);
+            snprintf(line, sizeof(line), "<head -%d %s>\n",
+                     AGENT_BASH_HEAD_LINES, job->path);
+            agent_buf_puts(&out, line);
+            agent_buf_puts(&out, head);
+            if (head[0] && head[strlen(head) - 1] != '\n') agent_buf_puts(&out, "\n");
+            agent_buf_puts(&out, "</head>\n");
+        }
+        free(head);
+    } else {
+        int tail_lines = job->running ? AGENT_BASH_PROGRESS_TAIL_LINES :
+                                        AGENT_BASH_FINAL_TAIL_LINES;
+        char *tail = agent_bash_read_tail_lines(job, tail_lines);
+        snprintf(line, sizeof(line),
+                 "output_path=%s (%zu bytes, %d lines)\n",
+                 job->path[0] ? job->path : "<unavailable>",
+                 job->bytes, display_lines);
+        agent_buf_puts(&out, line);
+        snprintf(line, sizeof(line), "<tail -%d %s>\n", tail_lines, job->path);
+        agent_buf_puts(&out, line);
+        agent_buf_puts(&out, tail);
+        if (tail[0] && tail[strlen(tail) - 1] != '\n') agent_buf_puts(&out, "\n");
+        snprintf(line, sizeof(line), "</tail>\n");
+        agent_buf_puts(&out, line);
+        free(tail);
+    }
     if (job->running) {
         snprintf(line, sizeof(line),
             "\nUse bash_status job=%d to get info before refresh time; use bash_stop job=%d to stop execution\n",
@@ -8513,53 +9893,78 @@ static char *agent_terminal_safe_text(const char *text, size_t len) {
     return agent_buf_take(&out);
 }
 
-/* Wait for a state change, a user interrupt, or the actual refresh time. */
-static void agent_bash_wait(agent_worker *w, agent_bash_job *job, int seconds, bool stop) {
-    /* A one-shot caller can own its pipe until the first refresh.
-     * Transfer only a still-running command. If the transfer fails,
-     * finish the same command here without replaying its effects. */
-    if (!w->shell_started) {
-        double refresh = now_sec()+seconds;
-        if (stop) agent_bash_signal(job, SIGTERM);
-        while (job->running) {
-            double now = now_sec();
-            if (refresh && now >= refresh) {
-                if (stop) agent_bash_signal(job, SIGKILL);
-                int rc = agent_background_shells(w);
-                if (!rc) return;
-                fprintf(stderr, "ds4-agent: waiting in foreground: %s\n", strerror(rc));
-                refresh = 0;
-            }
-            struct pollfd p;
-            int ms = agent_shell_watch(job, &p, now);
-            if (refresh) ms = fmin(ms, ceil(1000*(refresh-now)));
-            if (poll(&p, 1, ms) < 0 && errno != EINTR) job->output_error = errno;
-            agent_bash_poll(job);
+static void agent_bash_publish_observation(agent_worker *w, const char *obs) {
+    if (!obs || !obs[0]) return;
+    const char *body = NULL;
+    const char *label = strstr(obs, "\n<head ");
+    const char *close = NULL;
+    if (label) {
+        close = "</head>";
+    } else {
+        label = strstr(obs, "\n<tail ");
+        if (label) close = "</tail>";
+    }
+    if (label) {
+        const char *tag_end = strstr(label, ">\n");
+        if (tag_end) {
+            agent_publish(w, "\x1b[90m", 5);
+            if (strstr(label, "\n<head ") == label)
+                agent_publish(w, "[showing first output lines]\n",
+                              strlen("[showing first output lines]\n"));
+            else
+                agent_publish(w, "[showing last output lines]\n",
+                              strlen("[showing last output lines]\n"));
+            agent_publish(w, "\x1b[0m", 4);
+            body = tag_end + 2;
         }
-        return;
+    } else {
+        label = strstr(obs, "\n<output>\n");
+        if (label) {
+            body = label + strlen("\n<output>\n");
+            close = "</output>";
+        }
     }
-    struct timespec deadline;
-    clock_gettime(CLOCK_REALTIME, &deadline);
-    deadline.tv_sec += seconds;
-    agent_shell_lock(w, job);
-    if (stop) agent_bash_signal(job, SIGTERM);
-    while (!w->stop && (stop || !w->interrupt) && (w->shell_io == job || job->running))
-        if (pthread_cond_timedwait(&w->cond, &w->mu, &deadline)) break;
-    if (stop) {
-        while (w->shell_io == job) pthread_cond_wait(&w->cond, &w->mu);
-        agent_bash_signal(job, SIGKILL);
-        agent_shell_notify(w);
+    if (!body || !body[0]) return;
+    const char *end = close ? strstr(body, close) : NULL;
+    size_t n = end ? (size_t)(end - body) : strlen(body);
+    if (n) {
+        bool failed = strstr(obs, "status=done") && !strstr(obs, "exit_status=0\n");
+        if (failed) agent_publish(w, "\x1b[38;5;208m", 11);
+        char *safe = agent_terminal_safe_text(body, n);
+        agent_publish(w, safe, strlen(safe));
+        if (safe[0] && safe[strlen(safe) - 1] != '\n') agent_publish(w, "\n", 1);
+        agent_publish(w, "\x1b[0m", 4);
+        free(safe);
     }
-    pthread_mutex_unlock(&w->mu);
 }
 
+static void agent_bash_refresh_for(agent_worker *w, agent_bash_job *job,
+                                   int refresh_sec) {
+    double start = now_sec();
+    while (agent_bash_is_running(job) && now_sec() - start < refresh_sec) {
+        if (worker_should_interrupt(w)) break;
+        usleep(20000);
+    }
+}
+
+/* Common implementation for bash, bash_status, and bash_stop. */
 static char *agent_bash_job_tool_result(agent_worker *w, agent_bash_job *job,
-                                        int refresh_sec, bool stop) {
-    if (stop) agent_bash_wait(w, job, 1, true);
-    if (refresh_sec) agent_bash_wait(w, job, refresh_sec, false);
-    bool done;
-    char *obs = agent_bash_observation(job, w, &done);
-    if (done) agent_bash_remove_job(w, job);
+                                        bool wait, int refresh_sec,
+                                        bool stop, bool remove_if_done) {
+    if (stop && agent_bash_is_running(job)) {
+        agent_bash_signal(job, SIGTERM);
+        double start = now_sec();
+        while (agent_bash_is_running(job) && now_sec() - start < 1.0) {
+            usleep(20000);
+        }
+        agent_bash_signal(job, SIGKILL);
+    }
+    if (wait || stop) agent_bash_refresh_for(w, job, refresh_sec);
+
+    bool done = false;
+    char *obs = agent_bash_observation(job, true, &done);
+    agent_bash_publish_observation(w, obs);
+    if (remove_if_done && done) agent_bash_remove_job(w, job);
     return obs;
 }
 
@@ -8588,16 +9993,28 @@ static void agent_tool_observation_puts(agent_tool_observation *obs,
                                         const char *text) {
     if (!obs->part_count) agent_tool_observation_init(obs);
     agent_tool_text_part *part = &obs->parts[obs->part_count - 1];
-    if (text) append_bytes(&part->text, &part->len, &part->cap, text, strlen(text));
+    size_t n = text ? strlen(text) : 0;
+    if (part->len + n + 1 > part->cap) {
+        size_t cap = part->cap ? part->cap : 128;
+        while (cap < part->len + n + 1) cap *= 2;
+        part->text = xrealloc(part->text, cap);
+        part->cap = cap;
+    }
+    if (n) memcpy(part->text + part->len, text, n);
+    part->len += n;
+    part->text[part->len] = '\0';
 }
 
 static void agent_tool_observation_add_image(agent_tool_observation *obs,
-                                             ds4_vision_embedding *embedding) {
+                                             ds4_vision_embedding *embedding,
+                                             agent_image_file file) {
     if (obs->image_count == obs->image_cap) {
         size_t cap = obs->image_cap ? obs->image_cap * 2 : 2;
         obs->images = xrealloc(obs->images, cap * sizeof(obs->images[0]));
+        obs->files = xrealloc(obs->files, cap * sizeof(*obs->files));
         obs->image_cap = cap;
     }
+    obs->files[obs->image_count] = file;
     obs->images[obs->image_count++] = *embedding;
     memset(embedding, 0, sizeof(*embedding));
     if (obs->part_count == obs->part_cap) {
@@ -8611,8 +10028,11 @@ static void agent_tool_observation_add_image(agent_tool_observation *obs,
 static void agent_tool_observation_free(agent_tool_observation *obs) {
     if (!obs) return;
     for (size_t i = 0; i < obs->part_count; i++) free(obs->parts[i].text);
-    for (size_t i = 0; i < obs->image_count; i++)
+    for (size_t i = 0; i < obs->image_count; i++) {
         ds4_vision_embedding_free(&obs->images[i]);
+        free(obs->files[i].data);
+    }
+    free(obs->files);
     free(obs->parts);
     free(obs->images);
     memset(obs, 0, sizeof(*obs));
@@ -8633,8 +10053,11 @@ static void agent_tool_view_image(agent_worker *w,
     }
     ds4_vision_embedding embedding = {0};
     char err[256] = {0};
-    if (!ds4_engine_vision_encode_file(w->engine, path, &embedding,
-                                       err, sizeof(err))) {
+    agent_image_file file = {0};
+    if (!ds4_image_read_file(path, &file.data, &file.len, err, sizeof(err)) ||
+        !ds4_engine_vision_encode_memory(w->engine, file.data, file.len,
+                                        &embedding, err, sizeof(err))) {
+        free(file.data);
         agent_tool_observation_puts(obs, "Tool error: view_image failed: ");
         agent_tool_observation_puts(obs, err[0] ? err : "unable to decode image");
         agent_tool_observation_puts(obs, "\n");
@@ -8644,7 +10067,7 @@ static void agent_tool_view_image(agent_worker *w,
     char shown[PATH_MAX + 80];
     snprintf(shown, sizeof(shown), "\n[tool:view_image] %s\n", path);
     agent_publish(w, shown, strlen(shown));
-    agent_tool_observation_add_image(obs, &embedding);
+    agent_tool_observation_add_image(obs, &embedding, file);
     char meta[192];
     snprintf(meta, sizeof(meta),
              "\nImage observation attached (%ux%u, %u visual tokens).\n",
@@ -8657,14 +10080,16 @@ static void agent_tool_view_image(agent_worker *w,
 /* Execute one parsed DSML tool call and return the text that will be appended as
  * the tool-role result.  UI visualization already happened while streaming; this
  * function is only about side effects and the model-visible observation. */
-#include "agent_file_tools.h"
-
 static char *agent_execute_tool_call(agent_worker *w, const agent_tool_call *call) {
     agent_buf result = {0};
     if (!call->name) return xstrdup("Tool error: missing tool name\n");
 
-    const agent_file_tool *tool = agent_find_file_tool(call->name);
-    if (tool) return tool->run(w, call);
+    if (!strcmp(call->name, "read")) return agent_tool_read(w, call);
+    if (!strcmp(call->name, "more")) return agent_tool_more(w, call);
+    if (!strcmp(call->name, "write")) return agent_tool_write(w, call);
+    if (!strcmp(call->name, "list")) return agent_tool_list(call);
+    if (!strcmp(call->name, "edit")) return agent_tool_edit(w, call);
+    if (!strcmp(call->name, "search")) return agent_tool_search(w, call);
     if (!strcmp(call->name, "google_search")) return agent_tool_google_search(w, call);
     if (!strcmp(call->name, "visit_page")) return agent_tool_visit_page(w, call);
 
@@ -8682,7 +10107,7 @@ static char *agent_execute_tool_call(agent_worker *w, const agent_tool_call *cal
             agent_buf_puts(&result, "\n");
             return agent_buf_take(&result);
         }
-        return agent_bash_job_tool_result(w, job, refresh, false);
+        return agent_bash_job_tool_result(w, job, true, refresh, false, true);
     }
 
     if (!strcmp(call->name, "bash_status") ||
@@ -8700,8 +10125,9 @@ static char *agent_execute_tool_call(agent_worker *w, const agent_tool_call *cal
         int refresh = agent_parse_int_default(agent_tool_arg_value(call, "refresh_sec"),
                                               0, 0, 3600);
         bool stop = !strcmp(call->name, "bash_stop");
+        bool wait = stop || refresh > 0;
         if (stop && refresh == 0) refresh = 1;
-        return agent_bash_job_tool_result(w, job, refresh, stop);
+        return agent_bash_job_tool_result(w, job, wait, refresh, stop, true);
     }
 
     {
@@ -8715,6 +10141,23 @@ static char *agent_execute_tool_call(agent_worker *w, const agent_tool_call *cal
     }
 }
 
+/* One searchable line per call, even for a long script. Keep the command
+ * that introduces a heredoc, never its body. */
+static void chatlog_command(agent_buf *msg, const char *cmd) {
+    if (!cmd) return;
+    while (isspace((unsigned char)*cmd)) cmd++;
+    size_t n = strcspn(cmd, "\r\n");
+    if (!n) return;
+    if (n > 160) {
+        n = 160;
+        while (n && ((unsigned char)cmd[n] & 0xc0) == 0x80) n--;
+    }
+    agent_buf_puts(msg, " $ ");
+    agent_buf_append(msg, cmd, n);
+    cmd += n;
+    if (cmd[strspn(cmd, " \t\r\n")]) agent_buf_puts(msg, "...");
+}
+
 /* Record the outcome, never the command output (which may itself be log text). */
 static void chatlog_tool(agent_chatlog *log, const agent_tool_call *call, const char *result) {
     if (!log->fp) return;
@@ -8722,7 +10165,9 @@ static void chatlog_tool(agent_chatlog *log, const agent_tool_call *call, const 
     const char *path = agent_tool_arg_value(call, "path");
     const char *status = !strncmp(result, "Tool error:", 11) ? "error" : "ok";
     char exit_status[48];
-    if (!strncmp(result, "bash job=", 9)) {
+    int job = 0;
+    if (streq_any(name, "bash", "bash_status", "bash_stop", NULL) &&
+        sscanf(result, "bash job=%d", &job) == 1) {
         const char *line = strchr(result, '\n');
         int code;
         if (line && sscanf(line + 1, "exit_status=%d", &code) == 1) {
@@ -8732,7 +10177,14 @@ static void chatlog_tool(agent_chatlog *log, const agent_tool_call *call, const 
     }
     agent_buf msg = {0};
     agent_buf_append(&msg, name, strcspn(name, "\r\n"));
-    if (path && *path) {
+    if (job > 0) {
+        char label[32];
+        snprintf(label, sizeof(label), " job=%d", job);
+        agent_buf_puts(&msg, label);
+    }
+    if (!strcmp(name, "bash")) {
+        chatlog_command(&msg, agent_tool_arg_value(call, "command"));
+    } else if (path && *path) {
         agent_buf_puts(&msg, " ");
         agent_buf_append(&msg, path, strcspn(path, "\r\n"));
     }
@@ -8744,7 +10196,8 @@ static void chatlog_tool(agent_chatlog *log, const agent_tool_call *call, const 
 
 static agent_tool_observation agent_execute_tool_observation(
         agent_worker *w, const agent_tool_calls *calls) {
-    agent_tool_observation obs = {0};
+    agent_tool_observation obs;
+    agent_tool_observation_init(&obs);
     for (int i = 0; i < calls->len; i++) {
         char hdr[128];
         snprintf(hdr, sizeof(hdr), "Tool result %d (%s):\n", i + 1,
@@ -8768,39 +10221,119 @@ static agent_tool_observation agent_execute_tool_observation(
     return obs;
 }
 
-/* Append once. An unsuccessful fit rewinds the token cursor and returns
- * the embeddings to the observation for retry after compaction. */
-static int agent_tool_observation_append(agent_worker *w, agent_tool_observation *obs,
-                                         int reserve, int *projected, char *err, size_t err_len) {
-    if (err_len) err[0] = 0;
-    const size_t n = obs->image_count;
-    for (size_t i = 0; i < n; ++i) {
-        if (!obs->images[i].data || !obs->images[i].token_count) {
-            if (err_len) snprintf(err, err_len, "invalid image observation embedding");
-            return -1;
+static void agent_vision_spans_free(ds4_vision_span *spans, size_t count) {
+    if (!spans) return;
+    for (size_t i = 0; i < count; i++)
+        ds4_vision_embedding_free(&spans[i].embedding);
+    free(spans);
+}
+
+static bool agent_tool_observation_build(agent_worker *w,
+                                         const agent_tool_observation *obs,
+                                         ds4_tokens *tokens,
+                                         ds4_vision_span **spans_out,
+                                         char *err, size_t err_len) {
+    const char **parts = xmalloc(obs->part_count * sizeof(parts[0]));
+    for (size_t i = 0; i < obs->part_count; i++)
+        parts[i] = obs->parts[i].text ? obs->parts[i].text : "";
+    ds4_vision_embedding *images = NULL;
+    ds4_vision_span *spans = NULL;
+    if (obs->image_count) {
+        images = xmalloc(obs->image_count * sizeof(images[0]));
+        spans = xmalloc(obs->image_count * sizeof(spans[0]));
+        memset(images, 0, obs->image_count * sizeof(images[0]));
+        memset(spans, 0, obs->image_count * sizeof(spans[0]));
+        const int n_embd = ds4_engine_embd_dim(w->engine);
+        for (size_t i = 0; i < obs->image_count; i++) {
+            const ds4_vision_embedding *src = &obs->images[i];
+            if (!src->data || src->token_count == 0 || n_embd <= 0 ||
+                (uint64_t)src->token_count >
+                    SIZE_MAX / (uint64_t)n_embd / sizeof(float)) {
+                snprintf(err, err_len, "invalid image observation embedding");
+                for (size_t j = 0; j < i; j++)
+                    ds4_vision_embedding_free(&images[j]);
+                free(images);
+                free(spans);
+                free(parts);
+                ds4_tokens_free(tokens);
+                return false;
+            }
+            const size_t bytes = (size_t)src->token_count *
+                                 (size_t)n_embd * sizeof(float);
+            images[i] = *src;
+            images[i].data = malloc(bytes);
+            if (!images[i].data) {
+                snprintf(err, err_len, "unable to copy image observation embedding");
+                for (size_t j = 0; j <= i; j++)
+                    ds4_vision_embedding_free(&images[j]);
+                free(images);
+                free(spans);
+                free(parts);
+                ds4_tokens_free(tokens);
+                return false;
+            }
+            memcpy(images[i].data, src->data, bytes);
         }
     }
-    const char *plain;
-    const char **parts = n ? xmalloc((n+1) * sizeof(*parts)) : &plain;
-    for (size_t i = 0; i <= n; i++)
-        parts[i] = i < obs->part_count && obs->parts[i].text ? obs->parts[i].text : "";
-    ds4_vision_span *spans = n ? xmalloc(n * sizeof(*spans)) : NULL;
-    if (n) memset(spans, 0, n * sizeof(*spans));
-    int start = w->transcript.len;
-    bool ok = ds4_chat_append_multimodal_message(w->engine, &w->transcript,
-                  n ? "user" : "tool", parts, obs->images, n, spans, err, err_len);
-    if (n) free(parts);
-    if (ok && projected) *projected = w->transcript.len;
-    bool fits = ok && w->transcript.len < agent_worker_effective_ctx_size(w) - reserve;
-    if (fits) {
-        agent_worker_images_append(w, spans, n);
-    } else {
-        w->transcript.len = start;
-        for (size_t i = 0; i < n; i++)
-            if (spans[i].embedding.data) obs->images[i] = spans[i].embedding;
+    ds4_tokens_copy(tokens, &w->transcript);
+    /* GLM grounds image tokens in user turns; keep text-only observations in
+     * the native tool-response role used by the rest of the agent protocol. */
+    bool ok = ds4_chat_append_multimodal_message(
+        w->engine, tokens, obs->image_count ? "user" : "tool",
+        parts, images, obs->image_count, spans,
+        err, err_len) != 0;
+    free(parts);
+    if (!ok) {
+        for (size_t i = 0; i < obs->image_count; i++) {
+            ds4_vision_embedding_free(&images[i]);
+            ds4_vision_embedding_free(&spans[i].embedding);
+        }
+    }
+    free(images);
+    if (!ok) {
+        free(spans);
+        ds4_tokens_free(tokens);
+        return false;
+    }
+    *spans_out = spans;
+    return true;
+}
+
+/* -1 is a rendering/embedding error, not a request to compact the context. */
+static int agent_tool_observation_fits(agent_worker *w,
+                                        const agent_tool_observation *obs,
+                                        int reserve_tokens,
+                                        int *tokens_out,
+                                        char *err, size_t err_len) {
+    ds4_tokens tmp = {0};
+    ds4_vision_span *spans = NULL;
+    if (err_len) err[0] = '\0';
+    if (!agent_tool_observation_build(w, obs, &tmp, &spans,
+                                      err, err_len))
+        return -1;
+    int tokens = tmp.len;
+    ds4_tokens_free(&tmp);
+    agent_vision_spans_free(spans, obs->image_count);
+    if (tokens_out) *tokens_out = tokens;
+    int ctx = agent_worker_effective_ctx_size(w);
+    return ctx > 0 && tokens + reserve_tokens < ctx;
+}
+
+static bool agent_tool_observation_commit(agent_worker *w,
+                                          agent_tool_observation *obs,
+                                          char *err, size_t err_len) {
+    ds4_tokens next = {0};
+    ds4_vision_span *spans = NULL;
+    if (!agent_tool_observation_build(w, obs, &next, &spans, err, err_len))
+        return false;
+    ds4_tokens_free(&w->transcript);
+    w->transcript = next;
+    for (size_t i = 0; i < obs->image_count; i++) {
+        agent_images_append(&w->images, spans[i], obs->files[i]);
+        obs->files[i].data = NULL;
     }
     free(spans);
-    return ok ? (int)fits : -1;
+    return true;
 }
 
 /* If compaction happens while a bash process is still alive, inject a small
@@ -8815,7 +10348,7 @@ static char *agent_bash_jobs_compaction_observation(agent_worker *w) {
     for (agent_bash_job *job = w->bash_jobs, *next = NULL; job; job = next) {
         next = job->next;
         bool done = false;
-        char *obs = agent_bash_observation(job, NULL, &done);
+        char *obs = agent_bash_observation(job, true, &done);
         char hdr[64];
         snprintf(hdr, sizeof(hdr), "\nJob %d:\n", job->id);
         agent_buf_puts(&out, hdr);
@@ -8835,18 +10368,26 @@ static char *agent_bash_jobs_compaction_observation(agent_worker *w) {
  * the active KV usable while avoiding unbounded transcript growth.
  */
 
-/* Decide when to compact before an ordinary turn or before appending a large
- * tool result.  The fixed free-token threshold is capped proportionally for
- * smaller contexts so tests with tiny contexts still compact rather than fail. */
-static bool agent_worker_should_compact(agent_worker *w) {
+/* Large writes often come in bursts. Leave room for twice the longest
+ * recent tool round, including reasoning. Cap this precaution at a quarter
+ * of the window and respect smaller explicit generation limits. */
+static int agent_tool_headroom(int ctx, int longest, int limit, int reserve) {
+    int room = ctx / 4 - reserve;
+    if (room <= 0) return reserve;
+    if (room > limit) room = limit;
+    return reserve + (longest > room / 2 ? room : 2 * longest);
+}
+
+static bool agent_worker_should_compact(agent_worker *w, int longest_tool) {
     int ctx = agent_worker_effective_ctx_size(w);
     int used = w->transcript.len;
     if (ctx <= 0 || used <= 0) return false;
-    if (used >= ((int64_t)ctx * AGENT_COMPACT_SOFT_PERCENT) / 100) return true;
+    if (used >= (ctx * AGENT_COMPACT_SOFT_PERCENT) / 100) return true;
     int free_threshold = AGENT_COMPACT_MIN_FREE_TOKENS;
     int proportional = ctx / 8;
     if (free_threshold > proportional) free_threshold = proportional;
-    int reserve = agent_compact_reserve_tokens(w) + 128;
+    int reserve = agent_tool_headroom(ctx, longest_tool, w->cfg->gen.n_predict,
+                                      agent_compact_reserve_tokens(w) + 128);
     if (free_threshold < reserve) free_threshold = reserve;
     return ctx - used <= free_threshold;
 }
@@ -8859,30 +10400,49 @@ static int agent_special_token_id(ds4_engine *engine, const char *rendered) {
     return id;
 }
 
-static int agent_compact_tail_boundary(const ds4_tokens *tokens, int bottom,
-                                       int sys_len, int tail_budget, const ds4_tokens *user) {
-    int target = bottom - tail_budget;
-    if (target < sys_len) target = sys_len;
-
-    /* A slightly longer complete turn is preferable to losing the user's
-     * constraints and keeping only a fragment of our answer. */
-    int earliest = bottom - 2 * tail_budget;
-    if (earliest < sys_len) earliest = sys_len;
-    for (int i = bottom - 1; i >= earliest; i--) {
-        if (agent_header_matches(user, tokens->v + i, bottom - i)) return i;
-    }
-    return target;
+static bool agent_after_mistral_result(const agent_chat_headers *h, const ds4_tokens *t, int i) {
+    int n = h->mistral_result_end.len;
+    return n && i >= n && agent_header_matches(&h->mistral_result_end, t->v + i - n, n);
 }
 
-static int agent_compact_call_boundary(const ds4_tokens *tokens, int bottom, int sys_len,
-                                       int summary_bottom, int budget, int target,
-                                       const ds4_tokens *assistant) {
+/* Keep whole exchanges near the requested length. DeepSeek and older
+ * Qwen wrap tool results in user messages, so starting at the last user
+ * header can leave just the output of a command with no command at all.
+ * Never skip any of the suffix the summarizer didn't see. */
+static int agent_compact_tail_boundary(const ds4_tokens *tokens, int sys_len,
+                                       int summary_bottom, int budget,
+                                       const agent_chat_headers *h) {
+    int bottom = tokens->len;
+    int target = bottom - budget;
+    if (target < sys_len) target = sys_len;
+    if (target > summary_bottom) target = summary_bottom;
     int first = bottom - 2 * budget;
     if (first < sys_len) first = sys_len;
+
     int closest = target, distance = INT_MAX;
+    bool after_user = false;
     for (int i = first; i <= summary_bottom && i < bottom; i++) {
-        if (abs(i - target) < distance &&
-            agent_header_matches(assistant, tokens->v + i, bottom - i)) {
+        const int *at = tokens->v + i;
+        int left = bottom - i;
+        agent_role role = agent_role_at(h, at, left);
+        if (role == AGENT_ROLE_USER) {
+            int n = h->header[AGENT_ROLE_USER].len;
+            after_user = !agent_header_matches(&h->wrapped_tool, at + n, left - n);
+            if (!after_user) continue;
+        } else if (h->mistral_result_end.len) {
+            /* Mistral has no assistant header. [/INST] belongs to the
+             * prompt and the next call begins after [/TOOL_RESULTS]. */
+            if (!agent_after_mistral_result(h, tokens, i)) continue;
+        } else if (role == AGENT_ROLE_ASSISTANT) {
+            /* Keep the human request with its first answer when it fits. */
+            if (after_user) {
+                after_user = false;
+                continue;
+            }
+        } else {
+            continue;
+        }
+        if (abs(i - target) < distance) {
             closest = i;
             distance = abs(i - target);
         }
@@ -8890,40 +10450,17 @@ static int agent_compact_call_boundary(const ds4_tokens *tokens, int bottom, int
     return closest;
 }
 
-/* Prefer a complete recent user turn, with a bounded fragment as fallback. */
-static int agent_compact_tail_start(agent_worker *w, int bottom, int sys_len,
-                                    int summary_bottom, const agent_chat_headers *h) {
-    int tail_budget = agent_worker_effective_ctx_size(w) / AGENT_COMPACT_TAIL_DIVISOR;
-    if (tail_budget > AGENT_COMPACT_TAIL_CAP_TOKENS)
-        tail_budget = AGENT_COMPACT_TAIL_CAP_TOKENS;
-    if (tail_budget < 1) tail_budget = 1;
-    int start = agent_compact_tail_boundary(&w->transcript, bottom, sys_len, tail_budget,
-                                            &h->header[AGENT_ROLE_USER]);
-    if (start > summary_bottom) start = summary_bottom;
-    if (!ds4_engine_is_qwen4(w->engine) || start == bottom ||
-        agent_header_matches(&h->header[AGENT_ROLE_USER], w->transcript.v + start, bottom - start))
-        return start;
-
-    /* After many tool calls the human turn can be outside the window. Keep
-     * the nearest complete call and its result instead of splitting either. */
-    return agent_compact_call_boundary(&w->transcript, bottom, sys_len, summary_bottom,
-                                       tail_budget, start, &h->header[AGENT_ROLE_ASSISTANT]);
+static int agent_compact_tail_budget(int ctx) {
+    int budget = ctx / AGENT_COMPACT_TAIL_DIVISOR;
+    if (budget > AGENT_COMPACT_TAIL_CAP_TOKENS) budget = AGENT_COMPACT_TAIL_CAP_TOKENS;
+    return budget > 0 ? budget : 1;
 }
 
 static void agent_tokens_append_range(ds4_tokens *dst, const ds4_tokens *src,
                                       int start, int end) {
     if (start < 0) start = 0;
     if (end > src->len) end = src->len;
-    if (end <= start) return;
-    int count = end - start;
-    if (count > INT_MAX - dst->len) { fprintf(stderr, "ds4-agent: transcript too long\n"); exit(1); }
-    if (dst->len + count > dst->cap) {
-        int cap = dst->cap < INT_MAX / 2 ? dst->cap * 2 : INT_MAX;
-        dst->cap = cap < dst->len + count ? dst->len + count : cap;
-        dst->v = xrealloc(dst->v, (size_t)dst->cap * sizeof(*dst->v));
-    }
-    memcpy(dst->v + dst->len, src->v + start, (size_t)count * sizeof(*dst->v));
-    dst->len += count;
+    for (int i = start; i < end; i++) ds4_tokens_push(dst, src->v[i]);
 }
 
 /* Build the private prompt used to ask the model for durable state.  The prompt
@@ -8933,13 +10470,13 @@ static char *agent_compact_make_prompt(const char *reason) {
     agent_buf b = {0};
     agent_buf_puts(&b,
         "Internal ds4-agent context compaction request. This is not a user request.\n"
-        "Write a durable task-state summary of the conversation so far. Preserve only facts that matter for continuing the work:\n"
-        "- user goals, constraints, and preferences\n"
-        "- files inspected or edited\n"
-        "- commands run and important results\n"
-        "- decisions, rejected approaches, known bugs, and pending next steps\n"
-        "- reloadable bulky data with exact paths/ranges/commands when available\n\n"
-        "Do not invent facts. Do not include generic narration. Do not include raw file contents unless they were essential to a conclusion.\n"
+        "Write a short handoff for continuing this conversation. Start with three short lines in this order:\n"
+        "- Current objective and any binding user constraints.\n"
+        "- Latest evidence: what the last relevant test or change established, and what remains uncertain.\n"
+        "- Next step: the pending action or experiment, any blocker, or 'complete' if the task is done.\n\n"
+        "Then preserve only the earlier facts needed to continue: user requirements, decisions, failed approaches, "
+        "files changed, and paths or commands to recover important results. Prefer the latest corrections. "
+        "Omit the chronological activity log and bulky output. Do not invent facts or plans.\n"
         "Do not solve unfinished tasks, calculate new results, or finish incomplete code in the summary. "
         "Record the user's requirements and what actually happened, leaving unfinished work pending.\n"
         "After the summary, stop. Do not continue the user task, do not call tools, and do not output thinking tags or DSML markup.\n"
@@ -8960,17 +10497,36 @@ static int agent_compact_summary_budget(int ctx) {
     return budget;
 }
 
-static int agent_compact_reserve_tokens(agent_worker *w) {
-    if (!w->compact_prompt_tokens) {
-        char *text = agent_compact_make_prompt("context pressure before continuing the current task");
-        ds4_tokens tokens = {0};
-        ds4_chat_append_message(w->engine, &tokens, "user", text);
-        ds4_chat_append_assistant_prefix(w->engine, &tokens, DS4_THINK_NONE);
-        w->compact_prompt_tokens = tokens.len + 64;
-        free(text);
-        ds4_tokens_free(&tokens);
+/* Mistral can open a thinking block even with DS4_THINK_NONE. Feed it to
+ * the temporary session, but only copy and charge ordinary summary tokens.
+ * Match control IDs so quoted tag spellings in source code remain text. */
+typedef struct {
+    int think_start, think_end;
+    int visible, hidden;
+    bool thinking;
+} agent_compact_output;
+
+static bool agent_compact_keep_token(agent_compact_output *out, int token) {
+    if (token == out->think_start) out->thinking = true;
+    if (out->thinking || token == out->think_end) {
+        if (token == out->think_end) out->thinking = false;
+        out->hidden++;
+        return false;
     }
-    return w->compact_prompt_tokens + agent_compact_summary_budget(agent_worker_effective_ctx_size(w));
+    out->visible++;
+    return true;
+}
+
+static int agent_compact_reserve_tokens(agent_worker *w) {
+    char *text = agent_compact_make_prompt("context pressure before continuing the current task");
+    ds4_tokens tokens = {0};
+    ds4_chat_append_message(w->engine, &tokens, "user", text);
+    ds4_chat_append_assistant_prefix(w->engine, &tokens, DS4_THINK_NONE);
+    int reserve = tokens.len + 64 +
+                  agent_compact_summary_budget(agent_worker_effective_ctx_size(w));
+    free(text);
+    ds4_tokens_free(&tokens);
+    return reserve;
 }
 
 /* A summary prefix or retained tail must never split an image block. */
@@ -8987,36 +10543,10 @@ static int agent_compact_image_boundary(const ds4_vision_span *images, size_t co
     return pos;
 }
 
-/* Images enter in transcript order and the retained tail ends at
- * the old bottom. Lend that suffix to sync, with reversible offsets.
- * Do not free a single embedding until the rebuilt KV is committed. */
-static bool agent_install_compaction(agent_worker *w, ds4_tokens next, int tail, int dest,
-                                     char *err, size_t err_len) {
-    ds4_tokens old = w->transcript;
-    ds4_vision_span *all = w->images;
-    size_t skip = 0;
-    while (skip < w->image_count && all[skip].token_start < (uint32_t)tail) skip++;
-    w->transcript = next;
-    if (skip) w->images += skip;
-    w->image_count -= skip;
-    const uint32_t delta = (uint32_t)dest - (uint32_t)tail;
-    for (size_t i = 0; i < w->image_count; i++) w->images[i].token_start += delta;
-    int rc = agent_worker_sync_tokens(w, &w->transcript, true, AGENT_SYNC_CURRENT, err, err_len);
-    w->images = all;
-    if (rc) {
-        w->image_count += skip;
-        for (size_t i = skip; i < w->image_count; i++) all[i].token_start -= delta;
-        ds4_session_invalidate(w->session);
-        ds4_tokens_free(&w->transcript);
-        w->transcript = old;
-        return false;
-    }
-    for (size_t i = 0; i < skip; i++) ds4_vision_embedding_free(&all[i].embedding);
-    if (skip && w->image_count) memmove(all, all + skip, w->image_count * sizeof *all);
-    ds4_tokens_free(&old);
-    return true;
-}
-
+/* Perform the full compaction exchange and rebuild the live DS4 session from
+ * the compacted transcript.  Any failure invalidates live KV because the model
+ * may have just seen private compaction instructions that are not part of the
+ * real conversation. */
 /* Restore a valid message frame when a bounded tail or the unsummarized
  * suffix starts within a single very long, already finished message. */
 static int agent_compact_chatml_fragment(agent_worker *w, const agent_chat_headers *headers,
@@ -9072,8 +10602,8 @@ static int agent_compact_chatml_fragment(agent_worker *w, const agent_chat_heade
 }
 
 static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
-                                  int *open_assistant,
-                                  char *err, size_t err_len) {
+                                            int *open_assistant, bool keep_call,
+                                            char *err, size_t err_len) {
     const int bottom = w->transcript.len;
     if (bottom <= 0) return true;
 
@@ -9084,8 +10614,27 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
         return true;
     }
 
-    agent_publishf(w,
-        "\n\x1b[1;95mCOMPACTING\x1b[0m %s: summarizing durable task state\n\x1b[38;5;245m",
+    /* A live parser still owns the unfinished tool call. Summarize only
+     * completed messages and append the entire open turn byte for byte.
+     * Skip this rescue if the prefix is too short to free useful space. */
+    const int ctx = agent_worker_effective_ctx_size(w);
+    const int summary_budget = agent_compact_summary_budget(ctx);
+    const int tail_budget = agent_compact_tail_budget(ctx);
+    ds4_tokens history = w->transcript;
+    if (keep_call) {
+        history.len = *open_assistant;
+        if (history.len <= sys.len + summary_budget + 2 * tail_budget + 256) {
+            ds4_tokens_free(&sys);
+            return true;
+        }
+    }
+
+    /* Leave the cursor and syntax highlighting alone inside a tool call.
+     * Its progress is still visible in the status bar. */
+    const bool interactive = !w->cfg->non_interactive && !keep_call;
+    if (w->cfg->non_interactive) fprintf(stderr, "ds4-agent: compacting context\n");
+    if (interactive) agent_publishf(w,
+        "\n\x1b[1;95mCOMPACTING\x1b[0m %s: summarizing durable task state\n",
         reason && reason[0] ? reason : "context");
 
     char *prompt_text = agent_compact_make_prompt(reason);
@@ -9093,18 +10642,20 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     ds4_chat_append_message(w->engine, &summary_suffix, "user", prompt_text);
     free(prompt_text);
     ds4_chat_append_assistant_prefix(w->engine, &summary_suffix, DS4_THINK_NONE);
-    const int ctx = agent_worker_effective_ctx_size(w);
-    int summary_budget = agent_compact_summary_budget(ctx);
-    int summary_bottom = bottom;
-    if (summary_bottom > ctx - summary_suffix.len - summary_budget - 1)
-        summary_bottom = ctx - summary_suffix.len - summary_budget - 1;
-    summary_bottom = agent_compact_image_boundary(w->images, w->image_count,
+    const bool mistral = ds4_engine_is_mistral5(w->engine);
+    /* Mistral starts with [THINK] even for a direct reply. Leave room for
+     * an empty pair rather than forcing an unrelated first token. */
+    int prefix_limit = ctx - summary_suffix.len - summary_budget - 1;
+    if (mistral) prefix_limit -= 2;
+    int summary_bottom = history.len;
+    if (summary_bottom > prefix_limit) summary_bottom = prefix_limit;
+    summary_bottom = agent_compact_image_boundary(w->images.spans, w->images.count,
                         ds4_engine_is_glm_dsa(w->engine), summary_bottom);
     if (summary_bottom <= sys.len) {
         snprintf(err, err_len, "context too small to summarize this conversation; use a larger --ctx");
         ds4_tokens_free(&summary_suffix);
         ds4_tokens_free(&sys);
-        agent_publish(w, "\x1b[0m\n", 5);
+        if (interactive) agent_publish(w, "\x1b[0m\n", 5);
         return false;
     }
     /* A full restored session may have no summary room. Summarize a bounded
@@ -9114,15 +10665,16 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     agent_tokens_append_range(&prompt, &summary_suffix, 0, summary_suffix.len);
     ds4_tokens_free(&summary_suffix);
     size_t summary_images = 0;
-    while (summary_images < w->image_count &&
-           (uint64_t)w->images[summary_images].token_start +
-             w->images[summary_images].embedding.token_count <= (uint64_t)summary_bottom)
+    while (summary_images < w->images.count &&
+           (uint64_t)w->images.spans[summary_images].token_start +
+             w->images.spans[summary_images].embedding.token_count <= (uint64_t)summary_bottom)
         summary_images++;
     agent_trace(w, "compaction summary prefix=%d total=%d retained_unsummarized=%d",
                 summary_bottom, bottom, bottom - summary_bottom);
 
     pthread_mutex_lock(&w->mu);
     w->status.state = AGENT_WORKER_COMPACTING;
+    w->status.compact_thinking = false;
     w->progress_direct = false;
     w->progress_started_at = now_sec();
     w->status.prefill_done = 0;
@@ -9134,8 +10686,23 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     agent_wake_locked(w);
     pthread_mutex_unlock(&w->mu);
 
-    /* summary_bottom <= ctx - suffix - budget - 1, even after image alignment. */
-    const int summary_max = summary_budget;
+    int summary_room = agent_worker_effective_ctx_size(w) - prompt.len - 1;
+    if (summary_room < 256) {
+        snprintf(err, err_len, "not enough context left to request compaction summary");
+        ds4_tokens_free(&prompt);
+        ds4_tokens_free(&sys);
+        if (interactive) agent_publish(w, "\x1b[0m\n", 5);
+        return false;
+    }
+    /* A restored session may have just enough room for the summary itself.
+     * Let reasoning use only spare context, including its closing marker. */
+    int think_budget = summary_room - summary_budget;
+    if (think_budget > AGENT_COMPACT_THINK_MAX_TOKENS)
+        think_budget = AGENT_COMPACT_THINK_MAX_TOKENS;
+    agent_compact_output out = {
+        .think_start = agent_special_token_id(w->engine, mistral ? "[THINK]" : "<think>"),
+        .think_end = agent_special_token_id(w->engine, mistral ? "[/THINK]" : "</think>"),
+    };
 
     ds4_session_set_progress(w->session, worker_progress_cb, w);
     ds4_session_set_display_progress(w->session, worker_progress_cb, w);
@@ -9143,7 +10710,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     int sync_rc;
     if (summary_images) {
         sync_rc = ds4_session_sync_multimodal(w->session, &prompt,
-                                              w->images, summary_images,
+                                              w->images.spans, summary_images,
                                               err, err_len);
     } else {
         sync_rc = ds4_session_sync(w->session, &prompt, err, err_len);
@@ -9158,7 +10725,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
             w, "Compaction interrupted; keeping the previous conversation state.");
         ds4_tokens_free(&prompt);
         ds4_tokens_free(&sys);
-        agent_publish(w, "\x1b[0m\n", 5);
+        if (interactive) agent_publish(w, "\x1b[0m\n", 5);
         worker_clear_interrupt(w);
         return false;
     }
@@ -9166,7 +10733,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
         ds4_session_invalidate(w->session);
         ds4_tokens_free(&prompt);
         ds4_tokens_free(&sys);
-        agent_publish(w, "\x1b[0m\n", 5);
+        if (interactive) agent_publish(w, "\x1b[0m\n", 5);
         return false;
     }
 
@@ -9176,27 +10743,35 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
      * cannot accidentally continue from the private compaction exchange. */
     agent_buf summary = {0};
     char eval_err[160] = {0};
-    int dsml_id = agent_special_token_id(w->engine, "｜DSML｜");
+    agent_tool_syntax syntax = agent_tool_syntax_for_engine(w->engine);
+    bool dsml = syntax == AGENT_TOOL_SYNTAX_DSML || syntax == AGENT_TOOL_SYNTAX_DSML41;
+    int tool_id = agent_special_token_id(w->engine, dsml ? "｜DSML｜" : agent_tool_start(syntax));
     double t0 = now_sec();
-    for (int i = 0; i < summary_max; i++) {
+    while (out.visible < summary_budget && out.visible + out.hidden < summary_room) {
         if (worker_should_interrupt(w)) {
             snprintf(err, err_len, "interrupted");
             ds4_session_invalidate(w->session);
             ds4_tokens_free(&prompt);
             ds4_tokens_free(&sys);
             free(summary.ptr);
-            agent_publish(w, "\x1b[0m\n", 5);
+            if (interactive) agent_publish(w, "\x1b[0m\n", 5);
             agent_publish_system_status(
                 w, "Compaction interrupted; keeping the previous conversation state.");
             worker_clear_interrupt(w);
             return false;
         }
-        int token = ds4_session_argmax(w->session);
-        if (ds4_token_is_stop_for_think_mode(w->engine,
-                                             token,
-                                             DS4_THINK_NONE) ||
-            token == dsml_id) {
-            if (token == dsml_id && summary.len && summary.ptr[summary.len - 1] == '<') {
+        /* Reserve the last reasoning slot for a close. Don't allow another
+         * block unless both its opening and closing markers will fit. */
+        int left = think_budget - out.hidden;
+        int token;
+        if (out.thinking && left == 1) token = out.think_end;
+        else if (left < 2 || out.think_end < 0)
+            token = ds4_session_argmax_excluding(w->session, out.think_start);
+        else token = ds4_session_argmax(w->session);
+        if (ds4_token_is_stop(w->engine, token) || token == tool_id ||
+            (token == out.think_end && !out.thinking)) {
+            if (dsml && token == tool_id && !out.thinking &&
+                summary.len && summary.ptr[summary.len - 1] == '<') {
                 summary.ptr[--summary.len] = '\0';
             }
             agent_trace(w, "compaction summary stopped before control token id=%d", token);
@@ -9208,28 +10783,33 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
             ds4_tokens_free(&prompt);
             ds4_tokens_free(&sys);
             free(summary.ptr);
-            agent_publish(w, "\x1b[0m\n", 5);
+            if (interactive) agent_publish(w, "\x1b[0m\n", 5);
             return false;
         }
 
-        size_t text_len = 0;
-        char *text = ds4_token_text(w->engine, token, &text_len);
-        agent_buf_append(&summary, text, text_len);
-        agent_publish(w, text, text_len);
-        free(text);
+        if (agent_compact_keep_token(&out, token)) {
+            size_t text_len = 0;
+            char *text = ds4_token_text(w->engine, token, &text_len);
+            agent_buf_append(&summary, text, text_len);
+            if (interactive) agent_publish(w, text, text_len);
+            free(text);
+        }
 
         double dt = now_sec() - t0;
         pthread_mutex_lock(&w->mu);
-        w->status.generated = i + 1;
-        w->status.gen_tps = dt > 0.0 ? (double)(i + 1) / dt : 0.0;
+        w->status.compact_thinking = out.thinking;
+        w->status.generated = out.thinking ? out.hidden : out.visible;
+        w->status.gen_tps = dt > 0.0 ? (out.visible + out.hidden) / dt : 0.0;
         w->status.greedy_sampling = false;
         agent_wake_locked(w);
         pthread_mutex_unlock(&w->mu);
     }
-    agent_publish(w, "\x1b[0m\n", 5);
+    agent_trace(w, "compaction tokens summary=%d thinking=%d budget=%d",
+                out.visible, out.hidden, summary_budget);
+    if (interactive) agent_publish(w, "\x1b[0m\n", 5);
     ds4_tokens_free(&prompt);
 
-    if (!summary.ptr || !summary.ptr[0]) {
+    if (!agent_span_has_nonspace(summary.ptr, summary.len)) {
         snprintf(err, err_len, "compaction summary was empty");
         ds4_session_invalidate(w->session);
         ds4_tokens_free(&sys);
@@ -9239,8 +10819,9 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
 
     agent_trace_text(w, "compaction-summary", summary.ptr, summary.len);
     agent_chat_headers headers = agent_get_chat_headers(w->engine);
-    int tail_start = agent_compact_tail_start(w, bottom, sys.len, summary_bottom, &headers);
-    tail_start = agent_compact_image_boundary(w->images, w->image_count,
+    int tail_start = agent_compact_tail_boundary(&history, sys.len, summary_bottom,
+                                                 tail_budget, &headers);
+    tail_start = agent_compact_image_boundary(w->images.spans, w->images.count,
                     ds4_engine_is_glm_dsa(w->engine), tail_start);
     ds4_tokens compacted = {0};
     ds4_tokens_copy(&compacted, &sys);
@@ -9261,12 +10842,10 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
      * partial word or code line. A synthetic user request to "continue" can
      * make the model skip the unfinished fragment or start a different task. */
     if (open_assistant && tail_start > *open_assistant) {
-        int think_start = agent_special_token_id(w->engine, "<think>");
-        int think_end = agent_special_token_id(w->engine, "</think>");
         bool in_think = false;
         for (int i = *open_assistant; i < tail_start; i++) {
-            if (w->transcript.v[i] == think_start) in_think = true;
-            if (w->transcript.v[i] == think_end) in_think = false;
+            if (w->transcript.v[i] == out.think_start) in_think = true;
+            if (w->transcript.v[i] == out.think_end) in_think = false;
         }
         resumed_start = compacted.len;
         ds4_chat_append_assistant_prefix(w->engine, &compacted,
@@ -9274,6 +10853,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     } else if (tail_start < bottom && ds4_engine_is_qwen4(w->engine)) {
         tail_start = agent_compact_chatml_fragment(w, &headers, &compacted, tail_start, bottom);
     } else if (tail_start < bottom &&
+               !agent_after_mistral_result(&headers, &w->transcript, tail_start) &&
                w->transcript.v[tail_start] != ds4_token_user(w->engine) &&
                w->transcript.v[tail_start] != ds4_token_assistant(w->engine)) {
         ds4_chat_append_message(w->engine, &compacted, "user",
@@ -9293,24 +10873,54 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
         return false;
     }
 
-    agent_publishf(w,
+    agent_images kept = {0};
+    size_t first_kept = 0;
+    for (size_t i = 0; i < w->images.count; i++) {
+        ds4_vision_span span = w->images.spans[i];
+        if (span.token_start >= (uint32_t)tail_start &&
+            (uint64_t)span.token_start + span.embedding.token_count <= (uint64_t)bottom) {
+            span.token_start = (uint32_t)(tail_dst_start + (int)span.token_start - tail_start);
+            if (!kept.count) first_kept = i;
+            agent_images_append(&kept, span, w->images.files[i]);
+        }
+    }
+
+    if (interactive) agent_publishf(w,
         "\x1b[1;95mCOMPACTING\x1b[0m rebuilding context: old=%d summary+tail=%d tail=%d\n",
         bottom, compacted.len, bottom - tail_start);
 
-    ds4_tokens_free(&sys);
-    if (!agent_install_compaction(w, compacted, tail_start, tail_dst_start, err, err_len)) return false;
+    if (agent_worker_sync_tokens(w, &compacted, &kept, true, err, err_len) != 0) {
+        ds4_session_invalidate(w->session);
+        ds4_tokens_free(&compacted);
+        free(kept.spans);
+        free(kept.files);
+        ds4_tokens_free(&sys);
+        return false;
+    }
+    /* The retained tail contains a contiguous range of the ordered images.
+     * Transfer ownership only after the new prefill succeeded. */
+    for (size_t i = first_kept; i < first_kept + kept.count; i++) {
+        w->images.spans[i].embedding.data = NULL;
+        w->images.files[i].data = NULL;
+    }
+    agent_images_free(&w->images);
+    w->images = kept;
+    ds4_tokens_free(&w->transcript);
+    w->transcript = compacted;
     pthread_mutex_lock(&w->mu);
     agent_hints_compacted(&w->hints);
     pthread_mutex_unlock(&w->mu);
     agent_worker_note_system_prompt_seen(w);
+    ds4_tokens_free(&sys);
     /* Do not insert an observation inside a response we are still emitting. */
     char *bash_update = open_assistant ? NULL : agent_bash_jobs_compaction_observation(w);
     if (bash_update) {
         ds4_chat_append_message(w->engine, &w->transcript, "tool", bash_update);
         w->session_dirty = true;
         agent_trace_text(w, "tool-after-compaction", bash_update, strlen(bash_update));
-        agent_publish(w, "\x1b[90mCOMPACTING added bash job update after rebuild\x1b[0m\n",
-                      strlen("\x1b[90mCOMPACTING added bash job update after rebuild\x1b[0m\n"));
+        if (interactive)
+            agent_publish(w, "\x1b[90mCOMPACTING added bash job update after rebuild\x1b[0m\n",
+                          strlen("\x1b[90mCOMPACTING added bash job update after rebuild\x1b[0m\n"));
         free(bash_update);
     }
     agent_trace(w, "compacted reason=\"%s\" old=%d new=%d tail_start=%d tail=%d",
@@ -9322,13 +10932,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
 
 static bool agent_worker_compact(agent_worker *w, const char *reason,
                                   char *err, size_t err_len) {
-    return agent_worker_compact_transcript(w, reason, NULL, err, err_len);
-}
-
-static bool agent_worker_compact_if_needed(agent_worker *w, const char *reason,
-                                           char *err, size_t err_len) {
-    if (!agent_worker_should_compact(w)) return true;
-    return agent_worker_compact(w, reason, err, err_len);
+    return agent_worker_compact_transcript(w, reason, NULL, false, err, err_len);
 }
 
 static bool agent_worker_append_user(agent_worker *w, const char *text,
@@ -9366,21 +10970,19 @@ static bool agent_worker_append_user(agent_worker *w, const char *text,
 
 static int agent_worker_rewind(agent_worker *w, int pos,
                                char *err, size_t err_len) {
-    if (pos < 0 || pos > w->transcript.len) {
-        snprintf(err, err_len, "invalid speculative rewind");
-        return 1;
-    }
     ds4_session_rewind(w->session, pos);
-    ds4_tokens prefix = w->transcript;
-    prefix.len = pos;
-    if (ds4_session_checkpoint_valid(w->session) &&
-        ds4_session_common_prefix(w->session, &prefix) == pos && ds4_session_pos(w->session) == pos)
-        return 0;
-    return agent_worker_sync_tokens(w, &prefix, false, AGENT_SYNC_CURRENT, err, err_len);
+    ds4_tokens prefix = {0};
+    ds4_tokens_copy(&prefix, ds4_session_tokens(w->session));
+    int rc = 0;
+    if (ds4_session_common_prefix(w->session, &prefix) != prefix.len) {
+        rc = agent_worker_sync_tokens(w, &prefix, &w->images, false, err, err_len);
+    }
+    ds4_tokens_free(&prefix);
+    return rc;
 }
 
 static int worker_finish_generated_token(agent_worker *w,
-                                         int token, char *text, size_t text_len,
+                                         int token,
                                          int *generated,
                                          double t0,
                                          agent_stream_renderer *stream,
@@ -9390,7 +10992,8 @@ static int worker_finish_generated_token(agent_worker *w,
     ds4_session_note_output(w->session, token);
     ds4_tokens_push(&w->transcript, token);
 
-    if (!text) text = ds4_token_text(w->engine, token, &text_len);
+    size_t text_len = 0;
+    char *text = ds4_token_text(w->engine, token, &text_len);
     agent_trace_token(w, token, text, text_len, *generated + 1);
     agent_stream_text(stream, text, text_len, false);
     free(text);
@@ -9405,10 +11008,22 @@ static int worker_finish_generated_token(agent_worker *w,
     double dt = now_sec() - t0;
     pthread_mutex_lock(&w->mu);
     w->status.generated = *generated;
-    w->status.ctx_used = w->transcript.len;
     w->status.gen_tps = dt > 0.0 ? (double)*generated / dt : 0.0;
     agent_wake_locked(w);
     pthread_mutex_unlock(&w->mu);
+    return 0;
+}
+
+/* Forced tokens take the same path as sampled tokens, including the KV
+ * cache, sampling history, transcript and terminal. Check the budget first. */
+static int worker_accept_generated_tokens(agent_worker *w, const ds4_tokens *tokens,
+                                          int *generated, double t0,
+                                          agent_stream_renderer *stream,
+                                          char *err, size_t err_len) {
+    for (int i = 0; i < tokens->len; i++) {
+        if (worker_finish_generated_token(w, tokens->v[i], generated, t0, stream,
+                                          true, err, err_len) != 0) return 1;
+    }
     return 0;
 }
 
@@ -9427,15 +11042,9 @@ static int worker_force_generated_text(agent_worker *w,
         ds4_tokens_free(&tokens);
         return 1;
     }
-    for (int i = 0; i < tokens.len && *generated < max_tokens; i++) {
-        if (worker_finish_generated_token(w, tokens.v[i], NULL, 0, generated, t0,
-                                          stream, true, err, err_len) != 0) {
-            ds4_tokens_free(&tokens);
-            return 1;
-        }
-    }
+    int rc = worker_accept_generated_tokens(w, &tokens, generated, t0, stream, err, err_len);
     ds4_tokens_free(&tokens);
-    return 0;
+    return rc;
 }
 
 /* ============================================================================
@@ -9479,30 +11088,8 @@ static bool agent_stream_compaction_needs_lookahead(const agent_stream_renderer 
            (sr->pending_len || sr->dsml_start_len);
 }
 
-enum { AGENT_BLOCK = 17 };
-
-static int agent_eval_block(agent_worker *w, int token, int remaining,
-                            bool greedy, bool draft, uint64_t *rng, int *toks,
-                            char *err, size_t err_len) {
-    if (!draft) {
-        toks[0] = token;
-        return ds4_session_eval(w->session, token, err, err_len) ? -1 : 1;
-    }
-    const ds4_sampling_options *s = &w->cfg->gen.sampling;
-    int n = ds4_session_eval_speculative(w->session, token, remaining, ds4_token_eos(w->engine),
-                    greedy ? 0 : s->temperature, s->top_k, greedy ? 1 : s->top_p,
-                    greedy ? 0 : s->min_p, rng, toks, AGENT_BLOCK, err, err_len);
-    if (!n) snprintf(err, err_len, "decode returned no tokens");
-    return n;
-}
-
-static bool agent_use_draft(agent_worker *w) {
-    return ds4_engine_mtp_draft_tokens(w->engine) > 1 && !getenv("DS4_MTP_SPEC_DISABLE");
-}
-
 static int worker_sample_with_mode(agent_worker *w, const agent_config *cfg,
                                    bool greedy, uint64_t *rng) {
-    if (w->foreground && !cfg->check_path) agent_drain_output(w, STDOUT_FILENO);
     return ds4_session_sample(w->session,
                               greedy ? 0.0f : cfg->gen.sampling.temperature,
                               cfg->gen.sampling.top_k,
@@ -9520,17 +11107,78 @@ static void worker_set_greedy_sampling(agent_worker *w, bool greedy) {
     pthread_mutex_unlock(&w->mu);
 }
 
+/* Check only the current thinking block. Three exact copies of a long
+ * passage, or at least 384 tokens of a short cycle, make a strong signal.
+ * Comparing the suffix with itself one period back also handles a cycle
+ * whose first or last copy is incomplete. */
+static int agent_thinking_period(const int *v, int n) {
+    if (n < 384) return 0;
+    for (int p = 1; p <= 2048 && p <= n/3; p++) {
+        if (v[n-1] != v[n-1-p]) continue;
+        int span = p*3 > 384 ? p*3 : 384;
+        if (!memcmp(v+n-span, v+n-span+p, (span-p)*sizeof(*v))) return p;
+    }
+    return 0;
+}
+
+/* A check that lands inside a marker or UTF-8 character must wait for the
+ * next safe boundary. Skipping a fixed number of tokens could land us on
+ * the same partial character on every iteration of the loop. */
+static bool agent_stream_can_escape_loop(const agent_stream_renderer *s) {
+    return s->in_think && !s->dsml_active && !s->pending_len &&
+           !s->dsml_start_len && !s->renderer->utf8_pending_len;
+}
+
+/* Return 1 after closing a loop, 0 to keep sampling, -1 on failure. */
+static int worker_break_thinking_loop(agent_worker *w, agent_stream_renderer *stream,
+                                      int start, int max_tokens, int *generated,
+                                      double t0, char *err, size_t err_len) {
+    if (start < 0 || start >= w->transcript.len) return 0;
+    pthread_mutex_lock(&w->mu);
+    bool enabled = w->cfg->loop_escaping;
+    pthread_mutex_unlock(&w->mu);
+    if (!enabled) return 0;
+
+    int period = agent_thinking_period(w->transcript.v + start, w->transcript.len - start);
+    if (!period) return 0;
+
+    /* Encode the sentence as text and the closing marker as one native
+     * control token. Leave room for the model to continue after both. */
+    bool mistral = stream->syntax == AGENT_TOOL_SYNTAX_MISTRAL5;
+    int close = agent_special_token_id(w->engine, mistral ? "[/THINK]" : "</think>");
+    if (!ds4_token_is_thinking_control(w->engine, close)) return 0;
+    ds4_tokens forced = {0};
+    ds4_tokenize_text(w->engine,
+        "\n\nWait, I'm stuck in a loop and I need to stop repeating myself immediately.", &forced);
+    ds4_tokens_push(&forced, close);
+    if (forced.len >= max_tokens - *generated) {
+        ds4_tokens_free(&forced);
+        return 0;
+    }
+    agent_trace(w, "thinking loop period=%d position=%d injecting=%d",
+                period, w->transcript.len, forced.len);
+    int rc = worker_accept_generated_tokens(w, &forced, generated, t0, stream, err, err_len);
+    ds4_tokens_free(&forced);
+    return rc ? -1 : 1;
+}
+
 /* Run one user turn until the assistant stops or returns a tool call.  Tool
  * results are appended to the transcript and the loop continues, which gives
  * the model native DSML tool iteration without a client/server protocol. */
 static int worker_run_turn(agent_worker *w, const char *user_text) {
     agent_config *cfg = w->cfg;
     ds4_think_mode think_mode = effective_think_mode(cfg);
-    const bool sample_tool_syntax = ds4_engine_is_qwen4_35b(w->engine);
-    const bool draft = agent_use_draft(w);
+    const bool sample_tool_syntax = ds4_engine_is_qwen4_35b(w->engine) ||
+                                    ds4_engine_is_mistral5(w->engine);
+    pthread_mutex_lock(&w->mu);
+    w->interrupt = false;
+    w->status.error[0] = '\0';
+    agent_wake_locked(w);
+    pthread_mutex_unlock(&w->mu);
+
     char compact_err[160] = {0};
-    if (!agent_worker_compact_if_needed(w, "soft limit before user turn",
-                                        compact_err, sizeof(compact_err)))
+    if (agent_worker_should_compact(w, 0) &&
+        !agent_worker_compact(w, "soft limit before user turn", compact_err, sizeof(compact_err)))
     {
         if (agent_err_is_interrupted(compact_err)) {
             worker_clear_interrupt(w);
@@ -9579,33 +11227,77 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
      * real stopping conditions.  The transcript is the single source of truth:
      * after a DSML stanza completes we terminate that assistant message, append
      * the tool result as a tool message, then ask the model to continue. */
-    int carried_generation = 0;
+    int carried_generation = 0, longest_tool = 0;
     bool resume_assistant = false, resume_in_think = false;
     int resume_start = 0;
     for (int tool_round = 0; ; tool_round++) {
-        if (!resume_assistant &&
-            !agent_worker_compact_if_needed(w, "soft limit before assistant continuation",
-                                            compact_err, sizeof(compact_err)))
-        {
-            if (agent_err_is_interrupted(compact_err)) {
-                worker_clear_interrupt(w);
-                agent_set_status(w, AGENT_WORKER_IDLE);
-                return 0;
+        if (!resume_assistant && agent_worker_should_compact(w, longest_tool)) {
+            if (!agent_worker_compact(w, "soft limit before assistant continuation",
+                                      compact_err, sizeof(compact_err))) {
+                if (agent_err_is_interrupted(compact_err)) {
+                    worker_clear_interrupt(w);
+                    agent_set_status(w, AGENT_WORKER_IDLE);
+                    return 0;
+                }
+                agent_set_error(w, compact_err[0] ? compact_err : "context compaction failed");
+                return 1;
             }
-            agent_set_error(w, compact_err[0] ? compact_err : "context compaction failed");
-            return 1;
+            longest_tool = 0;
         }
         if (!resume_assistant) {
             ds4_session_begin_sampling(w->session, cfg->gen.sampling.presence_penalty);
             agent_worker_maybe_append_system_prompt_reminder(w);
             agent_worker_append_hints_context(w);
         }
-        const int assistant_start = resume_assistant ? resume_start : w->transcript.len;
+        int assistant_start = resume_assistant ? resume_start : w->transcript.len;
         if (!resume_assistant)
             ds4_chat_append_assistant_prefix(w->engine, &w->transcript, think_mode);
 
-        char err[160] = {0};
-        int sync_rc = agent_worker_sync_tokens(w, &w->transcript, true, tool_round, err, sizeof(err));
+        const ds4_tokens *prompt_for_sync = &w->transcript;
+        int old_pos = ds4_session_pos(w->session);
+        int common = ds4_session_common_prefix(w->session, &w->transcript);
+        int cached = common == old_pos && w->transcript.len >= old_pos ? common : 0;
+
+        int suffix = prompt_for_sync->len - cached;
+        agent_trace(w, "prefill tool_round=%d transcript=%d prompt=%d cached=%d suffix=%d think=%s",
+                    tool_round, w->transcript.len, prompt_for_sync->len,
+                    cached, suffix, ds4_think_mode_name(think_mode));
+        agent_trace_tokens(w, "prefill_suffix", prompt_for_sync, cached);
+
+        pthread_mutex_lock(&w->mu);
+        unsigned prefill_label = w->status.state == AGENT_WORKER_PREFILL ?
+            w->status.prefill_label : agent_next_prefill_label();
+        w->status.state = AGENT_WORKER_PREFILL;
+        w->progress_base = cached;
+        w->progress_direct = false;
+        w->progress_started_at = now_sec();
+        w->status.prefill_done = 0;
+        w->status.prefill_total = suffix;
+        w->status.prefill_label = prefill_label;
+        w->status.prefill_tps = 0.0;
+        w->status.generated = 0;
+        w->status.gen_tps = 0.0;
+        w->status.greedy_sampling = false;
+        agent_wake_locked(w);
+        pthread_mutex_unlock(&w->mu);
+
+        char err[160];
+        ds4_session_set_progress(w->session, worker_progress_cb, w);
+        ds4_session_set_display_progress(w->session, worker_progress_cb, w);
+        ds4_session_set_cancel(w->session, worker_cancel_session_cb, w);
+        double t_sync0 = now_sec();
+        int sync_rc = w->images.count ?
+            ds4_session_sync_multimodal(w->session, prompt_for_sync,
+                                        w->images.spans, w->images.count,
+                                        err, sizeof(err)) :
+            ds4_session_sync(w->session, prompt_for_sync, err, sizeof(err));
+        double t_sync1 = now_sec();
+        ds4_session_set_cancel(w->session, NULL, NULL);
+        ds4_session_set_progress(w->session, NULL, NULL);
+        ds4_session_set_display_progress(w->session, NULL, NULL);
+        agent_trace(w, "prefill sync done tool_round=%d prompt=%d cached=%d suffix=%d rc=%d %.3f ms",
+                    tool_round, prompt_for_sync->len, cached, suffix,
+                    sync_rc, (t_sync1 - t_sync0) * 1000.0);
         if (sync_rc == DS4_SESSION_SYNC_INTERRUPTED) {
             agent_publish_system_status(
                 w, "Model reading interrupted; the model may only be aware of the prefix processed so far.");
@@ -9660,6 +11352,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         bool model_stopped = false;
         int generated = 0;
         int compaction_lookahead = 0;
+        bool rescued_call = false;
         double t0 = now_sec();
         pthread_mutex_lock(&w->mu);
         w->status.state = AGENT_WORKER_GENERATING;
@@ -9668,9 +11361,29 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         agent_wake_locked(w);
         pthread_mutex_unlock(&w->mu);
 
+        int thinking_start = in_think ? assistant_start : -1;
+        int next_loop_check = 0;
         bool status_greedy_sampling = false;
         while (generated < max_tokens && !worker_should_interrupt(w)) {
             worker_apply_pending_power(w);
+            /* Check between decode blocks. With MTP the whole block is
+             * already in the cache by the time we render its first token. */
+            if (thinking_start >= 0 && generated >= next_loop_check &&
+                agent_stream_can_escape_loop(&stream)) {
+                next_loop_check = generated + 32;
+                int rc = worker_break_thinking_loop(w, &stream, thinking_start,
+                                                     max_tokens, &generated, t0,
+                                                     err, sizeof(err));
+                if (rc < 0) {
+                    agent_dsml_parser_free(&dsml);
+                    agent_set_error(w, err);
+                    return 1;
+                }
+                if (rc > 0) {
+                    thinking_start = -1;
+                    continue;
+                }
+            }
             bool greedy_sampling = !sample_tool_syntax && agent_stream_wants_greedy_sampling(&stream);
             if (greedy_sampling != status_greedy_sampling) {
                 worker_set_greedy_sampling(w, greedy_sampling);
@@ -9686,11 +11399,39 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                 break;
             }
 
-            int toks[AGENT_BLOCK];
+            int toks[17];
+            int ntok = 0;
             const int block_start = ds4_session_pos(w->session);
-            int ntok = agent_eval_block(w, token, max_tokens - generated, greedy_sampling,
-                                        draft, &rng, toks, err, sizeof(err));
-            if (ntok <= 0) goto decode_error;
+            if (ds4_engine_mtp_draft_tokens(w->engine) > 1 &&
+                getenv("DS4_MTP_SPEC_DISABLE") == NULL) {
+                ntok = ds4_session_eval_speculative(
+                    w->session, token, max_tokens - generated,
+                    ds4_token_eos(w->engine),
+                    greedy_sampling ? 0.0f : cfg->gen.sampling.temperature, cfg->gen.sampling.top_k,
+                    greedy_sampling ? 1.0f : cfg->gen.sampling.top_p,
+                    greedy_sampling ? 0.0f : cfg->gen.sampling.min_p,
+                    &rng, toks, (int)(sizeof(toks) / sizeof(toks[0])),
+                    err, sizeof(err));
+                if (ntok < 0) {
+                    agent_dsml_parser_free(&dsml);
+                    agent_set_error(w, err);
+                    return 1;
+                }
+            } else {
+                if (ds4_session_eval(w->session, token,
+                                     err, sizeof(err)) != 0) {
+                    agent_dsml_parser_free(&dsml);
+                    agent_set_error(w, err);
+                    return 1;
+                }
+                toks[0] = token;
+                ntok = 1;
+            }
+            if (ntok == 0) {
+                agent_dsml_parser_free(&dsml);
+                agent_set_error(w, "decode returned no tokens");
+                return 1;
+            }
 
             bool stop_block = false;
             bool restart_sampling = false;
@@ -9724,15 +11465,24 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                         worker_force_generated_text(w, "[upto]\n", max_tokens,
                                                     &generated, t0, &stream,
                                                     err, sizeof(err)) != 0) {
-                        goto decode_error;
+                        agent_dsml_parser_free(&dsml);
+                        agent_set_error(w, err);
+                        return 1;
                     }
                     restart_sampling = true;
                     break;
                 }
-                if (worker_finish_generated_token(w, token, text, text_len, &generated, t0,
-                                                  &stream, false, err, sizeof(err)) != 0)
-                    goto decode_error;
+                free(text);
+                if (worker_finish_generated_token(w, token, &generated, t0,
+                                                  &stream, false,
+                                                  err, sizeof(err)) != 0) {
+                    agent_dsml_parser_free(&dsml);
+                    agent_set_error(w, err);
+                    return 1;
+                }
 
+                if (ds4_token_is_thinking_control(w->engine, token))
+                    thinking_start = stream.in_think ? w->transcript.len : -1;
                 const bool next_greedy =
                     !sample_tool_syntax && agent_stream_wants_greedy_sampling(&stream);
                 if (next_greedy != status_greedy_sampling) {
@@ -9740,11 +11490,11 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                     status_greedy_sampling = next_greedy;
                 }
 
-                if (stream.tool_preflight_error) {
-                    early_tool_error = true;
-                    stop_block = true;
-                } else if (dsml.state == AGENT_DSML_DONE) {
+                if (dsml.state == AGENT_DSML_DONE) {
                     got_tool = true;
+                    stop_block = true;
+                } else if (stream.tool_preflight_error) {
+                    early_tool_error = true;
                     stop_block = true;
                 } else if (dsml.state == AGENT_DSML_ERROR ||
                            stream.dsml_in_think) {
@@ -9770,14 +11520,58 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                                              err, sizeof(err)) != 0 ||
                         ds4_session_eval(w->session, token,
                                          err, sizeof(err)) != 0) {
-                        goto decode_error;
+                        agent_dsml_parser_free(&dsml);
+                        agent_set_error(w, err);
+                        return 1;
                     }
                     restart_sampling = true;
                     break;
                 }
             }
             if (stop_block) break;
-            if (restart_sampling) continue;
+            if (restart_sampling && generated < max_tokens) continue;
+            /* An unexpectedly long call can still reach the reserve. Keep
+             * the live parser, renderer and sampling state across one
+             * rebuild between decode blocks. Never extend --tokens. */
+            if (context_limited && generated == max_tokens && !rescued_call &&
+                stream.dsml_active && !stream.dsml_ignored && !worker_should_interrupt(w)) {
+                int before = w->transcript.len;
+                double start = now_sec();
+                if (!agent_worker_compact_transcript(w, "make room for an unfinished tool call",
+                                                    &assistant_start, true, err, sizeof(err))) {
+                    /* Close this turn without leaving an open tool or two
+                     * consecutive user messages on the next request. */
+                    const char *event = "[Tool call interrupted before execution.]";
+                    w->transcript.len = assistant_start;
+                    ds4_session_invalidate(w->session);
+                    ds4_chat_append_assistant_prefix(w->engine, &w->transcript, DS4_THINK_NONE);
+                    ds4_tokenize_text(w->engine, event, &w->transcript);
+                    agent_worker_append_assistant_turn_end(w);
+                    agent_tool_viz_finish(&stream, "[tool call interrupted]\n");
+                    renderer_finish(&renderer);
+                    chatlog_record(&w->chatlog, "event", event, strlen(event));
+                    agent_dsml_parser_free(&dsml);
+                    if (agent_err_is_interrupted(err)) {
+                        worker_clear_interrupt(w);
+                        agent_set_status(w, AGENT_WORKER_IDLE);
+                        return 0;
+                    }
+                    agent_set_error(w, err);
+                    return 1;
+                }
+                int gained = before - w->transcript.len;
+                if (gained > 0) {
+                    rescued_call = true;
+                    t0 += now_sec() - start;
+                    max_tokens += gained;
+                    int limit = cfg->gen.n_predict - carried_generation;
+                    context_limited = max_tokens < limit;
+                    if (!context_limited) max_tokens = limit;
+                    agent_set_status(w, AGENT_WORKER_GENERATING);
+                    worker_set_greedy_sampling(w, status_greedy_sampling);
+                    agent_trace(w, "resumed tool call after %d tokens, freed %d", generated, gained);
+                }
+            }
             /* Resolve a split tool/thinking delimiter before rebuilding the
              * parser. Use at most half of the reserved 64-token safety margin,
              * and never extend the user's output limit. */
@@ -9797,17 +11591,23 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         const bool partial_tool = stream.dsml_active || stream.dsml_start_len > 0 ||
                                   dsml.state != AGENT_DSML_SEARCH;
         agent_stream_text(&stream, NULL, 0, true);
-        renderer_finish(&renderer);
-        if (w->foreground && !cfg->check_path) agent_drain_output(w, STDOUT_FILENO);
-        /* A context rebuild can resume the same sentence at the next token. */
+        if (tool_syntax == AGENT_TOOL_SYNTAX_MISTRAL5 && !model_stopped &&
+            dsml.state == AGENT_DSML_DONE)
+            agent_dsml_set_error(&dsml, "missing end of turn after tool call");
+        if (!got_tool && dsml.state == AGENT_DSML_DONE && dsml.calls.len > 0)
+            got_tool = true;
+        const bool compact = context_limited && generated == max_tokens && !model_stopped &&
+                             !got_tool && !malformed_tool && !early_tool_error && !interrupted;
+        /* Headless output continues at the next byte after compaction.
+         * Only a completed message needs the renderer's trailing newlines. */
+        if (compact && !partial_tool && cfg->non_interactive) renderer_flush(&renderer);
+        else renderer_finish(&renderer);
         if (fflush(w->chatlog.fp) != 0 || ferror(w->chatlog.fp)) {
             agent_dsml_parser_free(&dsml);
             agent_set_error(w, "failed to flush conversation log");
             return 1;
         }
         worker_set_greedy_sampling(w, false);
-        if (!early_tool_error && !got_tool && dsml.state == AGENT_DSML_DONE && dsml.calls.len > 0)
-            got_tool = true;
         if (interrupted) {
             chatlog_record(&w->chatlog, "event", "Interrupted", strlen("Interrupted"));
             agent_worker_append_assistant_turn_end(w);
@@ -9817,9 +11617,9 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             agent_set_status(w, AGENT_WORKER_IDLE);
             return 0;
         }
-        if (context_limited && generated == max_tokens && !model_stopped &&
-            !got_tool && !malformed_tool && !early_tool_error) {
+        if (compact) {
             carried_generation += generated;
+            longest_tool = 0;
             if (partial_tool) {
                 /* No tool from this unfinished round has run. Remove the
                  * partial arguments before asking the model to retry. */
@@ -9831,7 +11631,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                         generated, partial_tool);
             int open_assistant = assistant_start;
             if (!agent_worker_compact_transcript(w, "generation reached compaction reserve",
-                                       partial_tool ? NULL : &open_assistant,
+                                       partial_tool ? NULL : &open_assistant, false,
                                        compact_err, sizeof(compact_err))) {
                 if (agent_err_is_interrupted(compact_err)) {
                     worker_clear_interrupt(w);
@@ -9882,7 +11682,6 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
 
         if (!got_tool && !malformed_tool && !early_tool_error) {
             agent_dsml_parser_free(&dsml);
-            w->check_complete = model_stopped;
             if (!model_stopped && generated > 0 &&
                 carried_generation + generated == cfg->gen.n_predict) {
                 char msg[128];
@@ -9896,7 +11695,8 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             return 0;
         }
 
-        agent_tool_observation observation = {0};
+        agent_tool_observation observation;
+        agent_tool_observation_init(&observation);
         if (early_tool_error) {
             const char *event = "Edit rejected before execution";
             chatlog_record(&w->chatlog, "event", event, strlen(event));
@@ -9911,6 +11711,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             chatlog_record(&w->chatlog, "event", event, strlen(event));
             agent_tool_observation_puts(
                 &observation,
+                tool_syntax == AGENT_TOOL_SYNTAX_MISTRAL5 ? "Tool error: invalid Mistral tool call: " :
                 tool_syntax == AGENT_TOOL_SYNTAX_QWEN ? "Tool error: invalid Qwen tool call: " :
                 tool_syntax == AGENT_TOOL_SYNTAX_GLM ? "Tool error: invalid GLM tool call: " :
                 "Tool error: invalid DSML tool call: ");
@@ -9918,17 +11719,20 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                 &observation, dsml.error[0] ? dsml.error : "parse error");
             agent_tool_observation_puts(&observation, "\n");
             agent_tool_observation_puts(
-                &observation, tool_syntax == AGENT_TOOL_SYNTAX_QWEN ?
+                &observation, tool_syntax == AGENT_TOOL_SYNTAX_MISTRAL5 ?
+                "[TOOL_CALLS]name[ARGS]{\"argument\": \"value\"}\n" :
+                tool_syntax == AGENT_TOOL_SYNTAX_QWEN ?
                 agent_qwen_syntax_reminder : tool_syntax == AGENT_TOOL_SYNTAX_GLM ?
                 agent_glm_syntax_reminder : tool_syntax == AGENT_TOOL_SYNTAX_DSML41 ?
                 agent_dsml41_syntax_reminder : agent_dsml_syntax_reminder);
         } else {
+            agent_tool_observation_free(&observation);
             observation = agent_execute_tool_observation(w, &dsml.calls);
         }
         int projected_tokens = 0;
         int result_reserve = agent_tool_result_reserve_tokens(w);
         char append_err[160] = {0};
-        int fits = agent_tool_observation_append(w, &observation, result_reserve,
+        int fits = agent_tool_observation_fits(w, &observation, result_reserve,
                                                &projected_tokens, append_err, sizeof(append_err));
         if (fits < 0) goto observation_error;
         if (!fits)
@@ -9946,12 +11750,14 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                 agent_set_error(w, compact_err[0] ? compact_err : "context compaction failed");
                 return 1;
             }
-            fits = agent_tool_observation_append(w, &observation, result_reserve,
+            longest_tool = 0;
+            fits = agent_tool_observation_fits(w, &observation, result_reserve,
                                                 &projected_tokens, append_err, sizeof(append_err));
             if (fits < 0) goto observation_error;
             if (!fits)
             {
                 agent_tool_observation_free(&observation);
+                agent_tool_observation_init(&observation);
                 char msg[256];
                 snprintf(msg, sizeof(msg),
                          "Tool error: tool result still does not fit after context compaction "
@@ -9960,7 +11766,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                          projected_tokens, agent_worker_effective_ctx_size(w),
                          result_reserve);
                 agent_tool_observation_puts(&observation, msg);
-                fits = agent_tool_observation_append(w, &observation, 16, NULL,
+                fits = agent_tool_observation_fits(w, &observation, 16, NULL,
                                                    append_err, sizeof(append_err));
                 if (fits < 0) goto observation_error;
                 if (!fits) {
@@ -9971,8 +11777,12 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                 }
             }
         }
+        if (!agent_tool_observation_commit(w, &observation,
+                                           append_err, sizeof(append_err)))
+            goto observation_error;
         agent_tool_observation_free(&observation);
         agent_dsml_parser_free(&dsml);
+        if (got_tool && generated > longest_tool) longest_tool = generated;
         carried_generation = 0;
 
         char *queued_user = worker_request_queued_user_drain(w);
@@ -9997,12 +11807,6 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         free(queued_user);
         continue;
 
-decode_error:
-        free(renderer.md_code_line);
-        agent_dsml_parser_free(&dsml);
-        agent_set_error(w, err[0] ? err : "decode failed");
-        return 1;
-
 observation_error:
         agent_tool_observation_free(&observation);
         agent_dsml_parser_free(&dsml);
@@ -10013,8 +11817,14 @@ observation_error:
 
 static int worker_run_raw_prompt(agent_worker *w, const char *user_text) {
     agent_config *cfg = w->cfg;
+    pthread_mutex_lock(&w->mu);
+    w->interrupt = false;
+    w->status.error[0] = '\0';
+    agent_wake_locked(w);
+    pthread_mutex_unlock(&w->mu);
+
     ds4_tokens prompt = {0};
-    agent_worker_images_clear(w);
+    agent_images_free(&w->images);
     ds4_tokenize_text(w->engine, user_text ? user_text : "", &prompt);
     if (prompt.len <= 0) {
         ds4_tokens_free(&prompt);
@@ -10027,7 +11837,7 @@ static int worker_run_raw_prompt(agent_worker *w, const char *user_text) {
     agent_trace_tokens(w, "raw_prompt_tokens", &prompt, 0);
 
     char err[160] = {0};
-    int sync_rc = agent_worker_sync_tokens(w, &prompt, true, AGENT_SYNC_NEW, err, sizeof(err));
+    int sync_rc = agent_worker_sync_tokens(w, &prompt, &w->images, true, err, sizeof(err));
     if (sync_rc == DS4_SESSION_SYNC_INTERRUPTED) {
         worker_clear_interrupt(w);
         agent_set_status(w, AGENT_WORKER_IDLE);
@@ -10041,7 +11851,7 @@ static int worker_run_raw_prompt(agent_worker *w, const char *user_text) {
     }
 
     ds4_tokens_free(&w->transcript);
-    w->transcript = prompt;
+    ds4_tokens_copy(&w->transcript, &prompt);
 
     ds4_session_begin_sampling(w->session, cfg->gen.sampling.presence_penalty);
     int max_tokens = cfg->gen.n_predict;
@@ -10058,23 +11868,48 @@ static int worker_run_raw_prompt(agent_worker *w, const char *user_text) {
     w->status.state = AGENT_WORKER_GENERATING;
     w->status.prefill_tps = 0.0;
     w->status.generated = 0;
-    w->status.ctx_used = w->transcript.len;
     w->status.gen_tps = 0.0;
     w->status.greedy_sampling = cfg->gen.sampling.temperature <= 0.0f;
     agent_wake_locked(w);
     pthread_mutex_unlock(&w->mu);
 
-    const bool draft = agent_use_draft(w);
     while (generated < max_tokens && !worker_should_interrupt(w)) {
-        int token = worker_sample_with_mode(w, cfg, false, &rng);
+        int token = ds4_session_sample(w->session,
+                                       cfg->gen.sampling.temperature,
+                                       cfg->gen.sampling.top_k,
+                                       cfg->gen.sampling.top_p,
+                                       cfg->gen.sampling.min_p,
+                                       &rng);
         if (ds4_token_is_stop(w->engine, token)) break;
 
-        int toks[AGENT_BLOCK];
+        int toks[17];
+        int ntok = 0;
         const int block_start = ds4_session_pos(w->session);
-        int ntok = agent_eval_block(w, token, max_tokens - generated, false, draft,
-                                    &rng, toks, err, sizeof(err));
-        if (ntok <= 0) {
-            agent_set_error(w, err[0] ? err : "raw decode failed");
+        if (ds4_engine_mtp_draft_tokens(w->engine) > 1 &&
+            getenv("DS4_MTP_SPEC_DISABLE") == NULL) {
+            ntok = ds4_session_eval_speculative(
+                w->session, token, max_tokens - generated,
+                ds4_token_eos(w->engine), cfg->gen.sampling.temperature, cfg->gen.sampling.top_k,
+                cfg->gen.sampling.top_p, cfg->gen.sampling.min_p, &rng,
+                toks, (int)(sizeof(toks) / sizeof(toks[0])),
+                err, sizeof(err));
+            if (ntok < 0) {
+                agent_set_error(w, err[0] ? err : "raw decode failed");
+                ds4_tokens_free(&prompt);
+                return 1;
+            }
+        } else {
+            if (ds4_session_eval(w->session, token, err, sizeof(err)) != 0) {
+                agent_set_error(w, err[0] ? err : "raw decode failed");
+                ds4_tokens_free(&prompt);
+                return 1;
+            }
+            toks[0] = token;
+            ntok = 1;
+        }
+        if (ntok == 0) {
+            agent_set_error(w, "raw decode returned no tokens");
+            ds4_tokens_free(&prompt);
             return 1;
         }
 
@@ -10099,15 +11934,21 @@ static int worker_run_raw_prompt(agent_worker *w, const char *user_text) {
         double dt = now_sec() - t0;
         pthread_mutex_lock(&w->mu);
         w->status.generated = generated;
-        w->status.ctx_used = w->transcript.len;
         w->status.gen_tps = dt > 0.0 ? (double)generated / dt : 0.0;
         agent_wake_locked(w);
         pthread_mutex_unlock(&w->mu);
         if (stop) break;
     }
 
-    if (worker_should_interrupt(w)) worker_clear_interrupt(w);
+    if (worker_should_interrupt(w)) {
+        worker_clear_interrupt(w);
+        agent_set_status(w, AGENT_WORKER_IDLE);
+        ds4_tokens_free(&prompt);
+        return 0;
+    }
+
     agent_set_status(w, AGENT_WORKER_IDLE);
+    ds4_tokens_free(&prompt);
     return 0;
 }
 
@@ -10156,16 +11997,15 @@ static void worker_apply_requested_think(agent_worker *w) {
     /* Restored sessions may have a different effort from the current CLI
      * setting. Match their actual token prefix, not the current preference. */
     int old_len = 0;
-    ds4_tokens candidate = {0};
     for (int level = 0; level <= 100; level++) {
-        candidate.len = 0;
+        ds4_tokens candidate = {0};
         agent_numeric_think_prefix(w->engine,
             (ds4_think_mode)(DS4_THINK_LEVEL_BASE + level), &candidate);
         if (candidate.len > old_len && ds4_tokens_starts_with(&w->transcript, &candidate))
             old_len = candidate.len;
+        ds4_tokens_free(&candidate);
     }
-    ds4_tokens next = candidate;
-    next.len = 0;
+    ds4_tokens next = {0};
     agent_numeric_think_prefix(w->engine, mode, &next);
     const int delta = next.len - old_len;
     if (!old_len || (int64_t)w->transcript.len + delta >= agent_worker_effective_ctx_size(w)) {
@@ -10176,13 +12016,14 @@ static void worker_apply_requested_think(agent_worker *w) {
     const bool changed = delta != 0 || memcmp(next.v, w->transcript.v,
                                               (size_t)old_len * sizeof(int)) != 0;
     if (changed) {
-        agent_tokens_append_range(&next, &w->transcript, old_len, w->transcript.len);
+        for (int i = old_len; i < w->transcript.len; i++)
+            ds4_tokens_push(&next, w->transcript.v[i]);
         pthread_mutex_lock(&w->mu);
         ds4_tokens_free(&w->transcript);
         w->transcript = next;
         memset(&next, 0, sizeof(next));
-        for (size_t i = 0; i < w->image_count; i++)
-            w->images[i].token_start = (uint32_t)((int64_t)w->images[i].token_start + delta);
+        for (size_t i = 0; i < w->images.count; i++)
+            w->images.spans[i].token_start = (uint32_t)((int64_t)w->images.spans[i].token_start + delta);
         pthread_mutex_unlock(&w->mu);
         ds4_session_invalidate(w->session);
     }
@@ -10280,8 +12121,10 @@ static void worker_run_deferred_compact(agent_worker *w) {
     }
 }
 
-/* One session owner, either the calling thread or the interactive worker. */
-static bool worker_startup(agent_worker *w) {
+/* Worker thread entry point.  The UI thread submits plain user text; this
+ * thread owns all DS4 session mutation, tool execution, and compaction. */
+static void *worker_main(void *arg) {
+    agent_worker *w = arg;
     agent_trace(w, "agent worker start ctx=%d backend=%s model=%s trace=%s",
                 agent_worker_effective_ctx_size(w),
                 ds4_backend_name(w->cfg->engine.backend),
@@ -10302,20 +12145,9 @@ static bool worker_startup(agent_worker *w) {
     w->initialized = true;
     agent_wake_locked(w);
     pthread_mutex_unlock(&w->mu);
-    return init_ok;
-}
 
-static int worker_dispatch(agent_worker *w, const char *cmd) {
-    return w->cfg->gen.raw_prompt ? worker_run_raw_prompt(w, cmd) : worker_run_turn(w, cmd);
-}
-
-static void *worker_main(void *arg) {
-    agent_worker *w = arg;
-    worker_startup(w);
     while (true) {
         pthread_mutex_lock(&w->mu);
-        w->dispatching = false;
-        agent_wake_locked(w);
         while (!w->stop && !w->cmd_text && !w->save_requested &&
                !w->compact_requested && !w->power_requested && !w->think_requested)
             pthread_cond_wait(&w->cond, &w->mu);
@@ -10323,7 +12155,6 @@ static void *worker_main(void *arg) {
             pthread_mutex_unlock(&w->mu);
             break;
         }
-        w->dispatching = true;
         if (w->power_requested) {
             pthread_mutex_unlock(&w->mu);
             worker_apply_pending_power(w);
@@ -10353,8 +12184,14 @@ static void *worker_main(void *arg) {
         w->cmd_text = NULL;
         pthread_mutex_unlock(&w->mu);
 
-        worker_dispatch(w, cmd);
+        if (w->cfg->gen.raw_prompt)
+            worker_run_raw_prompt(w, cmd);
+        else
+            worker_run_turn(w, cmd);
         free(cmd);
+        worker_apply_pending_power(w);
+        worker_run_deferred_compact(w);
+        worker_run_deferred_save(w);
     }
 
     agent_set_status(w, AGENT_WORKER_STOPPED);
@@ -10365,6 +12202,14 @@ static void *worker_main(void *arg) {
  * Worker/UI Synchronization Helpers
  * ============================================================================
  */
+
+static int set_nonblock(int fd, bool on, int *old_flags) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) return -1;
+    if (old_flags) *old_flags = flags;
+    int next = on ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK);
+    return fcntl(fd, F_SETFL, next);
+}
 
 /* Check and clear the raw_mode_needs_restore flag under the worker mutex.
  * Returns true if the UI thread should verify/reapply linenoise raw mode. */
@@ -10389,36 +12234,27 @@ static void drain_wake_fd(int fd) {
     }
 }
 
-/* Session ownership returns to the UI only after deferred work drains. */
-static bool worker_idle_locked(const agent_worker *w) {
-    return w->initialized && !w->dispatching && !w->cmd_text &&
-        !w->save_requested && !w->compact_requested && !w->power_requested && !w->think_requested &&
-        (w->status.state == AGENT_WORKER_IDLE || w->status.state == AGENT_WORKER_ERROR);
-}
-
-static void worker_begin_turn(agent_worker *w) {
-    w->interrupt = false;
-    w->status.error[0] = 0;
-    w->status.state = AGENT_WORKER_PREFILL;
-    w->progress_direct = false;
-    w->status.prefill_done = 0;
-    w->status.prefill_total = 0;
-    w->status.prefill_label = agent_next_prefill_label();
-    w->status.prefill_tps = 0.0;
-    w->status.generated = 0;
-    w->status.gen_tps = 0.0;
-    w->status.greedy_sampling = false;
-}
-
 /* Submit one user turn if the worker is idle.  Busy submissions are rejected so
  * the UI can keep the typed text editable instead of silently queueing it. */
 static bool worker_submit(agent_worker *w, const char *text) {
     pthread_mutex_lock(&w->mu);
-    bool ok = worker_idle_locked(w) && w->status.state == AGENT_WORKER_IDLE;
+    bool ok = w->initialized && w->status.state == AGENT_WORKER_IDLE &&
+              !w->cmd_text && !w->think_requested;
     if (ok) {
         w->cmd_text = xstrdup(text);
-        worker_begin_turn(w);
-        agent_wake_locked(w);
+        /* A submitted turn is no longer idle, even if the worker thread has
+         * not yet reached its real prefill accounting.  Non-interactive mode
+         * depends on this to avoid exiting in the small handoff window between
+         * accepting stdin and starting generation. */
+        w->status.state = AGENT_WORKER_PREFILL;
+        w->progress_direct = false;
+        w->status.prefill_done = 0;
+        w->status.prefill_total = 0;
+        w->status.prefill_label = agent_next_prefill_label();
+        w->status.prefill_tps = 0.0;
+        w->status.generated = 0;
+        w->status.gen_tps = 0.0;
+        w->status.greedy_sampling = false;
         pthread_cond_signal(&w->cond);
     }
     pthread_mutex_unlock(&w->mu);
@@ -10435,7 +12271,6 @@ static int worker_status_power_locked(agent_worker *w) {
 static void worker_interrupt(agent_worker *w) {
     pthread_mutex_lock(&w->mu);
     w->interrupt = true;
-    pthread_cond_signal(&w->cond);
     if (w->cfg &&
         w->cfg->engine.distributed.role == DS4_DISTRIBUTED_COORDINATOR &&
         (w->status.state == AGENT_WORKER_PREFILL ||
@@ -10458,44 +12293,52 @@ static void worker_stop(agent_worker *w) {
     pthread_mutex_unlock(&w->mu);
 }
 
-/* Only the owner publishes transcript length. The UI may borrow this
- * output buffer until its next consume, including across slow writes. */
-static void worker_status_locked(agent_worker *w, agent_status *status) {
-    *status = w->status;
-    status->power_percent = worker_status_power_locked(w);
-    if (status->state == AGENT_WORKER_IDLE && !worker_idle_locked(w))
-        status->state = AGENT_WORKER_PREFILL;
-}
-
+/* The UI thread consumes output in batches.  Taking ownership of w->out under
+ * the mutex keeps terminal writes outside the lock while preserving order. */
 static void worker_consume(agent_worker *w, char **out, size_t *out_len, agent_status *status) {
     pthread_mutex_lock(&w->mu);
-    *out_len = w->out_len;
-    if (w->out_len) {
-        char *next = w->display;
-        size_t cap = w->display_cap;
-        w->display = w->out;
-        w->display_cap = w->out_cap;
-        w->out = next;
-        w->out_cap = cap;
+    if (out) {
+        *out = w->out;
+        *out_len = w->out_len;
+        w->out = NULL;
         w->out_len = 0;
+        w->out_cap = 0;
     }
-    *out = *out_len ? w->display : NULL;
-    if (status) worker_status_locked(w, status);
+    w->status.ctx_used = w->transcript.len;
+    w->status.ctx_size = agent_worker_effective_ctx_size(w);
+    w->status.power_percent = worker_status_power_locked(w);
+    if (status) *status = w->status;
     w->wake_pending = false;
     pthread_mutex_unlock(&w->mu);
 }
 
 static void worker_get_status(agent_worker *w, agent_status *status) {
     pthread_mutex_lock(&w->mu);
-    worker_status_locked(w, status);
+    w->status.ctx_used = w->transcript.len;
+    w->status.ctx_size = agent_worker_effective_ctx_size(w);
+    w->status.power_percent = worker_status_power_locked(w);
+    *status = w->status;
     pthread_mutex_unlock(&w->mu);
 }
 
 static bool worker_is_idle(agent_worker *w) {
     pthread_mutex_lock(&w->mu);
-    bool idle = worker_idle_locked(w);
+    bool idle = w->initialized && !w->think_requested &&
+        (w->status.state == AGENT_WORKER_IDLE ||
+         w->status.state == AGENT_WORKER_ERROR);
     pthread_mutex_unlock(&w->mu);
     return idle;
+}
+
+static bool worker_is_initialized(agent_worker *w, agent_status *status) {
+    pthread_mutex_lock(&w->mu);
+    w->status.ctx_used = w->transcript.len;
+    w->status.ctx_size = agent_worker_effective_ctx_size(w);
+    w->status.power_percent = worker_status_power_locked(w);
+    if (status) *status = w->status;
+    bool initialized = w->initialized;
+    pthread_mutex_unlock(&w->mu);
+    return initialized;
 }
 
 static bool stdout_is_tty(void) {
@@ -10647,8 +12490,9 @@ static void build_status_text(const agent_status *st, char *buf, size_t len) {
                  st->greedy_sampling ? " ❄️" : "", st->gen_tps, power);
         break;
     case AGENT_WORKER_COMPACTING:
-        snprintf(buf, len, "ctx %s/%s | COMPACTING summary %d tokens %.1f t/s%s",
-                 used, total_ctx, st->generated, st->gen_tps, power);
+        snprintf(buf, len, "ctx %s/%s | COMPACTING %s %d tokens %.1f t/s%s",
+                 used, total_ctx, st->compact_thinking ? "thinking" : "summary",
+                 st->generated, st->gen_tps, power);
         break;
     case AGENT_WORKER_DRAINING:
         snprintf(buf, len, "ctx %s/%s | stopping after distributed cluster drains%s",
@@ -10672,28 +12516,34 @@ static void build_status_text(const agent_status *st, char *buf, size_t len) {
 
 typedef struct {
     char **v;
-    size_t head, len, cap;
+    size_t len;
+    size_t cap;
 } agent_prompt_queue;
 
-/* The index wraps at a power of two. Moving a prompt either way is
- * constant time, except for moving a wrapped tail on capacity growth. */
-static void agent_prompt_queue_insert(agent_prompt_queue *q, char *text, bool front) {
+static void agent_prompt_queue_push(agent_prompt_queue *q, const char *text) {
     if (q->len == q->cap) {
         q->cap = q->cap ? q->cap * 2 : 4;
-        q->v = xrealloc(q->v, q->cap * sizeof(*q->v));
-        if (q->head) memcpy(q->v + q->len, q->v, q->head * sizeof(*q->v));
+        q->v = xrealloc(q->v, q->cap * sizeof(q->v[0]));
     }
-    if (front) q->head = (q->head-1) & (q->cap-1);
-    q->v[(q->head + (front ? 0 : q->len)) & (q->cap-1)] = text;
-    q->len++;
+    q->v[q->len++] = xstrdup(text ? text : "");
 }
 
 static char *agent_prompt_queue_pop(agent_prompt_queue *q) {
     if (!q->len) return NULL;
-    char *text = q->v[q->head];
-    q->head = (q->head + 1) & (q->cap-1);
+    char *text = q->v[0];
+    memmove(q->v, q->v + 1, (q->len - 1) * sizeof(q->v[0]));
     q->len--;
     return text;
+}
+
+static void agent_prompt_queue_push_front(agent_prompt_queue *q, char *text) {
+    if (q->len == q->cap) {
+        q->cap = q->cap ? q->cap * 2 : 4;
+        q->v = xrealloc(q->v, q->cap * sizeof(q->v[0]));
+    }
+    memmove(q->v + 1, q->v, q->len * sizeof(q->v[0]));
+    q->v[0] = text;
+    q->len++;
 }
 
 static char *agent_prompt_queue_take_all(agent_prompt_queue *q) {
@@ -10706,8 +12556,8 @@ static char *agent_prompt_queue_take_all(agent_prompt_queue *q) {
         if (i) agent_buf_puts(&b, "\n\n");
         snprintf(hdr, sizeof(hdr), "Queued user message %zu:\n", i + 1);
         agent_buf_puts(&b, hdr);
-        agent_buf_puts(&b, q->v[(q->head+i) & (q->cap-1)]);
-        free(q->v[(q->head+i) & (q->cap-1)]);
+        agent_buf_puts(&b, q->v[i]);
+        free(q->v[i]);
     }
     q->len = 0;
     return agent_buf_take(&b);
@@ -10717,7 +12567,7 @@ static char *agent_prompt_queue_take_all_echo(agent_prompt_queue *q) {
     if (!q->len) return NULL;
     agent_buf b = {0};
     for (size_t i = 0; i < q->len; i++) {
-        char *echo = agent_format_user_prompt_echo(q->v[(q->head+i) & (q->cap-1)]);
+        char *echo = agent_format_user_prompt_echo(q->v[i]);
         agent_buf_puts(&b, echo);
         free(echo);
     }
@@ -10725,11 +12575,11 @@ static char *agent_prompt_queue_take_all_echo(agent_prompt_queue *q) {
 }
 
 static const char *agent_prompt_queue_peek(const agent_prompt_queue *q) {
-    return q->len ? q->v[q->head] : NULL;
+    return q->len ? q->v[0] : NULL;
 }
 
 static void agent_prompt_queue_free(agent_prompt_queue *q) {
-    while (q->len) free(agent_prompt_queue_pop(q));
+    for (size_t i = 0; i < q->len; i++) free(q->v[i]);
     free(q->v);
     memset(q, 0, sizeof(*q));
 }
@@ -10754,9 +12604,9 @@ static void build_footer_text(const agent_status *st, const agent_prompt_queue *
     int max_rows = 3;
     size_t budget = (size_t)cols * (size_t)max_rows;
     const char *plain_suffix = " (ctrl+x to edit, ESC to send ASAP)";
+    size_t queued_len = strlen(queued), pos = 0, cells = 8;
     size_t reserve = strlen(plain_suffix) + 4;
     size_t preview_bytes = len > 1024 ? len - 1024 : 0;
-    size_t queued_len = strnlen(queued, preview_bytes + 4), pos = 0, cells = 8;
     agent_buf msg = {0};
     agent_buf_puts(&msg, "queued: ");
     while (pos < queued_len) {
@@ -10800,6 +12650,14 @@ static void build_footer_text(const agent_status *st, const agent_prompt_queue *
 }
 
 typedef struct {
+    struct linenoiseState edit;
+    char *input;
+    char prompt[160];
+    char status[4096];
+    bool prompt_dirty, status_dirty;
+    int old_stdin_flags;
+    bool active;
+    bool hidden;
     bool output_line_open;
     bool output_pending_wrap;
     char output_utf8[4];
@@ -10807,21 +12665,8 @@ typedef struct {
     int output_escape;
     bool output_zwj, output_regional;
     int output_glyph_width;
-    int output_col;
-} agent_cursor;
-
-typedef struct {
-    struct linenoiseState edit;
-    char *input;
-    struct linenoiseInput pending;
-    agent_cursor cursor, deferred;
-    size_t deferred_cols;
-    char prompt[160];
-    char status[4096];
-    bool prompt_dirty, status_dirty;
-    bool active;
-    bool hidden;
     bool prompt_below_output;
+    int output_col;
     bool scroll_region;
     int term_rows;
     int term_cols;
@@ -10829,15 +12674,18 @@ typedef struct {
     int prompt_row;
     int reserved_rows;
     bool output_cursor_saved;
-    agent_buf deferred_output;
+    bool output_at_scroll_boundary;
+    agent_input_buf deferred_output;
     double last_prompt_redraw_time;
     char cpr_buf[32];
     size_t cpr_len;
     bool paste_open;
-    bool cancel_key, edit_key;
+    bool paste_start_pending;
+    char paste_tail[6];
     size_t paste_tail_len;
 } agent_editor;
 
+static void editor_queue_bytes(agent_editor *ed, const char *buf, size_t len);
 static void editor_hide(agent_editor *ed);
 static void editor_show(agent_editor *ed);
 static bool editor_write_scroll_output_preserve_prompt(agent_editor *ed,
@@ -10879,48 +12727,113 @@ static void editor_flush_cpr_candidate(agent_editor *ed) {
     ed->cpr_len = 0;
 }
 
-/* Recognize the paste envelope on ingress. Its payload (including Ctrl+C
- * and Ctrl+X) never passes through the shortcut or cursor-report parser. */
-static bool editor_read_stdin(agent_editor *ed, bool have_queue) {
-    static const char begin[] = "\033[200~", end[] = "\033[201~";
-    char buf[4096];
-    for (;;) {
-        ssize_t got = read(STDIN_FILENO, buf, sizeof(buf));
-        if (got < 0 && errno == EINTR) continue;
-        if (got <= 0) return got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
-        size_t start = 0;
-        for (size_t i = 0; i < (size_t)got; i++) {
-            char c = buf[i];
-            if (ed->paste_open) {
-                ed->paste_tail_len = c == end[ed->paste_tail_len] ? ed->paste_tail_len+1 : (c == '\033');
-                if (ed->paste_tail_len == sizeof(end)-1) {
-                    ed->paste_tail_len = 0;
-                    ed->paste_open = false;
-                }
-                continue;
-            }
-            if (!ed->cpr_len && c != '\033' && c != 3 && !(c == 24 && have_queue)) continue;
-            if (i != start) linenoiseEditQueueInput(&ed->edit, buf+start, i-start);
-            start = i+1;
-            if (c == 3 || (c == 24 && have_queue)) {
-                editor_flush_cpr_candidate(ed);
-                if (c == 3) ed->cancel_key = true;
-                else ed->edit_key = true;
-                continue;
-            }
-            if (ed->cpr_len == sizeof(ed->cpr_buf) || c == '\033') editor_flush_cpr_candidate(ed);
-            ed->cpr_buf[ed->cpr_len++] = c;
-            cpr_state st = cpr_candidate_state(ed->cpr_buf, ed->cpr_len);
-            if (st == CPR_COMPLETE) ed->cpr_len = 0;
-            if (st == CPR_INVALID) {
-                ed->paste_open = ed->cpr_len == sizeof(begin)-1 &&
-                                 !memcmp(ed->cpr_buf, begin, sizeof(begin)-1);
-                editor_flush_cpr_candidate(ed);
-            }
-        }
-        if ((size_t)got > start) linenoiseEditQueueInput(&ed->edit, buf+start, (size_t)got-start);
-        return true; /* Poll owns the next read. */
+static bool agent_tail_ends_with(const char *tail, size_t tail_len,
+                                 const char *seq, size_t seq_len) {
+    return tail_len >= seq_len &&
+           memcmp(tail + tail_len - seq_len, seq, seq_len) == 0;
+}
+
+static bool agent_tail_has_seq_prefix(const char *tail, size_t tail_len,
+                                      const char *seq, size_t seq_len) {
+    size_t max = tail_len < seq_len - 1 ? tail_len : seq_len - 1;
+    for (size_t n = max; n > 0; n--) {
+        if (memcmp(tail + tail_len - n, seq, n) == 0) return true;
     }
+    return false;
+}
+
+/* Track bracketed paste markers outside linenoise.  The nonblocking event loop
+ * may receive a paste in chunks; pausing linenoiseEditFeed() until ESC[201~
+ * arrives prevents pasted newlines from being interpreted as Enter. */
+static void editor_track_bracketed_paste(agent_editor *ed, char c) {
+    static const char start[] = "\x1b[200~";
+    static const char end[] = "\x1b[201~";
+
+    if (ed->paste_tail_len == sizeof(ed->paste_tail)) {
+        memmove(ed->paste_tail, ed->paste_tail + 1, sizeof(ed->paste_tail) - 1);
+        ed->paste_tail_len--;
+    }
+    ed->paste_tail[ed->paste_tail_len++] = c;
+
+    /* The blocking linenoise() path waits inside linenoiseEditPaste() until it
+     * sees ESC[201~. In the agent the outer event loop reads stdin in
+     * non-blocking chunks; if we let linenoise start parsing ESC[200~ before
+     * the closing marker has arrived, pasted newlines can be interpreted as
+     * Enter. Keep feeding bytes into linenoise's queue, but don't call
+     * linenoiseEditFeed() while the terminal paste envelope is still open. */
+    if (agent_tail_ends_with(ed->paste_tail, ed->paste_tail_len,
+                             start, sizeof(start) - 1))
+    {
+        ed->paste_open = true;
+        ed->paste_start_pending = false;
+    } else if (agent_tail_ends_with(ed->paste_tail, ed->paste_tail_len,
+                                    end, sizeof(end) - 1))
+    {
+        ed->paste_open = false;
+        ed->paste_start_pending = false;
+    } else {
+        ed->paste_start_pending =
+            !ed->paste_open &&
+            agent_tail_has_seq_prefix(ed->paste_tail, ed->paste_tail_len,
+                                      start, sizeof(start) - 1);
+    }
+}
+
+/* Separate late CPR replies from real user input before handing bytes to
+ * linenoise. */
+static void editor_filter_input_byte(agent_editor *ed, char c) {
+    if (ed->cpr_len || (unsigned char)c == 0x1b) {
+        if (ed->cpr_len == sizeof(ed->cpr_buf)) {
+            editor_flush_cpr_candidate(ed);
+        }
+        ed->cpr_buf[ed->cpr_len++] = c;
+        cpr_state st = cpr_candidate_state(ed->cpr_buf, ed->cpr_len);
+        if (st == CPR_COMPLETE) {
+            ed->cpr_len = 0; /* Late terminal cursor report: discard it. */
+        } else if (st == CPR_INVALID) {
+            editor_flush_cpr_candidate(ed);
+        }
+        return;
+    }
+    linenoiseEditQueueInput(&ed->edit, &c, 1);
+}
+
+/* Queue raw terminal bytes into linenoise while preserving paste envelopes and
+ * filtering cursor-position replies. */
+static void editor_queue_bytes(agent_editor *ed, const char *buf, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        editor_track_bracketed_paste(ed, buf[i]);
+        editor_filter_input_byte(ed, buf[i]);
+    }
+}
+
+/* Drain stdin in nonblocking mode.  The outer event loop decides when queued
+ * bytes are fed to linenoiseEditFeed(). */
+static void editor_read_stdin(agent_editor *ed) {
+    char buf[256];
+    for (;;) {
+        ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
+        if (n > 0) {
+            editor_queue_bytes(ed, buf, (size_t)n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+}
+
+static bool editor_take_queued_byte(agent_editor *ed, unsigned char byte) {
+    struct linenoiseState *l = &ed->edit;
+    for (size_t i = l->queued_input_pos; i < l->queued_input_len; i++) {
+        if ((unsigned char)l->queued_input[i] != byte) continue;
+        memmove(l->queued_input + i, l->queued_input + i + 1,
+                l->queued_input_len - i - 1);
+        l->queued_input_len--;
+        if (l->queued_input_pos > l->queued_input_len)
+            l->queued_input_pos = l->queued_input_len;
+        return true;
+    }
+    return false;
 }
 
 static bool editor_take_bare_escape(agent_editor *ed) {
@@ -10939,8 +12852,8 @@ static void editor_replace_input(agent_editor *ed, const char *text) {
 
 /* Track streamed text with the same widths as linenoise. Partial UTF-8 and
  * escape sequences remain pending across worker-output chunks. */
-static void editor_note_output(agent_cursor *ed, int cols, const char *text, size_t len) {
-    if (cols <= 0) cols = 80;
+static void editor_note_output(agent_editor *ed, const char *text, size_t len) {
+    int cols = ed->edit.cols > 0 ? (int)ed->edit.cols : 80;
     for (size_t i = 0; i < len; i++) {
         unsigned char c = (unsigned char)text[i];
         if (ed->output_escape) {
@@ -11023,10 +12936,76 @@ static void editor_write_terminal_text(const char *text, size_t len) {
     if (start < len) write_all(STDOUT_FILENO, text + start, len - start);
 }
 
+/* Locate a CPR reply inside a mixed stdin buffer.  Bytes before/after the reply
+ * are user input and must be queued back into linenoise. */
+static bool find_cpr_reply(const char *buf, size_t len, size_t *start, size_t *end,
+                           int *row, int *col) {
+    for (size_t i = 0; i + 5 < len; i++) {
+        if ((unsigned char)buf[i] != 0x1b || buf[i + 1] != '[') continue;
+        size_t p = i + 2;
+        int r = 0, c = 0;
+        if (p >= len || buf[p] < '0' || buf[p] > '9') continue;
+        while (p < len && buf[p] >= '0' && buf[p] <= '9') {
+            r = r * 10 + (buf[p++] - '0');
+        }
+        if (p >= len || buf[p++] != ';') continue;
+        if (p >= len || buf[p] < '0' || buf[p] > '9') continue;
+        while (p < len && buf[p] >= '0' && buf[p] <= '9') {
+            c = c * 10 + (buf[p++] - '0');
+        }
+        if (p >= len || buf[p] != 'R') continue;
+        *start = i;
+        *end = p + 1;
+        *row = r;
+        *col = c;
+        return true;
+    }
+    return false;
+}
+
+/* Ask the terminal for the cursor column after writing model output.  Any user
+ * bytes read while waiting for the CPR reply are queued back into linenoise so
+ * typing during generation is not lost. */
+static bool editor_query_cursor(agent_editor *ed, int *col_out) {
+    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) return false;
+
+    char buf[512];
+    size_t len = 0, start = 0, end = 0;
+    int row = 0, col = 0;
+    write_all(STDOUT_FILENO, "\x1b[6n", 4);
+
+    for (int attempt = 0; attempt < 8; attempt++) {
+        struct pollfd pfd = {.fd = STDIN_FILENO, .events = POLLIN};
+        int rc = poll(&pfd, 1, 5);
+        if (rc < 0 && errno == EINTR) continue;
+        if (rc <= 0) continue;
+        for (;;) {
+            ssize_t n = read(STDIN_FILENO, buf + len, sizeof(buf) - len);
+            if (n > 0) {
+                len += (size_t)n;
+                if (find_cpr_reply(buf, len, &start, &end, &row, &col)) {
+                    if (start) editor_queue_bytes(ed, buf, start);
+                    if (end < len) editor_queue_bytes(ed, buf + end, len - end);
+                    (void)row;
+                    *col_out = col;
+                    return col > 0;
+                }
+                if (len == sizeof(buf)) break;
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            break;
+        }
+    }
+
+    if (len) editor_queue_bytes(ed, buf, len);
+    return false;
+}
+
 static void editor_move_to_output_cursor(agent_editor *ed) {
     char seq[64];
     write_all(STDOUT_FILENO, "\x1b[1A", 4);
-    int n = snprintf(seq, sizeof(seq), "\x1b[%dG", ed->cursor.output_col + 1);
+    int n = snprintf(seq, sizeof(seq), "\x1b[%dG", ed->output_col + 1);
     if (n > 0) write_all(STDOUT_FILENO, seq, (size_t)n);
 }
 
@@ -11141,12 +13120,14 @@ static bool editor_set_scroll_layout(agent_editor *ed, int reserved_rows,
      * lines.  If the prompt shrinks, no output is restored; the output region
      * simply grows downward and the prompt/status block remains bottom
      * anchored. */
+    bool scrolled_output = false;
     if (scroll_on_grow &&
         ed->term_rows == rows && ed->term_cols == cols &&
         ed->output_bottom > 0 && output_bottom < ed->output_bottom)
     {
         editor_scroll_output_up(ed->output_bottom,
                                 ed->output_bottom - output_bottom);
+        scrolled_output = true;
     }
 
     editor_set_scroll_margin(output_bottom);
@@ -11157,6 +13138,7 @@ static bool editor_set_scroll_layout(agent_editor *ed, int reserved_rows,
     ed->prompt_row = prompt_row;
     ed->reserved_rows = reserved_rows;
     ed->output_cursor_saved = false;
+    ed->output_at_scroll_boundary = scrolled_output;
 
     for (int row = prompt_row; row <= rows; row++)
         editor_clear_row(row);
@@ -11165,7 +13147,7 @@ static bool editor_set_scroll_layout(agent_editor *ed, int reserved_rows,
      * the scroll above moved that partial line up with its column intact.
      * Preserve that column when saving the new output cursor; otherwise the
      * next token resumes at column 1 and overwrites the line it was extending. */
-    int output_col = ed->cursor.output_line_open ? ed->cursor.output_col + 1 : 1;
+    int output_col = ed->output_line_open ? ed->output_col + 1 : 1;
     if (output_col < 1) output_col = 1;
     if (output_col > cols) output_col = cols;
     editor_csi_cursor(output_bottom, output_col);
@@ -11205,11 +13187,9 @@ static bool editor_configure_scroll_region(agent_editor *ed) {
     ed->prompt_row = 0;
     ed->reserved_rows = 0;
     ed->output_cursor_saved = false;
+    ed->output_at_scroll_boundary = false;
     ed->scroll_region = true;
-    if (!editor_set_scroll_layout(ed, 2, true, false)) {
-        ed->scroll_region = false;
-        return false;
-    }
+    if (!editor_set_scroll_layout(ed, 2, true, false)) return false;
 
     /* The agent prints backend startup lines before the editor exists.  Once
      * the scroll region is installed, create an append line at the bottom of
@@ -11235,14 +13215,13 @@ static void editor_restore_terminal_layout(agent_editor *ed) {
     ed->term_rows = ed->term_cols = 0;
     ed->output_bottom = ed->prompt_row = 0;
     ed->reserved_rows = 0;
+    ed->output_at_scroll_boundary = false;
 }
 
 /* Start linenoise in nonblocking mode and install the status footer. */
 static int editor_start(agent_editor *ed, const char *prompt,
                         const char *status, const char *initial) {
-    size_t cap = ed->input ? ed->edit.buflen + 1 : AGENT_INPUT_INITIAL_BUFLEN;
-    char *input = ed->input ? ed->input : xmalloc(cap);
-    ed->input = NULL;
+    char *input = xmalloc(AGENT_INPUT_INITIAL_BUFLEN);
     snprintf(ed->prompt, sizeof(ed->prompt), "%s", prompt);
     snprintf(ed->status, sizeof(ed->status), "%s", status ? status : "");
     bool had_scroll_region = ed->scroll_region;
@@ -11253,7 +13232,7 @@ static int editor_start(agent_editor *ed, const char *prompt,
         editor_move_to_prompt_row(ed);
     }
     if (linenoiseEditStart(&ed->edit, STDIN_FILENO, STDOUT_FILENO,
-                           input, cap, ed->prompt) != 0)
+                           input, AGENT_INPUT_INITIAL_BUFLEN, ed->prompt) != 0)
     {
         editor_restore_terminal_layout(ed);
         free(input);
@@ -11271,22 +13250,29 @@ static int editor_start(agent_editor *ed, const char *prompt,
         linenoiseHide(&ed->edit);
         linenoiseShow(&ed->edit);
     }
+    ed->input = input;
     ed->edit.buflen_max = AGENT_INPUT_MAX_BUFLEN;
     ed->active = true;
-    /* A tty can share one open file description across stdin/out/err.
-     * Setting O_NONBLOCK on stdin can truncate the closing redraw bytes. */
-    ed->edit.queued_only = 1;
+    if (set_nonblock(STDIN_FILENO, true, &ed->old_stdin_flags) != 0)
+        ed->old_stdin_flags = -1;
     if (initial && initial[0]) linenoiseEditInsert(&ed->edit, initial, strlen(initial));
     ed->hidden = false;
-    ed->cursor = (agent_cursor){0};
+    ed->output_line_open = false;
     ed->prompt_below_output = false;
-    ed->edit.input = ed->pending;
-    ed->pending = (struct linenoiseInput){0};
-    ed->cancel_key = ed->edit_key = false;
+    ed->output_col = 0;
+    ed->output_pending_wrap = false;
+    ed->output_utf8_len = 0;
+    ed->output_escape = 0;
+    ed->output_zwj = ed->output_regional = false;
+    ed->output_glyph_width = 0;
+    ed->cpr_len = 0;
+    ed->paste_open = false;
+    ed->paste_start_pending = false;
+    ed->paste_tail_len = 0;
     return 0;
 }
 
-/* Stop the live editor. */
+/* Stop the live editor and restore stdin flags. */
 static void editor_stop(agent_editor *ed) {
     if (!ed->active) return;
     if (ed->deferred_output.len)
@@ -11297,13 +13283,24 @@ static void editor_stop(agent_editor *ed) {
      * prompt+input duplicated above the fresh prompt. */
     if (!ed->hidden && (isatty(ed->edit.ifd) || getenv("LINENOISE_ASSUME_TTY")))
         editor_hide(ed);
-    /* A single read can span several commands. Keep the unread suffix
-     * across editor restarts, including any incomplete cursor report. */
-    ed->pending = ed->edit.input;
-    ed->edit.input = (struct linenoiseInput){0};
     linenoiseEditStop(&ed->edit);
-    ed->input = ed->edit.buf;
+    if (ed->old_stdin_flags >= 0) fcntl(STDIN_FILENO, F_SETFL, ed->old_stdin_flags);
+    free(ed->edit.buf);
+    ed->input = NULL;
     ed->active = false;
+    ed->hidden = false;
+    ed->output_line_open = false;
+    ed->prompt_below_output = false;
+    ed->output_col = 0;
+    ed->output_pending_wrap = false;
+    ed->output_utf8_len = 0;
+    ed->output_escape = 0;
+    ed->output_zwj = ed->output_regional = false;
+    ed->output_glyph_width = 0;
+    ed->cpr_len = 0;
+    ed->paste_open = false;
+    ed->paste_start_pending = false;
+    ed->paste_tail_len = 0;
 }
 
 /* Hide the live prompt before model output is written.  In scroll-region mode
@@ -11338,7 +13335,7 @@ static void editor_show(agent_editor *ed) {
         ed->hidden = false;
         return;
     }
-    if (ed->cursor.output_line_open) {
+    if (ed->output_line_open) {
         write_all(STDOUT_FILENO, "\r\n", 2);
         ed->prompt_below_output = true;
     } else {
@@ -11431,28 +13428,22 @@ static bool editor_write_scroll_output_preserve_prompt(agent_editor *ed,
                                                        const char *text,
                                                        size_t len,
                                                        bool settle_boundary) {
-    /* Exact-width packets can keep the cursor at the right margin
-     * for a whole stream. Scan only new bytes until a resize. */
-    if (!ed->deferred_output.len || ed->deferred_cols != ed->edit.cols) {
-        ed->deferred_cols = ed->edit.cols;
-        ed->deferred = ed->cursor;
-        editor_note_output(&ed->deferred, (int)ed->edit.cols,
-                           ed->deferred_output.ptr, ed->deferred_output.len);
-    }
-    agent_buf_append(&ed->deferred_output, text, len);
+    agent_input_buf_append(&ed->deferred_output, text, len);
     if (!ed->deferred_output.len) return false;
-    editor_note_output(&ed->deferred, (int)ed->edit.cols, text, len);
-    agent_cursor predicted = ed->deferred;
+
+    agent_editor predicted = *ed;
+    editor_note_output(&predicted, ed->deferred_output.ptr,
+                       ed->deferred_output.len);
     if ((predicted.output_utf8_len || predicted.output_escape) && settle_boundary) {
         if (predicted.output_utf8_len) {
             ed->deferred_output.len -= predicted.output_utf8_len;
-            agent_buf_append(&ed->deferred_output, "\xef\xbf\xbd", 3);
+            agent_input_buf_append(&ed->deferred_output, "\xef\xbf\xbd", 3);
         } else {
             while (ed->deferred_output.len &&
                    ed->deferred_output.ptr[--ed->deferred_output.len] != 0x1b) {}
         }
-        predicted = ed->cursor;
-        editor_note_output(&predicted, (int)ed->edit.cols, ed->deferred_output.ptr, ed->deferred_output.len);
+        predicted = *ed;
+        editor_note_output(&predicted, ed->deferred_output.ptr, ed->deferred_output.len);
     }
     bool at_boundary = predicted.output_pending_wrap;
     if (predicted.output_utf8_len || predicted.output_escape) return false;
@@ -11465,20 +13456,22 @@ static bool editor_write_scroll_output_preserve_prompt(agent_editor *ed,
     editor_restore_output_cursor(ed);
     editor_write_terminal_text(ed->deferred_output.ptr,
                                ed->deferred_output.len);
-    ed->cursor = predicted;
+    editor_note_output(ed, ed->deferred_output.ptr,
+                       ed->deferred_output.len);
     if (at_boundary) {
         /* ESC 7/8 does not preserve a terminal's pending auto-wrap flag.  At
          * the end of a turn, settle it explicitly before saving the cursor. */
         write_all(STDOUT_FILENO, "\r\n", 2);
-        ed->cursor.output_col = 0;
-        ed->cursor.output_line_open = false;
-        ed->cursor.output_pending_wrap = false;
+        ed->output_col = 0;
+        ed->output_line_open = false;
+        ed->output_pending_wrap = false;
     }
-    ed->deferred_output.len = 0;
+    agent_input_buf_free(&ed->deferred_output);
     editor_save_output_cursor(ed);
     write_all(STDOUT_FILENO, "\x1b[0m", 4);
     editor_move_to_prompt_cursor(ed);
     linenoiseEndUpdate();
+    ed->output_at_scroll_boundary = true;
     return true;
 }
 
@@ -11509,27 +13502,26 @@ static void test_agent_terminal_wrap_output_is_deferred(void) {
     AGENT_TEST_ASSERT(!editor_write_scroll_output_preserve_prompt(
         &ed, line, sizeof(line), false));
     AGENT_TEST_ASSERT(ed.deferred_output.len == sizeof(line));
-    AGENT_TEST_ASSERT(ed.cursor.output_col == 0);
-    AGENT_TEST_ASSERT(!ed.cursor.output_line_open);
+    AGENT_TEST_ASSERT(ed.output_col == 0);
+    AGENT_TEST_ASSERT(!ed.output_line_open);
 
     AGENT_TEST_ASSERT(editor_write_scroll_output_preserve_prompt(
         &ed, "y", 1, false));
     AGENT_TEST_ASSERT(ed.deferred_output.len == 0);
-    AGENT_TEST_ASSERT(ed.cursor.output_col == 1);
-    AGENT_TEST_ASSERT(ed.cursor.output_line_open);
+    AGENT_TEST_ASSERT(ed.output_col == 1);
+    AGENT_TEST_ASSERT(ed.output_line_open);
 
-    ed.cursor.output_col = 0;
-    ed.cursor.output_line_open = false;
+    ed.output_col = 0;
+    ed.output_line_open = false;
     AGENT_TEST_ASSERT(editor_write_scroll_output_preserve_prompt(
         &ed, line, sizeof(line), true));
     AGENT_TEST_ASSERT(ed.deferred_output.len == 0);
-    AGENT_TEST_ASSERT(ed.cursor.output_col == 0);
-    AGENT_TEST_ASSERT(!ed.cursor.output_line_open);
+    AGENT_TEST_ASSERT(ed.output_col == 0);
+    AGENT_TEST_ASSERT(!ed.output_line_open);
 
     AGENT_TEST_ASSERT(!editor_write_scroll_output_preserve_prompt(&ed, "\xe4", 1, false));
     AGENT_TEST_ASSERT(editor_write_scroll_output_preserve_prompt(&ed, NULL, 0, true));
-    AGENT_TEST_ASSERT(ed.deferred_output.len == 0 && ed.cursor.output_utf8_len == 0);
-    agent_buf_free(&ed.deferred_output);
+    AGENT_TEST_ASSERT(ed.deferred_output.len == 0 && ed.output_utf8_len == 0);
     AGENT_TEST_ASSERT(dup2(saved_stdout, STDOUT_FILENO) >= 0);
     close(saved_stdout);
     fclose(sink);
@@ -11562,8 +13554,26 @@ static void editor_write_async(agent_editor *ed, const char *text, size_t len,
     editor_hide(ed);
     if (len) {
         editor_write_terminal_text(text, len);
-        if (!ed->scroll_region)
-            editor_note_output(&ed->cursor, (int)ed->edit.cols, text, len);
+        if (ed->scroll_region) ed->output_at_scroll_boundary = true;
+        if (!ed->scroll_region) {
+            if (text[len - 1] == '\n' || text[len - 1] == '\r') {
+                ed->output_col = 0;
+                ed->output_line_open = false;
+            } else {
+                int col = 0;
+                if (editor_query_cursor(ed, &col)) {
+                    int cols = ed->edit.cols > 0 ? (int)ed->edit.cols : 80;
+                    ed->output_col = col > 0 ? col - 1 : 0;
+                    ed->output_line_open = true;
+                    if (ed->output_col + 1 >= cols) {
+                        write_all(STDOUT_FILENO, "\r\n", 2);
+                        ed->output_col = 0;
+                    }
+                } else {
+                    editor_note_output(ed, text, len);
+                }
+            }
+        }
     }
     if (ed->active) {
         editor_update_prompt(ed, prompt);
@@ -11602,6 +13612,7 @@ static void runtime_help(void) {
     puts("  /history [N] Show N recent user turns from the current session.");
     puts("  /power N     Set GPU duty cycle percentage, 1..100.");
     puts("  /hints on|off Enable or disable brief programming hints; starts off.");
+    puts("  /loop-escaping [on|off]  Show or change automatic escape from thinking loops.");
     puts("  /steer [F]   Show or set FFN steering for subsequent tokens.");
     puts("  /new         Start a fresh session from the system prompt.");
     puts("  /quit, /exit Exit.");
@@ -11643,7 +13654,9 @@ static void editor_write_welcome_banner(agent_editor *editor,
     editor_write_async(editor, banner, strlen(banner), prompt, statusline, true);
 }
 
-/* An interactive or piped input source needs an independent reader. */
+/* Initialize the worker, cache directory, sysprompt checkpoint path, trace file,
+ * and model thread.  After this returns, all DS4 session mutation happens on
+ * the worker thread. */
 static int agent_worker_init(agent_worker *w, ds4_engine *engine, agent_config *cfg) {
     memset(w, 0, sizeof(*w));
     w->engine = engine;
@@ -11653,13 +13666,14 @@ static int agent_worker_init(agent_worker *w, ds4_engine *engine, agent_config *
     pthread_mutex_init(&w->mu, NULL);
     pthread_cond_init(&w->cond, NULL);
     w->status.state = AGENT_WORKER_IDLE;
-    w->foreground = cfg->non_interactive && cfg->gen.prompt;
-    if (!w->foreground && agent_pipe(w->wake_fd, true)) return -1;
+    if (pipe(w->wake_fd) != 0) return -1;
+    int old_flags;
+    set_nonblock(w->wake_fd[0], true, &old_flags);
+    set_nonblock(w->wake_fd[1], true, &old_flags);
     if (ds4_session_create(&w->session, engine, cfg->gen.ctx_size) != 0) {
         fprintf(stderr, "ds4-agent: session backend is required\n");
         return -1;
     }
-    w->status.ctx_size = agent_worker_effective_ctx_size(w);
     w->cache_dir = agent_default_cache_dir();
     if (!agent_mkdir_p(w->cache_dir)) {
         fprintf(stderr, "ds4-agent: failed to create %s: %s\n",
@@ -11686,7 +13700,7 @@ static int agent_worker_init(agent_worker *w, ds4_engine *engine, agent_config *
             return -1;
         }
     }
-    if (!w->foreground && pthread_create(&w->thread, NULL, worker_main, w) != 0) return -1;
+    if (pthread_create(&w->thread, NULL, worker_main, w) != 0) return -1;
     return 0;
 }
 
@@ -11695,12 +13709,11 @@ static int agent_worker_init(agent_worker *w, ds4_engine *engine, agent_config *
 static void agent_worker_free(agent_worker *w) {
     worker_stop(w);
     if (w->thread) pthread_join(w->thread, NULL);
-    agent_clear_versions(w);
     agent_bash_jobs_free(w);
     ds4_web_free(w->web);
     ds4_session_free(w->session);
     ds4_tokens_free(&w->transcript);
-    agent_worker_images_clear(w);
+    agent_images_free(&w->images);
     chatlog_close(&w->chatlog);
     free(w->cache_dir);
     free(w->sysprompt_path);
@@ -11712,7 +13725,6 @@ static void agent_worker_free(agent_worker *w) {
     if (w->trace) fclose(w->trace);
     free(w->cmd_text);
     free(w->out);
-    free(w->display);
     pthread_cond_destroy(&w->cond);
     pthread_mutex_destroy(&w->mu);
 }
@@ -11778,7 +13790,17 @@ static bool agent_prompt_yes_no_ex(const char *prompt,
             }
             if (rc < 0) return false;
         }
-        if (!fgets(buf, sizeof(buf), stdin)) return false;
+        /* stdin may be in non-blocking mode (set by editor_start).
+         * Temporarily switch to blocking so fgets can wait for input. */
+        int saved_flags = fcntl(STDIN_FILENO, F_GETFL, 0);
+        if (saved_flags >= 0 && (saved_flags & O_NONBLOCK)) {
+            fcntl(STDIN_FILENO, F_SETFL, saved_flags & ~O_NONBLOCK);
+        }
+        bool got_line = fgets(buf, sizeof(buf), stdin) != NULL;
+        if (saved_flags >= 0 && (saved_flags & O_NONBLOCK)) {
+            fcntl(STDIN_FILENO, F_SETFL, saved_flags);
+        }
+        if (!got_line) return false;
         char *p = buf;
         while (*p == ' ' || *p == '\t') p++;
         if (*p == 'y' || *p == 'Y') return true;
@@ -11801,6 +13823,25 @@ static bool agent_maybe_save_before_leaving_session(agent_worker *w) {
     return agent_prompt_yes_no("Continue anyway? (y/n) ");
 }
 
+typedef enum {
+    AGENT_EXIT_CANCEL,
+    AGENT_EXIT_CLEAN,
+    AGENT_EXIT_NOW,
+} agent_exit_save_result;
+
+/* Process exit is different from /new or /switch: once the terminal is already
+ * restored, declining the save can terminate immediately and let the OS reclaim
+ * model/Metal resources instead of waiting for orderly teardown. */
+static agent_exit_save_result agent_maybe_save_before_exiting(agent_worker *w) {
+    if (!agent_worker_needs_save(w)) return AGENT_EXIT_CLEAN;
+    if (!agent_prompt_yes_no("Save current session? (y/n) ")) return AGENT_EXIT_NOW;
+    char err[160] = {0};
+    if (agent_worker_save_session(w, err, sizeof(err))) return AGENT_EXIT_CLEAN;
+    printf("save failed: %s\n", err);
+    return agent_prompt_yes_no("Continue anyway? (y/n) ") ?
+        AGENT_EXIT_NOW : AGENT_EXIT_CANCEL;
+}
+
 /* ============================================================================
  * Interactive Runtime Loop
  * ============================================================================
@@ -11811,13 +13852,13 @@ static void agent_noninteractive_marker(const char *msg) {
     write_all(STDERR_FILENO, "\n", 1);
 }
 
-static int agent_read_stdin_available(agent_buf *in, bool *eof) {
+static int agent_read_stdin_available(agent_input_buf *in, bool *eof) {
     char buf[4096];
     for (;;) {
         ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
         if (n > 0) {
-            agent_buf_append(in, buf, (size_t)n);
-            return 0;
+            agent_input_buf_append(in, buf, (size_t)n);
+            continue;
         }
         if (n == 0) {
             *eof = true;
@@ -11830,71 +13871,57 @@ static int agent_read_stdin_available(agent_buf *in, bool *eof) {
     }
 }
 
-#include "agent_check.h"
-
-/* One-shot requests have no competing input. The owner can stream output,
- * run the checker and submit its one retry without any thread handoff. */
-static int run_agent_once(agent_worker *w) {
-    char feedback[1280];
-    const char *prompt = w->cfg->gen.prompt;
-    if (!worker_startup(w)) goto failed;
-    for (;;) {
-        worker_begin_turn(w);
-        w->check_complete = false;
-        if (worker_dispatch(w, prompt)) break;
-        int check = w->cfg->check_path ? agent_project_check(w, feedback) : 0;
-        if (w->cfg->check_path && !check && !w->check_complete) {
-            fprintf(stderr, "ds4-agent: project passed but the assistant did not finish\n");
-            check = -1;
-        }
-        agent_drain_output(w, check ? STDERR_FILENO : STDOUT_FILENO);
-        if (check <= 0) return check != 0;
-        prompt = feedback;
-    }
-failed:
-    agent_drain_output(w, w->cfg->check_path ? STDERR_FILENO : STDOUT_FILENO);
-    fprintf(stderr, "ds4-agent: %s\n", w->status.error[0] ? w->status.error : "worker error");
-    return 1;
-}
-
-/* Stdin mode separates prompts by a 200 ms quiet interval. Keep collecting
- * input during inference, including while an external tool is running. */
+/* Headless mode is intentionally just another front-end for the same worker.
+ * With -p/--prompt it is a one-shot execution.  Without -p it becomes a small
+ * stdin protocol: announce readiness on stderr, collect bytes until stdin has
+ * been quiet for 200 ms, submit that buffer as one prompt, and keep reading so
+ * later input can be queued while the model is still working. */
 static int run_agent_non_interactive(ds4_engine *engine, agent_config *cfg) {
-    static agent_worker worker;
-    if (agent_worker_init(&worker, engine, cfg) != 0) {
-        agent_worker_free(&worker);
-        return 1;
-    }
-    if (worker.foreground) {
-        int result = run_agent_once(&worker);
-        agent_worker_free(&worker);
-        return result;
-    }
+    agent_worker worker;
+    if (agent_worker_init(&worker, engine, cfg) != 0) return 1;
+
+    const bool one_shot = cfg->gen.prompt != NULL;
+    bool one_shot_submitted = false;
     bool stdin_eof = false;
     bool waiting_announced = false;
-    agent_buf input = {0};
+    bool stdin_nonblock = false;
+    int old_stdin_flags = 0;
+    agent_input_buf input = {0};
     agent_prompt_queue queue = {0};
     double quiet_deadline = 0.0;
     int rc = 0;
 
-    while (true) {
-        pthread_mutex_lock(&worker.mu);
-        bool initialized = worker.initialized;
-        bool idle = worker_idle_locked(&worker);
-        pthread_mutex_unlock(&worker.mu);
+    if (!one_shot) {
+        if (set_nonblock(STDIN_FILENO, true, &old_stdin_flags) != 0) {
+            perror("ds4-agent: nonblocking stdin");
+            agent_worker_free(&worker);
+            return 1;
+        }
+        stdin_nonblock = true;
+    }
 
-        if (queue.len && idle) {
+    while (true) {
+        bool initialized = worker_is_initialized(&worker, NULL);
+        bool idle = worker_is_idle(&worker);
+
+        if (one_shot && !one_shot_submitted && initialized) {
+            if (worker_submit(&worker, cfg->gen.prompt))
+                one_shot_submitted = true;
+            idle = false;
+        }
+
+        if (!one_shot && queue.len && idle) {
             char *queued = agent_prompt_queue_take_all(&queue);
             if (worker_submit(&worker, queued)) {
                 idle = false;
             } else {
-                agent_prompt_queue_insert(&queue, queued, true);
+                agent_prompt_queue_push_front(&queue, queued);
                 queued = NULL;
             }
             free(queued);
         }
 
-        if (initialized && idle && !queue.len &&
+        if (!one_shot && initialized && idle && !queue.len &&
             input.len == 0 && !stdin_eof && !waiting_announced)
         {
             agent_noninteractive_marker("+DWARFSTAR_WAITING");
@@ -11902,7 +13929,7 @@ static int run_agent_non_interactive(ds4_engine *engine, agent_config *cfg) {
         }
 
         int timeout_ms = -1;
-        if (input.len > 0) {
+        if (!one_shot && input.len > 0) {
             double rem = quiet_deadline - now_sec();
             timeout_ms = rem <= 0.0 ? 0 : (int)(rem * 1000.0) + 1;
         }
@@ -11912,7 +13939,7 @@ static int run_agent_non_interactive(ds4_engine *engine, agent_config *cfg) {
         int wake_idx = nfds;
         pfd[nfds++] = (struct pollfd){.fd = worker.wake_fd[0], .events = POLLIN};
         int stdin_idx = -1;
-        if (initialized && !stdin_eof) {
+        if (!one_shot && initialized && !stdin_eof) {
             stdin_idx = nfds;
             pfd[nfds++] = (struct pollfd){.fd = STDIN_FILENO, .events = POLLIN};
         }
@@ -11941,10 +13968,11 @@ static int run_agent_non_interactive(ds4_engine *engine, agent_config *cfg) {
         size_t out_len = 0;
         agent_status st = {0};
         worker_consume(&worker, &out, &out_len, &st);
-        if (out_len) {
+        if (out && out_len) {
             write_all(STDOUT_FILENO, out, out_len);
             fflush(stdout);
         }
+        free(out);
 
         if (worker_take_queued_user_drain_request(&worker)) {
             char *queued = agent_prompt_queue_take_all(&queue);
@@ -11958,25 +13986,42 @@ static int run_agent_non_interactive(ds4_engine *engine, agent_config *cfg) {
             break;
         }
 
-        if (input.len > 0 &&
+        if (!one_shot && input.len > 0 &&
             (stdin_eof || now_sec() >= quiet_deadline))
         {
-            char *prompt = agent_buf_take(&input);
-            if (!queue.len && worker_submit(&worker, prompt)) {
-                free(prompt);
+            char *prompt = agent_input_buf_take(&input);
+            if (worker_is_idle(&worker) && queue.len == 0) {
+                if (!worker_submit(&worker, prompt)) {
+                    agent_prompt_queue_push(&queue, prompt);
+                    agent_noninteractive_marker("+DWARFSTAR_QUEUED");
+                }
             } else {
-                agent_prompt_queue_insert(&queue, prompt, false);
+                agent_prompt_queue_push(&queue, prompt);
                 agent_noninteractive_marker("+DWARFSTAR_QUEUED");
             }
+            free(prompt);
             waiting_announced = false;
-            continue; /* The status snapshot predates this submission. */
         }
 
-        if (stdin_eof && !input.len && !queue.len && st.state == AGENT_WORKER_IDLE)
+        if (one_shot && one_shot_submitted && worker_is_idle(&worker)) break;
+        if (!one_shot && stdin_eof && input.len == 0 &&
+            queue.len == 0 && worker_is_idle(&worker))
             break;
     }
 
-    agent_buf_free(&input);
+    /* Drain anything published between the final status transition and the
+     * loop exit.  This keeps stdout complete without adding another protocol. */
+    char *out = NULL;
+    size_t out_len = 0;
+    worker_consume(&worker, &out, &out_len, NULL);
+    if (out && out_len) {
+        write_all(STDOUT_FILENO, out, out_len);
+        fflush(stdout);
+    }
+    free(out);
+
+    if (stdin_nonblock) fcntl(STDIN_FILENO, F_SETFL, old_stdin_flags);
+    agent_input_buf_free(&input);
     agent_prompt_queue_free(&queue);
     agent_worker_free(&worker);
     return rc;
@@ -11987,10 +14032,7 @@ static int run_agent_non_interactive(ds4_engine *engine, agent_config *cfg) {
  * model output, and tool output never race each other. */
 static int run_agent(ds4_engine *engine, agent_config *cfg) {
     agent_worker worker;
-    if (agent_worker_init(&worker, engine, cfg) != 0) {
-        agent_worker_free(&worker);
-        return 1;
-    }
+    if (agent_worker_init(&worker, engine, cfg) != 0) return 1;
 
     char hist[PATH_MAX];
     const char *home = getenv("HOME");
@@ -12027,7 +14069,6 @@ static int run_agent(ds4_engine *engine, agent_config *cfg) {
 
     bool running = true;
     bool exit_save_handled = false;
-    agent_signal_writer = worker.wake_fd[1];
     bool show_welcome_after_restart = false;
     bool force_status_redraw_after_restart = false;
     char *restore_line = NULL;
@@ -12041,25 +14082,34 @@ static int run_agent(ds4_engine *engine, agent_config *cfg) {
             {.fd = STDIN_FILENO, .events = POLLIN},
             {.fd = worker.wake_fd[0], .events = POLLIN},
         };
-        int timeout = -1;
-        if (agent_sigint || (!editor.paste_open && linenoiseEditQueuedInput(&editor.edit)))
-            timeout = 0;
-        else if (!editor.hidden && (editor.prompt_dirty || editor.status_dirty))
-            timeout = (int)ceil(1000 * fmax(0, editor.last_prompt_redraw_time +
-                                              AGENT_STATUS_REDRAW_INTERVAL_SEC - now_sec()));
+        int timeout = (!editor.paste_open && !editor.paste_start_pending &&
+                       linenoiseEditQueuedInput(&editor.edit) > 0) ? 0 : 100;
         int rc = poll(pfd, 2, timeout);
         if (rc < 0 && errno != EINTR) break;
 
-        if (rc > 0 && (pfd[0].revents & (POLLHUP | POLLERR | POLLNVAL)) &&
-            !(pfd[0].revents & POLLIN)) break;
-        if (rc > 0 && (pfd[0].revents & POLLIN) && !editor_read_stdin(&editor, queue.len != 0)) break;
-
-        if (agent_sigint || editor.cancel_key) {
+        if (agent_sigint) {
             agent_sigint = 0;
-            editor.cancel_key = false;
-            if (worker_is_idle(&worker)) editor_cancel_input_with_hint(&editor, prompt, statusline);
-            else worker_interrupt(&worker);
+            if (worker_is_idle(&worker)) {
+                editor_cancel_input_with_hint(&editor, prompt, statusline);
+            } else {
+                worker_interrupt(&worker);
+            }
         }
+
+        if (rc > 0 && (pfd[0].revents & POLLIN)) editor_read_stdin(&editor);
+
+        /* Linenoise runs the terminal in raw mode, so Ctrl+C normally arrives
+         * as byte 3 instead of SIGINT.  Handle it before worker output is
+         * drained and repainted; otherwise a busy decoding stream can leave the
+         * interrupt waiting behind a large terminal-output backlog. */
+        if (editor_take_queued_byte(&editor, 3)) { /* Ctrl+C */
+            if (!worker_is_idle(&worker)) {
+                worker_interrupt(&worker);
+            } else {
+                editor_cancel_input_with_hint(&editor, prompt, statusline);
+            }
+        }
+
         if (rc > 0 && (pfd[1].revents & POLLIN)) drain_wake_fd(worker.wake_fd[0]);
 
         char *out = NULL;
@@ -12068,21 +14118,24 @@ static int run_agent(ds4_engine *engine, agent_config *cfg) {
         build_prompt_text(&st, prompt, sizeof(prompt));
         int footer_cols = editor.edit.cols > 0 ? (int)editor.edit.cols : 80;
         build_footer_text(&st, &queue, footer_cols, statusline, sizeof(statusline));
-        bool finished = st.state == AGENT_WORKER_IDLE || st.state == AGENT_WORKER_ERROR ||
-                        st.state == AGENT_WORKER_STOPPED;
-        if (out_len || editor.deferred_output.len)
-            editor_write_async(&editor, out, out_len, prompt, statusline, finished);
-        else {
+        if ((out && out_len) || editor.deferred_output.len) {
+            bool force_show = st.state == AGENT_WORKER_IDLE ||
+                              st.state == AGENT_WORKER_ERROR ||
+                              st.state == AGENT_WORKER_STOPPED;
+            editor_write_async(&editor, out, out_len, prompt, statusline, force_show);
+        } else {
             editor_set_prompt_status(&editor, prompt, statusline);
-            if (finished) {
-                editor_flush_prompt_status(&editor, true);
-                if (editor.hidden) editor_show(&editor);
-            }
+            editor_flush_prompt_status(&editor, st.state == AGENT_WORKER_IDLE ||
+                                       st.state == AGENT_WORKER_ERROR || st.state == AGENT_WORKER_STOPPED);
+            if (editor.hidden && (st.state == AGENT_WORKER_IDLE ||
+                                  st.state == AGENT_WORKER_ERROR ||
+                                  st.state == AGENT_WORKER_STOPPED))
+                editor_show(&editor);
         }
         if (st.state == AGENT_WORKER_ERROR && st.error[0]) {
             char msg[320];
-            snprintf(msg, sizeof(msg), "\nds4-agent: %s\n", st.error);
-            editor_write_async(&editor, msg, strlen(msg),
+            int n = snprintf(msg, sizeof(msg), "\nds4-agent: %s\n", st.error);
+            editor_write_async(&editor, msg, n > 0 ? (size_t)n : 0,
                                prompt, statusline, true);
             pthread_mutex_lock(&worker.mu);
             worker.status.state = AGENT_WORKER_IDLE;
@@ -12091,6 +14144,7 @@ static int run_agent(ds4_engine *engine, agent_config *cfg) {
             worker.status.error[0] = '\0';
             pthread_mutex_unlock(&worker.mu);
         }
+        free(out);
 
         if (worker_take_queued_user_drain_request(&worker)) {
             char *echo = agent_prompt_queue_take_all_echo(&queue);
@@ -12127,9 +14181,8 @@ static int run_agent(ds4_engine *engine, agent_config *cfg) {
             build_prompt_text(&st, prompt, sizeof(prompt));
             int restart_cols = editor.edit.cols > 0 ? (int)editor.edit.cols : 80;
             build_footer_text(&st, &queue, restart_cols, statusline, sizeof(statusline));
-            int restarted = editor_start(&editor, prompt, statusline, saved_input);
+            editor_start(&editor, prompt, statusline, saved_input);
             free(saved_input);
-            if (restarted) break;
             continue;
         }
 
@@ -12150,16 +14203,14 @@ static int run_agent(ds4_engine *engine, agent_config *cfg) {
                 if (echo)
                     editor_write_async(&editor, echo, strlen(echo), prompt, statusline, true);
             } else {
-                agent_prompt_queue_insert(&queue, queued, true);
+                agent_prompt_queue_push_front(&queue, queued);
                 queued = NULL;
             }
             free(echo);
             free(queued);
         }
 
-        if (!queue.len) editor.edit_key = false;
-        if (editor.edit_key) {
-            editor.edit_key = false;
+        if (queue.len && editor_take_queued_byte(&editor, 24)) { /* Ctrl+X */
             char *queued = agent_prompt_queue_pop(&queue);
             editor_replace_input(&editor, queued);
             worker_get_status(&worker, &st);
@@ -12173,7 +14224,7 @@ static int run_agent(ds4_engine *engine, agent_config *cfg) {
             worker_interrupt(&worker);
         }
 
-        if (!editor.paste_open &&
+        if (!editor.paste_open && !editor.paste_start_pending &&
             linenoiseEditQueuedInput(&editor.edit) > 0)
         {
             if (editor.hidden) {
@@ -12205,8 +14256,8 @@ static int run_agent(ds4_engine *engine, agent_config *cfg) {
                 *end = '\0';
 
                 bool was_below_output = editor.prompt_below_output;
-                bool had_output_line_open = editor.cursor.output_line_open;
-                int saved_output_col = editor.cursor.output_col;
+                bool had_output_line_open = editor.output_line_open;
+                int saved_output_col = editor.output_col;
                 editor_stop(&editor);
                 bool busy = !worker_is_idle(&worker);
                 if (!cmd[0]) {
@@ -12258,11 +14309,30 @@ static int run_agent(ds4_engine *engine, agent_config *cfg) {
                         pthread_mutex_unlock(&worker.mu);
                         if (busy) printf("thinking change scheduled after this turn\n");
                     }
+                } else if (agent_slash_command_with_args(cmd, "/loop-escaping")) {
+                    char *arg = cmd + strlen("/loop-escaping");
+                    while (*arg == ' ' || *arg == '\t') arg++;
+                    /* The user can change this mid-sentence. Give the
+                     * confirmation its own line before streaming resumes. */
+                    if (busy || had_output_line_open) putchar('\n');
+                    bool enabled;
+                    if (*arg && !agent_parse_on_off(arg, &enabled)) {
+                        printf("usage: /loop-escaping [on|off]\n");
+                    } else {
+                        pthread_mutex_lock(&worker.mu);
+                        if (*arg) worker.cfg->loop_escaping = enabled;
+                        enabled = worker.cfg->loop_escaping;
+                        pthread_mutex_unlock(&worker.mu);
+                        printf("loop escaping %s\n", enabled ? "on" : "off");
+                    }
+                    fflush(stdout);
+                    editor_save_output_cursor(&editor);
+                    was_below_output = false;
                 } else if (agent_slash_command_with_args(cmd, "/hints")) {
                     char *arg = cmd + strlen("/hints");
                     while (*arg == ' ' || *arg == '\t') arg++;
                     bool enabled;
-                    if (!agent_parse_hints(arg, &enabled)) {
+                    if (!agent_parse_on_off(arg, &enabled)) {
                         printf("usage: /hints on|off\n");
                     } else {
                         pthread_mutex_lock(&worker.mu);
@@ -12300,11 +14370,22 @@ static int run_agent(ds4_engine *engine, agent_config *cfg) {
                 } else if (cmd[0] == '/' && busy) {
                     printf("command requires the model to be idle: %s\n", cmd);
                 } else if (!strcmp(cmd, "/quit") || !strcmp(cmd, "/exit")) {
+                    /* Stop the editor so raw mode and non-blocking stdin are
+                     * disabled before we prompt the user.  Then restore the
+                     * ANSI scroll region too; AGENT_EXIT_NOW exits directly. */
                     editor_stop(&editor);
                     editor_restore_terminal_layout(&editor);
-                    if (agent_maybe_save_before_leaving_session(&worker)) {
+                    agent_exit_save_result exit_save =
+                        agent_maybe_save_before_exiting(&worker);
+                    if (exit_save == AGENT_EXIT_NOW) {
+                        exit(0);
+                    } else if (exit_save == AGENT_EXIT_CLEAN) {
                         exit_save_handled = true;
                         running = false;
+                    } else {
+                        /* AGENT_EXIT_CANCEL: user declined to proceed after a
+                         * save failure.  Reopen the editor and continue. */
+                        editor_start(&editor, prompt, statusline, NULL);
                     }
                 } else if (!strcmp(cmd, "/new")) {
                     editor_restore_terminal_layout(&editor);
@@ -12389,7 +14470,7 @@ static int run_agent(ds4_engine *engine, agent_config *cfg) {
                                                    err, sizeof(err)))
                         printf("history failed: %s\n", err);
                 } else if (busy) {
-                    agent_prompt_queue_insert(&queue, xstrdup(cmd), false);
+                    agent_prompt_queue_push(&queue, cmd);
                 } else {
                     linenoiseHistoryAdd(cmd);
                     linenoiseHistorySave(hist);
@@ -12406,11 +14487,11 @@ static int run_agent(ds4_engine *engine, agent_config *cfg) {
                     build_prompt_text(&st, prompt, sizeof(prompt));
                     int restart_cols = editor.edit.cols > 0 ? (int)editor.edit.cols : 80;
                     build_footer_text(&st, &queue, restart_cols, statusline, sizeof(statusline));
-                    if (editor_start(&editor, prompt, statusline, restore_line)) break;
+                    editor_start(&editor, prompt, statusline, restore_line);
                     if (!editor.scroll_region && was_below_output) {
-                        editor.cursor.output_line_open = had_output_line_open;
+                        editor.output_line_open = had_output_line_open;
                         editor.prompt_below_output = was_below_output;
-                        editor.cursor.output_col = saved_output_col;
+                        editor.output_col = saved_output_col;
                     }
                     if (show_welcome_after_restart) {
                         editor_write_welcome_banner(&editor, cfg, prompt, statusline);
@@ -12431,28 +14512,20 @@ static int run_agent(ds4_engine *engine, agent_config *cfg) {
     free(restore_line);
     agent_prompt_queue_free(&queue);
     editor_stop(&editor);
-    free(editor.input);
-    free(editor.pending.data);
-    agent_buf_free(&editor.deferred_output);
     editor_restore_terminal_layout(&editor);
     linenoiseSetCompletionCallback(NULL);
     agent_completion_worker = NULL;
-    agent_signal_writer = -1;
-    if (!exit_save_handled) agent_maybe_save_before_leaving_session(&worker);
+    if (!exit_save_handled) {
+        agent_exit_save_result exit_save =
+            agent_maybe_save_before_exiting(&worker);
+        if (exit_save == AGENT_EXIT_NOW) exit(0);
+    }
     agent_worker_free(&worker);
     return 0;
 }
 
 #ifndef DS4_AGENT_TEST_NO_MAIN
-#if defined(__APPLE__) && !defined(DS4_NO_GPU)
-#include "hy4/agent.inc"
-#include "m1_entry.h"
-#endif
-
 int main(int argc, char **argv) {
-#if defined(__APPLE__) && !defined(DS4_NO_GPU)
-    m1_launch(argc, argv, false);
-#endif
     agent_config cfg = parse_options(argc, argv);
     if (cfg.chdir_path) {
         struct stat st;
@@ -12467,18 +14540,6 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-#if defined(__APPLE__) && !defined(DS4_NO_GPU)
-    bool use_hy4 = hy4_context(cfg.gen.ctx_size);
-    const double agent_start = now_sec();
-    static hy_agent hy;
-    hy.worker.cfg=&cfg;
-    int precheck=agent_precheck(&cfg);
-    if (precheck<=0) {
-        free(cfg.gen.prompt_owned);
-        ds4_prompt_prefix_free(&cfg.gen.prefix);
-        return precheck ? 1 : 0;
-    }
-#endif
     cfg.engine.context_size = cfg.gen.ctx_size;
     cfg.engine.placement_ctx_hint = cfg.gen.ctx_size;
     if (cfg.gpu_vram_arg || cfg.gpu_devices_arg) {
@@ -12518,19 +14579,6 @@ int main(int argc, char **argv) {
     } else if (ds4_engine_open(&engine, &cfg.engine) != 0) {
         return 1;
     }
-#if defined(__APPLE__) && !defined(DS4_NO_GPU)
-    if (use_hy4) {
-        int result = hy_run(engine, &hy);
-        ds4_engine_close(engine);
-        free(cfg.gen.prompt_owned);
-        ds4_prompt_prefix_free(&cfg.gen.prefix);
-        if (cfg.non_interactive)
-            fprintf(stderr,"ds4-agent: %.2f s total including model startup, tools and shutdown (exit %d), "
-                    "%llu generated tokens in %u completed model replies this run\n",
-                    now_sec()-agent_start,result,(unsigned long long)hy.generated,hy.replies);
-        return result;
-    }
-#endif
     if (ds4_think_mode_level(cfg.gen.think_mode) >= 0 && !ds4_engine_is_deepseek41(engine)) {
         fprintf(stderr, "ds4-agent: --think-level requires a DeepSeek V4.1 model\n");
         ds4_engine_close(engine);
@@ -12577,21 +14625,18 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    struct sigaction old_int, old_win;
+    struct sigaction old_int;
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sigemptyset(&sa.sa_mask);
     sa.sa_handler = agent_sigint_handler;
     bool sigint_installed = !cfg.non_interactive &&
         sigaction(SIGINT, &sa, &old_int) == 0;
-    bool winch_installed = !cfg.non_interactive &&
-        sigaction(SIGWINCH, &sa, &old_win) == 0;
 
     int rc = cfg.non_interactive ?
         run_agent_non_interactive(engine, &cfg) :
         run_agent(engine, &cfg);
 
-    if (winch_installed) sigaction(SIGWINCH, &old_win, NULL);
     if (sigint_installed) sigaction(SIGINT, &old_int, NULL);
     if (tp_leader) ds4_tp_send_stop(tp_leader);
     ds4_engine_close(engine);

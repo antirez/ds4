@@ -90,20 +90,42 @@ struct ds4_metal_args_flash_attn_ext {
     float    m1;
     int32_t  n_head_log2;
     float    logit_softcap;
-    int32_t  n_sink_rows;   // Zero for normal rows, otherwise heads per token
-    uint first_query, window;
 };
 
-typedef ds4_metal_args_flash_attn_ext ds4_metal_args_flash_attn_ext_vec;
-
-// A causal row sees a half-open interval. Its two endpoints are monotone,
-// also when several rows represent different heads of the same token.
-// The union over eight rows is contiguous for every positive window.
-static inline int2 ds4_visible_keys(constant ds4_metal_args_flash_attn_ext &a,int row) {
-    const ulong end=ulong(a.first_query)+uint(row)/uint(max(1,a.n_sink_rows))+1;
-    const ulong begin=a.window && end>a.window ? end-a.window : 0;
-    return int2(min(begin,ulong(a.ne11)),min(end,ulong(a.ne11)));
-}
+struct ds4_metal_args_flash_attn_ext_vec {
+    int32_t  ne01;
+    int32_t  ne02;
+    int32_t  ne03;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  ne11;
+    int32_t  ne_12_2;
+    int32_t  ne_12_3;
+    int32_t  ns10;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+    int32_t  ns20;
+    uint64_t nb21;
+    uint64_t nb22;
+    uint64_t nb23;
+    int32_t  ne31;
+    int32_t  ne32;
+    int32_t  ne33;
+    uint64_t nb31;
+    uint64_t nb32;
+    uint64_t nb33;
+    int32_t  ne1;
+    int32_t  ne2;
+    int32_t  ne3;
+    float    scale;
+    float    max_bias;
+    float    m0;
+    float    m1;
+    int32_t  n_head_log2;
+    float    logit_softcap;
+};
 
 struct ds4_metal_args_flash_attn_ext_vec_reduce {
     int32_t nrows;
@@ -251,9 +273,38 @@ constant int32_t FC_flash_attn_ext_ns10 [[function_constant(FC_FLASH_ATTN_EXT + 
 constant int32_t FC_flash_attn_ext_ns20 [[function_constant(FC_FLASH_ATTN_EXT + 21)]];
 constant int32_t FC_flash_attn_ext_nsg  [[function_constant(FC_FLASH_ATTN_EXT + 22)]];
 
-// Prefill consumes half keys and values and accumulates in float for all
-// three supported geometries. A SIMD group owns 32 pairs of mask entries.
-template<short DK, short DV, short NSG>
+// DS4 non-vector FlashAttention. The only exported instance uses the model's
+// 512-wide F16 K/V rows; keeping the template body generic preserves the same
+// arithmetic for dense and compressed-attention prefill.
+template<
+    typename q_t,
+    typename q4_t,
+    typename q8x8_t,
+    typename k_t,
+    typename k4x4_t,
+    typename k8x8_t,
+    typename v_t,
+    typename v4x4_t,
+    typename v8x8_t,
+    typename qk_t,
+    typename qk8x8_t,
+    typename s_t,
+    typename s2_t,
+    typename s8x8_t,
+    typename o_t,
+    typename o4_t,
+    typename o8x8_t,
+    typename kd4x4_t,
+    short nl_k,
+    void (*deq_k)(device const kd4x4_t *, short, thread k4x4_t &),
+    typename vd4x4_t,
+    short nl_v,
+    void (*deq_v)(device const vd4x4_t *, short, thread v4x4_t &),
+    short DK,
+    short DV,
+    short Q,
+    short C,
+    short NSG>
 void kernel_flash_attn_ext_impl(
         constant ds4_metal_args_flash_attn_ext & args,
         device const char * q,
@@ -270,31 +321,58 @@ void kernel_flash_attn_ext_impl(
         ushort  sgitg) {
     const ushort iq3 = tgpig[2];
     const ushort iq2 = tgpig[1];
-    constexpr short Q=8, C=64;
-    const int iq1=int(tgpig[0])*Q;
+    const ushort iq1 = tgpig[0]*Q;
 
 #define NS10 (FC_flash_attn_ext_ns10)
 #define NS20 (FC_flash_attn_ext_ns20)
 
-    constexpr short DK4=DK/4, DK8=DK/8, DV4=DV/4;
-    constexpr short PV=DV, PV4=DV4, PV8=PV/8;
-    constexpr short NW=32, NQ=Q/NSG, SH=C;
-    static_assert(DK%16==0 && DV%128==0 && (NSG==4 || NSG==8),"Flash geometry");
+    constexpr short KV   = 8;
 
-    threadgroup half *sq=shmem_f16;
-    threadgroup half4 *sq4=(threadgroup half4 *)sq;
-    threadgroup float *so=(threadgroup float *)(sq+Q*DK);
-    threadgroup float4 *so4=(threadgroup float4 *)so;
-    threadgroup float *ss=so+Q*PV;
-    threadgroup float2 *ss2=(threadgroup float2 *)ss;
+    constexpr short DK4  = DK/4;
+    constexpr short DK8  = DK/8;
+    constexpr short DK16 = DK/16;
+    constexpr short DV4  = DV/4;
+    constexpr short DV16 = DV/16;
 
-    const int2 first=FC_flash_attn_ext_has_mask ? int2(0,args.ne11) : ds4_visible_keys(args,iq1);
-    const int2 last=FC_flash_attn_ext_has_mask ? first : ds4_visible_keys(args,min(iq1+Q-1,args.ne01-1));
-    const ulong mo=FC_flash_attn_ext_has_mask ?
-        (iq2%args.ne32)*args.nb32+(iq3%args.ne33)*args.nb33 : 0;
-    if (FC_flash_attn_ext_has_mask) {
-        const ulong nblk1=(args.ne01+Q-1)/Q, nblk0=(args.ne11+C-1)/C;
-        blk+=(((iq3%args.ne33)*args.ne32+(iq2%args.ne32))*nblk1+iq1/Q)*nblk0;
+    constexpr short PV   = PAD2(DV, 64);
+    constexpr short PV4  = PV/4;
+    constexpr short PV8  = PV/8;
+
+    constexpr short NW  = N_SIMDWIDTH;
+    constexpr short NQ  = Q/NSG;
+    constexpr short SH  = 2*C;
+
+    constexpr short TS = 2*SH;
+    constexpr short T  = DK + 2*PV;
+
+    threadgroup q_t  * sq  = (threadgroup q_t  *) (shmem_f16 + 0*T);
+    threadgroup q4_t * sq4 = (threadgroup q4_t *) (shmem_f16 + 0*T);
+    threadgroup o_t  * so  = (threadgroup o_t  *) (shmem_f16 + 0*T + Q*DK);
+    threadgroup o4_t * so4 = (threadgroup o4_t *) (shmem_f16 + 0*T + Q*DK);
+    threadgroup s_t  * ss  = (threadgroup s_t  *) (shmem_f16 + Q*T);
+    threadgroup s2_t * ss2 = (threadgroup s2_t *) (shmem_f16 + Q*T);
+
+    threadgroup k_t    * sk    = (threadgroup k_t    *) (shmem_f16 + sgitg*(4*16*KV) + Q*T + Q*TS);
+    threadgroup k4x4_t * sk4x4 = (threadgroup k4x4_t *) (shmem_f16 + sgitg*(4*16*KV) + Q*T + Q*TS);
+
+    threadgroup v_t    * sv    = (threadgroup v_t    *) (shmem_f16 + sgitg*(4*16*KV) + Q*T + Q*TS);
+    threadgroup v4x4_t * sv4x4 = (threadgroup v4x4_t *) (shmem_f16 + sgitg*(4*16*KV) + Q*T + Q*TS);
+
+    threadgroup half2 * sm2 = (threadgroup half2 *) (shmem_f16 + Q*T + 2*C);
+
+    device const half2 * pm2[NQ];
+
+    FOR_UNROLL (short jj = 0; jj < NQ; ++jj) {
+        const short j = jj*NSG + sgitg;
+
+        pm2[jj] = (device const half2 *) ((device const char *) mask + (iq1 + j)*args.nb31 + (iq2%args.ne32)*args.nb32 + (iq3%args.ne33)*args.nb33);
+    }
+
+    {
+        const int32_t nblk1 = ((args.ne01 + Q - 1)/Q);
+        const int32_t nblk0 = ((args.ne11 + C - 1)/C);
+
+        blk += (((iq3%args.ne33)*args.ne32 + (iq2%args.ne32))*nblk1 + iq1/Q)*nblk0;
     }
 
     {
@@ -310,10 +388,27 @@ void kernel_flash_attn_ext_impl(
     FOR_UNROLL (short jj = 0; jj < NQ; ++jj) {
         const short j = jj*NSG + sgitg;
 
-        device const float4 *q4=(device const float4 *)(q+j*args.nb01);
-        for (short i=tiisg;i<DK4;i+=NW)
-            sq4[j*DK4+i]=iq1+j<args.ne01 ? half4(q4[i]) : half4(0);
-        for (short i=tiisg;i<DV4;i+=NW) so4[j*DV4+i]=0;
+        device const float4 * q4 = (device const float4 *) ((device const char *) q + j*args.nb01);
+
+        for (short i = tiisg; i < DK4; i += NW) {
+            if (iq1 + j < args.ne01) {
+                sq4[j*DK4 + i] = (q4_t) q4[i];
+            } else {
+                sq4[j*DK4 + i] = 0;
+            }
+        }
+    }
+
+    FOR_UNROLL (short jj = 0; jj < NQ; ++jj) {
+        const short j = jj*NSG + sgitg;
+
+        for (short i = tiisg; i < DV4; i += NW) {
+            so4[j*PV4 + i] = 0;
+        }
+
+        for (short i = tiisg; i < SH; i += NW) {
+            ss[j*SH + i] = 0.0f;
+        }
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -334,35 +429,85 @@ void kernel_flash_attn_ext_impl(
             slope = pow(base, exph);
         }
 
-        for (int ic0 = first.x/C; ; ++ic0) {
+        for (int ic0 = 0; ; ++ic0) {
             int ic = ic0*C;
-            if (ic >= last.y) {
+            if (ic >= args.ne11) {
                 break;
             }
 
-            const char blk_cur=FC_flash_attn_ext_has_mask ? blk[ic0] :
-                                (ic>=last.x && ic+C<=first.y ? 2 : 1);
-            if (!blk_cur) continue;
-            const bool tail=FC_flash_attn_ext_has_kvpad && ic+C>args.ne11;
-            if (tail) {
-                // Match the same row stride on both sides of the tail.
-                // A GLM token already stores every head contiguously.
-                const bool interleaved=NS10>DK;
-                const ulong planes=interleaved ? 1 : args.ne_12_2;
-                const ulong plane=iq2/(args.ne02/args.ne_12_2) +
-                                  (iq3/(args.ne03/args.ne_12_3))*planes;
-                k=pad;
-                v=k+args.nb11*C*planes*args.ne_12_3;
-                mask=v+args.nb21*C*planes*args.ne_12_3;
-                k+=plane*(interleaved ? args.nb12 : args.nb11*C);
-                v+=plane*(interleaved ? args.nb22 : args.nb21*C);
+            if (FC_flash_attn_ext_has_kvpad && ic + C > args.ne11) {
+                k    = pad;
+                v    = k + args.nb11*C*args.ne_12_2*args.ne_12_3;
+                mask = v + args.nb21*C*args.ne_12_2*args.ne_12_3;
 
-                ic=0;
+                const short ikv2 = iq2/(args.ne02/args.ne_12_2);
+                const short ikv3 = iq3/(args.ne03/args.ne_12_3);
+
+                k += (ikv2 + ikv3*args.ne_12_2)*args.nb11*C;
+                v += (ikv2 + ikv3*args.ne_12_2)*args.nb21*C;
+
+                if (!FC_flash_attn_ext_has_mask) {
+                    threadgroup half * sm = (threadgroup half *) (sm2);
+
+                    FOR_UNROLL (short jj = 0; jj < NQ; ++jj) {
+                        const short j = jj*NSG + sgitg;
+
+                        for (short i = tiisg; i < C; i += NW) {
+                            if (ic + i >= args.ne11) {
+                                sm[2*j*SH + i] = -MAXHALF;
+                            }
+                        }
+                    }
+                } else {
+                    FOR_UNROLL (short jj = 0; jj < NQ; ++jj) {
+                        const short j = jj*NSG + sgitg;
+
+                        pm2[jj] = (device const half2 *) ((device const half *) mask +
+                                (iq1 + j)*C +
+                                (iq2%args.ne32)*(C*args.ne31) +
+                                (iq3%args.ne33)*(C*args.ne31*args.ne32));
+                    }
+                }
+
+                ic = 0;
             }
-            {
-                device      const half * pk = (device const half *) (k + ic*args.nb11);
-                threadgroup const half * pq = sq;
-                threadgroup       float * ps = ss;
+
+            char blk_cur = 1;
+
+            if (FC_flash_attn_ext_has_mask) {
+                blk_cur = blk[ic0];
+
+                if (blk_cur == 0) {
+                    FOR_UNROLL (short jj = 0; jj < NQ; ++jj) {
+                        pm2[jj] += NW;
+                    }
+
+                    continue;
+                }
+
+                if (blk_cur == 1) {
+                    FOR_UNROLL (short jj = 0; jj < NQ; ++jj) {
+                        const short j = jj*NSG + sgitg;
+
+                        if (FC_flash_attn_ext_bc_mask) {
+                            sm2[j*SH + tiisg] = (iq1 + j) < args.ne31 ? pm2[jj][tiisg] : half2(-MAXHALF, -MAXHALF);
+                        } else {
+                            sm2[j*SH + tiisg] = pm2[jj][tiisg];
+                        }
+
+                        pm2[jj] += NW;
+                    }
+                } else if (blk_cur == 2) {
+                    FOR_UNROLL (short jj = 0; jj < NQ; ++jj) {
+                        pm2[jj] += NW;
+                    }
+                }
+            }
+
+            if (is_same<kd4x4_t, k4x4_t>::value) {
+                device      const k_t * pk = (device const k_t *) (k + ic*args.nb11);
+                threadgroup const q_t * pq = sq;
+                threadgroup       s_t * ps = ss;
 
                 pk += sgitg*(8*NS10);
                 ps += sgitg*(8*1);
@@ -372,19 +517,37 @@ void kernel_flash_attn_ext_impl(
                 constexpr short NC = (C/8)/NSG;
 
                 FOR_UNROLL (short cc = 0; cc < NC; ++cc) {
-                    simdgroup_float8x8 mqk = make_filled_simdgroup_matrix<float, 8>((float) 0.0f);
+                    qk8x8_t mqk = make_filled_simdgroup_matrix<qk_t, 8>((qk_t) 0.0f);
 
-                    {
-                        simdgroup_half8x8 mk[2];
-                        simdgroup_half8x8 mq[2];
+                    if (DK % 16 != 0) {
+                        k8x8_t mk;
+                        q8x8_t mq;
+
+                        FOR_UNROLL (short i = 0; i < DK8; ++i) {
+                            simdgroup_barrier(mem_flags::mem_none);
+
+                            simdgroup_load(mk, pk + 8*i, NS10, 0, true);
+                            simdgroup_load(mq, pq + 8*i, DK);
+
+                            simdgroup_barrier(mem_flags::mem_none);
+
+                            simdgroup_multiply_accumulate(mqk, mq, mk, mqk);
+                        }
+                    } else {
+                        k8x8_t mk[2];
+                        q8x8_t mq[2];
 
                         #pragma unroll (MIN(DK8/2, 4*NSG))
                         for (short i = 0; i < DK8/2; ++i) {
+                            simdgroup_barrier(mem_flags::mem_none);
+
                             simdgroup_load(mq[0], pq + 0*8 + 16*i, DK);
                             simdgroup_load(mq[1], pq + 1*8 + 16*i, DK);
 
                             simdgroup_load(mk[0], pk + 0*8 + 16*i, NS10, 0, true);
                             simdgroup_load(mk[1], pk + 1*8 + 16*i, NS10, 0, true);
+
+                            simdgroup_barrier(mem_flags::mem_none);
 
                             simdgroup_multiply_accumulate(mqk, mq[0], mk[0], mqk);
                             simdgroup_multiply_accumulate(mqk, mq[1], mk[1], mqk);
@@ -395,6 +558,65 @@ void kernel_flash_attn_ext_impl(
 
                     pk += 8*(NSG*NS10);
                     ps += 8*(NSG);
+                }
+            } else {
+                for (short ccc = 0; ccc < (C/8)/NSG; ++ccc) {
+                    const short cc = ccc*NSG + sgitg;
+
+                    const short tx = tiisg%4;
+                    const short ty = tiisg/4;
+
+                    qk8x8_t mqk = make_filled_simdgroup_matrix<qk_t, 8>((qk_t) 0.0f);
+
+                    for (short ii = 0; ii < DK16; ii += 4) {
+                        device const kd4x4_t * pk4x4 = (device const kd4x4_t *) (k + ((ic + 8*cc + ty)*args.nb11));
+
+                        if (DK16%4 == 0) {
+                            {
+                                k4x4_t tmp;
+                                deq_k(pk4x4 + (ii + tx)/nl_k, (ii + tx)%nl_k, tmp);
+                                sk4x4[4*ty + tx] = tmp;
+                            }
+
+                            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                            FOR_UNROLL (short k = 0; k < 4; ++k) {
+                                k8x8_t mk;
+                                q8x8_t mq;
+
+                                simdgroup_load(mk, sk + 16*k + 0*8, 4*16, 0, true);
+                                simdgroup_load(mq, sq + (2*(ii + k) + 0)*8, DK);
+                                simdgroup_multiply_accumulate(mqk, mq, mk, mqk);
+
+                                simdgroup_load(mk, sk + 16*k + 1*8, 4*16, 0, true);
+                                simdgroup_load(mq, sq + (2*(ii + k) + 1)*8, DK);
+                                simdgroup_multiply_accumulate(mqk, mq, mk, mqk);
+                            }
+                        } else {
+                            if (ii + tx < DK16) {
+                                k4x4_t tmp;
+                                deq_k(pk4x4 + (ii + tx)/nl_k, (ii + tx)%nl_k, tmp);
+                                sk4x4[4*ty + tx] = tmp;
+                            }
+
+                            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                            for (short k = 0; k < 4 && ii + k < DK16; ++k) {
+                                k8x8_t mk;
+                                q8x8_t mq;
+
+                                simdgroup_load(mk, sk + 16*k + 0*8, 4*16, 0, true);
+                                simdgroup_load(mq, sq + (2*(ii + k) + 0)*8, DK);
+                                simdgroup_multiply_accumulate(mqk, mq, mk, mqk);
+
+                                simdgroup_load(mk, sk + 16*k + 1*8, 4*16, 0, true);
+                                simdgroup_load(mq, sq + (2*(ii + k) + 1)*8, DK);
+                                simdgroup_multiply_accumulate(mqk, mq, mk, mqk);
+                            }
+                        }
+                    }
+
+                    simdgroup_store(mqk, ss + 8*cc, SH, 0, false);
                 }
             }
 
@@ -411,28 +633,12 @@ void kernel_flash_attn_ext_impl(
                     s2 = args.logit_softcap*precise::tanh(s2);
                 }
 
-                if (blk_cur!=2) {
-                    // Each lane consumes its own two mask values once. An odd
-                    // key count can leave a row only half-aligned.
-                    float2 bias=0;
-                    if (FC_flash_attn_ext_has_mask) {
-                        const int row=iq1+j;
-                        if (FC_flash_attn_ext_bc_mask && row>=args.ne31) {
-                            bias=-MAXHALF;
-                        } else {
-                            const ulong offset=tail ?
-                                2ul*C*(row+ulong(args.ne31)*((iq2%args.ne32)+args.ne32*(iq3%args.ne33))) :
-                                mo+row*args.nb31;
-                            device const half *pm=(device const half *)(mask+offset)+ic+2*tiisg;
-                            bias=float2(pm[0],pm[1]);
-                        }
+                if (blk_cur != 2) {
+                    if (FC_flash_attn_ext_has_bias) {
+                        s2 += s2_t(sm2[j*SH + tiisg])*slope;
                     } else {
-                        const int2 bounds=ds4_visible_keys(args,iq1+j);
-                        const int col=ic0*C+2*tiisg;
-                        bias=float2(col>=bounds.x && col<bounds.y ? 0.f : (-FLT_MAX/4),
-                                    col+1>=bounds.x && col+1<bounds.y ? 0.f : (-FLT_MAX/4));
+                        s2 += s2_t(sm2[j*SH + tiisg]);
                     }
-                    s2+=bias*slope;
                 }
 
                 M[jj] = simd_max(max(M[jj], max(s2[0], s2[1])));
@@ -444,67 +650,159 @@ void kernel_flash_attn_ext_impl(
 
                 ss2[j*SH/2 + tiisg] = vs2;
 
-                FOR_UNROLL (short i=0;i<DV4/NW;++i)
-                    so4[j*DV4+i*NW+tiisg]*=ms;
+                if (DV4 % NW == 0) {
+                    FOR_UNROLL (short ii = 0; ii < DV4/NW; ++ii) {
+                        const short i = ii*NW + tiisg;
+
+                        so4[j*PV4 + i] *= ms;
+                    }
+                } else {
+                    for (short i = tiisg; i < DV4; i += NW) {
+                        so4[j*PV4 + i] *= ms;
+                    }
+                }
             }
 
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             {
-                constexpr short NO = PV8/NSG;
+                if (is_same<vd4x4_t, v4x4_t>::value) {
+                    static_assert(PV8 % NSG == 0, "");
 
-                simdgroup_float8x8 lo[NO];
+                    constexpr short NO = PV8/NSG;
 
-                {
-                    auto sot = so + 8*sgitg;
-
-                    FOR_UNROLL (short ii = 0; ii < NO; ++ii) {
-                        simdgroup_load(lo[ii], sot, PV, 0, false);
-
-                        sot += 8*NSG;
-                    }
-                }
-
-                {
-                    device const half * pv = (device const half *) (v + ic*args.nb21);
-
-                    pv += 8*sgitg;
+                    o8x8_t lo[NO];
 
                     {
-                        constexpr short NC = (C/8)/2;
+                        auto sot = so + 8*sgitg;
 
-                        FOR_UNROLL (short cc = 0; cc < NC; ++cc) {
-                            simdgroup_float8x8 vs[2];
+                        FOR_UNROLL (short ii = 0; ii < NO; ++ii) {
+                            simdgroup_load(lo[ii], sot, PV, 0, false);
 
-                            simdgroup_load(vs[0], ss + 16*cc + 0, SH, 0, false);
-                            simdgroup_load(vs[1], ss + 16*cc + 8, SH, 0, false);
-
-                            FOR_UNROLL (short ii = 0; ii < NO/2; ++ii) {
-                                simdgroup_half8x8 mv[4];
-
-                                simdgroup_load(mv[0], pv + 0*NSG + 16*ii*NSG + 0*8*NS20, NS20, 0, false);
-                                simdgroup_load(mv[1], pv + 8*NSG + 16*ii*NSG + 0*8*NS20, NS20, 0, false);
-                                simdgroup_load(mv[2], pv + 0*NSG + 16*ii*NSG + 1*8*NS20, NS20, 0, false);
-                                simdgroup_load(mv[3], pv + 8*NSG + 16*ii*NSG + 1*8*NS20, NS20, 0, false);
-
-                                simdgroup_multiply_accumulate(lo[2*ii + 0], vs[0], mv[0], lo[2*ii + 0]);
-                                simdgroup_multiply_accumulate(lo[2*ii + 1], vs[0], mv[1], lo[2*ii + 1]);
-                                simdgroup_multiply_accumulate(lo[2*ii + 0], vs[1], mv[2], lo[2*ii + 0]);
-                                simdgroup_multiply_accumulate(lo[2*ii + 1], vs[1], mv[3], lo[2*ii + 1]);
-                            }
-
-                            pv  += 2*8*NS20;
+                            sot += 8*NSG;
                         }
                     }
-                }
 
-                {
-                    auto sot = so + 8*sgitg;
+                    {
+                        device const v_t * pv = (device const v_t *) (v + ic*args.nb21);
 
-                    FOR_UNROLL (short ii = 0; ii < NO; ++ii) {
-                        simdgroup_store(lo[ii], sot, PV, 0, false);
+                        pv += 8*sgitg;
 
-                        sot += 8*NSG;
+                        if (DV <= 64) {
+                            FOR_UNROLL (short cc = 0; cc < C/8; ++cc) {
+                                s8x8_t vs;
+                                simdgroup_load(vs, ss + 8*cc, SH, 0, false);
+
+                                FOR_UNROLL (short ii = 0; ii < NO/2; ++ii) {
+                                    v8x8_t mv[2];
+
+                                    simdgroup_load(mv[0], pv + 0*NSG + 16*ii*NSG, NS20, 0, false);
+                                    simdgroup_load(mv[1], pv + 8*NSG + 16*ii*NSG, NS20, 0, false);
+
+                                    simdgroup_multiply_accumulate(lo[2*ii + 0], vs, mv[0], lo[2*ii + 0]);
+                                    simdgroup_multiply_accumulate(lo[2*ii + 1], vs, mv[1], lo[2*ii + 1]);
+                                }
+
+                                pv  += 8*NS20;
+                            }
+                        } else {
+                            constexpr short NC = (C/8)/2;
+
+                            FOR_UNROLL (short cc = 0; cc < NC; ++cc) {
+                                s8x8_t vs[2];
+
+                                simdgroup_load(vs[0], ss + 16*cc + 0, SH, 0, false);
+                                simdgroup_load(vs[1], ss + 16*cc + 8, SH, 0, false);
+
+                                FOR_UNROLL (short ii = 0; ii < NO/2; ++ii) {
+                                    v8x8_t mv[4];
+
+                                    simdgroup_load(mv[0], pv + 0*NSG + 16*ii*NSG + 0*8*NS20, NS20, 0, false);
+                                    simdgroup_load(mv[1], pv + 8*NSG + 16*ii*NSG + 0*8*NS20, NS20, 0, false);
+                                    simdgroup_load(mv[2], pv + 0*NSG + 16*ii*NSG + 1*8*NS20, NS20, 0, false);
+                                    simdgroup_load(mv[3], pv + 8*NSG + 16*ii*NSG + 1*8*NS20, NS20, 0, false);
+
+                                    simdgroup_multiply_accumulate(lo[2*ii + 0], vs[0], mv[0], lo[2*ii + 0]);
+                                    simdgroup_multiply_accumulate(lo[2*ii + 1], vs[0], mv[1], lo[2*ii + 1]);
+                                    simdgroup_multiply_accumulate(lo[2*ii + 0], vs[1], mv[2], lo[2*ii + 0]);
+                                    simdgroup_multiply_accumulate(lo[2*ii + 1], vs[1], mv[3], lo[2*ii + 1]);
+                                }
+
+                                pv  += 2*8*NS20;
+                            }
+                        }
+                    }
+
+                    {
+                        auto sot = so + 8*sgitg;
+
+                        FOR_UNROLL (short ii = 0; ii < NO; ++ii) {
+                            simdgroup_store(lo[ii], sot, PV, 0, false);
+
+                            sot += 8*NSG;
+                        }
+                    }
+                } else {
+                    const short tx = tiisg%4;
+                    const short ty = tiisg/4;
+
+                    for (short cc = 0; cc < C/8; ++cc) {
+                        s8x8_t vs;
+                        simdgroup_load(vs, ss + 8*cc, SH, 0, false);
+
+                        for (short ii = 4*sgitg; ii < DV16; ii += 4*NSG) {
+                            device const vd4x4_t * pv4x4 = (device const vd4x4_t *) (v + ((ic + 8*cc + ty)*args.nb21));
+
+                            if (DV16%4 == 0) {
+                                {
+                                    v4x4_t tmp;
+                                    deq_v(pv4x4 + (ii + tx)/nl_v, (ii + tx)%nl_v, tmp);
+                                    sv4x4[4*ty + tx] = tmp;
+                                }
+
+                                simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                                FOR_UNROLL (short k = 0; k < 4; ++k) {
+                                    v8x8_t mv[2];
+                                    o8x8_t lo[2];
+
+                                    simdgroup_load(mv[0], sv + 16*k + 0*8, 4*16, 0, false);
+                                    simdgroup_load(mv[1], sv + 16*k + 1*8, 4*16, 0, false);
+                                    simdgroup_load(lo[0], so + 8*(2*(ii + k) + 0), PV, 0, false);
+                                    simdgroup_load(lo[1], so + 8*(2*(ii + k) + 1), PV, 0, false);
+
+                                    simdgroup_multiply_accumulate(lo[0], vs, mv[0], lo[0]);
+                                    simdgroup_multiply_accumulate(lo[1], vs, mv[1], lo[1]);
+
+                                    simdgroup_store(lo[0], so + 8*(2*(ii + k) + 0), PV, 0, false);
+                                    simdgroup_store(lo[1], so + 8*(2*(ii + k) + 1), PV, 0, false);
+                                }
+                            } else {
+                                if (ii + tx < DV16) {
+                                    v4x4_t tmp;
+                                    deq_v(pv4x4 + (ii + tx)/nl_v, (ii + tx)%nl_v, tmp);
+                                    sv4x4[4*ty + tx] = tmp;
+                                }
+
+                                simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                                for (short k = 0; k < 4 && ii + k < DV16; ++k) {
+                                    v8x8_t mv[2];
+                                    o8x8_t lo[2];
+
+                                    simdgroup_load(mv[0], sv + 16*k + 0*8, 4*16, 0, false);
+                                    simdgroup_load(mv[1], sv + 16*k + 1*8, 4*16, 0, false);
+                                    simdgroup_load(lo[0], so + 8*(2*(ii + k) + 0), PV, 0, false);
+                                    simdgroup_load(lo[1], so + 8*(2*(ii + k) + 1), PV, 0, false);
+
+                                    simdgroup_multiply_accumulate(lo[0], vs, mv[0], lo[0]);
+                                    simdgroup_multiply_accumulate(lo[1], vs, mv[1], lo[1]);
+
+                                    simdgroup_store(lo[0], so + 8*(2*(ii + k) + 0), PV, 0, false);
+                                    simdgroup_store(lo[1], so + 8*(2*(ii + k) + 1), PV, 0, false);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -517,7 +815,7 @@ void kernel_flash_attn_ext_impl(
                 const short j = jj*NSG + sgitg;
 
                 const float m = M[jj];
-                const float s = tiisg == 0 ? ((device const float *) sinks)[args.n_sink_rows > 0 ? (iq1 + j) % args.n_sink_rows : iq2] : -FLT_MAX/2;
+                const float s = tiisg == 0 ? ((device const float *) sinks)[iq2] : -FLT_MAX/2;
 
                 M[jj] = simd_max(max(M[jj], s));
 
@@ -543,9 +841,16 @@ void kernel_flash_attn_ext_impl(
 
         const float scale = S[jj] == 0.0 ? 0.0f : 1.0f/S[jj];
 
-        FOR_UNROLL (short ii=0;ii<DV4/NW;++ii) {
-            const short i=ii*NW+tiisg;
-            dst4[i]=so4[j*DV4+i]*scale;
+        if (DV4 % NW == 0) {
+            FOR_UNROLL (short ii = 0; ii < DV4/NW; ++ii) {
+                const short i = ii*NW + tiisg;
+
+                dst4[i] = (float4) so4[j*PV4 + i]*scale;
+            }
+        } else {
+            for (short i = tiisg; i < DV4; i += NW) {
+                dst4[i] = (float4) so4[j*PV4 + i]*scale;
+            }
         }
     }
 
@@ -553,7 +858,37 @@ void kernel_flash_attn_ext_impl(
 #undef NS20
 }
 
-template<short DK, short DV>
+// Batched FlashAttention for prompt/prefill rows. It computes QK, applies mask,
+// sinks, ALiBi/softcap options when enabled, and multiplies by V without
+// materializing the full attention matrix.
+template<
+    typename q_t,
+    typename q4_t,
+    typename q8x8_t,
+    typename k_t,
+    typename k4x4_t,
+    typename k8x8_t,
+    typename v_t,
+    typename v4x4_t,
+    typename v8x8_t,
+    typename qk_t,
+    typename qk8x8_t,
+    typename s_t,
+    typename s2_t,
+    typename s8x8_t,
+    typename o_t,
+    typename o4_t,
+    typename o8x8_t,
+    typename kd4x4_t,
+    short nl_k,
+    void (*deq_k)(device const kd4x4_t *, short, thread k4x4_t &),
+    typename vd4x4_t,
+    short nl_v,
+    void (*deq_v)(device const vd4x4_t *, short, thread v4x4_t &),
+    short DK,
+    short DV,
+    short Q  = OP_FLASH_ATTN_EXT_NQPSG,
+    short C  = OP_FLASH_ATTN_EXT_NCPSG>
 kernel void kernel_flash_attn_ext(
         constant ds4_metal_args_flash_attn_ext & args,
         device const char * q,
@@ -568,21 +903,36 @@ kernel void kernel_flash_attn_ext(
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]],
         ushort  sgitg[[simdgroup_index_in_threadgroup]]) {
+#define FWD_TMPL q_t, q4_t, q8x8_t, k_t, k4x4_t, k8x8_t, v_t, v4x4_t, v8x8_t, qk_t, qk8x8_t, s_t, s2_t, s8x8_t, o_t, o4_t, o8x8_t, kd4x4_t, nl_k, deq_k, vd4x4_t, nl_v, deq_v, DK, DV, Q, C
 #define FWD_ARGS args, q, k, v, mask, sinks, pad, blk, dst, shmem_f16, tgpig, tiisg, sgitg
     switch (FC_flash_attn_ext_nsg) {
-        case 4: kernel_flash_attn_ext_impl<DK,DV,4>(FWD_ARGS); break;
-        case 8: kernel_flash_attn_ext_impl<DK,DV,8>(FWD_ARGS); break;
+        case 4: kernel_flash_attn_ext_impl<FWD_TMPL, 4>(FWD_ARGS); break;
+        case 8: kernel_flash_attn_ext_impl<FWD_TMPL, 8>(FWD_ARGS); break;
     }
+#undef FWD_TMPL
 #undef FWD_ARGS
 }
 
-typedef decltype(kernel_flash_attn_ext<512,512>) ds4_prefill_fa_t;
+#define FA_NONVEC_TYPES \
+    half,   half4,     simdgroup_half8x8,  \
+    half,   half4x4,   simdgroup_half8x8,  \
+    half,   half4x4,   simdgroup_half8x8,  \
+    float,             simdgroup_float8x8, \
+    float,  float2,    simdgroup_float8x8, \
+    float,  float4,    simdgroup_float8x8
+
+typedef decltype(kernel_flash_attn_ext<FA_NONVEC_TYPES, half4x4, 1, dequantize_f16, half4x4, 1, dequantize_f16, 512, 512>) flash_attn_ext_dk512_t;
+typedef decltype(kernel_flash_attn_ext<FA_NONVEC_TYPES, half4x4, 1, dequantize_f16, half4x4, 1, dequantize_f16, 256, 256>) flash_attn_ext_dk256_t;
+
+// Host-visible prefill FlashAttention variant for DS4's 512-wide F16 K/V rows.
 template [[host_name("kernel_flash_attn_ext_f16_dk512_dv512")]]
-kernel ds4_prefill_fa_t kernel_flash_attn_ext<512,512>;
+kernel flash_attn_ext_dk512_t kernel_flash_attn_ext<FA_NONVEC_TYPES, half4x4, 1, dequantize_f16, half4x4, 1, dequantize_f16, 512, 512>;
+
+// Host-visible prefill FlashAttention variant for GLM's 256-wide F16 K/V rows.
 template [[host_name("kernel_flash_attn_ext_f16_dk256_dv256")]]
-kernel ds4_prefill_fa_t kernel_flash_attn_ext<256,256>;
-template [[host_name("kernel_flash_attn_ext_f16_dk576_dv512")]]
-kernel ds4_prefill_fa_t kernel_flash_attn_ext<576,512>;
+kernel flash_attn_ext_dk256_t kernel_flash_attn_ext<FA_NONVEC_TYPES, half4x4, 1, dequantize_f16, half4x4, 1, dequantize_f16, 256, 256>;
+
+#undef FA_NONVEC_TYPES
 
 constant bool FC_flash_attn_ext_vec_has_mask  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 0)]];
 constant bool FC_flash_attn_ext_vec_has_sinks [[function_constant(FC_FLASH_ATTN_EXT_VEC + 1)]];
@@ -595,160 +945,453 @@ constant int32_t FC_flash_attn_ext_vec_ns20 [[function_constant(FC_FLASH_ATTN_EX
 constant int32_t FC_flash_attn_ext_vec_nsg  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 22)]];
 constant int32_t FC_flash_attn_ext_vec_nwg  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 23)]];
 
-// Decode. For 512-wide K/V one SIMD group processes one key at a time.
-// Hy4 splits the group into two 16-lane dots per key pair. Keep the dots
-// and normalized weights in registers. Only the final merge crosses SIMD
-// groups. Every workgroup owns one query and one split of its context.
-template<short DK, short NE>
+// Decode FlashAttention for one query row. DS4 uses this in generation to scan
+// raw and compressed KV cache chunks, optionally splitting long contexts across
+// workgroups and writing partial softmax state for a later reduction.
+template<
+    typename q4_t,
+    typename k4_t,
+    typename v4_t,
+    typename qk_t,
+    typename s_t,
+    typename s4_t,
+    typename o4_t,
+    typename kd4_t,
+    short nl_k,
+    void (*deq_k_t4)(device const kd4_t *, short, thread k4_t &),
+    typename vd4_t,
+    short nl_v,
+    void (*deq_v_t4)(device const vd4_t *, short, thread v4_t &),
+    short DK,
+    short DV,
+    short NE = 4,
+    short Q  = OP_FLASH_ATTN_EXT_VEC_NQPSG,
+    short C  = OP_FLASH_ATTN_EXT_VEC_NCPSG>
 kernel void kernel_flash_attn_ext_vec(
-        constant ds4_metal_args_flash_attn_ext_vec &a,
-        device const char *q, device const char *k, device const char *v,
-        device const char *mask, device const char *sinks, device const char *pad,
-        device char *dst, threadgroup float *share [[threadgroup(0)]],
-        uint3 tg [[threadgroup_position_in_grid]],
-        ushort lane [[thread_index_in_simdgroup]],
-        ushort sg [[simdgroup_index_in_threadgroup]]) {
-    constexpr int C=32, NL=C/NE, DV=512, DV4=DV/4, N=DV4/NL;
-    static_assert((DK==512 && NE==1) || (DK==576 && NE==2),"unsupported attention geometry");
-    const int NWG=FC_flash_attn_ext_vec_nwg, NSG=FC_flash_attn_ext_vec_nsg;
-    const int sk=FC_flash_attn_ext_vec_ns10/4, sv=FC_flash_attn_ext_vec_ns20/4;
-    const int row=tg.x, head=tg.y, batch=tg.z/NWG, split=tg.z%NWG;
-    const int x=lane%NL, y=lane/NL;
-    const int kh=head/(a.ne02/a.ne_12_2), kb=batch/(a.ne03/a.ne_12_3);
-    device const float4 *query=(device const float4 *)(q+row*a.nb01+head*a.nb02+batch*a.nb03);
-    k+=kh*a.nb12+kb*a.nb13;
-    v+=kh*a.nb22+kb*a.nb23;
-    device const half *pm=FC_flash_attn_ext_vec_has_mask ?
-        (device const half *)(mask+row*a.nb31+(head%a.ne32)*a.nb32+(batch%a.ne33)*a.nb33) : nullptr;
-    float slope=1.f;
-    if (FC_flash_attn_ext_vec_has_bias) {
-        const bool low=head<a.n_head_log2;
-        slope=pow(low?a.m0:a.m1,low?head+1:2*(head-a.n_head_log2)+1);
+        constant ds4_metal_args_flash_attn_ext_vec & args,
+        device const char * q,
+        device const char * k,
+        device const char * v,
+        device const char * mask,
+        device const char * sinks,
+        device const char * pad,
+        device       char * dst,
+        threadgroup  half * shmem_f16 [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]]) {
+    static_assert(DK % 32 == 0, "DK must be divisible by 32");
+    static_assert(DV % 32 == 0, "DV must be divisible by 32");
+
+#define NWG  (FC_flash_attn_ext_vec_nwg)
+#define NSG  (FC_flash_attn_ext_vec_nsg)
+#define NS10 (FC_flash_attn_ext_vec_ns10)
+#define NS20 (FC_flash_attn_ext_vec_ns20)
+
+    const short iwg = tgpig[2]%NWG;
+
+    const ushort iq3 = tgpig[2]/NWG;
+    const ushort iq2 = tgpig[1];
+    const ushort iq1 = tgpig[0];
+
+    constexpr short DK4 = DK/4;
+    constexpr short DV4 = DV/4;
+    constexpr short PK  = PAD2(DK, 128);
+    constexpr short PK4 = PK/4;
+    constexpr short PV  = PAD2(DV, 128);
+    constexpr short PV4 = PV/4;
+    constexpr short NW  = N_SIMDWIDTH;
+    constexpr short NL  = NW/NE;
+    constexpr short SH  = 4*C;
+
+    static_assert(DK4 % NL == 0, "DK4 must be divisible by NL");
+    static_assert(DV4 % NL == 0, "DV4 must be divisible by NL");
+
+    threadgroup q4_t  * sq4 = (threadgroup q4_t  *) (shmem_f16 +                      0*PK);
+    threadgroup s_t   * ss  = (threadgroup s_t   *) (shmem_f16 +   sgitg*SH       + NSG*PK);
+    threadgroup s4_t  * ss4 = (threadgroup s4_t  *) (shmem_f16 +   sgitg*SH       + NSG*PK);
+    threadgroup half  * sm  = (threadgroup half  *) (shmem_f16 +   sgitg*SH + 2*C + NSG*PK);
+    threadgroup o4_t  * so4 = (threadgroup o4_t  *) (shmem_f16 + 2*sgitg*PV       + NSG*PK + NSG*SH);
+
+    so4 += tiisg;
+
+    {
+        q += iq1*args.nb01 + iq2*args.nb02 + iq3*args.nb03;
+
+        const short ikv2 = iq2/(args.ne02/args.ne_12_2);
+        const short ikv3 = iq3/(args.ne03/args.ne_12_3);
+
+        k += ikv2*args.nb12 + ikv3*args.nb13;
+        v += ikv2*args.nb22 + ikv3*args.nb23;
     }
 
-    half4 q4[DK/4/NL];
-    FOR_UNROLL (short i=0;i<DK/4/NL;++i) q4[i]=half4(query[i*NL+x]);
-    float4 acc[N];
-    FOR_UNROLL (short i=0;i<N;++i) acc[i]=0.f;
-    float S=0.f, M=-FLT_MAX/2;
-    const int2 range=FC_flash_attn_ext_vec_has_mask ? int2(0,a.ne11) : ds4_visible_keys(a,row);
-    // Round up to the first intersecting block in this split, preserving
-    // the reduction tree indexed by the original absolute block number.
-    const int stride=NWG*NSG, residue=split*NSG+sg;
-    const int first=residue+max(0,(range.x/C-residue+stride-1)/stride)*stride;
-    for (int b=C*first;b<range.y;b+=C*stride) {
-        int ic=b;
-        if (FC_flash_attn_ext_vec_has_kvpad && b+C>a.ne11) {
-            const ulong planes=C*ulong(a.ne_12_2)*a.ne_12_3;
-            const ulong start=C*ulong(kh+kb*a.ne_12_2);
-            k=pad+start*a.nb11;
-            v=FC_flash_attn_ext_vec_shared_kvpad ? k : pad+planes*a.nb11+start*a.nb21;
-            if (FC_flash_attn_ext_vec_has_mask) pm=(device const half *)(pad+planes*(a.nb11+a.nb21))+
-                C*(row+ulong(a.ne31)*(head%a.ne32+a.ne32*(batch%a.ne33)));
-            ic=0;
-        }
-        const float bias=FC_flash_attn_ext_vec_has_mask ? float(pm[ic+lane]) :
-                         (b+lane>=range.x && b+lane<range.y ? 0.f : (-FLT_MAX/4));
-        if (simd_max(bias)<=-MAXHALF) continue;
+    device const float4 * q4 = (device const float4 *) ((device const char *) q);
 
-        device const half4 *keys=(device const half4 *)(k+ic*a.nb11)+y*sk+x;
-        float dot_lane=0;
-        FOR_UNROLL (short j=0;j<C/NE;++j) {
-            float s=0;
-            FOR_UNROLL (short i=0;i<DK/4/NL;++i)
-                s+=dot(float4(keys[j*NE*sk+i*NL]),float4(q4[i]));
-            if (NE==1) s=simd_sum(s);
-            else {
-                s+=simd_shuffle_down(s,8);
-                s+=simd_shuffle_down(s,4);
-                s+=simd_shuffle_down(s,2);
-                s+=simd_shuffle_down(s,1);
-                s=simd_shuffle(s,NL*y);
+    if (iq1 < args.ne01) {
+        for (short i = tiisg; i < PK4; i += NW) {
+            if (i < DK4) {
+                sq4[i] = (q4_t) q4[i];
+            } else {
+                sq4[i] = (q4_t) 0.0f;
             }
-            if (x==j) dot_lane=s;
         }
-        // Transpose from (half group, pair) into key order for the same
-        // simd_sum tree as the original materialized score plane.
-        if (NE==2) dot_lane=simd_shuffle(dot_lane,(lane&1)*NL+lane/2);
-        float score;
-        if (!FC_flash_attn_ext_vec_has_scap && !FC_flash_attn_ext_vec_has_bias)
-            score=fma(dot_lane,a.scale,bias);
-        else {
-            score=dot_lane*a.scale;
-            if (FC_flash_attn_ext_vec_has_scap) score=a.logit_softcap*precise::tanh(score);
-            score+=bias*slope;
-        }
-        const float old=M;
-        M=simd_max(max(M,score));
-        const float ms=exp(old-M), vs=exp(score-M);
-        S=S*ms+simd_sum(vs);
-        device const half4 *vals=(device const half4 *)(v+ic*a.nb21)+y*sv+x;
-        float4 lo[N];
-        FOR_UNROLL (short i=0;i<N;++i) lo[i]=0.f;
-        FOR_UNROLL (short j=0;j<C/NE;++j) {
-            float weight=simd_shuffle(vs,j*NE+y);
-            FOR_UNROLL (short i=0;i<N;++i)
-                lo[i]+=float4(vals[j*NE*sv+i*NL])*weight;
-        }
-        FOR_UNROLL (short i=0;i<N;++i) {
-            if (NE==2) lo[i]+=simd_shuffle_down(lo[i],16);
-            // The old tile stores the rescaled value before the update.
-            volatile float4 scaled=acc[i]*ms;
-            acc[i]=scaled+lo[i];
-        }
-    }
-    if (FC_flash_attn_ext_vec_has_sinks && !sg && !split) {
-        const float old=M, z=lane ? -FLT_MAX/2 : ((device const float *)sinks)[head];
-        M=simd_max(max(M,z));
-        const float ms=exp(old-M);
-        S=S*ms+simd_sum(exp(z-M));
-        FOR_UNROLL (short i=0;i<N;++i) acc[i]*=ms;
     }
 
-    // No temporary data when a split has a single SIMD group.
-    const ulong rid=(ulong(batch)*a.ne2+row)*a.ne1+head;
-    device float4 *out=(device float4 *)dst+rid*DV4*NWG+split;
-    if (NSG==1) {
-        const float inv=NWG==1 ? (S==0.f ? 0.f : 1.f/S) : 1.f;
-        if (!y) {
-            FOR_UNROLL (short i=0;i<N;++i) out[NWG*(x+i*NL)]=acc[i]*inv;
+    for (short i = 0; i < DV4/NL; ++i) {
+        so4[i*NL] = (o4_t) 0.0f;
+    }
+
+    for (short i = tiisg; i < SH/4; i += NW) {
+        ss4[i] = (s4_t) 0.0f;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    {
+        float S = 0.0f;
+        float M = -FLT_MAX/2;
+
+        const short tx = tiisg%NL;
+        const short ty = tiisg/NL;
+
+        device const half * pm = (device const half *) (mask + iq1*args.nb31 + (iq2%args.ne32)*args.nb32 + (iq3%args.ne33)*args.nb33);
+
+        float slope = 1.0f;
+
+        if (FC_flash_attn_ext_vec_has_bias) {
+            const short h = iq2;
+
+            const float base = h < args.n_head_log2 ? args.m0 : args.m1;
+            const short exph = h < args.n_head_log2 ? h + 1 : 2*(h - args.n_head_log2) + 1;
+
+            slope = pow(base, exph);
         }
-    } else {
-        threadgroup float4 *values=(threadgroup float4 *)share+sg*DV4;
-        threadgroup float2 *stats=(threadgroup float2 *)(share+DV*NSG)+sg;
-        if (!y) {
-            FOR_UNROLL (short i=0;i<N;++i) values[x+i*NL]=acc[i];
+
+        for (int ic0 = iwg*NSG + sgitg; ; ic0 += NWG*NSG) {
+            int ic = ic0*C;
+            if (ic >= args.ne11) {
+                break;
+            }
+
+            if (FC_flash_attn_ext_vec_has_kvpad && ic + C > args.ne11) {
+                k    = pad;
+                if (FC_flash_attn_ext_vec_shared_kvpad) {
+                    v = k;
+                    mask = k + args.nb11*C*args.ne_12_2*args.ne_12_3 +
+                        args.nb21*C*args.ne_12_2*args.ne_12_3;
+                } else {
+                    v = k + args.nb11*C*args.ne_12_2*args.ne_12_3;
+                    mask = v + args.nb21*C*args.ne_12_2*args.ne_12_3;
+                }
+
+                const short ikv2 = iq2/(args.ne02/args.ne_12_2);
+                const short ikv3 = iq3/(args.ne03/args.ne_12_3);
+
+                k += (ikv2 + ikv3*args.ne_12_2)*args.nb11*C;
+                v += (ikv2 + ikv3*args.ne_12_2)*args.nb21*C;
+
+                if (!FC_flash_attn_ext_vec_has_mask) {
+                    if (ic + tiisg >= args.ne11) {
+                        sm[tiisg] = -MAXHALF;
+                    }
+                } else {
+                    pm = (device const half *) (mask) +
+                        iq1*C +
+                        (iq2%args.ne32)*(C*args.ne31) +
+                        (iq3%args.ne33)*(C*args.ne31*args.ne32);
+                }
+
+                ic = 0;
+            }
+
+            if (FC_flash_attn_ext_vec_has_mask) {
+                sm[tiisg] = pm[ic + tiisg];
+            }
+
+            if (simd_max(sm[tiisg]) <= -MAXHALF) {
+                continue;
+            }
+
+            {
+                device      const k4_t * pk4 = (device const k4_t *) (k + ic*args.nb11);
+                threadgroup const q4_t * pq4 = sq4;
+
+                pk4 += ty*NS10/4 + tx;
+                pq4 += tx;
+
+                qk_t mqk[C/NE] = { [ 0 ... C/NE - 1] = 0.0f };
+
+                FOR_UNROLL (short cc = 0; cc < C/NE; ++cc) {
+                    if (is_same<kd4_t, k4_t>::value) {
+                        FOR_UNROLL (short ii = 0; ii < DK4/NL; ++ii) {
+                            mqk[cc] += dot((float4) pk4[cc*NE*NS10/4 +  ii*NL], (float4) pq4[ii*NL]);
+                        }
+                    } else {
+                        device const kd4_t * pk = (device const kd4_t *) (k + ((ic + NE*cc + ty)*args.nb11));
+
+                        k4_t mk;
+
+                        FOR_UNROLL (short ii = 0; ii < DK4/NL; ++ii) {
+                            const short i = ii*NL + tx;
+
+                            deq_k_t4(pk + i/nl_k, i%nl_k, mk);
+
+                            mqk[cc] += dot((float4) mk, (float4) sq4[i]);
+                        }
+                    }
+
+                    if (NE == 1) {
+                        mqk[cc] = simd_sum(mqk[cc]);
+                    } else {
+                        if (NE <= 1) {
+                            mqk[cc] += simd_shuffle_down(mqk[cc], 16);
+                        }
+                        if (NE <= 2) {
+                            mqk[cc] += simd_shuffle_down(mqk[cc],  8);
+                        }
+                        if (NE <= 4) {
+                            mqk[cc] += simd_shuffle_down(mqk[cc],  4);
+                        }
+                        if (NE <= 8) {
+                            mqk[cc] += simd_shuffle_down(mqk[cc],  2);
+                        }
+                        if (NE <= 16) {
+                            mqk[cc] += simd_shuffle_down(mqk[cc],  1);
+                        }
+
+                        mqk[cc] = simd_shuffle(mqk[cc], NL*ty);
+                    }
+                }
+
+                if (FC_flash_attn_ext_vec_has_mask &&
+                   !FC_flash_attn_ext_vec_has_scap &&
+                   !FC_flash_attn_ext_vec_has_bias) {
+                    ss[NE*tx + ty] = fma(mqk[tx], args.scale, (qk_t) sm[NE*tx + ty]);
+                } else {
+                    mqk[tx] *= args.scale;
+
+                    if (FC_flash_attn_ext_vec_has_scap) {
+                        mqk[tx] = args.logit_softcap*precise::tanh(mqk[tx]);
+                    }
+
+                    if (FC_flash_attn_ext_vec_has_bias) {
+                        mqk[tx] += (qk_t) sm[NE*tx + ty]*slope;
+                    } else {
+                        mqk[tx] += (qk_t) sm[NE*tx + ty];
+                    }
+
+                    ss[NE*tx + ty] = mqk[tx];
+                }
+            }
+
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            {
+                const float m = M;
+                const float s = ss[tiisg];
+
+                M = simd_max(max(M, s));
+
+                const float ms = exp(m - M);
+                const float vs = exp(s - M);
+
+                S = S*ms + simd_sum(vs);
+
+                ss[tiisg] = vs;
+
+                if ((DV4/NL % NW == 0) || ty == 0) {
+                    FOR_UNROLL (short ii = 0; ii < DV4/NL; ++ii) {
+                        so4[ii*NL] *= ms;
+                    }
+                }
+            }
+
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            {
+                o4_t lo[DV4/NL];
+                FOR_UNROLL (short ii = 0; ii < DV4/NL; ++ii) {
+                    lo[ii] = 0.0f;
+                }
+
+                if (is_same<vd4_t, v4_t>::value) {
+                    device const v4_t * pv4 = (device const v4_t *) (v + ic*args.nb21);
+
+                    pv4 += ty*NS20/4 + tx;
+
+                    const auto sst = ss + ty;
+
+                    FOR_UNROLL (short cc = 0; cc < C/NE; ++cc) {
+                        FOR_UNROLL (short ii = 0; ii < DV4/NL; ++ii) {
+                            lo[ii] += o4_t(float4(pv4[cc*NE*NS20/4 + ii*NL])*float4(sst[cc*NE]));
+                        }
+                    }
+                } else {
+                    FOR_UNROLL (short cc = 0; cc < C/NE; ++cc) {
+                        device const vd4_t * pv4 = (device const vd4_t *) (v + ((ic + NE*cc + ty)*args.nb21));
+
+                        FOR_UNROLL (short ii = 0; ii < DV4/NL; ++ii) {
+                            const short i = ii*NL + tx;
+
+                            v4_t mv;
+                            deq_v_t4(pv4 + i/nl_v, i%nl_v, mv);
+
+                            lo[ii] += o4_t(float4(mv)*float4(ss[NE*cc + ty]));
+                        }
+                    }
+                }
+
+                FOR_UNROLL (short ii = 0; ii < DV4/NL; ++ii) {
+                    if (NE > 1) {
+                        lo[ii][0] += simd_shuffle_down(lo[ii][0], 16);
+                        lo[ii][1] += simd_shuffle_down(lo[ii][1], 16);
+                        lo[ii][2] += simd_shuffle_down(lo[ii][2], 16);
+                        lo[ii][3] += simd_shuffle_down(lo[ii][3], 16);
+                    }
+
+                    if (NE > 2) {
+                        lo[ii][0] += simd_shuffle_down(lo[ii][0],  8);
+                        lo[ii][1] += simd_shuffle_down(lo[ii][1],  8);
+                        lo[ii][2] += simd_shuffle_down(lo[ii][2],  8);
+                        lo[ii][3] += simd_shuffle_down(lo[ii][3],  8);
+                    }
+
+                    if (NE > 4) {
+                        lo[ii][0] += simd_shuffle_down(lo[ii][0],  4);
+                        lo[ii][1] += simd_shuffle_down(lo[ii][1],  4);
+                        lo[ii][2] += simd_shuffle_down(lo[ii][2],  4);
+                        lo[ii][3] += simd_shuffle_down(lo[ii][3],  4);
+                    }
+
+                    if (NE > 8) {
+                        lo[ii][0] += simd_shuffle_down(lo[ii][0],  2);
+                        lo[ii][1] += simd_shuffle_down(lo[ii][1],  2);
+                        lo[ii][2] += simd_shuffle_down(lo[ii][2],  2);
+                        lo[ii][3] += simd_shuffle_down(lo[ii][3],  2);
+                    }
+
+                    if (NE > 16) {
+                        lo[ii][0] += simd_shuffle_down(lo[ii][0],  1);
+                        lo[ii][1] += simd_shuffle_down(lo[ii][1],  1);
+                        lo[ii][2] += simd_shuffle_down(lo[ii][2],  1);
+                        lo[ii][3] += simd_shuffle_down(lo[ii][3],  1);
+                    }
+                }
+
+                if ((DV4/NL % NW == 0) || ty == 0) {
+                    FOR_UNROLL (short ii = 0; ii < DV4/NL; ++ii) {
+                        so4[ii*NL] += lo[ii];
+                    }
+                }
+            }
         }
-        if (!lane) stats[0]=float2(S,M);
+
+        if (FC_flash_attn_ext_vec_has_sinks && sgitg == 0 && iwg == 0) {
+            const float m = M;
+            const float s = tiisg == 0 ? ((device const float *) sinks)[iq2] : -FLT_MAX/2;
+
+            M = simd_max(max(M, s));
+
+            const float ms = exp(m - M);
+            const float vs = exp(s - M);
+
+            S = S*ms + simd_sum(vs);
+
+            if ((DV4/NL % NW == 0) || ty == 0) {
+                FOR_UNROLL (short ii = 0; ii < DV4/NL; ++ii) {
+                    so4[ii*NL] *= ms;
+                }
+            }
+        }
+
+        if (tiisg == 0) {
+            ss[0] = (s_t) S;
+            ss[1] = (s_t) M;
+        }
+    }
+
+    so4 -= tiisg;
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (short r = NSG/2; r > 0; r >>= 1) {
+        if (sgitg < r) {
+            const float S0 = ss[           0];
+            const float S1 = ss[r*(SH/2) + 0];
+
+            const float M0 = ss[           1];
+            const float M1 = ss[r*(SH/2) + 1];
+
+            const float M = max(M0, M1);
+
+            const float ms0 = exp(M0 - M);
+            const float ms1 = exp(M1 - M);
+
+            const float S = S0*ms0 + S1*ms1;
+
+            if (tiisg == 0) {
+                ss[0] = S;
+                ss[1] = M;
+            }
+
+            for (short i = tiisg; i < DV4; i += NW) {
+                so4[i] = so4[i]*ms0 + so4[i + r*PV4]*ms1;
+            }
+        }
+
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (short r=NSG/2;r;r>>=1) {
-            if (sg<r) {
-                const float2 p=stats[0], t=stats[r];
-                M=max(p.y,t.y);
-                const float l=exp(p.y-M), h=exp(t.y-M);
-                S=p.x*l+t.x*h;
-                if (!lane) stats[0]=float2(S,M);
-                FOR_UNROLL (short i=0;i<DV4;i+=C)
-                    values[i+lane]=values[i+lane]*l+values[i+lane+r*DV4]*h;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (sgitg == 0) {
+        const int64_t nrows = args.ne3*args.ne2*args.ne1;
+        const int64_t rid   = iq3*args.ne2*args.ne1 + iq2 + iq1*args.ne1;
+
+        device float4 * dst4 = (device float4 *) dst;
+        device float  * dst1 = (device float  *) dst + nrows*DV*NWG;
+
+        const float S = NWG == 1 ? (ss[0] == 0.0f ? 0.0f : 1.0f/ss[0]) : 1.0f;
+
+        for (short i = tiisg; i < DV4; i += NW) {
+            dst4[rid*DV4*NWG + NWG*i + iwg] = (float4) so4[i]*S;
         }
-        if (sg) return;
-        const float inv=NWG==1 ? (S==0.f ? 0.f : 1.f/S) : 1.f;
-        FOR_UNROLL (short i=0;i<DV4;i+=C) out[NWG*(i+lane)]=values[i+lane]*inv;
+
+        if (NWG > 1) {
+            if (tiisg == 0) {
+                dst1[rid*(2*NWG) + 2*iwg + 0] = ss[0];
+                dst1[rid*(2*NWG) + 2*iwg + 1] = ss[1];
+            }
+        }
     }
-    if (NWG>1 && !lane) {
-        const ulong nr=ulong(a.ne3)*a.ne2*a.ne1;
-        device float2 *totals=(device float2 *)((device float *)dst+nr*DV*NWG);
-        totals[rid*NWG+split]=float2(S,M);
-    }
+
+#undef NWG
+#undef NSG
+#undef NS10
+#undef NS20
 }
 
-typedef decltype(kernel_flash_attn_ext_vec<512,1>) flash_attn_ext_vec_t;
-template [[host_name("kernel_flash_attn_ext_vec_f16_dk512_dv512")]]
-kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<512,1>;
-template [[host_name("kernel_flash_attn_ext_vec_f16_dk576_dv512")]]
-kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<576,2>;
+#define FA_TYPES \
+           half4,  \
+           half4,  \
+           half4,  \
+    float,         \
+    float, float4, \
+           float4
+
+#define FA_TYPES_F32 \
+           half4,  \
+           float4, \
+           float4, \
+    float,         \
+    float, float4, \
+           float4
+
+typedef decltype(kernel_flash_attn_ext_vec<FA_TYPES, half4, 1, dequantize_f16_t4, half4, 1, dequantize_f16_t4, 128, 128, 4>) flash_attn_ext_vec_t;
+
+// Host-visible decode FlashAttention variant for DS4's 512-wide F16 K/V rows.
+template [[host_name("kernel_flash_attn_ext_vec_f16_dk512_dv512")]]  kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     half4,  1, dequantize_f16_t4, half4,  1, dequantize_f16_t4, 512, 512, 1>;
+
+#undef FA_TYPES
+#undef FA_TYPES_F32
 
 constant int32_t FC_flash_attn_ext_vec_reduce_DV  [[function_constant(FC_FLASH_ATTN_EXT_VEC_REDUCE + 0)]];
 constant int32_t FC_flash_attn_ext_vec_reduce_NWG [[function_constant(FC_FLASH_ATTN_EXT_VEC_REDUCE + 1)]];
@@ -853,16 +1496,26 @@ static inline void ds4_flash_attn_vec_packed8_reduce_f16_512(
     constexpr short NWG = 32;
     constexpr short DK4 = 128;
     constexpr short DV4 = 128;
+    constexpr short SH = 128;
 
-    // Q, 32 x 32 weights, (sum,max), sink scales and a padded 32x33 tile.
-    threadgroup half4 *q_shared=(threadgroup half4 *)shmem;
-    threadgroup volatile float *weights=(threadgroup volatile float *)(q_shared+DK4);
+    /* 24,448 dynamic bytes: shared Q, eight score/mask banks, all 32
+     * split-local weights and stats, sink scales, and a padded 32x33 F32
+     * float4 partial plane. */
+    threadgroup half4 *q_shared = (threadgroup half4 *)shmem;
+    threadgroup half *score_banks =
+        (threadgroup half *)(q_shared + DK4);
+    threadgroup volatile float *weights =
+        (threadgroup volatile float *)(score_banks + NSG * SH);
     threadgroup volatile float *stats = weights + NWG * C;
     threadgroup volatile float *sink_scale = stats + 2 * NWG;
     threadgroup volatile float4 *partial_plane =
         (threadgroup volatile float4 *)(sink_scale + NWG);
 
     const short lane = (short)tiisg;
+    threadgroup half *bank = score_banks + (short)sgitg * SH;
+    threadgroup float *ss = (threadgroup float *)bank;
+    threadgroup half *sm = bank + 2 * C;
+
     device const float4 *q4 =
         (device const float4 *)(q + (uint64_t)head * args.nb02);
     if (sgitg == 0) {
@@ -883,6 +1536,10 @@ static inline void ds4_flash_attn_vec_packed8_reduce_f16_512(
         const int ic_original = (int)iwg * C;
 
         weights[(uint)iwg * C + (uint)lane] = 0.0f;
+        ss[lane] = 0.0f;
+        sm[lane] = (half)0.0h;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
         if (ic_original < args.ne11) {
             device const char *k_block = k;
             device const char *v_block = v;
@@ -908,8 +1565,8 @@ static inline void ds4_flash_attn_vec_packed8_reduce_f16_512(
                 ic = 0;
             }
 
-            const float bias=pm[ic+lane];
-            if (simd_max(bias)>-MAXHALF) {
+            sm[lane] = pm[ic + lane];
+            if (simd_max(sm[lane]) > -MAXHALF) {
                 device const half4 *pk4 =
                     (device const half4 *)(k_block +
                                            (uint64_t)ic * args.nb11);
@@ -930,17 +1587,34 @@ static inline void ds4_flash_attn_vec_packed8_reduce_f16_512(
                     }
                 }
 
-                const float score=fma(lane_mqk,args.scale,bias);
-                const float old_m=M;
+                ss[lane] = fma(lane_mqk, args.scale,
+                               (float)sm[lane]);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                const float old_m = M;
+                const float score = ss[lane];
                 M = simd_max(max(M, score));
                 const float ms = exp(old_m - M);
                 const float vs = exp(score - M);
                 S = S * ms + simd_sum(vs);
-                weights[(uint)iwg*C+lane]=vs;
+                ss[lane] = vs;
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                weights[(uint)iwg * C + (uint)lane] = ss[lane];
             }
 
-        }
-        if (FC_flash_attn_ext_vec_has_sinks && iwg == 0) {
+            if (FC_flash_attn_ext_vec_has_sinks && iwg == 0) {
+                const float old_m = M;
+                const float sink = lane == 0
+                    ? ((device const float *)sinks)[head]
+                    : -FLT_MAX / 2;
+                M = simd_max(max(M, sink));
+                const float ms = exp(old_m - M);
+                const float vs = exp(sink - M);
+                S = S * ms + simd_sum(vs);
+                out_scale = ms;
+            }
+        } else if (FC_flash_attn_ext_vec_has_sinks && iwg == 0) {
             const float old_m = M;
             const float sink = lane == 0
                 ? ((device const float *)sinks)[head]
@@ -957,6 +1631,7 @@ static inline void ds4_flash_attn_vec_packed8_reduce_f16_512(
             stats[2 * (uint)iwg + 1] = M;
             sink_scale[(uint)iwg] = out_scale;
         }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);

@@ -1,6 +1,6 @@
 /* Generated from ds4 expert hotlist profiles; sorted by hits/weight. */
 /* DeepSeek V4 Pro default streaming expert hotlist. */
-static const ds4_hot_id ds4_default_streaming_hotlist_pro[] = {
+static const uint16_t ds4_default_streaming_hotlist_pro[][2] = {
     {44, 213},
     {25, 315},
     {56, 253},
@@ -6891,7 +6891,7 @@ static const uint32_t ds4_default_streaming_hotlist_pro_count =
                sizeof(ds4_default_streaming_hotlist_pro[0]));
 
 /* DeepSeek V4 Flash default streaming expert hotlist. */
-static const ds4_hot_id ds4_default_streaming_hotlist_flash[] = {
+static const uint16_t ds4_default_streaming_hotlist_flash[][2] = {
     {25, 53},
     {22, 66},
     {38, 63},

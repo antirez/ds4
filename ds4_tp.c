@@ -44,8 +44,9 @@
  *     records in the slab tail.
  * 19: DSpark drafter agreement, draft commands and proposal-check flags.
  * 20: VERIFY_COMMIT uses the command mailbox when negotiated.
- * 21: SPEC_RESTORE restores a speculative prefix with a status-only ACK. */
-#define DS4_TP_PROTOCOL_VERSION 21u
+ * 21: SPEC_RESTORE restores a speculative prefix with a status-only ACK.
+ * 22: A zero-width image references rows already in both ranks' live KV. */
+#define DS4_TP_PROTOCOL_VERSION 22u
 
 /* Leader -> worker command mailbox.  Command frames are written with RDMA
  * WRITE into a ring in the worker's slab and polled from host memory, so
@@ -252,6 +253,7 @@ struct ds4_tp {
     uint32_t gate_slot_start;
     uint32_t gate_slot_step;
     uint32_t gates_per_token;
+    uint64_t gate_slot_mask[DS4_TP_GATE_MASK_WORDS];
     uint8_t *slab;
     uint64_t slab_bytes;
     /* Slab regions, see ds4_tp.h layout comment. */
@@ -275,10 +277,6 @@ struct ds4_tp {
     uint64_t head_row_out_off;  /* worker: staging of its head row */
     uint64_t timeout_sec;
     uint64_t gate_timeout_ms;
-    uint64_t arrival_ms;
-    bool poll_data;
-    uint8_t order[64*DS4_TP_GATE_MASK_WORDS];
-    uint32_t ordered;
     atomic_bool failed;
     uint64_t sync_checkpoint_seq;
 #ifdef DS4_TP_HAVE_VERBS
@@ -384,12 +382,12 @@ static void tp_iov_advance(struct msghdr *msg, size_t bytes) {
 /* Keep both directions moving even if the kernel clamps the socket buffers. */
 static int tp_tcp_exchange_io(ds4_tp *tp, ds4_tp_gate_header *header,
                               ds4_tp_gate_header *peer_header,
-                              const void *out, void *in, size_t bytes, uint64_t timeout_ms) {
+                              const void *out, void *in, size_t bytes) {
     struct iovec tx[] = {{header, sizeof(*header)}, {(void *)out, bytes}};
     struct iovec rx[] = {{peer_header, sizeof(*peer_header)}, {in, bytes}};
     struct msghdr send_msg = {.msg_iov = tx + !header, .msg_iovlen = header ? 2 : 1};
     struct msghdr recv_msg = {.msg_iov = rx + !header, .msg_iovlen = header ? 2 : 1};
-    const double timeout = timeout_ms / 1000.0;
+    const double timeout = tp->gate_timeout_ms / 1000.0;
     double deadline = tp_now_sec() + timeout;
     while (send_msg.msg_iovlen || recv_msg.msg_iovlen) {
         int progress = 0;
@@ -422,30 +420,24 @@ static int tp_tcp_exchange_io(ds4_tp *tp, ds4_tp_gate_header *header,
     return 1;
 }
 
-static int tp_tcp_exchange_timed(ds4_tp *tp, ds4_tp_gate_header *header,
+static int tp_tcp_exchange(ds4_tp *tp, ds4_tp_gate_header *header,
                            ds4_tp_gate_header *peer_header,
-                           const void *out, void *in, size_t bytes, uint64_t timeout_ms) {
+                           const void *out, void *in, size_t bytes) {
 #ifdef __APPLE__
     /* Darwin sendmsg can block despite MSG_DONTWAIT. The data socket has
      * one exchange owner; restore its mode before blocking header I/O. */
-    const int flags = tp->poll_data ? O_NONBLOCK : fcntl(tp->data_fd,F_GETFL);
+    const int flags = fcntl(tp->data_fd, F_GETFL);
     if (flags < 0) return 0;
     const bool changed = !(flags & O_NONBLOCK);
     if (changed && fcntl(tp->data_fd, F_SETFL, flags | O_NONBLOCK) < 0) return 0;
 #endif
-    const int ok = tp_tcp_exchange_io(tp, header, peer_header, out, in, bytes, timeout_ms);
+    const int ok = tp_tcp_exchange_io(tp, header, peer_header, out, in, bytes);
 #ifdef __APPLE__
     const int saved_errno = errno;
     if (changed && fcntl(tp->data_fd, F_SETFL, flags) < 0) return 0;
     errno = saved_errno;
 #endif
     return ok;
-}
-
-static int tp_tcp_exchange(ds4_tp *tp, ds4_tp_gate_header *header,
-                           ds4_tp_gate_header *peer_header,
-                           const void *out, void *in, size_t bytes) {
-    return tp_tcp_exchange_timed(tp, header, peer_header, out, in, bytes, tp->gate_timeout_ms);
 }
 
 #ifdef DS4_TP_HAVE_VERBS
@@ -536,72 +528,30 @@ static int tp_send_frame(int fd, uint32_t type, const void *payload, uint32_t by
 
 #ifdef DS4_TP_HAVE_VERBS
 static int tp_mbox_active(const ds4_tp *tp);
-static int tp_mbox_put(ds4_tp *tp, const struct iovec *v, unsigned n);
-static int tp_mbox_get(ds4_tp *tp, uint32_t *type, uint8_t **payload, uint32_t *bytes, ds4_tp_command *c);
+static int tp_mbox_put(ds4_tp *tp, uint32_t type, const void *payload, uint32_t bytes);
+static int tp_mbox_get(ds4_tp *tp, uint32_t *type, uint8_t **payload, uint32_t *bytes);
 #endif
 
-/* The protocol stores native 32-bit token IDs on both supported ABIs.
- * Scatter immutable spans straight to TCP. The mailbox copies into its
- * registered slot exactly once. No intermediate prompt or batch. */
-_Static_assert(sizeof(int) == 4, "32-bit token wire ABI");
-
-_Static_assert(sizeof(ds4_tp_batch_item)%8 == 0, "mixed batch wire stride");
-
-static uint8_t *tp_receive_space(ds4_tp_command *c, uint32_t type, uint32_t bytes) {
-    /* Mixed items end on the frame boundary. Align that end once up front,
-     * even if an odd number of 4-byte tokens precedes the 8-byte items. */
-    unsigned bias = type == DS4_TP_FRAME_MIXED_BATCH ? bytes&4u : 0;
-    if (bytes <= sizeof(c->small) && type != DS4_TP_FRAME_MIXED_BATCH &&
-        type != DS4_TP_FRAME_EVAL_BATCH && type != DS4_TP_FRAME_SYNC_MULTIMODAL)
-        return (uint8_t *)c->small;
-    c->storage = malloc((size_t)bytes+bias);
-    return c->storage ? (uint8_t *)c->storage + bias : NULL;
-}
-
-#ifdef DS4_TP_HAVE_VERBS
-static int tp_mbox_tcp(ds4_tp *tp) {
-    ds4_tp_frame_header marker = {DS4_TP_MAGIC,DS4_TP_MBOX_FRAME_TCP,0};
-    struct iovec m = {&marker,sizeof(marker)};
-    return !tp_mbox_active(tp) || tp_mbox_put(tp,&m,1);
-}
-#endif
-
-static int tp_send_parts(ds4_tp *tp, uint32_t type, const void *header, uint32_t h,
-                         const void *a, size_t an, const void *b, size_t bn) {
-    if (!tp || ds4_tp_failed(tp) || h+(uint64_t)an+bn > UINT32_MAX) return 0;
-    ds4_tp_frame_header frame = {DS4_TP_MAGIC,type,(uint32_t)(h+an+bn)};
-    struct iovec parts[] = {{&frame,sizeof(frame)}, {(void *)header,h}, {(void *)a,an}, {(void *)b,bn}};
-    unsigned n = bn ? 4 : an ? 3 : h ? 2 : 1;
+/* Leader -> worker frames consumed by the worker's command loop.  With the
+ * RDMA mailbox a frame that fits travels in the ring; a larger one sends a
+ * ring marker and then the frame on the TCP control channel, so the worker
+ * still takes commands strictly in order. */
+static int tp_send_command(ds4_tp *tp, uint32_t type, const void *payload, uint32_t bytes) {
+    if (!tp || ds4_tp_failed(tp)) return 0;
+    int ok;
 #ifdef DS4_TP_HAVE_VERBS
     if (tp_mbox_active(tp)) {
-        if (frame.bytes <= DS4_TP_MBOX_SEQ_OFF-sizeof(frame)) {
-            if (tp_mbox_put(tp,parts,n)) return 1;
-            goto fail;
-        }
-        if (!tp_mbox_tcp(tp)) goto fail;
-    }
+        if (bytes <= DS4_TP_MBOX_SEQ_OFF - sizeof(ds4_tp_frame_header))
+            ok = tp_mbox_put(tp, type, payload, bytes);
+        else
+            ok = tp_mbox_put(tp, DS4_TP_MBOX_FRAME_TCP, NULL, 0) &&
+                 tp_send_frame(tp->control_fd, type, payload, bytes);
+    } else
 #endif
-    struct msghdr msg = {.msg_iov=parts,.msg_iovlen=n};
-    int flags = 0;
-#ifdef MSG_NOSIGNAL
-    flags = MSG_NOSIGNAL;
-#endif
-    while (msg.msg_iovlen) {
-        ssize_t sent = sendmsg(tp->control_fd,&msg,flags);
-        if (sent < 0 && errno == EINTR) continue;
-        if (sent <= 0) goto fail;
-        tp_iov_advance(&msg,(size_t)sent);
-    }
-    return 1;
-fail:
-    ds4_tp_mark_failed(tp);
-    return 0;
+        ok = tp_send_frame(tp->control_fd, type, payload, bytes);
+    if (!ok) ds4_tp_mark_failed(tp);
+    return ok;
 }
-
-static int tp_send_command(ds4_tp *tp, uint32_t type, const void *payload, uint32_t bytes) {
-    return tp_send_parts(tp,type,payload,bytes,NULL,0,NULL,0);
-}
-
 
 static int tp_read_frame_header(int fd, uint32_t *type, uint32_t *bytes) {
     ds4_tp_frame_header h;
@@ -662,7 +612,7 @@ int ds4_tp_parse_cli_arg(
         char *end = NULL;
         errno = 0;
         long value = strtol(argv[++i], &end, 10);
-        if (errno != 0 || end == argv[i] || *end || value < 0 || value > UINT8_MAX) {
+        if (errno != 0 || !end || *end != '\0' || value < 0 || value > INT_MAX) {
             tp_set_err(err, errlen, "invalid --rdma-gid-index %s", argv[i]);
             return DS4_TP_CLI_ERROR;
         }
@@ -794,6 +744,19 @@ int ds4_tp_validate_engine_options(
  * Slab layout.
  * --------------------------------------------------------------------- */
 
+uint64_t ds4_tp_slab_bytes(uint32_t n_layer, uint32_t n_embd) {
+    uint64_t vec = (uint64_t)n_embd * sizeof(float);
+    uint64_t slots = (uint64_t)n_layer * DS4_TP_GATES_PER_LAYER;
+    return slots * vec * 2 +    /* out + in vectors */
+           slots * 8 * 2 +      /* in flags + out flag staging */
+           16 +                 /* token slot */
+           slots * 4 +          /* GPU-written gate-ready flags */
+           (uint64_t)n_layer * DS4_TP_BATCH_GATES_PER_LAYER *
+           DS4_TP_BATCH_MAX_ROWS * vec * 2 + /* batch out+in */
+           DS4_TP_MBOX_TAIL_BYTES +         /* command mailbox */
+           DS4_TP_HEAD_TAIL_BYTES;          /* small exchange + head row */
+}
+
 static void tp_slab_layout(ds4_tp *tp) {
     uint64_t vec = tp->vec_bytes;
     uint64_t slots = tp->n_slots;
@@ -820,14 +783,6 @@ static void tp_slab_layout(ds4_tp *tp) {
     tp->head_row_in_off = tp->xchg_out_off + 2u * DS4_TP_XCHG_REC_BYTES;
     tp->head_row_out_off = tp->head_row_in_off + DS4_TP_HEAD_ROW_BYTES;
     tp->slab_bytes = tp->head_row_out_off + DS4_TP_HEAD_ROW_BYTES;
-}
-
-uint64_t ds4_tp_slab_bytes(uint32_t layers, uint32_t embd) {
-    if (!layers || !embd || layers > UINT16_MAX) return 0;
-    ds4_tp layout = {.n_layer=layers,.n_slots=layers*DS4_TP_GATES_PER_LAYER,
-                     .vec_bytes=embd*sizeof(float)};
-    tp_slab_layout(&layout);
-    return layout.slab_bytes;
 }
 
 uint64_t ds4_tp_slab_gpu_flags_offset(const ds4_tp *tp) {
@@ -857,33 +812,27 @@ uint64_t ds4_tp_slab_batch_in_offset(const ds4_tp *tp, uint32_t layer) {
            (uint64_t)layer * DS4_TP_BATCH_MAX_ROWS * tp->vec_bytes;
 }
 
-/* Rank/select for hybrid gate schedules is constant after HELLO. */
-static bool tp_order(ds4_tp *tp, const ds4_tp_identity *id) {
-    if (!id->n_layer || id->n_layer > UINT16_MAX || !id->n_embd) return false;
-    tp->n_slots = id->n_layer*DS4_TP_GATES_PER_LAYER;
-    tp->ordered = 0;
-    for (unsigned word=0; word<DS4_TP_GATE_MASK_WORDS; word++) {
-        uint64_t bits = id->gate_slot_mask[word];
-        while (bits) {
-            unsigned slot = 64*word+__builtin_ctzll(bits);
-            if (slot >= tp->n_slots) return false;
-            tp->order[tp->ordered++] = (uint8_t)slot;
-            bits &= bits-1;
-        }
-    }
-    tp->gate_slot_start = id->gate_slot_start;
-    tp->gate_slot_step = id->gate_slot_step;
-    tp->gates_per_token = id->gates_per_token;
-    if (tp->ordered) return tp->ordered == id->gates_per_token;
-    if (!id->gates_per_token) return true;
-    return (id->gate_slot_step || id->gates_per_token == 1) &&
-        id->gate_slot_start+(uint64_t)(id->gates_per_token-1)*id->gate_slot_step < tp->n_slots;
+static uint32_t tp_gate_mask_count(
+        const uint64_t mask[DS4_TP_GATE_MASK_WORDS]) {
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < DS4_TP_GATE_MASK_WORDS; i++)
+        count += (uint32_t)__builtin_popcountll(mask[i]);
+    return count;
 }
 
-static inline uint32_t tp_gate_slot(const ds4_tp *tp, uint64_t seq) {
-    if (!tp->gates_per_token) return (uint32_t)((seq-1) % tp->n_slots);
-    uint32_t j = (uint32_t)((seq-1) % tp->gates_per_token);
-    return tp->ordered ? tp->order[j] : tp->gate_slot_start+j*tp->gate_slot_step;
+static int tp_gate_mask_fits(
+        const uint64_t mask[DS4_TP_GATE_MASK_WORDS],
+        uint32_t n_slots) {
+    for (uint32_t word = 0; word < DS4_TP_GATE_MASK_WORDS; word++) {
+        uint64_t bits = mask[word];
+        while (bits) {
+            const uint32_t slot =
+                word * 64u + (uint32_t)__builtin_ctzll(bits);
+            if (slot >= n_slots) return 0;
+            bits &= bits - 1u;
+        }
+    }
+    return 1;
 }
 
 /* ------------------------------------------------------------------------
@@ -989,8 +938,6 @@ static enum ibv_qp_type tp_rdma_qp_type(void) {
 #endif
 }
 
-static int tp_rdma_recreate_qp(ds4_tp *tp, char *err, size_t errlen);
-
 static int tp_rdma_open(ds4_tp *tp, char *err, size_t errlen) {
     ds4_tp_rdma *r = &tp->rdma;
     int num = 0;
@@ -1076,7 +1023,7 @@ static int tp_rdma_open(ds4_tp *tp, char *err, size_t errlen) {
             return 0;
         }
     } else {
-        for (int i = 0; i < r->port.gid_tbl_len && i <= UINT8_MAX; i++) {
+        for (int i = 0; i < r->port.gid_tbl_len; i++) {
             union ibv_gid tmp;
             if (r->api.query_gid(r->ctx, 1, i, &tmp) != 0) continue;
             uint64_t hi;
@@ -1112,7 +1059,36 @@ static int tp_rdma_open(ds4_tp *tp, char *err, size_t errlen) {
                     da.max_qp_wr, da.max_sge, da.max_cqe, (unsigned long long)da.max_mr_size);
         }
     }
-    if (!tp_rdma_recreate_qp(tp,err,errlen)) return 0;
+    r->cq = r->api.create_cq(r->ctx, 512, NULL, NULL, 0);
+    if (!r->cq) {
+        tp_set_err(err, errlen, "tp rdma: create_cq failed");
+        return 0;
+    }
+    struct ibv_qp_init_attr qia = {0};
+    qia.send_cq = r->cq;
+    qia.recv_cq = r->cq;
+    qia.qp_type = tp_rdma_qp_type();
+    qia.cap.max_send_wr = 1024;
+    qia.cap.max_recv_wr = 1024;
+    qia.cap.max_send_sge = 1;
+    qia.cap.max_recv_sge = 1;
+    qia.cap.max_inline_data = 0;
+    r->qp = r->api.create_qp(r->pd, &qia);
+    if (!r->qp) {
+        qia.cap.max_send_wr = 256;
+        qia.cap.max_recv_wr = 64;
+        r->qp = r->api.create_qp(r->pd, &qia);
+    }
+    if (!r->qp) {
+        tp_set_err(err, errlen, "tp rdma: create_qp: %s", strerror(errno));
+        return 0;
+    }
+    r->max_inline = qia.cap.max_inline_data;
+    r->recv_depth = qia.cap.max_recv_wr ? qia.cap.max_recv_wr : 64u;
+    r->send_depth = qia.cap.max_send_wr ? qia.cap.max_send_wr : 256u;
+    if (r->recv_depth > 4096u) r->recv_depth = 4096u;
+    if (r->send_depth > 4096u) r->send_depth = 4096u;
+
     const int mutex_error = pthread_mutex_init(&r->post_lock, NULL);
     if (mutex_error) {
         tp_set_err(err, errlen, "tp rdma: post mutex: %s", strerror(mutex_error));
@@ -1254,7 +1230,7 @@ static int tp_rdma_recreate_qp(ds4_tp *tp, char *err, size_t errlen) {
     if (r->cq) { r->api.destroy_cq(r->cq); r->cq = NULL; }
     r->cq = r->api.create_cq(r->ctx, 512, NULL, NULL, 0);
     if (!r->cq) {
-        tp_set_err(err, errlen, "tp rdma: create_cq failed");
+        tp_set_err(err, errlen, "tp rdma: create_cq (retry) failed");
         return 0;
     }
     struct ibv_qp_init_attr qia = {0};
@@ -1273,7 +1249,7 @@ static int tp_rdma_recreate_qp(ds4_tp *tp, char *err, size_t errlen) {
         r->qp = r->api.create_qp(r->pd, &qia);
     }
     if (!r->qp) {
-        tp_set_err(err, errlen, "tp rdma: create_qp: %s", strerror(errno));
+        tp_set_err(err, errlen, "tp rdma: create_qp (retry): %s", strerror(errno));
         return 0;
     }
     r->max_inline = qia.cap.max_inline_data;
@@ -1434,6 +1410,34 @@ static const char *tp_wc_status_str(int status) {
     static char buf[32];
     snprintf(buf, sizeof(buf), "wc status %d", status);
     return buf;
+}
+
+/* Slab slot a given gate seq lands in.  DS4 fires every slot in order
+ * (identity mapping); GLM's schedule from the hello skips dense layers
+ * and the ATTN slots. */
+static uint32_t tp_gate_slot(const ds4_tp *tp, uint64_t seq) {
+    if (tp->gate_slot_mask[0] || tp->gate_slot_mask[1] ||
+        tp->gate_slot_mask[2]) {
+        uint32_t ordinal = (uint32_t)((seq - 1) % tp->gates_per_token);
+        for (uint32_t word = 0; word < DS4_TP_GATE_MASK_WORDS; word++) {
+            uint64_t bits = tp->gate_slot_mask[word];
+            const uint32_t count = (uint32_t)__builtin_popcountll(bits);
+            if (ordinal >= count) {
+                ordinal -= count;
+                continue;
+            }
+            while (ordinal > 0) {
+                bits &= bits - 1u;
+                ordinal--;
+            }
+            return word * 64u + (uint32_t)__builtin_ctzll(bits);
+        }
+        return tp->n_slots;
+    }
+    if (tp->gates_per_token == 0)
+        return (uint32_t)((seq - 1) % tp->n_slots);
+    return tp->gate_slot_start +
+           (uint32_t)((seq - 1) % tp->gates_per_token) * tp->gate_slot_step;
 }
 
 /* Reap completions: send CQEs free send-queue slots, recv CQEs advance the
@@ -1615,9 +1619,9 @@ static int tp_rdma_wait_sends(ds4_tp *tp, const char *what) {
 }
 
 /* Leader: append one record to the worker's command ring. */
-static int tp_mbox_put(ds4_tp *tp, const struct iovec *v, unsigned n) {
+static int tp_mbox_put(ds4_tp *tp, uint32_t type, const void *payload, uint32_t bytes) {
     ds4_tp_rdma *r = &tp->rdma;
-    size_t used = 0;
+    if (bytes > DS4_TP_MBOX_SEQ_OFF - sizeof(ds4_tp_frame_header)) return 0;
     const uint64_t seq = r->mbox_sent + 1u;
     /* The worker returns credits every DS4_TP_MBOX_ACK_EVERY records. */
     if (seq > DS4_TP_MBOX_SLOTS &&
@@ -1625,15 +1629,12 @@ static int tp_mbox_put(ds4_tp *tp, const struct iovec *v, unsigned n) {
                           tp->timeout_sec * 1000u, "command mailbox credit")) return 0;
     const uint64_t off = ((seq - 1u) % DS4_TP_MBOX_SLOTS) * DS4_TP_MBOX_SLOT_BYTES;
     uint8_t *rec = tp->slab + tp->mbox_out_off + off;
-    for (unsigned i = 0; i < n; i++) {
-        size_t len = v[i].iov_len;
-        if (len > DS4_TP_MBOX_SEQ_OFF-used) return 0;
-        if (len) memcpy(rec+used,v[i].iov_base,len);
-        used += len;
-    }
+    const ds4_tp_frame_header h = { DS4_TP_MAGIC, type, bytes };
+    memcpy(rec, &h, sizeof(h));
+    if (bytes) memcpy(rec + sizeof(h), payload, bytes);
     memcpy(rec + DS4_TP_MBOX_SEQ_OFF, &seq, sizeof(seq));
     if (!tp_rdma_write_record(tp, tp->mbox_out_off + off, tp->mbox_in_off + off,
-                              (uint32_t)used,
+                              (uint32_t)(sizeof(h) + bytes),
                               tp->mbox_out_off + off + DS4_TP_MBOX_SEQ_OFF,
                               tp->mbox_in_off + off + DS4_TP_MBOX_SEQ_OFF)) return 0;
     r->mbox_sent = seq;
@@ -1641,7 +1642,7 @@ static int tp_mbox_put(ds4_tp *tp, const struct iovec *v, unsigned n) {
 }
 
 /* Worker: take the next record in order (blocks until it arrives). */
-static int tp_mbox_get(ds4_tp *tp, uint32_t *type, uint8_t **payload, uint32_t *bytes, ds4_tp_command *c) {
+static int tp_mbox_get(ds4_tp *tp, uint32_t *type, uint8_t **payload, uint32_t *bytes) {
     ds4_tp_rdma *r = &tp->rdma;
     const uint64_t seq = r->mbox_consumed + 1u;
     const uint64_t off = ((seq - 1u) % DS4_TP_MBOX_SLOTS) * DS4_TP_MBOX_SLOT_BYTES;
@@ -1663,7 +1664,7 @@ static int tp_mbox_get(ds4_tp *tp, uint32_t *type, uint8_t **payload, uint32_t *
     }
     uint8_t *p = NULL;
     if (h.bytes) {
-        p = tp_receive_space(c,h.type,h.bytes);
+        p = malloc(h.bytes);
         if (!p) return 0;
         memcpy(p, rec + sizeof(h), h.bytes);
     }
@@ -1674,6 +1675,7 @@ static int tp_mbox_get(ds4_tp *tp, uint32_t *type, uint8_t **payload, uint32_t *
         __atomic_store_n((uint64_t *)(void *)(tp->slab + tp->credit_out_off), seq,
                          __ATOMIC_RELEASE);
         if (!tp_rdma_write_record(tp, 0, 0, 0, tp->credit_out_off, tp->credit_in_off)) {
+            free(p);
             return 0;
         }
         r->mbox_acked = seq;
@@ -2150,7 +2152,7 @@ static int tp_rdma_big_gate_exchange(ds4_tp *tp,
     uint32_t depth = r->recv_depth ? r->recv_depth : 64u;
     if (depth > 256u) depth = 256u;
     if (!direct) {
-        const uint64_t stage_slots = stage_bytes / tp_rdma_max_msg(tp);
+        const uint32_t stage_slots = (uint32_t)(stage_bytes / tp_rdma_max_msg(tp));
         if (depth > stage_slots) depth = stage_slots;
         if (depth == 0u) return 0;
         out_mr = in_mr = r->mr;
@@ -2164,15 +2166,16 @@ static int tp_rdma_big_gate_exchange(ds4_tp *tp,
     uint8_t tag = 1;
     while (off < bytes) {
         const uint64_t remaining = bytes - off;
-        const uint64_t left_chunks = 1+(remaining-1)/tp_rdma_max_msg(tp);
-        const uint32_t chunks = left_chunks < depth ? (uint32_t)left_chunks : depth;
+        uint32_t chunks = (uint32_t)((remaining + tp_rdma_max_msg(tp) - 1u) / tp_rdma_max_msg(tp));
+        if (chunks > depth) chunks = depth;
         uint64_t win_bytes = 0;
-        const uint64_t span = (uint64_t)chunks*tp_rdma_max_msg(tp);
-        if (!direct) memcpy(stage_send,(const uint8_t *)out+off,span < remaining ? span : remaining);
         for (uint32_t i = 0; i < chunks; i++) {
             const uint64_t left = remaining - win_bytes;
             const uint32_t len = (uint32_t)(left > tp_rdma_max_msg(tp) ? tp_rdma_max_msg(tp) : left);
             const uint64_t coff = win_bytes;
+            if (!direct) {
+                memcpy(stage_send + coff, (const uint8_t *)out + off + coff, len);
+            }
             r->win_sge[i] = (struct ibv_sge) {
                 .addr = direct ? in_lo + off + coff : (uintptr_t)(stage_recv + coff),
                 .length = len,
@@ -2380,14 +2383,25 @@ static int tp_hello_exchange(ds4_tp *tp, const ds4_tp_identity *id, int rdma_ok,
                    theirs.n_layer, theirs.n_embd, theirs.n_vocab, theirs.quant_bits);
         return 0;
     }
-    if (!tp_order(tp,id)) {
-        tp_set_err(err,errlen,"tp hello: gate schedule incompatible with %u layers",id->n_layer);
+    const uint32_t mask_count = tp_gate_mask_count(mine.gate_slot_mask);
+    const uint32_t n_slots = mine.n_layer * DS4_TP_GATES_PER_LAYER;
+    if ((mask_count != 0 && mask_count != mine.gates_per_token) ||
+        !tp_gate_mask_fits(mine.gate_slot_mask, n_slots)) {
+        tp_set_err(err, errlen,
+                   "tp hello: invalid gate schedule mask (%u bits, %u gates, %u slots)",
+                   mask_count, mine.gates_per_token, n_slots);
         return 0;
     }
     tp->peer_ctx = theirs.ctx_size;
     tp->n_layer = id->n_layer;
     tp->n_embd = id->n_embd;
     tp->vec_bytes = (uint64_t)id->n_embd * sizeof(float);
+    tp->n_slots = n_slots;
+    tp->gate_slot_start = id->gate_slot_start;
+    tp->gate_slot_step = id->gate_slot_step;
+    tp->gates_per_token = id->gates_per_token;
+    memcpy(tp->gate_slot_mask, id->gate_slot_mask,
+           sizeof(tp->gate_slot_mask));
     tp_slab_layout(tp);
     /* Transport decision: RDMA only when both sides can. */
     int want_rdma = tp->opt.transport != DS4_TP_TRANSPORT_TCP;
@@ -2482,7 +2496,6 @@ int ds4_tp_create(
             if (tp->data_fd < 0) goto fail;
         }
         tp_socket_tune(tp->data_fd);
-        if (!tp->rdma_active && fcntl(tp->data_fd,F_SETFL,O_NONBLOCK) == 0) tp->poll_data = true;
         if (!tp_socket_set_gate_timeout(tp->data_fd, tp->gate_timeout_ms)) {
             tp_set_err(err, errlen, "tp data socket timeout: %s", strerror(errno));
             goto fail;
@@ -2503,7 +2516,7 @@ fail:
 
 int ds4_tp_agree_execution_mode(ds4_tp *tp, uint32_t flags, bool *full_experts, char *err, size_t errlen) {
     if (!tp || ds4_tp_failed(tp)) return 0;
-    const uint32_t full = 1u << 4;   /* optional, independent of the required modes */
+    const uint32_t full = DS4_TP_MODE_FULL_EXPERTS;
     const uint32_t mine[2] = {DS4_TP_MAGIC, flags | (full_experts && *full_experts ? full : 0)};
     uint32_t peer[2];
     if (!tp_tcp_exchange(tp, NULL, NULL, mine, peer, sizeof(mine))) {
@@ -2513,7 +2526,7 @@ int ds4_tp_agree_execution_mode(ds4_tp *tp, uint32_t flags, bool *full_experts, 
     }
     const uint32_t known = DS4_TP_MODE_EXPERT_INTERMEDIATE_SPLIT |
         DS4_TP_MODE_V41_SHARED_OWNER | DS4_TP_MODE_V41_SHARED_BALANCE |
-        DS4_TP_MODE_V41_DSPARK;
+        DS4_TP_MODE_V41_DSPARK | DS4_TP_MODE_V41_SPLIT_HEAD;
     if (peer[0] != mine[0] || (peer[1] & ~full) != flags || (flags & ~known) != 0) {
         ds4_tp_mark_failed(tp);
         tp_set_err(err, errlen, "tp execution mode mismatch (peer 0x%x, local 0x%x); "
@@ -2585,7 +2598,7 @@ void ds4_tp_mark_failed(ds4_tp *tp) {
  * --------------------------------------------------------------------- */
 
 int ds4_tp_gate_exchange(ds4_tp *tp, uint32_t layer, uint32_t gate, uint64_t seq) {
-    if (!tp || ds4_tp_failed(tp) || layer >= tp->n_layer || gate >= DS4_TP_GATES_PER_LAYER) return 0;
+    if (!tp || ds4_tp_failed(tp)) return 0;
 #ifdef DS4_TP_HAVE_VERBS
     if (tp->rdma_active) return tp_rdma_gate_exchange(tp, layer, gate, seq);
 #endif
@@ -2775,7 +2788,7 @@ int ds4_tp_big_gate_exchange(ds4_tp *tp, uint32_t layer, uint64_t seq,
      * grace; the decode timeout and the payload exchange stay strict, and a
      * dead peer still fails at once on the closed socket.
      * DS4_TP_BIG_GATE_ARRIVAL_MS overrides the default. */
-    uint64_t arrival_ms = tp->arrival_ms;
+    static uint64_t arrival_ms = 0;
     if (arrival_ms == 0) {
         arrival_ms = DS4_TP_DEFAULT_BIG_GATE_ARRIVAL_MS;
         const char *env = getenv("DS4_TP_BIG_GATE_ARRIVAL_MS");
@@ -2785,16 +2798,16 @@ int ds4_tp_big_gate_exchange(ds4_tp *tp, uint32_t layer, uint64_t seq,
         }
         if (arrival_ms < tp->gate_timeout_ms + 2000u) arrival_ms = tp->gate_timeout_ms + 2000u;
     }
-    tp->arrival_ms = arrival_ms;
+    if (!tp_socket_set_gate_timeout(tp->data_fd, arrival_ms)) return 0;
     ds4_tp_gate_header h = { DS4_TP_BATCH_MAGIC, (uint16_t)layer, 0xB16u, seq };
     ds4_tp_gate_header ph;
-    const bool header_ok = tp_tcp_exchange_timed(tp,NULL,NULL,&h,&ph,sizeof(h),arrival_ms);
-    if (!tp->poll_data && !tp_socket_set_gate_timeout(tp->data_fd,tp->gate_timeout_ms)) return 0;
-    if (!header_ok) {
-        fprintf(stderr,"ds4-tp: big gate header exchange failed (layer %u seq %llu): %s\n",
-                layer,(unsigned long long)seq,strerror(errno));
-        return 0;
-    }
+    const bool header_ok = tp_write_full(tp->data_fd, &h, sizeof(h)) &&
+        tp_read_full(tp->data_fd, &ph, sizeof(ph));
+    if (!header_ok)
+        fprintf(stderr, "ds4-tp: big gate header exchange failed or peer closed (layer %u seq %llu): %s\n",
+                layer, (unsigned long long)seq, strerror(errno));
+    const bool timeout_restored = tp_socket_set_gate_timeout(tp->data_fd, tp->gate_timeout_ms);
+    if (!header_ok || !timeout_restored) return 0;
 #ifdef DS4_TP_HAVE_VERBS
     const double t_hs = dbg ? tp_now_sec() : 0.0;
 #endif
@@ -2836,7 +2849,7 @@ int ds4_tp_big_gate_exchange(ds4_tp *tp, uint32_t layer, uint64_t seq,
                 layer, strerror(errno));
         return 0;
     }
-    if (bytes >= 4*sizeof(float) && getenv("DS4_GLM_TP_DEBUG")) {
+    if (getenv("DS4_GLM_TP_DEBUG")) {
         const float *o = (const float *)out, *i = (const float *)in;
         fprintf(stderr,
                 "ds4-tp: big gate l=%u seq=%llu out[0..3]=%g %g %g %g in[0..3]=%g %g %g %g\n",
@@ -2923,8 +2936,16 @@ static int tp_send_token_command_flags(ds4_tp *tp, uint32_t type,
     const uint64_t bytes64 = sizeof(ds4_tp_token_command_header) +
                              (uint64_t)count * sizeof(int32_t);
     if (!tp || (!tokens && count != 0) || bytes64 > UINT32_MAX) return 0;
+    const uint32_t bytes = (uint32_t)bytes64;
+    uint8_t *payload = malloc(bytes ? bytes : 1u);
+    if (!payload) return 0;
     ds4_tp_token_command_header h = { session_id, count, flags };
-    return tp_send_parts(tp,type,&h,sizeof(h),tokens,(size_t)count*sizeof(int),NULL,0);
+    memcpy(payload, &h, sizeof(h));
+    int32_t *wire_tokens = (int32_t *)(payload + sizeof(h));
+    for (uint32_t i = 0; i < count; i++) wire_tokens[i] = (int32_t)tokens[i];
+    const int ok = tp_send_command(tp, type, payload, bytes);
+    free(payload);
+    return ok;
 }
 
 static int tp_send_token_command(ds4_tp *tp, uint32_t type,
@@ -2962,29 +2983,30 @@ int ds4_tp_send_sync_multimodal(ds4_tp *tp, uint64_t session_id,
     for (uint32_t i = 0; i < image_count; i++) {
         const uint64_t values = (uint64_t)images[i].embedding.token_count *
                                 tp->n_embd;
-        if (values > (UINT32_MAX-sizeof(ds4_tp_vision_wire))/sizeof(float)) return 0;
-        const uint64_t data_bytes = values * sizeof(float);
+        if (values > UINT64_MAX / sizeof(float)) return 0;
+        const uint64_t data_bytes = images[i].embedding.data ? values * sizeof(float) : 0;
         const uint64_t add_bytes = sizeof(ds4_tp_vision_wire) + data_bytes;
-        if (!images[i].embedding.data || add_bytes > UINT32_MAX ||
+        if (add_bytes > UINT32_MAX ||
             bytes64 > UINT32_MAX - add_bytes)
             return 0;
         bytes64 += add_bytes;
     }
-    if (ds4_tp_failed(tp)) return 0;
-#ifdef DS4_TP_HAVE_VERBS
-    if (!tp_mbox_tcp(tp)) goto fail;
-#endif
-    ds4_tp_frame_header frame = {DS4_TP_MAGIC,DS4_TP_FRAME_SYNC_MULTIMODAL,(uint32_t)bytes64};
-    ds4_tp_multimodal_command_header h = {session_id,n_tokens,image_count};
-    int fd = tp->control_fd;
-    if (!tp_write_full(fd,&frame,sizeof(frame)) || !tp_write_full(fd,&h,sizeof(h)) ||
-        (n_tokens && !tp_write_full(fd,tokens,(size_t)n_tokens*sizeof(int)))) goto fail;
+    uint8_t *payload = malloc((size_t)bytes64);
+    if (!payload) return 0;
+    ds4_tp_multimodal_command_header h = {
+        session_id, n_tokens, image_count
+    };
+    memcpy(payload, &h, sizeof(h));
+    uint8_t *p = payload + sizeof(h);
+    int32_t *wire_tokens = (int32_t *)p;
+    for (uint32_t i = 0; i < n_tokens; i++) wire_tokens[i] = tokens[i];
+    p += (uint64_t)n_tokens * sizeof(int32_t);
     for (uint32_t i = 0; i < image_count; i++) {
         const ds4_vision_embedding *embedding = &images[i].embedding;
         ds4_tp_vision_wire wire = {
             images[i].token_start,
             embedding->token_count,
-            tp->n_embd,
+            embedding->data ? tp->n_embd : 0,
             embedding->width,
             embedding->height,
             embedding->content_width,
@@ -2993,14 +3015,18 @@ int ds4_tp_send_sync_multimodal(ds4_tp *tp, uint64_t session_id,
         };
         memcpy(wire.fingerprint, embedding->fingerprint,
                sizeof(wire.fingerprint));
-        size_t size = (size_t)embedding->token_count*tp->n_embd*sizeof(float);
-        if (!tp_write_full(fd,&wire,sizeof(wire)) ||
-            !tp_write_full(fd,embedding->data,size)) goto fail;
+        memcpy(p, &wire, sizeof(wire));
+        p += sizeof(wire);
+        if (!embedding->data) continue;
+        uint64_t data_bytes = (uint64_t)embedding->token_count *
+                              tp->n_embd * sizeof(float);
+        memcpy(p, embedding->data, (size_t)data_bytes);
+        p += data_bytes;
     }
-    return 1;
-fail:
-    ds4_tp_mark_failed(tp);
-    return 0;
+    int ok = tp_send_command(tp, DS4_TP_FRAME_SYNC_MULTIMODAL,
+                           payload, (uint32_t)bytes64);
+    free(payload);
+    return ok;
 }
 
 int ds4_tp_send_eval(ds4_tp *tp, uint64_t session_id,
@@ -3039,8 +3065,16 @@ int ds4_tp_send_eval_batch(ds4_tp *tp, const ds4_tp_batch_item *items,
     const uint64_t bytes64 = sizeof(ds4_tp_batch_command_header) +
                              (uint64_t)count * sizeof(*items);
     if (!tp || !items || count == 0 || bytes64 > UINT32_MAX) return 0;
-    ds4_tp_batch_command_header h = {count,0};
-    return tp_send_parts(tp,DS4_TP_FRAME_EVAL_BATCH,&h,sizeof(h),items,(size_t)count*sizeof(*items),NULL,0);
+    const uint32_t bytes = (uint32_t)bytes64;
+    uint8_t *payload = malloc(bytes);
+    if (!payload) return 0;
+    ds4_tp_batch_command_header h = { count, 0 };
+    memcpy(payload, &h, sizeof(h));
+    memcpy(payload + sizeof(h), items, (size_t)count * sizeof(*items));
+    const int ok = tp_send_command(tp, DS4_TP_FRAME_EVAL_BATCH,
+                                 payload, bytes);
+    free(payload);
+    return ok;
 }
 
 int ds4_tp_send_mixed_batch(ds4_tp *tp, uint64_t prefill_session_id,
@@ -3053,8 +3087,22 @@ int ds4_tp_send_mixed_batch(ds4_tp *tp, uint64_t prefill_session_id,
                              prompt_bytes + item_bytes;
     if (!tp || !prompt || prompt_count == 0 || !items || count == 0 ||
         bytes64 > UINT32_MAX) return 0;
-    ds4_tp_mixed_command_header h = {prefill_session_id,prompt_count,count};
-    return tp_send_parts(tp,DS4_TP_FRAME_MIXED_BATCH,&h,sizeof(h),prompt,prompt_bytes,items,item_bytes);
+    const uint32_t bytes = (uint32_t)bytes64;
+    uint8_t *payload = malloc(bytes);
+    if (!payload) return 0;
+    ds4_tp_mixed_command_header h = {
+        prefill_session_id, prompt_count, count
+    };
+    memcpy(payload, &h, sizeof(h));
+    int32_t *wire_tokens = (int32_t *)(payload + sizeof(h));
+    for (uint32_t i = 0; i < prompt_count; i++) {
+        wire_tokens[i] = (int32_t)prompt[i];
+    }
+    memcpy(payload + sizeof(h) + prompt_bytes, items, (size_t)item_bytes);
+    const int ok = tp_send_command(tp, DS4_TP_FRAME_MIXED_BATCH,
+                                 payload, bytes);
+    free(payload);
+    return ok;
 }
 
 int ds4_tp_send_command_ack(ds4_tp *tp, uint64_t session_id, int status) {
@@ -3137,62 +3185,112 @@ int ds4_tp_send_stop(ds4_tp *tp) {
 
 void ds4_tp_command_free(ds4_tp_command *command) {
     if (!command) return;
-    free(command->storage);
+    free(command->tokens);
+    free(command->items);
+    for (uint32_t i = 0; i < command->n_images; i++)
+        ds4_vision_embedding_free(&command->images[i].embedding);
     free(command->images);
     memset(command, 0, sizeof(*command));
     command->type = DS4_TP_FRAME_ERROR;
 }
 
-static int tp_command_decode_tokens(ds4_tp_command *command, uint8_t *payload, uint32_t bytes) {
+static int tp_command_decode_tokens(ds4_tp_command *command,
+                                    const uint8_t *payload,
+                                    uint32_t bytes,
+                                    char *err, size_t errlen) {
     if (bytes < sizeof(ds4_tp_token_command_header)) return 0;
     ds4_tp_token_command_header h;
     memcpy(&h, payload, sizeof(h));
     const uint64_t want = sizeof(h) + (uint64_t)h.count * sizeof(int32_t);
     if (want != bytes) return 0;
+    int *tokens = malloc(h.count ? (size_t)h.count * sizeof(*tokens) : 1u);
+    if (!tokens) {
+        tp_set_err(err, errlen, "tp: command token allocation failed");
+        return -1;
+    }
+    const int32_t *wire_tokens = (const int32_t *)(payload + sizeof(h));
+    for (uint32_t i = 0; i < h.count; i++) tokens[i] = wire_tokens[i];
     command->session_id = h.session_id;
-    command->tokens = (int *)(void *)(payload+sizeof(h));
+    command->tokens = tokens;
     command->n_tokens = h.count;
     command->value = (int)h.reserved;   /* VERIFY flags (DS4_TP_VERIFY_*) */
     return 1;
 }
 
-static int tp_command_decode_multimodal(ds4_tp *tp, ds4_tp_command *c,
-                                         uint8_t *data, uint32_t bytes) {
+static int tp_command_decode_multimodal(ds4_tp *tp,
+                                        ds4_tp_command *command,
+                                        const uint8_t *payload,
+                                        uint32_t bytes,
+                                        char *err, size_t errlen) {
+    if (bytes < sizeof(ds4_tp_multimodal_command_header)) return 0;
     ds4_tp_multimodal_command_header h;
-    if (bytes < sizeof(h)) return 0;
-    memcpy(&h,data,sizeof(h));
-    size_t pos = sizeof(h)+h.token_count*sizeof(int);
-    if (pos > bytes || h.image_count > (bytes-pos)/sizeof(ds4_tp_vision_wire)) return 0;
-    c->session_id = h.session_id;
-    c->tokens = (int *)(void *)(data+sizeof(h));
-    c->n_tokens = h.token_count;
-    if (h.image_count) {
-        c->images = calloc(h.image_count,sizeof(*c->images));
-        if (!c->images) return -1;
+    memcpy(&h, payload, sizeof(h));
+    uint64_t pos = sizeof(h);
+    uint64_t token_bytes = (uint64_t)h.token_count * sizeof(int32_t);
+    if (pos + token_bytes > bytes) return 0;
+    if (h.image_count > ((uint64_t)bytes - pos - token_bytes) /
+                        sizeof(ds4_tp_vision_wire))
+        return 0;
+    int *tokens = malloc(h.token_count ?
+                         (size_t)h.token_count * sizeof(tokens[0]) : 1u);
+    ds4_vision_span *images = h.image_count ?
+        calloc(h.image_count, sizeof(images[0])) : NULL;
+    if (!tokens || (h.image_count && !images)) {
+        free(tokens);
+        free(images);
+        tp_set_err(err, errlen, "tp: multimodal command allocation failed");
+        return -1;
     }
-    c->n_images = h.image_count;
+    const int32_t *wire_tokens = (const int32_t *)(payload + pos);
+    for (uint32_t i = 0; i < h.token_count; i++) tokens[i] = wire_tokens[i];
+    pos += token_bytes;
     for (uint32_t i = 0; i < h.image_count; i++) {
-        ds4_tp_vision_wire w;
-        if (sizeof(w) > bytes-pos) return 0;
-        memcpy(&w,data+pos,sizeof(w));
-        pos += sizeof(w);
-        uint64_t count = (uint64_t)w.token_count*w.data_width;
-        if (!w.width || !count || w.data_width != tp->n_embd ||
-            count > (bytes-pos)/sizeof(float)) return 0;
-        c->images[i].token_start = w.token_start;
-        ds4_vision_embedding *e = &c->images[i].embedding;
-        e->data = (float *)(void *)(data+pos);
-        e->token_count = w.token_count;
-        e->width = w.width;
-        e->height = w.height;
-        e->content_width = w.content_width;
-        e->content_height = w.content_height;
-        memcpy(e->fingerprint,w.fingerprint,sizeof(w.fingerprint));
-        pos += count*sizeof(float);
+        if (pos + sizeof(ds4_tp_vision_wire) > bytes) goto malformed;
+        ds4_tp_vision_wire wire;
+        memcpy(&wire, payload + pos, sizeof(wire));
+        pos += sizeof(wire);
+        uint64_t values = (uint64_t)wire.token_count * wire.data_width;
+        if (wire.token_count == 0 || (wire.data_width && wire.data_width != tp->n_embd) ||
+            wire.width == 0 ||
+            values > SIZE_MAX / sizeof(float))
+            goto malformed;
+        uint64_t data_bytes = values * sizeof(float);
+        if (data_bytes > (uint64_t)bytes - pos) goto malformed;
+        images[i].token_start = wire.token_start;
+        images[i].embedding.token_count = wire.token_count;
+        images[i].embedding.width = wire.width;
+        images[i].embedding.height = wire.height;
+        images[i].embedding.content_width = wire.content_width;
+        images[i].embedding.content_height = wire.content_height;
+        memcpy(images[i].embedding.fingerprint, wire.fingerprint,
+               sizeof(wire.fingerprint));
+        if (data_bytes) {
+            images[i].embedding.data = malloc((size_t)data_bytes);
+            if (!images[i].embedding.data) {
+                tp_set_err(err, errlen, "tp: image embedding allocation failed");
+                goto allocation_failed;
+            }
+            memcpy(images[i].embedding.data, payload + pos, (size_t)data_bytes);
+            pos += data_bytes;
+        }
     }
-    return pos == bytes;
-}
+    if (pos != bytes) goto malformed;
+    command->session_id = h.session_id;
+    command->tokens = tokens;
+    command->n_tokens = h.token_count;
+    command->images = images;
+    command->n_images = h.image_count;
+    return 1;
 
+malformed:
+    tp_set_err(err, errlen, "tp: malformed multimodal sync command");
+allocation_failed:
+    for (uint32_t i = 0; i < h.image_count; i++)
+        ds4_vision_embedding_free(&images[i].embedding);
+    free(images);
+    free(tokens);
+    return 0;
+}
 
 int ds4_tp_recv_command(ds4_tp *tp, ds4_tp_command *command,
                         char *err, size_t errlen) {
@@ -3202,8 +3300,7 @@ int ds4_tp_recv_command(ds4_tp *tp, ds4_tp_command *command,
     uint8_t *payload = NULL;
 #ifdef DS4_TP_HAVE_VERBS
     if (tp_mbox_active(tp)) {
-        if (!tp_mbox_get(tp, &ftype, &payload, &bytes, command)) {
-            ds4_tp_command_free(command);
+        if (!tp_mbox_get(tp, &ftype, &payload, &bytes)) {
             tp_set_err(err, errlen, "tp: command mailbox closed");
             return 0;
         }
@@ -3216,9 +3313,9 @@ int ds4_tp_recv_command(ds4_tp *tp, ds4_tp_command *command,
             return 0;
         }
         if (bytes != 0) {
-            payload = tp_receive_space(command,ftype,bytes);
+            payload = malloc(bytes);
             if (!payload || !tp_read_full(tp->control_fd, payload, bytes)) {
-                ds4_tp_command_free(command);
+                free(payload);
                 tp_set_err(err, errlen, "tp: truncated command frame");
                 return 0;
             }
@@ -3228,7 +3325,7 @@ int ds4_tp_recv_command(ds4_tp *tp, ds4_tp_command *command,
     switch (ftype) {
     case DS4_TP_FRAME_SYNC:
     case DS4_TP_FRAME_VERIFY:
-        ok = tp_command_decode_tokens(command, payload, bytes);
+        ok = tp_command_decode_tokens(command, payload, bytes, err, errlen);
         if (ok == 1 && (uint32_t)command->value != 0u &&
             (ftype != DS4_TP_FRAME_VERIFY ||
              !tp_verify_flags_valid((uint32_t)command->value))) {
@@ -3238,7 +3335,8 @@ int ds4_tp_recv_command(ds4_tp *tp, ds4_tp_command *command,
         }
         break;
     case DS4_TP_FRAME_SYNC_MULTIMODAL:
-        ok = tp_command_decode_multimodal(tp, command, payload, bytes);
+        ok = tp_command_decode_multimodal(tp, command, payload, bytes,
+                                          err, errlen);
         break;
     case DS4_TP_FRAME_SESSION_CREATE:
     case DS4_TP_FRAME_REWIND:
@@ -3298,7 +3396,10 @@ int ds4_tp_recv_command(ds4_tp *tp, ds4_tp_command *command,
         const uint64_t want = sizeof(h) +
                               (uint64_t)h.count * sizeof(ds4_tp_batch_item);
         if (h.count == 0 || want != bytes) { ok = 0; break; }
-        command->items = (ds4_tp_batch_item *)(void *)(payload+sizeof(h));
+        command->items = malloc((size_t)h.count * sizeof(*command->items));
+        if (!command->items) { ok = -1; break; }
+        memcpy(command->items, payload + sizeof(h),
+               (size_t)h.count * sizeof(*command->items));
         command->n_items = h.count;
         break;
     }
@@ -3315,8 +3416,18 @@ int ds4_tp_recv_command(ds4_tp *tp, ds4_tp_command *command,
             ok = 0;
             break;
         }
-        command->tokens = (int *)(void *)(payload+sizeof(h));
-        command->items = (ds4_tp_batch_item *)(void *)(payload+sizeof(h)+token_bytes);
+        command->tokens = malloc((size_t)h.prompt_count *
+                                 sizeof(*command->tokens));
+        command->items = malloc((size_t)h.item_count *
+                                sizeof(*command->items));
+        if (!command->tokens || !command->items) { ok = -1; break; }
+        const int32_t *wire_tokens =
+            (const int32_t *)(payload + sizeof(h));
+        for (uint32_t i = 0; i < h.prompt_count; i++) {
+            command->tokens[i] = wire_tokens[i];
+        }
+        memcpy(command->items, payload + sizeof(h) + token_bytes,
+               (size_t)item_bytes);
         command->session_id = h.prefill_session_id;
         command->n_tokens = h.prompt_count;
         command->n_items = h.item_count;
@@ -3329,6 +3440,7 @@ int ds4_tp_recv_command(ds4_tp *tp, ds4_tp_command *command,
         ok = 0;
         break;
     }
+    free(payload);
     if (ok <= 0) {
         ds4_tp_command_free(command);
         if (ok == 0) {
@@ -3344,8 +3456,10 @@ int ds4_tp_recv_command(ds4_tp *tp, ds4_tp_command *command,
 }
 
 int ds4_tp_send_logits_half(ds4_tp *tp, const float *half, uint32_t count) {
-    return count <= UINT32_MAX/sizeof(float) &&
-           tp_send_frame(tp->control_fd,DS4_TP_FRAME_LOGITS,half,count*sizeof(float));
+    ds4_tp_frame_header h = { DS4_TP_MAGIC, DS4_TP_FRAME_LOGITS,
+                              count * (uint32_t)sizeof(float) };
+    return tp_write_full(tp->control_fd, &h, sizeof(h)) &&
+           tp_write_full(tp->control_fd, half, count * sizeof(float));
 }
 
 int ds4_tp_recv_logits_half(ds4_tp *tp, float *half, uint32_t count) {
@@ -3507,11 +3621,10 @@ int ds4_tp_recv_verify_commit(ds4_tp *tp, int32_t *mode, int32_t *token_count) {
         /* Consume the next command here, before returning to the worker
          * loop. The following draft cannot overtake this commit. */
         uint8_t *payload = NULL;
-        ds4_tp_command c = {0};
-        ok = tp_mbox_get(tp, &type, &payload, &bytes, &c) &&
+        ok = tp_mbox_get(tp, &type, &payload, &bytes) &&
              type == DS4_TP_FRAME_VERIFY_COMMIT && bytes == sizeof(msg);
         if (ok) memcpy(&msg, payload, sizeof(msg));
-        free(c.storage);
+        free(payload);
     } else
 #endif
     {
@@ -3567,60 +3680,55 @@ typedef struct {
     uint32_t cap;
 } ds4_tp_worker_sessions;
 
-/* Session ID zero never crosses the wire as a live session. Use it
- * as the empty marker. Backshift only keys whose probe crosses the
- * newly vacant slot. No tombstones or periodic compaction. */
-static unsigned tp_home(uint64_t key, unsigned cap) {
-    key ^= key >> 32;
-    return (unsigned)((key*UINT64_C(11400714819323198485)) >> (64-__builtin_ctz(cap)));
-}
-
-static unsigned tp_bucket(const ds4_tp_worker_sessions *s, uint64_t id) {
-    unsigned i = tp_home(id,s->cap);
-    while (s->v[i].id && s->v[i].id != id) i = (i+1)&(s->cap-1);
-    return i;
-}
-
-static ds4_session *tp_worker_session_find(const ds4_tp_worker_sessions *s, uint64_t id) {
-    return id && s->cap ? s->v[tp_bucket(s,id)].session : NULL;
-}
-
-static int tp_worker_session_add(ds4_tp_worker_sessions *s, uint64_t id, ds4_session *session) {
-    if (!id || !session) return 0;
-    if (s->len >= s->cap/2) {
-        if (s->cap > UINT32_MAX/2) return 0;
-        ds4_tp_worker_sessions larger = {.len=s->len,.cap=s->cap ? s->cap*2 : 8};
-        larger.v = calloc(larger.cap,sizeof(*larger.v));
-        if (!larger.v) return 0;
-        for (unsigned i = 0; i < s->cap; i++)
-            if (s->v[i].id) larger.v[tp_bucket(&larger,s->v[i].id)] = s->v[i];
-        free(s->v);
-        *s = larger;
+static int tp_worker_session_index(const ds4_tp_worker_sessions *sessions,
+                                   uint64_t id) {
+    if (!sessions || id == 0) return -1;
+    for (uint32_t i = 0; i < sessions->len; i++) {
+        if (sessions->v[i].id == id) return (int)i;
     }
-    unsigned i = tp_bucket(s,id);
-    if (s->v[i].id) return 0;
-    s->v[i] = (ds4_tp_worker_session){id,session};
-    s->len++;
+    return -1;
+}
+
+static ds4_session *tp_worker_session_find(
+        const ds4_tp_worker_sessions *sessions, uint64_t id) {
+    const int index = tp_worker_session_index(sessions, id);
+    return index >= 0 ? sessions->v[index].session : NULL;
+}
+
+static int tp_worker_session_add(ds4_tp_worker_sessions *sessions,
+                                 uint64_t id, ds4_session *session) {
+    if (!sessions || !session || id == 0 ||
+        tp_worker_session_index(sessions, id) >= 0) return 0;
+    if (sessions->len == sessions->cap) {
+        uint32_t cap = sessions->cap ? sessions->cap * 2u : 8u;
+        ds4_tp_worker_session *v =
+            realloc(sessions->v, (size_t)cap * sizeof(*v));
+        if (!v) return 0;
+        sessions->v = v;
+        sessions->cap = cap;
+    }
+    sessions->v[sessions->len++] = (ds4_tp_worker_session){ id, session };
     return 1;
 }
 
-static int tp_worker_session_remove(ds4_tp_worker_sessions *s, uint64_t id) {
-    if (!id || !s->cap) return 0;
-    unsigned hole = tp_bucket(s,id), mask = s->cap-1;
-    if (!s->v[hole].id) return 0;
-    ds4_session_free(s->v[hole].session);
-    for (unsigned j=(hole+1)&mask; s->v[j].id; j=(j+1)&mask) {
-        unsigned home = tp_home(s->v[j].id,s->cap);
-        if (((hole-home)&mask) < ((j-home)&mask)) {
-            s->v[hole] = s->v[j];
-            hole = j;
-        }
+static void tp_worker_session_remove(ds4_tp_worker_sessions *sessions,
+                                     uint32_t index) {
+    if (!sessions || index >= sessions->len) return;
+    ds4_session_free(sessions->v[index].session);
+    if (index + 1u < sessions->len) {
+        memmove(&sessions->v[index], &sessions->v[index + 1u],
+                (size_t)(sessions->len - index - 1u) * sizeof(sessions->v[0]));
     }
-    s->v[hole] = (ds4_tp_worker_session){0};
-    s->len--;
-    return 1;
+    sessions->len--;
 }
 
+static int tp_worker_send_logits(ds4_tp *tp, ds4_session *session,
+                                 float *logits, int vocab) {
+    if (!logits || vocab <= 0 || (vocab & 1) != 0) return 0;
+    const uint32_t vhalf = (uint32_t)vocab / 2u;
+    return ds4_session_copy_logits(session, logits, vocab) == vocab &&
+           ds4_tp_send_logits_half(tp, logits + vhalf, vhalf);
+}
 
 int ds4_tp_worker_run(ds4_engine *engine, const ds4_tp_options *opt) {
     char err[256] = "";
@@ -3650,11 +3758,19 @@ int ds4_tp_worker_run(ds4_engine *engine, const ds4_tp_options *opt) {
         return 1;
     }
     ds4_tp_worker_sessions sessions = {0};
+    const int vocab = ds4_engine_vocab_size(engine);
+    float *logits = ds4_engine_tp_vocab_split(engine) ?
+        malloc((size_t)vocab * sizeof(*logits)) : NULL;
+    if (ds4_engine_tp_vocab_split(engine) && !logits) {
+        ds4_log(stderr, DS4_LOG_ERROR, "tp worker: logits buffer allocation failed");
+        ds4_engine_tp_unbind(engine);
+        ds4_tp_free(tp);
+        return 1;
+    }
     ds4_log(stderr, DS4_LOG_OK, "tp worker ready for mirrored sessions");
 
     int rc = 0;
-    ds4_decode_item *items = NULL;
-    uint32_t capacity = 0;
+    ds4_tokens prompt = {0};
     while (1) {
         ds4_tp_command command;
         if (!ds4_tp_recv_command(tp, &command, err, sizeof(err))) {
@@ -3672,7 +3788,7 @@ int ds4_tp_worker_run(ds4_engine *engine, const ds4_tp_options *opt) {
             ds4_session *session = NULL;
             int status = 1;
             if (command.session_id != 0 && command.value > 0 &&
-                !tp_worker_session_find(&sessions,command.session_id) &&
+                tp_worker_session_index(&sessions, command.session_id) < 0 &&
                 ds4_session_create(&session, engine, command.value) == 0 &&
                 tp_worker_session_add(&sessions, command.session_id, session)) {
                 /* Pay the first-submit cost before acknowledging creation so
@@ -3691,7 +3807,10 @@ int ds4_tp_worker_run(ds4_engine *engine, const ds4_tp_options *opt) {
         }
 
         if (command.type == DS4_TP_FRAME_SESSION_DESTROY) {
-            const int status = !tp_worker_session_remove(&sessions,command.session_id);
+            const int index = tp_worker_session_index(&sessions,
+                                                      command.session_id);
+            const int status = index >= 0 ? 0 : 1;
+            if (index >= 0) tp_worker_session_remove(&sessions, (uint32_t)index);
             if (!ds4_tp_send_command_ack(tp, command.session_id, status)) rc = 1;
             ds4_tp_command_free(&command);
             if (rc != 0) break;
@@ -3711,9 +3830,12 @@ int ds4_tp_worker_run(ds4_engine *engine, const ds4_tp_options *opt) {
             break;
         }
 
-        ds4_tokens prompt = {command.tokens,(int)command.n_tokens,(int)command.n_tokens};
         if (command.type == DS4_TP_FRAME_SYNC ||
             command.type == DS4_TP_FRAME_SYNC_MULTIMODAL) {
+            prompt.len = 0;
+            for (uint32_t i = 0; i < command.n_tokens; i++) {
+                ds4_tokens_push(&prompt, command.tokens[i]);
+            }
             int sync_rc = command.type == DS4_TP_FRAME_SYNC_MULTIMODAL ?
                 ds4_session_sync_multimodal(session, &prompt,
                                             command.images, command.n_images,
@@ -3725,7 +3847,7 @@ int ds4_tp_worker_run(ds4_engine *engine, const ds4_tp_options *opt) {
                 ds4_log(stderr, DS4_LOG_ERROR, "tp worker sync: %s", err);
                 rc = 1;
             } else if (sync_rc == 0 && ds4_engine_tp_vocab_split(engine) &&
-                       !ds4_session_tp_send_logits(tp,session)) {
+                       !tp_worker_send_logits(tp, session, logits, vocab)) {
                 rc = 1;
             }
         } else if (command.type == DS4_TP_FRAME_EVAL) {
@@ -3777,22 +3899,25 @@ int ds4_tp_worker_run(ds4_engine *engine, const ds4_tp_options *opt) {
             ds4_session_invalidate(session);
         } else if (command.type == DS4_TP_FRAME_EVAL_BATCH ||
                    command.type == DS4_TP_FRAME_MIXED_BATCH) {
-            if (command.n_items > capacity) {
-                ds4_decode_item *p = realloc(items,(size_t)command.n_items*sizeof(*items));
-                if (p) {
-                    items = p;
-                    capacity = command.n_items;
-                }
-            }
-            bool mapped = command.n_items <= capacity;
+            ds4_decode_item *items =
+                calloc(command.n_items, sizeof(*items));
+            bool mapped = items != NULL;
             for (uint32_t i = 0; mapped && i < command.n_items; i++) {
                 items[i].session = tp_worker_session_find(
                     &sessions, command.items[i].session_id);
                 items[i].token = command.items[i].token;
                 mapped = items[i].session != NULL;
             }
-            ds4_session *prefill = session;
-            if (command.type == DS4_TP_FRAME_MIXED_BATCH && !prefill) mapped = false;
+            ds4_session *prefill = NULL;
+            if (mapped && command.type == DS4_TP_FRAME_MIXED_BATCH) {
+                prefill = tp_worker_session_find(&sessions,
+                                                 command.session_id);
+                mapped = prefill != NULL;
+                prompt.len = 0;
+                for (uint32_t i = 0; mapped && i < command.n_tokens; i++) {
+                    ds4_tokens_push(&prompt, command.tokens[i]);
+                }
+            }
             int batch_rc = 1;
             if (mapped && command.type == DS4_TP_FRAME_EVAL_BATCH) {
                 batch_rc = ds4_sessions_eval_batch(
@@ -3810,13 +3935,15 @@ int ds4_tp_worker_run(ds4_engine *engine, const ds4_tp_options *opt) {
                 rc = 1;
             } else if (ds4_engine_tp_vocab_split(engine)) {
                 if (prefill &&
-                    !ds4_session_tp_send_logits(tp,prefill)) {
+                    !tp_worker_send_logits(tp, prefill, logits, vocab)) {
                     rc = 1;
                 }
                 for (uint32_t i = 0; rc == 0 && i < command.n_items; i++) {
-                    if (!ds4_session_tp_send_logits(tp,items[i].session)) rc = 1;
+                    if (!tp_worker_send_logits(tp, items[i].session,
+                                               logits, vocab)) rc = 1;
                 }
             }
+            free(items);
         } else {
             ds4_log(stderr, DS4_LOG_ERROR, "tp worker: unexpected frame %d",
                     (int)command.type);
@@ -3825,10 +3952,12 @@ int ds4_tp_worker_run(ds4_engine *engine, const ds4_tp_options *opt) {
         ds4_tp_command_free(&command);
         if (rc != 0) break;
     }
-    free(items);
-    for (uint32_t i = 0; i < sessions.cap; i++)
-        if (sessions.v[i].id) ds4_session_free(sessions.v[i].session);
+    ds4_tokens_free(&prompt);
+    while (sessions.len != 0) {
+        tp_worker_session_remove(&sessions, sessions.len - 1u);
+    }
     free(sessions.v);
+    free(logits);
     ds4_engine_tp_unbind(engine);
     ds4_tp_free(tp);
     return rc;

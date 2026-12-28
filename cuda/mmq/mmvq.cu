@@ -487,7 +487,16 @@ static __global__ void mul_mat_vec_q(
     float tmp_gate[ncols_dst][rows_per_cuda_block] = {{0.0f}};
 
     const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y*stride_sample_y + channel_y*stride_channel_y;
-    const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row0*stride_row_x;
+    // The full MXFP4 SSD cache can exceed INT_MAX blocks. Keep the
+    // vector dot's block number relative to the selected expert.
+    int kbx_offset = row0*stride_row_x;
+    if constexpr (type == GGML_TYPE_MXFP4) {
+        const uint64_t base = (uint64_t)sample_x*stride_sample_x + (uint64_t)channel_x*stride_channel_x;
+        vx = (const block_mxfp4 *)vx + base;
+        if (use_gate) vgate = (const block_mxfp4 *)vgate + base;
+    } else {
+        kbx_offset += sample_x*stride_sample_x + channel_x*stride_channel_x;
+    }
 
     for (int kbx = tid / (qi/vdr); !invalid_id && kbx < blocks_per_row_x; kbx += blocks_per_iter) {
         const int kby = kbx * (qk/QK8_1); // y block index that aligns with kbx
@@ -645,7 +654,12 @@ static __global__ void mul_mat_vec_q_moe(
     const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
 
     const block_q8_1 * y = ((const block_q8_1 *) vy) + channel_y*stride_channel_y + token_idx*stride_col_y;
-    const int kbx_offset  = channel_x*stride_channel_x + row0*stride_row_x;
+    int kbx_offset = row0*stride_row_x;
+    if constexpr (type == GGML_TYPE_MXFP4) {
+        vx = (const block_mxfp4 *)vx + (uint64_t)channel_x*stride_channel_x;
+    } else {
+        kbx_offset += channel_x*stride_channel_x;
+    }
 
     // partial sum for each thread
     float tmp[c_rows_per_block] = {0.0f};

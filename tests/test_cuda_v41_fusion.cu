@@ -89,7 +89,47 @@ static void check(unsigned width, unsigned rows) {
     printf("V4.1 BF16 fusion width=%u rows=%u: exact norm/HC, aliases and guards PASS\n", width, rows);
 }
 
+/* V4.1 stores its BF16 router in an F32 GGUF tensor. The narrower
+ * decode copy must produce exactly the same logits before expert selection. */
+static void check_router() {
+    constexpr unsigned width = 5120, rows = 384;
+    std::vector<float> wide(width * rows), input(width), a(rows), b(rows);
+    std::vector<uint16_t> narrow(wide.size());
+    for (size_t i = 0; i < wide.size(); i++) {
+        float v = random_value();
+        uint32_t bits;
+        memcpy(&bits, &v, sizeof(bits));
+        narrow[i] = bits >> 16;
+        bits &= 0xffff0000u;
+        memcpy(&wide[i], &bits, sizeof(bits));
+    }
+    for (float &v : input) v = random_value();
+    assert(ds4_gpu_init());
+    assert(ds4_gpu_set_model_map(wide.data(), wide.size() * 4));
+    auto *w = ds4_gpu_tensor_alloc_managed(narrow.size() * 2);
+    auto *x = ds4_gpu_tensor_alloc(width * 4);
+    auto *y = ds4_gpu_tensor_alloc(rows * 4);
+    assert(w && x && y);
+    assert(ds4_gpu_tensor_write(w, 0, narrow.data(), narrow.size() * 2));
+    assert(ds4_gpu_tensor_write(x, 0, input.data(), width * 4));
+    assert(ds4_gpu_matmul_f32_tensor(y, wide.data(), wide.size() * 4, 0, width, rows, x, 1));
+    assert(ds4_gpu_tensor_read(y, 0, a.data(), rows * 4));
+    assert(ds4_gpu_tensor_fill_f32(y, NAN, rows));
+    assert(ds4_gpu_matmul_bf16_weights_tensor(y, w, width, rows, x));
+    assert(ds4_gpu_tensor_read(y, 0, b.data(), rows * 4));
+    assert(memcmp(a.data(), b.data(), rows * 4) == 0);
+    assert(!ds4_gpu_matmul_bf16_weights_tensor(y, w, width + 1, rows, x));
+    assert(!ds4_gpu_matmul_bf16_weights_tensor(y, w, width, rows + 1, x));
+    assert(!ds4_gpu_matmul_bf16_weights_tensor(y, x, width, rows, x));
+    ds4_gpu_tensor_free(y);
+    ds4_gpu_tensor_free(x);
+    ds4_gpu_tensor_free(w);
+    ds4_gpu_cleanup();
+    puts("V4.1 router: exact BF16 decode and bounds checks PASS");
+}
+
 int main() {
+    check_router();
     for (unsigned width : {31u, 32u, 127u, 512u, 1280u, 5120u, 20480u})
         for (unsigned rows : {1u, 3u, 129u}) check(width, rows);
 }

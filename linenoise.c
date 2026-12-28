@@ -109,11 +109,12 @@
 #include <stdio.h>
 #include <errno.h>
 #include <string.h>
+#include <stdlib.h>
 #include <ctype.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/ioctl.h>
-#include <poll.h>
+#include <unistd.h>
 #include <stdint.h>
 #include "linenoise.h"
 
@@ -127,13 +128,6 @@ static int terminalWrite(int fd, const char *text, size_t len) {
     while (len) {
         ssize_t n = write(fd, text, len);
         if (n < 0 && errno == EINTR) continue;
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            struct pollfd out = {.fd = fd, .events = POLLOUT};
-            int rc;
-            do rc = poll(&out, 1, -1); while (rc < 0 && errno == EINTR);
-            if (rc > 0 && (out.revents & POLLOUT)) continue;
-            return -1;
-        }
         if (n <= 0) { if (!n) errno = EIO; return -1; }
         text += n;
         len -= (size_t)n;
@@ -173,13 +167,16 @@ void linenoiseEndUpdate(void) {
     linenoiseWrite(terminal_update.fd, "\x1b[?2026l", 8);
     terminal_update.depth = 0;
     terminalWrite(terminal_update.fd, terminal_update.text, terminal_update.len);
-    terminal_update.len = 0;
+    free(terminal_update.text);
+    terminal_update.text = NULL;
+    terminal_update.len = terminal_update.cap = 0;
 }
 
 #define LINENOISE_DEFAULT_HISTORY_MAX_LEN 100
 #define LINENOISE_MAX_LINE (1024*1024)      // That will get dynamically allocated
 #define LINENOISE_INITIAL_BUFLEN 4096
 #define PASTE_FOLD_THRESHOLD 200            // Min bytes to fold a single-line paste.
+#define PASTE_FOLD_CONTEXT 8                // Context chars kept around generic folds.
 #define HISTORY_FOLD_THRESHOLD 4096         // Min bytes to fold single-line history.
 #define HISTORY_FOLD_MULTILINE_LINES 16     // Min lines to fold shorter history.
 #define HISTORY_FOLD_CONTEXT 96             // Context chars kept around history folds.
@@ -190,12 +187,12 @@ static linenoiseHintsCallback *hintsCallback = NULL;
 static linenoiseFreeHintsCallback *freeHintsCallback = NULL;
 static char *linenoiseReadLine(FILE *fp, int *err);
 static char *linenoiseNoTTY(void);
+static void refreshLineWithCompletion(struct linenoiseState *ls, linenoiseCompletions *lc, int flags);
 static void refreshLineWithFlags(struct linenoiseState *l, int flags);
 static void linenoiseFoldClear(struct linenoiseState *l);
 
 static struct termios orig_termios; /* In order to restore at exit.*/
 static int maskmode = 0; /* Show "***" instead of input. For passwords. */
-static int rawmode_input = STDIN_FILENO;
 static int rawmode = 0; /* For atexit() function to check if restore is needed*/
 static int rawmode_output = STDOUT_FILENO; /* fd used for terminal escapes. */
 static int mlmode = 0;  /* Multi line mode. Default is single line. */
@@ -203,31 +200,73 @@ static int atexit_registered = 0; /* Register atexit just 1 time. */
 static int history_max_len = LINENOISE_DEFAULT_HISTORY_MAX_LEN;
 static int history_len = 0;
 static char **history = NULL;
-static size_t history_start;
-static size_t historySlot(size_t i) {
-    return (history_start + i) % (size_t)history_max_len;
-}
 
 /* =========================== UTF-8 support ================================ */
 
-/* Zero needs more input. An invalid sequence consumes its first byte. */
+/* Return the number of bytes that compose the UTF-8 character starting at
+ * 'c'. This function assumes a valid UTF-8 encoding and handles the four
+ * standard byte patterns:
+ *   0xxxxxxx -> 1 byte (ASCII)
+ *   110xxxxx -> 2 bytes
+ *   1110xxxx -> 3 bytes
+ *   11110xxx -> 4 bytes */
+static int utf8ByteLen(char c) {
+    unsigned char uc = (unsigned char)c;
+    if ((uc & 0x80) == 0)    return 1;   /* 0xxxxxxx: ASCII */
+    if ((uc & 0xE0) == 0xC0) return 2;   /* 110xxxxx: 2-byte seq */
+    if ((uc & 0xF0) == 0xE0) return 3;   /* 1110xxxx: 3-byte seq */
+    if ((uc & 0xF8) == 0xF0) return 4;   /* 11110xxx: 4-byte seq */
+    return 1; /* Fallback for invalid encoding, treat as single byte. */
+}
+
+/* Decode a UTF-8 sequence starting at 's' into a Unicode codepoint.
+ * Returns the codepoint value. Assumes valid UTF-8 encoding. */
+static uint32_t utf8DecodeChar(const char *s, size_t *len) {
+    unsigned char *p = (unsigned char *)s;
+    uint32_t cp;
+
+    if ((*p & 0x80) == 0) {
+        *len = 1;
+        return *p;
+    } else if ((*p & 0xE0) == 0xC0) {
+        *len = 2;
+        cp = (*p & 0x1F) << 6;
+        cp |= (p[1] & 0x3F);
+        return cp;
+    } else if ((*p & 0xF0) == 0xE0) {
+        *len = 3;
+        cp = (*p & 0x0F) << 12;
+        cp |= (p[1] & 0x3F) << 6;
+        cp |= (p[2] & 0x3F);
+        return cp;
+    } else if ((*p & 0xF8) == 0xF0) {
+        *len = 4;
+        cp = (*p & 0x07) << 18;
+        cp |= (p[1] & 0x3F) << 12;
+        cp |= (p[2] & 0x3F) << 6;
+        cp |= (p[3] & 0x3F);
+        return cp;
+    }
+    *len = 1;
+    return *p; /* Fallback for invalid sequences. */
+}
+
+/* Zero means more bytes are needed. Invalid sequences consume one byte. */
 size_t linenoiseUtf8Decode(const char *s, size_t len, uint32_t *cp) {
     if (!len) return 0;
-    unsigned lead = (unsigned char)*s;
-    if (lead < 128) { *cp = lead; return 1; }
+    unsigned char lead = (unsigned char)s[0];
+    size_t n = (size_t)utf8ByteLen(s[0]);
     *cp = 0xfffd;
+    if (lead < 0x80) { *cp = lead; return 1; }
     if (lead < 0xc2 || lead > 0xf4) return 1;
-    size_t n = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
-    uint32_t v = lead & (0x7f >> n);
-    for (size_t i = 1; i < n; i++) {
-        if (i == len) return 0;
-        unsigned b = (unsigned char)s[i];
-        if ((b & 0xc0) != 0x80) return 1;
-        v = (v << 6) | (b & 63);
-    }
-    if (v > 0x10ffff || (v >= 0xd800 && v <= 0xdfff) ||
-        (n == 3 && v < 0x800) || (n == 4 && v < 0x10000)) return 1;
-    *cp = v;
+    for (size_t i = 1; i < n && i < len; i++)
+        if (((unsigned char)s[i] & 0xc0) != 0x80) return 1;
+    if (len < n) return 0;
+    size_t decoded;
+    uint32_t value = utf8DecodeChar(s, &decoded);
+    if (value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff) ||
+        (n == 3 && value < 0x800) || (n == 4 && value < 0x10000)) return 1;
+    *cp = value;
     return n;
 }
 
@@ -278,33 +317,69 @@ static uint32_t utf8DecodePrev(const char *buf, size_t pos, size_t *cplen) {
     do {
         i--;
     } while (i > 0 && (pos - i) < 4 && ((unsigned char)buf[i] & 0xC0) == 0x80);
-    uint32_t cp;
     *cplen = pos - i;
-    if (linenoiseUtf8Decode(buf + i, *cplen, &cp) == *cplen) return cp;
-    *cplen = 1;
-    return 0xfffd;
+    size_t dummy;
+    return utf8DecodeChar(buf + i, &dummy);
 }
 
-/* Find an unambiguous boundary, then apply the same segmentation as Right.
- * Regional indicators must pair from the left edge of their run. */
+/* Given a buffer and a position, return the byte length of the grapheme
+ * cluster before that position. A grapheme cluster includes:
+ * - The base character
+ * - Any following variation selectors, skin tone modifiers
+ * - ZWJ sequences (emoji joined by Zero Width Joiner)
+ * - Regional indicator pairs (flag emoji) */
 static size_t utf8PrevCharLen(const char *buf, size_t pos) {
-    if (!pos) return 0;
-    size_t at = pos, n;
-    uint32_t cp = utf8DecodePrev(buf, at, &n);
-    at -= n;
-    while (at) {
-        uint32_t prev = utf8DecodePrev(buf, at, &n);
-        if (!isGraphemeExtend(cp) && !isRegionalIndicator(cp) && !isZWJ(prev)) break;
-        at -= n;
-        cp = prev;
+    if (pos == 0) return 0;
+
+    size_t total = 0;
+    size_t curpos = pos;
+
+    /* First, get the last codepoint. */
+    size_t cplen;
+    uint32_t cp = utf8DecodePrev(buf, curpos, &cplen);
+    if (cplen == 0) return 0;
+    total += cplen;
+    curpos -= cplen;
+
+    /* If we're at an extending character, we need to find what it extends.
+     * Keep going back through the grapheme cluster. */
+    while (curpos > 0) {
+        size_t prevlen;
+        uint32_t prevcp = utf8DecodePrev(buf, curpos, &prevlen);
+        if (prevlen == 0) break;
+
+        if (isZWJ(prevcp)) {
+            /* ZWJ joins two emoji. Include the ZWJ and continue to get
+             * the preceding character. */
+            total += prevlen;
+            curpos -= prevlen;
+            /* Now get the character before ZWJ. */
+            prevcp = utf8DecodePrev(buf, curpos, &prevlen);
+            if (prevlen == 0) break;
+            total += prevlen;
+            curpos -= prevlen;
+            cp = prevcp;
+            continue;  /* Check if there's more extending before this. */
+        } else if (isGraphemeExtend(cp)) {
+            /* Current cp is an extending character; include previous. */
+            total += prevlen;
+            curpos -= prevlen;
+            cp = prevcp;
+            continue;
+        } else if (isRegionalIndicator(cp) && isRegionalIndicator(prevcp)) {
+            /* Two regional indicators form a flag. But we need to be careful:
+             * flags are always pairs, so only join if we're at an even boundary.
+             * For simplicity, just join one pair. */
+            total += prevlen;
+            curpos -= prevlen;
+            break;
+        } else {
+            /* No more extending; we've found the start of the cluster. */
+            break;
+        }
     }
-    while (at < pos) {
-        size_t step = linenoiseNextGrapheme(buf + at, pos - at, NULL);
-        if (!step) step = 1;
-        if (at + step == pos) return step;
-        at += step;
-    }
-    return 1;
+
+    return total;
 }
 
 /* Given a buffer, position and total length, return the byte length of the
@@ -474,6 +549,26 @@ int linenoiseHistoryAdd(const char *line);
 #define REFRESH_WRITE (1<<1)    // Rewrite the prompt on the screen.
 #define REFRESH_ALL (REFRESH_CLEAN|REFRESH_WRITE) // Do both.
 static void refreshLine(struct linenoiseState *l);
+
+/* Debugging macro. */
+#if 0
+FILE *lndebug_fp = NULL;
+#define lndebug(...) \
+    do { \
+        if (lndebug_fp == NULL) { \
+            lndebug_fp = fopen("/tmp/lndebug.txt","a"); \
+            fprintf(lndebug_fp, \
+            "[%d %d %d] p: %d, rows: %d, rpos: %d, max: %d, oldmax: %d\n", \
+            (int)l->len,(int)l->pos,(int)l->oldpos,plen,rows,rpos, \
+            (int)l->oldrows,old_rows); \
+        } \
+        fprintf(lndebug_fp, ", " __VA_ARGS__); \
+        fflush(lndebug_fp); \
+    } while (0)
+#else
+#define lndebug(fmt, ...)
+#endif
+
 /* ======================= Low level terminal handling ====================== */
 
 /* Enable "mask mode". When it is enabled, instead of the input that
@@ -525,25 +620,37 @@ static int linenoiseTermiosRawFieldsEqual(const struct termios *a,
            a->c_cc[VTIME] == b->c_cc[VTIME];
 }
 
-/* Never consume input just because the editor changes modes. */
+/* Raw mode: 1960 magic shit. */
 static int enableRawMode(int fd) {
-    if (!atexit_registered) {
-        atexit(linenoiseAtExit);
-        atexit_registered = 1;
-    }
-    rawmode_input = fd;
+    struct termios raw;
+
+    /* Test mode: when LINENOISE_ASSUME_TTY is set, skip terminal setup.
+     * This allows testing via pipes without a real terminal. */
     if (getenv("LINENOISE_ASSUME_TTY")) {
         rawmode = 1;
         return 0;
     }
-    if (tcgetattr(fd,&orig_termios) == -1) return -1;
-    struct termios raw = orig_termios;
+
+    if (!isatty(STDIN_FILENO)) goto fatal;
+    if (!atexit_registered) {
+        atexit(linenoiseAtExit);
+        atexit_registered = 1;
+    }
+    if (tcgetattr(fd,&orig_termios) == -1) goto fatal;
+
+    raw = orig_termios;  /* modify the original mode */
     linenoiseMakeRawMode(&raw);
-    if (tcsetattr(fd,TCSANOW,&raw) < 0) return -1;
+
+    /* put terminal in raw mode after flushing */
+    if (tcsetattr(fd,TCSAFLUSH,&raw) < 0) goto fatal;
     rawmode = 1;
     /* Ask the terminal to wrap paste input between ESC[200~ and ESC[201~. */
     if (write(rawmode_output, "\x1b[?2004h", 8) == -1) {}
     return 0;
+
+fatal:
+    errno = ENOTTY;
+    return -1;
 }
 
 static void disableRawMode(int fd) {
@@ -553,7 +660,7 @@ static void disableRawMode(int fd) {
         return;
     }
     /* Don't even check the return value as it's too late. */
-    if (rawmode && tcsetattr(fd,TCSANOW,&orig_termios) != -1) {
+    if (rawmode && tcsetattr(fd,TCSAFLUSH,&orig_termios) != -1) {
         /* Leave bracketed paste mode when leaving raw mode. */
         if (write(rawmode_output, "\x1b[?2004l", 8) == -1) {}
         rawmode = 0;
@@ -569,27 +676,77 @@ static void disableRawMode(int fd) {
 void linenoiseRestoreRawMode(void) {
     if (getenv("LINENOISE_ASSUME_TTY")) return;
     if (!rawmode) return;
-    if (!isatty(rawmode_input)) return;
+    if (!isatty(STDIN_FILENO)) return;
     struct termios current, raw = orig_termios;
     linenoiseMakeRawMode(&raw);
-    if (tcgetattr(rawmode_input, &current) == -1) return;
+    if (tcgetattr(STDIN_FILENO, &current) == -1) return;
     if (!linenoiseTermiosRawFieldsEqual(&current, &raw))
-        tcsetattr(rawmode_input, TCSANOW, &raw);
+        tcsetattr(STDIN_FILENO, TCSANOW, &raw);
     /* Re-enable bracketed paste mode in case the child disabled it. */
     if (write(rawmode_output, "\x1b[?2004h", 8) == -1) {}
 }
 
-/* Cursor-position reports share the keyboard stream. Never block the event
- * loop waiting for a report on terminals with no window-size ioctl. */
-static int getColumns(int ifd, int ofd) {
-    const char *env = getenv("LINENOISE_COLS");
-    if (env) {
-        long n = strtol(env, NULL, 10);
-        if (n > 0 && n <= UINT16_MAX) return (int)n;
+/* Use the ESC [6n escape sequence to query the horizontal cursor position
+ * and return it. On error -1 is returned, on success the position of the
+ * cursor. */
+static int getCursorPosition(int ifd, int ofd) {
+    char buf[32];
+    int cols, rows;
+    unsigned int i = 0;
+
+    /* Report cursor location */
+    if (write(ofd, "\x1b[6n", 4) != 4) return -1;
+
+    /* Read the response: ESC [ rows ; cols R */
+    while (i < sizeof(buf)-1) {
+        if (read(ifd,buf+i,1) != 1) break;
+        if (buf[i] == 'R') break;
+        i++;
     }
+    buf[i] = '\0';
+
+    /* Parse it. */
+    if (buf[0] != ESC || buf[1] != '[') return -1;
+    if (sscanf(buf+2,"%d;%d",&rows,&cols) != 2) return -1;
+    return cols;
+}
+
+/* Try to get the number of columns in the current terminal, or assume 80
+ * if it fails. */
+static int getColumns(int ifd, int ofd) {
     struct winsize ws;
-    if ((ioctl(ofd,TIOCGWINSZ,&ws) == 0 && ws.ws_col) ||
-        (ioctl(ifd,TIOCGWINSZ,&ws) == 0 && ws.ws_col)) return ws.ws_col;
+
+    /* Test mode: use LINENOISE_COLS env var for fixed width. */
+    char *cols_env = getenv("LINENOISE_COLS");
+    if (cols_env) return atoi(cols_env);
+
+    if (ioctl(1, TIOCGWINSZ, &ws) == -1 || ws.ws_col == 0) {
+        /* ioctl() failed. Try to query the terminal itself. */
+        int start, cols;
+
+        /* Get the initial position so we can restore it later. */
+        start = getCursorPosition(ifd,ofd);
+        if (start == -1) goto failed;
+
+        /* Go to right margin and get position. */
+        if (write(ofd,"\x1b[999C",6) != 6) goto failed;
+        cols = getCursorPosition(ifd,ofd);
+        if (cols == -1) goto failed;
+
+        /* Restore position. */
+        if (cols > start) {
+            char seq[32];
+            snprintf(seq,32,"\x1b[%dD",cols-start);
+            if (write(ofd,seq,strlen(seq)) == -1) {
+                /* Can't recover... */
+            }
+        }
+        return cols;
+    } else {
+        return ws.ws_col;
+    }
+
+failed:
     return 80;
 }
 
@@ -609,60 +766,119 @@ static void linenoiseBeep(void) {
 
 /* ============================== Completion ================================ */
 
-/* Keep the exact choices shown until the user decides. A redraw or an
- * intervening file change must not substitute a different command. */
-static void endCompletion(struct linenoiseState *l) {
-    linenoiseCompletions c=l->choices;
-    for (size_t i=0;i<c.len;i++) free(c.cvec[i]);
-    free(c.cvec);
-    l->choices=(linenoiseCompletions){0};
-    l->in_completion=0;
+/* Free a list of completion option populated by linenoiseAddCompletion(). */
+static void freeCompletions(linenoiseCompletions *lc) {
+    size_t i;
+    for (i = 0; i < lc->len; i++)
+        free(lc->cvec[i]);
+    if (lc->cvec != NULL)
+        free(lc->cvec);
 }
 
-static void refreshLineWithCompletion(struct linenoiseState *l, int flags) {
-    if (l->completion_idx>=l->choices.len) {
-        refreshLineWithFlags(l,flags);
-        return;
+/* Called by completeLine() and linenoiseShow() to render the current
+ * edited line with the proposed completion. If the current completion table
+ * is already available, it is passed as second argument, otherwise the
+ * function will use the callback to obtain it.
+ *
+ * Flags are the same as refreshLine*(), that is REFRESH_* macros. */
+static void refreshLineWithCompletion(struct linenoiseState *ls, linenoiseCompletions *lc, int flags) {
+    /* Obtain the table of completions if the caller didn't provide one. */
+    linenoiseCompletions ctable = { 0, NULL };
+    if (lc == NULL) {
+        completionCallback(ls->buf,&ctable);
+        lc = &ctable;
     }
-    char *buf=l->buf;
-    size_t len=l->len, pos=l->pos;
-    int folds=l->fold_count;
-    l->buf=l->choices.cvec[l->completion_idx];
-    l->pos=l->len=strlen(l->buf);
-    l->fold_count=0;
-    refreshLineWithFlags(l,flags);
-    l->buf=buf; l->len=len; l->pos=pos; l->fold_count=folds;
+
+    /* Show the edited line with completion if possible, or just refresh. */
+    if (ls->completion_idx < lc->len) {
+        struct linenoiseState saved = *ls;
+        ls->len = ls->pos = strlen(lc->cvec[ls->completion_idx]);
+        ls->buf = lc->cvec[ls->completion_idx];
+        ls->fold_count = 0;
+        refreshLineWithFlags(ls,flags);
+        ls->len = saved.len;
+        ls->pos = saved.pos;
+        ls->buf = saved.buf;
+        ls->fold_count = saved.fold_count;
+    } else {
+        refreshLineWithFlags(ls,flags);
+    }
+
+    /* Free the completions table if needed. */
+    if (lc != &ctable) freeCompletions(&ctable);
 }
 
+/* This is an helper function for linenoiseEdit*() and is called when the
+ * user types the <tab> key in order to complete the string currently in the
+ * input.
+ *
+ * The state of the editing is encapsulated into the pointed linenoiseState
+ * structure as described in the structure definition.
+ *
+ * If the function returns non-zero, the caller should handle the
+ * returned value as a byte read from the standard input, and process
+ * it as usually: this basically means that the function may return a byte
+ * read from the terminal but not processed. Otherwise, if zero is returned,
+ * the input was consumed by the completeLine() function to navigate the
+ * possible completions, and the caller should read for the next characters
+ * from stdin. */
 static int linenoiseEditGrow(struct linenoiseState *l, size_t needed);
 
-static int completeLine(struct linenoiseState *l, int key) {
-    linenoiseCompletions *c=&l->choices;
-    if (key==TAB) {
-        if (!l->in_completion) {
-            completionCallback(l->buf,c);
-            if (!c->len) { endCompletion(l); linenoiseBeep(); return 0; }
-            l->in_completion=1;
-            l->completion_idx=0;
-        } else {
-            l->completion_idx=(l->completion_idx+1)%(c->len+1);
-            if (l->completion_idx==c->len) linenoiseBeep();
+static int completeLine(struct linenoiseState *ls, int keypressed) {
+    linenoiseCompletions lc = { 0, NULL };
+    char c = keypressed;
+
+    completionCallback(ls->buf,&lc);
+    if (lc.len == 0) {
+        linenoiseBeep();
+        ls->in_completion = 0;
+        c = 0;
+    } else {
+        switch(c) {
+            case 9: /* tab */
+                if (ls->in_completion == 0) {
+                    ls->in_completion = 1;
+                    ls->completion_idx = 0;
+                } else {
+                    ls->completion_idx = (ls->completion_idx+1) % (lc.len+1);
+                    if (ls->completion_idx == lc.len) linenoiseBeep();
+                }
+                c = 0;
+                break;
+            case 27: /* escape */
+                /* Re-show original buffer */
+                if (ls->completion_idx < lc.len) refreshLine(ls);
+                ls->in_completion = 0;
+                c = 0;
+                break;
+            default:
+                /* Update buffer and return */
+                if (ls->completion_idx < lc.len) {
+                    size_t len = strlen(lc.cvec[ls->completion_idx]);
+                    if (linenoiseEditGrow(ls, len) == -1) {
+                        linenoiseBeep();
+                        ls->in_completion = 0;
+                        c = 0;
+                        break;
+                    }
+                    memcpy(ls->buf, lc.cvec[ls->completion_idx], len + 1);
+                    ls->len = ls->pos = len;
+                    linenoiseFoldClear(ls);
+                }
+                ls->in_completion = 0;
+                break;
         }
-        refreshLineWithCompletion(l,REFRESH_ALL);
-        return 0;
+
+        /* Show completion or original buffer */
+        if (ls->in_completion && ls->completion_idx < lc.len) {
+            refreshLineWithCompletion(ls,&lc,REFRESH_ALL);
+        } else {
+            refreshLine(ls);
+        }
     }
-    if (key!=ESC && l->completion_idx<c->len) {
-        const char *s=c->cvec[l->completion_idx];
-        size_t n=strlen(s);
-        if (linenoiseEditGrow(l,n)==0) {
-            memcpy(l->buf,s,n+1);
-            l->len=l->pos=n;
-            linenoiseFoldClear(l);
-        } else { linenoiseBeep(); key=0; }
-    }
-    endCompletion(l);
-    refreshLine(l);
-    return key;
+
+    freeCompletions(&lc);
+    return c; /* Return last read character */
 }
 
 /* Register a callback function to be called for tab-completion. */
@@ -687,18 +903,49 @@ void linenoiseSetFreeHintsCallback(linenoiseFreeHintsCallback *fn) {
  * user typed <tab>. See the example.c source code for a very easy to
  * understand example. */
 void linenoiseAddCompletion(linenoiseCompletions *lc, const char *str) {
-    if (!(lc->len & (lc->len-1))) {
-        if (lc->len > SIZE_MAX/sizeof(char *)/2) return;
-        size_t cap = lc->len ? 2*lc->len : 1;
-        char **next = realloc(lc->cvec,cap*sizeof(*next));
-        if (!next) return;
-        lc->cvec = next;
+    size_t len = strlen(str);
+    char *copy, **cvec;
+
+    copy = malloc(len+1);
+    if (copy == NULL) return;
+    memcpy(copy,str,len+1);
+    cvec = realloc(lc->cvec,sizeof(char*)*(lc->len+1));
+    if (cvec == NULL) {
+        free(copy);
+        return;
     }
-    char *copy = strdup(str);
-    if (copy) lc->cvec[lc->len++] = copy;
+    lc->cvec = cvec;
+    lc->cvec[lc->len++] = copy;
 }
 
 /* =========================== Line editing ================================= */
+
+/* We define a very simple "append buffer" structure, that is an heap
+ * allocated string where we can append to. This is useful in order to
+ * write all the escape sequences in a buffer and flush them to the standard
+ * output in a single call, to avoid flickering effects. */
+struct abuf {
+    char *b;
+    int len;
+};
+
+static void abInit(struct abuf *ab) {
+    ab->b = NULL;
+    ab->len = 0;
+}
+
+static void abAppend(struct abuf *ab, const char *s, int len) {
+    char *new = realloc(ab->b,ab->len+len);
+
+    if (new == NULL) return;
+    memcpy(new+ab->len,s,len);
+    ab->b = new;
+    ab->len += len;
+}
+
+static void abFree(struct abuf *ab) {
+    free(ab->b);
+}
 
 static int linenoiseStatusActive(struct linenoiseState *l) {
     return l->status && l->status[0];
@@ -707,8 +954,9 @@ static int linenoiseStatusActive(struct linenoiseState *l) {
 static int linenoiseStatusRows(struct linenoiseState *l) {
     if (!linenoiseStatusActive(l)) return 0;
     int rows = 1;
-    for (char *p = l->status; *p; p++)
-        rows += *p == '\n' && p[1];
+    for (char *p = l->status; *p; p++) {
+        if (*p == '\n') rows++;
+    }
     return rows;
 }
 
@@ -716,13 +964,14 @@ static int linenoiseStatusRows(struct linenoiseState *l) {
  * expected to be plain text, with styling supplied separately by the caller,
  * but we still treat ANSI CSI escapes as zero-width so a caller can pass a
  * pre-colored status without corrupting cursor accounting. */
-static size_t writeClipped(int fd, const char *s, size_t len,
+static size_t abAppendUtf8Clipped(struct abuf *ab, const char *s, size_t len,
                                   size_t maxcols) {
     size_t i = 0, width = 0;
     while (i < len) {
         if (s[i] == 0x1b) {
             size_t skip = ansiEscapeLen(s + i, len - i);
             if (skip > 0) {
+                abAppend(ab, s + i, (int)skip);
                 i += skip;
                 continue;
             }
@@ -732,46 +981,44 @@ static size_t writeClipped(int fd, const char *s, size_t len,
         size_t clen = linenoiseNextGrapheme(s + i, len - i, &cwidth);
         if (!clen) break;
         if (width + (size_t)cwidth > maxcols) break;
+        abAppend(ab, s + i, (int)clen);
         width += cwidth;
         i += clen;
     }
-    linenoiseWrite(fd, s, i);
     return width;
 }
 
-static void refreshStatusLinePart(struct linenoiseState *l,
+static void refreshStatusLinePart(struct abuf *ab, struct linenoiseState *l,
                                   const char *s, size_t len, int row) {
     size_t width = 0;
     size_t cols = l->cols ? l->cols : 80;
     if (row > 0) {
         char seq[64];
         int n = snprintf(seq, sizeof(seq), "\x1b[%d;1H", row);
-        linenoiseWrite(l->ofd, seq, n);
-    } else linenoiseWrite(l->ofd, "\r\n", 2);
+        abAppend(ab, seq, n);
+    } else abAppend(ab, "\r\n", 2);
     /* Fill the complete status row explicitly.  Some terminals do not paint
      * cells cleared by EL with the current SGR background, so relying on
      * ESC[0K makes an inverse-video status line stop at the text.  Disable
      * autowrap only while writing the footer so painting the last column does
      * not move the cursor to the next row. */
-    linenoiseWrite(l->ofd, "\x1b[?7l", 5);
-    if (l->status_start) linenoiseWrite(l->ofd, l->status_start, (int)strlen(l->status_start));
-    width = writeClipped(l->ofd, s, len, cols);
-    static const char pad[] = "                                                                ";
+    abAppend(ab, "\x1b[?7l", 5);
+    if (l->status_start) abAppend(ab, l->status_start, (int)strlen(l->status_start));
+    width = abAppendUtf8Clipped(ab, s, len, cols);
     while (width < cols) {
-        size_t n = cols - width < sizeof(pad) ? cols - width : sizeof(pad) - 1;
-        linenoiseWrite(l->ofd, pad, n);
-        width += n;
+        abAppend(ab, " ", 1);
+        width++;
     }
-    if (l->status_end) linenoiseWrite(l->ofd, l->status_end, (int)strlen(l->status_end));
-    linenoiseWrite(l->ofd, "\x1b[?7h", 5);
+    if (l->status_end) abAppend(ab, l->status_end, (int)strlen(l->status_end));
+    abAppend(ab, "\x1b[?7h", 5);
 }
 
-static void refreshStatusLine(struct linenoiseState *l, int row) {
+static void refreshStatusLine(struct abuf *ab, struct linenoiseState *l, int row) {
     const char *p = l->status;
     while (p && *p) {
         const char *nl = strchr(p, '\n');
         size_t len = nl ? (size_t)(nl - p) : strlen(p);
-        refreshStatusLinePart(l, p, len, row);
+        refreshStatusLinePart(ab, l, p, len, row);
         if (row > 0) row++;
         if (!nl) break;
         p = nl + 1;
@@ -782,15 +1029,18 @@ int linenoiseRefreshStatus(struct linenoiseState *l) {
     if (!l->oldrows || l->screen_cursor_row <= 0 || l->screen_cursor_col <= 0 ||
         l->oldstatusrows != (size_t)linenoiseStatusRows(l)) return 0;
     char seq[64];
-    linenoiseBeginUpdate(l->ofd);
+    struct abuf ab;
+    abInit(&ab);
     int last_input_row = l->screen_cursor_row - l->oldrpos + (int)l->oldrows;
     int n = snprintf(seq, sizeof(seq), "\x1b[0m\x1b[%d;1H", last_input_row);
-    linenoiseWrite(l->ofd, seq, n);
-    refreshStatusLine(l, last_input_row + 1);
+    abAppend(&ab, seq, n);
+    refreshStatusLine(&ab, l, last_input_row + 1);
     n = snprintf(seq, sizeof(seq), "\x1b[0m\x1b[%d;%dH", l->screen_cursor_row, l->screen_cursor_col);
-    linenoiseWrite(l->ofd, seq, n);
-
+    abAppend(&ab, seq, n);
+    linenoiseBeginUpdate(l->ofd);
+    linenoiseWrite(l->ofd, ab.b, ab.len);
     linenoiseEndUpdate();
+    abFree(&ab);
     return 1;
 }
 
@@ -828,13 +1078,16 @@ static int shouldFoldText(const char *buf, size_t len) {
  * entry is folded only when it is very large; multiline history is folded if
  * it is large or spans many terminal rows. */
 static int shouldFoldHistoryText(const char *buf, size_t len) {
+    size_t lines = foldCountLines(buf,len);
+    if (lines <= 1) return len >= HISTORY_FOLD_THRESHOLD;
     return len >= HISTORY_FOLD_THRESHOLD ||
-           foldCountLines(buf, len) >= HISTORY_FOLD_MULTILINE_LINES;
+           lines >= HISTORY_FOLD_MULTILINE_LINES;
 }
 
 /* Fill f->display with the text shown instead of the folded range. */
-static void foldSetRenderedText(struct linenoiseFold *f, size_t lines) {
+static void foldSetRenderedText(struct linenoiseFold *f, const char *buf) {
     size_t hidden = f->end - f->start;
+    size_t lines = foldCountLines(buf + f->start, hidden);
     int n;
 
     if (lines > 1)
@@ -888,6 +1141,7 @@ static int linenoiseBuildHistoryFold(struct linenoiseState *l, struct linenoiseF
             f->end = l->len;
         }
     }
+    foldSetRenderedText(f,l->buf);
     return 1;
 }
 
@@ -909,12 +1163,16 @@ static int linenoiseGetRenderFolds(struct linenoiseState *l, struct linenoiseFol
         f = fs->fold + fs->count++;
         f->start = start;
         f->end = end;
-        foldSetRenderedText(f,l->fold_lines[j]);
+        foldSetRenderedText(f,l->buf);
     }
     return fs->count != 0;
 }
 
-/* Borrow ordinary text. Only a folded view needs separate storage. */
+/* Return the freshly allocated string content that is actually displayed in
+ * the user prompt. It can be the actual edited line, or a special version
+ * where pasted or multiline history ranges are replaced by their folded
+ * "[...]" style versions. outpos is l->pos translated into this rendered
+ * buffer. */
 static int linenoiseRenderBuffer(struct linenoiseState *l, char **out, size_t *outlen, size_t *outpos) {
     struct linenoiseFolds fs;
     size_t len, pos, src, dst;
@@ -922,7 +1180,13 @@ static int linenoiseRenderBuffer(struct linenoiseState *l, char **out, size_t *o
     int j, pos_set = 0;
 
     if (!linenoiseGetRenderFolds(l,&fs)) {
-        *out = l->buf;
+        /* Keep the refresh code simple: it always owns a temporary render
+         * buffer, even when the render is identical to the real edit buffer. */
+        r = malloc(l->len+1);
+        if (r == NULL) return -1;
+        memcpy(r,l->buf,l->len);
+        r[l->len] = '\0';
+        *out = r;
         *outlen = l->len;
         *outpos = l->pos;
         return 0;
@@ -937,14 +1201,8 @@ static int linenoiseRenderBuffer(struct linenoiseState *l, char **out, size_t *o
         len -= f->end - f->start;
         len += f->displaylen;
     }
-    if (len>=l->render_cap) {
-        size_t cap=(len+1)*2;
-        r=realloc(l->render,cap);
-        if (!r) return -1;
-        l->render=r;
-        l->render_cap=cap;
-    }
-    r=l->render;
+    r = malloc(len+1);
+    if (r == NULL) return -1;
 
     src = dst = 0;
     pos = 0;
@@ -984,16 +1242,30 @@ static int linenoiseRenderBuffer(struct linenoiseState *l, char **out, size_t *o
 /* Return the number of bytes to move right from pos. If pos is at the start of
  * a folded range, the whole hidden range is skipped by one cursor movement. */
 static size_t linenoiseEditNextLen(struct linenoiseState *l, size_t pos) {
-    if (!maskmode) for (int j=0; j<l->fold_count; j++)
-        if (pos == l->fold_start[j]) return l->fold_end[j] - l->fold_start[j];
+    struct linenoiseFolds fs;
+    int j;
+
+    if (linenoiseGetRenderFolds(l,&fs)) {
+        for (j = 0; j < fs.count; j++) {
+            if (pos == fs.fold[j].start)
+                return fs.fold[j].end - fs.fold[j].start;
+        }
+    }
     return utf8NextCharLen(l->buf,pos,l->len);
 }
 
 /* Return the number of bytes to move left from pos. If pos is at the end of a
  * folded range, the whole hidden range is skipped by one cursor movement. */
 static size_t linenoiseEditPrevLen(struct linenoiseState *l, size_t pos) {
-    if (!maskmode) for (int j=0; j<l->fold_count; j++)
-        if (pos == l->fold_end[j]) return l->fold_end[j] - l->fold_start[j];
+    struct linenoiseFolds fs;
+    int j;
+
+    if (linenoiseGetRenderFolds(l,&fs)) {
+        for (j = 0; j < fs.count; j++) {
+            if (pos == fs.fold[j].end)
+                return fs.fold[j].end - fs.fold[j].start;
+        }
+    }
     return utf8PrevCharLen(l->buf,pos);
 }
 
@@ -1006,12 +1278,10 @@ static void linenoiseFoldAdd(struct linenoiseState *l, size_t start, size_t end)
     while (j > 0 && start < l->fold_start[j-1]) {
         l->fold_start[j] = l->fold_start[j-1];
         l->fold_end[j] = l->fold_end[j-1];
-        l->fold_lines[j] = l->fold_lines[j-1];
         j--;
     }
     l->fold_start[j] = start;
     l->fold_end[j] = end;
-    l->fold_lines[j] = foldCountLines(l->buf + start, end - start);
     l->fold_count++;
 }
 
@@ -1025,8 +1295,6 @@ static void linenoiseFoldRemove(struct linenoiseState *l, int j) {
     memmove(l->fold_start+j,l->fold_start+j+1,
             sizeof(size_t)*(l->fold_count-j-1));
     memmove(l->fold_end+j,l->fold_end+j+1,
-            sizeof(size_t)*(l->fold_count-j-1));
-    memmove(l->fold_lines+j,l->fold_lines+j+1,
             sizeof(size_t)*(l->fold_count-j-1));
     l->fold_count--;
 }
@@ -1082,7 +1350,7 @@ static void linenoiseAdjustFoldsAfterDelete(struct linenoiseState *l, size_t pos
 
 /* Helper of refreshSingleLine() and refreshMultiLine() to show hints
  * to the right of the prompt. Now uses display widths for proper UTF-8. */
-static void refreshShowHints(struct linenoiseState *l, int pwidth, size_t bufwidth) {
+void refreshShowHints(struct abuf *ab, struct linenoiseState *l, int pwidth, size_t bufwidth) {
     if (hintsCallback) {
         char seq[64];
         int color = -1, bold = 0;
@@ -1091,15 +1359,30 @@ static void refreshShowHints(struct linenoiseState *l, int pwidth, size_t bufwid
         if (pwidth + bufwidth >= l->cols) return;
         hint = hintsCallback(l->buf,&color,&bold);
         if (hint) {
+            size_t hintlen = strlen(hint);
+            size_t hintwidth = utf8StrWidth(hint, hintlen);
+            size_t hintmaxwidth = l->cols - (pwidth + bufwidth);
+            /* Truncate hint to fit, respecting UTF-8 boundaries. */
+            if (hintwidth > hintmaxwidth) {
+                size_t i = 0, w = 0;
+                while (i < hintlen) {
+                    size_t clen = utf8NextCharLen(hint, i, hintlen);
+                    int cwidth = utf8SingleCharWidth(hint + i, clen);
+                    if (w + cwidth > hintmaxwidth) break;
+                    w += cwidth;
+                    i += clen;
+                }
+                hintlen = i;
+            }
             if (bold == 1 && color == -1) color = 37;
             if (color != -1 || bold != 0)
                 snprintf(seq,64,"\033[%d;%d;49m",bold,color);
             else
                 seq[0] = '\0';
-            linenoiseWrite(l->ofd, seq,strlen(seq));
-            writeClipped(l->ofd, hint, strlen(hint), l->cols - pwidth - bufwidth);
+            abAppend(ab,seq,strlen(seq));
+            abAppend(ab,hint,hintlen);
             if (color != -1 || bold != 0)
-                linenoiseWrite(l->ofd, "\033[0m",4);
+                abAppend(ab,"\033[0m",4);
             /* Call the function to free the hint returned. */
             if (freeHintsCallback) freeHintsCallback(hint);
         }
@@ -1119,6 +1402,7 @@ static void refreshShowHints(struct linenoiseState *l, int pwidth, size_t bufwid
 static void refreshSingleLine(struct linenoiseState *l, int flags) {
     char seq[64];
     size_t pwidth = utf8StrWidth(l->prompt, l->plen); /* Prompt display width */
+    int fd = l->ofd;
     char *render = NULL;
     char *buf;
     size_t len;             /* Byte length of buffer to display */
@@ -1126,20 +1410,21 @@ static void refreshSingleLine(struct linenoiseState *l, int flags) {
     size_t poscol;          /* Display column of cursor */
     size_t lencol;          /* Display width of buffer */
     size_t fullwidth;        /* Display width before horizontal trimming. */
+    struct abuf ab;
 
     if (linenoiseRenderBuffer(l,&render,&len,&pos) == -1) return;
     buf = render;
 
     /* Calculate the display width up to cursor and total display width. */
     poscol = utf8StrWidth(buf, pos);
-    lencol = pos == len ? poscol : utf8StrWidth(buf, len);
+    lencol = utf8StrWidth(buf, len);
     fullwidth = lencol;
 
     /* Scroll the buffer horizontally if cursor is past the right edge.
      * We need to trim full UTF-8 characters from the left until the
      * cursor position fits within the terminal width. */
-    while (pos && pwidth + poscol >= l->cols) {
-        size_t clen = utf8NextCharLen(buf, 0, pos);
+    while (pwidth + poscol >= l->cols) {
+        size_t clen = utf8NextCharLen(buf, 0, len);
         int cwidth = utf8SingleCharWidth(buf, clen);
         buf += clen;
         len -= clen;
@@ -1149,43 +1434,48 @@ static void refreshSingleLine(struct linenoiseState *l, int flags) {
     }
 
     /* Trim from the right if the line still doesn't fit. */
-    while (len && pwidth + lencol > l->cols) {
+    while (pwidth + lencol > l->cols) {
         size_t clen = utf8PrevCharLen(buf, len);
         int cwidth = utf8SingleCharWidth(buf + len - clen, clen);
         len -= clen;
         lencol -= cwidth;
     }
 
+    abInit(&ab);
     /* Cursor to left edge */
-    linenoiseWrite(l->ofd, "\r", 1);
+    snprintf(seq,sizeof(seq),"\r");
+    abAppend(&ab,seq,strlen(seq));
 
     if (flags & REFRESH_WRITE) {
         /* Write the prompt and the current buffer content */
-        linenoiseWrite(l->ofd, l->prompt,l->plen);
+        abAppend(&ab,l->prompt,l->plen);
         if (maskmode == 1) {
             /* In mask mode, we output one '*' per UTF-8 character, not byte */
             size_t i = 0;
             while (i < len) {
-                linenoiseWrite(l->ofd, "*",1);
+                abAppend(&ab,"*",1);
                 i += utf8NextCharLen(buf, i, len);
             }
         } else {
-            linenoiseWrite(l->ofd, buf,len);
+            abAppend(&ab,buf,len);
         }
         /* Show hints if any. */
-        refreshShowHints(l,pwidth,fullwidth);
+        refreshShowHints(&ab,l,pwidth,fullwidth);
     }
 
     /* Erase to right */
-    linenoiseWrite(l->ofd, "\x1b[0K", 4);
+    snprintf(seq,sizeof(seq),"\x1b[0K");
+    abAppend(&ab,seq,strlen(seq));
 
     if (flags & REFRESH_WRITE) {
         /* Move cursor to original position (using display column, not byte). */
-        if (poscol+pwidth) snprintf(seq,sizeof(seq),"\r\x1b[%zuC", poscol+pwidth);
-        else strcpy(seq,"\r");
-        linenoiseWrite(l->ofd, seq,strlen(seq));
+        snprintf(seq,sizeof(seq),"\r\x1b[%dC", (int)(poscol+pwidth));
+        abAppend(&ab,seq,strlen(seq));
     }
 
+    if (linenoiseWrite(fd,ab.b,ab.len) == -1) {} /* Can't recover from write error. */
+    abFree(&ab);
+    free(render);
 }
 
 /* Multi line low level line refresh.
@@ -1212,31 +1502,34 @@ static void refreshMultiLine(struct linenoiseState *l, int flags) {
     int old_rows = l->oldrows;
     int old_status_rows = l->oldstatusrows;
     int old_total_rows = old_rows + old_status_rows;
-    int j;
+    int fd = l->ofd, j;
+    struct abuf ab;
 
     if (linenoiseRenderBuffer(l,&render,&render_len,&render_pos) == -1) return;
     bufwidth = utf8StrWidth(render, render_len);
-    poswidth = render_pos == render_len ? bufwidth : utf8StrWidth(render, render_pos);
+    poswidth = utf8StrWidth(render, render_pos);
     rows = (pwidth+bufwidth+l->cols-1)/l->cols;
-    if (!rows) rows = 1;
-    int cursor_wrap_row = (pwidth || l->pos) &&
+    int cursor_wrap_row = l->pos &&
         render_pos == render_len &&
         (poswidth+pwidth) % l->cols == 0;
     if (cursor_wrap_row) rows++;
 
     /* First step: clear all the lines used before. To do so start by
      * going to the last row. */
+    abInit(&ab);
 
     if (flags & REFRESH_CLEAN) {
         if (old_total_rows-rpos > 0) {
+            lndebug("go down %d", old_total_rows-rpos);
             snprintf(seq,64,"\x1b[%dB", old_total_rows-rpos);
-            linenoiseWrite(l->ofd, seq,strlen(seq));
+            abAppend(&ab,seq,strlen(seq));
         }
 
         /* Now for every row clear it, go up. */
         for (j = 0; j < old_total_rows-1; j++) {
+            lndebug("clear+up");
             snprintf(seq,64,"\r\x1b[0K\x1b[1A");
-            linenoiseWrite(l->ofd, seq,strlen(seq));
+            abAppend(&ab,seq,strlen(seq));
         }
 
         /* Clear the top row too.  The status/footer path uses multiline
@@ -1244,8 +1537,9 @@ static void refreshMultiLine(struct linenoiseState *l, int flags) {
          * linenoiseHide() leaves the accepted prompt+input visible and the
          * caller's next prompt appears duplicated below it. */
         if (old_total_rows > 0) {
+            lndebug("clear top");
             snprintf(seq,64,"\r\x1b[0K");
-            linenoiseWrite(l->ofd, seq,strlen(seq));
+            abAppend(&ab,seq,strlen(seq));
         }
     }
 
@@ -1255,6 +1549,9 @@ static void refreshMultiLine(struct linenoiseState *l, int flags) {
      * phase first, then let the owner resize/reposition the prompt area before
      * this refresh writes the new prompt. */
     if ((flags & REFRESH_WRITE) && l->layout_callback) {
+        if (linenoiseWrite(fd,ab.b,ab.len) == -1) {} /* Can't recover. */
+        abFree(&ab);
+        abInit(&ab);
         layout_prompt_row =
             l->layout_callback(l, (size_t)rows,
                                (size_t)linenoiseStatusRows(l),
@@ -1263,40 +1560,43 @@ static void refreshMultiLine(struct linenoiseState *l, int flags) {
 
     if (flags & REFRESH_ALL) {
         /* Clean the top line. */
+        lndebug("clear");
         snprintf(seq,64,"\r\x1b[0K");
-        linenoiseWrite(l->ofd, seq,strlen(seq));
+        abAppend(&ab,seq,strlen(seq));
     }
 
     if (flags & REFRESH_WRITE) {
         /* Write the prompt and the current buffer content */
-        linenoiseWrite(l->ofd, l->prompt,l->plen);
+        abAppend(&ab,l->prompt,l->plen);
         if (maskmode == 1) {
             /* In mask mode, output one '*' per UTF-8 character, not byte */
             size_t i = 0;
             while (i < render_len) {
-                linenoiseWrite(l->ofd, "*",1);
+                abAppend(&ab,"*",1);
                 i += utf8NextCharLen(render, i, render_len);
             }
         } else {
-            linenoiseWrite(l->ofd, render,render_len);
+            abAppend(&ab,render,render_len);
         }
 
         /* Show hints if any. */
-        refreshShowHints(l,pwidth,bufwidth);
+        refreshShowHints(&ab,l,pwidth,bufwidth);
 
         /* If we are at the very end of the screen with our prompt, we need to
          * emit a newline and move the prompt to the first column. */
         if (cursor_wrap_row) {
-            linenoiseWrite(l->ofd, "\n",1);
+            lndebug("<newline>");
+            abAppend(&ab,"\n",1);
             snprintf(seq,64,"\r");
-            linenoiseWrite(l->ofd, seq,strlen(seq));
+            abAppend(&ab,seq,strlen(seq));
         }
 
         /* Move cursor to right position. */
         rpos2 = (pwidth+poswidth+l->cols)/l->cols; /* Current cursor relative row */
+        lndebug("rpos2 %d", rpos2);
 
         if (linenoiseStatusActive(l)) {
-            refreshStatusLine(l, layout_prompt_row > 0 ? layout_prompt_row + rows : 0);
+            refreshStatusLine(&ab, l, layout_prompt_row > 0 ? layout_prompt_row + rows : 0);
         }
 
         /* Set column. */
@@ -1317,18 +1617,21 @@ static void refreshMultiLine(struct linenoiseState *l, int flags) {
             /* Go up till we reach the expected position. */
             int rows_below_cursor = rows - rpos2 + linenoiseStatusRows(l);
             if (rows_below_cursor > 0) {
+                lndebug("go-up %d", rows_below_cursor);
                 snprintf(seq,64,"\x1b[%dA", rows_below_cursor);
-                linenoiseWrite(l->ofd, seq,strlen(seq));
+                abAppend(&ab,seq,strlen(seq));
             }
 
+            lndebug("set col %d", 1+col);
             if (col)
                 snprintf(seq,64,"\r\x1b[%dC", col);
             else
                 snprintf(seq,64,"\r");
         }
-        linenoiseWrite(l->ofd, seq,strlen(seq));
+        abAppend(&ab,seq,strlen(seq));
     }
 
+    lndebug("\n");
     l->oldpos = l->pos;
     if (flags & REFRESH_WRITE) {
         l->oldrows = rows;
@@ -1342,6 +1645,9 @@ static void refreshMultiLine(struct linenoiseState *l, int flags) {
         l->screen_cursor_col = 0;
     }
 
+    if (linenoiseWrite(fd,ab.b,ab.len) == -1) {} /* Can't recover from write error. */
+    abFree(&ab);
+    free(render);
 }
 
 /* Calls the two low level functions refreshSingleLine() or
@@ -1349,10 +1655,8 @@ static void refreshMultiLine(struct linenoiseState *l, int flags) {
 static void refreshLineWithFlags(struct linenoiseState *l, int flags) {
     struct winsize ws;
     if (ioctl(l->ofd, TIOCGWINSZ, &ws) == 0 && ws.ws_col) l->cols = ws.ws_col;
-    else if (!l->cols) l->cols = 80;
     linenoiseBeginUpdate(l->ofd);
-    if (mlmode || linenoiseStatusActive(l) || l->oldstatusrows ||
-        l->oldrows > 1 || utf8StrWidth(l->prompt, l->plen) >= l->cols)
+    if (mlmode || linenoiseStatusActive(l) || l->oldstatusrows)
         refreshMultiLine(l,flags);
     else
         refreshSingleLine(l,flags);
@@ -1372,7 +1676,7 @@ void linenoiseHide(struct linenoiseState *l) {
 /* Show the current line, when using the multiplexing API. */
 void linenoiseShow(struct linenoiseState *l) {
     if (l->in_completion) {
-        refreshLineWithCompletion(l,REFRESH_WRITE);
+        refreshLineWithCompletion(l,NULL,REFRESH_WRITE);
     } else {
         refreshLineWithFlags(l,REFRESH_WRITE);
     }
@@ -1382,16 +1686,16 @@ void linenoiseShow(struct linenoiseState *l) {
  * used by clients that want Ctrl+C to cancel the current edit without tearing
  * down the line editor. */
 void linenoiseEditClear(struct linenoiseState *l) {
-    /* Cancelling the edit cannot return the input fd to the parser. */
     l->pending_key_len = 0;
-    l->paste_len = l->paste_match = 0;
+    free(l->paste_buf);
+    l->paste_buf = NULL;
+    l->paste_len = l->paste_cap = l->paste_match = 0;
     l->paste_active = l->paste_overflowed = 0;
     l->buf[0] = '\0';
     l->len = 0;
     l->pos = 0;
     l->oldpos = 0;
-    l->history_index = 0;
-    endCompletion(l);
+    l->in_completion = 0;
     linenoiseFoldClear(l);
     refreshLine(l);
 }
@@ -1438,9 +1742,12 @@ static int linenoiseEditInsertNoRefresh(struct linenoiseState *l, const char *c,
     if (clen > SIZE_MAX-l->len || linenoiseEditGrow(l,l->len+clen) == -1)
         return -1;
 
-    if (l->len != l->pos)
+    if (l->len == l->pos) {
+        memcpy(l->buf+l->pos,c,clen);
+    } else {
         memmove(l->buf+l->pos+clen,l->buf+l->pos,l->len-l->pos);
-    memcpy(l->buf+l->pos,c,clen);
+        memcpy(l->buf+l->pos,c,clen);
+    }
     l->pos += clen;
     l->len += clen;
     l->buf[l->len] = '\0';
@@ -1483,30 +1790,31 @@ int linenoiseEditInsert(struct linenoiseState *l, const char *c, size_t clen) {
 }
 
 size_t linenoiseEditQueuedInput(struct linenoiseState *l) {
-    return l->input.len - l->input.pos;
+    return l->queued_input_len - l->queued_input_pos;
 }
 
 int linenoiseEditQueueInput(struct linenoiseState *l, const char *buf, size_t len) {
     if (len == 0) return 0;
-    if (len > l->input.cap - l->input.len) {
-        size_t rem = linenoiseEditQueuedInput(l);
-        if (len > SIZE_MAX - rem) { errno = ENOMEM; return -1; }
-        if (l->input.pos && rem)
-            memmove(l->input.data, l->input.data + l->input.pos, rem);
-        l->input.len = rem;
-        l->input.pos = 0;
-        if (rem + len > l->input.cap / 2) {
-            size_t cap = rem+len;
-            if (cap < 64) cap = 128;
-            else if (cap <= SIZE_MAX/2) cap *= 2;
-            char *p = realloc(l->input.data, cap);
-            if (!p) return -1;
-            l->input.data = p;
-            l->input.cap = cap;
-        }
+    if (l->queued_input_pos) {
+        size_t rem = l->queued_input_len - l->queued_input_pos;
+        memmove(l->queued_input, l->queued_input + l->queued_input_pos, rem);
+        l->queued_input_len = rem;
+        l->queued_input_pos = 0;
     }
-    memcpy(l->input.data + l->input.len, buf, len);
-    l->input.len += len;
+    if (l->queued_input_len + len > l->queued_input_cap) {
+        size_t cap = l->queued_input_cap ? l->queued_input_cap * 2 : 128;
+        while (cap < l->queued_input_len + len) {
+            size_t next = cap * 2;
+            if (next <= cap) return -1;
+            cap = next;
+        }
+        char *p = realloc(l->queued_input, cap);
+        if (!p) return -1;
+        l->queued_input = p;
+        l->queued_input_cap = cap;
+    }
+    memcpy(l->queued_input + l->queued_input_len, buf, len);
+    l->queued_input_len += len;
     return 0;
 }
 
@@ -1517,30 +1825,33 @@ int linenoiseEditQueueInput(struct linenoiseState *l, const char *buf, size_t le
  * status bar without leaking attributes into the prompt. */
 int linenoiseEditSetStatus(struct linenoiseState *l, const char *status,
                            const char *start_escape, const char *end_escape) {
-    if (!status) status="";
-    if (!start_escape) start_escape="";
-    if (!end_escape) end_escape="";
-    size_t n=strlen(status)+1;
-    /* Reuse the status buffer while the surrounding terminal style is fixed. */
-    if (l->status && n>1 && n<=l->status_cap &&
-        !strcmp(start_escape,l->status_start ? l->status_start : "") &&
-        !strcmp(end_escape,l->status_end ? l->status_end : "")) {
-        memmove(l->status,status,n);
-        return 0;
+    char *ns = NULL, *nstart = NULL, *nend = NULL;
+    if (status && status[0]) {
+        ns = strdup(status);
+        if (!ns) goto oom;
     }
-    size_t cap=n>1 ? (n<128 ? 128 : n) : 0;
-    char *s=cap ? malloc(cap) : NULL;
-    char *a=*start_escape ? strdup(start_escape) : NULL;
-    char *b=*end_escape ? strdup(end_escape) : NULL;
-    if ((cap && !s) || (*start_escape && !a) || (*end_escape && !b)) {
-        free(s); free(a); free(b);
-        return -1;
+    if (start_escape && start_escape[0]) {
+        nstart = strdup(start_escape);
+        if (!nstart) goto oom;
     }
-    if (s) memcpy(s,status,n);
-    free(l->status); free(l->status_start); free(l->status_end);
-    l->status=s; l->status_cap=cap;
-    l->status_start=a; l->status_end=b;
+    if (end_escape && end_escape[0]) {
+        nend = strdup(end_escape);
+        if (!nend) goto oom;
+    }
+
+    free(l->status);
+    free(l->status_start);
+    free(l->status_end);
+    l->status = ns;
+    l->status_start = nstart;
+    l->status_end = nend;
     return 0;
+
+oom:
+    free(ns);
+    free(nstart);
+    free(nend);
+    return -1;
 }
 
 void linenoiseEditSetLayoutCallback(struct linenoiseState *l,
@@ -1551,15 +1862,14 @@ void linenoiseEditSetLayoutCallback(struct linenoiseState *l,
 }
 
 static int linenoiseReadByte(struct linenoiseState *l, char *c) {
-    if (l->input.pos < l->input.len) {
-        *c = l->input.data[l->input.pos++];
-        if (l->input.pos == l->input.len) {
-            l->input.pos = 0;
-            l->input.len = 0;
+    if (l->queued_input_pos < l->queued_input_len) {
+        *c = l->queued_input[l->queued_input_pos++];
+        if (l->queued_input_pos == l->queued_input_len) {
+            l->queued_input_pos = 0;
+            l->queued_input_len = 0;
         }
         return 1;
     }
-    if (l->queued_only) { errno = EAGAIN; return -1; }
     return (int)read(l->ifd, c, 1);
 }
 
@@ -1600,36 +1910,43 @@ void linenoiseEditMoveEnd(struct linenoiseState *l) {
 #define LINENOISE_HISTORY_NEXT 0
 #define LINENOISE_HISTORY_PREV 1
 void linenoiseEditHistoryNext(struct linenoiseState *l, int dir) {
-    /* Keep the draft private. Enqueuing a command while the editor is
-     * active must never make Return remove a real history entry. */
-    int idx = l->history_index;
-    if (dir == LINENOISE_HISTORY_PREV) {
-        if (idx >= history_len) return;
-        if (!idx) {
-            char *saved = strdup(l->buf);
-            if (!saved) return;
-            free(l->draft);
-            l->draft = saved;
+    if (history_len > 1) {
+        const char *src;
+        size_t len;
+        struct linenoiseFold f;
+
+        /* Update the current history entry before to
+         * overwrite it with the next one. */
+        free(history[history_len - 1 - l->history_index]);
+        history[history_len - 1 - l->history_index] = strdup(l->buf);
+        /* Show the new entry */
+        l->history_index += (dir == LINENOISE_HISTORY_PREV) ? 1 : -1;
+        if (l->history_index < 0) {
+            l->history_index = 0;
+            return;
+        } else if (l->history_index >= history_len) {
+            l->history_index = history_len-1;
+            return;
         }
-        idx++;
-    } else {
-        if (!idx) return;
-        idx = idx > history_len ? history_len : idx-1;
+
+        /* Copy the selected history entry into the edit buffer. With the
+         * fixed-buffer API, truncate the entry if it does not fit. */
+        src = history[history_len - 1 - l->history_index];
+        len = strlen(src);
+        if (linenoiseEditGrow(l,len) == -1 && len > l->buflen)
+            len = l->buflen;
+        memcpy(l->buf,src,len);
+        l->buf[len] = '\0';
+        l->len = l->pos = len;
+        linenoiseFoldClear(l);
+
+        /* History stores the real text, but not the original paste ranges.
+         * If the recalled entry needs folding, create one display fold now
+         * so text typed after recall remains outside the folded range. */
+        if (linenoiseBuildHistoryFold(l,&f))
+            linenoiseFoldAdd(l,f.start,f.end);
+        refreshLine(l);
     }
-    l->history_index = idx;
-    const char *src = idx ? history[historySlot(history_len - idx)] : l->draft;
-    size_t len = strlen(src);
-    if (linenoiseEditGrow(l,len) == -1) {
-        len = l->buflen;
-        while (len && (src[len] & 0xc0) == 0x80) --len;
-    }
-    memcpy(l->buf,src,len);
-    l->buf[len] = '\0';
-    l->len = l->pos = len;
-    linenoiseFoldClear(l);
-    struct linenoiseFold f;
-    if (linenoiseBuildHistoryFold(l,&f)) linenoiseFoldAdd(l,f.start,f.end);
-    refreshLine(l);
 }
 
 /* Delete the character at the right of the cursor without altering the cursor
@@ -1703,110 +2020,219 @@ void linenoiseEditDeletePrevWord(struct linenoiseState *l) {
  * STDIN_FILENO and STDOUT_FILENO.
  */
 int linenoiseEditStart(struct linenoiseState *l, int stdin_fd, int stdout_fd, char *buf, size_t buflen, const char *prompt) {
-    if (!buflen) { errno = EINVAL; return -1; }
-    *l = (struct linenoiseState){
-        .ifd = stdin_fd == -1 ? STDIN_FILENO : stdin_fd,
-        .ofd = stdout_fd == -1 ? STDOUT_FILENO : stdout_fd,
-        .buf = buf, .buflen = buflen - 1,
-        .prompt = prompt, .plen = strlen(prompt), .oldrpos = 1
-    };
-    buf[0] = '\0';
-    l->cols = getColumns(l->ifd,l->ofd);
-    if (!isatty(l->ifd) && !getenv("LINENOISE_ASSUME_TTY")) return 0;
+    /* Populate the linenoise state that we pass to functions implementing
+     * specific editing functionalities. */
+    l->in_completion = 0;
+    l->ifd = stdin_fd != -1 ? stdin_fd : STDIN_FILENO;
+    l->ofd = stdout_fd != -1 ? stdout_fd : STDOUT_FILENO;
+    l->buf = buf;
+    l->buflen = buflen;
+    l->buflen_max = 0;
+    l->prompt = prompt;
+    l->plen = strlen(prompt);
+    l->oldpos = l->pos = 0;
+    l->len = 0;
+    l->status = NULL;
+    l->status_start = NULL;
+    l->status_end = NULL;
+    l->layout_callback = NULL;
+    l->layout_privdata = NULL;
+    l->screen_cursor_row = 0;
+    l->screen_cursor_col = 0;
+    l->queued_input = NULL;
+    l->queued_input_len = 0;
+    l->queued_input_pos = 0;
+    l->queued_input_cap = 0;
+    l->pending_key_len = 0;
+    l->paste_buf = NULL;
+    l->paste_len = l->paste_cap = l->paste_match = 0;
+    l->paste_active = l->paste_overflowed = 0;
+    linenoiseFoldClear(l);
+
+    /* Enter raw mode. */
     rawmode_output = l->ofd;
     if (enableRawMode(l->ifd) == -1) return -1;
-    if (linenoiseWrite(l->ofd,prompt,l->plen) == -1) {
-        disableRawMode(l->ifd);
-        return -1;
-    }
+
+    l->cols = getColumns(stdin_fd, stdout_fd);
+    l->oldrows = 0;
+    l->oldstatusrows = 0;
+    l->oldrpos = 1;  /* Cursor starts on row 1. */
+    l->history_index = 0;
+
+    /* Buffer starts empty. */
+    l->buf[0] = '\0';
+    l->buflen--; /* Make sure there is always space for the nulterm */
+
+    /* If stdin is not a tty, stop here with the initialization. We
+     * will actually just read a line from standard input in blocking
+     * mode later, in linenoiseEditFeed(). */
+    if (!isatty(l->ifd) && !getenv("LINENOISE_ASSUME_TTY")) return 0;
+
+    /* The latest history entry is always our current buffer, that
+     * initially is just an empty string. */
+    linenoiseHistoryAdd("");
+
+    if (linenoiseWrite(l->ofd,prompt,l->plen) == -1) return -1;
     l->oldrows = 1;
     return 0;
 }
 
-/* The event loop owns the descriptor. Consume contiguous queued spans up
- * to ESC. Save a partial terminator across reads. An invalid or oversized
- * paste is drained in full before ordinary key handling resumes. */
-static void paste_append(struct linenoiseState *l, const char *s, size_t n, size_t limit) {
-    if (!n || l->paste_overflowed) return;
-    size_t used = l->paste_len;
-    if (used > limit || n > limit-used) goto failed;
-    if (used+n > l->paste_cap) {
-        size_t cap = used+n < 64 ? 128 : 2*(used+n);
-        if (cap > PASTE_MAX_BYTES) cap = PASTE_MAX_BYTES;
-        char *p = realloc(l->paste_buf, cap);
-        if (!p) goto failed;
-        l->paste_buf = p;
-        l->paste_cap = cap;
+/* Make sure the temporary paste buffer can hold len+need bytes. Return -1 on
+ * allocation failure or if the requested size is over PASTE_MAX_BYTES. */
+static int pasteBufferReserve(char **buf, size_t *cap, size_t len, size_t need) {
+    size_t want;
+    char *nb;
+
+    /* Nothing to do if the current paste buffer already has room for the
+     * bytes collected so far plus the new bytes we want to append. */
+    if (*cap >= len + need) return 0;
+
+    /* Start small, then double like the line buffer. The cap avoids turning a
+     * huge paste into an unbounded allocation attempt. */
+    want = *cap ? *cap : 64;
+    while (want < len + need) {
+        size_t doubled = want*2;
+        if (doubled <= want || doubled > PASTE_MAX_BYTES) {
+            want = PASTE_MAX_BYTES;
+            break;
+        }
+        want = doubled;
     }
-    memcpy(l->paste_buf+used, s, n);
-    l->paste_len += n;
-    return;
-failed:
-    l->paste_overflowed = 1;
+    if (want < len + need) return -1;
+
+    /* realloc(NULL, want) handles the first allocation too. */
+    nb = realloc(*buf, want);
+    if (nb == NULL) return -1;
+    *buf = nb;
+    *cap = want;
+    return 0;
 }
 
+/* Append bytes to the temporary paste buffer, growing both it and l->buf as
+ * needed. Return -1 if the paste is too large or allocation fails. */
+static int pasteBufferAppend(struct linenoiseState *l, char **buf, size_t *cap,
+                             size_t *len, const char *s, size_t slen, size_t maxlen) {
+    size_t needed;
+
+    if (*len > maxlen || slen > maxlen-*len) return -1;
+    if (*len > SIZE_MAX-slen) return -1;
+    needed = *len+slen;
+    if (l->len > SIZE_MAX-needed) return -1;
+    if (linenoiseEditGrow(l,l->len+needed) == -1) return -1;
+    if (pasteBufferReserve(buf,cap,*len,slen) == -1) return -1;
+    memcpy(*buf+*len,s,slen);
+    *len = needed;
+    return 0;
+}
+
+/* Read a bracketed paste until ESC[201~ and insert the real bytes. If folding
+ * is needed, remember the inserted range so only rendering is shortened. */
 static int linenoiseEditPaste(struct linenoiseState *l) {
-    static const char end[] = "\x1b[201~";
-    size_t limit = (l->buflen_max ? l->buflen_max : l->buflen) - l->len;
-    if (limit > PASTE_MAX_BYTES) limit = PASTE_MAX_BYTES;
-    l->paste_active = 1;
-    for (;;) {
-        if (!l->paste_match && linenoiseEditQueuedInput(l)) {
-            const char *p = l->input.data + l->input.pos;
-            size_t n = linenoiseEditQueuedInput(l);
-            const char *esc = memchr(p, ESC, n);
-            if (esc) n = (size_t)(esc-p);
-            paste_append(l,p,n,limit);
-            l->input.pos += n;
-            if (l->input.pos == l->input.len) l->input.pos = l->input.len = 0;
-        }
+    static const char END[] = "\x1b[201~";
+    const size_t ENDLEN = sizeof(END)-1;
+    char *buf = l->paste_buf;
+    size_t cap = l->paste_cap, len = l->paste_len, match = l->paste_match;
+    size_t maxlen = l->buflen_max ? l->buflen_max : l->buflen;
+    int overflowed = l->paste_overflowed;
+
+    maxlen = maxlen > l->len ? maxlen - l->len : 0;
+    if (maxlen > PASTE_MAX_BYTES) maxlen = PASTE_MAX_BYTES;
+    /* Once all fold slots are used, consume later pastes without storing them. */
+    if (l->fold_count == LINENOISE_MAX_FOLDS) maxlen = 0;
+
+    while (1) {
         char c;
-        int n = linenoiseReadByte(l,&c);
+        int n = linenoiseReadByte(l, &c);
         if (n != 1) {
             if (n < 0 && errno == EINTR) continue;
+            l->paste_buf = buf;
+            l->paste_cap = cap;
+            l->paste_len = len;
+            l->paste_match = match;
+            l->paste_overflowed = overflowed;
+            l->paste_active = 1;
             return n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) ? 0 : -1;
         }
-        if (c == end[l->paste_match]) {
-            if (++l->paste_match == sizeof(end)-1) break;
-        } else if (l->paste_match) {
-            /* A literal escape is illegal in text, including a false start. */
-            l->paste_overflowed = 1;
-            l->paste_match = c == ESC;
-        } else paste_append(l,&c,1,limit);
-    }
-    char *buf = l->paste_buf;
-    size_t len = l->paste_len, used = 0;
-    l->paste_active = 0;
-    l->paste_len = l->paste_match = 0;
-    if (l->paste_overflowed) {
-        l->paste_overflowed = 0;
-        goto reject;
-    }
-    if (!len) return 1;
-    /* Validate scalars and normalize CR and CRLF in the same forward pass. */
-    for (size_t i = 0; i < len;) {
-        uint32_t cp;
-        size_t n = linenoiseUtf8Decode(buf+i, len-i, &cp);
-        if (!n || (n == 1 && (unsigned char)buf[i] >= 128)) goto reject;
-        if (cp == '\r') {
-            buf[used++] = '\n';
-            i += 1 + (i+1 < len && buf[i+1] == '\n');
+
+        /* Track a possible ESC[201~ terminator without copying it into the
+         * paste. If it turns out to be ordinary input, flush the partial
+         * match below. */
+        if (c == END[match]) {
+            match++;
+            if (match == ENDLEN) break;
             continue;
         }
-        if ((cp < 32 && cp != '\n' && cp != '\t') || (cp >= 127 && cp < 160)) goto reject;
-        if (used != i) memmove(buf+used,buf+i,n);
-        used += n;
-        i += n;
+
+        if (match > 0) {
+            if (!overflowed &&
+                pasteBufferAppend(l,&buf,&cap,&len,END,match,maxlen) == -1)
+                overflowed = 1;
+            match = 0;
+            if (c == END[0]) {
+                match = 1;
+                continue;
+            }
+        }
+
+        if (!overflowed &&
+            pasteBufferAppend(l,&buf,&cap,&len,&c,1,maxlen) == -1)
+            overflowed = 1;
     }
-    int fold = !maskmode && shouldFoldText(buf,used);
-    if (fold && l->fold_count == LINENOISE_MAX_FOLDS) goto reject;
-    size_t start = l->pos;
-    if (linenoiseEditInsertNoRefresh(l,buf,used)) goto reject;
-    if (fold) linenoiseFoldAdd(l,start,start+used);
-    refreshLine(l);
-    return 1;
-reject:
-    linenoiseBeep();
+
+    l->paste_buf = NULL;
+    l->paste_len = l->paste_cap = l->paste_match = 0;
+    l->paste_active = l->paste_overflowed = 0;
+
+    if (overflowed) {
+        free(buf);
+        linenoiseBeep();
+        return 1;
+    }
+    if (buf == NULL) return 1;
+
+    {
+        /* Normalize pasted CR and CRLF to LF, so the edit buffer uses one
+         * internal newline representation. */
+        size_t r = 0, w = 0;
+        while (r < len) {
+            if (buf[r] == '\r') {
+                buf[w++] = '\n';
+                r += (r+1 < len && buf[r+1] == '\n') ? 2 : 1;
+            } else {
+                buf[w++] = buf[r++];
+            }
+        }
+        len = w;
+    }
+
+    /* Paste is text input. Reject malformed UTF-8 and terminal controls rather
+     * than putting invisible commands or partial characters in the edit buffer. */
+    for (size_t pos = 0; pos < len;) {
+        uint32_t cp;
+        size_t n = linenoiseUtf8Decode(buf + pos, len - pos, &cp);
+        if (!n || (n == 1 && (unsigned char)buf[pos] >= 0x80) ||
+            (cp < 32 && cp != '\n' && cp != '\t') || cp == 127 ||
+            (cp >= 0x80 && cp <= 0x9f)) {
+            free(buf);
+            linenoiseBeep();
+            return 1;
+        }
+        pos += n;
+    }
+
+    if (!maskmode && shouldFoldText(buf,len)) {
+        size_t start = l->pos;
+        if (linenoiseEditInsertNoRefresh(l,buf,len) == -1) {
+            free(buf);
+            linenoiseBeep();
+            return 1;
+        }
+        linenoiseFoldAdd(l,start,start+len);
+        refreshLine(l);
+    } else {
+        linenoiseEditInsert(l,buf,len);
+    }
+    free(buf);
     return 1;
 }
 
@@ -1833,7 +2259,7 @@ char *linenoiseEditMore = "If you see this, you are misusing the API: when linen
 char *linenoiseEditFeed(struct linenoiseState *l) {
     /* Not a TTY, pass control to line reading without character
      * count limits. */
-    if (!l->queued_only && !rawmode && !getenv("LINENOISE_ASSUME_TTY")) return linenoiseNoTTY();
+    if (!isatty(l->ifd) && !getenv("LINENOISE_ASSUME_TTY")) return linenoiseNoTTY();
 
     char c;
     int nread;
@@ -1852,7 +2278,7 @@ char *linenoiseEditFeed(struct linenoiseState *l) {
 
     /* Resolve completion on the first byte of a key, including UTF-8. An ESC
      * cancels the preview immediately but can still begin a navigation key. */
-    if (!l->pending_key_len && (l->in_completion || (c == '\t' && completionCallback))) {
+    if (!l->pending_key_len && (l->in_completion || c == '\t') && completionCallback) {
         int next = completeLine(l, c);
         if (!next && c != ESC) return linenoiseEditMore;
         if (next) c = (char)next;
@@ -1866,11 +2292,15 @@ char *linenoiseEditFeed(struct linenoiseState *l) {
             if (linenoiseEditInsert(l, "\xef\xbf\xbd", 3)) return NULL;
         } else {
             l->pending_key[l->pending_key_len++] = c;
-            uint32_t cp;
-            size_t n = linenoiseUtf8Decode(l->pending_key, l->pending_key_len, &cp);
-            if (!n) return linenoiseEditMore;
+            size_t need = (size_t)utf8ByteLen(l->pending_key[0]);
+            if (l->pending_key_len < need) return linenoiseEditMore;
+            size_t decoded;
+            uint32_t cp = utf8DecodeChar(l->pending_key, &decoded);
+            int valid = cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff) &&
+                        (need != 2 || cp >= 0x80) && (need != 3 || cp >= 0x800) &&
+                        (need != 4 || cp >= 0x10000);
             l->pending_key_len = 0;
-            if (linenoiseEditInsert(l, n == 1 ? "\xef\xbf\xbd" : l->pending_key, n == 1 ? 3 : n))
+            if (linenoiseEditInsert(l, valid ? l->pending_key : "\xef\xbf\xbd", valid ? need : 3))
                 return NULL;
             return linenoiseEditMore;
         }
@@ -1903,6 +2333,8 @@ char *linenoiseEditFeed(struct linenoiseState *l) {
 
     switch(c) {
     case ENTER:    /* enter */
+        history_len--;
+        free(history[history_len]);
         if (mlmode) linenoiseEditMoveEnd(l);
         if (hintsCallback) {
             /* Force a refresh without hints to leave the previous
@@ -1925,6 +2357,8 @@ char *linenoiseEditFeed(struct linenoiseState *l) {
         if (l->len > 0) {
             linenoiseEditDelete(l);
         } else {
+            history_len--;
+            free(history[history_len]);
             errno = ENOENT;
             return NULL;
         }
@@ -2031,11 +2465,7 @@ char *linenoiseEditFeedByte(struct linenoiseState *l, char c) {
         errno = ENOMEM;
         return NULL;
     }
-    int owner = l->queued_only;
-    l->queued_only = 1;
-    char *result = linenoiseEditFeed(l);
-    l->queued_only = owner;
-    return result;
+    return linenoiseEditFeed(l);
 }
 
 /* This is part of the multiplexed linenoise API. See linenoiseEditStart()
@@ -2056,19 +2486,16 @@ void linenoiseEditStop(struct linenoiseState *l) {
         }
         if (write(l->ofd, "\r\x1b[0K", 5) == -1) {}
     }
-    endCompletion(l);
-    free(l->render);
-    l->render=NULL;
-    l->render_cap=l->status_cap=0;
-    free(l->draft);
-    l->draft = NULL;
-    free(l->input.data);
+    free(l->queued_input);
     free(l->paste_buf);
     l->paste_buf = NULL;
     l->paste_len = l->paste_cap = l->paste_match = 0;
     l->paste_active = l->paste_overflowed = 0;
     l->pending_key_len = 0;
-    l->input = (struct linenoiseInput){0};
+    l->queued_input = NULL;
+    l->queued_input_len = 0;
+    l->queued_input_pos = 0;
+    l->queued_input_cap = 0;
     free(l->status);
     free(l->status_start);
     free(l->status_end);
@@ -2126,14 +2553,13 @@ void linenoisePrintKeyCodes(void) {
         int nread;
 
         nread = read(STDIN_FILENO,&c,1);
-        if (nread < 0 && errno == EINTR) continue;
-        if (nread <= 0) break;
+        if (nread <= 0) continue;
         memmove(quit,quit+1,sizeof(quit)-1); /* shift string to left. */
         quit[sizeof(quit)-1] = c; /* Insert current char on the right. */
         if (memcmp(quit,"quit",sizeof(quit)) == 0) break;
 
         printf("'%c' %02x (%d) (type quit to exit)\n",
-            isprint((unsigned char)c) ? c : '?', (unsigned char)c, (unsigned char)c);
+            isprint(c) ? c : '?', (int)c, (int)c);
         printf("\r"); /* Go left edge manually, we are in raw mode. */
         fflush(stdout);
     }
@@ -2144,12 +2570,42 @@ void linenoisePrintKeyCodes(void) {
  * Used for non-tty input, unsupported terminals, and history loading. */
 static char *linenoiseReadLine(FILE *fp, int *err) {
     char *line = NULL;
-    size_t cap = 0;
-    ssize_t n = getline(&line, &cap, fp);
-    if (err) *err = n < 0 && !feof(fp);
-    if (n < 0) { free(line); return NULL; }
-    if (n && line[n-1] == '\n') line[n-1] = '\0';
-    return line;
+    size_t len = 0, cap = 0;
+
+    if (err) *err = 0;
+
+    while(1) {
+        if (len+1 >= cap) {
+            size_t newcap = cap ? cap*2 : 16;
+            char *oldval = line;
+            if (newcap <= cap) {
+                free(line);
+                if (err) *err = 1;
+                errno = ENOMEM;
+                return NULL;
+            }
+            line = realloc(line,newcap);
+            if (line == NULL) {
+                if (oldval) free(oldval);
+                if (err) *err = 1;
+                return NULL;
+            }
+            cap = newcap;
+        }
+        int c = fgetc(fp);
+        if (c == EOF || c == '\n') {
+            if (c == EOF && len == 0) {
+                free(line);
+                return NULL;
+            } else {
+                line[len] = '\0';
+                return line;
+            }
+        } else {
+            line[len] = c;
+            len++;
+        }
+    }
 }
 
 /* This function is called when linenoise() is called with the standard
@@ -2203,46 +2659,89 @@ void linenoiseFree(void *ptr) {
 
 /* ================================ History ================================= */
 
-static void linenoiseAtExit(void) {
-    disableRawMode(rawmode_input);
-    for (int i=0; i<history_len; ++i) free(history[historySlot(i)]);
-    free(history);
-    free(terminal_update.text);
+/* Free the history, but does not reset it. Only used when we have to
+ * exit() to avoid memory leaks are reported by valgrind & co. */
+static void freeHistory(void) {
+    if (history) {
+        int j;
+
+        for (j = 0; j < history_len; j++)
+            free(history[j]);
+        free(history);
+    }
 }
 
-/* A bounded ring. Only changing its capacity moves existing entries. */
+/* At exit we'll try to fix the terminal to the initial conditions. */
+static void linenoiseAtExit(void) {
+    disableRawMode(STDIN_FILENO);
+    freeHistory();
+}
+
+/* This is the API call to add a new entry in the linenoise history.
+ * It uses a fixed array of char pointers that are shifted (memmoved)
+ * when the history max length is reached in order to remove the older
+ * entry and make room for the new one, so it is not exactly suitable for huge
+ * histories, but will work well for a few hundred of entries.
+ *
+ * Using a circular buffer is smarter, but a bit more complex to handle. */
 int linenoiseHistoryAdd(const char *line) {
-    if (history_len && !strcmp(history[historySlot(history_len-1)], line)) return 0;
-    if (!history) {
-        history = calloc(history_max_len, sizeof(*history));
-        if (!history) return 0;
+    char *linecopy;
+
+    if (history_max_len == 0) return 0;
+
+    /* Initialization on first call. */
+    if (history == NULL) {
+        history = malloc(sizeof(char*)*history_max_len);
+        if (history == NULL) return 0;
+        memset(history,0,(sizeof(char*)*history_max_len));
     }
-    char *copy = strdup(line);
-    if (!copy) return 0;
-    if (history_len < history_max_len) {
-        history[historySlot(history_len++)] = copy;
-    } else {
-        free(history[history_start]);
-        history[history_start] = copy;
-        history_start = historySlot(1);
+
+    /* Don't add duplicated lines. */
+    if (history_len && !strcmp(history[history_len-1], line)) return 0;
+
+    /* Add an heap allocated copy of the line in the history.
+     * If we reached the max length, remove the older line. */
+    linecopy = strdup(line);
+    if (!linecopy) return 0;
+    if (history_len == history_max_len) {
+        free(history[0]);
+        memmove(history,history+1,sizeof(char*)*(history_max_len-1));
+        history_len--;
     }
+    history[history_len] = linecopy;
+    history_len++;
     return 1;
 }
 
+/* Set the maximum length for the history. This function can be called even
+ * if there is already some history, the function will make sure to retain
+ * just the latest 'len' elements if the new history length value is smaller
+ * than the amount of items already inside the history. */
 int linenoiseHistorySetMaxLen(int len) {
+    char **new;
+
     if (len < 1) return 0;
-    if (history && len != history_max_len) {
-        char **ring = calloc(len, sizeof(*ring));
-        if (!ring) return 0;
-        int skip = history_len > len ? history_len - len : 0;
-        for (int i=0; i<skip; i++) free(history[historySlot(i)]);
-        for (int i=skip; i<history_len; i++) ring[i-skip] = history[historySlot(i)];
+    if (history) {
+        int tocopy = history_len;
+
+        new = malloc(sizeof(char*)*len);
+        if (new == NULL) return 0;
+
+        /* If we can't copy everything, free the elements we'll not use. */
+        if (len < tocopy) {
+            int j;
+
+            for (j = 0; j < tocopy-len; j++) free(history[j]);
+            tocopy = len;
+        }
+        memset(new,0,sizeof(char*)*len);
+        memcpy(new,history+(history_len-tocopy), sizeof(char*)*tocopy);
         free(history);
-        history = ring;
-        history_len -= skip;
-        history_start = 0;
+        history = new;
     }
     history_max_len = len;
+    if (history_len > history_max_len)
+        history_len = history_max_len;
     return 1;
 }
 
@@ -2258,7 +2757,7 @@ int linenoiseHistorySave(const char *filename) {
     if (fp == NULL) return -1;
     fchmod(fileno(fp),S_IRUSR|S_IWUSR);
     for (j = 0; j < history_len; j++) {
-        char *p = history[historySlot(j)];
+        char *p = history[j];
         /* Keep the history file newline-separated: embedded newlines in an
          * entry are stored as CR and converted back by linenoiseHistoryLoad(). */
         while (*p) {
@@ -2267,8 +2766,8 @@ int linenoiseHistorySave(const char *filename) {
         }
         fputc('\n', fp);
     }
-    int error = ferror(fp);
-    return fclose(fp) == 0 && !error ? 0 : -1;
+    fclose(fp);
+    return 0;
 }
 
 /* Load the history from the specified file. If the file does not exist
@@ -2281,7 +2780,7 @@ int linenoiseHistoryLoad(const char *filename) {
     char *buf;
     int err = 0;
 
-    if (fp == NULL) return errno == ENOENT ? 0 : -1;
+    if (fp == NULL) return -1;
 
     while ((buf = linenoiseReadLine(fp,&err)) != NULL) {
         size_t j;

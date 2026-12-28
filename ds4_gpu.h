@@ -64,12 +64,10 @@ uint32_t ds4_gpu_v41_off(void);
 /* Weights built at load: allocated with the model views' storage options, and kept in a residency set of their
  * own; ds4_gpu_weight_residency replaces that set, n == 0 releases it. */
 ds4_gpu_tensor *ds4_gpu_tensor_alloc_weights(uint64_t bytes);
-/* Takes ownership of an entire retired, anonymous page range. */
-ds4_gpu_tensor *ds4_gpu_tensor_take_weights(void *pages, uint64_t bytes);
 /* Model views and weights built at load skip hazard tracking (call before the model is mapped). */
 void ds4_gpu_set_model_untracked_default(int on);
+int ds4_gpu_set_trellis(bool enabled);
 int ds4_gpu_weight_residency(ds4_gpu_tensor *const *tensors, uint32_t n);
-void ds4_gpu_weight_update(ds4_gpu_tensor *const *tensors, uint32_t n, bool add);
 #endif
 
 ds4_gpu_tensor *ds4_gpu_tensor_alloc(uint64_t bytes);
@@ -94,20 +92,6 @@ int ds4_gpu_moe_handoff_pack_tensor(
         const ds4_gpu_tensor *weights,
         uint32_t              n_embd,
         uint32_t              n_expert);
-/* Each slot starts cap rows after its predecessor. Only its live
- * prefix is read, including when the source view begins mid-plane. */
-static inline bool ds4_slot_pack_fits(const ds4_gpu_tensor *out,const ds4_gpu_tensor *src,
-                                       uint32_t rows,uint32_t width,uint32_t slots,uint32_t cap) {
-    if (!src || !out || !rows || rows>cap || !width || !slots) return false;
-    const uint64_t row=(uint64_t)width*sizeof(float);
-    return ds4_gpu_tensor_bytes(src)/row >= (uint64_t)(slots-1)*cap+rows &&
-           ds4_gpu_tensor_bytes(out)/row >= (uint64_t)slots*rows;
-}
-
-#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
-int ds4_gpu_indexer_top2_value_tensor(ds4_gpu_tensor *selected,ds4_gpu_tensor *values,
-        const ds4_gpu_tensor *scores,uint32_t n_comp,uint32_t n_tokens,uint32_t index_offset);
-#endif
 int ds4_gpu_pack_slot_rows_f32_tensor(
         ds4_gpu_tensor       *out,
         const ds4_gpu_tensor *slots,
@@ -122,7 +106,6 @@ int ds4_gpu_flush_commands(void);
 int ds4_gpu_commands_active(void);
 #include "ds4_deepseek41_gpu.h"
 #ifdef __APPLE__
-int ds4_gpu_on_submit(int (*ready)(void));
 int ds4_gpu_parallel_ffn_finish(void);
 void ds4_gpu_parallel_ffn_abort(void);
 int ds4_gpu_parallel_ffn_start(
@@ -242,9 +225,7 @@ void ds4_gpu_kv_norm_task_end_concurrent(void);
 #endif
 int ds4_gpu_signal_selected_readback_ready(uint64_t *event_value);
 int ds4_gpu_commit_and_wait_selected_readback(uint64_t event_value, const char *label);
-#ifndef __APPLE__
 int ds4_gpu_wait_selected_readback_ready(uint64_t event_value, const char *label);
-#endif
 #ifdef DS4_ROCM_BUILD
 int ds4_gpu_tensor_read_after_selected_event(const ds4_gpu_tensor *tensor,
                                              uint64_t offset,
@@ -254,8 +235,6 @@ int ds4_gpu_tensor_read_after_selected_event(const ds4_gpu_tensor *tensor,
                                              const char *label);
 #endif
 int ds4_gpu_end_commands(void);
-int ds4_gpu_tensor_copy_compute(ds4_gpu_tensor *dst, uint64_t dst_offset, const ds4_gpu_tensor *src, uint64_t src_offset, uint64_t bytes);   /* llms 12-09 HY4_COPY_COMPUTE */
-int ds4_gpu_hy4_row_argmax_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *logits, uint32_t rows, uint32_t V);   /* llms 12-10 HY4_GPU_ARGMAX */
 int ds4_gpu_synchronize(void);
 
 int ds4_gpu_set_model_map(const void *model_map, uint64_t model_size);
@@ -387,6 +366,7 @@ enum {
     DS4_GPU_TEST_MXFP4_MAP_SCATTER = 1u << 2,
     DS4_GPU_TEST_MXFP4_DOWN_TAIL_CULL = 1u << 3,
     DS4_GPU_TEST_MXFP4_DOWN_HALF_LUT = 1u << 4,
+    DS4_GPU_TEST_OUTPUT_HC_WEIGHTS4 = 1u << 5,
     DS4_GPU_TEST_HC_RMS_SCALE_PROJ = 1u << 6,
     DS4_GPU_TEST_INDEX_SCORE_DIRECT = 1u << 7,
     DS4_GPU_TEST_INDEX_SCORE_WIDE = 1u << 8,
@@ -495,6 +475,27 @@ typedef struct ds4_gpu_stream_expert_table {
     uint64_t    gate_expert_bytes;
     uint64_t    down_expert_bytes;
 } ds4_gpu_stream_expert_table;
+#ifdef __APPLE__
+/* Scalar V4.1 decode may borrow the idle prefill reserve. Return it with
+ * zero bytes before any full layer is mapped or staged. */
+int ds4_gpu_stream_expert_cache_decode_reserve(uint64_t bytes);
+/* Halve route counts after this many decode tokens. Zero restores the default. */
+void ds4_gpu_set_streaming_expert_cache_decay(uint32_t tokens);
+/* Two layers of routed weights share the existing prefill reserve. Open
+ * after mapping the static tensors. Advance only after the previous layer
+ * has drained, and close even on cancellation or a failed read. */
+typedef struct ds4_gpu_stream_layers ds4_gpu_stream_layers;
+ds4_gpu_stream_layers *ds4_gpu_stream_layers_open(
+        const ds4_gpu_stream_expert_table *first,
+        int fd, uint64_t reserve, uint32_t readers, uint32_t lookahead);
+int ds4_gpu_stream_layers_advance(ds4_gpu_stream_layers *layers,
+                                  uint32_t layer, const ds4_gpu_stream_expert_table *next);
+/* With nonzero lookahead, supply the real route for the whole layer before
+ * the first expert kernel. Predictions are optional and only schedule I/O. */
+int ds4_gpu_stream_layers_select(ds4_gpu_stream_layers *layers, uint32_t layer,
+        const int32_t *selected, const int32_t *forecast, uint32_t rows, uint32_t active);
+void ds4_gpu_stream_layers_close(ds4_gpu_stream_layers *layers);
+#endif
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
 /* Optional CUDA look-ahead between completed layers, inside the existing
  * expert cache. The foreground owns slots; the reader cannot publish them
@@ -523,6 +524,12 @@ int ds4_gpu_glm_stream_expert_cache_begin_selected_load_tensor(
         const ds4_gpu_stream_expert_table *table,
         const ds4_gpu_tensor              *selected,
         uint32_t                           n_selected);
+#ifdef __APPLE__
+/* The async selected-load worker registers itself so Metal cache paths never
+ * wait on command buffers from that thread (they fail the load instead and
+ * the caller retries synchronously). */
+void ds4_gpu_stream_expert_cache_note_service_thread(void);
+#endif
 #if defined(DS4_ROCM_BUILD) || (!defined(DS4_NO_GPU) && !defined(__APPLE__))
 int ds4_gpu_stream_expert_cache_prepare_selected_batch(
         const ds4_gpu_stream_expert_table *table,
@@ -533,6 +540,11 @@ int ds4_gpu_stream_expert_cache_prepare_selected_batch(
 #ifdef DS4_ROCM_BUILD
 int ds4_gpu_stream_expert_cache_load_layer(
         const ds4_gpu_stream_expert_table *table);
+/* Wait for this layer and submit the next one to the existing disk workers.
+ * Pass NULL for the last layer. Release also drains an interrupted sweep. */
+int ds4_gpu_stream_expert_cache_advance_layer(
+        const ds4_gpu_stream_expert_table *current,
+        const ds4_gpu_stream_expert_table *next);
 int ds4_gpu_stream_expert_cache_seed_from_layer_selected(
         const ds4_gpu_stream_expert_table *table,
         const ds4_gpu_tensor             *selected,
@@ -950,6 +962,16 @@ int ds4_gpu_matmul_q8_0_pair_decode_rows_exact_tensor(
         const ds4_gpu_tensor *x,
         uint32_t              n_rows);
 
+int ds4_gpu_matmul_q8_0_f16_out_tensor(
+        ds4_gpu_tensor       *out_h,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                weight_offset,
+        uint64_t                in_dim,
+        uint64_t                out_dim,
+        const ds4_gpu_tensor *x,
+        uint64_t                n_tok);
+
 int ds4_gpu_shared_gate_up_swiglu_q8_0_tensor(
         ds4_gpu_tensor       *gate,
         ds4_gpu_tensor       *up,
@@ -979,6 +1001,19 @@ int ds4_gpu_router_shared_gate_up_q8_0_tensor(
         const ds4_gpu_tensor *x,
         float                 clamp,
         bool                  router_only);
+#ifdef __APPLE__
+int ds4_gpu_router_project_select_fused_tensor(
+        ds4_gpu_tensor       *router_logits,
+        ds4_gpu_tensor       *probs,
+        ds4_gpu_tensor       *selected,
+        ds4_gpu_tensor       *weights,
+        const void           *model_map,
+        uint64_t              model_size,
+        uint64_t              router_weight_offset,
+        uint64_t              bias_offset,
+        bool                  has_bias,
+        const ds4_gpu_tensor *x);
+#endif
 int ds4_gpu_shared_mid_swiglu_q8_0_decode_exact_tensor(
         ds4_gpu_tensor       *mid,
         const void             *model_map,
@@ -1390,6 +1425,30 @@ int ds4_gpu_head_rms_norm_rope_tail_tensor(
         float             beta_slow,
         float             eps);
 
+int ds4_gpu_attn_q_b_f16_head_rms_rope_tail_tensor(
+        ds4_gpu_tensor       *out,
+        ds4_gpu_tensor       *q_half,
+        const void           *model_map,
+        uint64_t              model_size,
+        uint64_t              weight_offset,
+        uint64_t              in_dim,
+        uint64_t              out_dim,
+        const ds4_gpu_tensor *x,
+        uint32_t              n_tok,
+        uint32_t              n_head,
+        uint32_t              head_dim,
+        uint32_t              n_rot,
+        uint32_t              pos0,
+        uint32_t              n_ctx_orig,
+        bool                  inverse,
+        float                 freq_base,
+        float                 freq_scale,
+        float                 ext_factor,
+        float                 attn_factor,
+        float                 beta_fast,
+        float                 beta_slow,
+        float                 eps);
+
 int ds4_gpu_dsv4_fp8_kv_quantize_tensor(
         ds4_gpu_tensor *x,
         uint32_t          n_tok,
@@ -1400,6 +1459,8 @@ int ds4_gpu_dsv4_indexer_qat_tensor(
         ds4_gpu_tensor *x,
         uint32_t          n_rows,
         uint32_t          head_dim);
+
+
 
 int ds4_gpu_rope_tail_tensor(
         ds4_gpu_tensor *x,
@@ -2565,6 +2626,20 @@ int ds4_gpu_attention_output_q4_K_batch_tensor(
         const ds4_gpu_tensor *heads,
         uint32_t                n_tokens);
 
+int ds4_gpu_attention_output_q8_batch_f16_tensor(
+        ds4_gpu_tensor       *out_h,
+        ds4_gpu_tensor       *low,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                out_a_offset,
+        uint64_t                out_b_offset,
+        uint64_t                group_dim,
+        uint64_t                rank,
+        uint32_t                n_groups,
+        uint64_t                out_dim,
+        const ds4_gpu_tensor *heads,
+        uint32_t                n_tokens);
+
 int ds4_gpu_attention_output_low_q8_tensor(
         ds4_gpu_tensor       *low,
         const void             *model_map,
@@ -2597,6 +2672,21 @@ int ds4_gpu_attention_output_low_q8_rows_exact_tensor(
         uint32_t                group_cnt,
         const ds4_gpu_tensor *heads,
         uint32_t                n_rows);
+
+int ds4_gpu_attention_output_q8_tp_tensor(
+        ds4_gpu_tensor       *out,
+        ds4_gpu_tensor       *low,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                out_a_offset,
+        uint64_t                out_b_offset,
+        uint64_t                group_dim,
+        uint64_t                rank,
+        uint32_t                n_groups_total,
+        uint32_t                group0,
+        uint32_t                group_cnt,
+        uint64_t                out_dim,
+        const ds4_gpu_tensor *heads);
 
 /* =========================================================================
  * Router, Shared Expert, and Routed MoE.
@@ -3174,6 +3264,31 @@ int ds4_gpu_hc_rms_norm_mix_split_norm_f16_tensor(
         float                 eps,
         float                 hc_eps,
         float                 norm_eps);
+int ds4_gpu_hc_expand_add_rms_norm_mix_split_norm_f16_tensor(
+        ds4_gpu_tensor       *mix,
+        ds4_gpu_tensor       *out,
+        ds4_gpu_tensor       *norm_out,
+        ds4_gpu_tensor       *split,
+        const ds4_gpu_tensor *residual_hc,
+        const ds4_gpu_tensor *block_out,
+        const ds4_gpu_tensor *block_add,
+        const ds4_gpu_tensor *residual_prev,
+        const ds4_gpu_tensor *post,
+        const ds4_gpu_tensor *comb,
+        const void           *model_map,
+        uint64_t              model_size,
+        uint64_t              mix_weight_offset,
+        uint64_t              scale_offset,
+        uint64_t              base_offset,
+        uint64_t              norm_weight_offset,
+        uint32_t              n,
+        uint32_t              mix_dim,
+        uint32_t              n_embd,
+        uint32_t              n_hc,
+        uint32_t              sinkhorn_iters,
+        float                 eps,
+        float                 hc_eps,
+        float                 norm_eps);
 
 #endif
 int ds4_gpu_output_hc_weights_tensor(
@@ -3194,6 +3309,17 @@ int ds4_gpu_hc_expand_tensor(
         const ds4_gpu_tensor *comb,
         uint32_t                n_embd,
         uint32_t                n_hc);
+int ds4_gpu_hc_expand_add_tensor(
+        ds4_gpu_tensor       *out_hc,
+        const ds4_gpu_tensor *block_out,
+        const ds4_gpu_tensor *block_add,
+        const ds4_gpu_tensor *residual_hc,
+        const ds4_gpu_tensor *post,
+        const ds4_gpu_tensor *comb,
+        uint32_t                n_embd,
+        uint32_t                n_hc);
+
+
 int ds4_gpu_hc_expand_add_tensor(
         ds4_gpu_tensor       *out_hc,
         const ds4_gpu_tensor *block_out,
@@ -3300,150 +3426,6 @@ int ds4_gpu_matmul_q8_0_hc_expand_tensor(
         const ds4_gpu_tensor *split,
         uint32_t                n_embd,
         uint32_t                n_hc);
-
-/* Hy4-flash (branch hy4; metal/hy4.metal, ds4_metal_hy4.inc) */
-/* llms 12-08 apply_draftpipe.py: HY4_DRAFT_PIPE */
-void *ds4_gpu_hy4_commit_async(void);
-int ds4_gpu_hy4_wait_async(void *h);
-int ds4_gpu_hy4_argmax_map_tensor(ds4_gpu_tensor *ids, const ds4_gpu_tensor *v, uint32_t n, const ds4_gpu_tensor *map, ds4_gpu_tensor *pick, uint32_t slot);
-/* llms 12-08 apply_q6u6.py: HY4_Q6U6_FILES */
-int ds4_gpu_hy4_q6_attach(const void *map, uint64_t size);
-int ds4_gpu_hy4_q6u6_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, int fb, uint64_t off, uint32_t K, uint32_t M, uint32_t n);
-int ds4_gpu_hy4_q6u6_model_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const void *model_map, uint64_t model_size, uint64_t woff,
-                                  uint32_t K, uint32_t M, uint32_t n);
-/* llms 12-08 apply_ngrows.py: HY4_NGRAM_ROWS / HY4_KPOOL_ROWS */
-int ds4_gpu_hy4_add_bcast_rows_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *a, const ds4_gpu_tensor *b, uint32_t width, uint32_t rows);
-int ds4_gpu_hy4_mul_bcast_rows_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *a, const ds4_gpu_tensor *b, uint32_t width, uint32_t rows);
-int ds4_gpu_hy4_mtp_norm_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
-        const ds4_gpu_tensor *state, const void *model_map, uint64_t model_size,
-        uint64_t x_weight, uint64_t state_weight, uint32_t n, uint32_t rows, float eps);
-int ds4_gpu_hy4_rms_norm_weight_strided_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const void *model_map, uint64_t model_size,
-                                               uint64_t weight_offset, uint32_t n, uint32_t rows, uint32_t x_stride,
-                                               uint32_t y_stride, uint32_t y_col, float eps);
-int ds4_gpu_hy4_engram_mix_rows_tensor(ds4_gpu_tensor *x, const ds4_gpu_tensor *kv, const ds4_gpu_tensor *vn, const void *model_map, uint64_t model_size,
-                                       uint64_t gate_offset, uint64_t hc_scale_offset, uint32_t n_hc, uint32_t n_embd, uint32_t rows, float eps);
-int ds4_gpu_hy4_kpool_rows_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *vals, const ds4_gpu_tensor *gates, const void *model_map, uint64_t model_size,
-                                  uint64_t ape_offset, uint64_t norm_offset, uint32_t in_dim, uint32_t kp, uint32_t row0, uint32_t n_groups, float eps);
-int ds4_gpu_hy4_rope_tail_step_tensor(ds4_gpu_tensor *x, uint32_t n_tok, uint32_t n_head, uint32_t head_dim, uint32_t n_rot, uint32_t pos0,
-                                      uint32_t pos_step, uint32_t n_ctx_orig, bool inverse, float freq_base, float freq_scale, float ext_factor,
-                                      float attn_factor, float beta_fast, float beta_slow);
-int ds4_gpu_hy4_sigmoid_mul_tensor(ds4_gpu_tensor *a, const ds4_gpu_tensor *g, uint32_t n);
-int ds4_gpu_hy4_hc_split_rows_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *mix, const void *model_map, uint64_t model_size,
-                                     uint64_t scale_offset, uint64_t base_offset, uint32_t n_hc, float eps, float magnitude, uint32_t has_post,
-                                     uint32_t mix_stride, uint32_t rows);
-int ds4_gpu_hy4_hc_wsum_rows_tensor(ds4_gpu_tensor *cur, const ds4_gpu_tensor *x, const ds4_gpu_tensor *split, uint32_t n_embd, uint32_t n_hc, uint32_t rows);
-int ds4_gpu_hy4_hc_expand_rows_tensor(ds4_gpu_tensor *xo, const ds4_gpu_tensor *blk, const ds4_gpu_tensor *x, const ds4_gpu_tensor *split,
-                                      uint32_t n_embd, uint32_t n_hc, uint32_t rows);
-int ds4_gpu_hy4_heads_mv_rows_tensor(ds4_gpu_tensor *out, uint32_t out_stride, uint32_t out_row_stride, const ds4_gpu_tensor *x, uint32_t x_stride, uint32_t x_row_stride,
-                                     const void *model_map, uint64_t model_size, uint64_t w_offset, uint32_t w_type,
-                                     uint32_t rows, uint32_t cols, uint32_t heads, uint32_t n);
-int ds4_gpu_hy4_qrot_rows_tensor(ds4_gpu_tensor *qabs, const ds4_gpu_tensor *qh, uint32_t heads, uint32_t src_stride, uint32_t src_off,
-                                 uint32_t dst_stride, uint32_t dst_off, uint32_t n_rot, uint32_t pos0, float base,
-                                 uint32_t src_row_stride, uint32_t dst_row_stride, uint32_t n);
-int ds4_gpu_hy4_f32_rows_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const void *model_map, uint64_t model_size,
-                                uint64_t w_offset, uint32_t in_dim, uint32_t out_dim, uint32_t n);
-int ds4_gpu_hy4_q8_rows_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const void *model_map, uint64_t model_size,
-                               uint64_t w_offset, uint32_t in_dim, uint32_t out_dim, uint32_t n);
-int ds4_gpu_hy4_mm_full_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const void *model_map, uint64_t model_size,
-                               uint64_t w_offset, uint32_t in_dim, uint32_t out_dim, uint32_t n, int is_q8);
-int ds4_gpu_hy4_fd_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *q, const ds4_gpu_tensor *kcache, const void *model_map, uint64_t model_size,
-                          uint64_t sinks_offset, uint32_t n_head, uint32_t kd, uint32_t vd, uint32_t pos0, uint32_t window, float scale,
-                          const ds4_gpu_tensor *rows, const ds4_gpu_tensor *rows_n, uint32_t rows_n_fixed, uint32_t rows_stride,
-                          uint32_t q_row_stride, uint32_t out_row_stride, uint32_t n, uint32_t max_rows);
-int ds4_gpu_hy4_pack_rows(ds4_gpu_tensor *ids, uint32_t n, uint32_t k, const uint8_t *hit);
-int ds4_gpu_hy4_hit_ids(ds4_gpu_tensor *out, const ds4_gpu_tensor *ids, const uint16_t *slot, unsigned count);
-int ds4_gpu_hy4_lt12_moe_rows_tensor(ds4_gpu_tensor *acc, const ds4_gpu_tensor *staged, const uint16_t *address, unsigned phase, const ds4_gpu_tensor *x, ds4_gpu_tensor *ids, const ds4_gpu_tensor *w,
-                                     ds4_gpu_tensor *xe, ds4_gpu_tensor *xo, ds4_gpu_tensor *mid, ds4_gpu_tensor *outs,
-                                     const void *model_map, uint64_t model_size, uint64_t gate_offset, uint64_t up_offset, uint64_t down_offset,
-                                     uint32_t n_expert, uint32_t n_used, uint32_t n, uint32_t k, uint32_t rows, float lim);
-int ds4_gpu_hy4_q8_mv_tensor(ds4_gpu_tensor *out, const void *model_map, uint64_t model_size, uint64_t w_offset,
-                             uint32_t in_dim, uint32_t out_dim, const ds4_gpu_tensor *x);
-
-const unsigned char *ds4_gpu_source_id(void);
-void ds4_gpu_hy4_set_rows_exact(bool on);
-ds4_gpu_tensor *ds4_gpu_hy4_view_acquire(const ds4_gpu_tensor *base, uint64_t offset, uint64_t bytes);
-void ds4_gpu_hy4_view_reset(void);
-void ds4_gpu_hy4_release_scratch(void);
-int ds4_gpu_hy4_hc_pre2_tensor(ds4_gpu_tensor *nrm, ds4_gpu_tensor *split, const ds4_gpu_tensor *x, const void *model_map, uint64_t model_size,
-                               uint64_t fn_off, uint64_t scale_off, uint64_t base_off, uint64_t gamma_off, uint32_t n_embd, uint32_t n_hc,
-                               uint32_t has_post, float eps_flat, float eps_hc, float magnitude, float eps_norm, uint32_t n);
-int ds4_gpu_hy4_hc_pre3_tensor(ds4_gpu_tensor *nrm, ds4_gpu_tensor *split, ds4_gpu_tensor *cur, const ds4_gpu_tensor *x, const void *model_map, uint64_t model_size,
-                               uint64_t fn_off, uint64_t scale_off, uint64_t base_off, uint64_t gamma_off, uint32_t n_embd, uint32_t n_hc,
-                               uint32_t has_post, float eps_flat, float eps_hc, float magnitude, float eps_norm, uint32_t n);
-int ds4_gpu_hy4_resident_router(ds4_gpu_tensor *ids, ds4_gpu_tensor *w, const ds4_gpu_tensor *logits,
-                                const void *map, uint64_t size, uint64_t off, float scale, float thr,
-                                uint32_t k, uint32_t n, const uint16_t *slot, uint32_t flags,
-                                ds4_gpu_tensor *trail, uint32_t layer);
-int ds4_gpu_hy4_router_select_cut_tensor(ds4_gpu_tensor *selk, ds4_gpu_tensor *wk,
-        const void *model_map, uint64_t model_size, uint64_t bias_offset, const ds4_gpu_tensor *logits,
-        float expert_weight_scale, uint32_t k, uint32_t norm, float thr, uint32_t n_tokens);
-int ds4_gpu_hy4_hc_pre4_tensor(ds4_gpu_tensor *nrm, ds4_gpu_tensor *split, const ds4_gpu_tensor *x, const void *model_map, uint64_t model_size,
-                               uint64_t fn_off, uint64_t scale_off, uint64_t base_off, uint64_t gamma_off, uint32_t n_embd, uint32_t n_hc,
-                               uint32_t has_post, float eps_flat, float eps_hc, float magnitude, float eps_norm, uint32_t n);
-int ds4_gpu_hy4_norm_expand_rows_tensor(ds4_gpu_tensor *xn, const ds4_gpu_tensor *a, const ds4_gpu_tensor *b, const ds4_gpu_tensor *xo, const ds4_gpu_tensor *split,
-                                        const void *model_map, uint64_t model_size, uint64_t gamma_off, uint32_t n_embd, uint32_t n_hc, float eps, uint32_t n);
-int ds4_gpu_hy4_add_rms_norm_weight_rows_tensor(ds4_gpu_tensor *norm_out, ds4_gpu_tensor *sum_out, const ds4_gpu_tensor *a, const ds4_gpu_tensor *b,
-                                                const void *model_map, uint64_t model_size, uint64_t weight_offset, uint32_t n, uint32_t rows, float eps);
-int ds4_gpu_hy4_key(ds4_gpu_tensor *full, ds4_gpu_tensor *small, uint32_t slot,
-                    const ds4_gpu_tensor *raw, const void *map, uint64_t size, uint64_t weight,
-                    uint32_t n, uint32_t pos, float base, float eps,
-                    const ds4_gpu_tensor *q, ds4_gpu_tensor *dst, uint32_t heads, uint32_t pitch);
-int ds4_gpu_hy4_krow_rows_tensor(ds4_gpu_tensor *krow, const ds4_gpu_tensor *kvn, const ds4_gpu_tensor *kvc, uint32_t kvl, uint32_t kd, uint32_t n);
-int ds4_gpu_hy4_q8_buf_rows_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const ds4_gpu_tensor *w, uint32_t in_dim, uint32_t out_dim, uint32_t n);
-int ds4_gpu_hy4_q8_mma_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const void *model_map, uint64_t model_size,
-                              uint64_t w_offset, uint32_t in_dim, uint32_t out_dim, uint32_t n);
-int ds4_gpu_hy4_f32_splitk_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const void *model_map, uint64_t model_size,
-                                  uint64_t w_offset, uint32_t in_dim, uint32_t out_dim, uint32_t n);
-int ds4_gpu_hy4_f32_splitk_buf_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const ds4_gpu_tensor *w, uint32_t in_dim, uint32_t out_dim, uint32_t n);
-int ds4_gpu_hy4_indexer_scores_rows_tensor(ds4_gpu_tensor *scores, const ds4_gpu_tensor *q, const ds4_gpu_tensor *weights, const ds4_gpu_tensor *index_comp,
-                                           uint32_t n_comp, uint32_t n_head, uint32_t head_dim, uint32_t n, float scale, uint32_t first, uint32_t pool);
-int ds4_gpu_hy4_index_rows(ds4_gpu_tensor *out, const ds4_gpu_tensor *scores,
-        uint32_t cols, uint32_t n, uint32_t first, uint32_t pool, uint32_t span);
-int ds4_gpu_hy4_sphr_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *q, const ds4_gpu_tensor *kc, const void *model_map, uint64_t model_size,
-                            uint64_t sinks_offset, uint32_t n_head, const ds4_gpu_tensor *rows, const ds4_gpu_tensor *rows_n, uint32_t rows_stride,
-                            uint32_t q_row_stride, uint32_t out_row_stride, float scale, uint32_t n, uint32_t n_cells);
-/* llms 12-08 HY4_KV16 (apply_kv16.py): the same call with the layer's F16 key rows (kc16: kc's row index; NULL = convert kc as before), and the F16 rows writer */
-int ds4_gpu_hy4_fa_prefill16(const ds4_gpu_tensor *kc16, ds4_gpu_tensor *out, const ds4_gpu_tensor *q, const ds4_gpu_tensor *kc, const void *model_map, uint64_t model_size,
-                             uint64_t sinks_offset, uint32_t n_head, uint32_t kd, uint32_t vd, uint32_t pos0, uint32_t window, float scale,
-                             const ds4_gpu_tensor *rows, const ds4_gpu_tensor *rows_n, uint32_t rows_stride, uint32_t q_row_stride,
-                             uint32_t out_row_stride, uint32_t n);
-int ds4_gpu_hy4_f16_rows_tensor(ds4_gpu_tensor *dst16, uint64_t dst_off_bytes, const ds4_gpu_tensor *src, uint64_t src_off_bytes, uint64_t n_elems);
-/* llms 12-08 HY4_FA2P (apply_fa2p.py): the indexed layers' verify attention on the two-pass heads-as-rows kernels (F16 key rows kc16) */
-int ds4_gpu_hy4_fa2p_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *q, const ds4_gpu_tensor *kc16, const void *model_map, uint64_t model_size,
-                            uint64_t sinks_offset, uint32_t n_head, const ds4_gpu_tensor *rows, const ds4_gpu_tensor *rows_n, uint32_t rows_stride,
-                            uint32_t q_row_stride, uint32_t out_row_stride, float scale, uint32_t max_cells, uint32_t n);
-int ds4_gpu_hy4_fa2pg_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *q, const ds4_gpu_tensor *kc, const void *model_map, uint64_t model_size, uint64_t sinks_offset, uint32_t n_head, const ds4_gpu_tensor *rows, const ds4_gpu_tensor *rows_n, uint32_t rows_stride, uint32_t q_row_stride, uint32_t out_row_stride, float scale, uint32_t max_cells, uint32_t n);
-int ds4_gpu_hy4_recur_entry(ds4_gpu_tensor *state, const ds4_gpu_tensor *anchor,
-        const ds4_gpu_tensor *weights, ds4_gpu_tensor *pair, ds4_gpu_tensor *scale,
-        ds4_gpu_tensor *mid, uint32_t n, uint32_t erase);
-int ds4_gpu_hy4_recur_mix(ds4_gpu_tensor *out,const ds4_gpu_tensor *base,
-        const ds4_gpu_tensor *loop,const ds4_gpu_tensor *once,uint32_t n,float weight);
-int ds4_gpu_hy4_response_gate(ds4_gpu_tensor *scores, const ds4_gpu_tensor *input, const ds4_gpu_tensor *edges,
-                              const ds4_gpu_tensor *route, uint32_t rows, uint32_t width);
-int ds4_gpu_hy4_window_kv_tensor(ds4_gpu_tensor *kh, ds4_gpu_tensor *vh, const ds4_gpu_tensor *cache,
-                                 const void *map, uint64_t size, uint64_t kw, uint64_t vw,
-                                 uint32_t n, uint32_t padded, uint32_t heads);
-int ds4_gpu_hy4_mm_f16w_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, uint32_t x_row, const ds4_gpu_tensor *w, uint32_t in_dim, uint32_t out_dim, uint32_t n);
-int ds4_gpu_hy4_kv_decomp_tensor(ds4_gpu_tensor *kh, ds4_gpu_tensor *vh, const ds4_gpu_tensor *kn, const ds4_gpu_tensor *vf, const ds4_gpu_tensor *kc,
-                                 uint32_t n_keys, uint32_t n_keys_pad, uint32_t n_head, uint32_t nope, uint32_t hk, uint32_t hv, uint32_t kd, uint32_t kvl);
-int ds4_gpu_hy4_fa_mha_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *q, const ds4_gpu_tensor *kh, const ds4_gpu_tensor *vh, const void *model_map, uint64_t model_size,
-                              uint64_t sinks_offset, uint32_t n_head, uint32_t hd, uint32_t pos0, uint32_t k0, uint32_t n_keys, uint32_t window, float scale, uint32_t n);
-int ds4_gpu_hy4_gather_q4(ds4_gpu_tensor *out, const ds4_gpu_tensor *ids, const void *map, uint64_t size,
-                            uint64_t offset, uint32_t K, uint32_t V, uint32_t first, uint32_t rows);
-int ds4_gpu_hy4_q4_group(const void *map, uint64_t bytes, const ds4_gpu_tensor *x,
-                         uint32_t n, uint32_t k, const uint32_t cols[3], const uint64_t offsets[3],
-                         ds4_gpu_tensor *const outputs[3]);
-int ds4_gpu_hy4_q4u4_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const void *model_map, uint64_t model_size,
-                            uint64_t w_offset, uint32_t in_dim, uint32_t out_dim, uint32_t n, unsigned flags, uint32_t draft_rows,
-                            const ds4_gpu_tensor *gathered);
-int ds4_gpu_hy4_q8u8_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const void *model_map, uint64_t model_size,
-                            uint64_t w_offset, uint32_t in_dim, uint32_t out_dim, uint32_t n);
-int ds4_gpu_hy4_q8u8_heads_tensor(ds4_gpu_tensor *out, uint32_t out_head, uint32_t out_row, const ds4_gpu_tensor *x, uint32_t x_head, uint32_t x_row,
-                                  const void *model_map, uint64_t model_size, uint64_t w_offset, uint32_t M, uint32_t K, uint32_t heads, uint32_t n);
-int ds4_gpu_hy4_deck_tensor(ds4_gpu_tensor *ids, ds4_gpu_tensor *w, const uint16_t *slot, uint32_t k, uint32_t n, int scale);
-int ds4_gpu_hy4_router_trunc_tensor(ds4_gpu_tensor *selk, ds4_gpu_tensor *wk, const ds4_gpu_tensor *sel16, const ds4_gpu_tensor *w16,
-                                    uint32_t n_used, uint32_t k, float thr, uint32_t n);
-int ds4_gpu_hy4_lora_up_tensor(ds4_gpu_tensor *y, const ds4_gpu_tensor *t, const ds4_gpu_tensor *b, uint32_t r, uint32_t m, uint32_t n, float scale);
 
 int ds4_gpu_glm53_embedding_bf16(
         ds4_gpu_tensor       *out,
@@ -3671,12 +3653,12 @@ void ds4_gpu_decode_graphs_invalidate(void);
  * holds per-chunk partial inject dots (consumers apply 2*sigmoid(sum/hc)); the
  * low-rank projection is a plain GEMV of xn and gate_mix applies silu(lo/hc). */
 #define DS4_QWEN4_HC_CHUNKS 8
+/* CPU-compatible argmax: lowest index wins ties; scores <= -1e30 and
+ * NaNs cannot replace initial index zero. Scratch needs ceil(V/4096)*8 bytes. */
 /* Single-token Q8_0 matvec whose weight rows live in a GPU tensor (the
  * gathered MTP draft head); same kernel and geometry as the model-range path. */
 int ds4_gpu_qwen4_matmul_q8_0_weights_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *w,
                                              uint32_t in_dim, uint32_t out_dim, const ds4_gpu_tensor *x);
-/* CPU-compatible argmax: lowest index wins ties; scores <= -1e30 and
- * NaNs cannot replace initial index zero. Scratch needs ceil(V/4096)*8 bytes. */
 int ds4_gpu_qwen4_argmax_tensor(ds4_gpu_tensor *out_idx, ds4_gpu_tensor *scratch,
                                const ds4_gpu_tensor *logits, uint32_t n_vocab);
 /* M3 Ultra decode defaults; DS4_QWEN4_DECODE_FUSIONS=0 restores old paths. */
@@ -3718,9 +3700,9 @@ int ds4_gpu_qwen4_gdn_prep_tensor(
         ds4_gpu_tensor *qkv, ds4_gpu_tensor *a, ds4_gpu_tensor *b,
         const void *model_map, uint64_t model_size, uint64_t ssm_a_offset, uint64_t dt_bias_offset,
         uint32_t n_tokens, uint32_t n_k_head, uint32_t n_v_head, uint32_t head_dim);
-void ds4_gpu_qwen4_set_verify_rows_exact(bool on);
 /* snap_state/snap2_state (optional) receive the state right after tokens
  * snap_tok/snap2_tok; two points serve the 3-row MTP verifier */
+void ds4_gpu_qwen4_set_verify_rows_exact(bool on);
 int ds4_gpu_qwen4_gdn_scan_tensor(
         ds4_gpu_tensor *out, ds4_gpu_tensor *state, const ds4_gpu_tensor *qkv,
         const ds4_gpu_tensor *a, const ds4_gpu_tensor *b,
@@ -3839,15 +3821,15 @@ int ds4_gpu_qwen4_moe_down_grouped_tensor(
         const void *model_map, uint64_t model_size, uint64_t down_offset,
         uint32_t weight_type, uint32_t n_total_expert, uint32_t n_tokens, uint32_t n_slots,
         uint32_t ff_dim, uint32_t out_dim);
+/* shared_gate NULL: no shared expert; shared NULL: the shared output is part
+ * slot n_slots, otherwise `shared` [T][dim] holds it.  part_stride = slots per
+ * token in part. */
 int ds4_gpu_qwen4_moe_down_reduce_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *mid, const ds4_gpu_tensor *selected,
         const ds4_gpu_tensor *weights, const ds4_gpu_tensor *shared_gate, ds4_gpu_tensor *R,
         const ds4_gpu_tensor *inj, const void *model_map, uint64_t model_size, uint64_t down_offset,
         uint32_t weight_type, uint32_t n_total_expert, uint32_t n_slots, uint32_t ff_dim, uint32_t out_dim,
         uint64_t shared_down_offset, uint32_t shared_type, uint32_t n_hc);
-/* shared_gate NULL: no shared expert; shared NULL: the shared output is part
- * slot n_slots, otherwise `shared` [T][dim] holds it.  part_stride = slots per
- * token in part. */
 int ds4_gpu_qwen4_moe_reduce_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *part, const ds4_gpu_tensor *weights,
         const ds4_gpu_tensor *shared_gate, const ds4_gpu_tensor *shared, ds4_gpu_tensor *R, const ds4_gpu_tensor *inj,
@@ -3922,6 +3904,145 @@ int ds4_gpu_qwen4_mtp_project_tensor(
         uint32_t n_embd, uint32_t n_hc, uint32_t n_tokens);
 int ds4_gpu_qwen4_mtp_combine_tensor(
         ds4_gpu_tensor *R_out, const ds4_gpu_tensor *proj, uint32_t n_embd, uint32_t n_hc);
+
+/* Mistral 5. The Pixtral encoder has 128-wide heads, interleaved 2D
+ * rotary pairs and unrestricted attention across all patches. */
+int ds4_gpu_m5_vision_attention_tensor(
+        ds4_gpu_tensor *out, ds4_gpu_tensor *q, ds4_gpu_tensor *k, const ds4_gpu_tensor *v,
+        const ds4_gpu_tensor *cosine, const ds4_gpu_tensor *sine,
+        uint32_t rows, uint32_t heads);
+int ds4_gpu_m5_embed_replicate_tensor(
+        ds4_gpu_tensor *R_out, const ds4_gpu_tensor *token_ids,
+        const void *model_map, uint64_t model_size, uint64_t embd_offset, uint32_t weight_type,
+        uint32_t n_tokens, uint32_t n_embd, uint32_t n_vocab, uint32_t n_wr);
+int ds4_gpu_m5_wr_read_rms_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *R,
+        const void *model_map, uint64_t model_size, uint64_t read_offset, uint64_t norm_offset,
+        uint32_t n_tokens, uint32_t n_embd, uint32_t n_wr, float eps);
+int ds4_gpu_m5_wr_write_tensor(
+        ds4_gpu_tensor *R, const ds4_gpu_tensor *u, const ds4_gpu_tensor *u_add,
+        const void *model_map, uint64_t model_size, uint64_t write_offset, uint64_t retain_offset,
+        uint32_t n_tokens, uint32_t n_embd, uint32_t n_wr, float max_forget);
+int ds4_gpu_m5_rmsnorm_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+        const void *model_map, uint64_t model_size, uint64_t norm_offset,
+        uint32_t n_tokens, uint32_t dim, uint32_t dst_row_offset, float eps);
+int ds4_gpu_m5_layernorm_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+        const void *model_map, uint64_t model_size, uint64_t g_offset, uint64_t b_offset,
+        uint32_t n_tokens, uint32_t dim, uint32_t dst_row_offset, float eps);
+int ds4_gpu_m5_sqrelu_tensor(ds4_gpu_tensor *x, uint32_t count, float clamp_scale);
+int ds4_gpu_m5_conv1d_silu_tensor(
+        ds4_gpu_tensor *out, ds4_gpu_tensor *hist, ds4_gpu_tensor *hist_snap_t0,
+        const ds4_gpu_tensor *x,
+        const void *model_map, uint64_t model_size, uint64_t cw_offset,
+        uint32_t n_tokens, uint32_t channels, uint32_t conv_k);
+int ds4_gpu_m5_gdp_scan_tensor(
+        ds4_gpu_tensor *o_out, ds4_gpu_tensor *S_buf, ds4_gpu_tensor *S_snap_t0,
+        const ds4_gpu_tensor *q, const ds4_gpu_tensor *k, const ds4_gpu_tensor *v,
+        const ds4_gpu_tensor *dec_raw, const ds4_gpu_tensor *beta_raw,
+        const void *model_map, uint64_t model_size, uint64_t a_log_offset, uint64_t dt_bias_offset,
+        uint32_t n_tokens, uint32_t qk_heads, uint32_t v_heads,
+        uint32_t qk_head_dim, uint32_t v_head_dim, uint32_t num_householder,
+        float decay_lower_bound);
+int ds4_gpu_m5_gdp_gated_rms_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *o, const ds4_gpu_tensor *gate,
+        const void *model_map, uint64_t model_size, uint64_t norm_offset,
+        uint32_t n_tokens, uint32_t n_groups, uint32_t group_size, float eps);
+int ds4_gpu_m5_kv_store_tensor(
+        ds4_gpu_tensor *kv_k, ds4_gpu_tensor *kv_v,
+        const ds4_gpu_tensor *k_in, const ds4_gpu_tensor *v_in,
+        uint32_t n_tokens, uint32_t kv_dim, uint32_t pos0);
+int ds4_gpu_m5_dsa_select_tensor(
+        ds4_gpu_tensor *sel, ds4_gpu_tensor *scores,
+        const ds4_gpu_tensor *qi, const ds4_gpu_tensor *wi, const ds4_gpu_tensor *idx_k,
+        uint32_t n_tokens, uint32_t pos0, uint32_t idx_heads, uint32_t idx_head_dim, uint32_t top_k);
+/* During decode the DSA scores are dead after top-k. Reuse that space
+ * for partial softmaxes when available. */
+int ds4_gpu_m5_attn_nope_mqa_tensor(
+        ds4_gpu_tensor *out, ds4_gpu_tensor *scratch, const ds4_gpu_tensor *q,
+        const ds4_gpu_tensor *kv_k, const ds4_gpu_tensor *kv_v, const ds4_gpu_tensor *sel,
+        uint32_t n_tokens, uint32_t pos0, uint32_t n_heads, uint32_t n_kv_heads,
+        uint32_t head_dim, uint32_t dsa_top_k);
+int ds4_gpu_m5_moe_router_tensor(
+        ds4_gpu_tensor *top_idx, ds4_gpu_tensor *top_w, const ds4_gpu_tensor *logits,
+        const void *model_map, uint64_t model_size, uint64_t bias_offset,
+        uint32_t n_tokens, uint32_t n_experts, uint32_t top_k,
+        bool bias_logit, float routed_scale);
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+/* Short Nano batches share the route pairs after the expert counts.
+ * The two projections must receive the same counts buffer, in order. */
+int ds4_gpu_m5_nano_tuning(void);
+/* Full Nano batch. Both projections share a private intermediate layout. */
+int ds4_gpu_m5_nano_pair_tensor(
+        ds4_gpu_tensor *out, ds4_gpu_tensor *mid, const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts, const ds4_gpu_tensor *ids,
+        const void *map, uint64_t size, uint64_t up_offset, uint64_t down_offset, float clamp);
+/* Full Flash MXFP4 or Q2_K batch. With SSD streaming, ids holds the physical
+ * slot for each route. Both pools share that mapping. */
+int ds4_gpu_m5_flash_tuning(void);
+int ds4_gpu_m5_flash_pair_tensor(
+        ds4_gpu_tensor *out, ds4_gpu_tensor *mid, const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts, const ds4_gpu_tensor *ids,
+        const ds4_gpu_tensor *up_pool, const ds4_gpu_tensor *down_pool, uint32_t n_weights,
+        uint32_t tokens, uint32_t type, const void *map, uint64_t size,
+        uint64_t up_offset, uint64_t down_offset, float clamp);
+#endif
+
+/* Indexed expert product with a [token, route] output. The up projection
+ * broadcasts one latent per token and applies squared ReLU. Each id
+ * indexes a weight in the model or a physical slot in the SSD pool. */
+int ds4_gpu_m5_expert_mm_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts,
+        const ds4_gpu_tensor *ids, const ds4_gpu_tensor *pool,
+        const void *map, uint64_t size, uint64_t offset, uint32_t type,
+        uint32_t n_weights, uint32_t ne, uint32_t tokens, uint32_t top_k,
+        uint32_t cols, uint32_t rows, bool up, float clamp);
+int ds4_gpu_m5_moe_experts_up_sqrelu_tensor(
+        ds4_gpu_tensor *h_out, const ds4_gpu_tensor *latent, const ds4_gpu_tensor *top_idx,
+        const void *model_map, uint64_t model_size, uint64_t w_up_offset, uint32_t weight_type,
+        uint32_t n_tokens, uint32_t n_experts, uint32_t top_k,
+        uint32_t latent_dim, uint32_t ff_exp, float clamp_scale);
+int ds4_gpu_m5_moe_experts_down_accum_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *h_in,
+        const ds4_gpu_tensor *top_idx, const ds4_gpu_tensor *top_w,
+        const void *model_map, uint64_t model_size, uint64_t w_dn_offset, uint32_t weight_type,
+        uint32_t n_tokens, uint32_t n_experts, uint32_t top_k,
+        uint32_t ff_exp, uint32_t latent_dim);
+int ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(
+        ds4_gpu_tensor *h_out, const ds4_gpu_tensor *latent, const ds4_gpu_tensor *slot_idx,
+        const ds4_gpu_tensor *w_up_pool, uint32_t weight_type,
+        uint32_t n_tokens, uint32_t n_slots, uint32_t top_k, uint32_t max_rows,
+        uint32_t latent_dim, uint32_t ff_exp, float clamp_scale);
+int ds4_gpu_m5_moe_experts_down_accum_buf_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *h_in,
+        const ds4_gpu_tensor *slot_idx, const ds4_gpu_tensor *top_w,
+        const ds4_gpu_tensor *w_dn_pool, uint32_t weight_type,
+        uint32_t n_tokens, uint32_t n_slots, uint32_t top_k, uint32_t max_rows,
+        uint32_t ff_exp, uint32_t latent_dim);
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
+/* 1 for success, 0 to use individual products, -1 for a launch or shape error. */
+int ds4_gpu_m5_project_q8_tensor(
+        ds4_gpu_tensor *const *out, const ds4_gpu_tensor *x,
+        const void *map, uint64_t size, const uint64_t *offsets, const uint32_t *rows,
+        uint32_t count, uint32_t tokens, uint32_t cols);
+#endif
+int ds4_gpu_m5_dense_gemv_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+        const void *model_map, uint64_t model_size, uint64_t w_offset, uint32_t weight_type,
+        uint32_t n_tokens, uint32_t in_dim, uint32_t out_dim);
+void ds4_gpu_m5_set_decode_pos_tensor(const ds4_gpu_tensor *d_pos0);
+
+/* Filter top-K expert indices/weights to a contiguous TP shard [exp_first, exp_first + exp_count).
+ * Owned experts are remapped to local index [0, exp_count); non-owned experts become -1 / 0.0f. */
+int ds4_gpu_m5_tp_filter_experts_tensor(ds4_gpu_tensor *idx_out,
+                                        ds4_gpu_tensor *w_out,
+                                        const ds4_gpu_tensor *idx_in,
+                                        const ds4_gpu_tensor *w_in,
+                                        uint32_t count,
+                                        uint32_t exp_first,
+                                        uint32_t exp_count);
 
 #ifdef __cplusplus
 }

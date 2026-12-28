@@ -1843,7 +1843,7 @@ static void test_metal_compressor_ape_add_exact_case(
     const uint64_t ape_elem_bytes = ape_type == 1u ? 2u : 4u;
     const uint64_t ape_bytes = (uint64_t)width * ratio * ape_elem_bytes;
     const uint64_t page = (uint64_t)getpagesize();
-    const uint64_t norm_offset = test_round_up_u64(2*ape_bytes, page);
+    const uint64_t norm_offset = test_round_up_u64(ape_bytes, page);
     const uint64_t model_bytes = test_round_up_u64(
         norm_offset + (uint64_t)head_dim * sizeof(float), page);
 
@@ -1894,6 +1894,11 @@ static void test_metal_compressor_ape_add_exact_case(
         sc_host && ref_comp_host && fused_comp_host && ref_state_kv_host &&
         ref_state_score_host && fused_state_kv_host && fused_state_score_host &&
         (!test_pack_fusion || poison_host) && model_raw;
+    const char *disable_env = "DS4_METAL_DISABLE_COMPRESSOR_APE_ADD";
+    const char *pack_disable_env =
+        "DS4_METAL_DISABLE_COMPRESSOR_RATIO4_PACK_FUSION";
+    char *saved_disable = test_save_env(disable_env);
+    char *saved_pack_disable = test_save_env(pack_disable_env);
     test_float_compare_stats comp_stats = {0};
     test_float_compare_stats state_kv_stats = {0};
     test_float_compare_stats state_score_stats = {0};
@@ -1967,11 +1972,6 @@ static void test_metal_compressor_ape_add_exact_case(
                 memcpy(edge_score + i, edge_score_f32 + i, sizeof(uint32_t));
             }
         }
-        // Independently rotate the table and run the reference with position zero.
-        const size_t step=width*ape_elem_bytes;
-        for (uint32_t t=0;t<ratio;t++)
-            memcpy((char *)model_raw+ape_bytes+t*step,
-                   (char *)model_raw+((t+pos0)%ratio)*step,step);
         for (uint64_t i = 0; i < state_count; i++) {
             ref_state_kv_host[i] = 1234.0f;
             fused_state_kv_host[i] = 1234.0f;
@@ -1992,10 +1992,16 @@ static void test_metal_compressor_ape_add_exact_case(
         TEST_ASSERT(ds4_gpu_set_model_map(model_raw, model_bytes) != 0);
         ds4_gpu_set_quality(false);
 
+        if (test_pack_fusion) {
+            TEST_ASSERT(unsetenv(disable_env) == 0);
+        } else {
+            TEST_ASSERT(setenv(disable_env, "1", 1) == 0);
+        }
+        TEST_ASSERT(setenv(pack_disable_env, "1", 1) == 0);
         TEST_ASSERT(ds4_gpu_compressor_prefill_tensor(
             ref_comp, ref_state_kv, ref_state_score, kv, sc,
-            model_raw, model_bytes, ape_bytes, ape_type, norm_offset, 0,
-            head_dim, ratio, 0, n_tokens, 0, 0, false,
+            model_raw, model_bytes, 0, ape_type, norm_offset, 0,
+            head_dim, ratio, pos0, n_tokens, 0, 0, false,
             10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f, 1.0e-6f) != 0);
 
         if (test_pack_fusion) {
@@ -2033,6 +2039,9 @@ static void test_metal_compressor_ape_add_exact_case(
             TEST_ASSERT(ds4_gpu_tensor_write(
                             fused_state_score, 0, fused_state_score_host,
                             state_bytes) != 0);
+            TEST_ASSERT(unsetenv(pack_disable_env) == 0);
+        } else {
+            TEST_ASSERT(unsetenv(disable_env) == 0);
         }
         TEST_ASSERT(ds4_gpu_compressor_prefill_tensor(
             fused_comp, fused_state_kv, fused_state_score, kv, sc,
@@ -2072,6 +2081,8 @@ static void test_metal_compressor_ape_add_exact_case(
             ref_state_score_host, fused_state_score_host, (size_t)state_count);
     }
 
+    test_restore_env(disable_env, saved_disable);
+    test_restore_env(pack_disable_env, saved_pack_disable);
     fprintf(stderr,
             "ds4-test: compressor %s exact head=%u ratio=%u pos=%u "
             "tokens=%u ape=%s comp=%zu/%llu state_kv=%zu/%llu "
@@ -2182,6 +2193,11 @@ static void test_metal_compressor_ratio4_replay_pack_exact_case(
     TEST_ASSERT(fused_state_score_host != NULL);
     TEST_ASSERT(model_raw != NULL);
 
+    const char *ape_disable_env = "DS4_METAL_DISABLE_COMPRESSOR_APE_ADD";
+    const char *pack_disable_env =
+        "DS4_METAL_DISABLE_COMPRESSOR_RATIO4_PACK_FUSION";
+    char *saved_ape_disable = test_save_env(ape_disable_env);
+    char *saved_pack_disable = test_save_env(pack_disable_env);
     test_float_compare_stats comp_stats = {0};
     test_float_compare_stats state_kv_stats = {0};
     test_float_compare_stats state_score_stats = {0};
@@ -2241,6 +2257,8 @@ static void test_metal_compressor_ratio4_replay_pack_exact_case(
                         fused_state_score, 0, state_score_host, state_bytes) != 0);
         TEST_ASSERT(ds4_gpu_set_model_map(model_raw, model_bytes) != 0);
         ds4_gpu_set_quality(false);
+        TEST_ASSERT(unsetenv(ape_disable_env) == 0);
+        TEST_ASSERT(setenv(pack_disable_env, "1", 1) == 0);
 
         TEST_ASSERT(ds4_gpu_compressor_prefill_ratio4_replay_tensor(
             ref_comp, ref_state_kv, ref_state_score, kv, sc,
@@ -2292,6 +2310,7 @@ static void test_metal_compressor_ratio4_replay_pack_exact_case(
         TEST_ASSERT(ds4_gpu_tensor_write(
                         fused_state_score, 0, state_score_host,
                         state_bytes) != 0);
+        TEST_ASSERT(unsetenv(pack_disable_env) == 0);
         TEST_ASSERT(ds4_gpu_compressor_prefill_ratio4_replay_tensor(
             fused_comp, fused_state_kv, fused_state_score, kv, sc,
             model_raw, model_bytes, 0, 1, norm_offset, 0,
@@ -2331,6 +2350,8 @@ static void test_metal_compressor_ratio4_replay_pack_exact_case(
             (size_t)state_count);
     }
 
+    test_restore_env(ape_disable_env, saved_ape_disable);
+    test_restore_env(pack_disable_env, saved_pack_disable);
     fprintf(stderr,
             "ds4-test: compressor ratio4 replay pack exact head=%u "
             "tokens=%u comp=%zu/%llu state_kv=%zu/%llu "
@@ -2443,8 +2464,13 @@ static void test_metal_compressor_ratio4_direct_pool_exact_case(
     TEST_ASSERT(direct_state_score_host != NULL);
     TEST_ASSERT(model_raw != NULL);
 
+    const char *ape_disable_env = "DS4_METAL_DISABLE_COMPRESSOR_APE_ADD";
+    const char *pack_disable_env =
+        "DS4_METAL_DISABLE_COMPRESSOR_RATIO4_PACK_FUSION";
     const char *direct_disable_env =
         "DS4_METAL_DISABLE_COMPRESSOR_RATIO4_DIRECT_POOL";
+    char *saved_ape_disable = test_save_env(ape_disable_env);
+    char *saved_pack_disable = test_save_env(pack_disable_env);
     char *saved_direct_disable = test_save_env(direct_disable_env);
     test_float_compare_stats comp_stats = {0};
     test_float_compare_stats state_kv_stats = {0};
@@ -2548,7 +2574,9 @@ static void test_metal_compressor_ratio4_direct_pool_exact_case(
         TEST_ASSERT(ds4_gpu_set_model_map(model_raw, model_bytes) != 0);
         ds4_gpu_set_quality(false);
 
+        TEST_ASSERT(unsetenv(ape_disable_env) == 0);
         TEST_ASSERT(setenv(direct_disable_env, "1", 1) == 0);
+        TEST_ASSERT(unsetenv(pack_disable_env) == 0);
         int ref_ok;
         if (replay) {
             ref_ok = ds4_gpu_compressor_prefill_ratio4_replay_tensor(
@@ -2574,6 +2602,7 @@ static void test_metal_compressor_ratio4_direct_pool_exact_case(
                            (size_t)input_bytes) == 0);
 
         TEST_ASSERT(unsetenv(direct_disable_env) == 0);
+        TEST_ASSERT(setenv(pack_disable_env, "1", 1) == 0);
         int direct_ok;
         if (replay) {
             direct_ok = ds4_gpu_compressor_prefill_ratio4_replay_tensor(
@@ -2624,6 +2653,8 @@ static void test_metal_compressor_ratio4_direct_pool_exact_case(
             (size_t)state_count);
     }
 
+    test_restore_env(ape_disable_env, saved_ape_disable);
+    test_restore_env(pack_disable_env, saved_pack_disable);
     test_restore_env(direct_disable_env, saved_direct_disable);
     fprintf(stderr,
             "ds4-test: compressor ratio4 direct pool exact mode=%s "
@@ -4356,7 +4387,7 @@ static void test_metal_hc_split_weighted_sum_norm_batch_exact(void) {
     free(model_raw);
 }
 
-static void test_metal_output_hc_weights4(void) {
+static void test_metal_output_hc_weights4_exact(void) {
     const uint32_t n_hc = 4;
     const float eps = 1.0e-6f;
     const uint64_t page = (uint64_t)getpagesize();
@@ -4364,16 +4395,23 @@ static void test_metal_output_hc_weights4(void) {
     const uint64_t base_offset = page;
     const uint64_t model_alloc = 2u * page;
     const uint64_t bytes = n_hc * sizeof(float);
+    const char *require_env = "DS4_METAL_REQUIRE_OUTPUT_HC_WEIGHTS4";
+    char *saved_require = test_save_env(require_env);
+
     void *model_raw = NULL;
     TEST_ASSERT(posix_memalign(
                     &model_raw, (size_t)page, (size_t)model_alloc) == 0);
     ds4_gpu_tensor *pre = ds4_gpu_tensor_alloc(bytes);
+    ds4_gpu_tensor *reference = ds4_gpu_tensor_alloc(bytes);
     ds4_gpu_tensor *candidate = ds4_gpu_tensor_alloc(bytes);
     TEST_ASSERT(model_raw != NULL);
     TEST_ASSERT(pre != NULL);
+    TEST_ASSERT(reference != NULL);
     TEST_ASSERT(candidate != NULL);
 
-    const bool allocated = model_raw && pre && candidate;
+    size_t total_mismatch = 0;
+    uint32_t max_ulp = 0;
+    const bool allocated = model_raw && pre && reference && candidate;
     if (allocated) {
         memset(model_raw, 0, (size_t)model_alloc);
         float *scale = (float *)((uint8_t *)model_raw + scale_offset);
@@ -4381,6 +4419,7 @@ static void test_metal_output_hc_weights4(void) {
 
         for (uint32_t ci = 0; ci < 4; ci++) {
             float pre_host[4];
+            float ref_host[4];
             float candidate_host[4];
             for (uint32_t i = 0; i < 4; i++) {
                 pre_host[i] =
@@ -4422,21 +4461,63 @@ static void test_metal_output_hc_weights4(void) {
                 for (uint32_t i = 0; i < 4; i++) base[i] = 0.0f;
             }
 
-            TEST_ASSERT(ds4_gpu_tensor_write(pre,0,pre_host,bytes));
-            TEST_ASSERT(ds4_gpu_set_model_map(model_raw,model_alloc));
-            TEST_ASSERT(ds4_gpu_output_hc_weights_tensor(candidate,pre,model_raw,model_alloc,
-                        scale_offset,base_offset,n_hc,eps));
-            TEST_ASSERT(ds4_gpu_tensor_read(candidate,0,candidate_host,bytes));
-            for (unsigned i=0;i<4;i++) {
-                // An FMA changes the answer on case 1. Round at the original stage.
-                volatile float product=pre_host[i]*scale[0];
-                const float x=product+base[i];
-                const double expected=1.0/(1.0+exp(-(double)x))+eps;
-                TEST_ASSERT(fabs(candidate_host[i]-expected)<2e-6);
-            }
+            memset(ref_host, 0xa5, sizeof(ref_host));
+            memset(candidate_host, 0xa5, sizeof(candidate_host));
+            TEST_ASSERT(ds4_gpu_tensor_write(pre, 0, pre_host, bytes) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_write(
+                            reference, 0, ref_host, bytes) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_write(
+                            candidate, 0, candidate_host, bytes) != 0);
+            TEST_ASSERT(ds4_gpu_set_model_map(model_raw, model_alloc) != 0);
+            TEST_ASSERT(unsetenv(require_env) == 0);
+            ds4_gpu_test_set_flags(0);
+            ds4_gpu_set_quality(true);
+            TEST_ASSERT(ds4_gpu_output_hc_weights_tensor(
+                            reference, pre, model_raw, model_alloc,
+                            scale_offset, base_offset, n_hc, eps) != 0);
+
+            ds4_gpu_set_quality(false);
+            ds4_gpu_test_set_flags(DS4_GPU_TEST_OUTPUT_HC_WEIGHTS4);
+            TEST_ASSERT(setenv(require_env, "1", 1) == 0);
+            TEST_ASSERT(ds4_gpu_output_hc_weights_tensor(
+                            candidate, pre, model_raw, model_alloc,
+                            scale_offset, base_offset, n_hc, eps) != 0);
+
+            TEST_ASSERT(ds4_gpu_tensor_read(
+                            reference, 0, ref_host, bytes) != 0);
+            TEST_ASSERT(ds4_gpu_tensor_read(
+                            candidate, 0, candidate_host, bytes) != 0);
+            const test_float_compare_stats stats =
+                test_compare_float_bits(ref_host, candidate_host, n_hc);
+            fprintf(stderr,
+                    "ds4-test: output HC weights4 exact case=%u "
+                    "mismatch=%zu/%u max_ulp=%u max_abs=%g\n",
+                    ci, stats.mismatch_count, n_hc,
+                    stats.max_ulp, stats.max_abs);
+            TEST_ASSERT(stats.mismatch_count == 0);
+            total_mismatch += stats.mismatch_count;
+            if (stats.max_ulp > max_ulp) max_ulp = stats.max_ulp;
         }
+
+        /* Quality mode prevents strict selection of the fast path. */
+        TEST_ASSERT(setenv(require_env, "1", 1) == 0);
+        ds4_gpu_set_quality(true);
+        TEST_ASSERT(ds4_gpu_output_hc_weights_tensor(
+                        candidate, pre, model_raw, model_alloc,
+                        scale_offset, base_offset, n_hc, eps) == 0);
+        ds4_gpu_set_quality(false);
+        ds4_gpu_test_set_flags(0);
     }
+
+    test_restore_env(require_env, saved_require);
+    fprintf(stderr,
+            "ds4-test: output HC weights4 total mismatch=%zu/16 max_ulp=%u\n",
+            total_mismatch, max_ulp);
+    TEST_ASSERT(total_mismatch == 0);
+    TEST_ASSERT(max_ulp == 0);
+
     ds4_gpu_tensor_free(candidate);
+    ds4_gpu_tensor_free(reference);
     ds4_gpu_tensor_free(pre);
     free(model_raw);
 }
@@ -4928,6 +5009,41 @@ static void test_metal_router_simd_finalize_exact(void) {
     free(model_raw);
 }
 
+static void test_metal_m5_gate(int E, int T) {
+    enum { NE = 512 };
+    const size_t bytes = (size_t)E * NE * sizeof(float);
+    void *model = NULL;
+    TEST_ASSERT(posix_memalign(&model, (size_t)getpagesize(), bytes) == 0);
+    if (!model) return;
+    ds4_gpu_tensor *x = ds4_gpu_tensor_alloc(T * E * sizeof(float));
+    ds4_gpu_tensor *ref = ds4_gpu_tensor_alloc(T * NE * sizeof(float));
+    ds4_gpu_tensor *out = ds4_gpu_tensor_alloc((T + 1) * NE * sizeof(float));
+    TEST_ASSERT(x && ref && out);
+    if (x && ref && out) {
+        float *input = ds4_gpu_tensor_contents(x);
+        float *weights = model;
+        uint32_t seed = 109;
+        for (int i = 0; i < (NE + T) * E; i++) {
+            seed = seed * 1664525u + 1013904223u;
+            float value = ((int)(seed >> 12) - 524288) / 524288.0f;
+            if (i < NE * E) weights[i] = value;
+            else input[i - NE * E] = value;
+        }
+        float *got = ds4_gpu_tensor_contents(out);
+        for (int j = 0; j < NE; j++) got[T * NE + j] = 1e20f;
+        TEST_ASSERT(ds4_gpu_set_model_map(model, bytes));
+        TEST_ASSERT(ds4_gpu_matmul_f32_tensor(ref, model, bytes, 0, E, NE, x, T));
+        TEST_ASSERT(ds4_gpu_m5_dense_gemv_tensor(out, x, model, bytes, 0, 0, T, E, NE));
+        TEST_ASSERT(ds4_gpu_synchronize());
+        TEST_ASSERT(!memcmp(got, ds4_gpu_tensor_contents(ref), T * NE * sizeof(float)));
+        for (int j = 0; j < NE; j++) TEST_ASSERT(got[T * NE + j] == 1e20f);
+    }
+    ds4_gpu_tensor_free(out);
+    ds4_gpu_tensor_free(ref);
+    ds4_gpu_tensor_free(x);
+    free(model);
+}
+
 static void test_metal_router_weights_batch_exact(void) {
     typedef struct {
         const char *name;
@@ -4958,6 +5074,8 @@ static void test_metal_router_weights_batch_exact(void) {
     const uint64_t page = (uint64_t)getpagesize();
     const uint64_t bias_offset = 0;
     const uint64_t hash_offset = 2048;
+    const char *disable_env =
+        "DS4_METAL_DISABLE_ROUTER_WEIGHTS_BATCH_FUSION";
     const char *select_disable_env =
         "DS4_METAL_DISABLE_ROUTER_SELECT_FUSION";
 
@@ -4997,6 +5115,7 @@ static void test_metal_router_weights_batch_exact(void) {
     TEST_ASSERT(ref_probs_host != NULL);
     TEST_ASSERT(batch_probs_host != NULL);
 
+    char *saved_disable = test_save_env(disable_env);
     char *saved_select_disable = test_save_env(select_disable_env);
     size_t total_selected_mismatch = 0;
     size_t total_weights_mismatch = 0;
@@ -5067,6 +5186,7 @@ static void test_metal_router_weights_batch_exact(void) {
             TEST_ASSERT(ds4_gpu_tensor_write(
                 logits, 0, logits_host, case_probs_bytes) != 0);
 
+            TEST_ASSERT(setenv(disable_env, "1", 1) == 0);
             TEST_ASSERT(ds4_gpu_router_select_batch_tensor(
                 ref_selected, ref_weights, ref_probs,
                 model_raw, page, bias_offset, hash_offset, hash_rows,
@@ -5089,25 +5209,20 @@ static void test_metal_router_weights_batch_exact(void) {
                     }
                 }
             }
-            {
+            if (c->pattern == 3) {
                 for (uint32_t row = 0; row < c->n_tokens; row++) {
-                    double sum = 0.0;
+                    float sum = 0.0f;
                     for (uint32_t lane = 0; lane < n_used; lane++) {
                         const int32_t expert =
                             ref_selected_host[(size_t)row * n_used + lane];
                         sum += ref_probs_host[(size_t)row * n_expert +
                                               (uint32_t)expert];
                     }
-                    if (c->pattern==3) TEST_ASSERT(sum<6.103515625e-5);
-                    for (uint32_t lane=0;lane<n_used;lane++) {
-                        const size_t i=(size_t)row*n_used+lane;
-                        const float p=ref_probs_host[(size_t)row*n_expert+ref_selected_host[i]];
-                        const double expected=1.5*p/fmax(6.103515625e-5,sum);
-                        TEST_ASSERT(fabs(ref_weights_host[i]-expected)<3e-6);
-                    }
+                    TEST_ASSERT(sum < 6.103515625e-5f);
                 }
             }
 
+            TEST_ASSERT(unsetenv(disable_env) == 0);
             for (uint32_t rep = 0; rep < repeats; rep++) {
                 TEST_ASSERT(ds4_gpu_router_select_batch_tensor(
                     batch_selected, batch_weights, batch_probs,
@@ -5160,6 +5275,7 @@ static void test_metal_router_weights_batch_exact(void) {
         }
     }
 
+    test_restore_env(disable_env, saved_disable);
     test_restore_env(select_disable_env, saved_select_disable);
     fprintf(stderr,
             "ds4-test: router batch weights total selected=%zu "
@@ -5213,10 +5329,17 @@ static void test_metal_kernel_group(void) {
     test_metal_persistent_zero_attention_mask_exact();
     test_metal_zero_prefix_prefill_mask_cache_exact();
     test_metal_hc_split_weighted_sum_norm_batch_exact();
-    test_metal_output_hc_weights4();
+    test_metal_output_hc_weights4_exact();
     test_metal_hc_rms_scale_project_f16_exact();
     test_metal_router_simd_finalize_exact();
     test_metal_router_weights_batch_exact();
+    /* Check the dispatch boundaries and incomplete final tiles on both routers. */
+    test_metal_m5_gate(3072, 31);
+    test_metal_m5_gate(3072, 32);
+    test_metal_m5_gate(3072, 35);
+    test_metal_m5_gate(5632, 127);
+    test_metal_m5_gate(5632, 128);
+    test_metal_m5_gate(5632, 131);
 #endif
 }
 

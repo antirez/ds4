@@ -1,7 +1,7 @@
 /* Generated from GLM 5.2 selected-id profiles; sorted by preload priority. */
 /* First 4096 entries preserve the original Q2 routed-expert hot seed. */
 /* Extra entries extend explicit large-cache preloads and are quantization independent. */
-static const ds4_hot_id ds4_default_streaming_hotlist_glm52[] = {
+static const uint16_t ds4_default_streaming_hotlist_glm52[][2] = {
     {50, 118},
     {72, 53},
     {66, 117},
