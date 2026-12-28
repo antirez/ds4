@@ -127,6 +127,7 @@ typedef struct {
 typedef struct {
     NSMutableDictionary<NSString *, NSValue *> *tensors;
     NSMutableSet<NSString *> *channelwise;
+    bool mtp;
 } manifest;
 
 // Build the expected names first so each shard header can be discarded after one pass.
@@ -157,10 +158,16 @@ static void text_tensors(manifest *m, glm54_weights *w) {
         tensor(m, [NSString stringWithFormat:@"loop_region_gate_1_%d.weight", i], &w->gate[i], BF16, 1, 6144);
         tensor(m, [NSString stringWithFormat:@"loop_region_gate_1_%d.bias", i], &w->bias[i], BF16, 1, 0);
     }
-    for (uint32_t i = 0; i < GLM54_LAYERS; i++) @autoreleasepool {
+    for (uint32_t i = 0; i < GLM54_LAYERS + m->mtp; i++) @autoreleasepool {
         glm54_layer *l = &w->layer[i];
         l->owner = indexer_owner(i);
         NSString *prefix = [NSString stringWithFormat:@"model.language_model.layers.%u.", i];
+        if (i == GLM54_LAYERS) {
+            tensor(m, [prefix stringByAppendingString:@"enorm.weight"], &w->enorm, BF16, 6144, 0);
+            tensor(m, [prefix stringByAppendingString:@"hnorm.weight"], &w->hnorm, BF16, 6144, 0);
+            tensor(m, [prefix stringByAppendingString:@"eh_proj.weight"], &w->eh, BF16, 6144, 12288);
+            tensor(m, [prefix stringByAppendingString:@"shared_head.norm.weight"], &w->draft_norm, BF16, 6144, 0);
+        }
         tensor(m, [prefix stringByAppendingString:@"input_layernorm.weight"], &l->input_norm, BF16, 6144, 0);
         tensor(m, [prefix stringByAppendingString:@"post_attention_layernorm.weight"], &l->post_norm, BF16, 6144, 0);
         NSString *a = [prefix stringByAppendingString:@"self_attn."];
@@ -193,8 +200,8 @@ static void text_tensors(manifest *m, glm54_weights *w) {
     }
 }
 
-static bool excluded(NSString *name) {
-    return [name hasPrefix:@"model.visual."] || [name hasPrefix:@"model.language_model.layers.78."];
+static bool excluded(NSString *name, bool mtp) {
+    return [name hasPrefix:@"model.visual."] || (!mtp && [name hasPrefix:@"model.language_model.layers.78."]);
 }
 
 static uint64_t integer(id value) {
@@ -224,7 +231,7 @@ static bool bind_header(manifest *m, NSDictionary *index, NSString *file, NSDict
             return invalid(@"Invalid or overlapping offsets for %@ in %@", name, file);
         }
         [used addIndexesInRange:NSMakeRange(start, end - start)];
-        if (excluded(name)) continue;
+        if (excluded(name, m->mtp)) continue;
         NSValue *value = m->tensors[name];
         if (!value) return invalid(@"Unexpected tensor %@ in %@", name, file);
         tensor_spec spec;
@@ -278,7 +285,7 @@ static id<MTLBuffer> map_shard(id<MTLDevice> device, int fd, NSString *file, uin
     return buffer;
 }
 
-static NSArray<id<MTLBuffer>> *load_text(id<MTLDevice> device, int dir, glm54_weights *weights) {
+static NSArray<id<MTLBuffer>> *load_text(id<MTLDevice> device, int dir, glm54_weights *weights, bool mtp) {
     NSDictionary *config = document(dir, @"config.json");
     if (!config || !check_config(config)) return nil;
     NSDictionary *index = document(dir, @"model.safetensors.index.json")[@"weight_map"];
@@ -286,10 +293,10 @@ static NSArray<id<MTLBuffer>> *load_text(id<MTLDevice> device, int dir, glm54_we
         invalid(@"Missing or invalid weight_map in model.safetensors.index.json");
         return nil;
     }
-    manifest m = {[NSMutableDictionary dictionary], [NSMutableSet set]};
+    manifest m = {[NSMutableDictionary dictionary], [NSMutableSet set], mtp};
     text_tensors(&m, weights);
     for (id name in config[@"quantization_config"][@"fp8_channelwise_layers"]) {
-        if ([name isKindOfClass:NSString.class] && excluded(name)) continue;
+        if ([name isKindOfClass:NSString.class] && excluded(name, mtp)) continue;
         if (![m.channelwise containsObject:name]) {
             invalid(@"Unexpected or duplicate FP8 projection: %@", name);
             return nil;
@@ -310,7 +317,7 @@ static NSArray<id<MTLBuffer>> *load_text(id<MTLDevice> device, int dir, glm54_we
             invalid(@"Invalid shard filename for %@", name);
             return nil;
         }
-        if (excluded(name)) continue;
+        if (excluded(name, mtp)) continue;
         if (!m.tensors[name]) {
             invalid(@"Unexpected text tensor in weight_map: %@", name);
             return nil;
@@ -334,7 +341,9 @@ static NSArray<id<MTLBuffer>> *load_text(id<MTLDevice> device, int dir, glm54_we
     return buffers;
 }
 
-NSArray<id<MTLBuffer>> *glm54_load(id<MTLDevice> device, const char *root, glm54_weights *weights) {
+#include "ds4_glm54_vision.m"
+
+NSArray<id<MTLBuffer>> *glm54_load(id<MTLDevice> device, const char *root, glm54_weights *weights, bool mtp) {
     @autoreleasepool {
         if (!device || !root || !*root || !weights) {
             invalid(@"Expected a Metal device, checkpoint directory and weight table");
@@ -345,7 +354,7 @@ NSArray<id<MTLBuffer>> *glm54_load(id<MTLDevice> device, const char *root, glm54
             invalid(@"Cannot open checkpoint directory %s: %s", root, strerror(errno));
             return nil;
         }
-        NSArray<id<MTLBuffer>> *buffers = load_text(device, dir, weights);
+        NSArray<id<MTLBuffer>> *buffers = load_text(device, dir, weights, mtp);
         close(dir);
         return buffers;
     }

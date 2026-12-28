@@ -1,4 +1,7 @@
 #include "ds4.h"
+#ifdef DS4_GLM54_SERVER
+#include "ds4_glm54_server.h"
+#endif
 #include "ds4_tool_text.h"
 #include "ds4_distributed.h"
 #include "ds4_gpu_args.h"
@@ -782,9 +785,14 @@ static void request_init(request *r, req_kind kind, int max_tokens) {
     r->max_tokens = max_tokens;
     r->sampling.top_k = 0;
     r->sampling.temperature = DS4_DEFAULT_TEMPERATURE;
+#ifdef DS4_GLM54_SERVER
+    r->sampling.top_p = 0.95f;
+    r->think_mode = DS4_THINK_MAX;
+#else
     r->sampling.top_p = DS4_DEFAULT_TOP_P;
     r->sampling.min_p = DS4_DEFAULT_MIN_P;
     r->think_mode = DS4_THINK_HIGH;
+#endif
 }
 
 static bool parse_ignore_eos_value(const char **p, request *r) {
@@ -1003,6 +1011,9 @@ static const char *mistral5_alias_suffix(const char *model) {
 }
 
 static bool model_alias_disables_thinking(const char *model) {
+#ifdef DS4_GLM54_SERVER
+    return model && !strcmp(model, "glm-5.4-chat");
+#endif
     const char *suffix = qwen4_35b_alias_suffix(model);
     if (!suffix) suffix = mistral5_alias_suffix(model);
     if (suffix) return !strcmp(suffix, "-chat") || !strcmp(suffix, "-no-think") ||
@@ -1046,6 +1057,9 @@ static server_model_syntax server_model_syntax_for_engine(ds4_engine *engine) {
 }
 
 static const char *server_model_id_from_engine(ds4_engine *engine) {
+#ifdef DS4_GLM54_SERVER
+    return "glm-5.4";
+#endif
     if (ds4_engine_is_mistral5(engine)) return ds4_engine_mistral5_model_id(engine);
     if (ds4_engine_is_deepseek41(engine)) return "deepseek-v4.1-flash";
     if (ds4_engine_is_qwen4(engine)) {
@@ -1059,6 +1073,10 @@ static const char *server_model_id_from_engine(ds4_engine *engine) {
 }
 
 static bool server_model_alias_known(const char *id) {
+#ifdef DS4_GLM54_SERVER
+    return id && (!strcmp(id, "glm-5.4") || !strcmp(id, "glm-5.4-chat") ||
+                  !strcmp(id, "glm-5.4-reasoner"));
+#endif
     const char *suffix = qwen4_35b_alias_suffix(id);
     if (!suffix) suffix = mistral5_alias_suffix(id);
     if (suffix) return !*suffix || model_alias_disables_thinking(id) || model_alias_enables_thinking(id);
@@ -3066,17 +3084,22 @@ static char *render_glm_chat_prompt_text(const chat_msgs *msgs,
                                          const tool_schema_orders *tool_orders,
                                          ds4_think_mode think_mode) {
     const bool think = ds4_think_mode_enabled(think_mode);
+#ifndef DS4_GLM54_SERVER
     const bool tool_context = chat_history_uses_tool_context(msgs, tool_schemas);
     int last_user_idx = -1;
     for (int i = 0; msgs && i < msgs->len; i++) {
         const chat_msg *m = &msgs->v[i];
         if (role_is_user_like(m->role)) last_user_idx = i;
     }
+#endif
 
     buf out = {0};
     buf_puts(&out, "[gMASK]<sop>");
     if (think) {
         const char *effort = ds4_glm_reasoning_effort_text(think_mode);
+#ifdef DS4_GLM54_SERVER
+        if (think_mode == DS4_THINK_LOW) effort = "Reasoning Effort: Low";
+#endif
         buf_puts(&out, "<|system|>");
         buf_puts(&out, effort ? effort : "Reasoning Effort: Max");
     }
@@ -3089,18 +3112,24 @@ static char *render_glm_chat_prompt_text(const chat_msgs *msgs,
         }
         buf_free(&tools);
     }
+#ifndef DS4_GLM54_SERVER
     for (int i = 0; msgs && i < msgs->len; i++) {
         const chat_msg *m = &msgs->v[i];
         if (!role_is_system(m->role)) continue;
         buf_puts(&out, "<|system|>");
         buf_puts(&out, m->content ? m->content : "");
     }
+#endif
 
     bool pending_assistant = false;
     bool observation_open = false;
     for (int i = 0; msgs && i < msgs->len; i++) {
         const chat_msg *m = &msgs->v[i];
         if (role_is_system(m->role)) {
+#ifdef DS4_GLM54_SERVER
+            buf_puts(&out, "<|system|>");
+            buf_puts(&out, m->content ? m->content : "");
+#endif
             observation_open = false;
             continue;
         } else if (chat_msg_is_glm_tool_result(m)) {
@@ -3117,8 +3146,12 @@ static char *render_glm_chat_prompt_text(const chat_msgs *msgs,
             observation_open = false;
             (void)pending_assistant;
             buf_puts(&out, "<|assistant|>");
+#ifdef DS4_GLM54_SERVER
+            append_glm_assistant_message_prefix(&out, m, true);
+#else
             append_glm_assistant_message_prefix(
                 &out, m, think && (tool_context || i > last_user_idx));
+#endif
             append_trimmed_text(&out, m->content);
             append_tool_calls_text_for_syntax(&out, SERVER_MODEL_SYNTAX_GLM,
                                               &m->calls, tool_orders);
@@ -3126,6 +3159,9 @@ static char *render_glm_chat_prompt_text(const chat_msgs *msgs,
         }
     }
 
+#ifdef DS4_GLM54_SERVER
+    pending_assistant = true;
+#endif
     if (pending_assistant) {
         buf_puts(&out, "<|assistant|>");
         buf_puts(&out, think ? "<think>" : "<think></think>");
@@ -3761,6 +3797,13 @@ static bool request_tokenize_multimodal_prompt(ds4_engine *e, server *s,
     } else {
         server_inference_lock(s);
         for (size_t i = 0; i < count; i++) {
+#ifdef DS4_GLM54_SERVER
+            if (g_stop_requested) {
+                snprintf(err, errlen, "server shutting down");
+                ok = false;
+                break;
+            }
+#endif
             if (!server_encode_image(s, inputs[i], &embeddings[i], err, errlen)) {
                 ok = false;
                 break;
@@ -4215,6 +4258,19 @@ static bool request_parse_sampling_or_skip(const char **p, const char *key,
     } else if (!strcmp(key, "top_k")) {
         if (!json_int(p, &o->top_k)) return false;
         o->top_k_set = true;
+#ifdef DS4_GLM54_SERVER
+    } else if (!strcmp(key, "n") || !strcmp(key, "best_of") || !strcmp(key, "repetition_penalty")) {
+        double value;
+        return json_number(p, &value) && value == 1;
+    } else if (!strcmp(key, "frequency_penalty") || !strcmp(key, "top_logprobs")) {
+        double value;
+        return json_number(p, &value) && value == 0;
+    } else if (!strcmp(key, "logprobs")) {
+        bool enabled;
+        return json_bool(p, &enabled) && !enabled;
+    } else if (!strcmp(key, "logit_bias")) {
+        return false;
+#endif
     } else {
         return json_skip_value(p);
     }
@@ -4234,7 +4290,7 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
     bool tool_choice_none = false;
     bool got_thinking = false;
     bool thinking_enabled = true;
-    ds4_think_mode reasoning_effort = DS4_THINK_HIGH;
+    ds4_think_mode reasoning_effort = r->think_mode;
     chat_msgs msgs = {0};
     char *tool_schemas = NULL;
 
@@ -4401,7 +4457,7 @@ static bool parse_anthropic_request(ds4_engine *e, server *s, const char *body, 
     bool tool_choice_none = false;
     bool got_thinking = false;
     bool thinking_enabled = true;
-    ds4_think_mode reasoning_effort = DS4_THINK_HIGH;
+    ds4_think_mode reasoning_effort = r->think_mode;
     chat_msgs msgs = {0};
     char *system = NULL;
     char *tool_schemas = NULL;
@@ -5367,7 +5423,7 @@ static bool parse_responses_request(ds4_engine *e, server *s, const char *body, 
     bool tool_choice_none = false;
     bool got_thinking = false;
     bool thinking_enabled = true;
-    ds4_think_mode reasoning_effort = DS4_THINK_HIGH;
+    ds4_think_mode reasoning_effort = r->think_mode;
     chat_msgs msgs = {0};
     buf loaded_tool_schemas = {0};
     char *instructions = NULL;
@@ -5654,7 +5710,7 @@ static bool parse_completion_request(ds4_engine *e, const char *body, int def_to
     char *prompt = NULL;
     bool got_thinking = false;
     bool thinking_enabled = true;
-    ds4_think_mode reasoning_effort = DS4_THINK_HIGH;
+    ds4_think_mode reasoning_effort = r->think_mode;
 
     json_ws(&p);
     if (*p != '{') goto bad;
@@ -10431,9 +10487,14 @@ static bool server_encode_image(server *s, const server_image_input *input,
         server_log(DS4_LOG_KVCACHE, "ds4-server: vision embedding cache hit");
         return true;
     }
+#ifdef DS4_GLM54_SERVER
+    if (!glm54_server_image(s->engine, input->encoded, input->encoded_len, out, err, errlen))
+        return false;
+#else
     if (!ds4_engine_vision_encode_memory(s->engine, input->encoded,
                                          input->encoded_len, out, err, errlen))
         return false;
+#endif
     /* Row width must match the encoder's allocation: the mmproj projection
      * dim is validated to equal the model's n_embd at load (Qwen3.8 is
      * 2560-wide, not 4096; a wrong width over-reads the source in put). */
@@ -10459,6 +10520,9 @@ struct job {
 };
 
 static bool job_cancelled(void *ud) {
+#ifdef DS4_GLM54_SERVER
+    if (g_stop_requested) return true;
+#endif
     job *j = ud;
     if (!j) return false;
     pthread_mutex_lock(&j->mu);
@@ -11742,6 +11806,13 @@ static bool build_live_prompt_suffix(server *s, server_slot *slot,
         cursor = marker + strlen(req->image_markers[i]);
     }
     ds4_tokenize_rendered_chat(s->engine, cursor, &prompt);
+#ifdef DS4_GLM54_SERVER
+    /* Replay the visible prompt if retaining hidden reasoning fills the context. */
+    if (prompt.len >= s->ctx_size) {
+        ds4_tokens_free(&prompt);
+        return false;
+    }
+#endif
     if (!ds4_session_vision_prefix_matches(slot->session, spans, req->image_count)) {
         ds4_tokens_free(&prompt);
         return false;
@@ -12188,6 +12259,9 @@ static void trace_write_cache_diag(
 
 static int live_prefix_rewind_target(bool backend_can_rewind,
                                      int old_pos, int prompt_len, int common) {
+#ifdef DS4_GLM54_SERVER
+    return -1;
+#endif
     if (!backend_can_rewind || prompt_len <= 1 || prompt_len >= old_pos) return -1;
     if (common != prompt_len) return -1;
     return prompt_len - 1;
@@ -12898,7 +12972,12 @@ static bool append_rendered_suffix_to_live_session(server *s, server_slot *slot,
     ds4_tokens target = {0};
     build_prompt_from_exact_prefix_and_text_suffix(s->engine, live, suffix, &target);
     const int before = ds4_session_pos(slot->session);
+#ifdef DS4_GLM54_SERVER
+    bool ok = server_session_sync_multimodal(s, slot, &target, &slot->running->req,
+                                              NULL, err, errlen) == 0;
+#else
     bool ok = server_session_sync(s, slot, &target, err, errlen) == 0;
+#endif
     if (ok && tokens_appended) {
         int delta = ds4_session_pos(slot->session) - before;
         *tokens_appended = delta > 0 ? delta : 0;
@@ -13512,9 +13591,13 @@ static int server_eval_tokens(server *s, server_slot *slot, int token,
             return DS4_SESSION_SYNC_INTERRUPTED;
         }
         pthread_mutex_lock(&s->inference_mu);
+#ifdef DS4_GLM54_SERVER
+        int rc = glm54_server_decode(slot->session, token, speculative, accepted, n_accepted, err, errlen);
+#else
         int rc = ds4_session_eval(slot->session, token, err, errlen);
-        pthread_mutex_unlock(&s->inference_mu);
         if (rc == 0) { accepted[0] = token; *n_accepted = 1; }
+#endif
+        pthread_mutex_unlock(&s->inference_mu);
         return rc;
     }
 
@@ -14272,7 +14355,9 @@ decode_again:
         if (greedy_tool_syntax) {
             temperature = 0.0f;
         }
+#ifndef DS4_GLM54_SERVER
         const int eos_token = ds4_token_eos(s->engine);
+#endif
         int token = j->req.ignore_eos ?
             ds4_session_argmax_ignoring_eos(slot->session,
                                             j->req.think_mode) :
@@ -14295,6 +14380,16 @@ decode_again:
         int toks[17];
         int ntok = 0;
         const int block_start = ds4_session_pos(slot->session);
+#ifdef DS4_GLM54_SERVER
+        const bool verify = ds4_engine_mtp_draft_tokens(s->engine) > 1 &&
+            max_tokens - completion >= 2 && !j->req.ignore_eos &&
+            payload_temperature == 0.0f && j->req.sampling.presence_penalty == 0.0f &&
+            getenv("DS4_MTP_SPEC_DISABLE") == NULL;
+        if (server_eval_tokens(s, slot, token, verify, toks, &ntok, err, sizeof(err)) != 0) {
+            finish = "error";
+            break;
+        }
+#else
         if (!s->batched_mode &&
             ds4_engine_mtp_draft_tokens(s->engine) > 1 &&
             getenv("DS4_MTP_SPEC_DISABLE") == NULL)
@@ -14332,6 +14427,7 @@ decode_again:
             toks[0] = token;
             ntok = 1;
         }
+#endif
 
         if (ntok == 0) {
             finish = "error";
@@ -15680,6 +15776,13 @@ static void *client_main(void *arg) {
         free(req.model);
         req.model = xstrdup(server_model_id_from_engine(s->engine));
     }
+#ifdef DS4_GLM54_SERVER
+    if (!server_model_alias_known(req.model)) {
+        http_error(fd, s->enable_cors, 404, "unknown model");
+        request_free(&req);
+        goto done;
+    }
+#endif
     if (request_exceeds_context(&req, ctx_size)) {
         http_error_context_length_exceeded(fd, s->enable_cors, &req, req.prompt.len, ctx_size);
         request_free(&req);
@@ -15815,6 +15918,7 @@ static const char *need_arg(int *i, int argc, char **argv, const char *opt) {
     return argv[++(*i)];
 }
 
+#ifndef DS4_GLM54_SERVER
 static void log_context_memory(ds4_backend backend, int ctx_size,
                                uint32_t prefill_chunk,
                                bool ssd_streaming,
@@ -15846,6 +15950,7 @@ static void log_context_memory(ds4_backend backend, int ctx_size,
                    (caches * (double)session_count + (double)m.scratch_bytes) / gib);
     }
 }
+#endif
 static void server_close_resources(server *s) {
     if (s->trace) {
         fclose(s->trace);
@@ -15874,13 +15979,29 @@ static void server_close_resources(server *s) {
     pthread_cond_destroy(&s->cv);
     pthread_mutex_destroy(&s->mu);
     if (s->tp_leader) ds4_tp_send_stop(s->tp_leader);
+#ifdef DS4_GLM54_SERVER
+    glm54_server_close(s->engine);
+#else
     ds4_engine_close(s->engine);
+#endif
     ds4_tp_free(s->tp_leader);
     memset(s, 0, sizeof(*s));
 }
 
 static void usage(FILE *fp, const char *topic) {
+#ifdef DS4_GLM54_SERVER
+    (void)topic;
+    fputs("usage: ds4-glm54-server -m DIR [--host HOST] [--port PORT] [--ctx N] [--mtp]\n"
+          "  --host HOST     IPv4 address or localhost (default 127.0.0.1)\n"
+          "  --port PORT     Listen port (default 8000)\n"
+          "  -c, --ctx N     Context size (default 32768, maximum 1048576)\n"
+          "  -n, --tokens N  Default output limit (default 393216)\n"
+          "  --mtp           Verify a draft token during greedy decoding\n"
+          "  --cors          Enable cross-origin requests\n"
+          "  --trace FILE    Write request and response traces\n", fp);
+#else
     ds4_help_print(fp, DS4_HELP_SERVER, topic);
+#endif
 }
 
 static ds4_backend parse_backend_arg(const char *s, const char *arg) {
@@ -15926,6 +16047,9 @@ static server_config parse_options(int argc, char **argv) {
         .mixed_prefill_quantum = 128,
     };
     c.kv_cache = kv_cache_default_options();
+#ifdef DS4_GLM54_SERVER
+    c.engine.model_path = NULL;
+#endif
 
     bool directional_steering_scale_set = false;
     for (int i = 1; i < argc; i++) {
@@ -15936,6 +16060,16 @@ static server_config parse_options(int argc, char **argv) {
             usage(stdout, topic);
             exit(0);
         }
+#ifdef DS4_GLM54_SERVER
+        if (strcmp(arg, "-m") && strcmp(arg, "--model") && strcmp(arg, "--host") &&
+            strcmp(arg, "--port") && strcmp(arg, "-c") && strcmp(arg, "--ctx") &&
+            strcmp(arg, "-n") && strcmp(arg, "--tokens") && strcmp(arg, "--mtp") &&
+            strcmp(arg, "--cors") && strcmp(arg, "--trace") && strcmp(arg, "--metal") &&
+            strcmp(arg, "--backend")) {
+            server_log(DS4_LOG_DEFAULT, "ds4-glm54-server: unsupported option: %s", arg);
+            exit(2);
+        }
+#endif
         char dist_parse_err[256] = {0};
         ds4_dist_cli_parse_result dist_parse =
             ds4_dist_parse_cli_arg(arg,
@@ -16118,6 +16252,12 @@ static server_config parse_options(int argc, char **argv) {
             c.engine.cuda_tensor_parallel = true;
         } else if (!strcmp(arg, "--backend")) {
             c.engine.backend = parse_backend_arg(need_arg(&i, argc, argv, arg), arg);
+#ifdef DS4_GLM54_SERVER
+            if (c.engine.backend != DS4_BACKEND_METAL) {
+                server_log(DS4_LOG_DEFAULT, "ds4-glm54-server: only the Metal backend is supported");
+                exit(2);
+            }
+#endif
         } else if (!strcmp(arg, "--cpu")) {
             c.engine.backend = DS4_BACKEND_CPU;
         } else {
@@ -16126,6 +16266,13 @@ static server_config parse_options(int argc, char **argv) {
             exit(2);
         }
     }
+#ifdef DS4_GLM54_SERVER
+    if (!c.engine.model_path || !*c.engine.model_path || c.port > 65535 ||
+        c.ctx_size < 2 || c.ctx_size > 1048576) {
+        usage(stderr, NULL);
+        exit(2);
+    }
+#endif
     if (c.kv_cache.cold_max_tokens > 0 &&
         c.kv_cache.cold_max_tokens < c.kv_cache.min_tokens)
     {
@@ -16204,6 +16351,12 @@ int main(int argc, char **argv) {
     cfg.engine.placement_session_count_hint =
         cfg.batched_sessions > 0 ? cfg.batched_sessions : 1;
     cfg.engine.share_session_prefill_workspace = cfg.batched_sessions > 0;
+#ifdef DS4_GLM54_SERVER
+    ds4_engine *engine = glm54_server_open(&cfg.engine);
+    if (!engine) return 1;
+    ds4_tp *tp_leader = NULL;
+    const int slot_count = 1;
+#else
     ds4_engine *engine = NULL;
     if (cfg.gpu_vram_arg || cfg.gpu_devices_arg) {
         ds4_gpu_config gpu_cfg = {0};
@@ -16278,6 +16431,7 @@ int main(int argc, char **argv) {
                        ds4_engine_prefill_chunk(engine),
                        cfg.engine.ssd_streaming,
                        slot_count);
+#endif
 
     server s = {0};
     s.engine = engine;
@@ -16322,6 +16476,9 @@ int main(int argc, char **argv) {
         server_slot *slot = &s.slots[i];
         slot->srv = &s;
         slot->id = i;
+#ifdef DS4_GLM54_SERVER
+        slot->session = glm54_server_session(engine, cfg.ctx_size);
+#else
         if (ds4_session_create(&slot->session, engine, cfg.ctx_size) != 0) {
             server_log(DS4_LOG_DEFAULT,
                        "ds4-server: failed to create %s session %d/%d",
@@ -16329,6 +16486,7 @@ int main(int argc, char **argv) {
             server_close_resources(&s);
             return 1;
         }
+#endif
     }
 
     if (cfg.kv_disk_dir) {

@@ -14,7 +14,7 @@ bool glm54_add_piece(ds4_vocab *vocab, int id, const char *bytes, size_t len) {
     return vocab->token_to_id.used != before;
 }
 
-static bool init_vocab(ds4_vocab *v, const char *root, char **storage) {
+bool glm54_init_vocab(ds4_vocab *v, const char *root, char **storage) {
     v->n_vocab = GLM54_TEXT_TOKENS;
     v->token = xcalloc(v->n_vocab, sizeof(*v->token));
     table_init(&v->token_to_id, v->n_vocab);
@@ -49,6 +49,7 @@ static bool init_vocab(ds4_vocab *v, const char *root, char **storage) {
     return true;
 }
 
+#ifndef DS4_GLM54_SERVER
 static int greedy(const float *logits) {
     int best = 0;
     for (int i = 0; i < GLM54_VOCAB; i++) {
@@ -83,11 +84,26 @@ static bool save_logits(const char *path, const float *logits) {
     return true;
 }
 
-static bool generate(ds4_engine *text, const token_vec *prompt, int limit, const char *path) {
+static bool emit_piece(ds4_engine *text, int token) {
+    if (token < 0 || token >= text->vocab.n_vocab) {
+        fprintf(stderr, "ds4-glm54: model selected undefined token %d\n", token);
+        return false;
+    }
+    size_t len;
+    char *piece = ds4_token_text(text, token, &len);
+    bool ok = fwrite(piece, 1, len, stdout) == len && fflush(stdout) == 0;
+    free(piece);
+    if (!ok) perror("ds4-glm54: stdout");
+    return ok;
+}
+
+static bool generate(ds4_engine *text, const token_vec *prompt, int limit, const char *path,
+                     int chunk, bool mtp, const ds4_vision_span *image) {
     const double start = now_sec();
     const float *logits = NULL;
-    for (int i = 0; i < prompt->len; i++) {
-        logits = glm54_step(prompt->v[i], i + 1 == prompt->len);
+    for (int i = 0; i < prompt->len; i += chunk) {
+        int rows = prompt->len - i < chunk ? prompt->len - i : chunk;
+        logits = glm54_prefill(prompt->v + i, rows, image, image ? 1 : 0);
         if (!logits) {
             fprintf(stderr, "ds4-glm54: prefill failed at position %d\n", i);
             return false;
@@ -95,42 +111,81 @@ static bool generate(ds4_engine *text, const token_vec *prompt, int limit, const
     }
     const double prefill = now_sec() - start;
     int token = greedy(logits);
-    if (token < 0) return false;
-    if (path && !save_logits(path, logits)) return false;
+    if (token < 0 || (path && !save_logits(path, logits))) return false;
 
     const double decode_start = now_sec();
-    int generated = 0, steps = 0;
+    int generated = 0, steps = 0, pairs = 0, attempts = 0;
     while (token != text->vocab.eos_id && token != text->vocab.user_id && token != text->vocab.observation_id) {
-        if (token >= text->vocab.n_vocab) {
-            fprintf(stderr, "ds4-glm54: model selected undefined token %d\n", token);
-            return false;
-        }
-        size_t len;
-        char *piece = ds4_token_text(text, token, &len);
-        bool ok = fwrite(piece, 1, len, stdout) == len && fflush(stdout) == 0;
-        free(piece);
-        if (!ok) {
-            perror("ds4-glm54: stdout");
-            return false;
-        }
+        if (!emit_piece(text, token)) return false;
         if (++generated == limit) break;
-        logits = glm54_step(token, true);
-        if (!logits) {
-            fprintf(stderr, "ds4-glm54: decode failed after %d tokens\n", generated);
-            return false;
+        if (mtp) {
+            int second;
+            int n = glm54_verify(token, &second, &logits);
+            if (n < 1) return false;
+            attempts++;
+            steps += n;
+            if (n == 2) {
+                pairs++;
+                if (!emit_piece(text, second)) return false;
+                if (++generated == limit) break;
+            }
+        } else {
+            logits = glm54_step(token, true);
+            if (!logits) {
+                fprintf(stderr, "ds4-glm54: decode failed after %d tokens\n", generated);
+                return false;
+            }
+            steps++;
         }
-        steps++;
         token = greedy(logits);
         if (token < 0) return false;
     }
     double decode = now_sec() - decode_start;
     fprintf(stderr, "ds4-glm54: prefill %d tokens (%.2f tok/s), generated %d tokens, decode %.2f tok/s\n",
             prompt->len, prefill > 0 ? prompt->len / prefill : 0, generated, decode > 0 ? steps / decode : 0);
+    if (mtp) fprintf(stderr, "ds4-glm54: MTP accepted %d/%d\n", pairs, attempts);
+    return true;
+}
+
+static bool insert_image(const char *root, const char *file, token_vec *prompt, int user_id,
+                         int remaining, ds4_vision_span *image) {
+    char err[256] = {0};
+    uint8_t *data = NULL;
+    size_t len = 0;
+    bool ok = ds4_image_read_file(file, &data, &len, err, sizeof(err)) &&
+              glm54_encode_image(root, data, len, &image->embedding, err, sizeof(err));
+    free(data);
+    if (!ok) {
+        fprintf(stderr, "ds4-glm54: image: %s\n", err);
+        return false;
+    }
+    const int count = image->embedding.token_count;
+    if (count + 2 > remaining) {
+        fprintf(stderr, "ds4-glm54: image does not fit the context\n");
+        return false;
+    }
+    token_vec result = {0};
+    for (int i = 0; i < prompt->len; i++) {
+        token_vec_push(&result, prompt->v[i]);
+        if (prompt->v[i] != user_id) continue;
+        token_vec_push(&result, 154830);
+        image->token_start = result.len;
+        for (int j = 0; j < count; j++) token_vec_push(&result, 154854);
+        token_vec_push(&result, 154831);
+    }
+    token_vec_free(prompt);
+    *prompt = result;
     return true;
 }
 
 static int usage(FILE *out) {
-    fputs("usage: ds4-glm54 -m DIR -p TEXT [-n N] [--raw] [--logits FILE] [--tokenize]\n"
+    fputs("usage: ds4-glm54 -m DIR (-p TEXT | --prompt-file PATH) [-n N] [--raw | --image FILE] [--mtp]\n"
+          "                 [--ctx N] [--prefill-chunk N] [--logits FILE] [--tokenize]\n"
+          "  --ctx N       Set the context capacity (maximum 1048576).\n"
+          "  --prefill-chunk N  Process 1 to 8 prompt tokens together (default 8).\n"
+          "  --image FILE  Insert an image before the user text.\n"
+          "  --nothink     Close the reasoning prefix before generating an answer.\n"
+          "  --mtp         Verify one token from the built-in draft layer.\n"
           "  -n N          Generate up to N tokens (default 32).\n"
           "  --raw         Prefix TEXT with [gMASK]<sop> only.\n"
           "  --logits FILE Save the first 154880 float32 logits to a new file.\n"
@@ -139,43 +194,67 @@ static int usage(FILE *out) {
 }
 
 int main(int argc, char **argv) {
-    const char *root = NULL, *input = NULL, *path = NULL;
-    int limit = 32;
-    bool raw = false, tokenize = false;
+    const char *root = NULL, *input = NULL, *path = NULL, *file = NULL, *prompt_file = NULL;
+    int limit = 32, ctx = 0, chunk = GLM54_BATCH;
+    bool raw = false, tokenize = false, mtp = false, nothink = false;
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
         if (!strcmp(arg, "--help") || !strcmp(arg, "-h")) return usage(stdout);
         if (!strcmp(arg, "--raw")) raw = true;
         else if (!strcmp(arg, "--tokenize")) tokenize = true;
+        else if (!strcmp(arg, "--mtp")) mtp = true;
+        else if (!strcmp(arg, "--nothink")) nothink = true;
         else if (i + 1 == argc) return usage(stderr);
         else if (!strcmp(arg, "-m")) root = argv[++i];
         else if (!strcmp(arg, "-p")) input = argv[++i];
+        else if (!strcmp(arg, "--prompt-file")) prompt_file = argv[++i];
         else if (!strcmp(arg, "--logits")) path = argv[++i];
-        else if (!strcmp(arg, "-n")) {
+        else if (!strcmp(arg, "--image")) file = argv[++i];
+        else if (!strcmp(arg, "-n") || !strcmp(arg, "--ctx") || !strcmp(arg, "--prefill-chunk")) {
             const char *s = argv[++i];
             char *end;
             long n = strtol(s, &end, 10);
             if (!isdigit((unsigned char)*s) || *end || n <= 0 || n > GLM54_CONTEXT) return usage(stderr);
-            limit = (int)n;
+            if (!strcmp(arg, "--ctx")) ctx = (int)n;
+            else if (!strcmp(arg, "-n")) limit = (int)n;
+            else if (n <= GLM54_BATCH) chunk = (int)n;
+            else return usage(stderr);
         } else return usage(stderr);
     }
-    if (!root || !*root || !input || (path && (tokenize || !*path))) return usage(stderr);
+    if (!root || !*root || (input == NULL) == (prompt_file == NULL) || (path && (tokenize || !*path)) ||
+        (file && (tokenize || raw || !*file)) || (raw && nothink)) return usage(stderr);
 
     static ds4_engine text;
     token_vec prompt = {0};
-    char *storage = NULL;
+    char *storage = NULL, *owned = NULL;
     int result = 1;
+    if (prompt_file) {
+        FILE *fp = fopen(prompt_file, "rb");
+        if (!fp) { perror(prompt_file); return 1; }
+        size_t cap = 0;
+        ssize_t n = getdelim(&owned, &cap, 0, fp);
+        bool ok = n > 0 && owned[n-1] != 0 && !ferror(fp);
+        if (fclose(fp) != 0 || !ok) {
+            fprintf(stderr, "ds4-glm54: expected a nonempty text file: %s\n", prompt_file);
+            goto done;
+        }
+        input = owned;
+    }
     g_ds4_shape = DS4_SHAPE_GLM52;
-    if (!init_vocab(&text.vocab, root, &storage)) goto done;
+    if (!glm54_init_vocab(&text.vocab, root, &storage)) goto done;
     if (raw) {
         chat_push_bos_sequence(&text.vocab, &prompt);
         bpe_tokenize_text(&text.vocab, input, &prompt);
     } else {
-        encode_chat_prompt(&text.vocab, NULL, input, DS4_THINK_MAX, &prompt);
+        encode_chat_prompt(&text.vocab, NULL, input, nothink ? DS4_THINK_NONE : DS4_THINK_MAX, &prompt);
     }
     table_free(&text.vocab.token_to_id);
-    if (prompt.len > GLM54_CONTEXT - limit) {
-        fprintf(stderr, "ds4-glm54: prompt and generation exceed %d tokens\n", GLM54_CONTEXT);
+    if (!ctx) {
+        ctx = prompt.len + limit + (file ? 8002 : 0);
+        if (ctx > GLM54_CONTEXT) ctx = GLM54_CONTEXT;
+    }
+    if (prompt.len > ctx - limit) {
+        fprintf(stderr, "ds4-glm54: prompt and generation exceed %d tokens\n", ctx);
         result = 2;
         goto done;
     }
@@ -196,8 +275,11 @@ int main(int argc, char **argv) {
         goto done;
     }
     ds4_acquire_instance_lock();
-    if (glm54_open(root, prompt.len + limit)) {
-        if (generate(&text, &prompt, limit, path)) result = 0;
+    if (glm54_open(root, ctx, mtp)) {
+        ds4_vision_span image = {0};
+        if ((!file || insert_image(root, file, &prompt, text.vocab.user_id, ctx - prompt.len - limit, &image)) &&
+            generate(&text, &prompt, limit, path, chunk, mtp, file ? &image : NULL)) result = 0;
+        ds4_vision_embedding_free(&image.embedding);
         glm54_close();
     } else {
         fprintf(stderr, "ds4-glm54: cannot open checkpoint %s\n", root);
@@ -206,5 +288,7 @@ done:
     token_vec_free(&prompt);
     vocab_free(&text.vocab);
     free(storage);
+    free(owned);
     return result;
 }
+#endif

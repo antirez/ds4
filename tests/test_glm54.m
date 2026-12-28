@@ -1,5 +1,6 @@
 #include "../ds4_glm54_metal.m"
 #include <assert.h>
+#include "test_glm54_cache.inc"
 
 /* First-pass row zero should drop out at 2049. The second bank wraps at 128. */
 static void check_attention(void) {
@@ -74,7 +75,8 @@ int main(void) {
         }
         check_attention();
         check_indexer();
+        check_long_cache();
         glm54_close();
-        puts("GLM-5.4 Metal: dual-bank attention and index rotation passed");
+        puts("GLM-5.4 Metal: dual-bank attention, index rotation and 1M Q8 cache passed");
     }
 }

@@ -1,14 +1,25 @@
-// RadixArk stores one FP32 scale per output channel. K-B and V-B share a matrix.
-struct glm54_projection { uint rows, cols, mode; };
+// Keep vision activations in F32, including the unclamped SwiGLU result.
+template [[host_name("kernel_glm54_vision_mm")]]
+kernel glm53_mul_mm_bf16_t kernel_mul_mm<
+        float, float4x4, simdgroup_float8x8,
+        float, float2x4, simdgroup_float8x8,
+        glm53_bf16_block16, 1, glm53_dequantize_bf16,
+        float, float4x4, float, float2x4>;
 
-kernel void kernel_glm54_project(
+// RadixArk stores one FP32 scale per output channel. K-B and V-B share a matrix.
+struct glm54_projection { uint rows, cols, mode, count; };
+
+template<uint B>
+kernel void kernel_glm54_project_impl(
         constant glm54_projection &a,
         device const uchar *w, device const float *scales,
         device const float4 *x, device float *out,
         uint row [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
     const uint h = row / a.rows, r = row % a.rows;
     const uint source = a.mode == 1 ? h * 448 + 192 + r : row;
-    float sum = 0;
+    const uint stride = a.mode == 2 ? 64 : a.cols / 4;
+    const uint heads = a.mode ? 64 : 1;
+    float sum[B] = {};
     for (uint j = lane; j < a.cols / 4; j += 32) {
         uchar4 code;
         float4 scale;
@@ -22,11 +33,21 @@ kernel void kernel_glm54_project(
             scale = float4(scales[source]);
         }
         float4 v = ds4_e4m3x4_div256(code) * (scale * 256.0f);
-        sum += dot(v, x[h * (a.mode == 2 ? 64 : a.cols / 4) + j]);
+        for (uint t = 0; t < B; t++) {
+            if (t < a.count) sum[t] += dot(v, x[(t * heads + h) * stride + j]);
+        }
     }
-    sum = simd_sum(sum);
-    if (!lane) out[row] = sum;
+    for (uint t = 0; t < B; t++) {
+        if (t >= a.count) break;
+        const float value = simd_sum(sum[t]);
+        if (!lane) out[t * heads * a.rows + row] = value;
+    }
 }
+
+typedef decltype(kernel_glm54_project_impl<1>) glm54_project_fn;
+template [[host_name("kernel_glm54_project")]] kernel glm54_project_fn kernel_glm54_project_impl<1>;
+template [[host_name("kernel_glm54_project_pair")]] kernel glm54_project_fn kernel_glm54_project_impl<2>;
+template [[host_name("kernel_glm54_project_batch")]] kernel glm54_project_fn kernel_glm54_project_impl<8>;
 
 // Each row has adjacent E2M1 pairs and a separate E8M0 scale for every 32 values.
 static inline float glm54_dot(device const ulong *matrix, device const float4 *x,
@@ -50,8 +71,9 @@ kernel void kernel_glm54_expert_up(
         device const float4 *x, device float *mid,
         uint i [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
     device const ulong *m = table + (layer * 256 + ids[i / 2048]) * 6;
-    const float gate = glm54_dot(m, x, i % 2048, 6144, lane);
-    const float up = glm54_dot(m + 2, x, i % 2048, 6144, lane);
+    device const float4 *input = x + i / (8 * 2048) * (6144 / 4);
+    const float gate = glm54_dot(m, input, i % 2048, 6144, lane);
+    const float up = glm54_dot(m + 2, input, i % 2048, 6144, lane);
     if (!lane) mid[i] = (gate / (1.0f + exp(-gate))) * up;
 }
 
@@ -60,9 +82,10 @@ kernel void kernel_glm54_expert_down(
         device const float4 *mid, device const float *weights, device float *shared,
         uint row [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
     float sum = 0;
-    for (uint k = 0; k < 8; k++) {
+    const uint base = (row / 6144) * 8;
+    for (uint k = base; k < base + 8; k++) {
         device const ulong *m = table + (layer * 256 + ids[k]) * 6;
-        sum += glm54_dot(m + 4, mid + k * 512, row, 2048, lane) * weights[k];
+        sum += glm54_dot(m + 4, mid + k * 512, row % 6144, 2048, lane) * weights[k];
     }
     if (!lane) shared[row] += sum;
 }
@@ -141,7 +164,10 @@ kernel void kernel_glm54_index(
 
 kernel void kernel_glm54_blend(
         constant uint2 &skip, device const float *start, device float *end,
-        device const ushort *w, device const ushort *bias, ushort lane [[thread_index_in_simdgroup]]) {
+        device const ushort *w, device const ushort *bias, ushort lane [[thread_index_in_simdgroup]],
+        uint t [[threadgroup_position_in_grid]]) {
+    start += t * 6144;
+    end += t * 6144;
     float sq = 0, dotw = 0;
     for (uint i = lane; i < 6144; i += 32) {
         sq += start[i] * start[i];

@@ -1,0 +1,86 @@
+// Each row holds signed codes followed by one F32 scale per SIMD group of 32.
+static inline void glm54_pack_q8(device uchar *row, uint width, uint i, float x) {
+    const float scale = simd_max(abs(x)) * (1.0f / 127.0f);
+    if ((i & 31) == 0) ((device float *)(row + width))[i / 32] = scale;
+    ((device char *)row)[i] = scale == 0 ? 0 : char(clamp(rint(x / scale), -127.0f, 127.0f));
+}
+
+static inline float4 glm54_load_q8(device const uchar *row, uint width, uint j) {
+    return float4(((device const char4 *)row)[j]) * ((device const float *)(row + width))[j / 8];
+}
+
+kernel void kernel_glm54_store_q8(
+        constant uint &slot, device const float *kv, device const float2 *cs,
+        device uchar *cache, uint tid [[thread_position_in_grid]]) {
+    if (tid >= 576) return;
+    float x;
+    if (tid < 512) x = kv[tid];
+    else {
+        const uint j = (tid - 512) / 2;
+        x = glm54_rotate(((device const float2 *)(kv + 512))[j], cs[j])[tid & 1];
+    }
+    glm54_pack_q8(cache + slot * 648, 576, tid, x);
+}
+
+kernel void kernel_glm54_index_store_q8(
+        constant uint &slot, device const float *key, device uchar *cache,
+        uint tid [[thread_position_in_grid]]) {
+    glm54_pack_q8(cache + slot * 144, 128, tid, key[tid]);
+}
+
+// Four SIMD groups per threadgroup. Each reuses the query across four rows.
+kernel void kernel_glm54_scores_q8(
+        constant uint &visible, device const float *q, device const float *weights,
+        device const uchar *cache, device float *scores,
+        uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    const uint start = tg * 16 + sg * 4;
+    if (start >= visible) return;
+    float4 k[4];
+    for (uint j = 0; j < 4; j++) {
+        const uint slot = min(start + j, visible - 1);
+        k[j] = glm54_load_q8(cache + slot * 144, 128, lane);
+    }
+    float4 acc = 0;
+    for (uint h = 0; h < 32; h++) {
+        const float4 v = ((device const float4 *)q)[32 * h + lane];
+        const float4 s = simd_sum(float4(dot(v, k[0]), dot(v, k[1]), dot(v, k[2]), dot(v, k[3])));
+        if (!lane) {
+#pragma clang fp contract(off)
+            acc += max(s * (1.0f / 64.0f), 0.0f) * weights[h];
+        }
+    }
+    if (!lane) {
+        for (uint j = 0; j < 4 && start + j < visible; j++) scores[start + j] = acc[j];
+    }
+}
+
+kernel void kernel_glm54_attention_q8(
+        constant glm54_attention &a, device const float *q, device const float4 *low,
+        device const float2 *cs, device const uchar *cache, device const uint *ids, device float4 *out,
+        uint h [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+    const float2 qr = glm54_rotate(((device const float2 *)(q + h * 256 + 192))[lane], cs[lane]);
+    const uint first = min(a.pos + 1, 2048u), recent = a.second ? min(a.pos + 1, 128u) : 0;
+    float4 acc[4] = {};
+    float mx = -INFINITY, total = 0;
+    for (uint i = 0; i < first + recent; i++) {
+        // Keep both visits when a selected position also appears in the second bank.
+        const uint slot = i < first ? (a.pos < 2048 ? i : ids[i])
+            : a.capacity + ((a.pos + 1 - recent + i - first) % 128);
+        device const uchar *row = cache + slot * 648;
+        const float2 rot = float2(((device const char2 *)(row + 512))[lane]) *
+            ((device const float *)(row + 576))[16 + lane / 16];
+        float dotq = dot(qr, rot);
+        float4 v[4];
+        for (uint j = 0; j < 4; j++) {
+            v[j] = glm54_load_q8(row, 576, lane + 32 * j);
+            dotq += dot(low[h * 128 + lane + 32 * j], v[j]);
+        }
+        const float z = simd_sum(dotq) * (1.0f / 16.0f), next = max(mx, z);
+        const float prev = exp(mx - next), weight = exp(z - next);
+        for (uint j = 0; j < 4; j++) acc[j] = acc[j] * prev + weight * v[j];
+        total = total * prev + weight;
+        mx = next;
+    }
+    for (uint j = 0; j < 4; j++) out[h * 128 + lane + 32 * j] = acc[j] / total;
+}
