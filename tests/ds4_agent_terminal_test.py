@@ -22,6 +22,35 @@ from wcwidth import wcswidth
 
 def check_fixtures(binary, directory):
     subprocess.run([binary, "--terminal-fixtures", str(directory)], check=True)
+    for fixture, thoughts in (("thinking", ["plan"]), ("thinking-mistral", ["plan", "再見"])):
+        screen = pyte.Screen(80, 8)
+        text = (directory / (fixture + ".ansi")).read_text()
+        pyte.Stream(screen).feed(text.replace("\n", "\r\n"))
+        expected = ["Thinking", *thoughts, "", "answer"]
+        for y, line in enumerate(expected):
+            assert screen.display[y].rstrip() == line, screen.display
+            for x in range(wcswidth(line)):
+                cell = screen.buffer[y][x]
+                assert cell.fg == cell.bg == "default", cell
+                assert cell.italics == (1 <= y <= len(thoughts)), cell
+                assert cell.bold == (y == 0), cell
+        assert not screen.cursor.attrs.italics
+    for fixture in ("thought-open", "thought-code"):
+        screen = pyte.Screen(80, 10)
+        data = (directory / (fixture + ".ansi")).read_bytes()
+        pyte.Stream(screen).feed(data.decode().replace("\n", "\r\n"))
+        lines = [row.rstrip() for row in screen.display]
+        assert lines[:4] == ["Thinking", "Try x.", "```c", "return 42;"], lines
+        assert screen.buffer[3][0].fg != screen.buffer[3][7].fg != "default"
+        answer = screen.buffer[lines.index("answer")][0]
+        assert answer.bold and not answer.italics and answer.fg == "default", answer
+    screen = pyte.Screen(80, 14)
+    data = (directory / "mistral-writing.ansi").read_bytes()
+    pyte.Stream(screen).feed(data.decode().replace("\n", "\r\n"))
+    lines = [row.rstrip() for row in screen.display if row.strip()]
+    assert lines[:3] == ["Thinking", "Plan", "Writing zone.c"], lines
+    assert "write" in lines[3] and "zone.c" in lines[3], lines
+    assert lines[4:] == ["int port = 1053;", '// "café" 🐋 \\u001b[2J', "// still writing"], lines
     data = (directory / "status.ansi").read_bytes()
     screen = pyte.Screen(80, 24)
     stream = pyte.Stream(screen)

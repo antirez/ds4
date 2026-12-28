@@ -134,12 +134,48 @@ static void check_model_layout(const char *path) {
     puts("V4.1 complete model layout: PASS");
 }
 
+/* Adjacent blocks in one row can use different decoders. Use all-one
+ * paths so the last symbol is present even in the final, unaligned byte. */
+static void check_trellis_rows(void) {
+    for (int down = 0; down < 2; ++down) {
+        const unsigned step = down ? 84 : 66;
+        const unsigned offset = down ? 80 : 0;
+        uint16_t data[84];
+        memset(data, 0xff, sizeof(data));
+        data[offset/2] = 0xbc00; /* -1 */
+        data[(offset+step)/2] = 0x3c00;
+        if (down) {
+            data[41] = 0xc000; /* -2 */
+            data[83] = 0;
+        }
+        ds4_model m = {.map = (const uint8_t *)data, .size = sizeof(data)};
+        ds4_tensor t = {.dim = {512}, .bytes = 2*step,
+                        .type = down ? DS4_TENSOR_TQ2_5 : DS4_TENSOR_TQ2};
+        float row[512], original[256];
+        qwen4_ref_row(&m, &t, 0, row);
+        for (int i = 0; i < 256; ++i) {
+            int j = i%16;
+            float expected = down ? ds4_tq25[!j ? 3 : (j&1) ? 35 : 67] :
+                                    ds4_tq2[!j ? 3 : j == 1 ? 64 : 67];
+            if (down && i >= 128) expected *= 2;
+            assert(row[i] == expected);
+        }
+        t.type = down ? DS4_TENSOR_Q2_K : DS4_TENSOR_IQ2_XXS;
+        t.abs_offset = step;
+        t.bytes = step;
+        t.dim[0] = 256;
+        qwen4_ref_row(&m, &t, 0, original);
+        assert(!memcmp(row+256, original, sizeof(original)));
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc == 2) {
         check_model_layout(argv[1]);
         return 0;
     }
     assert(argc == 1);
+    check_trellis_rows();
     run_fixture(0);
     run_fixture(1);
     puts("V4.1 disk-only GGUF extent: PASS");
