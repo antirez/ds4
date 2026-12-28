@@ -8230,13 +8230,13 @@ static char *agent_test_stream_capture(agent_tool_syntax syntax,
 
 static void test_agent_mistral_tool_calls(void) {
     const char *chunks[] = {"[THINK]", "plan", "[/THINK]", "[TOOL_CALLS]", "bash", "[ARGS]",
-        "{\"command\":\"echo \\\"[TOOL_CALLS]\\\"\\n\",\"refresh_sec\": 2}",
+        "{\"command\":\"echo \\\"[TOOL_CALLS] </", "s>\\\"\\n\",\"refresh_sec\": 2}",
         "[TOOL_CALLS]", "read", "[ARGS]", "{\"path\":\"README.md\"}"};
     agent_dsml_parser p;
     char *out = agent_test_stream_capture(AGENT_TOOL_SYNTAX_MISTRAL5, chunks,
                                           sizeof(chunks)/sizeof(chunks[0]), &p, NULL);
     AGENT_TEST_ASSERT(p.state == AGENT_DSML_DONE && p.calls.len == 2);
-    AGENT_TEST_ASSERT(!strcmp(agent_tool_arg_value(&p.calls.v[0], "command"), "echo \"[TOOL_CALLS]\"\n"));
+    AGENT_TEST_ASSERT(!strcmp(agent_tool_arg_value(&p.calls.v[0], "command"), "echo \"[TOOL_CALLS] </s>\"\n"));
     AGENT_TEST_ASSERT(!strcmp(agent_tool_arg_value(&p.calls.v[0], "refresh_sec"), "2"));
     AGENT_TEST_ASSERT(!strcmp(p.calls.v[1].name, "read"));
     AGENT_TEST_ASSERT(!strstr(out, "[TOOL_CALLS]"));

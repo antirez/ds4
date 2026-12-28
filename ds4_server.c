@@ -4111,9 +4111,7 @@ static bool request_tokenize_multimodal_prompt(ds4_engine *e, server *s,
             ok = false;
             break;
         }
-        char *prefix = xstrndup(cursor, (size_t)(marker - cursor));
-        ds4_tokenize_rendered_chat(e, prefix, &r->prompt);
-        free(prefix);
+        tokenize_prompt_slice(e, &r->prompt, &r->literals, r->prompt_text, cursor, marker);
         if (defer) {
             ds4_vision_embedding meta;
             bool hit = server_image_metadata(s, inputs[i], &meta);
@@ -19599,7 +19597,7 @@ static void test_mistral5_malformed_call_group(void) {
 }
 
 static void test_mistral5_tool_round_trip(void) {
-    const char *calls = "[TOOL_CALLS]read[ARGS]{\"path\":\"[TOOL_CALLS]\",\"data\":[\"</tool_call>\",\"[ARGS]\"]}"
+    const char *calls = "[TOOL_CALLS]read[ARGS]{\"path\":\"[TOOL_CALLS]\",\"data\":[\"</tool_call>\",\"</s>\",\"[ARGS]\"]}"
                         "[TOOL_CALLS]list[ARGS]{}";
     char *content = NULL, *reason = NULL;
     tool_calls parsed = {0};
@@ -19615,7 +19613,7 @@ static void test_mistral5_tool_round_trip(void) {
     mistral_note_control(&r.mistral, "[ARGS]", strstr(raw.ptr, "[ARGS]{}") - raw.ptr, false);
     TEST_ASSERT(parse_mistral5_generated_message_ex(raw.ptr, &r.mistral, true, &content, &reason, &parsed));
     TEST_ASSERT(!strcmp(content, "ok") && !strcmp(reason, "plan") && parsed.len == 2);
-    TEST_ASSERT(!strcmp(parsed.v[0].arguments, "{\"path\":\"[TOOL_CALLS]\",\"data\":[\"</tool_call>\",\"[ARGS]\"]}"));
+    TEST_ASSERT(!strcmp(parsed.v[0].arguments, "{\"path\":\"[TOOL_CALLS]\",\"data\":[\"</tool_call>\",\"</s>\",\"[ARGS]\"]}"));
     TEST_ASSERT(!strcmp(parsed.v[1].name, "list"));
     char *suffix = build_tool_checkpoint_suffix(&r, content, reason, &parsed);
     buf_puts(&raw, "</s>");
