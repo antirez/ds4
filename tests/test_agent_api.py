@@ -56,7 +56,24 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b'{"choices":[{"message":{"content":"plain OK"},"finish_reason":"stop"}]}')
             return
         self.wfile.write(b': ping\r\n\r\n')
-        if case == 'chat' and req['messages'][-1]['content'] == 'Run the check.':
+        used = 100
+        if case == 'compact':
+            if 'tools' not in req:
+                # The provider counts private thinking against max_tokens too.
+                send(reasoning="private summary reasoning")
+                if req['max_tokens'] >= 5195:
+                    send(content="Keep this handoff.")
+                    send("stop")
+                else:
+                    send("length")
+            elif len(self.server.requests) == 1:
+                used = 115096
+                send(tool_calls=[call(0, '{"command":"echo once >> marker"}', 'bash')])
+                send("tool_calls")
+            else:
+                send(content="Continued.")
+                send("stop")
+        elif case == 'chat' and req['messages'][-1]['content'] == 'Run the check.':
             # Leave a marker that catches accidental re-execution during replay.
             command = 'echo once >> marker; echo SAPPHIRE482'
             send(tool_calls=[call(0, json.dumps({'command': command}), 'bash')])
@@ -94,7 +111,7 @@ class Handler(BaseHTTPRequestHandler):
             if case == 'late_call':
                 delta['tool_calls'] = [call(0, '{}')]
             choices.append({'index': 0, 'delta': delta, 'finish_reason': reason})
-        event({'choices': choices, 'usage': {'prompt_tokens': 100, 'completion_tokens': 5}})
+        event({'choices': choices, 'usage': {'prompt_tokens': used, 'completion_tokens': 5}})
         if case != 'missing_done':
             self.wfile.write(b'data: [DONE]\n\n')
 
@@ -114,7 +131,7 @@ def server():
 
 def test_cases():
     with server() as (url, requests):
-        for model in ['tools', 'usage_finish', 'conflict', 'late_text', 'late_call',
+        for model in ['tools', 'usage_finish', 'compact', 'conflict', 'late_text', 'late_call',
                       'length', 'disconnect', 'missing_done', 'malformed', 'error', 'plain']:
             with tempfile.TemporaryDirectory() as tmp:
                 home = Path(tmp)
@@ -126,6 +143,8 @@ def test_cases():
                 cmd = [binary, '--api', url, '-m', model, '--non-interactive',
                        '--trace', 'trace', '-p', 'some input', '--seed', '4294967299',
                        '--min-p', '0.05', '-n', '2048']
+                if model == 'compact':
+                    cmd += ['--ctx', '131072', '--think']
                 result = subprocess.run(cmd, env=env, capture_output=True, timeout=15, cwd=tmp)
                 output = (result.stdout + result.stderr).decode()
                 assert requests, output
@@ -149,6 +168,13 @@ def test_cases():
                     assert key not in str(messages) and 'hidden reasoning' not in str(messages)
                     data = messages[-1]['content'][1]['image_url']['url']
                     assert base64.b64decode(data.split(',')[1]) == image
+                elif model == 'compact':
+                    assert result.returncode == 0 and len(requests) == 3, output
+                    assert requests[1][2]['max_tokens'] == 8192
+                    assert requests[2][2]['max_tokens'] == 2048
+                    assert 'Keep this handoff.' in str(requests[2][2]['messages'])
+                    assert 'private summary reasoning' not in output + str(requests[2][2])
+                    assert (home / 'marker').read_text() == 'once\n'
                 elif model == 'plain':
                     assert result.returncode == 0 and 'plain OK' in output, output
                 else:

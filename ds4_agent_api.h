@@ -474,7 +474,15 @@ static char *api_request(agent_worker *w, bool summary) {
         api_quote(&b, prompt);
         free(prompt);
         agent_buf_puts(&b, "}]");
-        api_number(&b, "max_tokens", agent_compact_summary_budget(cfg->gen.ctx_size));
+        /* Chat Completions charges thinking and the visible summary to one
+         * limit. Allow the same extra thinking as local compaction, leaving
+         * space for the handoff prompt. Only r.text survives compaction. */
+        int budget = agent_compact_summary_budget(cfg->gen.ctx_size);
+        int64_t extra = cfg->gen.ctx_size - a->used - budget - 512;
+        if (extra > AGENT_COMPACT_THINK_MAX_TOKENS)
+            extra = AGENT_COMPACT_THINK_MAX_TOKENS;
+        if (extra > 0) budget += (int)extra;
+        api_number(&b, "max_tokens", budget);
     } else {
         agent_buf_puts(&b, "],\"tools\":");
         agent_buf_puts(&b, a->tools);
