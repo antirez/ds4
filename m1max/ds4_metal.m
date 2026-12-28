@@ -1898,7 +1898,7 @@ static void report_doorbell_hist(void) {
     const uint32_t *r = (const uint32_t *)[doorbell_hist_rec contents]; static uint32_t v[64][4096]; static uint32_t doorbell_hist_counts[64]; uint64_t lg[33] = {0}, tot = 0, big3 = 0, big4 = 0, n = 0;
     for (uint32_t k = 0; k < 65536u; k++) { if (!r[k]) continue; const uint32_t p = r[k] - 1u, l = doorbell_hist_layer[k] < 64u ? doorbell_hist_layer[k] : 63u; n++; tot += p; if (p > 1000u) big3 += p; if (p > 10000u) big4 += p;
         int b = 0; while (b < 32 && (1u << b) <= p) b++; lg[b]++; if (doorbell_hist_counts[l] < 4096u) v[l][doorbell_hist_counts[l]++] = p; }
-    ((void)0); for (int b = 0; b <= 32; b++) if (lg[b]) ((void)0); fprintf(stderr, "\n");
+    ((void)0); for (int b = 0; b <= 32; b++) if (lg[b]) ((void)0); 
     for (uint32_t l = 0; l < 64u; l++) { if (!doorbell_hist_counts[l]) continue; uint32_t *a = v[l]; const uint32_t c = doorbell_hist_counts[l];
         qsort(a, c, sizeof *a, doorbell_hist_cmp);
         uint64_t sm = 0; for (uint32_t i = 0; i < c; i++) sm += a[i];
@@ -2429,16 +2429,6 @@ static uint64_t ds4_gpu_system_memory_bytes(void) {
     return len == sizeof(bytes) ? bytes : 0;
 }
 
-static void ds4_gpu_print_device_summary(void) {
-    const char *name = g_device.name ? [g_device.name UTF8String] : "unknown Metal device";
-    uint64_t mem = ds4_gpu_system_memory_bytes();
-    if (mem) {
-        double gib = (double)mem / 1024.0 / 1024.0 / 1024.0;
-        fprintf(stderr, "ds4: Metal device %s, %.2f GiB RAM\n", name, gib);
-    } else {
-        fprintf(stderr, "ds4: Metal device %s\n", name);
-    }
-}
 
 #define DS4_METAL_MAX_MODEL_VIEWS 4096
 /* Compatibility fallback for callers that cannot provide a parsed GGUF tensor
@@ -2770,11 +2760,6 @@ static int ds4_gpu_tensor_prepare_free(
 
 static void ds4_gpu_tensor_tracking_reset(void) {
     pthread_mutex_lock(&g_tensor_mu);
-    if (g_tensor_live_count != 0) {
-        fprintf(stderr,
-                "ds4: Metal cleanup discarded %zu live tensor handles\n",
-                g_tensor_live_count);
-    }
     free(g_tensor_live_slots);
     g_tensor_live_slots = NULL;
     g_tensor_live_cap = 0;
@@ -3151,7 +3136,7 @@ static void report_gpu_ledger(void) {
             if (e->end > pe) pe = e->end;
         }
         for (int l = 0; l < 64; l++) if (ln[l]) ((void)0);
-        fprintf(stderr, "\n");
+        
         FILE *f = fopen(gpu_ledger_dump_path, "w");
         if (f) {
             for (uint32_t i = 0; i < gpu_ledger_count; i++) { const gpu_ledger_entry *e = &gpu_ledger[i];
@@ -3603,7 +3588,7 @@ static int llms_m3_site(int site) {
     if (ds4_gpu_device_name_contains("M3")) return 1;
     if (llms_m3_mask < 0) { const char *e = getenv("LLMS_DS4_M3_PATHS"); llms_m3_mask = e && *e ? (int)strtol(e, NULL, 16) : 0;
         if (llms_m3_mask) { ((void)0);
-            atexit_b(^{ ((void)0); for (int q = 0; q < 16; q++) if (llms_m3_true[q]) ((void)0); fprintf(stderr, "\n"); }); } }
+            atexit_b(^{ ((void)0); for (int q = 0; q < 16; q++) if (llms_m3_true[q]) ((void)0);  }); } }
     if (site < 0 || site > 15 || !((llms_m3_mask >> site) & 1)) return 0;
     { char nm[8]; snprintf(nm, sizeof nm, "m3p%d", site); if (llms_alt_off(nm)) return 0; }
     llms_m3_true[site]++; return 1;
@@ -4920,8 +4905,6 @@ static void ds4_gpu_detect_metal4_features(void) {
                 if (!g_metal4_tensor_api_enabled) {
                     fprintf(stderr, "ds4: Metal 4 tensor API probe failed; using legacy Metal kernels\n");
                 }
-            } else {
-                fprintf(stderr, "ds4: Metal 4 tensor API disabled for pre-M5/pre-A19 devices\n");
             }
         }
     }
@@ -6414,10 +6397,6 @@ void ds4_gpu_set_glm_model(bool enabled) {
 void ds4_gpu_set_ssd_streaming(bool enabled) {
     g_ssd_streaming_mode = enabled ? 1 : 0;
     ds4_gpu_stream_expert_cache_clear_all(1);
-    if (g_ssd_streaming_mode) {
-        fprintf(stderr,
-                "ds4: Metal SSD streaming mode enabled; full model residency and warmup are skipped\n");
-    }
 }
 
 static unsigned long slot_prefetch_calls, slot_prefetch_installs;
@@ -7318,7 +7297,7 @@ void ds4_gpu_llms_alt_force(const char *names) { snprintf(alt_forced_names, size
 static const char *alt_census_names[256];
  static uint64_t alt_census_queries[256], alt_census_offs[256];
  static int alt_census_state = -1;
-static void report_alt_census(void) { ((void)0); for (int i = 0; i < 256; i++) if (alt_census_names[i]) ((void)0); fprintf(stderr, "\n"); }
+static void report_alt_census(void) { ((void)0); for (int i = 0; i < 256; i++) if (alt_census_names[i]) ((void)0);  }
 static int alt_off_lookup(const char *name);
 static int wnn;
  static char wn[64][40];
@@ -7371,7 +7350,7 @@ static int alt_off_lookup(const char *name) {
             }
         }
         if (wnn) { ((void)0);
-                   atexit_b(^{ ((void)0); for (int k = 0; k < wnn; k++) ((void)0); fprintf(stderr, "\n"); }); }
+                   atexit_b(^{ ((void)0); for (int k = 0; k < wnn; k++) ((void)0);  }); }
     }
 
     {
@@ -8836,7 +8815,6 @@ static int ds4_gpu_init_unguarded(void) {
         }
         ck_start();
         ds4_gpu_timeline_probe(g_device);
-        ds4_gpu_print_device_summary();
         ds4_gpu_detect_metal4_features();
 
         g_queue = [g_device newCommandQueueWithMaxCommandBufferCount:256];
@@ -8923,14 +8901,6 @@ static int ds4_gpu_init_unguarded(void) {
         if (drift_norm_unify)     macros[@"DS4_METAL_NORM_RSQRT_DISABLE"] = @"1";
         if (drift_kv_raw_f32)     macros[@"DS4_METAL_KV_RAW_F32"]         = @"1";
         if (drift_rope_exp2_log2) macros[@"DS4_METAL_ROPE_EXP2_LOG2"]     = @"1";
-        fprintf(stderr,
-                "ds4: drift-patch flags hc_stable=%s norm_unify=%s kv_raw_f32=%s rope_exp2_log2=%s math_safe=%s tensor_matmul=%s\n",
-                drift_hc_stable      ? "on"  : "off",
-                drift_norm_unify     ? "on"  : "off",
-                drift_kv_raw_f32     ? "on"  : "off",
-                drift_rope_exp2_log2 ? "on"  : "off",
-                drift_math_safe      ? "on"  : "off",
-                g_metal4_tensor_api_enabled ? "on" : "off");
         {
             const char *lv = getenv("LLMS_DS4_MTL_LANG");
             if (lv && *lv) { int ma = 0, mi = 0; if (sscanf(lv, "%d.%d", &ma, &mi) == 2) options.languageVersion = (MTLLanguageVersion)(((NSUInteger)ma << 16) + (NSUInteger)mi); }
@@ -8992,7 +8962,7 @@ static int ds4_gpu_init_unguarded(void) {
                             {   int grp = 0; char *gs = NULL;
                                 for (char *gt = strtok_r(db, "|", &gs); gt && grp < 16; gt = strtok_r(NULL, "|", &gs), grp++) {
                                     char *ns = NULL; for (char *t = strtok_r(gt, ",", &ns); t && dup_name_count < 64; t = strtok_r(NULL, ",", &ns)) { dup_name_group[dup_name_count] = grp; snprintf(dup_names[dup_name_count++], 96, "%s", t); } }
-                                if (grp > 1) atexit_b(^{ ((void)0); for (int g = 0; g < 16; g++) if (dup_group_dispatches[g]) ((void)0); fprintf(stderr, "\n"); }); }
+                                if (grp > 1) atexit_b(^{ ((void)0); for (int g = 0; g < 16; g++) if (dup_group_dispatches[g]) ((void)0);  }); }
                             atexit_b(^{ ((void)0); });
                             if (!(sk && *sk)) sk = "none"; }
                     }
@@ -9001,7 +8971,7 @@ static int ds4_gpu_init_unguarded(void) {
                         {   int grp = 0; char *gs = NULL;
                             for (char *gt = strtok_r(buf, "|", &gs); gt && grp < 16; gt = strtok_r(NULL, "|", &gs), grp++) {
                                 char *ns = NULL; for (char *t = strtok_r(gt, ",", &ns); t && skip_name_count < 64; t = strtok_r(NULL, ",", &ns)) { skip_name_group[skip_name_count] = grp; snprintf(skip_names[skip_name_count++], 96, "%s", t); } }
-                            if (grp > 1) atexit_b(^{ ((void)0); for (int g = 0; g < 16; g++) if (skip_group_dispatches[g]) ((void)0); fprintf(stderr, "\n"); }); }
+                            if (grp > 1) atexit_b(^{ ((void)0); for (int g = 0; g < 16; g++) if (skip_group_dispatches[g]) ((void)0);  }); }
                         atexit_b(^{ ((void)0); });
                         if (!(e && *e && *e != '0')) e = "1";
                     }
@@ -12355,7 +12325,7 @@ static void inload_report(void) {
     for (int b = 0; b + 1 < 7; b++) { np = 0; for (unsigned k = bins[b]; k < bins[b + 1]; k++) for (unsigned i = 0; i < inload_gn[k] && np < 4096u * 8u; i++) pool[np++] = inload_g[k][i];
         if (np) ((void)(bins[b]), (void)(bins[b + 1] - 1), (void)(np), (void)(inload_med(pool, np)), (void)(inload_warm_ms > 0 ? inload_med(pool, np) / inload_warm_ms : 0.0)); }
     ((void)0); for (unsigned k = 0; k < 12; k++) if (inload_gn[k]) ((void)(inload_warm_ms > 0 ? inload_med(inload_g[k], inload_gn[k]) / inload_warm_ms : 0.0));
-    fprintf(stderr, "\n");
+    
     {
         static float pool2[INL2_G]; const float sb[7] = { 0, 100, 250, 500, 750, 1000, 1e9 }, eb[7] = { 0, 50, 100, 200, 400, 800, 1e9 };
         for (int b = 0; b + 1 < 7; b++) { unsigned np = 0; for (unsigned i = 0; i < inl2_n; i++) if (inl2_t[i] >= sb[b] && inl2_t[i] < sb[b + 1]) pool2[np++] = inl2_d[i];
@@ -12365,7 +12335,7 @@ static void inload_report(void) {
             for (unsigned i = 0; i < inl2_n; i++) { const uint32_t c = inl2_call[i]; if (c >= INL2_C || inl2_end[c] <= inl2_beg[c]) continue;
                 const double before = inl2_end[c] - (inl2_beg[c] + inl2_t[i]); if (before >= eb[b] && before < eb[b + 1]) pool2[np++] = inl2_d[i]; }
             if (np) ((void)(eb[b]), (void)(eb[b + 1] > 1e8 ? 9999.0 : eb[b + 1]), (void)(np), (void)(inload_warm_ms > 0 ? inload_med(pool2, np) / inload_warm_ms : 0.0)); }
-        fprintf(stderr, "\n"); }
+         }
 }
 static void *inload_thread(void *arg) {
     (void)arg; pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0); pthread_setname_np("llms.inload");
@@ -12433,7 +12403,7 @@ static void report_ane_dense_evdist(void) {
     float first[10]; unsigned nf = n < 10u ? n : 10u; for (unsigned k = 0; k < nf; k++) first[k] = ane_dense_ev_ms[k];
     static float sorted_ms[8192]; memcpy(sorted_ms, ane_dense_ev_ms, n * sizeof(float)); qsort(sorted_ms, n, sizeof(float), cmp_float_asc);
     unsigned o5 = 0, o20 = 0; for (unsigned k = 0; k < n; k++) { if (sorted_ms[k] > 5.0f) o5++; if (sorted_ms[k] > 20.0f) o20++; }
-    for (unsigned k = 0; k < nf; k++) ((void)0); fprintf(stderr, "\n"); }
+    for (unsigned k = 0; k < nf; k++) ((void)0);  }
 static uint64_t ane_dense_post_waits;
  static double ane_dense_post_wait_ms;
  static const uint32_t ane_dense_poll_cap = 6000000u;
@@ -20513,7 +20483,7 @@ static uint64_t keyprobe_stored[7], keyprobe_requested[7];
 static void report_keyprobe(void) {
     static const char *nm[7] = {"map", "size", "gate", "up", "down", "gate bytes", "down bytes"};
     for (int i = 0; i < 7; i++) ((void)0);
-    fprintf(stderr, "\n");
+    
     if (keyprobe_have_first) for (int i = 0; i < 7; i++) ((void)0);
 }
 static int ds4_gpu_stream_expert_cache_entry_matches(
@@ -20713,7 +20683,7 @@ ds4_gpu_stream_expert_cache_install_loaded(
         g_stream_expert_cache_bytes += logical_bytes;
     }
     { static int layer_misses_state = -1; static uint64_t layer_misses_counts[64]; if (layer_misses_state < 0) { layer_misses_state = getenv("LLMS_DS4_LAYER_MISSES") != NULL;
-          if (layer_misses_state) atexit_b(^{ ((void)0); for (uint32_t L = 0; L < 43u; L++) ((void)0); fprintf(stderr, "\n"); }); }
+          if (layer_misses_state) atexit_b(^{ ((void)0); for (uint32_t L = 0; L < 43u; L++) ((void)0);  }); }
       if (layer_misses_state && layer < 64u) layer_misses_counts[layer]++; }
     g_stream_expert_cache_misses++; sp_bcur->ctx_misses++;
     note_round0(layer, expert, model_map, model_size, gate_abs_offset, up_abs_offset, down_abs_offset, gate_expert_bytes, down_expert_bytes, 1);
@@ -22148,7 +22118,7 @@ static int route_det_on(void) {
 }
 static void report_batch_split(void) { ((void)0); }
 static void report_pair_lists(void) { ((void)0);
-    { ((void)0); for (int r = 1; r < 18; r++) ((void)0); fprintf(stderr, "\n"); }
+    { ((void)0); for (int r = 1; r < 18; r++) ((void)0);  }
     if (dedup2_singles + dedup2_doubles) ((void)0);
     if (dedup4_quads + dedup4_allhit) ((void)0); }
 static int pair_list_mode(void) {
@@ -22400,7 +22370,7 @@ static int ds4_gpu_stream_expert_cache_prepare_selected_batch(
                     for (int pf = 1; pf >= 0; pf--) for (int hl = 0; hl < 2; hl++) {
                         if (!reuse_census_calls[pf][hl]) continue;
                         for (int b = 0; b < 7; b++) ((void)0);
-                        fprintf(stderr, "\n"); } }); } }
+                         } }); } }
         if (ok && reuse_census_state && layer < 40u && !peek_in_progress) {
             const uint32_t ph = __atomic_load_n(&timeline_phase, __ATOMIC_RELAXED); const int pf = ph == 2u || ph == 3u, hl = layer >= 20u;
             uint32_t nd = 0;
@@ -22410,7 +22380,7 @@ static int ds4_gpu_stream_expert_cache_prepare_selected_batch(
             { static uint64_t reuse_exact_counts[2][2][65]; static int rex_rep;
               if (!rex_rep++) atexit_b(^{ for (int pf2 = 1; pf2 >= 0; pf2--) for (int hl2 = 0; hl2 < 2; hl2++) { uint64_t tot = 0; for (int k = 1; k <= 64; k++) tot += reuse_exact_counts[pf2][hl2][k];
                   if (!tot) continue; ((void)0);
-                  for (int k = 1; k <= 64; k++) if (reuse_exact_counts[pf2][hl2][k]) ((void)0); fprintf(stderr, "\n"); } });
+                  for (int k = 1; k <= 64; k++) if (reuse_exact_counts[pf2][hl2][k]) ((void)0);  } });
               for (uint32_t x = 0; x < n_total_expert && x < 384u; x++) { const uint32_t f = frequency[x]; if (f) reuse_exact_counts[pf][hl][f > 64u ? 64u : f]++; } }
         }
     }
@@ -25728,7 +25698,7 @@ int ds4_gpu_matmul_q8_0_legacy_tensor(
                         if (s1why < 0) { const char *e = getenv("LLMS_DS4_S1WHY"); s1why = e && *e && *e != '0';
                             if (s1why) atexit_b(^{ ((void)0);
                                                    for (int i = 0; i < s1w_k; i++) ((void)0);
-                                                   fprintf(stderr, "\n"); }); }
+                                                    }); }
                         if (s1why && in_dim == 1280u && out_dim <= 1024u && n_tok >= 2u && n_tok <= 4u) {
                             s1w_n++; const size_t l1 = strlen(name); const int fx = l1 >= 4 && !strcmp(name + l1 - 4, "_fxh");
                             if (!hx_use) s1w_nohx++;
@@ -26624,7 +26594,7 @@ int ds4_gpu_matmul_q8_0_decode_rows_exact_tensor(
                         if (s1why < 0) { const char *e = getenv("LLMS_DS4_S1WHY"); s1why = e && *e && *e != '0';
                             if (s1why) atexit_b(^{ ((void)0);
                                                    for (int i = 0; i < s1w_k; i++) ((void)0);
-                                                   fprintf(stderr, "\n"); }); }
+                                                    }); }
                         if (s1why && in_dim == 1280u && out_dim <= 1024u && n_rows >= 2u && n_rows <= 4u) {
                             s1w_n++; const size_t l1 = strlen(name); const int fx = l1 >= 4 && !strcmp(name + l1 - 4, "_fxh");
                             if (!hx_use) s1w_nohx++;
@@ -27521,7 +27491,7 @@ static int encode_t4(id<MTLComputeCommandEncoder> enc, int f32, const void *args
         if (guards_census_state < 0) { const char *ge = getenv("LLMS_DS4_GUARDS"); guards_census_state = ge && *ge && *ge != '0';
             if (guards_census_state) atexit_b(^{ ((void)0);
                                 for (int i = 0; i < t4_entry_census_count; i++) ((void)0);
-                                fprintf(stderr, "\n"); }); }
+                                 }); }
         if (guards_census_state) {
             const uint64_t in_dim = args_len == sizeof(ds4_gpu_q8_0_matvec_args) ? (uint64_t)((const ds4_gpu_q8_0_matvec_args *)args)->ne00 : 0ull;
             const uint64_t key[5] = { n_tok, out_dim, in_dim, (uint64_t)f32, (uint64_t)__atomic_load_n(&timeline_phase, __ATOMIC_RELAXED) };
@@ -48725,7 +48695,7 @@ static uint32_t lookahead_take(const float *score, uint32_t L1, uint32_t nt, con
             if (calibration_state) atexit_b(^{ static const char *nm[7] = {"<.01", ".01-.02", ".02-.05", ".05-.10", ".10-.20", ".20-.50", ">=.50"};
                 for (int b = 0; b < 7; b++) { const uint64_t u = calibration_used_by_bin[b], n = calibration_unused_by_bin[b];
                     ((void)0); }
-                fprintf(stderr, "\n"); }); }
+                 }); }
         (int)(calibration_state);
     })) for (uint32_t r = 0; r < nt; r++) { int in = 0; for (uint32_t i = 0; i < nn; i++) if ((uint32_t)top[i] == r) { in = 1; break; } if (!in && score[r] > outside) outside = score[r]; }
     uint32_t w = 0;
@@ -49304,7 +49274,7 @@ static uint64_t lag_steps, lag_pairs, lag_rows, lag_prepares, lag_prepare_failur
 static double lag_prepare_ms;
 static id<MTLComputePipelineState> lag_add_pipeline;
 static void report_lag(void) {
-    ((void)0); for (int L = lag_first_layer; L <= lag_last_layer; L++) ((void)0); fprintf(stderr, "\n");
+    ((void)0); for (int L = lag_first_layer; L <= lag_last_layer; L++) ((void)0); 
 }
 int ds4_gpu_llms_lag_cfg(uint32_t n_embd, uint32_t n_ff, uint32_t n_used, int *lo, int *hi, int *d) {
     if (lag_configured < 0) {
@@ -49850,7 +49820,7 @@ static void add_edf_time(int k, double us) { int b = 0; double v = 8.0; while (b
 static void report_edf_time(void) {
     static const char *nm[8] = { "serve, no load (ALT on or none)", "serve, loaded (ALT on or none)", "release -> next post seen (within a token; ALT on or none)", "token boundary (ALT on or none)", "token boundary (ALT off)", "within a token (ALT off)", "serve, no load (ALT off)", "serve, loaded (ALT off)" };
     for (int k = 0; k < 8; k++) { ((void)0);
-        for (int b = 0; b < 12; b++) ((void)0); fprintf(stderr, "\n"); }
+        for (int b = 0; b < 12; b++) ((void)0);  }
 }
 static int g_llms_efo;
 static double g_llms_efo_after;

@@ -731,7 +731,7 @@ static void save(void) { char s[512], sha[41], p[PATH_MAX]; if (!title[0]) { put
 static void leave(void) {
     for (int i = 0; i < going_n; i++) kill(-going[i], SIGTERM); if (going_n) usleep(100000); for (int i = 0; i < going_n; i++) kill(-going[i], SIGKILL);
     if (tty) { if (alive) { char s[64]; snprintf(s, sizeof s, "\r%s\x1b[J", ""); if (live_row) printf("\x1b[%dA", live_row); fputs(s, stdout); } printf("\x1b[?2004l\x1b[0m"); fflush(stdout); tcsetattr(0, TCSANOW, &cooked); alive = false; }
-    if (hands[0]) { char *q[] = {"/bin/sh", "-c", "cd \"$HANDS\" 2>/dev/null && /bin/rm -rf -- v s log said ask out.* before* held* owed swapped merged doc; cd / && /bin/rmdir \"$HANDS\"", NULL}; pid_t k = fork(); if (!k) { setenv("HANDS", hands, 1); execv(q[0], q); _exit(1); } if (k > 0) waitpid(k, NULL, 0); }
+    if (hands[0]) { char *q[] = {"/bin/rm", "-rf", "--", hands, NULL}; pid_t k = fork(); if (!k) { execv(q[0], q); _exit(1); } if (k > 0) waitpid(k, NULL, 0); }
 }
 
 int main(int argc, char **argv) {

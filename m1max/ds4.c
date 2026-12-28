@@ -11388,8 +11388,6 @@ static DS4_MAYBE_UNUSED bool ds41_graph_alloc(ds41_gpu_graph *g, const ds4_model
 #undef DS41_CARRY_ALLOC
     ds41_graph_reset(g);
     if (!owner_workspace && !workspace_owner) workspace_owner = g;
-    fprintf(stderr, "ds4: V4.1 static context buffers %.2f MiB (ctx=%u), Engram disk-only%s\n",
-            (double)g->allocation_bytes / 1048576.0, ctx, owner_workspace ? " (llms: prefill workspace shared)" : "");
     return true;
 fail:
     ds41_graph_free(g);
@@ -11401,7 +11399,7 @@ static bool ds41_bf16_at(ds4_gpu_tensor *x, uint32_t width, int line) {
     static int on = -1; if (on < 0) { on = getenv("LLMS_DS4_BF16_SITES") != NULL;
         if (on) atexit_b(^{ ((void)0); for (int k = 0; k < 12; k++) { int bi = -1; uint64_t bv = 0;
             for (int i = 0; i < 100000; i++) if (bf16_site_calls[i] > bv) { bv = bf16_site_calls[i]; bi = i; }
-            if (bi < 0) break; ((void)0); bf16_site_calls[bi] = 0; } fprintf(stderr, "\n"); }); }
+            if (bi < 0) break; ((void)0); bf16_site_calls[bi] = 0; }  }); }
     if (on && line > 0 && line < 100000) bf16_site_calls[line]++;
     return ({
         (bool)(ds4_gpu_dsv41_quantize(x, width, 1, DS4_V41_BF16) != 0);
@@ -19244,8 +19242,8 @@ static void report_drafter(void) {
     if (g_dsp.on != 1) return;
     {
         uint64_t hs = 0; for (int k = 0; k <= 5; k++) hs += g_dspb_hist[k];
-        if (hs) { ((void)0); for (int k = 0; k <= 5; k++) ((void)0); fprintf(stderr, "\n"); }
-        if (hs) { ((void)0); for (int a = 1; a <= 5; a++) { uint64_t t2 = 0; for (int k = 0; k <= a; k++) t2 += g_dspb_hist2[a][k]; if (!t2) continue; ((void)0); for (int k = 0; k <= a; k++) ((void)0); ((void)0); } fprintf(stderr, "\n"); }
+        if (hs) { ((void)0); for (int k = 0; k <= 5; k++) ((void)0);  }
+        if (hs) { ((void)0); for (int a = 1; a <= 5; a++) { uint64_t t2 = 0; for (int k = 0; k <= a; k++) t2 += g_dspb_hist2[a][k]; if (!t2) continue; ((void)0); for (int k = 0; k <= a; k++) ((void)0); ((void)0); }  }
     }
     const double tok = (double)(g_dsp.cycles + g_dsp.accepts);
 }
@@ -20648,100 +20646,6 @@ static uint64_t glm_graph_streaming_active_model_bytes(
 static uint64_t ds4_engine_streaming_transient_guard_bytes(
         const ds4_engine *e) { CUT(43880); }
 
-static void ds4_engine_print_startup_memory(
-        const ds4_engine *e,
-        int               ctx_size) {
-    if (!e || ctx_size <= 0) return;
-
-    ds4_context_memory mem;
-    {
-        mem = ds4_context_memory_estimate_with_prefill_mode(e->backend,
-                                                            ctx_size,
-                                                            e->prefill_chunk,
-                                                            e->ssd_streaming);
-    }
-    const uint64_t kv_bytes =
-        ds4_add_sat_u64(mem.raw_bytes, mem.compressed_bytes);
-    const uint64_t dynamic_expert_cache_bytes =
-        ds4_engine_dynamic_expert_cache_bytes(e);
-    const uint64_t expert_reserved_bytes =
-        e->ssd_streaming_prefill_headroom_bytes;
-    uint64_t resident_model_bytes = e->startup_model_span_bytes;
-    if (e->ssd_streaming_static_decode_map &&
-        e->ssd_streaming_decode_map_bytes != 0) {
-        resident_model_bytes = e->ssd_streaming_decode_map_bytes;
-    } else if (e->ssd_streaming) {
-        const uint64_t active_model_bytes =
-            glm_graph_streaming_active_model_bytes(&e->weights);
-        if (active_model_bytes > resident_model_bytes) {
-            resident_model_bytes = active_model_bytes;
-        }
-    }
-    if (e->ssd_streaming) {
-        uint64_t static_bytes = 0;
-        if (weights_streaming_non_routed_bytes(&e->weights, &static_bytes) &&
-            (static_bytes > resident_model_bytes || getenv("LLMS_DS4_1214_FIT"))) {
-            resident_model_bytes = static_bytes;
-        }
-    }
-    uint64_t total = kv_bytes;
-    total = ds4_add_sat_u64(total, mem.scratch_bytes);
-    total = ds4_add_sat_u64(total, resident_model_bytes);
-    total = ds4_add_sat_u64(total, dynamic_expert_cache_bytes);
-    total = ds4_add_sat_u64(total, expert_reserved_bytes);
-    total = ds4_add_sat_u64(total, e->tp.dspark_split_bytes);
-    const uint64_t ds41_drafter_bytes = e->dspark && e->dspark_weights.v41 ?
-        ds4_add_sat_u64(e->mtp_model.size, UINT64_C(64) << 20) : 0;
-    total = ds4_add_sat_u64(total, ds41_drafter_bytes);
-
-    const bool color = ds4_log_is_tty(stderr);
-    const char *green = color ? "\x1b[32m" : "";
-    const char *bright_green = color ? "\x1b[1;32m" : "";
-    const char *reset = color ? "\x1b[0m" : "";
-
-    fprintf(stderr,
-            "%sds4: memory: KV %.2f GiB (raw %.2f + compressed %.2f) "
-            "+ buffers %.2f GiB + resident model %.2f GiB",
-            green,
-            ds4_bytes_to_gib(kv_bytes),
-            ds4_bytes_to_gib(mem.raw_bytes),
-            ds4_bytes_to_gib(mem.compressed_bytes),
-            ds4_bytes_to_gib(mem.scratch_bytes),
-            ds4_bytes_to_gib(resident_model_bytes));
-    if (dynamic_expert_cache_bytes != 0) {
-        fprintf(stderr,
-                " + expert cache %.2f GiB",
-                ds4_bytes_to_gib(dynamic_expert_cache_bytes));
-    }
-    if (expert_reserved_bytes != 0) {
-        fprintf(stderr,
-                " + prefill expert reserve %.2f GiB",
-                ds4_bytes_to_gib(expert_reserved_bytes));
-    }
-    if (e->tp.dspark_split_bytes != 0) {
-        fprintf(stderr,
-                " + TP drafter experts %.2f GiB",
-                ds4_bytes_to_gib(e->tp.dspark_split_bytes));
-    }
-    if (ds41_drafter_bytes) fprintf(stderr, " + drafter weights/buffers %.2f GiB",
-                                    ds4_bytes_to_gib(ds41_drafter_bytes));
-    fprintf(stderr,
-            " = %s%.2f GiB planned%s\n",
-            bright_green,
-            ds4_bytes_to_gib(total),
-            reset);
-
-    fprintf(stderr,
-            "%sds4: memory detail: ctx=%d prefill_cap=%u raw_kv_rows=%u "
-            "compressed_kv_rows=%u backend=%s%s\n",
-            green,
-            ctx_size,
-            mem.prefill_cap,
-            mem.raw_cap,
-            mem.comp_cap,
-            ds4_backend_name(e->backend),
-            reset);
-}
 
 static bool cpu_directional_steering_enabled(
         const float *dirs,
@@ -26230,9 +26134,6 @@ static int ds4_engine_open_internal(ds4_engine **out,
                 }
                 ds4_gpu_llms_startup_mark("static block: mlock done");
                 e->model.non_routed_weights_locked = locked != 0 && failed == 0;
-                fprintf(stderr, "ds4: Metal SSD static weights locked %.2f GiB"
-                        "; pageable %.2f GiB\n", locked / 1073741824.0,
-                        failed / 1073741824.0);
                 if (unlock_count) ((void)0);
                 free(spans.v);
             }
@@ -26349,12 +26250,6 @@ static int ds4_engine_open_internal(ds4_engine **out,
                         load_layer_start == 0 ? "token + " : "",
                         load_layer_start,
                         load_end,
-                        spans.len,
-                        (double)span_bytes / 1073741824.0);
-            } else {
-                fprintf(stderr,
-                        "ds4: SSD streaming initial %s model map (%u spans, %.2f GiB tensor span)\n",
-                        ds4_backend_name(e->backend),
                         spans.len,
                         (double)span_bytes / 1073741824.0);
             }
@@ -26543,13 +26438,8 @@ static int ds4_engine_open_internal(ds4_engine **out,
                 return 1;
             }
         }
-        fprintf(stderr, "ds4: %s backend initialized for graph diagnostics\n",
-                ds4_backend_name(e->backend));
     }
 
-    if (!opt->inspect_only) {
-        ds4_engine_print_startup_memory(e, opt->context_size);
-    }
     *out = e;
     return 0;
 }
@@ -30681,7 +30571,7 @@ static int speculative_cycle_body(ds4_session *s, int t, int max_tokens, int eos
                           if (erowd_init_state) { ((void)0);
                                     atexit_b(^{ ((void)0);
                                                 for (uint32_t li = 0; li <= (uint32_t)DRAFT_BLOCK_MAX; li++) ((void)0);
-                                                fprintf(stderr, "\n"); }); } }
+                                                 }); } }
             if (erowd_init_state && nd >= 1u && !ds4_gpu_llms_alt_off("erowd")) {
                 while (unverified_lean_drafts < nd && unverified_lean_drafts < erowd_state) {
                     const float lc = erowd_calibrated_on() ? (unverified_lean_drafts == 0u ? draft_argmax_prob(g_dsp.ql, dr[0]) : g_dspb_c1[unverified_lean_drafts])
@@ -31084,7 +30974,7 @@ static int speculative_cycle_body(ds4_session *s, int t, int max_tokens, int eos
                     ucap_gate_state = ucap_gate_entropy_low >= 0.0f && ucap_gate_entropy_high >= ucap_gate_entropy_low && ucap_gate_cap_low >= 2u && ucap_gate_cap_low <= 8u && ucap_gate_cap_high >= 2u && ucap_gate_cap_high <= 8u; }
                 if (ucap_gate_state) { ((void)0);
                           atexit_b(^{ ((void)0);
-                                      for (int b = 0; b < 12; b++) ((void)0); fprintf(stderr, "\n"); }); } }
+                                      for (int b = 0; b < 12; b++) ((void)0);  }); } }
             uint32_t ucs = 0;
             if (ucap_gate_state && d >= 0 && temp > 0.0f && fastq_kept_count > 0u) {
                 double hq = 0.0; for (uint32_t kq = 0; kq < fastq_kept_count; kq++) { const double qv = (double)g_dsp.qp[fastq_kept_ids[kq]]; if (qv > 0.0) hq -= qv * log(qv); }
@@ -31347,7 +31237,7 @@ static int speculative_cycle_body(ds4_session *s, int t, int max_tokens, int eos
             static int lenient_probe_state = -1; static double lenient_probe_acceptance[5], lenient_probe_kl[5]; static uint64_t ln; static const double lenient_probe_lambdas[5] = { 1.0, 1.25, 1.5, 2.0, 3.0 };
             if (lenient_probe_state < 0) { lenient_probe_state = getenv("LLMS_DS4_LENIENT_PROBE") != NULL;
                           if (lenient_probe_state) atexit_b(^{ ((void)0);
-                                              for (int k = 0; k < 5; k++) ((void)0); fprintf(stderr, "\n"); }); }
+                                              for (int k = 0; k < 5; k++) ((void)0);  }); }
             if (lenient_probe_state) {
                 const float *P = s->sample_probs, *Q = g_dsp.qp;
                 for (int k = 0; k < 5; k++) {
