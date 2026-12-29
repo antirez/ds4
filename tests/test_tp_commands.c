@@ -410,7 +410,26 @@ int main(void) {
     ds4_tp worker = { .control_fd = fd[1] };
     char err[256] = "";
     ds4_tp_command cmd;
-    assert(DS4_TP_PROTOCOL_VERSION == 21);
+    assert(DS4_TP_PROTOCOL_VERSION == 22);
+    /* An image in the live KV only sends its identity. The next image still
+     * carries all its rows, immediately after the first image header. */
+    {
+        leader.n_embd = worker.n_embd = 2;
+        int tokens[] = {1, 2, 3, 4};
+        float values[] = {1, 2, 3, 4};
+        ds4_vision_span images[] = {
+            {.token_start = 0, .embedding = {.width = 32, .token_count = 1, .fingerprint = {17}}},
+            {.token_start = 2, .embedding = {.width = 48, .token_count = 2, .data = values, .fingerprint = {23}}},
+        };
+        assert(ds4_tp_send_sync_multimodal(&leader, 42, tokens, 4, images, 2));
+        assert(ds4_tp_recv_command(&worker, &cmd, err, sizeof(err)));
+        assert(cmd.n_images == 2 && cmd.session_id == 42);
+        assert(cmd.images[0].embedding.data == NULL);
+        assert(cmd.images[0].embedding.token_count == 1 && cmd.images[0].embedding.fingerprint[0] == 17);
+        assert(cmd.images[1].token_start == 2 && cmd.images[1].embedding.fingerprint[0] == 23);
+        assert(!memcmp(cmd.images[1].embedding.data, values, sizeof(values)));
+        ds4_tp_command_free(&cmd);
+    }
     assert(DS4_TP_FRAME_SPEC_RESTORE == 24);
     for (int i = 0; i < 4; i++) {
         assert(ds4_tp_send_eval(&leader, 42, 2*i, 100+i));

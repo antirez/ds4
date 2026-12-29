@@ -619,6 +619,38 @@ def detect_gpu_flag() -> str | None:
     return None
 
 
+def make_trellis_fixture(src: str, dst: str) -> None:
+    """Mix new and legacy blocks in the same tiny model, without a Metal encoder."""
+    import shutil
+    import random
+    sys.path.insert(0, os.path.join(REPO_ROOT, "gguf-tools", "ds41-fit"))
+    from pack import ROUTED, TQ2, TQ2_5, scan
+
+    shutil.copyfile(src, dst)
+    rng = random.Random(123)
+    seen = set()
+    with open(dst, "r+b") as f:
+        for name, (dims, kind, pos, start) in scan(dst)[2].items():
+            if not ROUTED.fullmatch(name):
+                continue
+            down = name.endswith(".ffn_down_exps.weight")
+            assert kind == (m5c.QTYPE_Q2_K if down else m5c.QTYPE_IQ2_XXS)
+            seen.add(kind)
+            f.seek(pos)
+            f.write(struct.pack("<I", TQ2_5 if down else TQ2))
+            # Leave every third block alone. The code bits needn't model
+            # any particular distribution, but cover the full 32/40 bits.
+            for i in range(math.prod(dims) // 256):
+                if i % 3:
+                    f.seek(start + i * (84 if down else 66))
+                    bits = rng.getrandbits(640 if down else 512)
+                    if down:
+                        f.write(bits.to_bytes(80, "little") + struct.pack("<ee", -0.02, -0.03))
+                    else:
+                        f.write(struct.pack("<e", -0.02) + bits.to_bytes(64, "little"))
+    assert len(seen) == 2
+
+
 def test_metal_vs_cpu_parity(tmp: str) -> None:
     """Verify exact GPU (Metal/CUDA/ROCm)-vs-CPU parity across F32, BF16, Q8_0,
     Q8_0+MXFP4, dense + DSA, score + logit bias spaces, batched/chunked/1-by-1
@@ -732,7 +764,9 @@ def test_metal_vs_cpu_parity(tmp: str) -> None:
     # A full expert tile, partial tiles, and a final decode-sized tail.
     # The cache holds only one layer plus three experts. Physical slots can
     # differ from the router IDs on every pass through the same layer.
-    for label in ("m5_f32_iq2_exps", "m5_f32_q2k_exps", "m5_f32_mixed_exps"):
+    make_trellis_fixture(os.path.join(tmp, "m5_f32_iq2_exps.gguf"),
+                          os.path.join(tmp, "m5_f32_trellis.gguf"))
+    for label in ("m5_f32_iq2_exps", "m5_f32_q2k_exps", "m5_f32_mixed_exps", "m5_f32_trellis"):
         gguf = os.path.join(tmp, label + ".gguf")
         ids = [1] + [65 + i % 23 for i in range(195)]
 
@@ -755,6 +789,16 @@ def test_metal_vs_cpu_parity(tmp: str) -> None:
         assert max(error, ssd_error) <= f32_tol, (label, error, ssd_error)
         # HIP may fuse products differently across lanes in a route tile.
         assert delta <= (1e-5 if gpu_flag == "--rocm" else 0), (label, delta)
+        if label == "m5_f32_trellis":
+            # Exercise the default grouped kernel and the single-token
+            # path. Check real routing, including physical cache slots.
+            for chunk in (1, 97):
+                fast = rows(gpu_flag, chunk=chunk)
+                disk = rows(gpu_flag, *ssd, chunk=chunk)
+                assert len(fast) == len(disk) == len(cpu)
+                assert max(abs(a - b) for a, b in zip(fast, disk)) <= 1e-5
+                for i in range(0, len(cpu), 1024):
+                    assert cosine(cpu[i:i+1024], fast[i:i+1024]) > 0.99999, (label, i // 1024)
         if gpu_flag == "--rocm" and label == "m5_f32_mixed_exps":
             # The fast MXFP4 product splits activations into three BF16
             # terms. Compare it to the same full-precision CPU reference.
@@ -1027,7 +1071,7 @@ def test_server_and_snapshot_roundtrip(tmp: str) -> None:
 def test_mtp_speculative_parity(tmp: str) -> None:
     """Verify embedded Mistral 5 MTP speculative decoding (--mtp / --mtp-timing)
     is byte-for-byte identical to plain greedy decoding across CPU, GPU (Metal/CUDA/ROCm),
-    and GPU SSD streaming on both F32+DSA and Q8_0+MXFP4 checkpoints."""
+    and GPU SSD streaming, including a quantized MoE predictor."""
     lock_env = {"DS4_LOCK_FILE": os.path.join(tmp, "ds4.lock")}
     gpu_flag = detect_gpu_flag()
 
@@ -1036,6 +1080,7 @@ def test_mtp_speculative_parity(tmp: str) -> None:
         ("m5_mtp_q8_mxfp4", "q8_0", "mxfp4", "--with-mtp"),
         ("m5_moe_mtp_f32_dsa", "f32", None, "--with-moe-mtp"),
         ("m5_moe_mtp_iq2", "q8_0", "iq2_xxs", "--with-moe-mtp"),
+        ("m5_moe_mtp_tq2", "q8_0", "tq2", "--with-moe-mtp"),
         ("m5_moe_mtp_q8_mxfp4", "q8_0", "mxfp4", "--with-moe-mtp"),
     ):
         gguf = os.path.join(tmp, f"{label}.gguf")
@@ -1045,9 +1090,12 @@ def test_mtp_speculative_parity(tmp: str) -> None:
             "--quant", quant, "--bias-space", "logit",
             "--with-dsa", mtp_flag,
         ]
-        if exp_quant:
-            conv += ["--expert-quant", exp_quant]
-        run(conv)
+        if exp_quant == "tq2":
+            make_trellis_fixture(os.path.join(tmp, "m5_moe_mtp_iq2.gguf"), gguf)
+        else:
+            if exp_quant:
+                conv += ["--expert-quant", exp_quant]
+            run(conv)
 
         base_args = ["-m", gguf, "-p", "Hello world", "--nothink", "-n", "12", "--temp", "0", "--ctx", "64"]
         cpu = [DS4_BIN, "--cpu"]
@@ -1236,6 +1284,39 @@ def test_vision_multimodal_parity(tmp: str) -> None:
         print(f"[PASS] vision_multimodal_parity ({label}): grid=3x2, img1!=img2!=text, built-in == sidecar")
 
 
+def test_invalid_vision_outputs(tmp: str) -> None:
+    """A bad image or an unusable output head must fail before sampling."""
+    img = os.path.join(tmp, "bad-vision-input.png")
+    _write_rgb_png(img, 48, 32, "gradient")
+    vis = os.path.join(tmp, "bad-vision.gguf")
+    llm = os.path.join(tmp, "bad-head.gguf")
+    m5c.build_synthetic_vision(vis)
+    cfg = m5c.mini_config()
+    w = m5c.GGUFWriter()
+    m5c.write_mistral5_metadata(w, cfg, *m5c.build_synthetic_tekken_tokens())
+    for name, (shape, data, _) in m5c.make_synthetic_weights(cfg).items():
+        if name == "output.weight":
+            data = array.array("f", [math.nan]) * len(data)
+        w.add_tensor(name, shape, m5c.QTYPE_F32, data.tobytes())
+    w.write(llm)
+
+    def rejected(expected: bytes) -> None:
+        cmd = [DS4_BIN, "--cpu", "-m", llm, "--vision", vis, "--image", img,
+               "-p", "Describe", "--nothink", "-n", "8", "--temp", "0", "--ctx", "64"]
+        p = subprocess.run(cmd, capture_output=True,
+                           env={**os.environ, "DS4_LOCK_FILE": os.path.join(tmp, "ds4.lock")})
+        assert p.returncode > 0 and expected in p.stderr, p.stderr
+        assert b"<unk>" not in p.stdout, p.stdout
+
+    rejected(b"no finite logits")
+    # The synthetic encoder ends with the F32 projection into the language model.
+    with open(vis, "r+b") as fp:
+        fp.seek(-4, os.SEEK_END)
+        fp.write(struct.pack("<f", math.nan))
+    rejected(b"vision encoder produced a non-finite value")
+    print("[PASS] invalid Mistral image embeddings and logits stop generation")
+
+
 def test_tensor_parallel_parity(tmp: str) -> None:
     """Verify 2-rank Tensor Parallel (--tensor-parallel --role coordinator/worker)
     over loopback TCP produces byte-for-byte identical output to single-GPU on
@@ -1328,6 +1409,7 @@ def main() -> None:
         test_server_and_snapshot_roundtrip(tmp)
         test_mtp_speculative_parity(tmp)
         test_vision_multimodal_parity(tmp)
+        test_invalid_vision_outputs(tmp)
         test_tensor_parallel_parity(tmp)
     print("ALL MISTRAL 5 PARITY TESTS PASSED!")
 

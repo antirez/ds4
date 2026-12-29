@@ -164,6 +164,7 @@ extern "C" int ds4_gpu_dspark_gfx1151_fast_path(void) {
 #include "rocm/ds4_rocm_moe.cuh"
 #include "rocm/ds4_rocm_v41_gate_up.cuh"
 
+#include "ds4_trellis.cuh"
 #include "rocm/ds4_rocm_moe_launch.cuh"
 
 #include "rocm/ds4_rocm_glm.cuh"

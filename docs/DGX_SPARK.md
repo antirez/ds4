@@ -21,12 +21,11 @@ for memory. Restore any services you stopped when finished.
 
 ## DeepSeek V4.1 Flash
 
-Q2 needs SSD streaming on one 128 GB Spark:
+For one 128 GB Spark I would start with TQ2 and SSD streaming.
 
 ```sh
-./download_model.sh ds41f-q2
-./ds4 --cuda -m gguf/DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf \
-  --ssd-streaming --ctx 32768
+./download_model.sh ds41f-tq2
+./ds4 --cuda --ssd-streaming --ctx 32768
 ```
 
 The file is 341 GiB, including 189 GiB of disk-only Engram tables. Keep it on
@@ -34,7 +33,7 @@ a fast local SSD. The expert cache is sized automatically; leave memory for
 other programs and the context. Use the same options with `ds4-agent` or
 `ds4-server`.
 
-Two Sparks can instead keep half the experts each, using
+For two Sparks, download `ds41f-q2` on both. Each can keep half the experts using
 [network tensor parallelism](DISTRIBUTED.md#tensor-parallelism-between-two-sparks).
 Both need the complete GGUF on their local SSD. V4.1
 [DSpark](SPECULATIVE_DECODING.md#deepseek-v41-flash-dspark) works with SSD
@@ -103,26 +102,16 @@ with DSpark. These are workload-specific measurements, not a promised speedup;
 poor draft acceptance can still make it slower. The measured settings are
 automatic once DSpark is enabled; speculation itself remains opt-in.
 
-## Qwen3.8 Flash Next
-
-Both Q2 and Q4 fit on one Spark. After building:
+## Qwen4-35B-A3B
 
 ```sh
-./download_model.sh qwen38-q2
-./ds4 --mtp --ctx 32768
+./download_model.sh qwen4-35b-q4k
+./ds4 --cuda --mtp --ctx 32768
 ```
 
-Q2 keeps 41.73 GiB of weights resident; Q4 keeps 69.74 GiB. Both GGUFs also
-contain 95.37 GiB of BF16 n-grams, read directly from the SSD. Leave room
-for context and runtime buffers. Vision, the native agent, server APIs and
-text-session checkpoints work on CUDA; see [Qwen setup](QWEN38_FLASH_NEXT.md).
-
-September 15, 2026, Q2 on one Spark: a 16K prefill reached 250 t/s, extending
-it to 30K reached 243 t/s, and ordinary decode stayed around 17.3 t/s.
-These are single runs with 8,192-token prefill chunks and 32 decode tokens.
-A separate 256-token prose run measured 17.1 t/s ordinarily and 19.9 t/s with
-MTP, at temperature zero and 8K allocated context. Speculation is opt-in;
-its benefit depends on the prompt.
+The Q4 file includes the predictor and image encoder. Leave the 38 GiB
+n-gram table on SSD to save memory. See the [Qwen4 guide](QWEN4_35B.md)
+for the BF16 model and memory options.
 
 ## GLM 5.3 Flash
 

@@ -66,6 +66,10 @@ int ds4_image_decode_memory(
         char          *error,
         size_t         error_cap);
 
+/* Return the original encoded bytes. The caller owns *data. */
+int ds4_image_read_file(const char *path, uint8_t **data, size_t *len,
+                        char *error, size_t error_cap);
+
 int ds4_image_decode_file(
         ds4_image *out,
         const char *path,
@@ -99,6 +103,9 @@ int ds4_image_preprocess_deepseek4(
         const ds4_image             *image,
         char                        *error,
         size_t                       error_cap);
+
+int ds4_deepseek41_image_grid(const ds4_image *image, uint32_t *cols,
+                               uint32_t *rows, char *error, size_t error_cap);
 
 int ds4_image_preprocess_deepseek41(
         ds4_deepseek4_image_patches *out, const ds4_image *image,
