@@ -12780,6 +12780,33 @@ static int server_prepare_images(server *s, server_slot *slot,
         const uint64_t end = (uint64_t)span->token_start + span->embedding.token_count;
         if (end <= (uint64_t)live) {
             reused++;
+            /* The live KV already holds this image, but multimodal sync
+             * still validates every span and expects its embedding rows.
+             * Deferred DeepSeek 4.1 planning leaves them out for images
+             * that were planned as metadata only, so load them here. */
+            if (!span->embedding.data) {
+                if (progress) server_prefill_keepalive(progress, now_sec());
+                if (g_stop_requested || slot_job_cancelled(slot)) return DS4_SESSION_SYNC_INTERRUPTED;
+                if (!server_prefill_enter(s, slot)) return DS4_SESSION_SYNC_INTERRUPTED;
+                ds4_vision_embedding raw = {0};
+                bool ok = server_encode_image(s, &r->image_sources[i], &raw, err, errlen);
+                server_prefill_leave(s);
+                if (!ok) return 1;
+                ds4_tokens block = {0};
+                ds4_vision_span ready = {0};
+                ok = ds4_prompt_append_vision(s->engine, &block, &ready, &raw, err, errlen);
+                ds4_vision_embedding_free(&raw);
+                if (ok && ((uint32_t)block.len != span->embedding.token_count ||
+                           memcmp(span->embedding.fingerprint, ready.embedding.fingerprint,
+                                  sizeof(span->embedding.fingerprint)))) {
+                    snprintf(err, errlen, "V4.1 image does not match planned prompt");
+                    ds4_vision_embedding_free(&ready.embedding);
+                    ok = false;
+                }
+                ds4_tokens_free(&block);
+                if (!ok) return 1;
+                span->embedding = ready.embedding;
+            }
             continue;
         }
         if (span->embedding.data) continue;
