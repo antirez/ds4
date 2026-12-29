@@ -280,12 +280,9 @@ int ds4_image_decode_memory(
     return 0;
 }
 
-int ds4_image_decode_file(
-        ds4_image *out,
-        const char *path,
-        char *error,
-        size_t error_cap) {
-    if (!out || !path || !path[0]) {
+int ds4_image_read_file(const char *path, uint8_t **bytes, size_t *size,
+                        char *error, size_t error_cap) {
+    if (!bytes || !size || !path || !path[0]) {
         ds4_image_error(error, error_cap, "image path is empty");
         return 0;
     }
@@ -314,14 +311,27 @@ int ds4_image_decode_file(
         goto io_error;
     }
     fclose(fp);
-    int ok = ds4_image_decode_memory(out, data, len, error, error_cap);
-    free(data);
-    return ok;
+    *bytes = data;
+    *size = len;
+    return 1;
 
 io_error:
     if (error && error_cap) snprintf(error, error_cap, "%s: %s", path, strerror(errno));
     fclose(fp);
     return 0;
+}
+
+int ds4_image_decode_file(
+        ds4_image *out,
+        const char *path,
+        char *error,
+        size_t error_cap) {
+    uint8_t *data;
+    size_t len;
+    if (!ds4_image_read_file(path, &data, &len, error, error_cap)) return 0;
+    int ok = ds4_image_decode_memory(out, data, len, error, error_cap);
+    free(data);
+    return ok;
 }
 
 void ds4_image_free(ds4_image *image) {
@@ -789,20 +799,12 @@ static int ds4_deepseek4_safe_resize(
     return 1;
 }
 
-static int ds4_image_preprocess_deepseek(
-        ds4_deepseek4_image_patches *out,
-        const ds4_image *image,
-        char *error,
-        size_t error_cap,
-        bool v41) {
-    if (!out) return 0;
-    memset(out, 0, sizeof(*out));
-    if (!image || !image->rgb || image->width == 0 || image->height == 0) {
-        ds4_image_error(error, error_cap,
-                        "invalid DeepSeek V4 image preprocessing input");
-        return 0;
-    }
-
+/* Use exactly the same resize when counting V4.1 placeholders before
+ * inference as when building the actual patch tensor. */
+static int deepseek_image_grid(const ds4_image *image, bool v41,
+                                uint32_t *width, uint32_t *height,
+                                uint32_t *cols, uint32_t *rows,
+                                char *error, size_t error_cap) {
     uint32_t planned_width = image->width;
     uint32_t planned_height = image->height;
     if (!v41 && (uint64_t)planned_width > (uint64_t)planned_height * 8u) {
@@ -836,6 +838,38 @@ static int ds4_image_preprocess_deepseek(
                         "resized image exceeds the decoded image limits");
         return 0;
     }
+
+    *width = best_width;
+    *height = best_height;
+    *cols = llm_width;
+    *rows = llm_height;
+    return 1;
+}
+
+int ds4_deepseek41_image_grid(const ds4_image *image, uint32_t *cols,
+                               uint32_t *rows, char *error, size_t error_cap) {
+    uint32_t w, h;
+    return image && image->width && image->height && cols && rows &&
+        deepseek_image_grid(image, true, &w, &h, cols, rows, error, error_cap);
+}
+
+static int ds4_image_preprocess_deepseek(
+        ds4_deepseek4_image_patches *out,
+        const ds4_image *image,
+        char *error,
+        size_t error_cap,
+        bool v41) {
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    if (!image || !image->rgb || image->width == 0 || image->height == 0) {
+        ds4_image_error(error, error_cap,
+                        "invalid DeepSeek V4 image preprocessing input");
+        return 0;
+    }
+
+    uint32_t best_width, best_height, llm_width, llm_height;
+    if (!deepseek_image_grid(image, v41, &best_width, &best_height,
+                             &llm_width, &llm_height, error, error_cap)) return 0;
 
     size_t canvas_values = (size_t)best_width * best_height * 3u;
     float *canvas = malloc(canvas_values * sizeof(*canvas));

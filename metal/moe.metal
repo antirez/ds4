@@ -13,7 +13,13 @@
 #define N_R0_Q5_PAIR_K 4
 #define N_R0_Q5_K 4
 #define N_R0_Q6_K 2
+#ifdef DS4_TRELLIS_H
+// The fused gate and up lookups need more registers than IQ2. One row
+// per SIMD group leaves more groups available to hide memory latency.
+#define N_R0_IQ2_XXS 1
+#else
 #define N_R0_IQ2_XXS 4
+#endif
 #define N_R0_MXFP4 2
 
 static constant float ds4_metal_mxfp4_values[16] = {
@@ -603,6 +609,18 @@ kernel void kernel_dsv4_moe_sum8_f32(
 
 template <typename type4x4>
 void dequantize_q2_K(device const block_q2_K *xb, short il, thread type4x4 & reg) {
+#ifdef DS4_TRELLIS_H
+    if (xb->d < 0) {
+        device const uchar *p = (device const uchar *)xb + il*5;
+        const uint lo = uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16) | (uint(p[3]) << 24);
+        const uint hi = p[4];
+        const float gain = -float(il < 8 ? xb->d : xb->dmin);
+        #pragma unroll
+        for (uint k = 0; k < 16; ++k)
+            reg[k/4][k%4] = gain * ds4_tq25[ds4_tq25_index(lo,hi,k)];
+        return;
+    }
+#endif
     const float d = xb->d;
     const float min = xb->dmin;
     device const uint8_t * q = (device const uint8_t *)xb->qs;
@@ -2575,8 +2593,37 @@ void dequantize_q6_K(device const block_q6_K *xb, short il, thread type4x4 &reg)
     }
 }
 
+#ifdef DS4_TRELLIS_H
+// Consecutive six-bit windows overlap by four bits. Read both weights
+// with one eight-bit lookup, without rounding or duplicating the constants.
+#define TQ_PAIR(i) float2(ds4_tq2[4+((i)&63)], ds4_tq2[4+((i)>>2)])
+#define TQ_PAIR4(i) TQ_PAIR(i), TQ_PAIR(i+1), TQ_PAIR(i+2), TQ_PAIR(i+3)
+#define TQ_PAIR16(i) TQ_PAIR4(i), TQ_PAIR4(i+4), TQ_PAIR4(i+8), TQ_PAIR4(i+12)
+#define TQ_PAIR64(i) TQ_PAIR16(i), TQ_PAIR16(i+16), TQ_PAIR16(i+32), TQ_PAIR16(i+48)
+constant float2 tq_up_pair[256] = { TQ_PAIR64(0), TQ_PAIR64(64), TQ_PAIR64(128), TQ_PAIR64(192) };
+#undef TQ_PAIR64
+#undef TQ_PAIR16
+#undef TQ_PAIR4
+#undef TQ_PAIR
+#endif
+
 template <typename type4x4>
 void dequantize_iq2_xxs(device const block_iq2_xxs * xb, short il, thread type4x4 & reg) {
+#ifdef DS4_TRELLIS_H
+    if (xb->d < 0) {
+        const uint code = uint(xb->qs[2*il]) | (uint(xb->qs[2*il+1]) << 16);
+        const float gain = -float(xb->d);
+        reg[0][0] = gain * ds4_tq2[code & 3];
+        reg[0][1] = gain * ds4_tq2[4 + ((code & 15) << 2)];
+        #pragma unroll
+        for (uint k = 2; k < 16; k += 2) {
+            const float2 pair = tq_up_pair[(code >> (2*k-4)) & 255];
+            reg[k/4][k%4] = gain * pair.x;
+            reg[k/4][k%4+1] = gain * pair.y;
+        }
+        return;
+    }
+#endif
     const float d = xb->d;
     const int ib32 = il/2;
     il = il%2;
@@ -2596,6 +2643,33 @@ void dequantize_iq2_xxs(device const block_iq2_xxs * xb, short il, thread type4x
         reg[2+i/4][i%4] = dl * grid[i] * (signs & kmask_iq2xs[i] ? -1.f : 1.f);
     }
 }
+
+#ifdef DS4_TRELLIS_H
+// One lane reads one complete code. The history is already encoded in the
+// preceding bits, so the 16 lookups can issue independently. Share the
+// activation loads across rows, and across gate and up for the fused dot.
+template<typename Block, void (*unpack)(device const Block *,short,thread float4x4 &)>
+inline void ds4_tq_mv(device const Block *a, device const Block *b,
+                      device const float *x, ushort lane, int blocks, int rows,
+                      thread float *sa, thread float *sb) {
+    for (int tile = lane; tile < blocks*16; tile += 32) {
+        device const float4 *v = (device const float4 *)(x + tile*16);
+        float4x4 y(v[0],v[1],v[2],v[3]);
+        for (int r = 0; r < rows; ++r) {
+            float4x4 w;
+            int idx = r*blocks + tile/16;
+            unpack(a+idx, tile%16, w);
+            float av = dot(y[0],w[0])+dot(y[1],w[1])+dot(y[2],w[2])+dot(y[3],w[3]);
+            // The IQ2 consumers apply 1/4 at the final SIMD reduction.
+            sa[r] += sizeof(Block)==66 ? av*4.f : av;
+            if (b) {
+                unpack(b+idx, tile%16, w);
+                sb[r] += 4.f*(dot(y[0],w[0])+dot(y[1],w[1])+dot(y[2],w[2])+dot(y[3],w[3]));
+            }
+        }
+    }
+}
+#endif
 
 struct ds4_metal_args_mul_mv_id {
     int32_t  nei0;
@@ -2737,6 +2811,9 @@ void kernel_mul_mv_q2_K_f32_impl(
     const short ir = it%4;     // 0...3
     const short is = (8*ir)/16;// 0 or 1
 
+#ifdef DS4_TRELLIS_H
+    ds4_tq_mv<block_q2_K, dequantize_q2_K>(x, nullptr, y, tiisg, nb, nr0, sumf, nullptr);
+#else
     device const float * y4 = y + ix * QK_K + 128 * iq + 8 * ir;
 
     for (int ib = ix; ib < nb; ib += 4) {
@@ -2780,6 +2857,7 @@ void kernel_mul_mv_q2_K_f32_impl(
 
         y4 += 4 * QK_K;
     }
+#endif
 
     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
 
@@ -3067,8 +3145,12 @@ void kernel_mul_mv_iq2_xxs_f32_impl(
     device const block_iq2_xxs * x = (device const block_iq2_xxs *) (src0 + offset0);
     device const float         * y = (device const float         *) (src1 + offset1);
 
-    float yl[32];
     float sumf[nr0]={0.f};
+#ifdef DS4_TRELLIS_H
+    ds4_tq_mv<block_iq2_xxs, dequantize_iq2_xxs>(x, nullptr, y, tiisg, nb, nr0,
+        sumf, nullptr);
+#else
+    float yl[32];
 
     const int nb32 = nb * (QK_K / 32);
 
@@ -3122,6 +3204,7 @@ void kernel_mul_mv_iq2_xxs_f32_impl(
 
         y4 += 32 * 32;
     }
+#endif
 
     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
 
@@ -3165,9 +3248,13 @@ void kernel_mul_mv_iq2_xxs_pair_f32_impl(
     device const block_iq2_xxs * xu = (device const block_iq2_xxs *) (src0_up   + offset0);
     device const float         * y  = (device const float         *) (src1      + offset1);
 
-    float yl[32];
     float sumg[nr0]={0.f};
     float sumu[nr0]={0.f};
+#ifdef DS4_TRELLIS_H
+    ds4_tq_mv<block_iq2_xxs, dequantize_iq2_xxs>(xg, xu, y, tiisg, nb, nr0,
+        sumg, sumu);
+#else
+    float yl[32];
 
     const int nb32 = nb * (QK_K / 32);
 
@@ -3233,6 +3320,7 @@ void kernel_mul_mv_iq2_xxs_pair_f32_impl(
 
         y4 += 32 * 32;
     }
+#endif
 
     device float * dst_gate_f32 = (device float *) dst_gate + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
     device float * dst_up_f32   = (device float *) dst_up   + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
@@ -3764,9 +3852,13 @@ kernel void kernel_mul_mv_id_iq2_xxs_pair_swiglu_f32(
     device const float *y =
         (device const float *)(src1 + i11 * args.nb11 + i12 * args.nb12);
 
-    float yl[32];
     float sumg[N_R0_IQ2_XXS] = {0.f};
     float sumu[N_R0_IQ2_XXS] = {0.f};
+#ifdef DS4_TRELLIS_H
+    ds4_tq_mv<block_iq2_xxs, dequantize_iq2_xxs>(xg, xu, y, tiisg, nb, N_R0_IQ2_XXS,
+        sumg, sumu);
+#else
+    float yl[32];
 
     threadgroup uint64_t *svalues = (threadgroup uint64_t *)(shmem);
     threadgroup uint8_t  *ssigns  = (threadgroup uint8_t *)(svalues + 256);
@@ -3830,6 +3922,7 @@ kernel void kernel_mul_mv_id_iq2_xxs_pair_swiglu_f32(
 
         y4 += 32 * 32;
     }
+#endif
 
     device float *dst_gate_f32 =
         (device float *)dst_gate + (uint64_t)i12 * args.ne0 * args.ne1 + (uint64_t)i11 * args.ne0;
@@ -3907,9 +4000,13 @@ kernel void kernel_mul_mv_id_iq2_xxs_pair_swiglu_pack2_overlap_f32(
     device const float *y =
         (device const float *)(src1 + i11 * args.nb11 + i12 * args.nb12);
 
-    float yl[32];
     float sumg[N_R0_IQ2_XXS] = {0.f};
     float sumu[N_R0_IQ2_XXS] = {0.f};
+#ifdef DS4_TRELLIS_H
+    ds4_tq_mv<block_iq2_xxs, dequantize_iq2_xxs>(xg, xu, y, tiisg, nb, N_R0_IQ2_XXS,
+        sumg, sumu);
+#else
+    float yl[32];
 
     const int ix = tiisg;
     device const float *y4 = y + 32 * ix;
@@ -3982,6 +4079,7 @@ kernel void kernel_mul_mv_id_iq2_xxs_pair_swiglu_pack2_overlap_f32(
 
         y4 += 32 * 32;
     }
+#endif
 
     device float *dst_gate_f32 =
         (device float *)dst_gate + (uint64_t)i12 * args.ne0 * args.ne1 + (uint64_t)i11 * args.ne0;
@@ -6227,6 +6325,9 @@ kernel void kernel_mul_mv_id_q2_K_sum6_f32(
         if (!ds4_tp_owns_expert(expert, args.ne02, args.tp_rank, args.tp_world)) continue;
         device const block_q2_K * x = (device const block_q2_K *)(src0s + (int64_t)(expert - args.tp_expert_base)*args.nb02 + first_row*args.nb01);
         device const float * y = (device const float *)(token_src1 + expert_slot*args.nb11);
+#ifdef DS4_TRELLIS_H
+        ds4_tq_mv<block_q2_K, dequantize_q2_K>(x, nullptr, y, tiisg, nb, nr0, sumf, nullptr);
+#else
         device const float * y4 = y + ix * QK_K + 128 * iq + 8 * ir;
 
         for (int ib = ix; ib < nb; ib += 4) {
@@ -6274,6 +6375,7 @@ kernel void kernel_mul_mv_id_q2_K_sum6_f32(
 
             y4 += 4 * QK_K;
         }
+#endif
     }
 
     device float * dst_f32 = (device float *)(dst + (uint64_t)token * args.nb1);
@@ -6343,6 +6445,9 @@ kernel void kernel_mul_mv_slots6_q2_K_sum6_f32(
         device const block_q2_K *x =
             (device const block_q2_K *)(src0_cur + first_row * args.nb01);
         device const float *y = (device const float *)(token_src1 + expert_slot * args.nb11);
+#ifdef DS4_TRELLIS_H
+        ds4_tq_mv<block_q2_K, dequantize_q2_K>(x, nullptr, y, tiisg, nb, nr0, sumf, nullptr);
+#else
         device const float *y4 = y + ix * QK_K + 128 * iq + 8 * ir;
 
         for (int ib = ix; ib < nb; ib += 4) {
@@ -6390,6 +6495,7 @@ kernel void kernel_mul_mv_slots6_q2_K_sum6_f32(
 
             y4 += 4 * QK_K;
         }
+#endif
     }
 
     if (span.y < 6) {
@@ -6451,6 +6557,9 @@ kernel void kernel_mul_mv_addr_q2_K_sum6_f32(
         device const block_q2_K *x =
             (device const block_q2_K *)(src0_cur + first_row * args.nb01);
         device const float *y = (device const float *)(token_src1 + expert_slot * args.nb11);
+#ifdef DS4_TRELLIS_H
+        ds4_tq_mv<block_q2_K, dequantize_q2_K>(x, nullptr, y, tiisg, nb, nr0, sumf, nullptr);
+#else
         device const float *y4 = y + ix * QK_K + 128 * iq + 8 * ir;
 
         for (int ib = ix; ib < nb; ib += 4) {
@@ -6496,6 +6605,7 @@ kernel void kernel_mul_mv_addr_q2_K_sum6_f32(
             }
             y4 += 4 * QK_K;
         }
+#endif
     }
 
     device float * dst_f32 = (device float *)(dst + (uint64_t)token * args.nb1);
@@ -6555,6 +6665,9 @@ kernel void kernel_mul_mv_addr_q2_K_sum6_masked_f32(
         device const block_q2_K *x =
             (device const block_q2_K *)(src0_cur + first_row * args.nb01);
         device const float *y = (device const float *)(token_src1 + expert_slot * args.nb11);
+#ifdef DS4_TRELLIS_H
+        ds4_tq_mv<block_q2_K, dequantize_q2_K>(x, nullptr, y, tiisg, nb, nr0, sumf, nullptr);
+#else
         device const float *y4 = y + ix * QK_K + 128 * iq + 8 * ir;
 
         for (int ib = ix; ib < nb; ib += 4) {
@@ -6600,6 +6713,7 @@ kernel void kernel_mul_mv_addr_q2_K_sum6_masked_f32(
             }
             y4 += 4 * QK_K;
         }
+#endif
     }
 
     device float * dst_f32 = (device float *)(dst + (uint64_t)token * args.nb1);
