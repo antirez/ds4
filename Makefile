@@ -1152,6 +1152,28 @@ tests/test_ssd_cache: tests/test_ssd_cache.c ds4_ssd.c ds4_ssd.h
 test-ssd-cache: tests/test_ssd_cache
 	./tests/test_ssd_cache
 
+ds4.o ds4_cuda.o ds4_cuda_test_hooks.o ds4_verify_test_hooks.o tests/test_cuda_ssd_cache.o \
+tests/test_session_state_gpu.o tests/test_deepseek_indexer.o tests/test_deepseek41_prefill.o \
+tests/test_deepseek41_dspark.o tests/test_qwen4_ngrams.o tests/test_qwen4_memory.o \
+tests/test_qwen4_mtp_policy.o tests/test_qwen4_ngram_state.o tests/test_qwen4_mtp_prefill.o \
+tests/test_qwen4_generation.o tests/test_qwen4_ple_prefetch.o tests/test_qwen4_resident_arithmetic.o: ds4_cuda_ssd.h ds4_ssd_ram.h ds4_ssd_reader.h ds4_uring.h
+
+ds4_rocm.o: ds4_ssd_reader.h ds4_uring.h
+
+tests/test_uring: tests/test_uring.c ds4_ssd_reader.h ds4_uring.h
+	$(CC) $(CFLAGS) -UNDEBUG -I. -o $@ $<
+
+.PHONY: test-uring
+test-uring: tests/test_uring
+	./tests/test_uring
+
+tests/test_ssd_ram: tests/test_ssd_ram.c ds4_ssd_ram.h
+	$(CC) $(CFLAGS) -UNDEBUG -I. -o $@ $<
+
+.PHONY: test-ssd-ram
+test-ssd-ram: tests/test_ssd_ram
+	./tests/test_ssd_ram
+
 tests/test_engram: tests/test_engram.c ds4_engram.c ds4_engram.h
 	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -I. -o $@ tests/test_engram.c ds4_engram.c $(LDLIBS)
 
@@ -1509,7 +1531,7 @@ test-web-recovery: tests/test_web_recovery
 tests/test_web_recovery: tests/test_web_recovery.c ds4_web.c ds4_web.h
 	$(CC) $(CFLAGS) -Wno-unused-function -o $@ tests/test_web_recovery.c
 
-test: ds4_test ds4_agent_test ds4-eval q4k-dot-test mxfp4-dot-test test-session-state test-linux-memory test-engram test-web-recovery \
+test: ds4_test ds4_agent_test ds4-eval q4k-dot-test mxfp4-dot-test test-session-state test-linux-memory test-ssd-ram test-engram test-web-recovery \
 	tests/test_layer_pack tests/test_engine_mgpu_placement tests/test_gpu_args \
 	tests/test_deepseek4_vision_image tests/test_image_decode tests/test_prompt_prefix $(SAMPLING_TEST) ds4 ds4-server ds4-bench ds4-agent
 	./ds4-eval --validate-cases
@@ -1636,7 +1658,7 @@ clean:
 	rm -f tests/test_quality_api
 	rm -f tests/test_linux_memory tests/test_rocm_memory
 	rm -f tests/test_glm_attention tests/test_glm_attention_rocm tests/test_cuda_tokentile
-	rm -f tests/test_ssd_cache tests/test_engram
+	rm -f tests/test_ssd_cache tests/test_ssd_ram tests/test_uring tests/test_engram
 	rm -f tests/test_metal_device_policy
 	rm -f tests/test_session_state tests/test_session_state_gpu tests/test_tp_commands
 	rm -f tests/test_deepseek_indexer

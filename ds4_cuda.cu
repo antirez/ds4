@@ -20,6 +20,8 @@
 #include <pthread.h>
 #include <atomic>
 #include "ds4_linux_memory.h"
+#include "ds4_cuda_ssd.h"
+#include "ds4_ssd_reader.h"
 #include <unordered_map>
 #include <vector>
 #include <algorithm>
@@ -317,6 +319,15 @@ static void cuda_scratch_retention_cleanup(int tier) {
 
 extern "C" int ds4_gpu_device_is_spark(void) {
     return g_n_gpus == 1 && g_device_is_spark;
+}
+
+static ds4_ram_cache *g_stream_ram;
+
+extern "C" bool ds4_cuda_ram_supported(void) {
+    int integrated = 1;
+    return g_n_gpus == 1 && !g_device_is_spark &&
+           cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, g_gpu[0].device_id) == cudaSuccess &&
+           !integrated;
 }
 
 /* Per-pair pinned-host bounce buffers, indexed [src][dst]. Lazily grown
@@ -2247,21 +2258,6 @@ static int cuda_model_stage_pool_alloc(uint64_t bytes) {
     return 1;
 }
 
-static int cuda_pread_full(int fd, void *buf, uint64_t bytes, uint64_t offset) {
-    uint64_t done = 0;
-    while (done < bytes) {
-        const size_t n_req = (bytes - done > (uint64_t)SSIZE_MAX) ? (size_t)SSIZE_MAX : (size_t)(bytes - done);
-        ssize_t n = pread(fd, (char *)buf + done, n_req, (off_t)(offset + done));
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return 0;
-        }
-        if (n == 0) { errno = EIO; return 0; }
-        done += (uint64_t)n;
-    }
-    return 1;
-}
-
 static int cuda_model_stage_read_from(int fd, int *direct_fd, uint64_t align,
                                      uint64_t file_size, void *stage, uint64_t stage_bytes,
                                      uint64_t offset, uint64_t bytes, const char **payload) {
@@ -2276,7 +2272,7 @@ static int cuda_model_stage_read_from(int fd, int *direct_fd, uint64_t align,
             read_size <= file_size - aligned_off) {
             const int saved_errno = errno;
             errno = 0;
-            if (cuda_pread_full(*direct_fd, stage, read_size, aligned_off)) {
+            if (ds4_ssd_pread_exact(*direct_fd, stage, read_size, aligned_off)) {
                 *payload = (const char *)stage + delta;
                 errno = saved_errno;
                 return 1;
@@ -2296,7 +2292,7 @@ static int cuda_model_stage_read_from(int fd, int *direct_fd, uint64_t align,
     (void)stage_bytes;
     (void)direct_fd; (void)align; (void)file_size;
 #endif
-    return cuda_pread_full(fd, stage, bytes, offset);
+    return ds4_ssd_pread_exact(fd, stage, bytes, offset);
 }
 
 static int cuda_model_stage_read(void *stage, uint64_t stage_bytes,
@@ -2364,6 +2360,266 @@ static int cuda_stream_selected_stage_pool_alloc(uint64_t bytes) {
     return 1;
 }
 
+/* The disk reader and the GPU both read a filled staging buffer. A single
+ * helper can copy it to the host cache while the next read is in flight.
+ * Keep just one job outstanding, with no extra buffers or pinned pages. */
+struct cuda_stream_ram_batch;
+struct cuda_stream_ram_writer {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
+    pthread_t thread;
+    bool running = false, stop = false;
+    const cuda_stream_ram_batch *batch = nullptr;
+    const char *src;
+    unsigned part;
+    uint64_t offset, bytes;
+};
+static cuda_stream_ram_writer g_ram_writer;
+static void *cuda_ram_writer_run(void *arg);
+
+static void cuda_ram_writer_wait(cuda_stream_ram_writer *w) {
+    pthread_mutex_lock(&w->lock);
+    while (w->batch) pthread_cond_wait(&w->changed, &w->lock);
+    pthread_mutex_unlock(&w->lock);
+}
+
+/* The LRU takes unused slots from the end. Register whole slots in
+ * place and keep the rest pageable. This never allocates a second pool. */
+extern "C" void ds4_cuda_ram_register(ds4_ram_cache *c) {
+    const uint64_t limit = cuda_parse_mib_env("DS4_CUDA_SSD_RAM_PIN_MB", nullptr);
+    if (!limit || limit == UINT64_MAX || c->pinned_bytes) return;
+    const size_t pool = c->cap * c->stride;
+    const size_t bytes = std::min<uint64_t>(pool, limit) / c->stride * c->stride;
+    uint64_t available;
+    if (!bytes || !ds4_linux_nonmovable_memory(&available) ||
+        available < c->bytes || available - c->bytes < (UINT64_C(4) << 30)) {
+        fprintf(stderr, "ds4: insufficient room to pin SSD RAM cache, using staged uploads\n");
+        return;
+    }
+    cudaError_t err = cudaHostRegister(c->data + (pool - bytes), bytes, cudaHostRegisterDefault);
+    if (err != cudaSuccess) {
+        fprintf(stderr, "ds4: SSD RAM registration failed (%s), using staged uploads\n",
+                cudaGetErrorString(err));
+        (void)cudaGetLastError();
+        return;
+    }
+    c->pinned_bytes = bytes;
+    fprintf(stderr, "ds4: CUDA registered %zu bytes of SSD RAM cache\n", bytes);
+}
+
+/* The selected-expert loader owns both the ring and the upload stream.
+ * A group borrows either a registered slot or one of four staging buffers.
+ * Finish it before reusing a stage or publishing any of the GPU slots. */
+static struct {
+    ds4_ssd_reader reader;
+    struct {
+        char *dst;
+        int stage;
+    } upload[DS4_URING_MAX];
+    unsigned stages;
+    bool failed, checked;
+} g_ssd_ring;
+
+static bool cuda_ssd_upload(void *, unsigned id, char *src, unsigned bytes, bool) {
+    const auto &copy = g_ssd_ring.upload[id];
+    return cuda_ok(cudaMemcpyAsync(copy.dst, src, bytes, cudaMemcpyHostToDevice,
+                                   g_stream_selected_upload_stream), "SSD ring upload") &&
+           (copy.stage < 0 || cuda_ok(cudaEventRecord(g_stream_selected_stage_event[copy.stage],
+                                      g_stream_selected_upload_stream), "SSD ring event"));
+}
+
+static bool cuda_ssd_ring_flush(void) {
+    auto &r = g_ssd_ring;
+    if (!ds4_ssd_reader_flush(&r.reader, g_model_fd, g_model_direct_fd, cuda_ssd_upload, nullptr))
+        r.failed = true;
+    r.stages = 0;
+    return !r.failed;
+}
+
+static bool cuda_ssd_ring_upload(char *dst, int stage) {
+    auto &r = g_ssd_ring;
+    r.upload[r.reader.count - 1] = {dst, stage};
+    if (stage >= 0) r.stages |= 1u << stage;
+    return r.reader.count < r.reader.queue.depth || cuda_ssd_ring_flush();
+}
+
+extern "C" void ds4_cuda_ram_unregister(ds4_ram_cache *c) {
+    if (!c || !c->pinned_bytes) return;
+    const size_t offset = c->cap * c->stride - c->pinned_bytes;
+    cuda_ok(cudaHostUnregister(c->data + offset), "unregister SSD RAM cache");
+    c->pinned_bytes = 0;
+}
+
+extern "C" void ds4_cuda_set_ram_cache(ds4_ram_cache *cache) {
+    auto &w = g_ram_writer;
+    if (w.running) {
+        cuda_ram_writer_wait(&w);
+        pthread_mutex_lock(&w.lock);
+        w.stop = true;
+        pthread_cond_signal(&w.changed);
+        pthread_mutex_unlock(&w.lock);
+        pthread_join(w.thread, nullptr);
+        w.running = false;
+    }
+    ds4_cuda_ram_unregister(g_stream_ram);
+    g_stream_ram = cache;
+    if (cache) {
+        if (cache->second) ds4_cuda_ram_register(cache);
+        w.stop = false;
+        w.running = pthread_create(&w.thread, nullptr, cuda_ram_writer_run, &w) == 0;
+    }
+}
+
+/* Only the demand loader touches the host LRU. The prefetch thread still
+ * owns its own slots. A request reserves complete gate/up/down triples
+ * after all VRAM hits have been protected, before any reads are queued. */
+struct cuda_stream_ram_batch {
+    ds4_ram_row *rows;
+    ds4_ram_cache *cache;
+    uint32_t first;
+    int borrowed;
+    bool direct_read;
+    uint64_t base[3], width[3], start[3];
+};
+
+static void cuda_ram_reserve(cuda_stream_ram_batch *b, const ds4_gpu_stream_expert_table *t,
+                             const int32_t *ids, const int32_t *slots, size_t count) {
+    ds4_ram_cache *c = g_stream_ram;
+    if (!c || g_model_fd < 0 || g_model_fd_host_base != t->model_map ||
+        c->map != t->model_map || t->layer >= c->layers || t->n_total_expert != c->experts)
+        return;
+    const ds4_ram_layer *l = &c->layout[t->layer];
+    if (l->gate != t->gate_offset || l->up != t->up_offset || l->down != t->down_offset ||
+        l->gate_bytes != t->gate_expert_bytes || l->down_bytes != t->down_expert_bytes ||
+        l->down_bytes > c->stride || l->gate_bytes > (c->stride - l->down_bytes) / 2)
+        return;
+    size_t need = 0;
+    for (size_t j = 0; j < count; j++) need += slots[j] < 0;
+    if (!need || need > c->cap) return;
+    b->rows = (ds4_ram_row *)calloc(c->experts, sizeof(*b->rows));
+    if (!b->rows) return;
+    b->cache = c;
+    b->borrowed = -1;
+    b->first = t->layer * c->experts;
+    b->base[0] = l->gate;
+    b->base[1] = l->up;
+    b->base[2] = l->down;
+    b->width[0] = b->width[1] = l->gate_bytes;
+    b->width[2] = l->down_bytes;
+    b->start[1] = l->gate_bytes;
+    b->start[2] = 2 * l->gate_bytes;
+    /* Use the same payload offsets for hits and staged retries even if
+     * the direct descriptor becomes unavailable during a batch. */
+    if (c->direct_read && c->pinned_bytes && !(l->gate_bytes % DS4_RAM_ALIGN) &&
+        !(l->down_bytes % DS4_RAM_ALIGN) &&
+        c->stride - 2 * l->gate_bytes - l->down_bytes >= 3 * DS4_RAM_ALIGN) {
+        b->direct_read = true;
+        for (unsigned p = 0; p < 3; p++)
+            b->start[p] += p * DS4_RAM_ALIGN + b->base[p] % DS4_RAM_ALIGN;
+    }
+    for (int pass = 0; pass < 2; pass++) {
+        for (size_t j = 0; j < count; j++) {
+            if (slots[j] >= 0) continue;
+            const uint32_t e = (uint32_t)ids[j];
+            ds4_ram_reserve(c, b->first + e, &b->rows[e], pass != 0);
+        }
+    }
+}
+
+static bool cuda_ram_hit(const cuda_stream_ram_batch *b, unsigned part, uint64_t offset) {
+    return b->cache && b->rows[(offset - b->base[part]) / b->width[part]].hit;
+}
+
+/* A merged read can cross several experts. A staging chunk can also
+ * start or end inside one matrix. Never copy the O_DIRECT padding. */
+static void cuda_ram_transfer(const cuda_stream_ram_batch *b, unsigned part, uint64_t offset,
+                              uint64_t n, char *stage, const char *src) {
+    const uint64_t at = offset - b->base[part], width = b->width[part];
+    for (uint64_t i = 0; i < n; ) {
+        const ds4_ram_row *row = &b->rows[(at + i) / width];
+        const uint64_t skip = (at + i) % width;
+        const uint64_t size = n - i < width - skip ? n - i : width - skip;
+        if (row->data) {
+            uint8_t *data = row->data + b->start[part] + skip;
+            if (stage) memcpy(stage + i, data, size);
+            else memcpy(data, src + i, size);
+        }
+        i += size;
+    }
+}
+
+static void cuda_ram_drain(cuda_stream_ram_batch *b) {
+    if (b->borrowed < 0) return;
+    cuda_ram_writer_wait(&g_ram_writer);
+    b->borrowed = -1;
+}
+
+static bool cuda_ram_needs_fill(const cuda_stream_ram_batch *b, unsigned part,
+                                uint64_t offset, uint64_t n) {
+    const ds4_ram_cache *c = b->cache;
+    if (!c || (c->decode_only && !c->decode)) return false;
+    /* A merged miss can contain both first and second requests.
+     * Skip the worker entirely if no row in this chunk was admitted. */
+    if (c->second) {
+        const uint64_t at = offset - b->base[part];
+        uint64_t e = at / b->width[part];
+        const uint64_t last = (at + n - 1) / b->width[part];
+        while (e <= last && !b->rows[e].data) e++;
+        if (e > last) return false;
+    }
+    return true;
+}
+
+static void cuda_ram_fill(cuda_stream_ram_batch *b, int index, unsigned part,
+                          uint64_t offset, uint64_t n, const char *src) {
+    if (!cuda_ram_needs_fill(b, part, offset, n)) return;
+    cuda_stream_ram_writer *w = &g_ram_writer;
+    if (!w->running) {
+        cuda_ram_transfer(b, part, offset, n, NULL, src);
+        return;
+    }
+    pthread_mutex_lock(&w->lock);
+    while (w->batch) pthread_cond_wait(&w->changed, &w->lock);
+    w->batch = b;
+    w->src = src;
+    w->part = part;
+    w->offset = offset;
+    w->bytes = n;
+    b->borrowed = index;
+    pthread_cond_signal(&w->changed);
+    pthread_mutex_unlock(&w->lock);
+}
+
+/* Release the writer only after the upload stream has drained. On any
+ * early return, invalidate just the newly reserved, possibly partial rows. */
+static void cuda_ram_finish(cuda_stream_ram_batch *b, bool commit) {
+    if (!b->cache) return;
+    cuda_ram_drain(b);
+    if (!commit) {
+        for (uint32_t e = 0; e < b->cache->experts; e++)
+            if (b->rows[e].data && !b->rows[e].hit) ds4_ram_forget(b->cache, b->first + e);
+    }
+    free(b->rows);
+    b->rows = NULL;
+    b->cache = NULL;
+}
+
+static void *cuda_ram_writer_run(void *arg) {
+    cuda_stream_ram_writer *w = (cuda_stream_ram_writer *)arg;
+    pthread_mutex_lock(&w->lock);
+    for (;;) {
+        while (!w->batch && !w->stop) pthread_cond_wait(&w->changed, &w->lock);
+        if (w->stop) break;
+        pthread_mutex_unlock(&w->lock);
+        cuda_ram_transfer(w->batch, w->part, w->offset, w->bytes, NULL, w->src);
+        pthread_mutex_lock(&w->lock);
+        w->batch = nullptr;
+        pthread_cond_signal(&w->changed);
+    }
+    pthread_mutex_unlock(&w->lock);
+    return nullptr;
+}
+
 static int cuda_model_copy_to_device_streamed(
         char *dst,
         const void *model_map,
@@ -2371,7 +2627,7 @@ static int cuda_model_copy_to_device_streamed(
         uint64_t offset,
         uint64_t bytes,
         const char *what,
-        uint64_t &chunk_idx) {
+        uint64_t &chunk_idx, cuda_stream_ram_batch *ram, unsigned part) {
     if (!dst || !model_map || offset > model_size ||
         bytes > model_size - offset) {
         return 0;
@@ -2386,16 +2642,69 @@ static int cuda_model_copy_to_device_streamed(
                        what ? what : "stream selected expert copy");
     }
 
+    /* Models with their own reader never need this queue. */
+    if (!g_ssd_ring.checked) {
+        g_ssd_ring.checked = true;
+        ds4_ssd_reader_open(&g_ssd_ring.reader, "CUDA", getenv("DS4_SSD_URING"), g_model_direct_fd >= 0);
+    }
     const uint64_t chunk = cuda_model_copy_chunk_bytes();
     const uint64_t stage_bytes =
         chunk + (g_model_direct_align > 1 ? g_model_direct_align : 1);
     if (!cuda_stream_selected_stage_pool_alloc(stage_bytes)) return 0;
+    const bool hit = cuda_ram_hit(ram, part, offset);
 
     uint64_t copied = 0;
     while (copied < bytes) {
-        const uint64_t n = bytes - copied < chunk ? bytes - copied : chunk;
+        uint64_t n = std::min(chunk, bytes - copied);
+        if ((hit || ram->direct_read) && ram->cache->pinned_bytes) {
+            /* Adjacent file ranges can live in unrelated LRU slots.
+             * The batch drains the stream before any slot can be reused. */
+            ds4_ram_cache *c = ram->cache;
+            const uint64_t at = offset + copied - ram->base[part];
+            const uint64_t width = ram->width[part];
+            uint8_t *row = ram->rows[at / width].data;
+            if (ds4_ram_pinned(c, row)) {
+                n = std::min(n, width - at % width);
+                uint8_t *src = row + ram->start[part] + at % width;
+                bool ready = hit;
+                if (!hit && n == width && g_model_direct_fd >= 0 &&
+                    g_model_direct_align > 1 && DS4_RAM_ALIGN % g_model_direct_align == 0) {
+                    const uint64_t off = offset + copied;
+                    const uint64_t pad = off % DS4_RAM_ALIGN;
+                    const uint64_t size = n + (pad ? DS4_RAM_ALIGN : 0);
+                    if (off - pad <= g_model_file_size && size <= g_model_file_size - (off - pad)) {
+                        if (ds4_ssd_reader_add(&g_ssd_ring.reader, src - pad, size, off, n,
+                                               DS4_RAM_ALIGN, g_model_file_size)) {
+                            if (!cuda_ssd_ring_upload(dst + copied, -1)) return 0;
+                            c->read_bytes += n;
+                            copied += n;
+                            continue;
+                        }
+                        ready = ds4_ssd_pread_exact(g_model_direct_fd, src - pad, size, off - pad);
+                    }
+                }
+                if (ready) {
+                    if (!cuda_ok(cudaMemcpyAsync(dst + copied, src, (size_t)n, cudaMemcpyHostToDevice,
+                                                 g_stream_selected_upload_stream), "SSD RAM upload")) return 0;
+                    if (hit) c->direct_bytes += n;
+                    else c->read_bytes += n;
+                    copied += n;
+                    continue;
+                }
+            } else {
+                /* Keep adjacent staged reads together up to the next
+                 * registered row, including misses skipped by admission. */
+                for (uint64_t next = width - at % width; next < n; next += width) {
+                    if (ds4_ram_pinned(c, ram->rows[(at + next) / width].data)) {
+                        n = next;
+                        break;
+                    }
+                }
+            }
+        }
         const uint64_t bi = chunk_idx % 4u;
         cudaError_t err;
+        if ((g_ssd_ring.stages & (1u << bi)) && !cuda_ssd_ring_flush()) return 0;
         if (chunk_idx >= 4u) {
             err = cudaEventSynchronize(g_stream_selected_stage_event[bi]);
             if (err != cudaSuccess) {
@@ -2406,8 +2715,26 @@ static int cuda_model_copy_to_device_streamed(
                 return 0;
             }
         }
-        const char *payload = NULL;
-        if (!cuda_model_stage_read(g_stream_selected_stage[bi],
+        /* A run of RAM hits can wrap the ring without another fill. */
+        if (ram->cache && ram->borrowed == (int)bi) cuda_ram_drain(ram);
+        char *stage = (char *)g_stream_selected_stage[bi];
+        const char *payload = stage;
+        /* Only bypass the staged fill for unadmitted misses. Admitted
+         * partial matrices still need the existing copy into the cache. */
+        const uint64_t off = offset + copied;
+        if (g_ssd_ring.reader.queue.depth && !hit && g_model_direct_fd >= 0 &&
+            !cuda_ram_needs_fill(ram, part, off, n) &&
+            ds4_ssd_reader_add(&g_ssd_ring.reader, stage, g_stream_selected_stage_bytes,
+                               off, n, g_model_direct_align, g_model_file_size)) {
+            if (!cuda_ssd_ring_upload(dst + copied, (int)bi)) return 0;
+            cuda_model_drop_file_pages(off, n);
+            cuda_model_discard_source_pages(model_map, model_size, off, n);
+            copied += n;
+            chunk_idx++;
+            continue;
+        }
+        if (g_ssd_ring.reader.count && !cuda_ssd_ring_flush()) return 0;
+        if (!hit && !cuda_model_stage_read(g_stream_selected_stage[bi],
                                    g_stream_selected_stage_bytes,
                                    offset + copied, n, &payload)) {
             fprintf(stderr,
@@ -2416,6 +2743,8 @@ static int cuda_model_copy_to_device_streamed(
                     strerror(errno));
             return 0;
         }
+        if (hit) cuda_ram_transfer(ram, part, offset + copied, n, stage, payload);
+        else if (ram->cache) cuda_ram_fill(ram, (int)bi, part, offset + copied, n, payload);
         err = cudaMemcpyAsync(dst + copied, payload, (size_t)n,
                               cudaMemcpyHostToDevice,
                               g_stream_selected_upload_stream);
@@ -2436,9 +2765,10 @@ static int cuda_model_copy_to_device_streamed(
             (void)cudaGetLastError();
             return 0;
         }
-        cuda_model_drop_file_pages(offset + copied, n);
-        cuda_model_discard_source_pages(model_map, model_size,
-                                        offset + copied, n);
+        if (!hit) {
+            cuda_model_drop_file_pages(offset + copied, n);
+            cuda_model_discard_source_pages(model_map, model_size, offset + copied, n);
+        }
         copied += n;
         chunk_idx++;
     }
@@ -2947,6 +3277,8 @@ extern "C" int ds4_gpu_init(void) {
 }
 
 extern "C" void ds4_gpu_cleanup(void) {
+    ds4_cuda_set_ram_cache(nullptr);
+    ds4_ssd_reader_close(&g_ssd_ring.reader, "CUDA");
     ds4_gpu_stream_expert_cache_prefetch_finish(true);
     ds4_gpu_tp_shutdown();
     (void)cudaDeviceSynchronize();
@@ -4675,6 +5007,7 @@ extern "C" int ds4_gpu_lookup_cache_strict(uint64_t source_offset,
 
 extern "C" int ds4_gpu_set_model_fd(int fd) {
     ds4_gpu_stream_expert_cache_prefetch_finish(true);
+    ds4_ssd_reader_close(&g_ssd_ring.reader, "CUDA");
     g_model_fd = fd;
     g_model_fd_host_base = g_model_host_base;
     g_model_file_size = 0;
@@ -4707,6 +5040,7 @@ extern "C" int ds4_gpu_set_model_fd(int fd) {
         }
 #endif
     }
+    g_ssd_ring.checked = false;
     return 1;
 }
 
@@ -29051,13 +29385,16 @@ static int cuda_stream_selected_ranges_valid(
 /* The staging ring spans all misses in a request. Drain it before publishing
  * the request, or before any error return can release/reuse its destinations. */
 struct cuda_stream_upload_batch {
+    cuda_stream_ram_batch ram = {};
     uint64_t chunks = 0;
     bool active = false;
     int finish() {
         if (!active) return 1;
         active = false;
-        if (!g_stream_selected_upload_stream || cuda_ok(
-                cudaStreamSynchronize(g_stream_selected_upload_stream), "stream expert batch upload"))
+        const bool ok = cuda_ssd_ring_flush();
+        g_ssd_ring.failed = false;
+        if ((!g_stream_selected_upload_stream || cuda_ok(
+                cudaStreamSynchronize(g_stream_selected_upload_stream), "stream expert batch upload")) && ok)
             return 1;
         /* A failed asynchronous copy must not turn into a cache hit later. */
         ds4_gpu_stream_expert_cache_prefetch_finish(true);
@@ -29065,7 +29402,10 @@ struct cuda_stream_upload_batch {
         for (auto &slot : g_stream_expert_slots) slot.used = 0;
         return 0;
     }
-    ~cuda_stream_upload_batch() { (void)finish(); }
+    ~cuda_stream_upload_batch() {
+        (void)finish();
+        cuda_ram_finish(&ram, false);
+    }
 };
 
 static int cuda_stream_selected_cache_begin_load(
@@ -29200,6 +29540,8 @@ static int cuda_stream_selected_cache_begin_load(
             });
         }
         cuda_stream_upload_batch uploads;
+        cuda_stream_ram_batch *ram = &uploads.ram;
+        if (g_stream_ram) cuda_ram_reserve(ram, table, unique.data(), slots.data(), unique.size());
         for (size_t at = 0; at < unique.size(); at++) {
             const size_t i = ordered ? order[at] : at;
             if (slots[i] >= 0) continue;
@@ -29237,13 +29579,13 @@ static int cuda_stream_selected_cache_begin_load(
                 uploads.active = true;
                 if (!cuda_model_copy_to_device_streamed(
                     cache.gate_ptr + (uint64_t)victim * table->gate_expert_bytes,
-                    table->model_map, table->model_size, gate, table->gate_expert_bytes, "stream gate", uploads.chunks) ||
+                    table->model_map, table->model_size, gate, table->gate_expert_bytes, "stream gate", uploads.chunks, ram, 0) ||
                 !cuda_model_copy_to_device_streamed(
                     cache.up_ptr + (uint64_t)victim * table->gate_expert_bytes,
-                    table->model_map, table->model_size, up, table->gate_expert_bytes, "stream up", uploads.chunks) ||
+                    table->model_map, table->model_size, up, table->gate_expert_bytes, "stream up", uploads.chunks, ram, 1) ||
                 !cuda_model_copy_to_device_streamed(
                     cache.down_ptr + (uint64_t)victim * table->down_expert_bytes,
-                    table->model_map, table->model_size, down, table->down_expert_bytes, "stream down", uploads.chunks))
+                    table->model_map, table->model_size, down, table->down_expert_bytes, "stream down", uploads.chunks, ram, 2))
                     return 0;
             }
             slot = {gate, up, down, stamp};
@@ -29260,7 +29602,9 @@ static int cuda_stream_selected_cache_begin_load(
             for (const auto copy : copies) {
                 if (merged && copies[merged - 1u].part == copy.part &&
                     copies[merged - 1u].offset + copies[merged - 1u].bytes == copy.offset &&
-                    copies[merged - 1u].destination + copies[merged - 1u].bytes == copy.destination)
+                    copies[merged - 1u].destination + copies[merged - 1u].bytes == copy.destination &&
+                    cuda_ram_hit(ram, copy.part, copies[merged - 1u].offset) ==
+                    cuda_ram_hit(ram, copy.part, copy.offset))
                     copies[merged - 1u].bytes += copy.bytes;
                 else copies[merged++] = copy;
             }
@@ -29270,7 +29614,7 @@ static int cuda_stream_selected_cache_begin_load(
                 uploads.active = true;
                 if (!cuda_model_copy_to_device_streamed(copy.destination,
                         table->model_map, table->model_size, copy.offset, copy.bytes,
-                        "ordered selected experts", uploads.chunks)) {
+                        "ordered selected experts", uploads.chunks, ram, copy.part)) {
                     /* Preserve only experts whose three complete ranges
                      * have actually reached the GPU. Drain before publishing
                      * those hits or releasing any failed reservation. */
@@ -29290,6 +29634,7 @@ static int cuda_stream_selected_cache_begin_load(
             }
         }
         if (!uploads.finish()) return 0;
+        cuda_ram_finish(ram, true);
         if (ordered) for (size_t i : pending) {
             const uint32_t slot = (uint32_t)slots[i];
             g_stream_expert_by_gate[g_stream_expert_slots[slot].gate] = slot;

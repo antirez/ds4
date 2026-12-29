@@ -20,6 +20,27 @@ support streaming on Metal, CUDA and ROCm. Use a local SSD. On Linux
 the expert reader tries direct I/O automatically and falls back to
 buffered reads if necessary.
 
+## Which expert loaders use the Linux optimizations?
+
+The extra host cache and grouped SSD reads are independent. This table
+covers routed expert misses on the single-GPU paths. It excludes shared
+experts, resident layers, whole-layer prefetch and auxiliary files.
+
+| Model | Host cache on discrete CUDA | Linux io_uring |
+| --- | --- | --- |
+| DeepSeek V4 Flash, V4 Pro and V4.1 Flash | Yes | Selected reads |
+| GLM 5.2, 5.3 and 5.3 Flash | No | Selected reads |
+| Mistral 5 Nano and Flash | Yes | Demand reads |
+| Qwen | No | No |
+
+DeepSeek and GLM selected reads use the CUDA selected-expert loader
+or the ROCm read pool. Mistral 5 uses the common Linux reader for
+up/down pairs and keeps its speculative read-ahead separate. Coverage depends on tensor layout and phase. For example, ROCm
+GLM Q4_K prefill can map an entire layer instead. A queue startup
+message only confirms setup. Check for nonzero completed reads in
+the shutdown profile. The Mistral 5 Mini and Qwen mini test shapes
+do not enable the extra host cache.
+
 ## Start with the automatic budget
 
 ```sh
@@ -156,6 +177,161 @@ loads; the explicit sort-disable switch takes precedence.
 Unset that old experimental sort flag to use the new prefill-only default.
 These switches use presence semantics: unset them to return to the default;
 setting a switch to `0` still enables it.
+
+### Optional host cache on Linux CUDA
+
+On one discrete NVIDIA GPU, the Mistral 5 Nano and Flash loaders and
+the DeepSeek V4 and V4.1 selected-expert loaders can keep a second copy
+of recently requested experts in system RAM. This is off by default.
+For example, with 12 GiB of VRAM budget and another 12 GiB of RAM
+available, run
+
+```sh
+DS4_SSD_RAM_CACHE_GB=12 DS4_SSD_RAM_PROFILE=1 ./ds4 \
+  -m ds4flash.gguf --cuda --ssd-streaming --ssd-streaming-cache-experts 12GB \
+  --ctx 4096 --prefill-chunk 64 --temp 0 -p 'Explain a cache hit.' -n 128
+```
+
+The two budgets are independent. The RAM limit includes the lookup table,
+LRU and alignment padding. Each engine starts with an empty cache shared
+by its sessions. GPU hits take precedence. On a RAM hit, ds4 uploads
+the original packed weights and skips the file read. The router and the
+order of the calculations stay the same. Outlier DeepSeek layers outside
+the main size class use the existing reader. Whole-layer prefetch has its
+own buffers.
+
+By default DeepSeek reads into pinned staging buffers. With the host cache enabled,
+one helper thread copies a miss into RAM while the GPU uploads the same
+bytes and the reader can start the next read. The loader waits before
+reusing that buffer or publishing the batch. If the thread cannot start,
+the loader copies inline. A RAM hit still requires copying back to a
+staging buffer unless that slot is registered. The helper can reduce elapsed time but costs CPU time.
+Mistral 5 reads directly into padded up/down slots with either reader.
+A confirmed read-ahead prediction can also supply the data for a fill.
+
+- `DS4_SSD_RAM_CACHE_MODE=all` fills on demand during both prompt processing
+  and generation. This is the default when you specify a RAM budget.
+- `DS4_SSD_RAM_CACHE_MODE=decode` admits new experts only during generation.
+  Later prompts can reuse those experts. Mixed prompt and decode batches
+  can reuse entries but do not add new ones in this mode.
+- `DS4_SSD_RAM_CACHE_MODE=second` works on DeepSeek V4, V4.1 and Mistral 5 Nano and Flash.
+  The first request for a layer and expert after a GPU miss marks the
+  existing index without allocating a host slot. The next such request
+  reads the weights again and stores them. The third can hit RAM.
+  Prompt and generation share this history. A batch counts each distinct
+  expert once per layer request. Eviction resets the count for that key.
+- `DS4_SSD_RAM_CACHE_GB=0` disables the cache.
+
+`DS4_CUDA_SSD_RAM_PIN_MB` registers part of the existing host cache with
+CUDA. DeepSeek requires `second` mode. Mistral 5 accepts any admission
+mode. For example, to
+register up to 4 GiB of a 12 GiB cache, run
+
+```sh
+DS4_SSD_RAM_CACHE_GB=12 DS4_SSD_RAM_CACHE_MODE=second \
+DS4_CUDA_SSD_RAM_PIN_MB=4096 DS4_SSD_RAM_PROFILE=1 ./ds4 \
+  -m ds4flash.gguf --cuda --ssd-streaming --ssd-streaming-cache-experts 12GB \
+  --ctx 4096 --prefill-chunk 64 --temp 0 -p 'Explain a cache hit.' -n 128
+```
+
+The limit is in MiB, rounded down to whole slots and capped at the
+pool size. Zero or unset leaves the pool pageable. Registered
+slots upload directly to VRAM. Registration can increase startup time and makes
+those pages unavailable for swapping until engine shutdown. On startup,
+ds4 skips registration if the full cache would leave less than 4 GiB of
+estimated available RAM or if CUDA refuses it. This check cannot predict
+later memory use. Leave the option unset on memory-constrained systems.
+
+For DeepSeek with `second` and a pin budget, set `DS4_CUDA_SSD_RAM_READ=1` to read
+eligible matrices into registered host slots using Linux `O_DIRECT`.
+CUDA then uploads the payload from that slot. This still transfers
+weights over PCIe. The loader reserves up to three extra 4 KiB pages per
+expert within the host budget for aligned reads. This can slightly reduce
+the number of slots. It uses the staged path for unregistered rows,
+unsupported alignment, partial matrices or a failed direct read. Setting
+`DS4_CUDA_NO_DIRECT_IO` disables the optimization.
+
+Leave room for the rest of the process and the OS. An invalid budget or
+mode, a failed allocation, or less than 1 GiB of estimated headroom at
+startup disables this optional cache. Memory use can still grow as the
+process touches the reserved pages. The extra host cache is disabled for multi-GPU
+execution, integrated GPUs, DGX Spark, Metal and ROCm.
+
+Set `DS4_SSD_RAM_PROFILE=1` to print the counters at engine shutdown.
+`ram_hits` and `ram_misses` count lookups after the GPU cache. The
+`prefill_hits`, `decode_hits`, `prefill_fills` and `decode_fills` counters
+separate reuse and new reservations by phase. `ram_saved_bytes` counts
+logical weight bytes served from RAM. For successful DeepSeek runs,
+multiply the sum of both fill counts by the packed expert size to
+estimate bytes copied into the cache. Add `ram_saved_bytes` for the
+reverse copies into staging buffers. Subtract `ram_direct_bytes` for
+direct uploads on hits and `ram_read_bytes` for direct fills when present.
+On Mistral 5, `ram_read_bytes` counts demand reads into host slots
+(including buffered reads), and `ram_direct_bytes` counts hits uploaded
+from registered slots. These counters exclude alignment padding. This excludes GPU transfers and
+other memory traffic. Read-ahead and the filesystem
+cache can make physical disk traffic quite different. Compare both
+prefill and generation speeds on the same input before choosing a budget.
+
+Run `make test-ssd-ram` for the index and `make test-cuda-ssd-cache` for the
+CUDA read and rollback tests. With the CUDA CLI and benchmark built,
+`python3 tests/test_ssd_ram.py MODEL.gguf PROMPT.txt` compares full logits
+and scores a fixed continuation under each supported setting. Supply at least
+32 tokens and enough memory for a 12 GiB host cache. The test deliberately
+uses only 512 GPU slots to exercise eviction. For Mistral 5 Flash, append
+`--flash` to use 128 GPU slots. The test sets `DS4_CUDA_NO_Q8_F16_CACHE=1`
+and `DS4_CUDA_NO_Q8_F32_CACHE=1` for every run. Otherwise, changes in
+free VRAM can change which Q8 tensors use expanded weights.
+
+### Optional Linux io_uring for selected experts
+
+Set `DS4_SSD_URING=8` to group reads on Linux CUDA or ROCm. The reader
+uses the existing staging buffers, so it does not require separate
+host and GPU memory. It reserves no
+additional expert cache. Keep the same GPU cache budget when comparing
+readers. For example, on CUDA with no additional host cache:
+
+```sh
+DS4_SSD_URING=8 DS4_SSD_PROFILE=1 ./ds4 \
+  -m ds4flash.gguf --cuda --ssd-streaming --ssd-streaming-cache-experts 12GB \
+  --ctx 4096 --temp 0 --nothink -p 'Explain a cache hit.' -n 128
+```
+
+Use `--rocm` for ROCm. Values 1 to 16 limit application reads per group.
+Linux may split each read into many block requests. Zero explicitly
+disables the ring. When unset, the default is the original reader.
+
+The common reader owns alignment, submission, completion and retries.
+Each loader chooses destinations and handles GPU synchronization.
+Mistral 5 uses one queue per graph on Linux CUDA and ROCm. Its prompt
+worker fills one half of the staging area during uploads from the other
+half. Decode uploads each completed matrix to its assigned slot. For
+DeepSeek and GLM, CUDA can have four staging buffers in flight, plus eligible registered
+slots. It starts uploads as reads finish. Staged fills that also need to
+populate a host cache keep their existing copy path. On ROCm one worker
+borrows the pool's buffers, up to `DS4_ROCM_STREAM_READ_WORKERS`, and
+uploads each group before reusing them. This can trade CPU parallelism
+for fewer submissions. Measure both modes on the target machine.
+
+The standard build uses the Linux kernel interface without liburing.
+Missing headers, setup denial or disabled direct I/O keep the existing
+`pread` path. Reads that would cross the file or buffer boundary after
+alignment use the ordinary loader. After a short or unsubmitted read,
+the reader retries the payload through the buffered descriptor and
+retires the queue. It drains all accepted reads even on error.
+`DS4_SSD_PROFILE=1` or `DS4_SSD_RAM_PROFILE=1` reports groups, completed
+ring reads, bytes including alignment padding, peak submissions per
+group and retries at shutdown. CPU and Metal are unchanged.
+
+Run `make test-uring` to test the Linux queue. The test reports a skip
+when setup is unavailable. To exercise CUDA upload and rollback with
+synthetic experts, run
+
+```sh
+DS4_SSD_URING=8 DS4_SSD_PROFILE=1 make test-cuda-ssd-cache
+DS4_CUDA_SSD_RAM_PIN_MB=32 DS4_SSD_URING=8 DS4_SSD_RAM_PROFILE=1 \
+  make test-cuda-ssd-cache
+```
 
 ## M5 Max measurements
 

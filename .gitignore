@@ -116,6 +116,9 @@
 /tests/test_deepseek41_prefill
 /tests/test_deepseek41_cli
 /tests/test_engram
+/tests/test_ssd_cache
+/tests/test_ssd_ram
+/tests/test_uring
 *.o
 *.dSYM/
 __pycache__/
