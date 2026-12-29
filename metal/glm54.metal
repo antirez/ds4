@@ -14,7 +14,8 @@ kernel void kernel_glm54_project_impl(
         constant glm54_projection &a,
         device const uchar *w, device const float *scales,
         device const float4 *x, device float *out,
-        uint row [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+        uint index [[thread_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+    const uint row = index / 32;
     const uint h = row / a.rows, r = row % a.rows;
     const uint source = a.mode == 1 ? h * 448 + 192 + r : row;
     const uint stride = a.mode == 2 ? 64 : a.cols / 4;
@@ -69,7 +70,8 @@ static inline float glm54_dot(device const ulong *matrix, device const float4 *x
 kernel void kernel_glm54_expert_up(
         constant uint &layer, device const ulong *table, device const uint *ids,
         device const float4 *x, device float *mid,
-        uint i [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+        uint index [[thread_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+    const uint i = index / 32;
     device const ulong *m = table + (layer * 256 + ids[i / 2048]) * 6;
     device const float4 *input = x + i / (8 * 2048) * (6144 / 4);
     const float gate = glm54_dot(m, input, i % 2048, 6144, lane);
@@ -80,7 +82,8 @@ kernel void kernel_glm54_expert_up(
 kernel void kernel_glm54_expert_down(
         constant uint &layer, device const ulong *table, device const uint *ids,
         device const float4 *mid, device const float *weights, device float *shared,
-        uint row [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+        uint index [[thread_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+    const uint row = index / 32;
     float sum = 0;
     const uint base = (row / 6144) * 8;
     for (uint k = base; k < base + 8; k++) {

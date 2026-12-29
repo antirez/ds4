@@ -76,7 +76,7 @@ static void bf16(int out, glm54_span w, qwen4_bind in, uint32_t rows, uint32_t c
 
 static void project(int out, glm54_matrix m, int in, uint32_t rows, uint32_t cols, uint32_t mode, uint32_t n) {
     uint32_t args[] = {rows, cols, mode, n};
-    RUN(n == 1 ? PROJECT : n == 2 ? PAIR : PANEL, rows * (mode ? HEADS : 1), 32, args,
+    RUN(n == 1 ? PROJECT : n == 2 ? PAIR : PANEL, rows * (mode ? HEADS : 1) / 4, 128, args,
         weight(m.w), weight(m.scale), tmp(in), tmp(out));
 }
 
@@ -163,8 +163,8 @@ static bool layer(uint32_t il, bool second, uint32_t start, uint32_t angle, uint
         ds4_gpu_glm_router_select_one_args router = {GLM54_EXPERTS, 8, 2.5f, 0};
         RUN(ROUTE, n, GLM54_EXPERTS, router, tmp(ROUTER), weight(l->correction), tmp(IDS), tmp(WEIGHTS), tmp(PROBS));
         qwen4_bind table = {expert_addresses, 0};
-        RUN(EXPERT_UP, 8 * 2048 * n, 32, il, table, tmp(IDS), tmp(NORM), tmp(MID));
-        RUN(EXPERT_DOWN, HIDDEN*n, 32, il, table, tmp(IDS), tmp(MID), tmp(WEIGHTS), tmp(DELTA));
+        RUN(EXPERT_UP, 8 * 2048 * n / 4, 128, il, table, tmp(IDS), tmp(NORM), tmp(MID));
+        RUN(EXPERT_DOWN, HIDDEN * n / 4, 128, il, table, tmp(IDS), tmp(MID), tmp(WEIGHTS), tmp(DELTA));
     }
     return ds4_gpu_add_tensor(scratch[X], scratch[X], scratch[DELTA], HIDDEN*n);
 }
