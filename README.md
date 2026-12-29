@@ -338,8 +338,9 @@ For V4.1, `ds4` and `ds4-agent` also accept
 `--think-level 25` or `/think 25`: 1 to 100 sets the reasoning effort, and
 0 disables thinking. `--think` selects 75, `--think-max` selects 100.
 Changing the level in a conversation rebuilds its cached prefix.
-The normal sampling defaults are temperature 1, top-p 1, and min-p 0.05;
-`--temp 0` selects greedy output.
+DeepSeek defaults to temperature 1, top-p 1 and min-p 0.05. Mistral 5
+uses the same settings except for min-p, which defaults to 0.005.
+Use `--temp 0` for greedy output.
 
 For DeepSeek V4, `--power N` trades throughput for lower sustained GPU load.
 The default is 100. V4.1 and GLM currently require `--power 100`.
