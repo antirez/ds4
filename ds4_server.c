@@ -11877,9 +11877,7 @@ static slot_reuse slot_probe_reuse_locked(server *s, server_slot *slot,
             if (ok) {
                 pr.kind = REUSE_RESPONSES_VISIBLE;
                 pr.reuse_tokens = live_pos;
-                pr.suffix_off = ds4_kvstore_visible_suffix_offset(
-                    ptext, slot->responses_live.visible_len,
-                    req->model_syntax == SERVER_MODEL_SYNTAX_MISTRAL5);
+                pr.suffix_off = slot->responses_live.visible_len;
                 free(vkey);
                 return pr;
             }
@@ -11945,9 +11943,7 @@ static slot_reuse slot_probe_reuse_locked(server *s, server_slot *slot,
             if (ok) {
                 pr.kind = REUSE_THINKING_VISIBLE;
                 pr.reuse_tokens = live_pos;
-                pr.suffix_off = ds4_kvstore_visible_suffix_offset(
-                    ptext, slot->thinking_live.visible_len,
-                    req->model_syntax == SERVER_MODEL_SYNTAX_MISTRAL5);
+                pr.suffix_off = slot->thinking_live.visible_len;
                 free(vkey);
                 return pr;
             }
@@ -18988,7 +18984,8 @@ static void test_mistral5_visible_eos(void) {
         r.prompt_text = replay;
         slot_reuse hit = slot_probe_reuse_locked(&s, &slot, &r);
         TEST_ASSERT(hit.kind == (i ? REUSE_THINKING_VISIBLE : REUSE_RESPONSES_VISIBLE));
-        TEST_ASSERT(!strcmp(r.prompt_text + hit.suffix_off, "</s>[INST]Z[/INST]"));
+        /* The worker restores a missing EOS after the probe matches the entire key. */
+        TEST_ASSERT(!strcmp(r.prompt_text + hit.suffix_off, "[INST]Z[/INST]"));
         /* The lookup must still match the whole answer, including its close. */
         r.prompt_text = extended;
         TEST_ASSERT(slot_probe_reuse_locked(&s, &slot, &r).kind == REUSE_NONE);
@@ -19004,7 +19001,7 @@ static void test_mistral5_visible_eos(void) {
     r.prompt_text = "<s>[INST]Q[/INST]ok[TOOL_CALLS]read[ARGS]{\"id\": 7}</s>[TOOL_RESULTS]42[/TOOL_RESULTS][THINK]";
     slot_reuse hit = slot_probe_reuse_locked(&s, &slot, &r);
     TEST_ASSERT(hit.kind == REUSE_THINKING_VISIBLE);
-    TEST_ASSERT(!strcmp(r.prompt_text + hit.suffix_off, "</s>[TOOL_RESULTS]42[/TOOL_RESULTS][THINK]"));
+    TEST_ASSERT(!strcmp(r.prompt_text + hit.suffix_off, "[TOOL_RESULTS]42[/TOOL_RESULTS][THINK]"));
     r.prompt_text = "<s>[INST]Q[/INST]ok[TOOL_CALLS]read[ARGS]{\"id\": 8}</s>[TOOL_RESULTS]42[/TOOL_RESULTS][THINK]";
     TEST_ASSERT(slot_probe_reuse_locked(&s, &slot, &r).kind == REUSE_NONE);
     ds4_tokens_free(&r.prompt);
