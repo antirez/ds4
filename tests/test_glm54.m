@@ -2,6 +2,48 @@
 #include <assert.h>
 #include "test_glm54_cache.inc"
 
+static void check_projections(void) {
+    enum { channels = HEADS * 448, width = HEADS * 512 };
+    id<MTLBuffer> codes = [g_device newBufferWithLength:channels * 512 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> scales = [g_device newBufferWithLength:(channels + 1) * 4 options:MTLResourceStorageModeShared];
+    assert(codes && scales);
+    shards = @[codes, scales];
+    glm54_matrix m = {{0, 0}, {1, 4}};
+    float *scale = (float *)scales.contents + 1;
+    uint8_t *w = codes.contents;
+    memset(w, 0, channels * 512);
+    for (int i = 0; i < channels; i++) {
+        scale[i] = (i % 31 + 1) / 32.0f;
+        w[i * 512 + (i * 17) % 512] = 0x38; // E4M3 one
+    }
+    scratch[X] = lc_tensor(BATCH * width * sizeof(float));
+    scratch[DELTA] = lc_tensor(BATCH * width * sizeof(float));
+    float *x = ds4_gpu_tensor_contents(scratch[X]), *out = ds4_gpu_tensor_contents(scratch[DELTA]);
+    for (int i = 0; i < BATCH * width; i++) x[i] = i % 251 + 1;
+    for (int n = 1; n <= BATCH; n++) {
+        for (int mode = 0; mode <= 2; mode++) {
+            const int rows = mode == 2 ? 512 : mode == 1 ? 256 : 128;
+            const int heads = mode ? HEADS : 1;
+            memset(out, 0xff, BATCH * width * sizeof(float));
+            assert(ds4_gpu_begin_commands());
+            project(DELTA, m, X, rows, mode == 2 ? 192 : 512, mode, n);
+            assert(ds4_gpu_end_commands());
+            for (int th = 0; th < n * heads; th++) {
+                const int base = th % heads * 448;
+                float want[512] = {0};
+                for (int j = 0; j < (mode == 2 ? 192 : rows); j++) {
+                    int i = base + (mode == 1 ? 192 : 0) + j, k = (i * 17) % 512;
+                    if (mode == 2) want[k] += scale[i] * x[th * 256 + j];
+                    else want[j] = scale[i] * x[th * 512 + k];
+                }
+                for (int j = 0; j < rows; j++) assert(out[th * rows + j] == want[j]);
+            }
+            if (n < BATCH) assert(isnan(out[n * heads * rows]));
+        }
+    }
+    shards = nil;
+}
+
 /* First-pass row zero should drop out at 2049. The second bank wraps at 128. */
 static void check_attention(void) {
     const uint32_t cap = TOP_K + 1;
@@ -79,6 +121,7 @@ int main(void) {
         assert(glm54_greedy(logits) == GLM54_TEXT_TOKENS-1);
         free(logits);
         scratch[SCORES] = lc_tensor(PARTIAL_FLOATS * sizeof(float));
+        check_projections();
         check_attention();
         check_indexer();
         check_long_cache();

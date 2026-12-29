@@ -19,12 +19,14 @@ static uint32_t capacity, position, rope_pos, layers;
 static bool compact, use_mtp;
 
 enum {
-    EMBED, RMS, BF16_MV, PROJECT, PAIR, PANEL, STORE, INDEX, ATTENTION, ROUTE, EXPERT_UP, EXPERT_DOWN,
+    EMBED, RMS, BF16_MV, PROJECT, PAIR, PANEL, ABSORB, ABSORB_PAIR, ABSORB_PANEL,
+    STORE, INDEX, ATTENTION, ROUTE, EXPERT_UP, EXPERT_DOWN,
     BLEND, STORE_Q8, ATTENTION_Q8, INDEX_STORE_Q8, SCORES_Q8, MERGE, KERNELS
 };
 static const char *const names[KERNELS] = {
     "kernel_glm53_embedding_bf16", "kernel_glm53_vision_rms_bf16", "kernel_glm53_mul_mv_bf16_f32",
     "kernel_glm54_project", "kernel_glm54_project_pair", "kernel_glm54_project_batch",
+    "kernel_glm54_absorb", "kernel_glm54_absorb_pair", "kernel_glm54_absorb_batch",
     "kernel_glm54_store", "kernel_glm54_index", "kernel_glm54_attention",
     "kernel_glm_router_select_one", "kernel_glm54_expert_up", "kernel_glm54_expert_down", "kernel_glm54_blend",
     "kernel_glm54_store_q8", "kernel_glm54_attention_q8", "kernel_glm54_index_store_q8", "kernel_glm54_scores_q8",
@@ -76,7 +78,10 @@ static void bf16(int out, glm54_span w, qwen4_bind in, uint32_t rows, uint32_t c
 
 static void project(int out, glm54_matrix m, int in, uint32_t rows, uint32_t cols, uint32_t mode, uint32_t n) {
     uint32_t args[] = {rows, cols, mode, n};
-    RUN(n == 1 ? PROJECT : n == 2 ? PAIR : PANEL, rows * (mode ? HEADS : 1) / 4, 128, args,
+    const int op = mode == 2 ? (n == 1 ? ABSORB : n == 2 ? ABSORB_PAIR : ABSORB_PANEL)
+                             : (n == 1 ? PROJECT : n == 2 ? PAIR : PANEL);
+    const uint32_t outputs = mode == 2 ? 4 : n == 1 ? 1 : 2;
+    RUN(op, rows * (mode ? HEADS : 1) / (4 * outputs), 128, args,
         weight(m.w), weight(m.scale), tmp(in), tmp(out));
 }
 

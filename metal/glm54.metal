@@ -12,36 +12,36 @@ struct glm54_projection { uint rows, cols, mode, count; };
 template<uint B>
 kernel void kernel_glm54_project_impl(
         constant glm54_projection &a,
-        device const uchar *w, device const float *scales,
+        device const uchar4 *w, device const float *scales,
         device const float4 *x, device float *out,
         uint index [[thread_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
-    const uint row = index / 32;
-    const uint h = row / a.rows, r = row % a.rows;
-    const uint source = a.mode == 1 ? h * 448 + 192 + r : row;
-    const uint stride = a.mode == 2 ? 64 : a.cols / 4;
-    const uint heads = a.mode ? 64 : 1;
-    float sum[B] = {};
-    for (uint j = lane; j < a.cols / 4; j += 32) {
-        uchar4 code;
-        float4 scale;
-        if (a.mode == 2) {
-            // Absorb K-B into Q. Its scales stay on the original output axis.
-            uint p = (h * 448 + 4 * j) * 512 + r;
-            code = uchar4(w[p], w[p+512], w[p+1024], w[p+1536]);
-            scale = float4(*(device const packed_float4 *)(scales + h * 448 + 4 * j));
-        } else {
-            code = ((device const uchar4 *)w)[source * (a.cols / 4) + j];
-            scale = float4(scales[source]);
-        }
-        float4 v = ds4_e4m3x4_div256(code) * (scale * 256.0f);
+    constexpr uint R = B == 1 ? 1 : 2;
+    const uint row = (index / 32) * R;
+    // V-B skips the first 192 channels of each head in the combined matrix.
+    const uint h = a.mode ? row / 256 : 0;
+    const uint source = row + (a.mode ? 192 * (h + 1) : 0);
+    const uint width = a.cols / 4, stride = a.mode ? 64 * 128 : width;
+    float sum[R][B] = {};
+    for (uint j = lane; j < width; j += 32) {
+        float4 y[B];
         for (uint t = 0; t < B; t++) {
-            if (t < a.count) sum[t] += dot(v, x[(t * heads + h) * stride + j]);
+            if (B <= 2 || t < a.count) y[t] = x[t * stride + h * 128 + j];
+        }
+        for (uint r = 0; r < R; r++) {
+            const uchar4 code = w[(source + r) * width + j];
+            const float4 v = ds4_e4m3x4_div256(code) * (scales[source + r] * 256.0f);
+            for (uint t = 0; t < B; t++) {
+                if (B <= 2 || t < a.count) sum[r][t] += dot(v, y[t]);
+            }
         }
     }
+    const uint span = a.mode ? 64 * 256 : a.rows;
     for (uint t = 0; t < B; t++) {
-        if (t >= a.count) break;
-        const float value = simd_sum(sum[t]);
-        if (!lane) out[t * heads * a.rows + row] = value;
+        if (B > 2 && t >= a.count) break;
+        for (uint r = 0; r < R; r++) {
+            const float value = simd_sum(sum[r][t]);
+            if (!lane) out[t * span + row + r] = value;
+        }
     }
 }
 
@@ -49,6 +49,41 @@ typedef decltype(kernel_glm54_project_impl<1>) glm54_project_fn;
 template [[host_name("kernel_glm54_project")]] kernel glm54_project_fn kernel_glm54_project_impl<1>;
 template [[host_name("kernel_glm54_project_pair")]] kernel glm54_project_fn kernel_glm54_project_impl<2>;
 template [[host_name("kernel_glm54_project_batch")]] kernel glm54_project_fn kernel_glm54_project_impl<8>;
+
+// K-B is transposed. Read four adjacent columns and keep the original channel scales.
+template<uint B>
+kernel void kernel_glm54_absorb_impl(
+        constant glm54_projection &a,
+        device const uchar4 *w, device const packed_float4 *scales,
+        device const float4 *q, device float4 *out,
+        uint index [[thread_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+    const uint row = index / 32, h = row / 128, r = row % 128;
+    float4 sum[B] = {};
+    for (uint j = lane; j < 192 / 4; j += 32) {
+        const uint p = (h * 448 + 4 * j) * 128 + r;
+        const uchar4 c0 = w[p], c1 = w[p+128], c2 = w[p+256], c3 = w[p+384];
+        const float4 scale = float4(scales[h * 112 + j]) * 256.0f;
+        float4 v[4];
+        for (uint i = 0; i < 4; i++) {
+            v[i] = ds4_e4m3x4_div256(uchar4(c0[i], c1[i], c2[i], c3[i])) * scale;
+        }
+        for (uint t = 0; t < B; t++) {
+            if (B > 2 && t >= a.count) break;
+            const float4 x = q[(t * 64 + h) * 64 + j];
+            for (uint i = 0; i < 4; i++) sum[t][i] += dot(v[i], x);
+        }
+    }
+    for (uint t = 0; t < B; t++) {
+        if (B > 2 && t >= a.count) break;
+        const float4 value = simd_sum(sum[t]);
+        if (!lane) out[t * 64 * 128 + row] = value;
+    }
+}
+
+typedef decltype(kernel_glm54_absorb_impl<1>) glm54_absorb_fn;
+template [[host_name("kernel_glm54_absorb")]] kernel glm54_absorb_fn kernel_glm54_absorb_impl<1>;
+template [[host_name("kernel_glm54_absorb_pair")]] kernel glm54_absorb_fn kernel_glm54_absorb_impl<2>;
+template [[host_name("kernel_glm54_absorb_batch")]] kernel glm54_absorb_fn kernel_glm54_absorb_impl<8>;
 
 // Each row has adjacent E2M1 pairs and a separate E8M0 scale for every 32 values.
 static inline float glm54_dot(device const ulong *matrix, device const float4 *x,
