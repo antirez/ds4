@@ -1696,7 +1696,6 @@ static void agent_append_system_prompt(ds4_engine *engine, ds4_tokens *tokens,
             strcpy(tools_prompt + len + 2, extra);
         }
         ds4_chat_append_message(engine, tokens, "system", tools_prompt);
-        agent_mistral_tools(engine, tokens);
         free(tools_prompt);
         return;
     }
@@ -1722,8 +1721,7 @@ static void agent_worker_note_system_prompt_seen(agent_worker *w) {
     w->last_system_prompt_reminder_at = w->transcript.len;
 }
 
-static void agent_format_datetime_context(char *msg, size_t size) {
-    time_t now = time(NULL);
+static void agent_format_datetime_context(char *msg, size_t size, time_t now) {
     struct tm tm;
     localtime_r(&now, &tm);
 
@@ -1736,13 +1734,20 @@ static void agent_format_datetime_context(char *msg, size_t size) {
              "Use this only when date or time matters.", when);
 }
 
-static void agent_worker_maybe_append_datetime_context(agent_worker *w) {
-    if (w->datetime_context_injected) return;
+/* Mistral expects all initial system messages before AVAILABLE_TOOLS,
+ * then MODEL_SETTINGS immediately before the conversation. The clock
+ * therefore ends the reusable prefix just before the tool definitions. */
+static void agent_append_session_context(agent_worker *w, ds4_tokens *tokens, bool trace) {
     char msg[256];
-    agent_format_datetime_context(msg, sizeof(msg));
-    ds4_chat_append_message(w->engine, &w->transcript, "system", msg);
-    agent_trace_text(w, "datetime-context", msg, strlen(msg));
-    w->datetime_context_injected = true;
+    time_t start = w->session_created_at ? (time_t)w->session_created_at : time(NULL);
+    agent_format_datetime_context(msg, sizeof(msg), start);
+    ds4_chat_append_message(w->engine, tokens, "system", msg);
+    if (trace) agent_trace_text(w, "datetime-context", msg, strlen(msg));
+    if (ds4_engine_is_mistral5(w->engine)) {
+        agent_mistral_tools(w->engine, tokens);
+        ds4_chat_append_think_prefix(w->engine, tokens, effective_think_mode(w->cfg));
+        ds4_prompt_prefix_append(w->engine, tokens, &w->cfg->gen.prefix);
+    }
 }
 
 static void agent_worker_maybe_append_system_prompt_reminder(agent_worker *w) {
@@ -5717,7 +5722,7 @@ static bool agent_kv_save_path(agent_worker *w, const char *path,
     return ok;
 }
 
-static void agent_worker_build_system_tokens(agent_worker *w, ds4_tokens *out) {
+static void agent_worker_build_cached_prefix(agent_worker *w, ds4_tokens *out) {
     ds4_chat_begin(w->engine, out);
     ds4_think_mode think_mode = effective_think_mode(w->cfg);
     if (ds4_engine_is_qwen4(w->engine)) {
@@ -5728,8 +5733,15 @@ static void agent_worker_build_system_tokens(agent_worker *w, ds4_tokens *out) {
     }
     agent_append_system_prompt(w->engine, out, w->cfg->gen.system,
                                w->cfg->edit_upto);
-    if (ds4_engine_is_mistral5(w->engine)) ds4_chat_append_think_prefix(w->engine, out, think_mode);
-    ds4_prompt_prefix_append(w->engine, out, &w->cfg->gen.prefix);
+    if (!ds4_engine_is_mistral5(w->engine))
+        ds4_prompt_prefix_append(w->engine, out, &w->cfg->gen.prefix);
+}
+
+/* Rebuild the complete preamble for compaction or an imported chat. */
+static void agent_worker_build_system_tokens(agent_worker *w, ds4_tokens *out) {
+    agent_worker_build_cached_prefix(w, out);
+    if (ds4_engine_is_mistral5(w->engine))
+        agent_append_session_context(w, out, false);
 }
 
 static void agent_publish_system_status(agent_worker *w, const char *msg) {
@@ -5937,7 +5949,7 @@ static int agent_worker_sync_tokens(agent_worker *w, const ds4_tokens *tokens,
 static bool agent_worker_reset_to_sysprompt(agent_worker *w, char *err, size_t err_len) {
     agent_images_free(&w->images);
     ds4_tokens sys = {0};
-    agent_worker_build_system_tokens(w, &sys);
+    agent_worker_build_cached_prefix(w, &sys);
 
     size_t text_len = 0;
     char *text = ds4_kvstore_render_tokens_text(w->engine, &sys, &text_len);
@@ -11297,7 +11309,10 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         agent_set_error(w, compact_err[0] ? compact_err : "context compaction failed");
         return 1;
     }
-    agent_worker_maybe_append_datetime_context(w);
+    if (!w->datetime_context_injected) {
+        agent_append_session_context(w, &w->transcript, true);
+        w->datetime_context_injected = true;
+    }
     agent_worker_append_hints_context(w);
     if (w->chatlog_needs_prompt) {
         ds4_chat_append_message(w->engine, &w->transcript, "system", chatlog_instruction);

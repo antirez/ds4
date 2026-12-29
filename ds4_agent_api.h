@@ -134,7 +134,7 @@ static void api_system(agent_worker *w) {
     free(a->system);
     char *rules = agent_build_tools_prompt(NULL, w->cfg->edit_upto);
     char when[256];
-    agent_format_datetime_context(when, sizeof(when));
+    agent_format_datetime_context(when, sizeof(when), time(NULL));
     agent_buf b = {0};
     agent_buf_puts(&b, rules);
     free(rules);
@@ -951,7 +951,10 @@ static bool api_import(agent_worker *w, char *error, size_t cap) {
     agent_api *a = w->api;
     ds4_tokens t = {0};
     agent_images images = {0};
-    if (a->rebuild || !w->transcript.len)
+    /* A switch before the first local turn has only the cached rules. */
+    const bool rebuild = a->rebuild || !w->transcript.len ||
+                         (!w->datetime_context_injected && ds4_engine_is_mistral5(w->engine));
+    if (rebuild)
         agent_worker_build_system_tokens(w, &t);
     else ds4_tokens_copy(&t, &w->transcript);
     for (int i = a->synced; i < a->count; i++) {
@@ -989,10 +992,10 @@ static bool api_import(agent_worker *w, char *error, size_t cap) {
             goto failed;
         }
     }
-    if (a->rebuild) {
+    if (rebuild) {
         agent_images_free(&w->images);
         ds4_session_invalidate(w->session);
-        w->datetime_context_injected = false;
+        w->datetime_context_injected = ds4_engine_is_mistral5(w->engine);
         w->last_system_prompt_reminder_at = 0;
     }
     for (size_t i = 0; i < images.count; i++)
