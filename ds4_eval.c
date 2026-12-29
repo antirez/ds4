@@ -38,6 +38,7 @@
 
 #define ANSI_RESET "\x1b[0m"
 #define ANSI_DIM "\x1b[90m"
+#define ANSI_THINKING "\x1b[0;3m"
 #define ANSI_RED "\x1b[31m"
 #define ANSI_GREEN "\x1b[32m"
 #define ANSI_YELLOW "\x1b[33m"
@@ -2376,7 +2377,7 @@ static void tui_draw_stream(eval_ui *ui) {
         for (size_t i = lines[li].start; i < lines[li].end && printed < width; i++) {
             unsigned char st = ui->styles.v[i];
             if (st != cur_style) {
-                fputs(st ? ANSI_DIM : ANSI_RESET, stdout);
+                fputs(st ? ANSI_THINKING : ANSI_RESET, stdout);
                 cur_style = st;
             }
             char c = ui->stream.v[i];
@@ -2510,8 +2511,8 @@ static void tui_free(eval_ui *ui) {
     memset(ui, 0, sizeof(*ui));
 }
 
-static void plain_set_thinking_color(bool use_color) {
-    if (use_color) fputs(ANSI_DIM, stdout);
+static void plain_set_thinking_style(bool use_color) {
+    if (use_color) fputs(ANSI_THINKING, stdout);
 }
 
 static void plain_reset_color(bool use_color) {
@@ -4249,7 +4250,7 @@ static eval_run_result run_one_case(ds4_engine *engine, ds4_session *session,
     eval_think_close_info think_close = {0};
     ds4_tokens think_close_tokens = {0};
     if (generation_in_think) ds4_tokenize_text(engine, "</think>", &think_close_tokens);
-    if (!tty && plain_in_think) plain_set_thinking_color(use_plain_color);
+    if (!tty && plain_in_think) plain_set_thinking_style(use_plain_color);
     tui_refresh(ui, "thinking");
 
     double t0 = ui->phase_start_sec;
