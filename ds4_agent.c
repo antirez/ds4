@@ -10660,15 +10660,68 @@ static int agent_compact_image_boundary(const ds4_vision_span *images, size_t co
     return pos;
 }
 
-/* Perform the full compaction exchange and rebuild the live DS4 session from
- * the compacted transcript.  Any failure invalidates live KV because the model
- * may have just seen private compaction instructions that are not part of the
- * real conversation. */
+/* Work on a private copy. A failed rebuild must leave both the old
+ * transcript and its image positions intact. Only discard matched thinking
+ * blocks in past assistant messages. The turn being resumed, including a
+ * partially emitted tool call, is outside [start, end).
+ *
+ * A token budget can cut into an old thought. Start scanning at the preceding
+ * role so we also remove that fragment before quoting a truncated message. */
+static int agent_compact_clean_tail(ds4_tokens *t, int start, int end,
+                                    const agent_chat_headers *h,
+                                    const agent_compact_output *controls,
+                                    int tool_id, bool empty_pair,
+                                    agent_images *images) {
+    if (start >= end || controls->think_start < 0 || controls->think_end < 0) return 0;
+    int first = start;
+    while (first > 0 && !agent_after_mistral_result(h, t, first) &&
+           agent_role_at(h, t->v + first, end - first) == AGENT_ROLE_OTHER)
+        first--;
+
+    bool assistant = agent_after_mistral_result(h, t, first);
+    int open = -1, write = first;
+    size_t image = 0;
+    for (int i = first; i < t->len; i++) {
+        const int *at = t->v + i;
+        int left = t->len - i;
+        if (image < images->count && images->spans[image].token_start == (uint32_t)i) {
+            images->spans[image++].token_start = (uint32_t)write;
+            open = -1;
+        }
+        if (i < end) {
+            agent_role role = agent_role_at(h, at, left);
+            if (role != AGENT_ROLE_OTHER || *at == tool_id) {
+                assistant = role == AGENT_ROLE_ASSISTANT;
+                open = -1;
+            } else if (agent_header_matches(&h->mistral_result_end, at, left)) {
+                assistant = true;
+                open = -1;
+            } else if (assistant && *at == controls->think_start) {
+                open = write;
+            } else if (assistant && *at == controls->think_end && open >= 0) {
+                /* Do not move anything before the chosen boundary. Mistral
+                 * omits both tags, DeepSeek uses a bare close, and Qwen
+                 * and GLM use an empty pair for a direct answer. */
+                bool clipped = open < start;
+                if (i >= start) write = clipped ? start : open + (empty_pair ? 1 : 0);
+                open = -1;
+                if (i >= start && (clipped || h->mistral_result_end.len)) continue;
+            }
+        }
+        t->v[write++] = *at;
+    }
+    int removed = t->len - write;
+    t->len = write;
+    return removed;
+}
+
 /* Restore a valid message frame when a bounded tail or the unsummarized
  * suffix starts within a single very long, already finished message. */
-static int agent_compact_chatml_fragment(agent_worker *w, const agent_chat_headers *headers,
-                                         ds4_tokens *compacted, int tail_start, int bottom) {
-    const int *v = w->transcript.v;
+static int agent_compact_chatml_fragment(ds4_engine *engine, const ds4_tokens *t,
+                                         const agent_chat_headers *headers,
+                                         ds4_tokens *compacted, int tail_start) {
+    const int bottom = t->len;
+    const int *v = t->v;
     agent_role at = agent_role_at(headers, v + tail_start, bottom - tail_start);
     if (at == AGENT_ROLE_END) {
         tail_start += headers->header[AGENT_ROLE_END].len;
@@ -10687,21 +10740,21 @@ static int agent_compact_chatml_fragment(agent_worker *w, const agent_chat_heade
                 int end = tail_start;
                 while (end < bottom &&
                        agent_role_at(headers, v + end, bottom - end) == AGENT_ROLE_OTHER) end++;
-                ds4_tokens span = {.v = w->transcript.v + tail_start, .len = end - tail_start};
-                char *fragment = ds4_kvstore_render_tokens_text(w->engine, &span, NULL);
-                ds4_chat_append_assistant_prefix(w->engine, compacted, DS4_THINK_NONE);
-                ds4_tokenize_text(w->engine, "[Excerpt from an earlier assistant message]\n", compacted);
-                ds4_tokenize_text(w->engine, fragment, compacted);
-                ds4_tokenize_rendered_chat(w->engine, "<|im_end|>\n", compacted);
+                ds4_tokens span = {.v = t->v + tail_start, .len = end - tail_start};
+                char *fragment = ds4_kvstore_render_tokens_text(engine, &span, NULL);
+                ds4_chat_append_assistant_prefix(engine, compacted, DS4_THINK_NONE);
+                ds4_tokenize_text(engine, "[Excerpt from an earlier assistant message]\n", compacted);
+                ds4_tokenize_text(engine, fragment, compacted);
+                ds4_tokenize_rendered_chat(engine, "<|im_end|>\n", compacted);
                 free(fragment);
                 tail_start = end;
                 if (end < bottom && agent_role_at(headers, v + end, bottom - end) == AGENT_ROLE_END)
                     tail_start += headers->header[AGENT_ROLE_END].len;
             } else {
-                agent_tokens_append_range(compacted, &w->transcript, i, i + n);
+                agent_tokens_append_range(compacted, t, i, i + n);
                 if (role == AGENT_ROLE_USER) {
                     ds4_tokens wrapper = {0};
-                    ds4_tokenize_text(w->engine, "<tool_response>\n", &wrapper);
+                    ds4_tokenize_text(engine, "<tool_response>\n", &wrapper);
                     if (agent_header_matches(&wrapper, v + i + n, bottom - i - n)) {
                         if (tail_start < i + n + wrapper.len) tail_start = i + n;
                         else agent_tokens_append_range(compacted, &wrapper, 0, wrapper.len);
@@ -10712,12 +10765,16 @@ static int agent_compact_chatml_fragment(agent_worker *w, const agent_chat_heade
             break;
         }
     }
-    if (tail_start > 0 && tail_start < bottom && v[tail_start-1] == ds4_token_eos(w->engine) &&
-        v[tail_start] == agent_special_token_id(w->engine, "\n"))
+    if (tail_start > 0 && tail_start < bottom && v[tail_start-1] == ds4_token_eos(engine) &&
+        v[tail_start] == agent_special_token_id(engine, "\n"))
         tail_start++;
     return tail_start;
 }
 
+/* Perform the full compaction exchange and rebuild the live DS4 session from
+ * the compacted transcript.  Any failure invalidates live KV because the model
+ * may have just seen private compaction instructions that are not part of the
+ * real conversation. */
 static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
                                             int *open_assistant, bool keep_call,
                                             char *err, size_t err_len) {
@@ -10760,7 +10817,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     free(prompt_text);
     ds4_chat_append_assistant_prefix(w->engine, &summary_suffix, DS4_THINK_NONE);
     const bool mistral = ds4_engine_is_mistral5(w->engine);
-    /* Mistral starts with [THINK] even for a direct reply. Leave room for
+    /* Mistral may start with [THINK] even for a direct reply. Leave room for
      * an empty pair rather than forcing an unrelated first token. */
     int prefix_limit = ctx - summary_suffix.len - summary_budget - 1;
     if (mistral) prefix_limit -= 2;
@@ -10954,57 +11011,71 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     free(summary_msg.ptr);
     free(summary.ptr);
 
-    int resumed_start = -1;
-    /* Generation resumes inside the SAME assistant message, including any
-     * partial word or code line. A synthetic user request to "continue" can
-     * make the model skip the unfinished fragment or start a different task. */
-    if (open_assistant && tail_start > *open_assistant) {
-        bool in_think = false;
-        for (int i = *open_assistant; i < tail_start; i++) {
-            if (w->transcript.v[i] == out.think_start) in_think = true;
-            if (w->transcript.v[i] == out.think_end) in_think = false;
-        }
-        resumed_start = compacted.len;
-        ds4_chat_append_assistant_prefix(w->engine, &compacted,
-            in_think ? DS4_THINK_HIGH : DS4_THINK_NONE);
-    } else if (tail_start < bottom && ds4_engine_is_qwen4(w->engine)) {
-        tail_start = agent_compact_chatml_fragment(w, &headers, &compacted, tail_start, bottom);
-    } else if (tail_start < bottom &&
-               !agent_after_mistral_result(&headers, &w->transcript, tail_start) &&
-               w->transcript.v[tail_start] != ds4_token_user(w->engine) &&
-               w->transcript.v[tail_start] != ds4_token_assistant(w->engine)) {
-        ds4_chat_append_message(w->engine, &compacted, "user",
-            "[Verbatim tail of the previous conversation; it may begin mid-message.]\n");
-    }
-    agent_free_chat_headers(&headers);
-    const int tail_dst_start = compacted.len;
-    if (open_assistant && resumed_start < 0)
-        resumed_start = tail_dst_start + *open_assistant - tail_start;
-    agent_tokens_append_range(&compacted, &w->transcript, tail_start, bottom);
-    agent_trace_tokens(w, "compacted_transcript", &compacted, 0);
-    if (compacted.len >= ctx - agent_compact_reserve_tokens(w) - 128) {
-        snprintf(err, err_len, "compacted conversation leaves no working room; use a larger --ctx");
-        ds4_tokens_free(&compacted);
-        ds4_tokens_free(&sys);
-        ds4_session_invalidate(w->session);
-        return false;
-    }
-
     agent_images kept = {0};
     size_t first_kept = 0;
     for (size_t i = 0; i < w->images.count; i++) {
         ds4_vision_span span = w->images.spans[i];
         if (span.token_start >= (uint32_t)tail_start &&
             (uint64_t)span.token_start + span.embedding.token_count <= (uint64_t)bottom) {
-            span.token_start = (uint32_t)(tail_dst_start + (int)span.token_start - tail_start);
             if (!kept.count) first_kept = i;
             agent_images_append(&kept, span, w->images.files[i]);
         }
     }
 
+    ds4_tokens recent = {0};
+    ds4_tokens_copy(&recent, &w->transcript);
+    if (mistral)
+        ds4_tokenize_rendered_chat(w->engine, "[TOOL_RESULTS]", &headers.header[AGENT_ROLE_TOOL]);
+    int removed = agent_compact_clean_tail(&recent, tail_start,
+        open_assistant ? *open_assistant : bottom, &headers, &out, tool_id,
+        agent_syntax_is_xml_tool_call(syntax), &kept);
+    const int resume = open_assistant ? *open_assistant - removed : -1;
+    int resumed_start = -1;
+    /* Generation resumes inside the SAME assistant message, including any
+     * partial word or code line. A synthetic user request to "continue" can
+     * make the model skip the unfinished fragment or start a different task. */
+    if (open_assistant && tail_start > resume) {
+        bool in_think = false;
+        for (int i = resume; i < tail_start; i++) {
+            if (recent.v[i] == out.think_start) in_think = true;
+            if (recent.v[i] == out.think_end) in_think = false;
+        }
+        resumed_start = compacted.len;
+        ds4_chat_append_assistant_prefix(w->engine, &compacted,
+            in_think ? DS4_THINK_HIGH : DS4_THINK_NONE);
+    } else if (tail_start < recent.len && ds4_engine_is_qwen4(w->engine)) {
+        tail_start = agent_compact_chatml_fragment(w->engine, &recent, &headers,
+                                                    &compacted, tail_start);
+    } else if (tail_start < recent.len &&
+               !agent_after_mistral_result(&headers, &recent, tail_start) &&
+               recent.v[tail_start] != ds4_token_user(w->engine) &&
+               recent.v[tail_start] != ds4_token_assistant(w->engine)) {
+        ds4_chat_append_message(w->engine, &compacted, "user",
+            "[Verbatim tail of the previous conversation; it may begin mid-message.]\n");
+    }
+    agent_free_chat_headers(&headers);
+    const int tail_dst_start = compacted.len;
+    if (open_assistant && resumed_start < 0)
+        resumed_start = tail_dst_start + resume - tail_start;
+    agent_tokens_append_range(&compacted, &recent, tail_start, recent.len);
+    for (size_t i = 0; i < kept.count; i++)
+        kept.spans[i].token_start = tail_dst_start + (int)kept.spans[i].token_start - tail_start;
+    const int tail_len = recent.len - tail_start;
+    ds4_tokens_free(&recent);
+    agent_trace_tokens(w, "compacted_transcript", &compacted, 0);
+    if (compacted.len >= ctx - agent_compact_reserve_tokens(w) - 128) {
+        snprintf(err, err_len, "compacted conversation leaves no working room; use a larger --ctx");
+        free(kept.spans);
+        free(kept.files);
+        ds4_tokens_free(&compacted);
+        ds4_tokens_free(&sys);
+        ds4_session_invalidate(w->session);
+        return false;
+    }
+
     if (interactive) agent_publishf(w,
         "\x1b[1;95mCOMPACTING\x1b[0m rebuilding context: old=%d summary+tail=%d tail=%d\n",
-        bottom, compacted.len, bottom - tail_start);
+        bottom, compacted.len, tail_len);
 
     if (agent_worker_sync_tokens(w, &compacted, &kept, true, err, err_len) != 0) {
         ds4_session_invalidate(w->session);
@@ -11040,9 +11111,9 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
                           strlen("\x1b[90mCOMPACTING added bash job update after rebuild\x1b[0m\n"));
         free(bash_update);
     }
-    agent_trace(w, "compacted reason=\"%s\" old=%d new=%d tail_start=%d tail=%d",
+    agent_trace(w, "compacted reason=\"%s\" old=%d new=%d tail_start=%d tail=%d removed_thinking=%d",
                 reason ? reason : "", bottom, w->transcript.len,
-                tail_start, bottom - tail_start);
+                tail_start, tail_len, removed);
     if (open_assistant) *open_assistant = resumed_start;
     return true;
 }

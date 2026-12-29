@@ -1015,6 +1015,46 @@ static void test_tool_headroom(void) {
     AGENT_TEST_ASSERT(agent_tool_headroom(ctx, 0, INT_MAX, 4500) == 4500);
 }
 
+static void test_compact_past_thinking(void) {
+    int user = 3, assistant = 4, tool = 7, result = 8, call = 9, eos = 2;
+    agent_chat_headers h = {0};
+    h.header[AGENT_ROLE_USER] = (ds4_tokens){.v = &user, .len = 1};
+    h.header[AGENT_ROLE_ASSISTANT] = (ds4_tokens){.v = &assistant, .len = 1};
+    h.header[AGENT_ROLE_TOOL] = (ds4_tokens){.v = &tool, .len = 1};
+    h.header[AGENT_ROLE_END] = (ds4_tokens){.v = &eos, .len = 1};
+    h.mistral_result_end = (ds4_tokens){.v = &result, .len = 1};
+    agent_compact_output markers = {.think_start = 34, .think_end = 35};
+    /* Leave tags in user text, tool arguments and results alone. A live
+     * call must be identical starting at the adjusted resume position. */
+    int ids[] = {3,34,41,35,4,34,51,52,35,53,9,34,54,35,2,
+                 7,34,55,35,8,34,56,35,57,2,3,10,10,4,34,58,35,9,59};
+    int expected[] = {3,34,41,35,4,53,9,34,54,35,2,
+                      7,34,55,35,8,57,2,3,10,10,4,34,58,35,9,59};
+    ds4_tokens t = {.v = ids, .len = sizeof(ids)/sizeof(*ids)};
+    ds4_vision_span span = {.token_start = 26, .embedding = {.token_count = 2}};
+    agent_images images = {.spans = &span, .count = 1};
+    int removed = agent_compact_clean_tail(&t, 0, 29, &h, &markers, call, false, &images);
+    AGENT_TEST_ASSERT(removed == 7 && span.token_start == 19 && t.v[29-removed] == 34);
+    AGENT_TEST_ASSERT(t.len == (int)(sizeof(expected)/sizeof(*expected)) &&
+                      !memcmp(ids, expected, sizeof(expected)));
+
+    images.count = 0;
+    int cut[] = {7,42,8,34,61,62,63,35,64,2,3,4,34,65,2,3,66,35};
+    t = (ds4_tokens){.v = cut, .len = sizeof(cut)/sizeof(*cut)};
+    removed = agent_compact_clean_tail(&t, 5, t.len, &h, &markers, call, false, &images);
+    AGENT_TEST_ASSERT(removed == 3 && cut[5] == 64 && cut[9] == 34 && cut[10] == 65);
+
+    /* Direct-answer framing differs across the other model families. */
+    h.mistral_result_end.len = 0;
+    for (int pair = 0; pair <= 1; pair++) {
+        int other[] = {4,34,70,71,35,72,2};
+        t = (ds4_tokens){.v = other, .len = 7};
+        removed = agent_compact_clean_tail(&t, 0, 7, &h, &markers, call, pair, &images);
+        AGENT_TEST_ASSERT(removed == 3-pair && other[1+pair] == 35 && other[2+pair] == 72);
+        AGENT_TEST_ASSERT(!pair || other[1] == 34);
+    }
+}
+
 static void test_compaction_boundaries(void) {
     agent_dsml_parser parser = {.state = AGENT_DSML_SEARCH};
     agent_stream_renderer stream = {.parser = &parser};
@@ -1550,6 +1590,7 @@ int main(int argc, char **argv) {
     test_v41_tool_syntax();
     test_qwen_tool_syntax();
     test_compaction_thinking();
+    test_compact_past_thinking();
     test_compaction_boundaries();
     test_tool_headroom();
     test_observation_error_is_not_context_exhaustion();

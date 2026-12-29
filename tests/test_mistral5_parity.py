@@ -574,10 +574,11 @@ def test_agent_prompt(tmp: str, gguf_path: str) -> None:
     for mode in ("--think", "--nothink"):
         trace = os.path.join(tmp, "agent" + mode + ".trace")
         run([agent, "--cpu", "--non-interactive", "-m", gguf_path, "--ctx", "32768",
-             mode, "-p", "Hello", "--tokens", "1", "--trace", trace],
-            env={"HOME": tmp, "DS4_LOCK_FILE": os.path.join(tmp, "ds4.lock")})
-        with open(trace, encoding="utf-8") as fp:
-            prompt = fp.read().split("prefill sync done tool_round=0")[0]
+             mode, "-p", "Hello", "--tokens", "1", "--seed", "42", "--trace", trace],
+            env={"HOME": tmp, "DS4_LOCK_FILE": os.path.join(tmp, "ds4.lock")}, binary=True)
+        # One generated token may be a partial UTF-8 character.
+        with open(trace, "rb") as fp:
+            prompt = fp.read().split(b"prefill sync done tool_round=0")[0].decode()
         if mode == "--nothink":
             assert "sysprompt kv hit" in prompt
         ids = [int(x) for x in re.findall(r"token index=\d+ id=(\d+)", prompt)]
