@@ -639,6 +639,16 @@ static void test_thinking_style(void) {
     AGENT_TEST_ASSERT(!strcmp(out, "plan\n\nanswer\n\n"));
     free(out);
 
+    /* Mistral may start with text, a tool call or a thinking block. */
+    out = test_stream_capture("answer", 0, true, true, AGENT_TOOL_SYNTAX_MISTRAL5, NULL);
+    AGENT_TEST_ASSERT(strstr(out, "answer") && !strstr(out, "Thinking"));
+    free(out);
+    int calls = 0;
+    out = test_stream_capture("[TOOL_CALLS]bash[ARGS]{\"command\":\"printf HINT_OK\"}",
+                              6, true, true, AGENT_TOOL_SYNTAX_MISTRAL5, &calls);
+    AGENT_TEST_ASSERT(calls == 1 && !strstr(out, "Thinking"));
+    free(out);
+
     sample = "[THINK]\nplan\n再見[/THINK]answer";
     for (size_t split = 0; split <= strlen(sample) + 1; split++) {
         out = test_stream_capture(sample, split, true, true, AGENT_TOOL_SYNTAX_MISTRAL5, NULL);

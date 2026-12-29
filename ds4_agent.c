@@ -11289,8 +11289,8 @@ static int worker_break_thinking_loop(agent_worker *w, agent_stream_renderer *st
 static int worker_run_turn(agent_worker *w, const char *user_text) {
     agent_config *cfg = w->cfg;
     ds4_think_mode think_mode = effective_think_mode(cfg);
-    const bool sample_tool_syntax = ds4_engine_is_qwen4_35b(w->engine) ||
-                                    ds4_engine_is_mistral5(w->engine);
+    const bool mistral = ds4_engine_is_mistral5(w->engine);
+    const bool sample_tool_syntax = ds4_engine_is_qwen4_35b(w->engine) || mistral;
     pthread_mutex_lock(&w->mu);
     w->interrupt = false;
     w->status.error[0] = '\0';
@@ -11375,7 +11375,10 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             agent_worker_append_hints_context(w);
         }
         int assistant_start = resume_assistant ? resume_start : w->transcript.len;
-        if (!resume_assistant)
+        /* Mistral has no assistant header. MODEL_SETTINGS requests the
+         * effort, but the model can also answer or call a tool directly.
+         * Let the stream parser enter thinking on a sampled [THINK]. */
+        if (!resume_assistant && !mistral)
             ds4_chat_append_assistant_prefix(w->engine, &w->transcript, think_mode);
 
         const ds4_tokens *prompt_for_sync = &w->transcript;
@@ -11447,7 +11450,8 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         }
 
         bool use_color = isatty(STDOUT_FILENO) != 0;
-        bool in_think = resume_assistant ? resume_in_think : ds4_think_mode_enabled(think_mode);
+        bool in_think = resume_assistant ? resume_in_think :
+                        !mistral && ds4_think_mode_enabled(think_mode);
         resume_assistant = false;
         agent_token_renderer renderer = {
             .engine = w->engine,

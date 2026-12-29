@@ -583,7 +583,9 @@ def test_agent_prompt(tmp: str, gguf_path: str) -> None:
         ids = [int(x) for x in re.findall(r"token index=\d+ id=(\d+)", prompt)]
         control = [i for i in ids if i < 64]
         expected = [1, 17, 18, 17, 18, 5, 6]
-        expected += [36, 37, 3, 4, 34] if mode == "--think" else [3, 4]
+        if mode == "--think":
+            expected += [36, 37]
+        expected += [3, 4]  # The model generates the first assistant token.
         assert control == expected, control
     print("[PASS] Mistral agent system messages, tools and settings on cold and cached starts")
 
