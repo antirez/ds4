@@ -3044,9 +3044,11 @@ static void test_metal_inplace_rope_pair_exact(void) {
 }
 
 static void test_metal_m5_cache_f16(int H) {
-    /* At 32 rows, test one head pair and a full group of four.
-     * One row uses split attention. Keep even the sparse walk above 256. */
-    enum { N = 305, T = 32, D = 256, IH = 4, ID = 128, K = 265 };
+    /* Nano and Flash need top-2048 for tiled scores and quad attention.
+     * Flash also needs 96 sparse queries. Keep the small paired case. */
+    enum { D = 256, ID = 128 };
+    const int T = H == 32 ? 96 : 32, IH = H == 32 ? 8 : 4;
+    const int K = H >= 16 ? 2048 : 265, N = K + T + 8;
     const size_t page = (size_t)getpagesize();
     void *model = NULL;
     TEST_ASSERT(posix_memalign(&model, page, page) == 0);
@@ -3113,11 +3115,13 @@ static void test_metal_m5_cache_f16(int H) {
 
     const float *score = ds4_gpu_tensor_contents(scores), *got = ds4_gpu_tensor_contents(out);
     const int32_t *selected = ds4_gpu_tensor_contents(sel);
-    for (int decode = 0; decode < 2; decode++) {
-        const int rows = decode ? 1 : T;
+    for (int decode = 0; decode <= 2; decode++) {
+        const int rows = decode ? decode : T;
         const int pos = N - rows;
         TEST_ASSERT(ds4_gpu_m5_dsa_select_tensor(sel, scores, qi, wi, ic, rows, pos, IH, ID, K, true));
         for (int t = 0; t < rows; t++) {
+            /* Sample the first and last query of each large batch. */
+            if (H >= 16 && t > 0 && t < rows - 1) continue;
             for (int j = 0; j <= pos + t; j++) {
                 double ref = 0;
                 for (int h = 0; h < IH; h++) {
@@ -3139,6 +3143,7 @@ static void test_metal_m5_cache_f16(int H) {
             TEST_ASSERT(ds4_gpu_m5_attn_nope_mqa_tensor(out, scores, q, kc, vc, top ? sel : NULL,
                                                         rows, pos, H, 1, D, top, true));
             for (int r = 0; r < rows * H; r++) {
+                if (H >= 16 && r >= 4 && r < rows * H - 4) continue;
                 double sum[D] = {0}, den = 0;
                 int count = top ? top : pos + r / H + 1;
                 for (int i = 0; i < count; i++) {
@@ -5515,6 +5520,8 @@ static void test_metal_kernel_group(void) {
     test_metal_inplace_rope_pair_exact();
     test_metal_m5_cache_f16(2);
     test_metal_m5_cache_f16(4);
+    test_metal_m5_cache_f16(16);
+    test_metal_m5_cache_f16(32);
     test_metal_contiguous_f32_f16_roundtrip_exact();
     test_metal_gathered_kv_stage_exact();
     test_metal_contiguous_compressed_f16_attention_exact();
