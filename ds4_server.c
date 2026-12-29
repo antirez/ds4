@@ -4221,6 +4221,23 @@ static bool request_parse_sampling_or_skip(const char **p, const char *key,
     return true;
 }
 
+/* Tool output with binary data arrives as \u0000, which the JSON parser rejects:
+ * the request and every later turn of the conversation would fail. Rewrite it
+ * in place to \ufffd (same length). An escaped backslash before the text u0000
+ * is not an escape. */
+static void request_body_replace_nul_escapes(char *body) {
+    if (!body) return;
+    for (char *p = body; *p; p++) {
+        if (*p != '\\') continue;
+        if (!strncmp(p + 1, "u0000", 5)) {
+            memcpy(p + 2, "fffd", 4);
+            p += 5;
+        } else if (p[1]) {
+            p++;
+        }
+    }
+}
+
 /* The API parsers are intentionally selective JSON parsers: they keep only
  * fields that affect model semantics, rendering, streaming, or cache keys, and
  * skip extension fields.  The output is always a rendered DS4 chat/completion
@@ -15653,6 +15670,7 @@ static void *client_main(void *arg) {
     char err[160];
     bool ok = false;
     const int ctx_size = s->ctx_size;
+    request_body_replace_nul_escapes(hr.body);
     if (!strcmp(hr.method, "POST") && !strcmp(hr.path, "/v1/messages")) {
         ok = parse_anthropic_request(s->engine, s, hr.body, s->default_tokens,
                                      ctx_size, &req, err, sizeof(err));
@@ -21593,6 +21611,24 @@ static void test_json_parser_handles_tool_heavy_requests(void) {
     buf_free(&tools);
 }
 
+static void test_request_body_replaces_nul_escapes(void) {
+    char body[] =
+        "{\"messages\":[{\"role\":\"user\","
+        "\"content\":\"a\\u0000b \\\\u0000 \\\\\\u0000 \\u0001\"}]}";
+    char err[160];
+    request r;
+    TEST_ASSERT(!parse_chat_request(NULL, NULL, body, 128, 32768, &r, err, sizeof(err)));
+    TEST_ASSERT(!strcmp(err, "invalid JSON request"));
+    request_body_replace_nul_escapes(body);
+    TEST_ASSERT(strstr(body, "a\\ufffdb \\\\u0000 \\\\\\ufffd \\u0001") != NULL);
+    const char *p = strstr(body, "\"a");
+    char *out = NULL;
+    TEST_ASSERT(p && json_string(&p, &out));
+    TEST_ASSERT(out && !strcmp(out, "a\xef\xbf\xbd" "b \\u0000 \\\xef\xbf\xbd \x01"));
+    free(out);
+    request_body_replace_nul_escapes(NULL);
+}
+
 static void test_json_string_handles_surrogates(void) {
     const char *p = "\"paired \\ud83d\\ude80 lone \\ud83d text badlow \\ud83d\\u0041\"";
     char *s = NULL;
@@ -23757,6 +23793,7 @@ static void ds4_server_unit_tests_run(void) {
     test_request_parsers_reject_malformed_duplicate_owned_fields();
     test_json_parser_handles_tool_heavy_requests();
     test_json_string_handles_surrogates();
+    test_request_body_replaces_nul_escapes();
     test_json_int_handles_non_finite_values();
     test_tool_history_validation_handles_large_replays();
     test_model_metadata_clamps_completion_to_context();
