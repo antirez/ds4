@@ -209,7 +209,6 @@ typedef struct {
     char *queued_user_drain_text;
     bool datetime_context_injected;
     agent_hints hints;
-    int last_system_prompt_reminder_at;
     char more_path[PATH_MAX];
     int more_next_line;
     off_t more_byte_offset;
@@ -1610,8 +1609,6 @@ static const char agent_qwen_syntax_reminder[] =
     "<tool_call>\n<function=$TOOL_NAME>\n<parameter=$PARAMETER_NAME>\n$PARAMETER_VALUE\n</parameter>\n"
     "</function>\n</tool_call>\n";
 
-#define AGENT_SYSTEM_PROMPT_REMINDER_TOKENS 50000
-
 static const char agent_hints_prompt[] =
     "The user enabled programming hints. Occasionally explain a useful concept "
     "behind the current work: a design choice, failure mechanism, trade-off, "
@@ -1668,18 +1665,6 @@ static void agent_worker_append_hints_context(agent_worker *w) {
     pthread_mutex_unlock(&w->mu);
 }
 
-static char *agent_build_system_prompt_reminder(ds4_engine *engine,
-                                                bool edit_upto) {
-    char *tools = agent_build_tools_prompt(engine, edit_upto);
-    const char *start = "\n\n[System prompt reminder follows.]\n";
-    const char *end = "[End system prompt reminder.]\n\n";
-    const size_t len = strlen(start) + strlen(tools) + strlen(end) + 1;
-    char *out = xmalloc(len);
-    snprintf(out, len, "%s%s%s", start, tools, end);
-    free(tools);
-    return out;
-}
-
 static void agent_append_system_prompt(ds4_engine *engine, ds4_tokens *tokens,
                                        const char *extra, bool edit_upto) {
     /* The built-in tool prompt is trusted DS4 control text.  Tokenize it like a
@@ -1717,10 +1702,6 @@ static void agent_append_system_prompt(ds4_engine *engine, ds4_tokens *tokens,
     free(plain);
 }
 
-static void agent_worker_note_system_prompt_seen(agent_worker *w) {
-    w->last_system_prompt_reminder_at = w->transcript.len;
-}
-
 static void agent_format_datetime_context(char *msg, size_t size, time_t now) {
     struct tm tm;
     localtime_r(&now, &tm);
@@ -1748,36 +1729,6 @@ static void agent_append_session_context(agent_worker *w, ds4_tokens *tokens, bo
         ds4_chat_append_think_prefix(w->engine, tokens, effective_think_mode(w->cfg));
         ds4_prompt_prefix_append(w->engine, tokens, &w->cfg->gen.prefix);
     }
-}
-
-static void agent_worker_maybe_append_system_prompt_reminder(agent_worker *w) {
-    if (w->last_system_prompt_reminder_at <= 0) {
-        agent_worker_note_system_prompt_seen(w);
-        return;
-    }
-    if (w->transcript.len - w->last_system_prompt_reminder_at <
-        AGENT_SYSTEM_PROMPT_REMINDER_TOKENS) {
-        return;
-    }
-
-    char *reminder = agent_build_system_prompt_reminder(w->engine,
-                                                        w->cfg->edit_upto);
-    agent_publish_system_status(w, "Re-injecting system prompt reminder...");
-    agent_trace(w, "system prompt reminder injected at transcript=%d",
-                w->transcript.len);
-    if (ds4_engine_is_mistral5(w->engine) ||
-        agent_syntax_is_xml_tool_call(agent_tool_syntax_for_engine(w->engine))) {
-        ds4_chat_append_message(w->engine, &w->transcript, "system", reminder);
-    } else {
-        ds4_tokenize_rendered_chat(w->engine, reminder, &w->transcript);
-    }
-    free(reminder);
-
-    if (w->cfg->gen.system && w->cfg->gen.system[0]) {
-        ds4_chat_append_message(w->engine, &w->transcript, "system",
-                                w->cfg->gen.system);
-    }
-    agent_worker_note_system_prompt_seen(w);
 }
 
 /* Wake the UI thread after changing worker-visible state.  The byte in
@@ -6009,7 +5960,6 @@ static bool agent_worker_reset_to_sysprompt(agent_worker *w, char *err, size_t e
         }
     }
 
-    agent_worker_note_system_prompt_seen(w);
     pthread_mutex_lock(&w->mu);
     w->user_activity = false;
     w->session_dirty = false;
@@ -11098,7 +11048,6 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     pthread_mutex_lock(&w->mu);
     agent_hints_compacted(&w->hints);
     pthread_mutex_unlock(&w->mu);
-    agent_worker_note_system_prompt_seen(w);
     ds4_tokens_free(&sys);
     /* Do not insert an observation inside a response we are still emitting. */
     char *bash_update = open_assistant ? NULL : agent_bash_jobs_compaction_observation(w);
@@ -11442,7 +11391,6 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         }
         if (!resume_assistant) {
             ds4_session_begin_sampling(w->session, cfg->gen.sampling.presence_penalty);
-            agent_worker_maybe_append_system_prompt_reminder(w);
             agent_worker_append_hints_context(w);
         }
         int assistant_start = resume_assistant ? resume_start : w->transcript.len;

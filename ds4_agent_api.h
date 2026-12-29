@@ -996,7 +996,6 @@ static bool api_import(agent_worker *w, char *error, size_t cap) {
         agent_images_free(&w->images);
         ds4_session_invalidate(w->session);
         w->datetime_context_injected = ds4_engine_is_mistral5(w->engine);
-        w->last_system_prompt_reminder_at = 0;
     }
     for (size_t i = 0; i < images.count; i++)
         agent_images_append(&w->images, images.spans[i], images.files[i]);
