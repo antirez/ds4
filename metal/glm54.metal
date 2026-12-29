@@ -86,18 +86,21 @@ template [[host_name("kernel_glm54_absorb_pair")]] kernel glm54_absorb_fn kernel
 template [[host_name("kernel_glm54_absorb_batch")]] kernel glm54_absorb_fn kernel_glm54_absorb_impl<8>;
 
 // Each row has adjacent E2M1 pairs and a separate E8M0 scale for every 32 values.
-static inline float glm54_dot(device const ulong *matrix, device const float4 *x,
-                              uint row, uint width, ushort lane) {
+static inline float2 glm54_dot_pair(device const ulong *matrix, device const float4 *x,
+                                    uint row, uint width, ushort lane) {
     device const uchar4 *w = (device const uchar4 *)matrix[0] + row * (width / 8);
     device const uchar *s = (device const uchar *)matrix[1] + row * (width / 32);
-    float sum = 0;
+    float2 sum = 0;
     for (uint j = lane; j < width / 8; j += 32) {
-        const uchar4 b = w[j];
-        const float4 a = float4(ds4_metal_mxfp4_values[b.x & 15], ds4_metal_mxfp4_values[b.x >> 4],
-                                ds4_metal_mxfp4_values[b.y & 15], ds4_metal_mxfp4_values[b.y >> 4]);
-        const float4 c = float4(ds4_metal_mxfp4_values[b.z & 15], ds4_metal_mxfp4_values[b.z >> 4],
-                                ds4_metal_mxfp4_values[b.w & 15], ds4_metal_mxfp4_values[b.w >> 4]);
-        sum += (dot(x[2*j], a) + dot(x[2*j+1], c)) * ds4_metal_e8m0_to_f32(s[j / 4]);
+        const float4 x0 = x[2*j], x1 = x[2*j+1];
+        for (uint r = 0; r < 2; r++) {
+            const uchar4 b = w[j + r * (width / 8)];
+            const float4 a = float4(ds4_metal_mxfp4_values[b.x & 15], ds4_metal_mxfp4_values[b.x >> 4],
+                                    ds4_metal_mxfp4_values[b.y & 15], ds4_metal_mxfp4_values[b.y >> 4]);
+            const float4 c = float4(ds4_metal_mxfp4_values[b.z & 15], ds4_metal_mxfp4_values[b.z >> 4],
+                                    ds4_metal_mxfp4_values[b.w & 15], ds4_metal_mxfp4_values[b.w >> 4]);
+            sum[r] += (dot(x0, a) + dot(x1, c)) * ds4_metal_e8m0_to_f32(s[j / 4 + r * (width / 32)]);
+        }
     }
     return simd_sum(sum);
 }
@@ -106,26 +109,31 @@ kernel void kernel_glm54_expert_up(
         constant uint &layer, device const ulong *table, device const uint *ids,
         device const float4 *x, device float *mid,
         uint index [[thread_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
-    const uint i = index / 32;
+    const uint i = (index / 32) * 2;
     device const ulong *m = table + (layer * 256 + ids[i / 2048]) * 6;
     device const float4 *input = x + i / (8 * 2048) * (6144 / 4);
-    const float gate = glm54_dot(m, input, i % 2048, 6144, lane);
-    const float up = glm54_dot(m + 2, input, i % 2048, 6144, lane);
-    if (!lane) mid[i] = (gate / (1.0f + exp(-gate))) * up;
+    const float2 gate = glm54_dot_pair(m, input, i % 2048, 6144, lane);
+    const float2 up = glm54_dot_pair(m + 2, input, i % 2048, 6144, lane);
+    if (!lane) {
+        for (uint r = 0; r < 2; r++) mid[i+r] = (gate[r] / (1.0f + exp(-gate[r]))) * up[r];
+    }
 }
 
 kernel void kernel_glm54_expert_down(
         constant uint &layer, device const ulong *table, device const uint *ids,
         device const float4 *mid, device const float *weights, device float *shared,
         uint index [[thread_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
-    const uint row = index / 32;
-    float sum = 0;
+    const uint row = (index / 32) * 2;
+    float2 sum = 0;
     const uint base = (row / 6144) * 8;
     for (uint k = base; k < base + 8; k++) {
         device const ulong *m = table + (layer * 256 + ids[k]) * 6;
-        sum += glm54_dot(m + 4, mid + k * 512, row % 6144, 2048, lane) * weights[k];
+        sum += glm54_dot_pair(m + 4, mid + k * 512, row % 6144, 2048, lane) * weights[k];
     }
-    if (!lane) shared[row] += sum;
+    if (!lane) {
+        shared[row] += sum.x;
+        shared[row+1] += sum.y;
+    }
 }
 
 static inline float2 glm54_rotate(float2 v, float2 cs) {
