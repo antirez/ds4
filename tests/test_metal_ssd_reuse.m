@@ -68,6 +68,7 @@ static void add_entry(uint32_t id, uint32_t hotness, uint64_t last_used,
     e->use_count = 23;
     e->inflight_seq = 7; /* A completed command is reusable. */
     e->valid = 1;
+    ds4_gpu_stream_expert_cache_note_valid(l, i); /* Victim scans stop at the last valid slot. */
     g_stream_expert_cache_route_hotness[l][i] = hotness;
     g_stream_expert_cache_entry_count++;
     g_stream_expert_cache_layer_count[l]++;
