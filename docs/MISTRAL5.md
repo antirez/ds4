@@ -456,6 +456,18 @@ counts as a hit. The hit rate includes repeated uses of the same expert
 by different tokens, so it can be very high even when we read many
 gigabytes.
 
+### A second expert cache for Nano and Flash on Linux CUDA
+
+Nano and Flash share the [optional host cache](SSD_STREAMING.md#optional-host-cache-on-linux-cuda)
+and the [Linux reader](SSD_STREAMING.md#optional-linux-io_uring-for-selected-experts).
+Both are disabled by default.
+
+With the CUDA binary and a Nano Balanced GGUF, run
+`python3 tests/test_mistral5_ram.py MODEL.gguf` to compare 0, 8 and 12 GiB
+and check decode-only admission with single-token prompt chunks.
+The test also checks greedy and sampled MTP verification with a fixed seed.
+It uses 512 GPU slots to force evictions and requires room for a 12 GiB host cache.
+
 ### Why can Flash MXFP4 catch up with IQ2 on the Spark?
 
 We repeated the comparison on two Sparks, using 61.5 GiB for experts

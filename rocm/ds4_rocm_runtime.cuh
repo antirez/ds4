@@ -1,3 +1,5 @@
+#include "../ds4_ssd_reader.h"
+
 static const void *g_model_host_base;
 static const char *g_model_device_base;
 static uint64_t g_model_registered_size;
@@ -336,6 +338,7 @@ static uint32_t g_stream_read_thread_ids[DS4_ROCM_STREAM_READ_WORKERS];
 static pthread_mutex_t g_stream_read_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_stream_read_work_cond = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t g_stream_read_done_cond = PTHREAD_COND_INITIALIZER;
+static ds4_ssd_reader g_stream_reader;
 static int g_stream_read_pool_started;
 static uint32_t g_stream_read_pool_workers;
 static int g_stream_read_pool_stop;
@@ -369,7 +372,6 @@ static void cuda_model_drop_file_pages(uint64_t offset, uint64_t bytes);
 static uint64_t cuda_round_down(uint64_t v, uint64_t align);
 static uint64_t cuda_round_up(uint64_t v, uint64_t align);
 static int cuda_model_stage_pool_alloc(uint64_t bytes);
-static int cuda_pread_full(int fd, void *buf, uint64_t bytes, uint64_t offset);
 static int cuda_model_stage_read(void *stage, uint64_t stage_bytes,
                                  uint64_t offset, uint64_t bytes,
                                  const char **payload);
@@ -1996,7 +1998,7 @@ static void cuda_stream_read_job_run(cuda_stream_read_job *job,
         if (read_size <= stage_bytes &&
             aligned_off <= g_model_file_size &&
             read_size <= g_model_file_size - aligned_off &&
-            cuda_pread_full(g_model_direct_fd, stage, read_size, aligned_off)) {
+            ds4_ssd_pread_exact(g_model_direct_fd, stage, read_size, aligned_off)) {
             job->host_buf = (char *)stage + delta;
             job->direct = 1;
             job->ok = 1;
@@ -2004,7 +2006,7 @@ static void cuda_stream_read_job_run(cuda_stream_read_job *job,
         }
     }
 #endif
-    if (cuda_pread_full(g_model_fd, job->host_buf, job->bytes, job->offset)) {
+    if (ds4_ssd_pread_exact(g_model_fd, job->host_buf, job->bytes, job->offset)) {
         job->ok = 1;
     } else {
         job->errnum = errno ? errno : EIO;
@@ -2038,6 +2040,52 @@ static int cuda_stream_read_job_upload(
     return 1;
 }
 
+static bool cuda_stream_read_ready(void *ctx, unsigned id, char *src, unsigned, bool direct) {
+    cuda_stream_read_job *job = (cuda_stream_read_job *)ctx + id;
+    job->host_raw = g_stream_read_stage_raw[id];
+    job->host_buf = src;
+    job->direct = direct;
+    job->ok = 1;
+    return true;
+}
+
+/* A single worker owns all the stages until the group has been uploaded.
+ * Keep using the pool's pinned buffers and streams, even on unified memory. */
+static void cuda_stream_read_groups(cuda_stream_read_job *jobs, uint32_t count,
+                                    bool profile, uint64_t *read_us, uint64_t *upload_us) {
+    ds4_ssd_reader *r = &g_stream_reader;
+    while (count) {
+        const double start = profile ? cuda_wall_sec() : 0;
+        while (r->count < count && r->count < g_stream_read_pool_workers) {
+            unsigned i = r->count;
+            if (!ds4_ssd_reader_add(r, g_stream_read_stage_raw[i], g_stream_read_stage_bytes[i],
+                                    jobs[i].offset, jobs[i].bytes, g_model_direct_align,
+                                    g_model_file_size)) break;
+        }
+        unsigned n = r->count;
+        if (n) {
+            if (!ds4_ssd_reader_flush(r, g_model_fd, g_model_direct_fd, cuda_stream_read_ready, jobs))
+                return;
+        } else {
+            cuda_stream_read_job_run(jobs, g_stream_read_stage_raw[0], g_stream_read_stage_bytes[0]);
+            n = 1;
+        }
+        const double loaded = profile ? cuda_wall_sec() : 0;
+        for (unsigned i = 0; i < n; i++) {
+            if (!jobs[i].ok || !cuda_stream_read_job_upload(&jobs[i], g_stream_read_upload_streams[i])) {
+                jobs[i].ok = 0;
+                return;
+            }
+        }
+        if (profile) {
+            *read_us += cuda_stream_read_profile_us(loaded - start);
+            *upload_us += cuda_stream_read_profile_us(cuda_wall_sec() - loaded);
+        }
+        jobs += n;
+        count -= n;
+    }
+}
+
 static void *cuda_stream_read_worker(void *arg) {
     const uint32_t worker_id = arg ? *(const uint32_t *)arg : 0u;
     (void)cudaSetDevice(0);
@@ -2052,7 +2100,10 @@ static void *cuda_stream_read_worker(void *arg) {
             pthread_mutex_unlock(&g_stream_read_mutex);
             break;
         }
-        const uint32_t idx = g_stream_read_active_next++;
+        const uint32_t idx = g_stream_read_active_next;
+        const bool grouped = g_stream_reader.queue.depth && g_model_direct_fd >= 0;
+        const uint32_t count = grouped ? g_stream_read_active_count - idx : 1;
+        g_stream_read_active_next += count;
         cuda_stream_read_job *job = &g_stream_read_active_jobs[idx];
         void *stage = NULL;
         uint64_t stage_bytes = 0;
@@ -2063,34 +2114,31 @@ static void *cuda_stream_read_worker(void *arg) {
         pthread_mutex_unlock(&g_stream_read_mutex);
 
         const int profile = g_stream_read_profile_enabled == 1;
-        const double read_t0 = profile ? cuda_wall_sec() : 0.0;
-        cuda_stream_read_job_run(job, stage, stage_bytes);
-        uint64_t read_us = 0;
-        uint64_t upload_us = 0;
-        if (profile) {
-            read_us = cuda_stream_read_profile_us(cuda_wall_sec() - read_t0);
-        }
-        if (job->ok) {
-            const double upload_t0 = profile ? cuda_wall_sec() : 0.0;
-            (void)cuda_stream_read_job_upload(
-                    job,
-                    worker_id < DS4_ROCM_STREAM_READ_WORKERS ?
-                        g_stream_read_upload_streams[worker_id] : NULL);
-            if (profile) {
-                upload_us =
-                    cuda_stream_read_profile_us(cuda_wall_sec() - upload_t0);
+        uint64_t read_us = 0, upload_us = 0;
+        if (grouped) {
+            cuda_stream_read_groups(job, count, profile, &read_us, &upload_us);
+        } else {
+            const double read_t0 = profile ? cuda_wall_sec() : 0.0;
+            cuda_stream_read_job_run(job, stage, stage_bytes);
+            if (profile) read_us = cuda_stream_read_profile_us(cuda_wall_sec() - read_t0);
+            if (job->ok) {
+                const double upload_t0 = profile ? cuda_wall_sec() : 0.0;
+                (void)cuda_stream_read_job_upload(job, g_stream_read_upload_streams[worker_id]);
+                if (profile) upload_us = cuda_stream_read_profile_us(cuda_wall_sec() - upload_t0);
             }
         }
 
         pthread_mutex_lock(&g_stream_read_mutex);
+        for (uint32_t i = 0; i < count; i++) {
+            if (!job[i].ok || (grouped && !job[i].uploaded)) g_stream_read_active_ok = 0;
+            if (profile) g_stream_read_profile_bytes += job[i].bytes;
+        }
         if (profile) {
-            g_stream_read_profile_jobs++;
-            g_stream_read_profile_bytes += job->bytes;
+            g_stream_read_profile_jobs += count;
             g_stream_read_profile_read_us += read_us;
             g_stream_read_profile_upload_us += upload_us;
         }
-        if (!job->ok) g_stream_read_active_ok = 0;
-        g_stream_read_active_done++;
+        g_stream_read_active_done += count;
         if (g_stream_read_active_done >= g_stream_read_active_count) {
             pthread_cond_signal(&g_stream_read_done_cond);
         }
@@ -2184,6 +2232,8 @@ static int cuda_stream_read_pool_ensure(void) {
             return 0;
         }
     }
+    ds4_ssd_reader_open(&g_stream_reader, "ROCm", getenv("DS4_SSD_URING"),
+                        g_model_direct_fd >= 0 && !cuda_stream_read_direct_disabled());
     g_stream_read_pool_started = 1;
     pthread_mutex_unlock(&g_stream_read_mutex);
     return 1;
@@ -2199,6 +2249,7 @@ static void cuda_stream_read_pool_shutdown(void) {
         (void)pthread_join(g_stream_read_threads[i], NULL);
     }
     pthread_mutex_lock(&g_stream_read_mutex);
+    ds4_ssd_reader_close(&g_stream_reader, "ROCm");
     g_stream_read_pool_started = 0;
     g_stream_read_pool_workers = 0;
     g_stream_read_pool_stop = 0;
@@ -5486,21 +5537,6 @@ static int cuda_model_stage_pool_alloc(uint64_t bytes) {
     return 1;
 }
 
-static int cuda_pread_full(int fd, void *buf, uint64_t bytes, uint64_t offset) {
-    uint64_t done = 0;
-    while (done < bytes) {
-        const size_t n_req = (bytes - done > (uint64_t)SSIZE_MAX) ? (size_t)SSIZE_MAX : (size_t)(bytes - done);
-        ssize_t n = pread(fd, (char *)buf + done, n_req, (off_t)(offset + done));
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return 0;
-        }
-        if (n == 0) return 0;
-        done += (uint64_t)n;
-    }
-    return 1;
-}
-
 static int cuda_model_stage_read(void *stage, uint64_t stage_bytes,
                                  uint64_t offset, uint64_t bytes,
                                  const char **payload) {
@@ -5515,7 +5551,7 @@ static int cuda_model_stage_read(void *stage, uint64_t stage_bytes,
             read_size <= g_model_file_size - aligned_off) {
             const int saved_errno = errno;
             errno = 0;
-            if (cuda_pread_full(g_model_direct_fd, stage, read_size, aligned_off)) {
+            if (ds4_ssd_pread_exact(g_model_direct_fd, stage, read_size, aligned_off)) {
                 *payload = (const char *)stage + delta;
                 errno = saved_errno;
                 return 1;
@@ -5532,7 +5568,7 @@ static int cuda_model_stage_read(void *stage, uint64_t stage_bytes,
 #else
     (void)stage_bytes;
 #endif
-    return cuda_pread_full(g_model_fd, stage, bytes, offset);
+    return ds4_ssd_pread_exact(g_model_fd, stage, bytes, offset);
 }
 
 static uint64_t cuda_model_cache_limit_bytes(void) {

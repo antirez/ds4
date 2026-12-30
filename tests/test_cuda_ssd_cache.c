@@ -1,4 +1,5 @@
 #include "ds4_gpu.h"
+#include "ds4_cuda_ssd.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -18,6 +19,28 @@ static ds4_gpu_tensor *tensor(size_t bytes, const void *data) {
     ds4_gpu_tensor *t = ds4_gpu_tensor_alloc(bytes);
     CHECK(t && (!data || ds4_gpu_tensor_write(t, 0, data, bytes)));
     return t;
+}
+
+/* Keep the real routing widths with tiny matrices. A truncated 8-bit
+ * expert ID would alias an existing slot in the 288/384-expert tables. */
+static void check_route_widths(int fd, const void *map, size_t bytes, const void *source) {
+    const unsigned counts[] = {256, 288, 384};
+    for (unsigned i = 0; i < 3; i++) {
+        const unsigned n = counts[i], k = n == 384 ? 6 : 8;
+        ds4_gpu_stream_expert_table table = {
+            map, bytes, 0, n, 0, n * 1024, n * 2048, 1024, 1024};
+        int32_t ids[] = {0, 1, 2, 3, 4, n - 1, 6, 7};
+        if (n > 256) ids[4] = 256;
+        ds4_gpu_tensor *routes = tensor(k * sizeof(*ids), ids);
+        CHECK(ds4_gpu_glm_stream_expert_cache_begin_selected_load_tensor(&table, routes, k));
+        CHECK(ds4_gpu_stream_expert_cache_current_count() == k);
+        CHECK(ftruncate(fd, 0) == 0);
+        CHECK(ds4_gpu_stream_expert_cache_begin_selected_load(&table, ids, k));
+        CHECK(pwrite(fd, source, bytes, 0) == (ssize_t)bytes);
+        ds4_gpu_tensor_free(routes);
+        ds4_gpu_stream_expert_cache_release_resident();
+        fprintf(stderr, "CUDA SSD route width %u/%u: PASS\n", k, n);
+    }
 }
 
 static void run(unsigned gate_type, unsigned down_type, unsigned dim, unsigned selected) {
@@ -200,6 +223,133 @@ static void run(unsigned gate_type, unsigned down_type, unsigned dim, unsigned s
     CHECK(ftruncate(fd, 0) == 0);
     CHECK(ds4_gpu_stream_expert_cache_begin_selected_load(&table, hit, 1));
     fprintf(stderr, "CUDA SSD cache partial upload failure drains earlier copies: PASS\n");
+    /* A failed third matrix cannot publish the first two as an expert.
+     * Exercise both directions of a mixed RAM / disk batch, then take
+     * the file away to prove the bytes came from RAM after VRAM eviction. */
+    ds4_gpu_stream_expert_cache_release_resident();
+    const uint64_t stride = (2 * gate_bytes + down_bytes + 4095) & ~UINT64_C(4095);
+    ds4_ram_cache *ram = ds4_ram_create(1024 + EXPERTS * stride, LAYERS, EXPERTS, stride);
+    CHECK(ram && ram->cap == EXPERTS);
+    ram->map = model;
+    ram->layout[0] = (ds4_ram_layer){table.gate_offset, table.up_offset, table.down_offset,
+                                     gate_bytes, down_bytes};
+    ram->decode_only = true;
+    ds4_cuda_set_ram_cache(ram);
+    ram->decode = true;
+    CHECK(pwrite(fd, model, model_bytes, 0) == (ssize_t)model_bytes);
+    CHECK(ftruncate(fd, 2 * EXPERTS * gate_bytes + down_bytes) == 0);
+    CHECK(!ds4_gpu_stream_expert_cache_begin_selected_load(&table, partial, 2));
+    CHECK(!ds4_ram_contains(ram, 7));
+    ds4_gpu_stream_expert_cache_release_resident();
+    CHECK(pwrite(fd, model, model_bytes, 0) == (ssize_t)model_bytes);
+    const int32_t even[] = {0, 2, 4, 6};
+    ds4_gpu_set_streaming_expert_cache_budget(EXPERTS);
+    CHECK(ds4_gpu_stream_expert_cache_begin_selected_load(&table, even, 4));
+    ds4_gpu_stream_expert_cache_release_resident();
+    ram->decode = false;
+    CHECK(ds4_gpu_stream_expert_cache_prepare_selected_batch(&table, every, 2, 4));
+    CHECK(ram->hits[0] == 4 && !ram->fills[0]);
+    ds4_gpu_stream_expert_cache_release_resident();
+    ram->decode = true;
+    CHECK(ds4_gpu_stream_expert_cache_prepare_selected_batch(&table, every, 2, 4));
+    ds4_gpu_stream_expert_cache_release_resident();
+    CHECK(ram->hits[1] == 4);
+    /* One disk miss followed by a run of hits can reuse the staging
+     * buffer before the next disk read. Verify every row after eviction. */
+    for (unsigned i = 0; i < EXPERTS; i++) {
+        ds4_ram_forget(ram, i);
+        CHECK(ds4_gpu_stream_expert_cache_prepare_selected_batch(&table, every, 2, 4));
+        ds4_gpu_stream_expert_cache_release_resident();
+    }
+    CHECK(ftruncate(fd, 0) == 0);
+    CHECK(ds4_gpu_stream_expert_cache_prepare_selected_batch(&table, every, 2, 4));
+    CHECK(ram->hits[1] == 12 + EXPERTS * (EXPERTS - 1));
+    bool from_ram_half = false;
+    CHECK(ds4_gpu_routed_moe_batch_tensor(out, gate, up, mid, down, model, model_bytes,
+        0, EXPERTS * gate_bytes, 2 * EXPERTS * gate_bytes,
+        gate_type, down_type, gate_bytes, gate_block, down_bytes, down_block,
+        dim, dim, dim, si, sw, EXPERTS, selected, 10, x, 0, ROWS, &from_ram_half, true));
+    CHECK(!from_ram_half && ds4_gpu_tensor_read(out, 0, actual, sizeof(actual)));
+    for (unsigned i = 0; i < ROWS * dim; i++)
+        CHECK(isfinite(actual[i]) && fabsf(actual[i] - reference[0][i]) <=
+              2e-5f * (1 + fabsf(reference[0][i])));
+    ds4_gpu_stream_expert_cache_release_resident();
+    ds4_gpu_stream_expert_table changed = table;
+    changed.gate_offset = table.up_offset;
+    CHECK(!ds4_gpu_stream_expert_cache_begin_selected_load(&changed, one, 1));
+    ds4_cuda_set_ram_cache(NULL);
+    ds4_ram_free(ram);
+    fprintf(stderr, "CUDA SSD host cache rollback, mixed batch, decode fills and file ranges: PASS\n");
+    /* A contiguous miss can mix new rows and second requests. Force
+     * GPU eviction between batches so every row reaches the RAM index. */
+    ds4_gpu_stream_expert_cache_release_resident();
+    const size_t padded = stride + 3 * DS4_RAM_ALIGN;
+    const size_t shift = 2880;
+    ds4_gpu_stream_expert_table shifted = table;
+    shifted.gate_offset += shift;
+    shifted.up_offset += shift;
+    shifted.down_offset += shift;
+    ram = ds4_ram_create(1024 + EXPERTS * padded, LAYERS, EXPERTS, padded);
+    CHECK(ram && ram->cap == EXPERTS);
+    ram->map = model;
+    ram->layout[0] = (ds4_ram_layer){shifted.gate_offset, shifted.up_offset, shifted.down_offset,
+                                     gate_bytes, down_bytes};
+    ram->second = true;
+    ram->direct_read = true;
+    ds4_cuda_set_ram_cache(ram);
+    CHECK(pwrite(fd, model, layer_bytes + DS4_RAM_ALIGN, shift) == (ssize_t)(layer_bytes + DS4_RAM_ALIGN));
+    CHECK(ds4_gpu_stream_expert_cache_begin_selected_load(&shifted, even, 4));
+    CHECK(!ram->fills[0] && ram->misses[0] == 4);
+    ds4_gpu_stream_expert_cache_release_resident();
+    ram->decode = true;
+    CHECK(ds4_gpu_stream_expert_cache_prepare_selected_batch(&shifted, every, 2, 4));
+    CHECK(!ram->hits[1] && ram->fills[1] == 4);
+    ds4_gpu_stream_expert_cache_release_resident();
+    CHECK(ds4_gpu_stream_expert_cache_prepare_selected_batch(&shifted, every, 2, 4));
+    CHECK(ram->hits[1] == 4 && ram->fills[1] == 8);
+    ds4_gpu_stream_expert_cache_release_resident();
+    CHECK(ftruncate(fd, 0) == 0);
+    CHECK(ds4_gpu_stream_expert_cache_prepare_selected_batch(&shifted, every, 2, 4));
+    CHECK(ram->hits[1] == 12);
+    /* The first four admitted rows occupy the last four slots. */
+    const size_t pinned = ram->pinned_bytes / padded;
+    if (getenv("DS4_CUDA_NO_DIRECT_IO")) CHECK(!ram->read_bytes);
+    if (ram->read_bytes) CHECK(ram->read_bytes == pinned * (2 * gate_bytes + down_bytes));
+    fprintf(stderr, "CUDA SSD unaligned registered fills: %llu bytes\n",
+            (unsigned long long)ram->read_bytes);
+    CHECK(ram->direct_bytes == (pinned + (pinned < 4 ? pinned : 4)) *
+                               (2 * gate_bytes + down_bytes));
+    CHECK(ds4_gpu_routed_moe_batch_tensor(out, gate, up, mid, down, model, model_bytes,
+        shifted.gate_offset, shifted.up_offset, shifted.down_offset,
+        gate_type, down_type, gate_bytes, gate_block, down_bytes, down_block,
+        dim, dim, dim, si, sw, EXPERTS, selected, 10, x, 0, ROWS, &from_ram_half, true));
+    CHECK(!from_ram_half && ds4_gpu_tensor_read(out, 0, actual, sizeof(actual)));
+    for (unsigned i = 0; i < ROWS * dim; i++)
+        CHECK(isfinite(actual[i]) && fabsf(actual[i] - reference[0][i]) <=
+              2e-5f * (1 + fabsf(reference[0][i])));
+    ds4_gpu_stream_expert_cache_release_resident();
+    /* Truncate the third matrix with multiple reads outstanding. The
+     * request must fail without exposing a partial row. Restore the file
+     * and retry with the same cache and without resetting the engine. */
+    ds4_ram_forget(ram, 0);
+    ds4_ram_forget(ram, 7);
+    CHECK(pwrite(fd, model, layer_bytes + DS4_RAM_ALIGN, shift) == (ssize_t)(layer_bytes + DS4_RAM_ALIGN));
+    CHECK(ftruncate(fd, shifted.down_offset + down_bytes) == 0);
+    CHECK(!ds4_gpu_stream_expert_cache_begin_selected_load(&shifted, partial, 2));
+    CHECK(!ds4_ram_contains(ram, 0) && !ds4_ram_contains(ram, 7));
+    CHECK(pwrite(fd, model, layer_bytes + DS4_RAM_ALIGN, shift) == (ssize_t)(layer_bytes + DS4_RAM_ALIGN));
+    CHECK(ds4_gpu_stream_expert_cache_begin_selected_load(&shifted, partial, 2));
+    CHECK(ds4_ram_contains(ram, 7));
+    /* The synchronous loader can retain the complete first expert in
+     * VRAM. Evict it before requiring both host slots to be populated. */
+    ds4_gpu_stream_expert_cache_release_resident();
+    CHECK(ds4_gpu_stream_expert_cache_begin_selected_load(&shifted, partial, 2));
+    CHECK(ds4_ram_contains(ram, 0) && ds4_ram_contains(ram, 7));
+    ds4_gpu_stream_expert_cache_release_resident();
+    ds4_cuda_set_ram_cache(NULL);
+    CHECK(!ram->pinned_bytes);
+    ds4_ram_free(ram);
+    fprintf(stderr, "CUDA SSD second request admission: PASS\n");
     /* A fresh model identity clears the whole-tensor cache. Once the selected
      * experts are loaded, prefill must not read their original tensors again. */
     unsigned char *alias = calloc(1, model_bytes);
@@ -207,12 +357,22 @@ static void run(unsigned gate_type, unsigned down_type, unsigned dim, unsigned s
     CHECK(ds4_gpu_set_model_fd_for_map(fd, alias));
     CHECK(ds4_gpu_set_model_map(alias, model_bytes));
     ds4_gpu_set_streaming_expert_cache_budget(24);
+    if (dim == 1024) check_route_widths(fd, alias, model_bytes, model);
     ds4_gpu_stream_expert_table cached = table;
     cached.model_map = alias;
     int32_t all[EXPERTS];
     for (unsigned i = 0; i < EXPERTS; i++) all[i] = i;
-    CHECK(ds4_gpu_stream_expert_cache_begin_selected_load(&cached, all, EXPERTS));
+    /* GLM hands the loader device IDs. Force the ordinary host-ID path
+     * to reuse those exact slots in a different order with no file data. */
+    int32_t reverse[EXPERTS];
+    for (unsigned i = 0; i < EXPERTS; i++) reverse[i] = EXPERTS - 1 - i;
+    ds4_gpu_tensor *routes = tensor(sizeof(reverse), reverse);
+    CHECK(!ds4_gpu_glm_stream_expert_cache_begin_selected_load_tensor(&cached, routes, EXPERTS + 1));
+    CHECK(ds4_gpu_glm_stream_expert_cache_begin_selected_load_tensor(&cached, routes, EXPERTS));
+    ds4_gpu_tensor_free(routes);
     CHECK(ftruncate(fd, 0) == 0);
+    CHECK(ds4_gpu_stream_expert_cache_begin_selected_load(&cached, all, EXPERTS));
+    fprintf(stderr, "CUDA SSD GLM device routes reused by host IDs: PASS\n");
     bool half = false;
     CHECK(ds4_gpu_routed_moe_batch_tensor(out, gate, up, mid, down, alias, model_bytes,
         0, EXPERTS * gate_bytes, 2 * EXPERTS * gate_bytes,

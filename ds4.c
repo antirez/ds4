@@ -59,6 +59,15 @@
 #if !defined(DS4_NO_GPU)
 #define DS4_HAS_QWEN4_GPU 1
 #define DS4_HAS_MISTRAL5_GPU 1
+#ifndef __APPLE__
+#include "ds4_ssd_reader.h"
+#if defined(__linux__) && !defined(DS4_ROCM_BUILD)
+#include "ds4_cuda_ssd.h"
+#define DS4_CUDA_RAM 1
+#else
+#include "ds4_ssd_ram.h"
+#endif
+#endif
 #ifdef __APPLE__
 #define DS4_HAS_QWEN4_METAL 1
 #endif
@@ -46218,6 +46227,10 @@ struct ds4_engine {
     uint32_t prefill_chunk;
     uint32_t ssd_streaming_cache_experts;
     uint64_t ssd_streaming_cache_bytes;
+#ifdef DS4_CUDA_RAM
+    ds4_ram_cache *ssd_ram;
+    uint64_t ssd_ram_expert_bytes;
+#endif
     uint64_t ssd_streaming_prefill_headroom_bytes;
     uint64_t ssd_streaming_full_layer_bytes;
     uint64_t ssd_streaming_decode_map_bytes;
@@ -65052,6 +65065,11 @@ typedef struct {
     int32_t        *ssd_slots_host;
     uint8_t        *ssd_stage_buf;
     uint64_t        ssd_stage_cap;
+#ifndef __APPLE__
+    ds4_ram_cache   *ssd_ram;
+    ds4_ssd_reader   ssd_reader;
+    uint64_t         ssd_file_size;
+#endif
     uint64_t        ssd_clock;
     uint64_t        ssd_hits;
     uint64_t        ssd_misses;
@@ -69963,7 +69981,19 @@ bool ds4_session_can_eval_argmax(const ds4_session *s) {
     return false;
 }
 
+/* A prompt may end with a single token and a decode batch can contain
+ * several sessions. Select the admission policy at the session boundary. */
+static inline void ds4_session_ram_phase(ds4_session *s, bool decode) {
+#ifdef DS4_CUDA_RAM
+    if (s && s->engine && s->engine->ssd_ram) s->engine->ssd_ram->decode = decode;
+#else
+    (void)s;
+    (void)decode;
+#endif
+}
+
 int ds4_session_eval_argmax(ds4_session *s, int token, char *err, size_t errlen) {
+    ds4_session_ram_phase(s, true);
     if (!s) return -1;
 #ifdef DS4_HAS_MISTRAL5_GPU
     if (ds4_model_is_mistral5() && !ds4_session_is_cpu(s) &&
@@ -74866,6 +74896,9 @@ static void m5_graph_free(ds4_m5_gpu_graph *g) {
     free(g->ssd_freq);
     free(g->ssd_top_idx_host);
     free(g->ssd_slots_host);
+#ifndef __APPLE__
+    ds4_ssd_reader_close(&g->ssd_reader, "Mistral 5");
+#endif
     if (g->ssd_streaming && g->ssd_direct_fd >= 0) close(g->ssd_direct_fd);
     free(g->ssd_stage_buf);
     memset(g, 0, sizeof(*g));
@@ -74883,6 +74916,7 @@ static fit_scales fit_m5[64];
 static unsigned fit_m5_count;
 #endif
 
+#ifdef __APPLE__
 static bool m5_ssd_pread_exact(int fd, void *buf, uint64_t nbytes, uint64_t offset) {
     uint8_t *p = (uint8_t *)buf;
     uint64_t done = 0;
@@ -74906,6 +74940,7 @@ static bool m5_ssd_pread_exact(int fd, void *buf, uint64_t nbytes, uint64_t offs
 #endif
     return true;
 }
+#endif
 
 static inline void m5_ssd_lru_touch(ds4_m5_gpu_graph *g, int32_t s) {
     if (s == g->ssd_lru_head) return;
@@ -74976,10 +75011,21 @@ typedef struct {
     int32_t  victim;
     uint32_t expert;
     uint32_t route;
+#ifndef __APPLE__
+    ds4_ram_row ram;
+#endif
 } m5_ssd_miss_job;
 
 #ifndef __APPLE__
-enum { M5_SSD_ALIGN = 4096 };
+/* Prefill, decode and buffered retries must use the same padding.
+ * A cached pair shares one row. Staging keeps two separate arrays. */
+static uint8_t *m5_ssd_row(const ds4_m5_gpu_graph *g, const m5_ssd_miss_job *job,
+                           bool down, uint8_t *stage, uint32_t i) {
+    if (job->ram.data)
+        return job->ram.data + (down ? g->ssd_up_exp_bytes + DS4_RAM_ALIGN : 0);
+    const uint64_t bytes = down ? g->ssd_dn_exp_bytes : g->ssd_up_exp_bytes;
+    return stage + i * (bytes + DS4_RAM_ALIGN);
+}
 
 /* The GGUF offsets need not be sector-aligned. Give each staging row
  * one page of slack so the SSD can read an aligned enclosing range.
@@ -74987,18 +75033,18 @@ enum { M5_SSD_ALIGN = 4096 };
  * (including the last partial page). Retry the exact bytes buffered. */
 static bool m5_ssd_stage_read(const ds4_m5_gpu_graph *g, uint8_t *row,
                               uint64_t bytes, uint64_t offset) {
-    const uint64_t skip = offset % M5_SSD_ALIGN;
+    const uint64_t skip = offset % DS4_RAM_ALIGN;
     if (g->ssd_direct_fd >= 0 &&
-        m5_ssd_pread_exact(g->ssd_direct_fd, row, bytes + (skip ? M5_SSD_ALIGN : 0), offset - skip))
+        ds4_ssd_pread_exact(g->ssd_direct_fd, row, bytes + (skip ? DS4_RAM_ALIGN : 0), offset - skip))
         return true;
-    return m5_ssd_pread_exact(g->ssd_fd, row + skip, bytes, offset);
+    return ds4_ssd_pread_exact(g->ssd_fd, row + skip, bytes, offset);
 }
 
 static bool m5_ssd_stage_reserve(ds4_m5_gpu_graph *g, uint32_t cap) {
-    const size_t need = (g->ssd_up_exp_bytes + g->ssd_dn_exp_bytes + 2 * M5_SSD_ALIGN) * cap;
+    const size_t need = (g->ssd_up_exp_bytes + g->ssd_dn_exp_bytes + 2 * DS4_RAM_ALIGN) * cap;
     if (g->ssd_stage_cap >= need) return true;
     void *buf = NULL;
-    if (posix_memalign(&buf, M5_SSD_ALIGN, need)) return false;
+    if (posix_memalign(&buf, DS4_RAM_ALIGN, need)) return false;
     free(g->ssd_stage_buf);
     g->ssd_stage_buf = buf;
     g->ssd_stage_cap = need;
@@ -75036,11 +75082,11 @@ static m5_ssd_ahead *m5_ssd_ahead_new(ds4_m5_gpu_graph *g, uint32_t n) {
 #ifndef __APPLE__
     /* Bound speculative storage by both cache size and host memory.
      * Failure to get this optional space leaves normal streaming intact. */
-    const uint64_t stride = g->ssd_up_exp_bytes + g->ssd_dn_exp_bytes + 2 * M5_SSD_ALIGN;
+    const uint64_t stride = g->ssd_up_exp_bytes + g->ssd_dn_exp_bytes + 2 * DS4_RAM_ALIGN;
     if (a->cap > g->ssd_n_slots / 16) a->cap = g->ssd_n_slots / 16;
     if (a->cap * stride > (1ull << 30)) a->cap = (1ull << 30) / stride;
     void *buf = NULL;
-    if (!a->cap || posix_memalign(&buf, M5_SSD_ALIGN, a->cap * stride)) {
+    if (!a->cap || posix_memalign(&buf, DS4_RAM_ALIGN, a->cap * stride)) {
         free(a);
         return NULL;
     }
@@ -75061,9 +75107,9 @@ static void *m5_ssd_read_ahead(void *arg) {
                   m5_ssd_pread_exact(a->g->ssd_fd, a->dn + job.victim * d, d, a->dn_base + job.expert * d);
         a->status[i] = ok ? 1 : -1;
 #else
-        uint8_t *p = a->buf + i * (u + d + 2 * M5_SSD_ALIGN);
+        uint8_t *p = a->buf + i * (u + d + 2 * DS4_RAM_ALIGN);
         if (m5_ssd_stage_read(a->g, p, u, a->up_base + job.expert * u) &&
-            m5_ssd_stage_read(a->g, p + u + M5_SSD_ALIGN, d, a->dn_base + job.expert * d))
+            m5_ssd_stage_read(a->g, p + u + DS4_RAM_ALIGN, d, a->dn_base + job.expert * d))
             a->staged[job.expert] = i;
 #endif
     }
@@ -75092,6 +75138,10 @@ static void m5_ssd_ahead_start(ds4_m5_gpu_graph *g, m5_ssd_ahead *a,
         const uint32_t e = a->ids[i];
         if (e >= ne || map[e] >= 0 || seen[e]) continue;
         seen[e] = true;
+#ifndef __APPLE__
+        /* Looking ahead must not evict or promote an unconfirmed route. */
+        if (g->ssd_ram && ds4_ram_contains(g->ssd_ram, il * ne + e)) continue;
+#endif
         int32_t slot = -1;
 #ifdef __APPLE__
         if (unused < g->ssd_n_slots) {
@@ -75156,7 +75206,7 @@ static void m5_ssd_ahead_finish(ds4_m5_gpu_graph *g, m5_ssd_ahead *a, uint32_t n
 
 #ifndef __APPLE__
 typedef struct {
-    const ds4_m5_gpu_graph *g;
+    ds4_m5_gpu_graph *g;
     uint64_t         up_base;
     uint64_t         dn_base;
     uint8_t         *up_pool_ptr;
@@ -75168,21 +75218,75 @@ typedef struct {
     int              failed;
 } m5_ssd_pread_ctx;
 
-static void *m5_ssd_pread_worker(void *arg) {
-    m5_ssd_pread_ctx *c = arg;
-    /* A single decode miss still gives the drive two independent reads. */
+static bool m5_ssd_up_ready(ds4_m5_gpu_graph *g, const ds4_layer_weights *l, uint32_t mask);
+
+/* Prefill has a separate upload pass. During decode the caller can upload
+ * completed matrices immediately and launch the up projection as soon as
+ * all its rows are ready, regardless of completion order. */
+typedef struct {
+    m5_ssd_pread_ctx *ctx;
+    const ds4_layer_weights *layer;
+    uint32_t task[DS4_URING_MAX], remaining, mask;
+} m5_ssd_group;
+
+static bool m5_ssd_ready(void *arg, unsigned id, char *src, unsigned bytes, bool direct) {
+    (void)direct;
+    m5_ssd_group *group = arg;
+    if (!group->layer) return true;
+    const m5_ssd_pread_ctx *c = group->ctx;
+    const unsigned task = group->task[id];
+    ds4_gpu_tensor *pool = task & 1 ? c->g->ssd_dn_pool : c->g->ssd_up_pool;
+    const uint64_t slot = c->jobs[task / 2].victim;
+    if (!ds4_gpu_tensor_write(pool, slot * bytes, src, bytes)) return false;
+    if (task & 1) return true;
+    if (--group->remaining) return true;
+    return m5_ssd_up_ready(c->g, group->layer, group->mask);
+}
+
+static bool m5_ssd_read_jobs(m5_ssd_pread_ctx *c, const ds4_layer_weights *layer, uint32_t mask) {
+    ds4_m5_gpu_graph *g = c->g;
+    ds4_ssd_reader *r = &g->ssd_reader;
+    m5_ssd_group group = {.ctx = c, .layer = layer, .remaining = c->n_jobs, .mask = mask};
+    /* Only a single worker owns the queue. The parallel pread fallback
+     * never submits a request or shares a staging row between workers. */
     for (uint32_t t = c->worker_id; t < 2 * c->n_jobs; t += c->n_workers) {
         const uint32_t i = t / 2;
         const bool down = t & 1;
-        const uint64_t bytes = down ? c->g->ssd_dn_exp_bytes : c->g->ssd_up_exp_bytes;
+        const uint64_t bytes = down ? g->ssd_dn_exp_bytes : g->ssd_up_exp_bytes;
         const uint64_t base = down ? c->dn_base : c->up_base;
+        const uint64_t off = base + c->jobs[i].expert * bytes;
         uint8_t *pool = down ? c->dn_pool_ptr : c->up_pool_ptr;
-        if (!m5_ssd_stage_read(c->g, pool + i * (bytes + M5_SSD_ALIGN), bytes,
-                               base + c->jobs[i].expert * bytes)) {
-            c->failed = 1;
-            break;
+        uint8_t *row = m5_ssd_row(g, &c->jobs[i], down, pool, i);
+        if (r->queue.depth && !c->jobs[i].ram.hit &&
+            ds4_ssd_reader_add(r, row, bytes + DS4_RAM_ALIGN, off, bytes,
+                               DS4_RAM_ALIGN, g->ssd_file_size)) {
+            group.task[r->count - 1] = t;
+            if (r->count == r->queue.depth &&
+                !ds4_ssd_reader_flush(r, g->ssd_fd, g->ssd_direct_fd, m5_ssd_ready, &group))
+                return false;
+            continue;
+        }
+        /* A RAM hit between two misses need not split their SSD group.
+         * Only flush submits reads, so pending entries can be discarded
+         * immediately if an inline upload fails. */
+        if (!c->jobs[i].ram.hit && !m5_ssd_stage_read(g, row, bytes, off)) {
+            if (r->count) r->count = 0;
+            return false;
+        }
+        if (layer) {
+            group.task[r->count] = t;
+            if (!m5_ssd_ready(&group, r->count, (char *)row + off % DS4_RAM_ALIGN, bytes, false)) {
+                r->count = 0;
+                return false;
+            }
         }
     }
+    return !r->count || ds4_ssd_reader_flush(r, g->ssd_fd, g->ssd_direct_fd, m5_ssd_ready, &group);
+}
+
+static void *m5_ssd_pread_worker(void *arg) {
+    m5_ssd_pread_ctx *c = arg;
+    c->failed = !m5_ssd_read_jobs(c, NULL, 0);
     return NULL;
 }
 
@@ -75195,15 +75299,20 @@ static bool m5_ssd_fill(ds4_m5_gpu_graph *g, m5_ssd_miss_job *jobs,
     const uint64_t up = g->ssd_up_exp_bytes, dn = g->ssd_dn_exp_bytes;
     const uint32_t cap = count < 2 * BATCH ? count : 2 * BATCH;
     if (!m5_ssd_stage_reserve(g, cap)) return false;
-    const uint64_t us = up + M5_SSD_ALIGN, ds = dn + M5_SSD_ALIGN;
+    const uint64_t us = up + DS4_RAM_ALIGN, ds = dn + DS4_RAM_ALIGN;
     uint8_t *u = g->ssd_stage_buf, *d = u + cap * us;
-    /* Move completed predictions to the end. Upload them while the
-     * readers fetch the first batch of unpredicted misses. */
+    /* Upload confirmed predictions and RAM hits while readers fill the
+     * first batch. Keep RAM hits separate from the GPU/prediction counters. */
     const uint32_t total = count;
-    if (ahead) {
+    uint32_t predicted = 0;
+    if (ahead || g->ssd_ram) {
         count = 0;
         for (uint32_t i = 0; i < total; i++) {
-            if (ahead->staged[jobs[i].expert] >= 0) continue;
+            if (jobs[i].ram.hit) continue;
+            if (ahead && ahead->staged[jobs[i].expert] >= 0) {
+                predicted++;
+                continue;
+            }
             const m5_ssd_miss_job tmp = jobs[count];
             jobs[count++] = jobs[i];
             jobs[i] = tmp;
@@ -75211,14 +75320,15 @@ static bool m5_ssd_fill(ds4_m5_gpu_graph *g, m5_ssd_miss_job *jobs,
     }
     /* As on Metal, a confirmed read-ahead is a hit. Misses count
      * synchronous fills and the two prefetch counters measure extra I/O. */
-    g->ssd_useful += total - count;
-    g->ssd_hits += total - count;
-    g->ssd_misses -= total - count;
+    g->ssd_useful += predicted;
+    g->ssd_hits += predicted;
+    g->ssd_misses -= predicted;
     /* One extra iteration drains the last upload. */
     for (uint32_t first = 0; first < count + BATCH; first += BATCH) {
         uint32_t n = first < count ? count - first : 0;
         if (n > BATCH) n = BATCH;
-        const uint32_t nw = 2 * n < WORKERS ? 2 * n : WORKERS;
+        const uint32_t nw = n && g->ssd_reader.queue.depth ? 1 :
+                            (2 * n < WORKERS ? 2 * n : WORKERS);
         const uint32_t start = first % (2 * BATCH);
         pthread_t th[WORKERS];
         m5_ssd_pread_ctx ctx[WORKERS];
@@ -75241,10 +75351,18 @@ static bool m5_ssd_fill(ds4_m5_gpu_graph *g, m5_ssd_miss_job *jobs,
         for (uint32_t i = begin; ok && i < end; i++) {
             const uint64_t slot = jobs[i].victim, e = jobs[i].expert;
             const uint64_t j = i % (2 * BATCH);
-            const uint8_t *pu = first ? u + j * us : ahead->buf + ahead->staged[e] * (us + ds);
-            const uint8_t *pd = first ? d + j * ds : pu + us;
-            const uint64_t off_u = (up_base + e * up) % M5_SSD_ALIGN;
-            const uint64_t off_d = (dn_base + e * dn) % M5_SSD_ALIGN;
+            const uint64_t off_u = (up_base + e * up) % DS4_RAM_ALIGN;
+            const uint64_t off_d = (dn_base + e * dn) % DS4_RAM_ALIGN;
+            const uint8_t *pu = m5_ssd_row(g, &jobs[i], false, u, j);
+            const uint8_t *pd = m5_ssd_row(g, &jobs[i], true, d, j);
+            if (!first && !jobs[i].ram.hit) {
+                pu = ahead->buf + ahead->staged[e] * (us + ds);
+                pd = pu + us;
+                if (jobs[i].ram.data) {
+                    memcpy(jobs[i].ram.data + off_u, pu + off_u, up);
+                    memcpy(jobs[i].ram.data + us + off_d, pd + off_d, dn);
+                }
+            }
             ok = ds4_gpu_tensor_write(g->ssd_up_pool, slot * up, pu + off_u, up) &&
                  ds4_gpu_tensor_write(g->ssd_dn_pool, slot * dn, pd + off_d, dn);
         }
@@ -75315,7 +75433,16 @@ static bool m5_ssd_decode(ds4_m5_gpu_graph *g, const ds4_layer_weights *l,
     if (!u || !d) return false;
 #else
     if (!m5_ssd_stage_reserve(g, n)) return false;
-    uint8_t *u = g->ssd_stage_buf, *d = u + n * (up + M5_SSD_ALIGN);
+    uint8_t *u = g->ssd_stage_buf, *d = u + n * (up + DS4_RAM_ALIGN);
+    if (g->ssd_reader.queue.depth) {
+        uint32_t mask = 0;
+        for (uint32_t j = 0; j < n; j++) mask |= 1u << jobs[j].route;
+        const uint32_t cached = ((1u << k) - 1) ^ mask;
+        m5_ssd_pread_ctx ctx = {g, l->ffn_up_exps->abs_offset, l->ffn_down_exps->abs_offset,
+                                u, d, jobs, n, 0, 1, 0};
+        return ds4_gpu_tensor_write(g->ssd_slots_gpu, 0, g->ssd_slots_host, k * sizeof(int32_t)) &&
+               (!cached || m5_ssd_up_ready(g, l, cached)) && m5_ssd_read_jobs(&ctx, l, mask);
+    }
 #endif
     m5_ssd_read reads[2][DS4_MAX_EXPERT_USED];
     uint32_t missing = 0;
@@ -75330,7 +75457,12 @@ static bool m5_ssd_decode(ds4_m5_gpu_graph *g, const ds4_layer_weights *l,
 #ifdef __APPLE__
             r->dst = (down ? d : u) + jobs[j].victim * r->bytes;
 #else
-            r->dst = (down ? d : u) + j * (r->bytes + M5_SSD_ALIGN);
+            r->dst = m5_ssd_row(g, &jobs[j], down, down ? d : u, j);
+            if (jobs[j].ram.hit) {
+                r->running = false;
+                r->ok = true;
+                continue;
+            }
 #endif
             r->running = pthread_create(&r->thread, NULL, m5_ssd_decode_read, r) == 0;
             if (!r->running) m5_ssd_decode_read(r);
@@ -75347,7 +75479,7 @@ static bool m5_ssd_decode(ds4_m5_gpu_graph *g, const ds4_layer_weights *l,
             ok = ok && r->ok;
 #ifndef __APPLE__
             ok = ok && ds4_gpu_tensor_write(down ? g->ssd_dn_pool : g->ssd_up_pool,
-                    jobs[j].victim * r->bytes, r->dst + r->offset % M5_SSD_ALIGN, r->bytes);
+                    jobs[j].victim * r->bytes, r->dst + r->offset % DS4_RAM_ALIGN, r->bytes);
 #endif
         }
         if (ok && !down) ok = m5_ssd_up_ready(g, l, missing);
@@ -75367,6 +75499,15 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
     const double t0 = m5_now_ms();
     const uint32_t K = DS4_N_EXPERT_USED;
     const uint32_t NE = DS4_N_EXPERT;
+    /* The optional MTP layer shares these pools but may have been
+     * quantized independently. Never address it with another row stride. */
+    if (il == g_ds4_m5.n_blocks &&
+        (!DS4_N_NEXTN_PREDICT || !l->ffn_up_exps || !l->ffn_down_exps ||
+         l->ffn_up_exps->bytes != g->ssd_up_exp_bytes * NE ||
+         l->ffn_down_exps->bytes != g->ssd_dn_exp_bytes * NE)) {
+        fprintf(stderr, "ds4: incompatible Mistral 5 MTP expert sizes for SSD streaming\n");
+        return false;
+    }
     const uint32_t total = T * K;
     const uint32_t tp_low = NE / 2u;
     const uint32_t exp_first = (g->tp_world == 2u && g->tp_rank == 1u) ? tp_low : 0u;
@@ -75460,12 +75601,19 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
         layer_map[e] = victim;
         g->ssd_misses++;
         slots[i] = victim;
-        misses[n_miss].victim = victim;
-        misses[n_miss].expert = e;
-        misses[n_miss].route = i;
-        n_miss++;
+        misses[n_miss++] = (m5_ssd_miss_job){.victim = victim, .expert = e, .route = i};
     }
 
+#ifndef __APPLE__
+    if (ok && g->ssd_ram && n_miss <= g->ssd_ram->cap) {
+        for (int pass = 0; pass < 2; pass++) {
+            for (uint32_t i = 0; i < n_miss; i++) {
+                m5_ssd_miss_job *job = &misses[i];
+                ds4_ram_reserve(g->ssd_ram, il * NE + job->expert, &job->ram, pass != 0);
+            }
+        }
+    }
+#endif
     if (ok && T >= 64) m5_ssd_retain_hot(g, layer_map, counts, NE);
     if (ok && n_miss && T == 1 && up_done && g->tp_world <= 1 && K <= DS4_MAX_EXPERT_USED) {
         ok = m5_ssd_decode(g, l, misses, n_miss);
@@ -75507,12 +75655,30 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
 #endif
     }
 
+#ifndef __APPLE__
+    if (ok && g->ssd_ram) {
+        const uint64_t bytes = g->ssd_up_exp_bytes + g->ssd_dn_exp_bytes;
+        for (uint32_t i = 0; i < n_miss; i++) {
+            const m5_ssd_miss_job *job = &misses[i];
+            if (!job->ram.data) continue;
+            if (job->ram.hit) {
+                if (ds4_ram_pinned(g->ssd_ram, job->ram.data)) g->ssd_ram->direct_bytes += bytes;
+            } else if (!ahead || ahead->layer != il || ahead->staged[job->expert] < 0) {
+                g->ssd_ram->read_bytes += bytes;
+            }
+        }
+    }
+#endif
     /* A failed or partial read must never become a hit after a retry.
      * Dropping the lookup is enough. An orphaned slot is reclaimed by LRU. */
     if (!ok) {
         for (uint32_t i = 0; i < n_miss; i++) {
             layer_map[misses[i].expert] = -1;
             g->ssd_slot_key[misses[i].victim] = -1;
+#ifndef __APPLE__
+            if (misses[i].ram.data && !misses[i].ram.hit)
+                ds4_ram_forget(g->ssd_ram, il * NE + misses[i].expert);
+#endif
         }
     }
     if (misses != miss_stack) free(misses);
@@ -75552,6 +75718,39 @@ static void m5_graph_reset(ds4_m5_gpu_graph *g) {
     g->mtp_h_rows = 0;
 }
 
+/* Both tiers address experts by a fixed stride. Validate each matrix
+ * separately since two incompatible pairs can have the same total size. */
+typedef struct {
+    uint64_t up, dn;
+    uint32_t layers;
+} m5_ssd_layout;
+
+static bool m5_ssd_get_layout(const ds4_weights *w, m5_ssd_layout *layout) {
+    const uint32_t ne = DS4_N_EXPERT;
+    if (!ne) return false;
+    *layout = (m5_ssd_layout){0};
+    for (uint32_t il = 0; il < g_ds4_m5.n_blocks; il++) {
+        if (!ds4_m5_is_moe(il)) continue;
+        const ds4_tensor *up = w->layer[il].ffn_up_exps;
+        const ds4_tensor *dn = w->layer[il].ffn_down_exps;
+        if (!up || !dn || !up->bytes || !dn->bytes || up->bytes % ne || dn->bytes % ne)
+            return false;
+        if (!layout->layers) {
+            layout->up = up->bytes / ne;
+            layout->dn = dn->bytes / ne;
+        } else if (up->bytes / ne != layout->up || dn->bytes / ne != layout->dn) {
+            return false;
+        }
+        layout->layers++;
+    }
+    return true;
+}
+
+static uint32_t m5_ssd_layer_count(void) {
+    /* The optional MTP layer has its own routing keys. */
+    return g_ds4_m5.n_blocks + (DS4_N_NEXTN_PREDICT > 0 ? 1u : 0u);
+}
+
 static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
                            uint32_t ctx_cap, uint32_t cap_tokens, uint32_t logit_rows,
                            bool ssd_streaming, uint32_t ssd_cache_experts, uint64_t ssd_cache_bytes,
@@ -75577,32 +75776,24 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
 
     /* Determine SSD LRU expert cache size & cap_tokens bound before allocating */
     if (ssd_streaming) {
-        if (!m || m->fd < 0 || !w) return false;
-        uint32_t n_moe = 0;
-        uint64_t up_exp_bytes = 0, dn_exp_bytes = 0;
-        for (uint32_t il = 0; il < g_ds4_m5.n_blocks; il++) {
-            if (!ds4_m5_is_moe(il)) continue;
-            n_moe++;
-            const uint64_t ueb = w->layer[il].ffn_up_exps->bytes / NE;
-            const uint64_t deb = w->layer[il].ffn_down_exps->bytes / NE;
-            if (up_exp_bytes == 0) { up_exp_bytes = ueb; dn_exp_bytes = deb; }
-            else if (ueb != up_exp_bytes || deb != dn_exp_bytes) return false;
-        }
-        if (n_moe > 0) {
+        m5_ssd_layout layout;
+        if (!m || m->fd < 0 || !w || !m5_ssd_get_layout(w, &layout)) return false;
+        if (layout.layers) {
+            const uint64_t up_exp_bytes = layout.up, dn_exp_bytes = layout.dn;
             const uint64_t pair_bytes = up_exp_bytes + dn_exp_bytes;
-            const uint64_t total_exps = (uint64_t)n_moe * NE;
-            uint32_t n_slots = ssd_cache_experts;
-            if (n_slots == 0 && ssd_cache_bytes > 0 && pair_bytes > 0) {
-                n_slots = (uint32_t)(ssd_cache_bytes / pair_bytes);
-            }
-            if (n_slots == 0) {
-                /* Default: up to 40% of GPU working set, bounded by total experts */
+            const uint64_t total_exps = (uint64_t)layout.layers * NE;
+            /* A small explicit budget still needs K slots for one token.
+             * Only an omitted budget selects the automatic working set. */
+            uint64_t n_slots = ssd_cache_experts;
+            if (!n_slots && ssd_cache_bytes) {
+                n_slots = ssd_cache_bytes / pair_bytes;
+            } else if (!n_slots) {
                 const uint64_t ws = ds4_gpu_recommended_working_set_size();
                 const uint64_t budget = ws ? (ws * 2u) / 5u : (UINT64_C(8) << 30);
-                n_slots = pair_bytes ? (uint32_t)(budget / pair_bytes) : (uint32_t)total_exps;
+                n_slots = budget / pair_bytes;
             }
-            if (n_slots < (uint32_t)K) n_slots = (uint32_t)K;
-            if ((uint64_t)n_slots > total_exps) n_slots = (uint32_t)total_exps;
+            if (n_slots < K) n_slots = K;
+            if (n_slots > total_exps) n_slots = total_exps;
             /* A layer has at most NE distinct experts, even for thousands
              * of tokens. Only a sub-layer cache needs a worst-case T*K cap. */
             if (n_slots < NE && cap_tokens > n_slots / K)
@@ -75614,16 +75805,28 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
 #if defined(__linux__) && defined(O_DIRECT)
             /* Leave mmap and ordinary reads on the original descriptor.
              * Reopen the same inode, even if the GGUF was renamed. */
-            if (up_exp_bytes % M5_SSD_ALIGN == 0 && dn_exp_bytes % M5_SSD_ALIGN == 0) {
+            bool direct = up_exp_bytes % DS4_RAM_ALIGN == 0 && dn_exp_bytes % DS4_RAM_ALIGN == 0;
+#ifdef DS4_CUDA_RAM
+            if (getenv("DS4_CUDA_NO_DIRECT_IO")) direct = false;
+#elif defined(DS4_ROCM_BUILD)
+            const char *disable = getenv("DS4_ROCM_STREAM_NO_DIRECT");
+            if (disable && *disable && strcmp(disable, "0")) direct = false;
+#endif
+            if (direct) {
                 char path[64];
                 snprintf(path, sizeof(path), "/proc/self/fd/%d", m->fd);
                 g->ssd_direct_fd = open(path, O_RDONLY | O_CLOEXEC | O_DIRECT);
             }
 #endif
-            g->ssd_n_slots = n_slots;
+#ifndef __APPLE__
+            g->ssd_file_size = m->size;
+            ds4_ssd_reader_open(&g->ssd_reader, "Mistral 5", getenv("DS4_SSD_URING"),
+                                g->ssd_direct_fd >= 0);
+#endif
+            g->ssd_n_slots = (uint32_t)n_slots;
             /* Keep one layer's worth of room for transient misses. */
-            if (n_slots > NE && n_moe > 1)
-                g->ssd_keep_per_layer = (uint32_t)((n_slots - NE) / (n_moe - 1));
+            if (n_slots > NE && layout.layers > 1)
+                g->ssd_keep_per_layer = (uint32_t)((n_slots - NE) / (layout.layers - 1));
             g->ssd_up_exp_bytes = up_exp_bytes;
             g->ssd_dn_exp_bytes = dn_exp_bytes;
         }
@@ -76589,6 +76792,9 @@ static int mistral5_first_token_test(const ds4_engine *e, const ds4_tokens *prom
             return 1;
         }
         bool ok = true;
+#ifdef DS4_CUDA_RAM
+        g.ssd_ram = e->ssd_ram;
+#endif
         const uint32_t step_cap = g.cap_tokens;
         for (uint32_t i = 0; i < n && ok; ) {
             const uint32_t step = (n - i < step_cap) ? (n - i) : step_cap;
@@ -79459,6 +79665,114 @@ static bool ds41_memory_admit(ds4_engine *e, uint64_t graph_bytes, bool fit_cach
 }
 #endif
 
+#ifdef DS4_CUDA_RAM
+static bool m5_cuda_cache_supported(void) {
+    return DS4_MODEL_VARIANT == DS4_VARIANT_MISTRAL5_NANO ||
+           DS4_MODEL_VARIANT == DS4_VARIANT_MISTRAL5_FLASH;
+}
+
+/* Sessions have separate GPU pools but share one host budget per engine. */
+static void ds4_engine_init_ssd_ram(ds4_engine *e) {
+    const bool m5 = m5_cuda_cache_supported();
+    if (!m5 && DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK4 &&
+        DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK41) return;
+    const char *size = getenv("DS4_SSD_RAM_CACHE_GB");
+    if (!size || !*size || !strcmp(size, "0")) return;
+
+    uint64_t bytes = 0;
+    uint32_t layers = DS4_N_LAYER;
+    if (m5) {
+        m5_ssd_layout layout;
+        if (!m5_ssd_get_layout(&e->weights, &layout) || !layout.layers) return;
+        layers = m5_ssd_layer_count();
+        bytes = layout.up + layout.dn;
+    } else if (!ds4_streaming_routed_expert_bytes(&e->weights, &bytes)) {
+        return;
+    }
+    if (!bytes || bytes > SIZE_MAX - 2 * DS4_RAM_ALIGN) return;
+    size_t stride = m5 ? bytes + 2 * DS4_RAM_ALIGN :
+        (bytes + DS4_RAM_ALIGN - 1) & ~(uint64_t)(DS4_RAM_ALIGN - 1);
+    const char *mode = getenv("DS4_SSD_RAM_CACHE_MODE");
+    const bool decode_only = mode && !strcmp(mode, "decode");
+    const bool second = mode && !strcmp(mode, "second");
+    if (mode && *mode && !decode_only && !second && strcmp(mode, "all")) {
+        fprintf(stderr, "ds4: expected DS4_SSD_RAM_CACHE_MODE=all, decode or second; RAM cache disabled\n");
+        return;
+    }
+    uint64_t budget, available;
+    if (!ds4_parse_gib_arg(size, &budget) || !ds4_cuda_ram_supported() ||
+        !ds4_linux_nonmovable_memory(&available) || budget > available ||
+        available - budget < (UINT64_C(1) << 30)) {
+        fprintf(stderr, "ds4: invalid or unavailable SSD RAM budget %s; RAM cache disabled\n", size);
+        return;
+    }
+    /* Each aligned disk read can extend past both ends of a matrix.
+     * For page-sized multiples the two ends together need one page. */
+    const char *read = getenv("DS4_CUDA_SSD_RAM_READ");
+    const char *pin = getenv("DS4_CUDA_SSD_RAM_PIN_MB");
+    const bool direct_read = !m5 && second && read && !strcmp(read, "1") &&
+                             pin && *pin && strcmp(pin, "0") &&
+                             !getenv("DS4_CUDA_NO_DIRECT_IO") &&
+                             stride <= SIZE_MAX - 3 * DS4_RAM_ALIGN;
+    if (direct_read) stride += 3 * DS4_RAM_ALIGN;
+    ds4_ram_cache *c = ds4_ram_create(budget, layers, DS4_N_EXPERT, stride);
+    if (!c) {
+        fprintf(stderr, "ds4: cannot allocate SSD RAM cache; continuing without it\n");
+        return;
+    }
+    c->decode_only = decode_only;
+    c->second = second;
+    c->direct_read = direct_read;
+    c->map = e->model.map;
+    e->ssd_ram = c;
+    e->ssd_ram_expert_bytes = bytes;
+    if (m5) {
+        /* Mistral already reads both matrices into padded host rows. */
+        ds4_cuda_ram_register(c);
+    } else {
+        /* Only the dominant size class is eligible. A different mapping,
+         * support model or mixed-width outlier keeps its original loader. */
+        for (uint32_t il = 0; il < layers; il++) {
+            const ds4_layer_weights *l = &e->weights.layer[il];
+            uint64_t gate, down;
+            if (!l->ffn_up_exps || !streaming_layer_gate_down_expert_bytes(l, &gate, &down) ||
+                down >= bytes || gate != (bytes - down) / 2 || 2 * gate + down != bytes ||
+                l->ffn_up_exps->bytes != gate * DS4_N_EXPERT) continue;
+            c->layout[il] = (ds4_ram_layer){l->ffn_gate_exps->abs_offset, l->ffn_up_exps->abs_offset,
+                                            l->ffn_down_exps->abs_offset, gate, down};
+        }
+        ds4_cuda_set_ram_cache(c);
+    }
+    fprintf(stderr, "ds4: %s RAM cache: %u slots (%zu bytes), fill=%s\n",
+            m5 ? g_ds4_shape.name : "DeepSeek", c->cap, c->bytes,
+            second ? "second" : decode_only ? "decode" : "all");
+}
+
+static void ds4_engine_free_ssd_ram(ds4_engine *e) {
+    ds4_ram_cache *c = e->ssd_ram;
+    if (!c) return;
+    const bool m5 = m5_cuda_cache_supported();
+    if (m5) ds4_cuda_ram_unregister(c);
+    else ds4_cuda_set_ram_cache(NULL);
+    if (getenv("DS4_SSD_RAM_PROFILE") || (m5 && getenv("DS4_M5_PROFILE"))) {
+        const uint64_t hits = c->hits[0] + c->hits[1];
+        if (m5 || c->direct_read)
+            fprintf(stderr, "ds4: %s RAM profile: ram_read_bytes=%" PRIu64 "\n",
+                    m5 ? "m5" : "DeepSeek", c->read_bytes);
+        if (m5 || c->direct_bytes)
+            fprintf(stderr, "ds4: %s RAM profile: ram_direct_bytes=%" PRIu64 "\n",
+                    m5 ? "m5" : "DeepSeek", c->direct_bytes);
+        fprintf(stderr, "ds4: %s RAM profile: ram_hits=%" PRIu64 " ram_misses=%" PRIu64
+                        " ram_saved_bytes=%" PRIu64 " prefill_hits=%" PRIu64 " decode_hits=%" PRIu64
+                        " prefill_fills=%" PRIu64 " decode_fills=%" PRIu64 "\n",
+                m5 ? "m5" : "DeepSeek", hits, c->misses[0] + c->misses[1],
+                hits * e->ssd_ram_expert_bytes, c->hits[0], c->hits[1], c->fills[0], c->fills[1]);
+    }
+    ds4_ram_free(c);
+    e->ssd_ram = NULL;
+}
+#endif
+
 int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
     return ds4_engine_open_internal(out, opt, NULL);
 }
@@ -80962,6 +81276,12 @@ static int ds4_engine_open_internal(ds4_engine **out,
                 return 1;
             }
         }
+#ifdef DS4_CUDA_RAM
+        const bool local_cuda = e->backend == DS4_BACKEND_CUDA && !e->tp.active &&
+                                !e->cuda_tensor_parallel && opt->tp.role == DS4_TP_NONE &&
+                                opt->distributed.role == DS4_DISTRIBUTED_NONE && !load_slice;
+        if (local_cuda && e->ssd_streaming && e->model.fd >= 0) ds4_engine_init_ssd_ram(e);
+#endif
         fprintf(stderr, "ds4: %s backend initialized for graph diagnostics\n",
                 ds4_backend_name(e->backend));
     }
@@ -82130,6 +82450,9 @@ bool ds4_engine_is_deepseek41(ds4_engine *e) {
 void ds4_engine_close(ds4_engine *e) {
     if (!e) return;
     ds4_engine_tp_unbind(e);
+#ifdef DS4_CUDA_RAM
+    ds4_engine_free_ssd_ram(e);
+#endif
 #if !defined(DS4_NO_GPU) && !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
     /* Built at open but never bound. */
     if (e->tp.dspark_split_built) {
@@ -82369,6 +82692,9 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
             cap = cap >= 1024 ? cap / 2 : 512;
             fprintf(stderr, "ds4: retrying Mistral 5 allocation with a %u-token prefill batch\n", cap);
         }
+#ifdef DS4_CUDA_RAM
+        s->m5_graph.ssd_ram = e->ssd_ram;
+#endif
         s->m5_graph_ready = true;
         if (e->tp.active) {
             s->m5_graph.tp_world = 2u;
@@ -84814,6 +85140,7 @@ static int m5_check_logits(ds4_session *s, char *err, size_t errlen) {
  * once its matching prefill completes, surfacing worker-side failures
  * here instead of as a gate timeout mid-decode. */
 int ds4_session_sync(ds4_session *s, const ds4_tokens *prompt, char *err, size_t errlen) {
+    ds4_session_ram_phase(s, false);
     if (s) s->m5_rewind_end = 0;
 #ifndef DS4_NO_GPU
     if (s) s->dspark_rewind_end = 0;
@@ -87634,6 +87961,7 @@ static int ds4_session_eval_probe_tp(ds4_session *s, int token, bool probe_mtp,
             return 1;
         }
     }
+    ds4_session_ram_phase(s, true);
     int rc = ds4_session_eval_internal(s, token, probe_mtp, err, errlen);
     if (rc != 0 && ds4_session_tp_leader(s)) {
         ds4_session_invalidate(s);
@@ -90322,6 +90650,7 @@ int ds4_sessions_eval_batch(ds4_decode_item *items, int count,
 
 #ifndef DS4_NO_GPU
     if (e->backend == DS4_BACKEND_CUDA) {
+        ds4_session_ram_phase(first, true);
         return ds4_sessions_eval_batch_cuda(items, count, err, errlen);
     }
     if (ds4_sessions_eval_batch_metal_supported(items, count, e)) {
@@ -90390,6 +90719,10 @@ int ds4_sessions_eval_batch_with_prefill(
     }
 
 #ifndef DS4_NO_GPU
+    /* A fused batch has no per-expert attribution to prompt or decode.
+     * The conservative policy for these requests is to reuse only.
+     * The serialized fallback sets the phase again for each operation. */
+    ds4_session_ram_phase(prefill_session, false);
 #ifdef DS4_HAS_DEEPSEEK41_GPU
     if (ds4_session_is_ds41(prefill_session) &&
         ds41_mixed_batch_supported(items, count, prefill_session, prefill_prompt))
@@ -94937,6 +95270,8 @@ static int ds4_session_eval_speculative_argmax_impl(
         int *accepted, int accepted_cap,
         char *err, size_t errlen) {
     if (!s || max_tokens <= 0 || accepted_cap <= 0) return 0;
+    /* A verifier can consume the whole turn without a scalar eval. */
+    ds4_session_ram_phase(s, true);
     if (!s->checkpoint_valid) {
         payload_set_err(err, errlen, "speculative decode requires a synchronized checkpoint");
         return -1;
@@ -95831,6 +96166,7 @@ int ds4_session_eval_speculative(ds4_session *s, int first_token,
     if (!s || !accepted || !rng || max_tokens <= 0 || accepted_cap <= 0) {
         return 0;
     }
+    ds4_session_ram_phase(s, true);
     if (!s->checkpoint_valid) {
         payload_set_err(err, errlen, "speculative decode requires a synchronized checkpoint");
         return -1;
