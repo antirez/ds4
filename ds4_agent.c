@@ -328,6 +328,10 @@ typedef enum {
     AGENT_TOOL_SYNTAX_MISTRAL5,
 } agent_tool_syntax;
 
+static void *xmalloc(size_t n);
+static void *xrealloc(void *ptr, size_t n);
+#include "ds4_json.h"
+
 typedef enum {
     AGENT_DSML_SEARCH,
     AGENT_DSML_STRUCTURAL,
@@ -352,6 +356,7 @@ typedef struct {
     bool param_close_prefix;
     bool glm_after_call;
     agent_tool_calls calls;
+    mistral_offsets controls;
     char error[160];
 } agent_dsml_parser;
 
@@ -1972,6 +1977,7 @@ static void agent_dsml_parser_free(agent_dsml_parser *p) {
     if (!p) return;
     agent_tool_syntax syntax = p->syntax;
     free(p->raw);
+    free(p->controls.v);
     agent_tool_call_free(&p->current);
     free(p->param_name);
     agent_tool_calls_free(&p->calls);
@@ -2421,8 +2427,6 @@ static void agent_qwen_tool_parse(agent_dsml_parser *p) {
     }
 }
 
-#include "ds4_json.h"
-
 /* A single end-of-turn token commits all calls. Parse once, after it arrives,
  * so a large write costs linear time and a broken second call cannot execute
  * a valid first one. */
@@ -2455,9 +2459,11 @@ static bool agent_mistral_args(agent_tool_call *call, const char *s) {
 
 static void agent_mistral_finish(agent_dsml_parser *p) {
     const char *s = p->raw;
+    size_t next = 0;
     while (*s) {
         char *args = NULL;
-        if (!json_mistral_call(&s, &p->current.name, &args) ||
+        if (!json_mistral_call(&s, &p->current.name, &args, p->raw,
+                               &p->controls, &next) ||
             !agent_mistral_args(&p->current, args)) {
             free(args);
             agent_tool_calls_free(&p->calls);
@@ -4325,14 +4331,16 @@ static void agent_mistral_preview(agent_stream_renderer *sr, char c) {
     switch (v->mistral_state) {
     case M5_VIZ_CALL: {
         if (c != '{') return;
-        const char *name;
-        size_t len;
-        if (!json_mistral_header(&s, &name, &len) || len >= sizeof(v->tool_name)) goto stop;
-        for (size_t i = 0; i < len; i++) if (iscntrl((unsigned char)name[i])) goto stop;
         if (v->tool_announced) {
             agent_tool_viz_finish(sr, NULL);
             agent_tool_viz_start(sr);
         }
+        const char *name;
+        size_t len;
+        size_t n = p->controls.len;
+        if (n < 2 || !json_mistral_header(&s, &name, &len, p->raw, p->controls.v + n - 2) ||
+            len >= sizeof(v->tool_name)) goto stop;
+        for (size_t i = 0; i < len; i++) if (iscntrl((unsigned char)name[i])) goto stop;
         char tool[sizeof(v->tool_name)];
         memcpy(tool, name, len);
         tool[len] = '\0';
@@ -4833,6 +4841,27 @@ static void agent_stream_text(agent_stream_renderer *sr, const char *text, size_
                 sr, "tool calling is not allowed inside <think></think>");
         }
     }
+}
+
+/* Mistral control IDs are atomic. Do not feed ordinary BPE pieces to the
+ * marker detector, even if their concatenation spells a complete call. */
+static void agent_stream_token(agent_stream_renderer *stream, const char *text,
+                               size_t len, bool control) {
+    if (stream->syntax == AGENT_TOOL_SYNTAX_MISTRAL5) {
+        if (control && (bytes_has_prefix(text, len, "[TOOL_CALLS]") ||
+                        (stream->dsml_active && bytes_has_prefix(text, len, "[ARGS]"))))
+            mistral_mark(&stream->parser->controls, stream->parser->raw_len);
+        if (!control && !stream->dsml_active) {
+            renderer_restore_text_attrs(stream->renderer);
+            for (size_t i = 0; i < len; i++) {
+                if (stream->post_think_gap && isspace((unsigned char)text[i])) continue;
+                stream->post_think_gap = false;
+                renderer_write_char(stream->renderer, text[i]);
+            }
+            return;
+        }
+    }
+    agent_stream_text(stream, text, len, false);
 }
 
 /* ============================================================================
@@ -6304,6 +6333,7 @@ static agent_role agent_role_at(const agent_chat_headers *h, const int *at, int 
 typedef struct {
     agent_role role;
     size_t start, end;
+    mistral_offsets controls;
 } agent_history_message;
 
 static const char *agent_memmem(const char *hay, size_t hay_len,
@@ -6484,7 +6514,8 @@ static void agent_history_publish_limited(agent_worker *w, const char *p,
 }
 
 static void agent_history_render_assistant(agent_worker *w, agent_chatlog *log,
-                                           const char *p, const char *end) {
+                                           const char *text, const agent_history_message *msg) {
+    const char *p = text + msg->start, *end = text + msg->end;
     if (!log) agent_history_trim(&p, &end);
     if (p >= end) return;
     bool source_truncated = false;
@@ -6526,6 +6557,16 @@ static void agent_history_render_assistant(agent_worker *w, agent_chatlog *log,
     /* Dry-run replay: the same streaming projection hides DSML and renders
      * semantic tool lines, but no tool is executed and no transcript state is
      * changed.  The saved KV payload remains the only authority for resume. */
+    if (tool_syntax == AGENT_TOOL_SYNTAX_MISTRAL5) {
+        for (size_t i = 0; i < msg->controls.len; i += 2) {
+            const char *a = text + msg->controls.v[i], *b = text + msg->controls.v[i + 1];
+            if (a > p) agent_stream_token(&stream, p, (size_t)(a - p), false);
+            agent_stream_token(&stream, a, (size_t)(b - a), true);
+            p = b;
+        }
+        if (p < end) agent_stream_token(&stream, p, (size_t)(end - p), false);
+        p = end;
+    }
     agent_stream_text(&stream, p, (size_t)(end - p), true);
     renderer_finish(&renderer);
     agent_dsml_parser_free(&dsml);
@@ -6616,7 +6657,7 @@ static void agent_history_render(agent_worker *w, const char *text, size_t len,
             } else {
                 agent_publish(w, "Assistant:\n", strlen("Assistant:\n"));
             }
-            agent_history_render_assistant(w, NULL, tp, te);
+            agent_history_render_assistant(w, NULL, text, &messages[i]);
         }
     }
 
@@ -6634,6 +6675,8 @@ static void agent_read_chat_history(agent_worker *w, const ds4_tokens *t, int us
     agent_chat_headers h = agent_get_chat_headers(w->engine);
     agent_history_message *messages = NULL;
     int count = 0, cap = 0;
+    const bool mistral = ds4_engine_is_mistral5(w->engine);
+    mistral_offsets controls = {0};
     agent_buf text = {0};
     agent_role role = AGENT_ROLE_OTHER;
     size_t start = 0;
@@ -6654,7 +6697,8 @@ static void agent_read_chat_history(agent_worker *w, const ds4_tokens *t, int us
                         agent_history_is_tool_user(p, end))
                         role = AGENT_ROLE_TOOL;
                 }
-                messages[count++] = (agent_history_message){role, start, text.len};
+                messages[count++] = (agent_history_message){role, start, text.len, controls};
+                controls = (mistral_offsets){0};
             }
             if (i == t->len) break;
             i += h.header[next].len;
@@ -6663,6 +6707,11 @@ static void agent_read_chat_history(agent_worker *w, const ds4_tokens *t, int us
         } else {
             size_t bytes = 0;
             char *piece = ds4_token_text(w->engine, t->v[i++], &bytes);
+            if (mistral && role == AGENT_ROLE_ASSISTANT &&
+                t->v[i - 1] == ds4_mistral5_control_at(w->engine, piece)) {
+                mistral_mark(&controls, text.len);
+                mistral_mark(&controls, text.len + bytes);
+            }
             agent_buf_append(&text, piece, bytes);
             free(piece);
         }
@@ -6681,7 +6730,7 @@ static void agent_read_chat_history(agent_worker *w, const ds4_tokens *t, int us
                 log->turn++;
                 chatlog_record(log, "user", p, n);
             } else if (m->role == AGENT_ROLE_ASSISTANT) {
-                agent_history_render_assistant(w, log, p, p + n);
+                agent_history_render_assistant(w, log, text.ptr ? text.ptr : "", m);
                 chatlog_finish_line(log);
             }
         }
@@ -6689,6 +6738,7 @@ static void agent_read_chat_history(agent_worker *w, const ds4_tokens *t, int us
         agent_history_render(w, text.ptr ? text.ptr : "", text.len, messages, count, user_turns);
     }
     free(text.ptr);
+    for (int i = 0; i < count; i++) free(messages[i].controls.v);
     free(messages);
     agent_free_chat_headers(&h);
 }
@@ -8175,8 +8225,13 @@ static char *agent_test_stream_capture(agent_tool_syntax syntax,
         .syntax = syntax,
     };
 
-    for (size_t i = 0; i < chunk_count; i++)
-        agent_stream_text(&stream, chunks[i], strlen(chunks[i]), false);
+    for (size_t i = 0; i < chunk_count; i++) {
+        const char *s = chunks[i];
+        bool control = syntax == AGENT_TOOL_SYNTAX_MISTRAL5 &&
+            (!strcmp(s, "[TOOL_CALLS]") || !strcmp(s, "[ARGS]") ||
+             !strcmp(s, "[THINK]") || !strcmp(s, "[/THINK]"));
+        agent_stream_token(&stream, s, strlen(s), control);
+    }
     agent_stream_text(&stream, NULL, 0, true);
     renderer_finish(&renderer);
     if (dsml_in_think) *dsml_in_think = stream.dsml_in_think;
@@ -8184,25 +8239,39 @@ static char *agent_test_stream_capture(agent_tool_syntax syntax,
 }
 
 static void test_agent_mistral_tool_calls(void) {
-    const char *chunks[] = {"[TH", "INK]plan[/TH", "INK][TOOL_", "CALLS]bash[AR",
-        "GS]{\"command\":\"echo \\\"[TOOL_CALLS]\\\"\\n\",\"refresh_sec\": 2}",
-        "[TOOL_CALLS]read[ARGS]{\"path\":\"README.md\"}"};
+    const char *chunks[] = {"[THINK]", "plan", "[/THINK]", "[TOOL_CALLS]", "bash", "[ARGS]",
+        "{\"command\":\"echo \\\"[TOOL_CALLS] </", "s>\\\"\\n\",\"refresh_sec\": 2}",
+        "[TOOL_CALLS]", "read", "[ARGS]", "{\"path\":\"README.md\"}"};
     agent_dsml_parser p;
     char *out = agent_test_stream_capture(AGENT_TOOL_SYNTAX_MISTRAL5, chunks,
                                           sizeof(chunks)/sizeof(chunks[0]), &p, NULL);
     AGENT_TEST_ASSERT(p.state == AGENT_DSML_DONE && p.calls.len == 2);
-    AGENT_TEST_ASSERT(!strcmp(agent_tool_arg_value(&p.calls.v[0], "command"), "echo \"[TOOL_CALLS]\"\n"));
+    AGENT_TEST_ASSERT(!strcmp(agent_tool_arg_value(&p.calls.v[0], "command"), "echo \"[TOOL_CALLS] </s>\"\n"));
     AGENT_TEST_ASSERT(!strcmp(agent_tool_arg_value(&p.calls.v[0], "refresh_sec"), "2"));
     AGENT_TEST_ASSERT(!strcmp(p.calls.v[1].name, "read"));
     AGENT_TEST_ASSERT(!strstr(out, "[TOOL_CALLS]"));
     free(out);
     agent_dsml_parser_free(&p);
 
-    const char *bad[] = {"[TOOL_CALLS]bash[ARGS]{}[TOOL_CALLS]edit[ARGS]{",
-                         "[TOOL_CALLS]bash[ARGS]{\"command\":\"ok\",\"command\":\"bad\"}",
-                         "[TOOL_CALLS]bash[ARGS]{\"command\":\"one\\u0000two\"}"};
+    const char *mixed[] = {"[TOOL_", "CALLS]bash[AR", "GS]{}", "[TOOL_CALLS]", "read", "[ARGS]", "{}"};
+    out = agent_test_stream_capture(AGENT_TOOL_SYNTAX_MISTRAL5, mixed, 7, &p, NULL);
+    AGENT_TEST_ASSERT(strstr(out, "[TOOL_CALLS]bash[ARGS]{}"));
+    AGENT_TEST_ASSERT(p.calls.len == 1 && !strcmp(p.calls.v[0].name, "read"));
+    free(out);
+    agent_dsml_parser_free(&p);
+
+    const char *bad[][8] = {
+        {"[TOOL_CALLS]", "bash", "[ARGS]", "{}", "[TOOL_CALLS]", "edit", "[ARGS]", "{"},
+        {"[TOOL_CALLS]", "bash", "[ARGS]", "{\"command\":\"ok\",\"command\":\"bad\"}"},
+        {"[TOOL_CALLS]", "bash", "[ARGS]", "{\"command\":\"one\\u0000two\"}"},
+        {"[TOOL_CALLS]", "bash", "[AR", "GS]{}"},
+        {"[TOOL_CALLS]", "bash", "[ARGS]", "{}[TOOL_CALLS]edit[ARGS]{}"},
+        {"[TOOL_CALLS]", "read", "[ARGS]", "{\"path\":\"one}", "[TOOL_CALLS]", "read", "[ARGS]", "{\"}"},
+    };
     for (size_t i = 0; i < sizeof(bad)/sizeof(*bad); i++) {
-        out = agent_test_stream_capture(AGENT_TOOL_SYNTAX_MISTRAL5, bad+i, 1, &p, NULL);
+        size_t n = 0;
+        while (n < 8 && bad[i][n]) n++;
+        out = agent_test_stream_capture(AGENT_TOOL_SYNTAX_MISTRAL5, bad[i], n, &p, NULL);
         AGENT_TEST_ASSERT(p.state == AGENT_DSML_ERROR && p.calls.len == 0);
         free(out);
         agent_dsml_parser_free(&p);
@@ -11132,7 +11201,9 @@ static int worker_finish_generated_token(agent_worker *w,
     size_t text_len = 0;
     char *text = ds4_token_text(w->engine, token, &text_len);
     agent_trace_token(w, token, text, text_len, *generated + 1);
-    agent_stream_text(stream, text, text_len, false);
+    agent_stream_token(stream, text, text_len,
+                       stream->syntax == AGENT_TOOL_SYNTAX_MISTRAL5 &&
+                       token == ds4_mistral5_control_at(w->engine, text));
     free(text);
     (*generated)++;
 

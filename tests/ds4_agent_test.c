@@ -591,6 +591,12 @@ static void test_markdown_literals(void) {
     free(out);
 }
 
+static void test_mistral_header(agent_stream_renderer *sr, const char *name) {
+    agent_stream_token(sr, "[TOOL_CALLS]", strlen("[TOOL_CALLS]"), true);
+    for (const char *s = name; *s; s++) agent_stream_token(sr, s, 1, false);
+    agent_stream_token(sr, "[ARGS]", strlen("[ARGS]"), true);
+}
+
 static char *test_stream_capture(const char *text, size_t split, bool markdown,
                                  bool color, agent_tool_syntax syntax, int *calls) {
     agent_tail_capture capture = {.cap = 32768};
@@ -598,6 +604,8 @@ static char *test_stream_capture(const char *text, size_t split, bool markdown,
         .format_markdown = markdown, .use_color = color, .last_output_newline = true};
     agent_dsml_parser parser = {.syntax = syntax, .state = AGENT_DSML_SEARCH};
     agent_stream_renderer stream = {.renderer = &renderer, .parser = &parser, .syntax = syntax};
+    // Tekken encodes the header controls as single tokens. Split only the argument text.
+    if (syntax == AGENT_TOOL_SYNTAX_MISTRAL5 && calls) test_mistral_header(&stream, "bash");
     size_t n = strlen(text);
     if (split <= n) {
         agent_stream_text(&stream, text, split, false);
@@ -644,7 +652,7 @@ static void test_thinking_style(void) {
     AGENT_TEST_ASSERT(strstr(out, "answer") && !strstr(out, "Thinking"));
     free(out);
     int calls = 0;
-    out = test_stream_capture("[TOOL_CALLS]bash[ARGS]{\"command\":\"printf HINT_OK\"}",
+    out = test_stream_capture("{\"command\":\"printf HINT_OK\"}",
                               6, true, true, AGENT_TOOL_SYNTAX_MISTRAL5, &calls);
     AGENT_TEST_ASSERT(calls == 1 && !strstr(out, "Thinking"));
     free(out);
@@ -697,20 +705,22 @@ static void test_thinking_markdown(void) {
 }
 
 static void test_mistral_preview(void) {
-    const char *head = "[THINK]Plan[/THINK]Writing `zone.c`"
-        "[TOOL_CALLS]write[ARGS]{\"path\": \"zone.c\", \"content\":\"int port = 1053;\\n"
+    const char *intro = "[THINK]Plan[/THINK]Writing `zone.c`";
+    const char *head = "{\"path\": \"zone.c\", \"content\":\"int port = 1053;\\n"
         "// \\\"café\\\" \\ud83d\\udc0b \\u001b[2J\\n// still writing";
-    const char *tail = " [TOOL_CALLS] [/THINK]\\n\"} "
-        "[TOOL_CALLS] write [ARGS] {\"path\":\"two.c\",\"content\":\"second\"}"
-        "[TOOL_CALLS]read[ARGS]{\"path\":\"two.c\",\"start_line\": 3, \"whole\":true}";
-    for (int bad = 0; bad < 2; bad++) {
+    const char *tail = " [TOOL_CALLS] [/THINK]\\n\"} ";
+    const char *second = " {\"path\":\"two.c\",\"content\":\"second\"}";
+    const char *third = "{\"path\":\"two.c\",\"start_line\": 3, \"whole\":true}";
+    for (int bad = 0; bad < 4; bad++) {
         agent_worker w = {.wake_pending = true};
         pthread_mutex_init(&w.mu, NULL);
         agent_token_renderer r = {.worker = &w, .format_markdown = true,
             .use_color = true, .last_output_newline = true};
         agent_dsml_parser p = {.syntax = AGENT_TOOL_SYNTAX_MISTRAL5};
         agent_stream_renderer sr = {.renderer = &r, .parser = &p, .syntax = p.syntax};
-        for (const char *s = head; *s; s++) agent_stream_text(&sr, s, 1, false);
+        for (const char *s = intro; *s; s++) agent_stream_text(&sr, s, 1, false);
+        test_mistral_header(&sr, "write");
+        for (const char *s = head; *s; s++) agent_stream_token(&sr, s, 1, false);
         /* The body must be visible before the closing quote, much less EOS. */
         AGENT_TEST_ASSERT(p.calls.len == 0 && !p.current.name);
         AGENT_TEST_ASSERT(strstr(w.out, "// still writing") && strstr(w.out, "\"café\" 🐋"));
@@ -720,11 +730,25 @@ static void test_mistral_preview(void) {
         /* Grow the backing buffer repeatedly inside a single argument. */
         const char *line = "\\n// one more line of source code";
         for (int i = 0; i < 750; i++) agent_stream_text(&sr, line, strlen(line), false);
-        agent_stream_text(&sr, tail, strlen(tail), false);
+        agent_stream_token(&sr, "[ARGS]", strlen("[ARGS]"), true);
+        agent_stream_token(&sr, tail, strlen(tail), false);
+        test_mistral_header(&sr, " write ");
+        agent_stream_token(&sr, second, strlen(second), false);
+        test_mistral_header(&sr, "read");
+        agent_stream_token(&sr, third, strlen(third), false);
         AGENT_TEST_ASSERT(!p.calls.len && strstr(w.out, "second") && strstr(w.out, "Reading "));
-        if (bad) {
-            const char *broken = "[TOOL_CALLS]edit[ARGS]{\"old\":\"unfinished";
-            agent_stream_text(&sr, broken, strlen(broken), false);
+        if (bad == 1) {
+            test_mistral_header(&sr, "edit");
+            const char *broken = "{\"old\":\"unfinished";
+            agent_stream_token(&sr, broken, strlen(broken), false);
+        } else if (bad == 2) {
+            const char *literal = "[TOOL_CALLS]read[ARGS]{\"path\":\"literal.c\"}";
+            agent_stream_token(&sr, literal, strlen(literal), false);
+            AGENT_TEST_ASSERT(!strstr(w.out, "literal.c"));
+        } else if (bad == 3) {
+            test_mistral_header(&sr, "read");
+            const char *broken = "{\"start_line\":01}";
+            agent_stream_token(&sr, broken, strlen(broken), false);
         }
         agent_stream_text(&sr, NULL, 0, true);
         renderer_finish(&r);
@@ -737,7 +761,7 @@ static void test_mistral_preview(void) {
                 const char *content = agent_tool_arg_value(&p.calls.v[0], "content");
                 AGENT_TEST_ASSERT(content && strlen(content) > 22000);
                 AGENT_TEST_ASSERT(content && strstr(content, "🐋 \x1b[2J\n"));
-                AGENT_TEST_ASSERT(content && strstr(content, "[TOOL_CALLS] [/THINK]\n"));
+                AGENT_TEST_ASSERT(content && strstr(content, "[ARGS] [TOOL_CALLS] [/THINK]\n"));
             }
         }
         free(w.out);
