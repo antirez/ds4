@@ -67,6 +67,8 @@ typedef struct {
     ds4_spec_frontier dspark_rewind_frontier;
     float *dspark_rewind_logits, logits[DS4_N_VOCAB];
     int dspark_rewind_start, dspark_rewind_end;
+    int m5_rewind_end;
+    float *m5_verify_logits;
     uint32_t dspark_rewind_prefixes;
     uint64_t tp_session_id;
     int rank, storage[CAPACITY];
@@ -74,6 +76,7 @@ typedef struct {
     unsigned epoch;
     mock_state graph, prefixes[DS4_SPEC_PREFIX_SLOTS];
 } ds4_session;
+static void m5_restore_first_token(ds4_session *s) { (void)s; abort(); }
 static ds4_session sessions[2];
 static ds4_engine engines[2];
 static int history[CAPACITY];
@@ -498,11 +501,22 @@ NO_GPU_PRELUDE = r'''
 #include <stdio.h>
 #include <string.h>
 #include <limits.h>
-typedef struct { unsigned char untouched[64]; } ds4_session;
+#include <stdlib.h>
+#define DS4_N_VOCAB 8
+typedef struct {
+    unsigned char untouched[64];
+    int m5_rewind_end;
+    bool checkpoint_valid;
+    float *m5_verify_logits, logits[DS4_N_VOCAB];
+    struct { int len; } checkpoint;
+} ds4_session;
+static void m5_restore_first_token(ds4_session *s) { (void)s; abort(); }
 '''
 NO_GPU_TESTS = r'''
 int main(void) {
-    ds4_session s,before; memset(&s,0xa5,sizeof(s)); before=s;
+    ds4_session s={0},before;
+    memset(s.untouched,0xa5,sizeof(s.untouched));
+    before=s;
     const int positions[]={INT_MIN,-1,0,1,16,INT_MAX};
     int failures=0;
     for(unsigned i=0;i<sizeof(positions)/sizeof(positions[0]);i++) {

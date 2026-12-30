@@ -33,6 +33,7 @@ enum {
     /* Includes the seed row as well as drafted tokens. */
     DS4_TP_BATCH_MAX_ROWS = 8,
     DS4_TP_M5_COPY_ROWS = 16,
+    DS4_TP_M5_WINDOW_ROWS = 8192,
     DS4_TP_BATCH_GATES_PER_LAYER = 2,
 };
 
@@ -116,9 +117,9 @@ enum {
     DS4_TP_MODE_V41_DSPARK = 8u,
     DS4_TP_MODE_FULL_EXPERTS = 16u, /* optional, agreed independently */
     DS4_TP_MODE_V41_SPLIT_HEAD = 32u,
-    /* Bit 6 was the original Spark schedule. Split prompt attention adds
-     * a gate, so reject mixed schedules before registering either slab. */
-    DS4_TP_MODE_M5_SPARK = 128u,
+    /* Paired Flash peers must agree on the exchange layout, prompt
+     * window and rewind boundaries before the first session starts. */
+    DS4_TP_MODE_M5_SPARK = 1048576u,
 };
 /* Call on both engines before binding the GPU slab. Resident layouts and
  * shared-expert ownership must match before either rank can reduce results.
@@ -137,7 +138,8 @@ void ds4_tp_mark_failed(ds4_tp *tp);
  *   token slot    16              {seq u64, token i32, pad} leader->worker
  *   (gpu flags, then batch out/in:
  *    n_layer * BATCH_GATES_PER_LAYER * batch_rows * vec_bytes
- *    each, row partials for the speculative verify-block gates)
+ *    each, row partials for the speculative verify-block gates.
+ *    Paired Spark windows also hold at least DS4_TP_M5_WINDOW_ROWS.)
  *
  * vec_bytes = n_embd * 4 (f32 partials, never quantized on the wire). */
 /* The default layout uses DS4_TP_BATCH_MAX_ROWS. Read the negotiated
@@ -160,6 +162,9 @@ void ds4_tp_detach_slab(ds4_tp *tp);
  * Called from the GPU gate service thread.  Returns 0 on failure. */
 int ds4_tp_gate_exchange(ds4_tp *tp, uint32_t layer, uint32_t gate, uint64_t seq);
 
+/* Optional packed FP32 widths for the next synchronous Flash batch gate.
+ * Other transports keep exchanging the full registered row. */
+int ds4_tp_batch_gate_columns(ds4_tp *tp, uint32_t layer, uint32_t left, uint32_t right);
 /* Verify-block batch gate: exchange `rows` row partials for one layer in one
  * bulk RDMA transfer, with a symmetric TCP transfer as fallback. Called from
  * the GPU gate service thread. */
@@ -179,6 +184,14 @@ int ds4_tp_batch_block_end(ds4_tp *tp);
  * RDMA, with interleaved 2MB TCP rounds as fallback (see ds4_tp.c). */
 int ds4_tp_big_gate_exchange(ds4_tp *tp, uint32_t layer, uint64_t seq,
                              const void *out, void *in, uint64_t bytes);
+
+/* Paired Flash only. Negotiate direct access to both prompt windows
+ * before using them to exchange complementary ranges of complete rows. */
+int ds4_tp_agree_prompt_split(ds4_tp *tp, bool local);
+bool ds4_tp_prompt_split_active(const ds4_tp *tp);
+/* Both ranks agree on the step, payload lengths in bytes and expert plan
+ * before writing into the same registered prompt windows. */
+int ds4_tp_exchange_prompt(ds4_tp *tp, uint32_t step, uint32_t left, uint32_t right, uint64_t plan);
 
 /* Lockstep mirroring (leader side) and worker loop primitives. */
 typedef struct {

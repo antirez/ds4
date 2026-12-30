@@ -423,17 +423,41 @@ static void check_extended_gate_schedule(void) {
             assert(ds4_tp_agree_execution_mode(&tp, mode[1], NULL, err, sizeof(err)));
             assert(ds4_tp_batch_rows(&tp) == DS4_TP_M5_COPY_ROWS);
             const uint64_t stride = DS4_TP_M5_COPY_ROWS * tp.vec_bytes;
-            assert(ds4_tp_slab_batch_out_offset(&tp, 187) + stride == tp.batch_in_off);
-            assert(ds4_tp_slab_batch_in_offset(&tp, 187) + stride == tp.mbox_in_off);
+            assert(ds4_tp_slab_batch_out_offset(&tp, 187) + stride <= tp.batch_in_off);
+            assert(ds4_tp_slab_batch_in_offset(&tp, 187) + stride <= tp.mbox_in_off);
+            assert(tp.batch_in_off - tp.batch_out_off == DS4_TP_M5_WINDOW_ROWS * tp.vec_bytes);
+            assert(tp.mbox_in_off - tp.batch_in_off == DS4_TP_M5_WINDOW_ROWS * tp.vec_bytes);
             assert(ds4_tp_slab_size(&tp) == ds4_tp_slab_bytes(94, id.n_embd) +
-                   2u * 188u * (DS4_TP_M5_COPY_ROWS - DS4_TP_BATCH_MAX_ROWS) * tp.vec_bytes);
+                   2u * (DS4_TP_M5_WINDOW_ROWS - 188u * DS4_TP_BATCH_MAX_ROWS) * tp.vec_bytes);
+            assert(!ds4_tp_prompt_split_active(&tp));
+            assert(!ds4_tp_exchange_prompt(&tp, 0, 512 * tp.vec_bytes, 512 * tp.vec_bytes, 0));
         }
         close(fd[0]);
         close(fd[1]);
     }
 }
 
+static void check_rdma_devices(void) {
+    char *inputs[] = {"", "a,", ",b", "a,b,c", "abc,abc", "rocep1s0f0", "rocep1s0f0,roceP2p1s0f0"};
+    assert(tp_device_count(NULL) == 1);
+    for (unsigned j = 0; j < sizeof(inputs)/sizeof(inputs[0]); ++j) {
+        int i = 0;
+        char *args[] = {"--rdma-device", inputs[j]};
+        ds4_tp_options opt = {0};
+        char err[128] = {0};
+        int rc = ds4_tp_parse_cli_arg(args[0], &i, 2, args, &opt, err, sizeof(err));
+        int expected = j == 5;
+#ifdef __linux__
+        if (j == 6) expected = 2;
+#endif
+        if (!expected) assert(rc == DS4_TP_CLI_ERROR && err[0]);
+        else assert(rc == DS4_TP_CLI_MATCHED && i == 1 && tp_device_count(opt.rdma_device) == expected);
+    }
+    puts("TP RDMA device selection: ok");
+}
+
 int main(void) {
+    check_rdma_devices();
     check_extended_gate_schedule();
     check_backend_options();
     check_dspark_agreement();

@@ -36,14 +36,34 @@ void ds4_gpu_tp_shutdown(void);
 int ds4_gpu_tp_failed(void);
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
 int ds4_gpu_tp_mark_ready(void);
+int ds4_gpu_tp_wait_ready(void);
+/* A visiting expert keeps both original Q2_K matrices and the up-row
+ * permutation. Its outputs return as unweighted 1536-float rows. */
+#define DS4_M5_TP_EXPERT_BYTES (2u * 7168u * (1536u / 256u * 84u) + 7168u)
+int ds4_gpu_m5_tp_pack_expert(ds4_gpu_tensor *out, uint32_t offset,
+        const void *map, uint64_t size, uint64_t up, uint64_t down, uint32_t ne, uint32_t expert);
+int ds4_gpu_m5_tp_guest_expert(ds4_gpu_tensor *out, uint32_t offset,
+        const ds4_gpu_tensor *in, uint32_t weights, ds4_gpu_tensor *partial, ds4_gpu_tensor *hidden,
+        const ds4_gpu_tensor *x, const ds4_gpu_tensor *slots, ds4_gpu_tensor *counts,
+        uint32_t tokens, uint32_t top_k, uint32_t first, uint32_t n, float clamp);
+int ds4_gpu_m5_tp_finish_experts(ds4_gpu_tensor *out, const ds4_gpu_tensor *in, uint32_t offset,
+        ds4_gpu_tensor *partial, const ds4_gpu_tensor *slots, const ds4_gpu_tensor *ids,
+        const ds4_gpu_tensor *weights, uint32_t tokens, uint32_t top_k, uint32_t n);
 /* Reuse the registered verify windows for non-overlapping prompt exchanges. */
 int ds4_gpu_tp_set_bulk_slab(ds4_gpu_tensor *slab, uint64_t out_off, uint64_t in_off);
 /* Borrowed until shutdown. Use only outside verify blocks, in stream order. */
 int ds4_gpu_tp_bulk_views(uint64_t bytes, ds4_gpu_tensor **out, ds4_gpu_tensor **in);
-int ds4_gpu_m5_tp_q2_prompt(ds4_gpu_tensor *partial, ds4_gpu_tensor *hidden,
+/* ids are local expert indices or -1. Only local slots in partial are valid.
+ * counts has 3*ne + 1 + tokens*top_k/16 ints for lengths, offsets and jobs. */
+/* A null output defers reduction until the visiting experts return. */
+int ds4_gpu_m5_tp_q2_prompt(ds4_gpu_tensor *out, ds4_gpu_tensor *partial, ds4_gpu_tensor *hidden,
         const ds4_gpu_tensor *x, const ds4_gpu_tensor *lists, ds4_gpu_tensor *counts,
+        const ds4_gpu_tensor *ids, const ds4_gpu_tensor *weights,
         const void *map, uint64_t size, uint64_t up, uint64_t down, uint32_t ne,
         uint32_t tokens, uint32_t top_k, uint32_t latent, uint32_t width, float clamp);
+int ds4_gpu_m5_tp_prepare(const void *map, uint64_t size, uint64_t offset,
+                           uint32_t type, uint32_t cols, uint32_t rows);
+int ds4_gpu_m5_tp_local_q8(void);
 /* Optional scratch must be disjoint from all inputs and outputs. A
  * single full projection may use it for staging the original Q8 blocks. */
 int ds4_gpu_m5_prompt_q8(ds4_gpu_tensor *const *out, const ds4_gpu_tensor *x,
@@ -93,11 +113,17 @@ int ds4_gpu_m5_tp_conv4(const ds4_m5_tp_conv qkv[3], const void *map, uint64_t s
 int ds4_gpu_m5_tp_wr_write_read(ds4_gpu_tensor *out, ds4_gpu_tensor *R,
         const ds4_gpu_tensor *u, const ds4_gpu_tensor *add, const void *map, uint64_t size,
         uint64_t write, uint64_t retain, uint64_t read, uint64_t norm, uint32_t T,
-        float eps, float forget);
-/* Uses qkv[].out, dec and beta as scratch. History and state are updated in place. */
+        float eps, float forget, ds4_gpu_tensor *route, uint64_t sc_read, uint64_t sc_norm);
+/* Uses qkv[].out, dec and beta as scratch. A non-null snap stores state
+ * and qkv[].snap history at each interior 512-row boundary. */
 int ds4_gpu_m5_tp_prompt_gdp(const ds4_m5_tp_conv qkv[3], ds4_gpu_tensor *out,
-        ds4_gpu_tensor *state, ds4_gpu_tensor *dec, ds4_gpu_tensor *beta, const void *map,
-        uint64_t size, uint64_t a_offset, uint64_t dt_offset, uint32_t rows, float lower);
+        ds4_gpu_tensor *state, ds4_gpu_tensor *snap, ds4_gpu_tensor *dec, ds4_gpu_tensor *beta,
+        const void *map, uint64_t size, uint64_t a_offset, uint64_t dt_offset, uint32_t rows, float lower);
+/* Join a 20/20 GDP scan and a gate projection shifted by complete
+ * 64-channel groups. Normalize all 40 groups in their original order. */
+int ds4_gpu_m5_tp_gdp_join(ds4_gpu_tensor *out, const ds4_gpu_tensor *left,
+                           const ds4_gpu_tensor *right, const void *map, uint64_t size,
+                           uint64_t offset, uint32_t rows, uint32_t shift, float eps);
 void ds4_gpu_m5_tp_verify(int active);
 /* Both ranks derive the same row split from the router IDs. The
  * shared expert may give extra work to the less busy rank. */

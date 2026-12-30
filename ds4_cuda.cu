@@ -2709,6 +2709,7 @@ struct m5_q8_cache_entry {
 };
 static std::unordered_map<const void *, m5_q8_cache_entry> g_m5_q8_cache;
 static std::unordered_map<const void *, unsigned *> g_m5_up_order;
+static unsigned *g_m5_down_tmp;
 static bool g_m5_q8_full;
 
 static __global__ void m5_q8_pack_kernel(uint16_t *dst, const uint16_t *src, unsigned blocks) {
@@ -2828,6 +2829,8 @@ static void cuda_model_range_release_all(void) {
     g_m5_q8_cache.clear();
     for (const auto &it : g_m5_up_order) (void)cudaFree(it.second);
     g_m5_up_order.clear();
+    if (g_m5_down_tmp) (void)cudaFree(g_m5_down_tmp);
+    g_m5_down_tmp = NULL;
     g_m5_q8_full = false;
 #endif
     for (const cuda_model_range &r : g_model_ranges) {
@@ -35916,7 +35919,8 @@ extern "C" int ds4_gpu_tp_mark_ready(void) {
     return g_cuda_tp.pending;
 }
 
-static int cuda_tp_wait_ready(void) {
+extern "C" int ds4_gpu_tp_wait_ready(void) {
+    if (!g_cuda_tp.row || g_cuda_tp.failed) return 0;
     if (!g_cuda_tp.pending)
         return cuda_ok(cudaStreamSynchronize(cuda_decode_stream()), "TP arrival");
     g_cuda_tp.pending = false;
@@ -35926,7 +35930,7 @@ static int cuda_tp_wait_ready(void) {
 extern "C" int ds4_gpu_tp_gate_encode(uint32_t layer, uint32_t gate) {
     if (!g_cuda_tp.row || g_cuda_tp.failed) return 0;
     /* Do not leave a GPU polling kernel waiting for a remote process. */
-    const int ok = cuda_tp_wait_ready() &&
+    const int ok = ds4_gpu_tp_wait_ready() &&
         g_cuda_tp.row(g_cuda_tp.ud, layer, gate, ++g_cuda_tp.row_seq);
     if (!ok) g_cuda_tp.failed = true;
     return ok;
@@ -35934,7 +35938,7 @@ extern "C" int ds4_gpu_tp_gate_encode(uint32_t layer, uint32_t gate) {
 
 extern "C" int ds4_gpu_tp_batch_gate_encode(uint32_t layer, uint32_t rows) {
     if (!g_cuda_tp.row || !g_cuda_tp.batch || g_cuda_tp.failed || !rows || rows > 16) return 0;
-    const int ok = cuda_tp_wait_ready() &&
+    const int ok = ds4_gpu_tp_wait_ready() &&
         g_cuda_tp.batch(g_cuda_tp.ud, layer, rows, ++g_cuda_tp.batch_seq);
     if (!ok) g_cuda_tp.failed = true;
     return ok;
@@ -35964,7 +35968,7 @@ extern "C" int ds4_gpu_tp_big_gate_encode(uint32_t layer, uint32_t rows,
     }
     void *local = direct ? g_cuda_tp.bulk_out.ptr : g_cuda_tp.staging;
     void *peer = direct ? g_cuda_tp.bulk_in.ptr : (char *)local + g_cuda_tp.staging_bytes;
-    const int ok = cuda_tp_wait_ready() &&
+    const int ok = ds4_gpu_tp_wait_ready() &&
         (out_t->ptr == local || ds4_gpu_tensor_read(out_t, 0, local, bytes)) &&
         g_cuda_tp.big(g_cuda_tp.ud, layer, ++g_cuda_tp.batch_seq, local, peer, bytes) &&
         (in_t->ptr == peer || ds4_gpu_tensor_write(in_t, 0, peer, bytes));

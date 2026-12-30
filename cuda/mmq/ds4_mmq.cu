@@ -1355,8 +1355,8 @@ extern "C" int ds4_mmq_q8_0_dense_preq(
 // Zero disables D2R, one denotes unsplit tiles, otherwise return the
 // actual number of blocks used to partition the K dimension.
 static int ds4_prompt_grid(int m, int n, int k, int half_rows) {
-    if (m < 2560 || m > 22528 || m % 128 || n < 128 || n > 512 ||
-        k < 5632 || k > 22528 || k % 512) return 0;
+    if (m < 1536 || m > 22528 || m % 128 || n < 128 || n > 512 ||
+        k < 1536 || k > 22528 || k % 512) return 0;
     const auto &dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
     if (dev.cc != GGML_CUDA_CC_DGX_SPARK || dev.nsm <= 0 || dev.nsm % 2 ||
         !ds4_mmq_q8_0_dense_d2r_available(dev.cc)) return 0;
@@ -1377,8 +1377,8 @@ extern "C" int ds4_mmq_q8_0_prompt_packed(int m, int n, int k, int half_rows) {
 extern "C" int ds4_mmq_q8_0_prompt(const ds4_mmq_projection *proj, int count, unsigned half_mask,
                                    const float *x, int n, int k, int tile, cudaStream_t stream) {
     if (!proj || !x || count <= 0 || count > 6 || (half_mask >> count) ||
-        n <= 16 || n > 8192 || (tile != n && tile != 512) || n % tile ||
-        k < 5632 || k > 22528 || k % MATRIX_ROW_PADDING) return -1;
+        n <= 8 || n > 8192 || (tile != n && tile != 512) || n % tile ||
+        k < 1536 || k > 22528 || k % MATRIX_ROW_PADDING) return -1;
     const int dev = ggml_cuda_get_device();
     const int cc = ggml_cuda_info().devices[dev].cc;
     const int nsm = ggml_cuda_info().devices[dev].nsm;
@@ -1396,7 +1396,9 @@ extern "C" int ds4_mmq_q8_0_prompt(const ds4_mmq_projection *proj, int count, un
     // Separate activation channels keep the per-512-token Q8 layout
     // and Stream-K reduction boundaries while sharing one launch.
     const int batches = n / tile;
-    (void)cudaMemsetAsync(y.get(), 0, bytes, stream);
+    // Q8_0 writes all four scales and 128 codes of every block. The
+    // conventional kernel clears its own slack and D2R bounds its loads.
+    ybuf_memset(y.get(), bytes, stream);
     quantize_mmq_q8_1_cuda(x, nullptr, y.get(), GGML_TYPE_Q8_0, k, k, (int64_t)k * tile, 0,
                            k, tile, batches, 1, stream);
     if (cudaGetLastError() != cudaSuccess) return -2;
@@ -3823,9 +3825,10 @@ static __global__ void ds4_q8_quantize_aligned(const float *x, int8_t *q, unsign
     if (!(i % 32)) ((half *)(q + size))[i / 32] = __float2half(scale);
 }
 
-template<int N, bool Packed, int R = 1, bool Ordered = false>
+template<int N, bool Packed, int AlignedRows = 0, bool Ordered = false>
 static __global__ void ds4_q8_project_kernel(ds4_q8_group group, const block_q8_1 *x,
                                              int blocks, int pitch) {
+    constexpr int R = AlignedRows ? AlignedRows : 1;
     int row = blockIdx.x * R;
     int i = 0;
     while (row >= group.p[i].rows) row -= group.p[i++].rows;
@@ -3853,7 +3856,7 @@ static __global__ void ds4_q8_project_kernel(ds4_q8_group group, const block_q8_
     float sum[N][R] = {};
     // Load each row's codes before looping over the tokens. Limiting
     // unrolling on a full batch keeps two rows resident in registers.
-#pragma unroll (N > 8 ? 1 : 2)
+#pragma unroll (N > 8 ? 1 : AlignedRows && N >= 6 ? 4 : 2)
     for (int b = tid / 4; b < blocks; b += 32) {
         int2 weight[R];
         half scale[R];
@@ -3863,8 +3866,11 @@ static __global__ void ds4_q8_project_kernel(ds4_q8_group group, const block_q8_
 #pragma unroll
             for (int r = 0; r < R; r++) {
                 const int id = index[r] * blocks + b;
-                weight[r] = q[id * 4 + tid % 4];
-                scale[r] = d[id];
+                // Stream both weight planes on short verifications so
+                // the repeatedly accessed activation rows stay cached.
+                const int2 *codes = q + id * 4 + tid % 4;
+                weight[r] = AlignedRows == 1 ? __ldcs(codes) : *codes;
+                scale[r] = AlignedRows == 1 ? __ldcs(d + id) : d[id];
             }
         }
 #pragma unroll
@@ -3875,7 +3881,7 @@ static __global__ void ds4_q8_project_kernel(ds4_q8_group group, const block_q8_
             } else {
                 int2 xv;
                 half sx;
-                if constexpr (R == 2) {
+                if constexpr (AlignedRows) {
                     const int2 *a = (const int2 *)x;
                     const half *dx = (const half *)(a + N * blocks * 4);
                     const int ix = t * blocks + b;
@@ -3994,9 +4000,15 @@ int ds4_mmq_dense_vec_impl(
             if (cudaGetLastError() != cudaSuccess) return -2;
             const block_q8_1 *x = (const block_q8_1 *)src1_q8_1_ptr;
             const int pitch = ne10_padded / QK8_1;
+            // Short verification blocks benefit from more independent
+            // weight reads. Longer blocks reuse each aligned input across
+            // two rows. The ordered zero-row map always describes pairs.
 #define DS4_PROJECT(T) case T: \
     if (T >= 2 && paired && count == 1 && proj->row_order) ds4_q8_project_kernel<T,true,2,true><<<rows/2,128,0,stream>>>(group, x, K/32, pitch); \
-    else if (T >= 2 && paired) ds4_q8_project_kernel<T,true,2><<<rows/2,128,0,stream>>>(group, x, K/32, pitch); \
+    else if (T >= 2 && paired) { \
+        constexpr int R = T <= 5 ? 1 : 2; \
+        ds4_q8_project_kernel<T,true,R><<<rows/R,128,0,stream>>>(group, x, K/32, pitch); \
+    } \
     else if (packed) ds4_q8_project_kernel<T,true><<<rows,128,0,stream>>>(group, x, K/32, pitch); \
     else ds4_q8_project_kernel<T,false><<<rows,128,0,stream>>>(group, x, K/32, pitch); \
     break

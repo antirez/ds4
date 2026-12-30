@@ -11,8 +11,10 @@
  *                                   rank and expect 0 on both).
  *   DS4_TEST_TP_M5=1                exercise the wide verify slab and direct,
  *                                   mixed and staged prompt exchanges.
- *   DS4_TEST_TP_M5_DESYNC=1         with M5 and RDMA mailbox, require rejection
- *                                   of a mismatched prompt length.
+ *   DS4_TEST_TP_M5_PACKED=1|2       with two Flash ports, check untouched
+ *                                   tails (1) or width disagreement (2).
+ *   DS4_TEST_TP_M5_DESYNC=1|2|3     with M5 and RDMA mailbox, require rejection
+ *                                   of a mismatched length (1) or split (2).
  *   DS4_TEST_TP_PEER_EXIT=leader|worker  that rank exits without STOP; the
  *                                   other must detect it and pass (leader: it
  *                                   exits after the worker acknowledges the
@@ -322,6 +324,12 @@ int main(int argc, char **argv) {
     out = malloc((size_t)capacity * sizeof(float));
     in = malloc((size_t)capacity * sizeof(float));
     CHECK(slab && out && in && ds4_tp_attach_slab(tp, slab, error, sizeof(error)));
+    if (spark) {
+        CHECK(ds4_tp_agree_prompt_split(tp, rank != 0));
+        CHECK(!ds4_tp_prompt_split_active(tp));
+        CHECK(ds4_tp_agree_prompt_split(tp, true));
+        CHECK(ds4_tp_prompt_split_active(tp) == ds4_tp_command_mailbox_active(tp));
+    }
     {
         const int commands = command_phase(tp, rank, error, sizeof(error));
         CHECK(commands != 0);
@@ -390,15 +398,42 @@ int main(int argc, char **argv) {
             fprintf(stderr, "rank=%d phase=%u Flash MTP rows: PASS\n", rank, phase);
         }
         const unsigned small_rows = spark && phase == 3 ? DS4_TP_M5_COPY_ROWS : phase * 2u + 1u;
+        const char *packed = getenv("DS4_TEST_TP_M5_PACKED");
+        if (packed) {
+            CHECK(spark && ds4_tp_command_mailbox_active(tp));
+            for (unsigned layer = 0; layer < 40; layer++)
+                memset((char *)slab + ds4_tp_slab_batch_in_offset(tp, layer), 0, small_rows * vec);
+        }
         CHECK(ds4_tp_batch_block_begin(tp, small_rows, 40));
-        CHECK(!ds4_tp_m5_draft_available(tp));
+        CHECK(ds4_tp_m5_draft_available(tp) == (spark && ds4_tp_command_mailbox_active(tp) &&
+                                                getenv("DS4_TP_DISABLE_VERIFY_WINDOW")));
         for (unsigned layer = 0; layer < 40; layer++) {
             const uint32_t epoch = phase * 10000u + layer + 200u;
             float *a = (float *)((char *)slab + ds4_tp_slab_batch_out_offset(tp, layer));
             const float *b = (const float *)((char *)slab + ds4_tp_slab_batch_in_offset(tp, layer));
             fill(a, small_rows * width, (unsigned)rank, epoch);
+            uint32_t cols = width;
+            if (spark && layer % 5) {
+                /* Exercise both sides of 32 KiB and one-sided short tails. */
+                const uint32_t spans[][2] = {{0, 0}, {5632, 1556}, {1, 4095},
+                                             {2048, 1024}, {512, 511}};
+                const uint32_t *pair = spans[layer % 5];
+                const bool bad = packed && atoi(packed) == 2;
+                CHECK(!ds4_tp_batch_gate_columns(tp, layer, 0, width));
+                CHECK(!ds4_tp_batch_gate_columns(tp, layer, width, width + 1));
+                CHECK(ds4_tp_batch_gate_columns(tp, layer, pair[0], pair[1] + (bad && rank)));
+                if (bad) {
+                    CHECK(!ds4_tp_batch_gate_exchange(tp, layer, small_rows, phase * 40u + layer));
+                    CHECK(ds4_tp_failed(tp));
+                    fprintf(stderr, "rank=%d mismatched verification widths refused: PASS\n", rank);
+                    rc = 0;
+                    goto done;
+                }
+                cols = pair[1 - rank];
+            }
             CHECK(ds4_tp_batch_gate_exchange(tp, layer, small_rows, phase * 40u + layer));
-            CHECK(equal(b, small_rows * width, 1u - (unsigned)rank, epoch));
+            CHECK(equal(b, small_rows * cols, 1u - (unsigned)rank, epoch));
+            if (packed && cols < width) CHECK(b[small_rows * cols] == 0);
         }
         CHECK(ds4_tp_batch_block_end(tp));
         if (!ds4_tp_command_mailbox_active(tp)) {
@@ -467,17 +502,44 @@ int main(int argc, char **argv) {
              * accidentally sending the whole slab on shorter tails. */
             float *tx = (float *)((char *)slab + ds4_tp_slab_batch_out_offset(tp, 0));
             float *rx = (float *)((char *)slab + ds4_tp_slab_batch_in_offset(tp, 0));
-            if (getenv("DS4_TEST_TP_M5_DESYNC")) {
+            const char *desync = getenv("DS4_TEST_TP_M5_DESYNC");
+            if (desync) {
                 CHECK(ds4_tp_command_mailbox_active(tp));
-                CHECK(!ds4_tp_big_gate_exchange(tp, 1, 0, tx, rx, vec + rank * sizeof(float)));
+                if (!strcmp(desync, "3"))
+                    CHECK(!ds4_tp_exchange_prompt(tp, 1, 512*vec, 512*vec, rank ? 0x30004 : 0x30005));
+                else if (!strcmp(desync, "2"))
+                    CHECK(!ds4_tp_exchange_prompt(tp, 1, rank ? 512*vec : 1024*vec,
+                                                    rank ? 1024*vec : 512*vec, 0));
+                else
+                    CHECK(!ds4_tp_big_gate_exchange(tp, 1, 0, tx, rx, vec + rank * sizeof(float)));
                 CHECK(ds4_tp_failed(tp));
-                fprintf(stderr, "rank=%d mismatched prompt bytes refused: PASS\n", rank);
+                fprintf(stderr, "rank=%d mismatched prompt %s refused: PASS\n", rank,
+                        !strcmp(desync, "2") ? "split" : !strcmp(desync, "3") ? "expert" : "bytes");
                 rc = 0;
                 goto done;
             }
-            const uint32_t sizes[] = {512 * width, 43 * 1280, 511 * 4096, 17 * 1536};
+            if (ds4_tp_prompt_split_active(tp)) {
+                CHECK(!ds4_tp_exchange_prompt(tp, 1, 0, 0, 0));
+                CHECK(!ds4_tp_exchange_prompt(tp, 1, UINT32_MAX-3, 0, 0));
+                const uint32_t split[] = {0, 512, 2048, 3584, 4096};
+                for (unsigned j = 0; j < sizeof(split)/sizeof(*split); j++) {
+                    const uint32_t epoch = 900 + phase * 8 + j;
+                    const uint32_t left = split[j], right = 4096 - left + (j == 2 ? 512 : 0);
+                    const uint32_t send = (rank ? right : left) * width;
+                    const uint32_t recv = (rank ? left : right) * width;
+                    fill(tx, send, (unsigned)rank, epoch);
+                    if (recv < 4096 * width) rx[recv] = -1;
+                    CHECK(ds4_tp_exchange_prompt(tp, j, left*vec, right*vec, j == 2 ? 0x30004u : 0));
+                    CHECK(equal(rx, recv, 1u - (unsigned)rank, epoch));
+                    CHECK(recv == 4096 * width || rx[recv] == -1);
+                }
+                fprintf(stderr, "rank=%d shared prompt rows and empty ranges: PASS\n", rank);
+            }
+            /* Short and unaligned tails straddle the two-link threshold. */
+            const uint32_t sizes[] = {512 * width, 43 * 1280, 511 * 4096, 17 * 1536,
+                                      65535, 65536, 65537, 512 * width - 3};
             for (unsigned j = 0; j < sizeof(sizes) / sizeof(*sizes); j++) {
-                const uint32_t epoch = 700 + phase * 4 + j, n = sizes[j];
+                const uint32_t epoch = 700 + phase * 8 + j, n = sizes[j];
                 const bool staged = j == 1 && rank == (int)(phase % 2);
                 float *a = staged ? out : tx, *b = staged ? in : rx;
                 fill(a, n, (unsigned)rank, epoch);

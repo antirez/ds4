@@ -39,6 +39,7 @@
 
 #define DS4_TP_MAGIC UINT32_C(0x44533454) /* "DS4T" */
 #define DS4_TP_BATCH_MAGIC UINT32_C(0x44533442) /* "DS4B" */
+#define DS4_TP_PROMPT_MAGIC UINT32_C(0x44533450) /* "DS4P" */
 /* 17: RDMA command mailbox and verify-block begin records in the slab tail.
  * 18: VERIFY flags (verify-head vocab split), small exchange and head-row
  *     records in the slab tail.
@@ -78,6 +79,7 @@
 #define DS4_TP_HEAD_ROW_DATA_OFF 16u
 #define DS4_TP_HEAD_ROW_SEQ_OFF (DS4_TP_HEAD_ROW_DATA_OFF + (uint64_t)DS4_TP_HEAD_ROW_MAX * sizeof(float))
 #define DS4_TP_DRAFT_SEQ_OFF (DS4_TP_HEAD_ROW_SEQ_OFF + 8u)
+#define DS4_TP_WRITE_SEQ_OFF (DS4_TP_DRAFT_SEQ_OFF + 8u)
 #define DS4_TP_HEAD_ROW_BYTES (DS4_TP_HEAD_ROW_SEQ_OFF + 64u)
 #define DS4_TP_HEAD_TAIL_BYTES (4u * DS4_TP_XCHG_REC_BYTES + 2u * DS4_TP_HEAD_ROW_BYTES)
 /* Spin this long waiting for a command before falling back to 1 ms polls. */
@@ -100,7 +102,7 @@ typedef struct {
     uint32_t magic;      /* also detects byte-order mismatch */
     uint32_t version;
     uint32_t role;
-    uint32_t rdma_ok;    /* this side has a usable verbs device */
+    uint32_t rdma_ok;    /* offered verbs devices: 0, 1 or 2 */
     uint64_t gguf_bytes;
     uint32_t model_id;
     uint32_t n_layer;
@@ -217,6 +219,9 @@ typedef struct {
      * receives posted a layer ahead of every send, no per-gate control
      * traffic (see ds4_tp_batch_block_begin). */
     bool block_active;
+    bool write_window;          /* both RC ports can write a full Flash gate */
+    uint32_t block_tx, block_rx; /* packed floats per row, zero for full rows */
+    uint64_t write_count;       /* direct prompt and verification transfers */
     uint32_t block_rows;
     uint32_t block_layers;
     uint32_t block_posted;      /* layers whose receives are posted */
@@ -251,6 +256,7 @@ struct ds4_tp {
     uint32_t n_embd;
     uint64_t vec_bytes;
     bool wide_verify;
+    bool split_prompt;
     uint32_t n_slots;
     /* Decode gate schedule (see ds4_tp_identity). */
     uint32_t gate_slot_start;
@@ -284,6 +290,7 @@ struct ds4_tp {
     uint64_t sync_checkpoint_seq;
 #ifdef DS4_TP_HAVE_VERBS
     ds4_tp_rdma rdma;
+    ds4_tp *bulk;  /* Optional second RC queue pair. Shares sockets and slab only. */
 #endif
 };
 
@@ -578,11 +585,25 @@ void ds4_tp_usage(FILE *fp) {
         "Tensor parallelism (two identical machines):\n"
         "  --tensor-parallel           Use --role/--listen/--coordinator for a 50/50 TP pair.\n"
         "  --transport <auto|rdma|tcp> Gate transport (default auto).\n"
-        "  --rdma-device <name>        Select a verbs device such as rdma_en1.\n"
+        "  --rdma-device <name[,name]> Select one device, or two for Flash on Linux.\n"
         "  --rdma-gid-index <n>        Select the local verbs GID index.\n"
         "  --tensor-parallel-token-prefill\n"
         "                              GLM diagnostic: prefill one token at a time.\n"
         "  --debug-hash <n>            Cross-check hidden state every n tokens.\n");
+}
+
+/* Linux RC can stripe direct Flash prompt writes over two links.
+ * A single name and automatic selection retain their original meaning. */
+static int tp_device_count(const char *names) {
+    if (!names) return 1;
+    const char *comma = strchr(names, ',');
+    if (!comma) return *names != '\0';
+#ifdef __linux__
+    const size_t n = (size_t)(comma - names);
+    const char *other = comma + 1;
+    if (n && *other && !strchr(other, ',') && (strlen(other) != n || memcmp(names, other, n))) return 2;
+#endif
+    return 0;
 }
 
 int ds4_tp_parse_cli_arg(
@@ -609,7 +630,11 @@ int ds4_tp_parse_cli_arg(
         }
     } else if (!strcmp(arg, "--rdma-device")) {
         if (i + 1 >= argc) goto missing;
-        opt->rdma_device = argv[++i];
+        if (!tp_device_count(argv[++i])) {
+            tp_set_err(err, errlen, "invalid --rdma-device selection: %s", argv[i]);
+            return DS4_TP_CLI_ERROR;
+        }
+        opt->rdma_device = argv[i];
     } else if (!strcmp(arg, "--rdma-gid-index")) {
         if (i + 1 >= argc) goto missing;
         char *end = NULL;
@@ -779,12 +804,10 @@ static void tp_slab_layout(ds4_tp *tp) {
     tp->out_flags_off = tp->token_off + 16;
     tp->gpu_flags_off = tp->out_flags_off + slots * 8;
     tp->batch_out_off = tp->gpu_flags_off + slots * 4;
-    tp->batch_in_off = tp->batch_out_off +
-                       (uint64_t)tp->n_layer * DS4_TP_BATCH_GATES_PER_LAYER *
-                       ds4_tp_batch_rows(tp) * vec;
-    tp->mbox_in_off = tp->batch_in_off +
-                      (uint64_t)tp->n_layer * DS4_TP_BATCH_GATES_PER_LAYER *
-                      ds4_tp_batch_rows(tp) * vec;
+    uint64_t rows = (uint64_t)tp->n_layer * DS4_TP_BATCH_GATES_PER_LAYER * ds4_tp_batch_rows(tp);
+    if (tp->wide_verify && rows < DS4_TP_M5_WINDOW_ROWS) rows = DS4_TP_M5_WINDOW_ROWS;
+    tp->batch_in_off = tp->batch_out_off + rows * vec;
+    tp->mbox_in_off = tp->batch_in_off + rows * vec;
     tp->mbox_out_off = tp->mbox_in_off + DS4_TP_MBOX_RING_BYTES;
     tp->begin_in_off = tp->mbox_out_off + DS4_TP_MBOX_RING_BYTES;
     tp->begin_out_off = tp->begin_in_off + 2u * DS4_TP_BEGIN_REC_BYTES;
@@ -964,10 +987,11 @@ static int tp_rdma_open(ds4_tp *tp, char *err, size_t errlen) {
     const char *want_name = tp->opt.rdma_device;
     char states[256] = "";
 #ifdef __linux__
+    const size_t want_len = want_name ? strcspn(want_name, ",") : 0;
     int best = 0, candidates = 0;
     for (int i = 0; i < num; i++) {
         const char *name = r->api.get_device_name(devs[i]);
-        if (want_name && strcmp(want_name, name)) continue;
+        if (want_name && (strlen(name) != want_len || memcmp(name, want_name, want_len))) continue;
         struct ibv_context *ctx = r->api.open_device(devs[i]);
         if (!ctx) continue;
         struct ibv_port_attr pa = {0};
@@ -1751,17 +1775,42 @@ static int tp_rdma_small_exchange(ds4_tp *tp, const void *mine, void *peer, uint
     return 1;
 }
 
-/* Prompt exchanges borrow the idle verify windows. The arrival record proves
- * the peer has consumed the preceding window. Order a completion word on the
- * same RC queue after the payload and retire sends before reusing local data. */
-static int tp_rdma_prompt_write(ds4_tp *tp, uint32_t bytes) {
-    const uint64_t seq = ++tp->rdma.xchg_count;
-    const uint64_t slot = (seq & 1u) * DS4_TP_XCHG_REC_BYTES + DS4_TP_XCHG_SEQ_OFF;
-    const uint64_t out = tp->xchg_out_off + slot, in = tp->xchg_in_off + slot;
-    memcpy(tp->slab + out, &seq, sizeof(seq));
-    return tp_rdma_write_record(tp, tp->batch_out_off, tp->batch_in_off, bytes, out, in) &&
-        tp_slab_wait_u64(tp, in, seq, tp->gate_timeout_ms, "prompt transfer") &&
-        tp_slab_load_u64(tp, in) == seq && tp_rdma_wait_sends(tp, "prompt transfer");
+/* One completion word per port, ordered behind that port's payload. Both
+ * writes are posted before either wait. Parity slots protect markers while
+ * the faster rank starts the next gate. In a verify window each gate owns
+ * its data until block_end, while prompt transfers reuse a single buffer. */
+#define DS4_TP_COLUMN_BITS 13u
+static int tp_rdma_slab_write(ds4_tp *tp, uint64_t src, uint64_t dst,
+                              uint32_t tx, uint32_t rx, bool verify) {
+    ds4_tp_rdma *r = &tp->rdma;
+    const uint64_t seq = ++r->write_count;
+    const uint64_t slot = DS4_TP_WRITE_SEQ_OFF + 16u * (seq & 1u);
+    const uint64_t out = tp->head_row_out_off + slot, in = tp->head_row_in_off + slot;
+    const uint64_t epoch = seq << (2 * DS4_TP_COLUMN_BITS);
+    /* Prompt lengths are checked in the arrival record. During verification
+     * check both packed widths in-band before consuming any received data. */
+    const uint64_t stamp = epoch | ((uint64_t)r->block_tx << DS4_TP_COLUMN_BITS) | r->block_rx;
+    const uint64_t want = epoch | ((uint64_t)r->block_rx << DS4_TP_COLUMN_BITS) | r->block_tx;
+    const uint32_t threshold = verify ? 32u * 1024u : 256u * 1024u;
+    const bool both = tp->bulk && (tx >= threshold || rx >= threshold);
+    const uint32_t head = both ? (tx / 2u) & ~127u : tx;
+    memcpy(tp->slab + out, &stamp, sizeof(stamp));
+    if (both) {
+        memcpy(tp->slab + out + 8, &stamp, sizeof(stamp));
+        if (!tp_rdma_write_record(tp->bulk, src + head, dst + head, tx - head,
+                                  out + 8, in + 8)) return 0;
+    }
+    if (!tp_rdma_write_record(tp, src, dst, head, out, in)) return 0;
+    for (unsigned port = 0; port < (both ? 2u : 1u); port++) {
+        const uint64_t ready = in + port * 8;
+        if (!tp_slab_wait_u64(tp, ready, epoch, tp->gate_timeout_ms, "slab transfer")) return 0;
+        if (tp_slab_load_u64(tp, ready) != want) {
+            fprintf(stderr, "ds4-tp: slab transfer sequence or packed width mismatch on port %u\n", port);
+            return 0;
+        }
+    }
+    return verify || (tp_rdma_wait_sends(tp, "prompt transfer") &&
+                      (!both || tp_rdma_wait_sends(tp->bulk, "second prompt transfer")));
 }
 
 static int tp_rdma_ensure_work_requests(ds4_tp_rdma *r) {
@@ -1783,6 +1832,11 @@ static int tp_rdma_ensure_work_requests(ds4_tp_rdma *r) {
 /* Verify-block window helpers. */
 static int tp_rdma_block_post_layer(ds4_tp *tp, uint32_t layer) {
     ds4_tp_rdma *r = &tp->rdma;
+    if (r->write_window) {
+        r->block_tx = r->block_rx = 0;
+        r->block_posted = layer + 1u;
+        return 1;
+    }
     const uint32_t rows = r->block_rows;
     const uint32_t chunks = (uint32_t)((tp->vec_bytes + tp_rdma_max_msg(tp) - 1u) /
                                        tp_rdma_max_msg(tp));
@@ -1828,6 +1882,17 @@ static int tp_rdma_block_gate_exchange(ds4_tp *tp, uint32_t layer, uint32_t rows
         fprintf(stderr, "ds4-tp: verify-block gate out of order (layer %u rows %u, posted %u/%u rows %u)\n",
                 layer, rows, r->block_posted, r->block_layers, r->block_rows);
         return 0;
+    }
+    if (r->write_window) {
+        const uint32_t tx = r->block_tx ? r->block_tx * sizeof(float) : tp->vec_bytes;
+        const uint32_t rx = r->block_rx ? r->block_rx * sizeof(float) : tp->vec_bytes;
+        if (!tp_rdma_slab_write(tp, ds4_tp_slab_batch_out_offset(tp, layer),
+                                ds4_tp_slab_batch_in_offset(tp, layer), tx * rows, rx * rows, true))
+            return 0;
+        r->block_recv_done += rows;
+        r->block_tx = r->block_rx = 0;
+        r->block_posted++;
+        return 1;
     }
     pthread_mutex_lock(&r->post_lock);
     int ok = 1;
@@ -2331,6 +2396,11 @@ static int tp_rdma_big_gate_exchange(ds4_tp *tp,
 }
 
 static void tp_rdma_close(ds4_tp *tp) {
+    if (tp->bulk) {
+        tp_rdma_close(tp->bulk);
+        free(tp->bulk);
+        tp->bulk = NULL;
+    }
     ds4_tp_rdma *r = &tp->rdma;
     free(r->win_sge); free(r->win_rwr); free(r->win_swr);
     r->win_sge = NULL; r->win_rwr = NULL; r->win_swr = NULL;
@@ -2438,6 +2508,10 @@ static int tp_hello_exchange(ds4_tp *tp, const ds4_tp_identity *id, int rdma_ok,
     int want_rdma = tp->opt.transport != DS4_TP_TRANSPORT_TCP;
     tp->rdma_active = want_rdma && rdma_ok && theirs.rdma_ok;
 #ifdef DS4_TP_HAVE_VERBS
+    if (tp->rdma_active && mine.rdma_ok != theirs.rdma_ok) {
+        tp_set_err(err, errlen, "tp hello: both peers must select the same number of RDMA devices");
+        return 0;
+    }
     tp->rdma.max_msg = tp_rdma_negotiate_max_msg(mine.rdma_max_msg, theirs.rdma_max_msg);
     if (tp->rdma_active && !tp->rdma.max_msg) {
         tp_set_err(err, errlen, "tp hello: invalid RDMA message size");
@@ -2480,10 +2554,16 @@ int ds4_tp_create(
     }
 
     int rdma_ok = 0;
+    const int devices = tp_device_count(opt->rdma_device);
+    if (!devices) {
+        tp_set_err(err, errlen, "tp: invalid RDMA device selection");
+        free(tp);
+        return 0;
+    }
 #ifdef DS4_TP_HAVE_VERBS
     if (opt->transport != DS4_TP_TRANSPORT_TCP &&
         (uint64_t)id->n_embd * sizeof(float) <= 2ull * DS4_TP_RDMA_MAX_MSG)
-        rdma_ok = tp_rdma_probe(&tp->rdma.api);
+        rdma_ok = tp_rdma_probe(&tp->rdma.api) ? devices : 0;
 #endif
 
     int listener = -1;
@@ -2579,6 +2659,20 @@ int ds4_tp_agree_execution_mode(ds4_tp *tp, uint32_t flags, bool *full_experts, 
     return 1;
 }
 
+#ifdef DS4_TP_HAVE_VERBS
+static int tp_rdma_attach(ds4_tp *tp, char *err, size_t errlen) {
+    for (;;) {
+        tp->rdma.warm_failed = 0;
+        if (tp_rdma_register_and_exchange(tp, err, errlen)) return 1;
+        if (!tp->rdma.warm_failed || tp->rdma.setup_attempt >= 3) return 0;
+        tp->rdma.setup_attempt++;
+        fprintf(stderr, "ds4-tp: %s; recreating the queue pair (setup attempt %u)\n",
+                err, tp->rdma.setup_attempt + 1u);
+        if (!tp_rdma_recreate_qp(tp, err, errlen)) return 0;
+    }
+}
+#endif
+
 int ds4_tp_attach_slab(ds4_tp *tp, void *base, char *err, size_t errlen) {
     tp->slab = base;
     memset(tp->slab + tp->in_flags_off, 0, (uint64_t)tp->n_slots * 8);
@@ -2586,15 +2680,49 @@ int ds4_tp_attach_slab(ds4_tp *tp, void *base, char *err, size_t errlen) {
     memset(tp->slab + tp->mbox_in_off, 0, DS4_TP_MBOX_TAIL_BYTES + DS4_TP_HEAD_TAIL_BYTES);
 #ifdef DS4_TP_HAVE_VERBS
     if (tp->rdma_active) {
-        for (;;) {
-            tp->rdma.warm_failed = 0;
-            if (tp_rdma_register_and_exchange(tp, err, errlen)) return 1;
-            if (!tp->rdma.warm_failed || tp->rdma.setup_attempt >= 3) return 0;
-            tp->rdma.setup_attempt++;
-            fprintf(stderr, "ds4-tp: %s; recreating the queue pair (setup attempt %u)\n",
-                    err, tp->rdma.setup_attempt + 1u);
-            if (!tp_rdma_recreate_qp(tp, err, errlen)) return 0;
+        if (!tp_rdma_attach(tp, err, errlen)) return 0;
+#ifdef __linux__
+        const char *names = tp->opt.rdma_device;
+        const char *second = names ? strchr(names, ',') : NULL;
+        if (second && tp->wide_verify && tp_mbox_active(tp)) {
+            ds4_tp *bulk = tp->bulk = calloc(1, sizeof(*bulk));
+            if (!bulk) {
+                tp_set_err(err, errlen, "tp rdma: second device allocation failed");
+                return 0;
+            }
+            /* The second port owns a separate MR, CQ and QP. Reuse
+             * the established control channel and the shared slab. */
+            bulk->opt = tp->opt;
+            bulk->opt.rdma_device = second + 1;
+            bulk->rank = tp->rank;
+            bulk->control_fd = tp->control_fd;
+            bulk->data_fd = tp->data_fd;
+            bulk->gate_timeout_ms = tp->gate_timeout_ms;
+            bulk->rdma_active = true;
+            bulk->rdma.max_msg = tp->rdma.max_msg;
+            bulk->slab = tp->slab;
+            bulk->slab_bytes = tp->slab_bytes;
+            bulk->vec_bytes = tp->vec_bytes;
+            bulk->batch_out_off = tp->batch_out_off;
+            bulk->batch_in_off = tp->batch_in_off;
+            if (!tp_rdma_load_api(&bulk->rdma.api)) {
+                tp_set_err(err, errlen, "tp rdma: second device API unavailable");
+                return 0;
+            }
+            if (!tp_rdma_open(bulk, err, errlen) || !tp_rdma_attach(bulk, err, errlen)) return 0;
+            const uint64_t bytes = tp->vec_bytes * DS4_TP_M5_COPY_ROWS;
+            const uint32_t capable = bytes <= tp->rdma.port.max_msg_sz &&
+                bytes <= bulk->rdma.port.max_msg_sz &&
+                tp->vec_bytes < (1u << DS4_TP_COLUMN_BITS) * sizeof(float);
+            uint32_t peer;
+            if (!tp_rdma_small_exchange(tp, &capable, &peer, sizeof(peer), tp->gate_timeout_ms) ||
+                peer > 1) {
+                tp_set_err(err, errlen, "tp rdma: verify write negotiation failed");
+                return 0;
+            }
+            tp->rdma.write_window = capable && peer;
         }
+#endif
     }
 #endif
     (void)err; (void)errlen;
@@ -2753,6 +2881,7 @@ int ds4_tp_batch_block_end(ds4_tp *tp) {
             ok = 0;
         }
     }
+    if (r->write_window && !tp_rdma_wait_sends(tp->bulk, "second verify transfer")) ok = 0;
     if (getenv("DS4_TP_BIG_GATE_DEBUG"))
         fprintf(stderr, "ds4-tp: verify window closed: %llu/%llu rows, ok=%d\n",
                 (unsigned long long)r->block_recv_done, (unsigned long long)want, ok);
@@ -2765,6 +2894,22 @@ int ds4_tp_batch_block_end(ds4_tp *tp) {
 #endif
 }
 
+int ds4_tp_batch_gate_columns(ds4_tp *tp, uint32_t layer, uint32_t left, uint32_t right) {
+    if (!tp || !left || !right || left > tp->vec_bytes / sizeof(float) ||
+        right > tp->vec_bytes / sizeof(float)) return 0;
+#ifdef DS4_TP_HAVE_VERBS
+    ds4_tp_rdma *r = &tp->rdma;
+    if (r->block_active && r->write_window) {
+        if (layer >= r->block_layers || layer + 1u != r->block_posted || r->block_tx) return 0;
+        r->block_tx = tp->rank ? right : left;
+        r->block_rx = tp->rank ? left : right;
+    }
+#else
+    (void)layer;
+#endif
+    return 1;
+}
+
 int ds4_tp_batch_gate_exchange(ds4_tp *tp, uint32_t layer, uint32_t rows,
                                uint64_t seq) {
     if (!tp || ds4_tp_failed(tp)) return 0;
@@ -2774,8 +2919,11 @@ int ds4_tp_batch_gate_exchange(ds4_tp *tp, uint32_t layer, uint32_t rows,
     ds4_tp_gate_header h = { DS4_TP_BATCH_MAGIC, (uint16_t)layer,
                              (uint16_t)rows, seq };
 #ifdef DS4_TP_HAVE_VERBS
-    if (tp->rdma_active && tp->rdma.block_active)
-        return tp_rdma_block_gate_exchange(tp, layer, rows);
+    if (tp->rdma_active && tp->rdma.block_active) {
+        const int ok = tp_rdma_block_gate_exchange(tp, layer, rows);
+        if (!ok) ds4_tp_mark_failed(tp);
+        return ok;
+    }
     if (tp->rdma_active && tp_rdma_big_gate_capable(tp)) {
         if (!tp_write_full(tp->data_fd, &h, sizeof(h))) return 0;
         ds4_tp_gate_header ph;
@@ -2835,16 +2983,7 @@ static int tp_big_gate_tcp_header(ds4_tp *tp, uint32_t layer, uint64_t seq, uint
     return 1;
 }
 
-/* Prefill batch gate: RDMA uses the pipelined registered-slab path above. */
-int ds4_tp_big_gate_exchange(ds4_tp *tp, uint32_t layer, uint64_t seq,
-                             const void *out, void *in, uint64_t bytes) {
-    if (!tp || ds4_tp_failed(tp)) return 0;
-    if (tp->data_fd < 0 || !out || !in || bytes == 0) return 0;
-#ifdef DS4_TP_HAVE_VERBS
-    static int dbg = -1;
-    if (dbg < 0) dbg = getenv("DS4_TP_BIG_GATE_DEBUG") != NULL;
-    const double t_start = dbg ? tp_now_sec() : 0.0;
-#endif
+static uint64_t tp_prompt_arrival_ms(const ds4_tp *tp) {
     /* A cold prefill kernel, or the host-side Engram reads that precede
      * layers 1 and 14 of each V4.1 prefill block, can make one rank arrive
      * seconds after the other.  Only this arrival handshake gets the long
@@ -2861,6 +3000,76 @@ int ds4_tp_big_gate_exchange(ds4_tp *tp, uint32_t layer, uint64_t seq,
         }
         if (arrival_ms < tp->gate_timeout_ms + 2000u) arrival_ms = tp->gate_timeout_ms + 2000u;
     }
+    return arrival_ms;
+}
+
+bool ds4_tp_prompt_split_active(const ds4_tp *tp) {
+    return tp && tp->split_prompt;
+}
+
+int ds4_tp_agree_prompt_split(ds4_tp *tp, bool local) {
+    if (!tp || !tp->wide_verify || !tp->slab || ds4_tp_failed(tp)) return 0;
+    tp->split_prompt = false;
+#ifdef DS4_TP_HAVE_VERBS
+    if (tp_mbox_active(tp)) {
+        const uint64_t bytes = DS4_TP_M5_WINDOW_ROWS * tp->vec_bytes;
+        const uint32_t can = local && tp_rdma_big_gate_capable(tp) &&
+            bytes <= tp->batch_in_off - tp->batch_out_off && bytes <= tp->rdma.port.max_msg_sz &&
+            (!tp->bulk || bytes <= tp->bulk->rdma.port.max_msg_sz);
+        const uint32_t mine[] = {DS4_TP_PROMPT_MAGIC, can};
+        uint32_t peer[2];
+        if (!tp_rdma_small_exchange(tp, mine, peer, sizeof(mine), tp_prompt_arrival_ms(tp)) ||
+            peer[0] != mine[0] || peer[1] > 1) {
+            ds4_tp_mark_failed(tp);
+            return 0;
+        }
+        tp->split_prompt = can && peer[1];
+    }
+#else
+    (void)local;
+#endif
+    return 1;
+}
+
+/* The split can be entirely one-sided. Check the full plan before
+ * posting any data, even when the larger transfer has the same size.
+ * The direction with no payload still publishes its completion words. */
+int ds4_tp_exchange_prompt(ds4_tp *tp, uint32_t step, uint32_t left, uint32_t right, uint64_t plan) {
+#ifdef DS4_TP_HAVE_VERBS
+    if (!ds4_tp_prompt_split_active(tp) || ds4_tp_failed(tp) || tp->rdma.block_active ||
+        (!left && !right) || (left | right) % sizeof(float)) return 0;
+    const uint64_t capacity = tp->batch_in_off - tp->batch_out_off;
+    if (left > capacity || right > capacity) return 0;
+    const uint64_t mine[] = {DS4_TP_PROMPT_MAGIC, step, left, right, plan};
+    uint64_t peer[5];
+    const uint32_t tx = tp->rank ? right : left;
+    const uint32_t rx = tp->rank ? left : right;
+    if (!tp_rdma_small_exchange(tp, mine, peer, sizeof(mine), tp_prompt_arrival_ms(tp)) ||
+        memcmp(mine, peer, sizeof(mine)) || !tp_rdma_drain_decode_window(tp) ||
+        !tp_rdma_slab_write(tp, tp->batch_out_off, tp->batch_in_off, tx, rx, false)) {
+        fprintf(stderr, "ds4-tp: shared prompt exchange failed at step %u (%u/%u bytes)\n",
+                step, left, right);
+        ds4_tp_mark_failed(tp);
+        return 0;
+    }
+    return 1;
+#else
+    (void)tp; (void)step; (void)left; (void)right; (void)plan;
+    return 0;
+#endif
+}
+
+/* Prefill batch gate: RDMA uses the pipelined registered-slab path above. */
+int ds4_tp_big_gate_exchange(ds4_tp *tp, uint32_t layer, uint64_t seq,
+                             const void *out, void *in, uint64_t bytes) {
+    if (!tp || ds4_tp_failed(tp)) return 0;
+    if (tp->data_fd < 0 || !out || !in || bytes == 0) return 0;
+#ifdef DS4_TP_HAVE_VERBS
+    static int dbg = -1;
+    if (dbg < 0) dbg = getenv("DS4_TP_BIG_GATE_DEBUG") != NULL;
+    const double t_start = dbg ? tp_now_sec() : 0.0;
+#endif
+    const uint64_t arrival_ms = tp_prompt_arrival_ms(tp);
 #ifdef DS4_TP_HAVE_VERBS
     bool prompt_write = false;
     if (tp->wide_verify && tp_mbox_active(tp) && tp_rdma_big_gate_capable(tp)) {
@@ -2868,7 +3077,8 @@ int ds4_tp_big_gate_exchange(ds4_tp *tp, uint32_t layer, uint64_t seq,
          * just one rank has to use staging or a smaller port message size. */
         const bool direct = !tp->rdma.block_active &&
             out == tp->slab + tp->batch_out_off && in == tp->slab + tp->batch_in_off &&
-            bytes <= tp->batch_in_off - tp->batch_out_off && bytes <= tp->rdma.port.max_msg_sz;
+            bytes <= tp->batch_in_off - tp->batch_out_off && bytes <= tp->rdma.port.max_msg_sz &&
+            (!tp->bulk || bytes <= tp->bulk->rdma.port.max_msg_sz);
         const uint64_t mine[] = {DS4_TP_BATCH_MAGIC, layer, seq, bytes, direct};
         uint64_t peer[5];
         if (!tp_rdma_small_exchange(tp, mine, peer, sizeof(mine), arrival_ms) ||
@@ -2886,8 +3096,9 @@ int ds4_tp_big_gate_exchange(ds4_tp *tp, uint32_t layer, uint64_t seq,
     const double t_hs = dbg ? tp_now_sec() : 0.0;
     if (tp->rdma_active && tp_rdma_big_gate_capable(tp)) {
         if (!tp_rdma_drain_decode_window(tp)) return 0;
-        const int ok = prompt_write ? tp_rdma_prompt_write(tp, (uint32_t)bytes) :
-                                     tp_rdma_big_gate_exchange(tp, out, in, bytes);
+        const int ok = prompt_write ?
+            tp_rdma_slab_write(tp, tp->batch_out_off, tp->batch_in_off, bytes, bytes, false) :
+            tp_rdma_big_gate_exchange(tp, out, in, bytes);
         if (dbg) {
             static unsigned n;
             static double hs_acc, tx_acc, last_end;
