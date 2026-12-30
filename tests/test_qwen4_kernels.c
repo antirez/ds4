@@ -2752,10 +2752,10 @@ static void test_q4k_ordered_exact(arena_t *a, uint32_t T, uint32_t F, bool shar
 /* Freeze the GPU-built routing lists across launch-cap comparisons.
  * The hot expert spans 21 tiles, exceeding caps eight and sixteen, and
  * the final 32-token tile contains only one token. */
-/* Q2-pack tiers (iq2_xxs gate/up + q2_K down) on the routed tiles: the
- * simdgroup tiles are the reference; the tensor-op levels are bounded
- * against them and against a double-precision exact reference. */
-static void test_moe_mm_tiles_iq2(arena_t *a) {
+/* One routed quant pack (gate/up type gt, down type dt) on the routed
+ * tiles: the simdgroup tiles are the reference; the tensor-op levels are
+ * bounded against them and against a double-precision exact reference. */
+static void test_moe_mm_tiles_pack(arena_t *a, uint32_t gt, uint32_t dt, const char *tag) {
     const uint32_t T = 641, E = 256, F = 256, NE = 4, slots = 2, n_out = 3, list_cap = T + 7, guard = 16;
     const uint64_t mid_n = (uint64_t)T * n_out * F, part_n = (uint64_t)T * n_out * E;
     const char *env_names[] = {"DS4_QWEN4_MOE_MID_TILES", "DS4_QWEN4_MOE_DOWN_TILES"};
@@ -2764,26 +2764,26 @@ static void test_moe_mm_tiles_iq2(arena_t *a) {
         const char *names[] = {env_names[0], env_names[1], "DS4_QWEN4_MOE_MM_NAX"};
         const char *v = getenv(names[i]);
         saved_env[i] = v ? strdup(v) : NULL;
-        require_ok(!v || saved_env[i] != NULL, "save Q2 tile environment");
+        require_ok(!v || saved_env[i] != NULL, "save routed tile environment");
     }
     setenv("DS4_QWEN4_MOE_MM_NAX", "0", 1);   /* simdgroup reference */
     double *gate_shadow, *up_shadow, *down_shadow;
-    const uint64_t gate_off = arena_tier(a, 16u, (uint64_t)NE * F, E, &gate_shadow);
-    const uint64_t up_off = arena_tier(a, 16u, (uint64_t)NE * F, E, &up_shadow);
-    const uint64_t down_off = arena_tier(a, 10u, (uint64_t)NE * E, F, &down_shadow);
+    const uint64_t gate_off = arena_tier(a, gt, (uint64_t)NE * F, E, &gate_shadow);
+    const uint64_t up_off = arena_tier(a, gt, (uint64_t)NE * F, E, &up_shadow);
+    const uint64_t down_off = arena_tier(a, dt, (uint64_t)NE * E, F, &down_shadow);
     float *x = rand_vec((uint64_t)T * E, 2.0f);
     int32_t *sel = malloc((uint64_t)T * slots * sizeof(int32_t));
-    require_ok(sel != NULL, "Q2 tile selection allocation");
+    require_ok(sel != NULL, "routed tile selection allocation");
     for (uint32_t t = 0; t < T; t++) { sel[t * slots] = 0; sel[t * slots + 1] = (int32_t)(1u + t % 2u); }
     ds4_gpu_tensor *gx = upload(x, (uint64_t)T * E);
     ds4_gpu_tensor *gsel = ds4_gpu_tensor_alloc((uint64_t)T * slots * sizeof(int32_t));
     ds4_gpu_tensor *glists = ds4_gpu_tensor_alloc((uint64_t)NE * list_cap * sizeof(int32_t));
     ds4_gpu_tensor *gcounts = ds4_gpu_tensor_alloc(NE * sizeof(int32_t));
     require_ok(gsel && glists && gcounts && ds4_gpu_tensor_write(gsel, 0, sel, (uint64_t)T * slots * sizeof(int32_t)),
-               "Q2 tile routing setup");
-    require_ok(ds4_gpu_qwen4_moe_build_lists_tensor(glists, gcounts, gsel, T, slots, NE, list_cap), "Q2 tile frozen lists");
+               "routed tile routing setup");
+    require_ok(ds4_gpu_qwen4_moe_build_lists_tensor(glists, gcounts, gsel, T, slots, NE, list_cap), "routed tile frozen lists");
     double *mid_exact = malloc(mid_n * sizeof(double)), *part_exact = malloc(part_n * sizeof(double));
-    require_ok(mid_exact && part_exact, "Q2 tile exact reference allocation");
+    require_ok(mid_exact && part_exact, "routed tile exact reference allocation");
     for (uint32_t t = 0; t < T; t++) {
         for (uint32_t s = 0; s < slots; s++) {
             const uint32_t e = (uint32_t)sel[t * slots + s];
@@ -2814,16 +2814,16 @@ static void test_moe_mm_tiles_iq2(arena_t *a) {
         setenv("DS4_QWEN4_MOE_MM_NAX", nax_str, 1);
         for (uint32_t i = 0; i < 2; i++) setenv(env_names[i], "8", 1);
         require_ok(ds4_gpu_tensor_fill_f32(gmid, sentinel, mid_n + guard) &&
-                   ds4_gpu_tensor_fill_f32(gpart, sentinel, part_n + guard), "Q2 tile sentinels");
+                   ds4_gpu_tensor_fill_f32(gpart, sentinel, part_n + guard), "routed tile sentinels");
         char name[96];
         const bool have_nax = ds4_gpu_qwen4_moe_mm_mid_tensor(gmid, gx, glists, gcounts, a->base, a->size, gate_off, up_off,
-                                                             16u, NE, T, slots, n_out, E, F, list_cap);
-        if (!have_nax && nax != 0) { printf("  Q2 tiles nax=%u: unavailable, skipped\n", nax); continue; }
-        require_ok(have_nax, "Q2 tile mid dispatch");
+                                                             gt, NE, T, slots, n_out, E, F, list_cap);
+        if (!have_nax && nax != 0) { printf("  %s tiles nax=%u: unavailable, skipped\n", tag, nax); continue; }
+        require_ok(have_nax, "routed tile mid dispatch");
         float *got_mid = download(gmid, mid_n + guard);
-        for (uint64_t i = mid_n; i < mid_n + guard; i++) require_ok(got_mid[i] == sentinel, "Q2 tile mid tail guard");
+        for (uint64_t i = mid_n; i < mid_n + guard; i++) require_ok(got_mid[i] == sentinel, "routed tile mid tail guard");
         for (uint32_t t = 0; t < T; t++) for (uint32_t f = 0; f < F; f++)
-            require_ok(got_mid[((uint64_t)t * n_out + slots) * F + f] == sentinel, "Q2 tile reserved mid slot");
+            require_ok(got_mid[((uint64_t)t * n_out + slots) * F + f] == sentinel, "routed tile reserved mid slot");
         double worst = 0.0, scale = 0.0;
         for (uint64_t i = 0; i < mid_n; i++) {
             if (got_mid[i] == sentinel) continue;
@@ -2837,17 +2837,17 @@ static void test_moe_mm_tiles_iq2(arena_t *a) {
             if (d > eworst) eworst = d;
             esum += d;
         }
-        printf("  Q2 tiles nax=%u mid vs exact: max=%.3e mean=%.3e\n", nax, eworst, esum / (double)mid_n);
+        printf("  %s tiles nax=%u mid vs exact: max=%.3e mean=%.3e\n", tag, nax, eworst, esum / (double)mid_n);
         if (ref_mid) {
-            snprintf(name, sizeof(name), "Q2 tile mid nax=%u within 2e-3 of simdgroup", nax);
+            snprintf(name, sizeof(name), "%s tile mid nax=%u within 2e-3 of simdgroup", tag, nax);
             require_ok(worst <= 2e-3 * scale, name);
-            printf("  Q2 tiles nax=%u mid vs simdgroup: max|d|=%.3e (scale %.3e)\n", nax, worst, scale);
+            printf("  %s tiles nax=%u mid vs simdgroup: max|d|=%.3e (scale %.3e)\n", tag, nax, worst, scale);
         } else { ref_mid = got_mid; got_mid = NULL; }
         free(got_mid);
         require_ok(ds4_gpu_qwen4_moe_mm_down_tensor(gpart, gmid, glists, gcounts, a->base, a->size, down_off,
-                                                    10u, NE, T, slots, n_out, F, E, list_cap), "Q2 tile down dispatch");
+                                                    dt, NE, T, slots, n_out, F, E, list_cap), "routed tile down dispatch");
         float *got_part = download(gpart, part_n + guard);
-        for (uint64_t i = part_n; i < part_n + guard; i++) require_ok(got_part[i] == sentinel, "Q2 tile down tail guard");
+        for (uint64_t i = part_n; i < part_n + guard; i++) require_ok(got_part[i] == sentinel, "routed tile down tail guard");
         worst = 0.0; scale = 0.0;
         for (uint64_t i = 0; i < part_n; i++) {
             if (got_part[i] == sentinel) continue;
@@ -2861,11 +2861,11 @@ static void test_moe_mm_tiles_iq2(arena_t *a) {
             if (d > eworst) eworst = d;
             esum += d;
         }
-        printf("  Q2 tiles nax=%u down vs exact: max=%.3e mean=%.3e\n", nax, eworst, esum / (double)part_n);
+        printf("  %s tiles nax=%u down vs exact: max=%.3e mean=%.3e\n", tag, nax, eworst, esum / (double)part_n);
         if (ref_part) {
-            snprintf(name, sizeof(name), "Q2 tile down nax=%u within 2e-3 of simdgroup", nax);
+            snprintf(name, sizeof(name), "%s tile down nax=%u within 2e-3 of simdgroup", tag, nax);
             require_ok(worst <= 2e-3 * scale, name);
-            printf("  Q2 tiles nax=%u down vs simdgroup: max|d|=%.3e (scale %.3e)\n", nax, worst, scale);
+            printf("  %s tiles nax=%u down vs simdgroup: max|d|=%.3e (scale %.3e)\n", tag, nax, worst, scale);
         } else { ref_part = got_part; got_part = NULL; }
         free(got_part);
     }
@@ -3373,7 +3373,7 @@ static void test_raw16_prefetch(arena_t *a) {
     const uint32_t NE = sizeof(count) / sizeof(*count), T = 361, slots = 2,
                    n_out = 3, cap = 65, guard = 17;
     const uint32_t cases[][3] = {{12, 12, 512}, {12, 12, 2560},
-                                {12, 39, 2560}, {39, 39, 512}, {16, 10, 512}};
+                                {12, 39, 2560}, {39, 39, 512}, {16, 10, 512}, {8, 8, 2048}};
     const uint32_t n_case = sizeof(cases) / sizeof(*cases);
     const float sentinel = -1234.5f;
     const char *path = getenv("DS4_TEST_QWEN4_RAW16_DUMP");
@@ -4800,7 +4800,10 @@ int main(void) {
     test_q4k_ordered_exact(&arena, 2, 641, true);
     test_moe_mm_tiles_exact(&arena, 8u);
     test_moe_mm_tiles_exact(&arena, 39u);
-    test_moe_mm_tiles_iq2(&arena);
+    test_moe_mm_tiles_pack(&arena, 16u, 10u, "Q2");
+#ifdef __APPLE__
+    test_moe_mm_tiles_pack(&arena, 8u, 8u, "Q8_0");
+#endif
     printf("dense mm\n");
 #ifdef DS4_ROCM_BUILD
     test_dense_half_suite(&arena);
