@@ -1579,6 +1579,10 @@ test-mistral5: ds4 ds4-agent
 	$(MAKE) -C gguf-tools quants-shared
 	python3 tests/test_mistral5_parity.py
 
+ifeq ($(UNAME_S),Darwin)
+test-mistral5: ds4_test
+endif
+
 .PHONY: test-quality-api
 # Only the scorer's JSON parser is needed; discard the unused engine entry point.
 test-quality-api: tests/test_quality_api.c gguf-tools/quality-testing/score_official.c
