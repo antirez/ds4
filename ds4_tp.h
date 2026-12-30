@@ -32,6 +32,7 @@ enum {
     DS4_TP_GATES_PER_LAYER = 2,
     /* Includes the seed row as well as drafted tokens. */
     DS4_TP_BATCH_MAX_ROWS = 8,
+    DS4_TP_M5_COPY_ROWS = 16,
     DS4_TP_BATCH_GATES_PER_LAYER = 2,
 };
 
@@ -115,6 +116,7 @@ enum {
     DS4_TP_MODE_V41_DSPARK = 8u,
     DS4_TP_MODE_FULL_EXPERTS = 16u, /* optional, agreed independently */
     DS4_TP_MODE_V41_SPLIT_HEAD = 32u,
+    DS4_TP_MODE_M5_SPARK = 64u,
 };
 /* Call on both engines before binding the GPU slab. Resident layouts and
  * shared-expert ownership must match before either rank can reduce results.
@@ -132,11 +134,15 @@ void ds4_tp_mark_failed(ds4_tp *tp);
  *   in  seq flags S * 8           written strictly after each in vector
  *   token slot    16              {seq u64, token i32, pad} leader->worker
  *   (gpu flags, then batch out/in:
- *    n_layer * BATCH_GATES_PER_LAYER * BATCH_MAX_ROWS * vec_bytes
+ *    n_layer * BATCH_GATES_PER_LAYER * batch_rows * vec_bytes
  *    each, row partials for the speculative verify-block gates)
  *
  * vec_bytes = n_embd * 4 (f32 partials, never quantized on the wire). */
+/* The default layout uses DS4_TP_BATCH_MAX_ROWS. Read the negotiated
+ * layout before allocating the engine slab. */
 uint64_t ds4_tp_slab_bytes(uint32_t n_layer, uint32_t n_embd);
+uint64_t ds4_tp_slab_size(const ds4_tp *tp);
+uint32_t ds4_tp_batch_rows(const ds4_tp *tp);
 uint64_t ds4_tp_slab_out_offset(const ds4_tp *tp, uint32_t layer, uint32_t gate);
 uint64_t ds4_tp_slab_in_offset(const ds4_tp *tp, uint32_t layer, uint32_t gate);
 uint64_t ds4_tp_slab_batch_out_offset(const ds4_tp *tp, uint32_t layer);
@@ -299,8 +305,11 @@ int ds4_tp_send_verify(ds4_tp *tp, uint64_t session_id,
  * starts with the seed, so the proposal rows are drafts[1..]. */
 #define DS4_TP_VERIFY_DSPARK_TP 2u
 #define DS4_TP_VERIFY_DSPARK_SEED 4u
+/* Mistral 5 only. Exchange conservative min-p candidate lists,
+ * then transfer the full committed row as for a greedy split. */
+#define DS4_TP_VERIFY_MIN_P 8u
 #define DS4_TP_VERIFY_FLAGS \
-    (DS4_TP_VERIFY_HEAD_SPLIT | DS4_TP_VERIFY_DSPARK_TP | DS4_TP_VERIFY_DSPARK_SEED)
+    (DS4_TP_VERIFY_HEAD_SPLIT | DS4_TP_VERIFY_DSPARK_TP | DS4_TP_VERIFY_DSPARK_SEED | DS4_TP_VERIFY_MIN_P)
 int ds4_tp_send_verify_flags(ds4_tp *tp, uint64_t session_id,
                              const int *drafts, uint32_t n, uint32_t flags);
 

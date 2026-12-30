@@ -3992,6 +3992,28 @@ int ds4_gpu_m5_flash_pair_tensor(
 /* Indexed expert product with a [token, route] output. The up projection
  * broadcasts one latent per token and applies squared ReLU. Each id
  * indexes a weight in the model or a physical slot in the SSD pool. */
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+int ds4_gpu_m5_pca_draft(ds4_gpu_tensor *id, ds4_gpu_tensor *scratch,
+        const ds4_gpu_tensor *x, const ds4_gpu_tensor *pca,
+        const void *map, uint64_t size, uint64_t offset);
+/* Transpose private CUDA shards (1), leave other mappings intact (0),
+ * or fail if a device operation failed (-1). Pass pack=false to restore. */
+int ds4_gpu_m5_tp_q2_layout(const void *map, uint64_t size, const uint64_t *offsets,
+        uint32_t count, uint32_t ne, uint32_t latent, uint32_t width, bool pack);
+int ds4_gpu_m5_tp_q2_decode(
+        ds4_gpu_tensor *out, ds4_gpu_tensor *hidden, ds4_gpu_tensor *partial,
+        ds4_gpu_tensor *groups, const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *ids, const ds4_gpu_tensor *weights,
+        const void *map, uint64_t size, uint64_t up, uint64_t down,
+        uint32_t ne, uint32_t tokens, uint32_t top_k,
+        uint32_t latent, uint32_t width, float clamp, bool tiled);
+int ds4_gpu_m5_tp_q2_rows(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts,
+        const void *map, uint64_t size, uint64_t offset,
+        uint32_t ne, uint32_t tokens, uint32_t top_k,
+        uint32_t cols, uint32_t rows, bool up, float clamp, bool tiled);
+#endif
 int ds4_gpu_m5_expert_mm_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts,

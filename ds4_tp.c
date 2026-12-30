@@ -248,6 +248,7 @@ struct ds4_tp {
     uint32_t n_layer;
     uint32_t n_embd;
     uint64_t vec_bytes;
+    bool wide_verify;
     uint32_t n_slots;
     /* Decode gate schedule (see ds4_tp_identity). */
     uint32_t gate_slot_start;
@@ -722,8 +723,9 @@ int ds4_tp_validate_engine_options(
         tp_set_err(err, errlen, "network tensor parallelism requires Metal or supported CUDA models");
         return 0;
     }
-    if (opt->backend == DS4_BACKEND_CUDA && (opt->cuda_tensor_parallel || opt->ssd_streaming)) {
-        tp_set_err(err, errlen, "network CUDA TP requires one GPU per rank and resident expert shards");
+    /* Streamed expert ownership depends on the model family, checked at open. */
+    if (opt->backend == DS4_BACKEND_CUDA && opt->cuda_tensor_parallel) {
+        tp_set_err(err, errlen, "network CUDA TP requires one GPU per rank");
         return 0;
     }
     if (opt->distributed.role != DS4_DISTRIBUTED_NONE) {
@@ -757,6 +759,14 @@ uint64_t ds4_tp_slab_bytes(uint32_t n_layer, uint32_t n_embd) {
            DS4_TP_HEAD_TAIL_BYTES;          /* small exchange + head row */
 }
 
+uint64_t ds4_tp_slab_size(const ds4_tp *tp) {
+    return tp->slab_bytes;
+}
+
+uint32_t ds4_tp_batch_rows(const ds4_tp *tp) {
+    return tp->wide_verify ? DS4_TP_M5_COPY_ROWS : DS4_TP_BATCH_MAX_ROWS;
+}
+
 static void tp_slab_layout(ds4_tp *tp) {
     uint64_t vec = tp->vec_bytes;
     uint64_t slots = tp->n_slots;
@@ -769,10 +779,10 @@ static void tp_slab_layout(ds4_tp *tp) {
     tp->batch_out_off = tp->gpu_flags_off + slots * 4;
     tp->batch_in_off = tp->batch_out_off +
                        (uint64_t)tp->n_layer * DS4_TP_BATCH_GATES_PER_LAYER *
-                       DS4_TP_BATCH_MAX_ROWS * vec;
+                       ds4_tp_batch_rows(tp) * vec;
     tp->mbox_in_off = tp->batch_in_off +
                       (uint64_t)tp->n_layer * DS4_TP_BATCH_GATES_PER_LAYER *
-                      DS4_TP_BATCH_MAX_ROWS * vec;
+                      ds4_tp_batch_rows(tp) * vec;
     tp->mbox_out_off = tp->mbox_in_off + DS4_TP_MBOX_RING_BYTES;
     tp->begin_in_off = tp->mbox_out_off + DS4_TP_MBOX_RING_BYTES;
     tp->begin_out_off = tp->begin_in_off + 2u * DS4_TP_BEGIN_REC_BYTES;
@@ -804,12 +814,12 @@ uint64_t ds4_tp_slab_in_offset(const ds4_tp *tp, uint32_t layer, uint32_t gate) 
 
 uint64_t ds4_tp_slab_batch_out_offset(const ds4_tp *tp, uint32_t layer) {
     return tp->batch_out_off +
-           (uint64_t)layer * DS4_TP_BATCH_MAX_ROWS * tp->vec_bytes;
+           (uint64_t)layer * ds4_tp_batch_rows(tp) * tp->vec_bytes;
 }
 
 uint64_t ds4_tp_slab_batch_in_offset(const ds4_tp *tp, uint32_t layer) {
     return tp->batch_in_off +
-           (uint64_t)layer * DS4_TP_BATCH_MAX_ROWS * tp->vec_bytes;
+           (uint64_t)layer * ds4_tp_batch_rows(tp) * tp->vec_bytes;
 }
 
 static uint32_t tp_gate_mask_count(
@@ -2012,7 +2022,7 @@ static int tp_rdma_big_gate_capable(const ds4_tp *tp) {
     const uint64_t stage_bytes =
         (uint64_t)DS4_TP_RDMA_BULK_SLOTS * DS4_TP_RDMA_MAX_MSG;
     const uint64_t batch_region_bytes =
-        (uint64_t)tp->n_layer * DS4_TP_BATCH_MAX_ROWS * tp->vec_bytes;
+        (uint64_t)tp->n_layer * ds4_tp_batch_rows(tp) * tp->vec_bytes;
     return tp->rdma.qp && tp->rdma.mr && batch_region_bytes >= stage_bytes;
 }
 
@@ -2148,7 +2158,7 @@ static int tp_rdma_big_gate_exchange(ds4_tp *tp,
     const bool direct = in_slab;
     uint8_t *stage_send = tp->slab + tp->batch_out_off;
     uint8_t *stage_recv = tp->slab + tp->batch_in_off;
-    const uint64_t stage_bytes = (uint64_t)tp->n_layer * DS4_TP_BATCH_MAX_ROWS * tp->vec_bytes;
+    const uint64_t stage_bytes = (uint64_t)tp->n_layer * ds4_tp_batch_rows(tp) * tp->vec_bytes;
     uint32_t depth = r->recv_depth ? r->recv_depth : 64u;
     if (depth > 256u) depth = 256u;
     if (!direct) {
@@ -2384,7 +2394,12 @@ static int tp_hello_exchange(ds4_tp *tp, const ds4_tp_identity *id, int rdma_ok,
         return 0;
     }
     const uint32_t mask_count = tp_gate_mask_count(mine.gate_slot_mask);
-    const uint32_t n_slots = mine.n_layer * DS4_TP_GATES_PER_LAYER;
+    /* A contiguous schedule may have more exchanges than two per
+     * physical layer. Both peers agreed the mask and model shape above. */
+    uint32_t n_slots = mine.n_layer * DS4_TP_GATES_PER_LAYER;
+    if (mask_count > n_slots && mask_count % DS4_TP_GATES_PER_LAYER == 0 &&
+        mine.gate_slot_start == 0 && mine.gate_slot_step == 1)
+        n_slots = mask_count;
     if ((mask_count != 0 && mask_count != mine.gates_per_token) ||
         !tp_gate_mask_fits(mine.gate_slot_mask, n_slots)) {
         tp_set_err(err, errlen,
@@ -2393,7 +2408,7 @@ static int tp_hello_exchange(ds4_tp *tp, const ds4_tp_identity *id, int rdma_ok,
         return 0;
     }
     tp->peer_ctx = theirs.ctx_size;
-    tp->n_layer = id->n_layer;
+    tp->n_layer = n_slots / DS4_TP_GATES_PER_LAYER;
     tp->n_embd = id->n_embd;
     tp->vec_bytes = (uint64_t)id->n_embd * sizeof(float);
     tp->n_slots = n_slots;
@@ -2526,7 +2541,7 @@ int ds4_tp_agree_execution_mode(ds4_tp *tp, uint32_t flags, bool *full_experts, 
     }
     const uint32_t known = DS4_TP_MODE_EXPERT_INTERMEDIATE_SPLIT |
         DS4_TP_MODE_V41_SHARED_OWNER | DS4_TP_MODE_V41_SHARED_BALANCE |
-        DS4_TP_MODE_V41_DSPARK | DS4_TP_MODE_V41_SPLIT_HEAD;
+        DS4_TP_MODE_V41_DSPARK | DS4_TP_MODE_V41_SPLIT_HEAD | DS4_TP_MODE_M5_SPARK;
     if (peer[0] != mine[0] || (peer[1] & ~full) != flags || (flags & ~known) != 0) {
         ds4_tp_mark_failed(tp);
         tp_set_err(err, errlen, "tp execution mode mismatch (peer 0x%x, local 0x%x); "
@@ -2535,6 +2550,16 @@ int ds4_tp_agree_execution_mode(ds4_tp *tp, uint32_t flags, bool *full_experts, 
         return 0;
     }
     if (full_experts) *full_experts = (mine[1] & peer[1] & full) != 0;
+    /* Both ranks must use the same exchange pitch for load balancing
+     * and wide verification. Change offsets only before registration. */
+    if (flags & DS4_TP_MODE_M5_SPARK) {
+        if (tp->slab) {
+            tp_set_err(err, errlen, "tp execution mode arrived after slab registration");
+            return 0;
+        }
+        tp->wide_verify = true;
+        tp_slab_layout(tp);
+    }
     return 1;
 }
 
@@ -2634,7 +2659,7 @@ int ds4_tp_batch_block_begin_gates(ds4_tp *tp, uint32_t rows, uint32_t n_layers,
                                   uint32_t *gates_per_layer) {
     if (!tp || ds4_tp_failed(tp) || !gates_per_layer || *gates_per_layer < 1 ||
         *gates_per_layer > DS4_TP_BATCH_GATES_PER_LAYER ||
-        rows == 0 || rows > DS4_TP_BATCH_MAX_ROWS || n_layers == 0 ||
+        rows == 0 || rows > ds4_tp_batch_rows(tp) || n_layers == 0 ||
         n_layers > tp->n_layer || n_layers > UINT16_MAX / DS4_TP_BATCH_GATES_PER_LAYER)
         return 0;
 #ifdef DS4_TP_HAVE_VERBS
@@ -2727,7 +2752,7 @@ int ds4_tp_batch_block_end(ds4_tp *tp) {
 int ds4_tp_batch_gate_exchange(ds4_tp *tp, uint32_t layer, uint32_t rows,
                                uint64_t seq) {
     if (!tp || ds4_tp_failed(tp)) return 0;
-    if (tp->data_fd < 0 || rows == 0 || rows > DS4_TP_BATCH_MAX_ROWS ||
+    if (tp->data_fd < 0 || rows == 0 || rows > ds4_tp_batch_rows(tp) ||
         layer >= tp->n_layer * DS4_TP_BATCH_GATES_PER_LAYER) return 0;
     const uint64_t bytes = (uint64_t)rows * tp->vec_bytes;
     ds4_tp_gate_header h = { DS4_TP_BATCH_MAGIC, (uint16_t)layer,
@@ -2909,6 +2934,7 @@ typedef struct {
 
 /* A seed block is only meaningful for a lockstep-drafted proposal. */
 static bool tp_verify_flags_valid(uint32_t flags) {
+    if (flags & DS4_TP_VERIFY_MIN_P) return flags == DS4_TP_VERIFY_MIN_P;
     return (flags & ~DS4_TP_VERIFY_FLAGS) == 0u &&
            (!(flags & DS4_TP_VERIFY_DSPARK_SEED) || (flags & DS4_TP_VERIFY_DSPARK_TP));
 }
@@ -3875,7 +3901,7 @@ int ds4_tp_worker_run(ds4_engine *engine, const ds4_tp_options *opt) {
                                                     (int)command.n_tokens,
                                                     (uint32_t)command.value,
                                                     err, sizeof(err));
-            if (ds4_engine_is_deepseek41(engine) &&
+            if ((ds4_engine_is_deepseek41(engine) || ds4_engine_is_mistral5(engine)) &&
                 !ds4_tp_send_command_ack(tp, command.session_id, spec_rc ? -1 : 0))
                 spec_rc = 1;
             if (spec_rc != 0) {

@@ -143,7 +143,8 @@ static void check_backend_options(void) {
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
     assert(ds4_tp_validate_engine_options(&opt, err, sizeof(err)));
     opt.ssd_streaming = true;
-    assert(!ds4_tp_validate_engine_options(&opt, err, sizeof(err)));
+    /* Model-specific SSD support is checked after reading the GGUF. */
+    assert(ds4_tp_validate_engine_options(&opt, err, sizeof(err)));
     opt.ssd_streaming = false;
     opt.cuda_tensor_parallel = true;
     assert(!ds4_tp_validate_engine_options(&opt, err, sizeof(err)));
@@ -392,7 +393,48 @@ static void check_mailbox_verify_commits(void) {
 }
 #endif
 
+/* A Flash decode can require more than two exchanges per model layer.
+ * The batch buffers and the row buffers must grow together. */
+static void check_extended_gate_schedule(void) {
+    for (int bad = 0; bad < 3; ++bad) {
+        int fd[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
+        ds4_tp tp = {.control_fd = fd[0], .opt.role = DS4_TP_LEADER};
+        ds4_tp_identity id = {.n_layer = 56, .n_embd = 5632, .gate_slot_step = 1,
+                              .gates_per_token = 188};
+        for (unsigned i = 0; i < id.gates_per_token; ++i)
+            id.gate_slot_mask[i / 64] |= UINT64_C(1) << (i % 64);
+        if (bad == 1) id.gate_slot_mask[0] &= ~UINT64_C(1);
+        if (bad == 2) id.gate_slot_mask[2] ^= UINT64_C(3) << 59;
+        ds4_tp_hello_fixed peer = {.magic = DS4_TP_MAGIC, .version = DS4_TP_PROTOCOL_VERSION,
+            .role = DS4_TP_WORKER, .n_layer = id.n_layer, .n_embd = id.n_embd,
+            .gate_slot_step = 1, .gates_per_token = id.gates_per_token};
+        memcpy(peer.gate_slot_mask, id.gate_slot_mask, sizeof(id.gate_slot_mask));
+        assert(tp_write_full(fd[1], &peer, sizeof(peer)));
+        char err[160];
+        assert(tp_hello_exchange(&tp, &id, 0, err, sizeof(err)) == !bad);
+        if (!bad) {
+            assert(tp.n_slots == 188 && tp.n_layer == 94);
+            assert(tp.slab_bytes == ds4_tp_slab_bytes(94, id.n_embd));
+            assert(ds4_tp_batch_rows(&tp) == DS4_TP_BATCH_MAX_ROWS);
+            tp.data_fd = fd[0];
+            const uint32_t mode[2] = {DS4_TP_MAGIC, DS4_TP_MODE_M5_SPARK};
+            assert(tp_write_full(fd[1], mode, sizeof(mode)));
+            assert(ds4_tp_agree_execution_mode(&tp, mode[1], NULL, err, sizeof(err)));
+            assert(ds4_tp_batch_rows(&tp) == DS4_TP_M5_COPY_ROWS);
+            const uint64_t stride = DS4_TP_M5_COPY_ROWS * tp.vec_bytes;
+            assert(ds4_tp_slab_batch_out_offset(&tp, 187) + stride == tp.batch_in_off);
+            assert(ds4_tp_slab_batch_in_offset(&tp, 187) + stride == tp.mbox_in_off);
+            assert(ds4_tp_slab_size(&tp) == ds4_tp_slab_bytes(94, id.n_embd) +
+                   2u * 188u * (DS4_TP_M5_COPY_ROWS - DS4_TP_BATCH_MAX_ROWS) * tp.vec_bytes);
+        }
+        close(fd[0]);
+        close(fd[1]);
+    }
+}
+
 int main(void) {
+    check_extended_gate_schedule();
     check_backend_options();
     check_dspark_agreement();
     check_bulk_exchange();
@@ -472,7 +514,8 @@ int main(void) {
     ds4_tp_command_free(&cmd);
     for (uint32_t flags = 0; flags <= DS4_TP_VERIFY_FLAGS; flags++) {
         /* A seed block without a lockstep proposal is meaningless. */
-        const bool valid = !(flags & DS4_TP_VERIFY_DSPARK_SEED) ||
+        const bool valid = (flags & DS4_TP_VERIFY_MIN_P) ? flags == DS4_TP_VERIFY_MIN_P :
+                           !(flags & DS4_TP_VERIFY_DSPARK_SEED) ||
                            (flags & DS4_TP_VERIFY_DSPARK_TP);
         assert(ds4_tp_send_verify_flags(&leader, 42, tokens, 3, flags) == valid);
         if (!valid) continue;

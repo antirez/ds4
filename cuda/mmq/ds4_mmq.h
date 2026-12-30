@@ -897,6 +897,14 @@ typedef struct {
     const void *w;
     float *out;
     int rows;
+    const void *packed; // optional Q8_0 quants followed by FP16 scales
+    // A device-resident row interval for load-balanced TP projections.
+    // Both endpoints must be even for blocks that produce two rows.
+    // The full output stride is retained. Ignored rows are not consumed.
+    const int *row_range;
+    // Optional permutation in groups of 32. The high bit marks zero
+    // scales throughout a row. Intervals must span complete groups.
+    const uint16_t *row_order;
 } ds4_mmq_projection;
 
 int ds4_mmq_q8_0_project(const ds4_mmq_projection *proj, int count,

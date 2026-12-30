@@ -30,6 +30,9 @@ int ds4_gpu_tp_init(uint32_t rank, ds4_gpu_tensor *slab,
                     ds4_gpu_tp_exchange_fn fn, void *ud);
 void ds4_gpu_tp_shutdown(void);
 int ds4_gpu_tp_failed(void);
+#if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+int ds4_gpu_tp_mark_ready(void);
+#endif
 int ds4_gpu_tp_gate_encode(uint32_t layer, uint32_t gate);
 void ds4_gpu_tp_set_batch_exchange(ds4_gpu_tp_batch_exchange_fn fn);
 int ds4_gpu_tp_batch_gate_encode(uint32_t layer, uint32_t rows);
@@ -49,6 +52,44 @@ int ds4_gpu_tp_gate_prefetch_plan(uint32_t gate,
                                 const void *model_map, uint64_t model_size,
                                 const uint64_t *offsets, const uint64_t *bytes,
                                 uint32_t count);
+/* Interleaved groups nominate two tokens each. Keep the best
+ * estimates per bucket for Q8_0 rescoring, only in the proposer. */
+#define DS4_M5_PCA_NOMINEES 8192
+#define DS4_M5_PCA_COUNT 2048
+/* A local superset of every token that can survive min-p >= 0.02
+ * at temperature 1. Overflow or exceptional values require a full row. */
+#define DS4_M5_TP_CANDIDATES 256
+typedef struct {
+    uint32_t count;
+    int32_t id[DS4_M5_TP_CANDIDATES];
+    float logits[DS4_M5_TP_CANDIDATES];
+} ds4_m5_tp_candidates;
+int ds4_gpu_m5_tp_candidates(ds4_gpu_tensor *out, const ds4_gpu_tensor *scores,
+                             uint32_t rows, uint32_t width);
+typedef struct {
+    ds4_gpu_tensor *out, *hist, *snap;
+    const ds4_gpu_tensor *x;
+    uint64_t weight_offset;
+} ds4_m5_tp_conv;
+int ds4_gpu_m5_tp_conv4(const ds4_m5_tp_conv qkv[3], const void *map, uint64_t size,
+                         uint32_t rows);
+void ds4_gpu_m5_tp_verify(int active);
+/* Both ranks derive the same row split from the router IDs. The
+ * shared expert may give extra work to the less busy rank. */
+int ds4_gpu_m5_tp_shared_q8(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+                            ds4_gpu_tensor *plan, const ds4_gpu_tensor *ids,
+                            const void *map, uint64_t size, uint64_t offset,
+                            uint32_t rows, uint32_t rank, int down);
+int ds4_gpu_m5_tp_publish(ds4_gpu_tensor *out, const ds4_gpu_tensor *proj,
+                          uint32_t rows, uint32_t pitch, const ds4_gpu_tensor *tail,
+                          const ds4_gpu_tensor *tail2, uint32_t extra,
+                          const ds4_gpu_tensor *plan, float clamp);
+int ds4_gpu_m5_tp_join(ds4_gpu_tensor *out, ds4_gpu_tensor *routed,
+                       const ds4_gpu_tensor *left, const ds4_gpu_tensor *right,
+                       uint32_t rows, uint32_t half_width, uint32_t shift, uint32_t latent,
+                       const ds4_gpu_tensor *plan, ds4_gpu_tensor *tail,
+                       ds4_gpu_tensor *tail2, uint32_t tail_width);
+
 /* Coordinator-only drafting is replicated; verification remains sharded. */
 void ds4_gpu_tp_suspend_expert_sharding(int suspend);
 /* No-op when TP is not bound. */

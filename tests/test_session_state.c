@@ -231,6 +231,32 @@ static void test_payload_tokens(void) {
 
 /* A tool call can finish on the first token of an accepted Mistral pair.
  * The following tool result must extend that checkpoint directly. */
+static void test_m5_tp_gate_schedule(void) {
+    const ds4_shape shape = g_ds4_shape;
+    const ds4_mistral5_cfg cfg = g_ds4_m5;
+    g_ds4_shape = DS4_SHAPE_MISTRAL5_MINI;
+    g_ds4_m5 = (ds4_mistral5_cfg){
+        .n_blocks = 7,
+        .block = {{.mixer = 'M'}, {.ffn = '-'}, {.mixer = 'M'}, {.ffn = '-'},
+                  {.mixer = 'M'}, {.mixer = '*', .ffn = 'E'}, {.mixer = 'M', .ffn = 'E'}},
+        .gdp_v_head = 2, .gdp_qk_head = 2, .gdp_v_head_dim = 64, .expert_latent_dim = 64,
+    };
+    ds4_engine e = {.backend = DS4_BACKEND_CUDA};
+    uint32_t start, step, count;
+    uint64_t mask[DS4_TP_GATE_MASK_WORDS];
+    ds4_engine_tp_gate_schedule(&e, &start, &step, &count, mask);
+    /* Four GDP mixers and two exchanges for each of the two MoE layers. */
+    assert(start == 0 && step == 1 && count == 8 && mask[0] == 0xff);
+
+    /* With replicated mixers the first receive belongs to layer 5, not 0. */
+    e.ssd_streaming = true;
+    ds4_engine_tp_gate_schedule(&e, &start, &step, &count, mask);
+    assert(count == 2 && mask[0] == ((1u << 10) | (1u << 12)));
+    for (unsigned i = 1; i < DS4_TP_GATE_MASK_WORDS; i++) assert(!mask[i]);
+    g_ds4_m5 = cfg;
+    g_ds4_shape = shape;
+}
+
 static void test_m5_mtp_rewind(void) {
     const ds4_shape shape = g_ds4_shape;
     const ds4_mistral5_cfg cfg = g_ds4_m5;
@@ -291,6 +317,87 @@ static void test_m5_mtp_rewind(void) {
 }
 
 #ifdef DS4_HAS_MISTRAL5_GPU
+static void test_m5_tp_suffix_drafts(void) {
+    const ds4_shape saved = g_ds4_shape;
+    g_ds4_shape = DS4_SHAPE_MISTRAL5_FLASH;
+    int tokens[30], block[M5_TP_ROWS], rows;
+    ds4_tokens history = {.v = tokens, .len = 30};
+    for (int i = 0; i < 23; ++i) tokens[i] = 100 + i;
+    memcpy(tokens+23, tokens, 7*sizeof(int));
+    block[0] = tokens[7];
+    assert(m5_tp_extend_draft(&history, block, 1, M5_TP_ROWS, &rows, 5));
+    assert(rows == 16 && !memcmp(block, tokens+7, 16*sizeof(int)));
+    for (int cap = 2; cap < M5_TP_ROWS; ++cap) {
+        assert(m5_tp_extend_draft(&history, block, 1, cap, &rows, 5));
+        assert(rows == (cap < 8 ? cap : 8));
+        assert(!memcmp(block, tokens+7, rows*sizeof(int)));
+    }
+    /* With the PCA proposer a seven-token match enables the larger
+     * window. Without it the eight-token threshold still applies. */
+    tokens[23] = 999;
+    assert(m5_tp_extend_draft(&history, block, 1, 16, &rows, 5));
+    assert(rows == 16 && !memcmp(block, tokens+7, 16*sizeof(int)));
+    assert(!m5_tp_extend_draft(&history, block, 1, 16, &rows, 8));
+    tokens[24] = 999;
+    assert(m5_tp_extend_draft(&history, block, 1, 16, &rows, 5));
+    assert(rows == 8 && !memcmp(block, tokens+7, 8*sizeof(int)));
+    /* A short match can become eligible after two predictions. */
+    tokens[27] = 999;
+    assert(!m5_tp_extend_draft(&history, block, 1, 16, &rows, 5));
+    memcpy(block, tokens+7, 3*sizeof(int));
+    assert(m5_tp_extend_draft(&history, block, 3, 16, &rows, 5));
+    assert(rows == 8 && !memcmp(block, tokens+7, 8*sizeof(int)));
+    tokens[10] = -1;
+    assert(!m5_tp_extend_draft(&history, block, 3, 16, &rows, 5));
+    history.len = 0;
+    assert(!m5_tp_extend_draft(&history, block, 1, 16, &rows, 5));
+    g_ds4_shape = saved;
+}
+
+static void test_m5_tp_sampling(void) {
+    const ds4_shape saved = g_ds4_shape;
+    g_ds4_shape = DS4_SHAPE_MISTRAL5_FLASH;
+    const unsigned V = DS4_N_VOCAB;
+    ds4_session *s = xcalloc(1, sizeof(*s));
+    s->m5_graph_ready = true;
+    s->m5_graph.tp_capacity = M5_TP_ROWS;
+    s->sample_probs = xcalloc(V, sizeof(float));
+    s->m5_verify_logits = xcalloc(2, sizeof(ds4_m5_tp_candidates));
+    ds4_m5_tp_candidates *parts = (ds4_m5_tp_candidates *)s->m5_verify_logits;
+    float *scores = xcalloc(V, sizeof(float));
+    for (unsigned i = 0; i < V; ++i) scores[i] = -100;
+    const float cut = logf(0.05f);
+    const float values[] = {0, nextafterf(cut, -INFINITY), -1, cut, nextafterf(cut, INFINITY)};
+    /* The GPU need not return candidates sorted by vocabulary ID. */
+    for (int rank = 0; rank < 2; ++rank) {
+        parts[rank].count = 5;
+        for (int i = 0; i < 5; ++i) {
+            const unsigned id = (2000 - 379*i) + rank;
+            parts[rank].id[i] = id;
+            parts[rank].logits[i] = scores[rank*(V/2)+id] = values[i];
+        }
+    }
+    for (int i = 0; i < 32; ++i) {
+        const float min_p = (float[]){0.02f, 0.05f, 0.33f, 1.0f}[i%4];
+        uint64_t a = 1234567 + i, b = a, c = a;
+        const int expected = sample_full_vocab(scores, V, 1, 1, min_p, &a, s->sample_probs);
+        assert(m5_tp_sample_candidates(s, 0, 2, min_p, &b) == expected && a == b);
+        assert(session_sample_row(s, scores, 1, 0, 1, min_p, &c) == expected && a == c);
+    }
+    /* A flat distribution must fall back without consuming a second draw. */
+    for (int i = 0; i < 800; ++i) scores[i] = 0;
+    uint64_t a = 919, b = a;
+    parts[1].count = DS4_M5_TP_CANDIDATES + 1;
+    assert(m5_tp_sample_candidates(s, 0, 2, 0.05f, &b) == -1 && a == b);
+    const int expected = sample_full_vocab(scores, V, 1, 1, 0.05f, &a, s->sample_probs);
+    assert(session_sample_row(s, scores, 1, 0, 1, 0.05f, &b) == expected && a == b);
+    free(scores);
+    free(s->m5_verify_logits);
+    free(s->sample_probs);
+    free(s);
+    g_ds4_shape = saved;
+}
+
 /* Greedy verification normally keeps both score rows on the device. */
 static void test_m5_greedy_scores(void) {
     const ds4_shape saved = g_ds4_shape;
@@ -1011,8 +1118,11 @@ int main(void) {
     test_vision_prefix();
     test_vision_fingerprint_prefix();
     test_rewind();
+    test_m5_tp_gate_schedule();
     test_m5_mtp_rewind();
 #ifdef DS4_HAS_MISTRAL5_GPU
+    test_m5_tp_suffix_drafts();
+    test_m5_tp_sampling();
     test_m5_greedy_scores();
 #endif
     test_session_memory();

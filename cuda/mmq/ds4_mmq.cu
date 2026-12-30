@@ -3734,6 +3734,119 @@ int ds4_mmq_moe_pair_vec_impl(
     return 0;
 }
 
+#ifndef GGML_USE_HIP
+// Mistral 5 verification on GB10. A block reads one or two rows for all tokens.
+// Keep the four partial sums and their addition order identical to MMVQ.
+// Concatenate the grids, not the weights or the destination tensors.
+struct ds4_q8_group {
+    ds4_mmq_projection p[6];
+};
+
+/* Same code and FP16 scale as quantize_q8_1. Q8_0 never consumes the
+ * sums. Store the scales after the code array so two adjacent int32
+ * loads are aligned throughout a long verification block. */
+static __global__ void ds4_q8_quantize_aligned(const float *x, int8_t *q, unsigned size) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= size) return;
+    const float v = x[i], amax = warp_reduce_max<32>(fabsf(v));
+    const float scale = amax / 127.0f;
+    q[i] = amax == 0.0f ? 0 : roundf(v / scale);
+    if (!(i % 32)) ((half *)(q + size))[i / 32] = __float2half(scale);
+}
+
+template<int N, bool Packed, int R = 1, bool Ordered = false>
+static __global__ void ds4_q8_project_kernel(ds4_q8_group group, const block_q8_1 *x,
+                                             int blocks, int pitch) {
+    int row = blockIdx.x * R;
+    int i = 0;
+    while (row >= group.p[i].rows) row -= group.p[i++].rows;
+    const ds4_mmq_projection p = group.p[i];
+    if (p.row_range && (row < p.row_range[0] || row >= p.row_range[1])) return;
+    int index[R];
+#pragma unroll
+    for (int r = 0; r < R; r++) index[r] = row+r;
+    if constexpr (Ordered) {
+        const unsigned a = p.row_order[row], b = p.row_order[row+1];
+        index[0] = a & 32767;
+        index[1] = b & 32767;
+        if ((a & b) & 32768) {
+            const unsigned tid = threadIdx.x;
+            if (tid < N) {
+                p.out[tid * p.rows + index[0]] = 0.0f;
+                p.out[tid * p.rows + index[1]] = 0.0f;
+            }
+            return;
+        }
+    }
+    const block_q8_0 *w = (const block_q8_0 *)p.w + row * blocks;
+    const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+    const int qs = (tid % 4) * 2;
+    float sum[N][R] = {};
+    // Load each row's codes before looping over the tokens. Limiting
+    // unrolling on a full batch keeps two rows resident in registers.
+#pragma unroll (N > 8 ? 1 : 2)
+    for (int b = tid / 4; b < blocks; b += 32) {
+        int2 weight[R];
+        half scale[R];
+        if constexpr (Packed) {
+            const int2 *q = (const int2 *)p.packed;
+            const half *d = (const half *)(q + p.rows * blocks * 4);
+#pragma unroll
+            for (int r = 0; r < R; r++) {
+                const int id = index[r] * blocks + b;
+                weight[r] = q[id * 4 + tid % 4];
+                scale[r] = d[id];
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < N; t++) {
+            const block_q8_1 *y = x + t * pitch + b;
+            if constexpr (!Packed) {
+                sum[t][0] += vec_dot_q8_0_q8_1(w, y, b, qs);
+            } else {
+                int2 xv;
+                half sx;
+                if constexpr (R == 2) {
+                    const int2 *a = (const int2 *)x;
+                    const half *dx = (const half *)(a + N * blocks * 4);
+                    const int ix = t * blocks + b;
+                    xv = a[ix * 4 + tid % 4];
+                    sx = dx[ix];
+                } else {
+                    xv = make_int2(get_int_b4(y->qs, qs), get_int_b4(y->qs, qs+1));
+                    sx = __low2half(y->ds);
+                }
+                const int input[2] = {xv.x, xv.y};
+#pragma unroll
+                for (int r = 0; r < R; r++) {
+                    const int wt[2] = {weight[r].x, weight[r].y};
+                    sum[t][r] += vec_dot_q8_0_q8_1_impl<float, 2>(wt, input, scale[r], sx);
+                }
+            }
+        }
+    }
+    __shared__ float partial[3][N][R][32];
+    if (warp) {
+#pragma unroll
+        for (int t = 0; t < N; t++)
+#pragma unroll
+            for (int r = 0; r < R; r++) partial[warp-1][t][r][lane] = sum[t][r];
+    }
+    __syncthreads();
+    if (warp) return;
+#pragma unroll
+    for (int t = 0; t < N; t++) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+#pragma unroll
+            for (int j = 0; j < 3; j++) sum[t][r] += partial[j][t][r][lane];
+            const float v = warp_reduce_sum<32>(sum[t][r]);
+            if (!lane) p.out[t * p.rows + index[r]] = v;
+        }
+    }
+}
+#endif
+
 template <ggml_type type>
 int ds4_mmq_dense_vec_impl(
         const char  * tag,
@@ -3757,7 +3870,9 @@ int ds4_mmq_dense_vec_impl(
         fprintf(stderr, "%s: K=%d must be a multiple of 256\n", tag, K);
         return -1;
     }
-    if (N > MMVQ_MAX_BATCH_SIZE) {
+    /* Only the GB10 verification kernel below accepts a full 16-row
+     * copy. Never pass a wider batch into the generic MMVQ dispatch. */
+    if (N > MMVQ_MAX_BATCH_SIZE && !(proj && N == 16)) {
         fprintf(stderr, "%s: N=%d exceeds MMVQ_MAX_BATCH_SIZE=%d\n",
                 tag, N, MMVQ_MAX_BATCH_SIZE);
         return -1;
@@ -3785,6 +3900,49 @@ int ds4_mmq_dense_vec_impl(
         src1_q8_1_ptr = src1_q8_1_pool.get();
     }
 
+#ifndef GGML_USE_HIP
+    if constexpr (type == GGML_TYPE_Q8_0) {
+        if (proj && count > 0 && count <= 6 && K >= 1024 && (N <= 8 || N == 16) && !out_memset_enabled() &&
+            ggml_cuda_info().devices[dev].cc == GGML_CUDA_CC_DGX_SPARK) {
+            ds4_q8_group group = {};
+            bool packed = true, paired = N >= 2 && K <= INT_MAX / N;
+            int rows = 0;
+            for (int i = 0; i < count; i++) {
+                if (!proj[i].w || !proj[i].out || proj[i].rows <= 0 ||
+                    proj[i].rows > INT_MAX / K - rows) return -1;
+                group.p[i] = proj[i];
+                packed = packed && proj[i].packed;
+                paired = paired && proj[i].packed && !(proj[i].rows % 2);
+                rows += proj[i].rows;
+            }
+            if (paired) {
+                ds4_q8_quantize_aligned<<<N*K/256,256,0,stream>>>(
+                    X_f32, (int8_t *)src1_q8_1_ptr, N*K);
+            } else {
+                quantize_row_q8_1_cuda(X_f32, nullptr, src1_q8_1_ptr, type,
+                    K, K, (int64_t)K*N, (int64_t)K*N, ne10_padded, N, 1, 1, stream);
+            }
+            if (cudaGetLastError() != cudaSuccess) return -2;
+            const block_q8_1 *x = (const block_q8_1 *)src1_q8_1_ptr;
+            const int pitch = ne10_padded / QK8_1;
+#define DS4_PROJECT(T) case T: \
+    if (T >= 2 && paired && count == 1 && proj->row_order) ds4_q8_project_kernel<T,true,2,true><<<rows/2,128,0,stream>>>(group, x, K/32, pitch); \
+    else if (T >= 2 && paired) ds4_q8_project_kernel<T,true,2><<<rows/2,128,0,stream>>>(group, x, K/32, pitch); \
+    else if (packed) ds4_q8_project_kernel<T,true><<<rows,128,0,stream>>>(group, x, K/32, pitch); \
+    else ds4_q8_project_kernel<T,false><<<rows,128,0,stream>>>(group, x, K/32, pitch); \
+    break
+            switch (N) {
+                DS4_PROJECT(1); DS4_PROJECT(2); DS4_PROJECT(3); DS4_PROJECT(4);
+                DS4_PROJECT(5); DS4_PROJECT(6); DS4_PROJECT(7); DS4_PROJECT(8);
+                DS4_PROJECT(16);
+                default: return -1;
+            }
+#undef DS4_PROJECT
+            return cudaGetLastError() == cudaSuccess ? 0 : -3;
+        }
+    }
+#endif
+    if (N > MMVQ_MAX_BATCH_SIZE) return -1;
     // Dense src1 layout: K innermost, N next; ne11=N, ne12=1, ne13=1.
     quantize_row_q8_1_cuda(
         X_f32, /*ids=*/nullptr, (void *)src1_q8_1_ptr,

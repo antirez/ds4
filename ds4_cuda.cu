@@ -21,6 +21,7 @@
 #include <atomic>
 #include "ds4_linux_memory.h"
 #include <unordered_map>
+#include <type_traits>
 #include <vector>
 #include <algorithm>
 
@@ -1000,7 +1001,7 @@ static inline cublasHandle_t cuda_cublas_for_tier(int logical_tier) {
  * DS4_CUDA_DECODE_GRAPHS=0 (or off/no/false) disables everything. */
 #define CUDA_DECODE_GRAPH_LAYERS   64u
 #define CUDA_DECODE_GRAPH_ISLANDS   3u
-#define CUDA_DECODE_GRAPH_VARIANTS  4u
+#define CUDA_DECODE_GRAPH_VARIANTS  16u
 
 /* Mirrors the public `struct ds4_decode_graph_key` decl in ds4_gpu.h
  * byte-for-byte (ds4_cuda.cu does not include that header; it carries
@@ -2698,7 +2699,133 @@ static int cuda_model_copy_chunked(const void *model_map, uint64_t model_size, u
     return 1;
 }
 
+#ifndef __HIP_PLATFORM_AMD__
+/* The raw Q8_0 blocks remain live for prefill. Keep a second, aligned
+ * view for small TP projections only while the same model is resident. */
+struct m5_q8_cache_entry {
+    void *data;
+    uint64_t bytes;
+    const uint16_t *order;
+};
+static std::unordered_map<const void *, m5_q8_cache_entry> g_m5_q8_cache;
+static std::unordered_map<const void *, unsigned *> g_m5_up_order;
+static bool g_m5_q8_full;
+
+static __global__ void m5_q8_pack_kernel(uint16_t *dst, const uint16_t *src, unsigned blocks) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= blocks) return;
+    dst[16 * blocks + i] = src[17 * i];
+#pragma unroll
+    for (unsigned j = 0; j < 16; j++) dst[16 * i + j] = src[17 * i + 1 + j];
+}
+
+/* Most Flash FP32 routers were expanded from BF16. Check every
+ * coefficient before caching the high halves. Fall back to the original
+ * FP32 matrix if any low bit is set. */
+static __global__ void m5_pack_router(uint16_t *dst, const uint32_t *src, unsigned *loss) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned v = src[i];
+    dst[i] = v >> 16;
+    if (__any_sync(0xffffffffu, v & 65535u) && !(threadIdx.x & 31)) atomicOr(loss, 1u);
+}
+
+static bool m5_router_view(const float *w, const uint16_t **view) {
+    *view = NULL;
+    if (g_network_tp_rank < 0 || !ds4_gpu_device_is_spark() || g_ssd_streaming_mode ||
+        g_network_tp_sharding_suspended) return true;
+    const unsigned n = 5632u * 512u, bytes = n * 2u;
+    auto it = g_m5_q8_cache.find(w);
+    if (it != g_m5_q8_cache.end()) {
+        if (it->second.bytes == bytes) *view = (const uint16_t *)it->second.data;
+        return true;
+    }
+    if (g_m5_q8_full || cuda_decode_stream() || g_decode_graph_capturing) return true;
+    uint64_t available;
+    if (!ds4_linux_nonmovable_memory(&available) || available < bytes + (12ull << 30)) return true;
+    uint16_t *data = NULL;
+    cudaError_t err = cudaMalloc(&data, bytes + sizeof(unsigned));
+    if (err == cudaErrorMemoryAllocation) {
+        (void)cudaGetLastError();
+        return true;
+    }
+    if (err != cudaSuccess) return false;
+    unsigned *loss = (unsigned *)(data + n), flag = 1;
+    if (cudaMemset(loss, 0, sizeof(flag)) == cudaSuccess)
+        m5_pack_router<<<n/256,256>>>(data, (const uint32_t *)w, loss);
+    else { (void)cudaFree(data); return false; }
+    if (cudaMemcpy(&flag, loss, sizeof(flag), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void)cudaFree(data);
+        return false;
+    }
+    if (flag) { (void)cudaFree(data); data = NULL; }
+    g_m5_q8_cache[w] = {data, bytes, NULL};
+    *view = data;
+    return true;
+}
+
+/* Pair inactive FFN outputs without touching the model or the
+ * packed weights. The TP pivot always falls between 32-row groups. */
+static __global__ void m5_q8_order_kernel(uint16_t *order, const uint16_t *scales, unsigned cols) {
+    const unsigned row = blockIdx.x * 32 + threadIdx.x;
+    unsigned active = 0;
+    for (unsigned i = 0; i < cols; ++i) active |= scales[row * cols + i];
+    const unsigned mask = __ballot_sync(0xffffffffu, active != 0);
+    const unsigned prev = __popc(mask & ((1u << threadIdx.x) - 1));
+    const unsigned dst = active ? prev : __popc(mask) + threadIdx.x - prev;
+    order[blockIdx.x * 32 + dst] = row | (active ? 0u : 0x8000u);
+}
+
+static bool m5_q8_pack(ds4_mmq_projection *p, uint32_t cols) {
+    p->packed = NULL;
+    p->row_order = NULL;
+    if (g_network_tp_rank < 0 || !ds4_gpu_device_is_spark() || g_ssd_streaming_mode ||
+        g_network_tp_sharding_suspended || cols < 1024 || cols % 512 ||
+        p->rows <= 0 || p->rows > INT_MAX / cols) return true;
+    const unsigned blocks = p->rows * (cols / 32);
+    const uint64_t bytes = (uint64_t)blocks * 34;
+    const uint64_t extra = cols == 5632 && p->rows == 5632 ? p->rows * sizeof(uint16_t) : 0;
+    auto it = g_m5_q8_cache.find(p->w);
+    if (it != g_m5_q8_cache.end()) {
+        if (it->second.bytes == bytes) {
+            p->packed = it->second.data;
+            if (extra) p->row_order = it->second.order;
+        }
+        return true;
+    }
+    if (g_m5_q8_full || cuda_decode_stream() || g_decode_graph_capturing) return true;
+    uint64_t available;
+    if (!ds4_linux_nonmovable_memory(&available) || available < bytes + extra + (12ull << 30)) {
+        g_m5_q8_full = true;
+        return true;
+    }
+    void *data = NULL;
+    cudaError_t err = cudaMalloc(&data, bytes + extra);
+    if (err == cudaErrorMemoryAllocation) {
+        (void)cudaGetLastError();
+        g_m5_q8_full = true;
+        return true;
+    }
+    if (err != cudaSuccess) return false;
+    uint16_t *order = extra ? (uint16_t *)((uint8_t *)data + bytes) : NULL;
+    g_m5_q8_cache[p->w] = {data, bytes, order};
+    m5_q8_pack_kernel<<<(blocks + 255)/256,256>>>((uint16_t *)data, (const uint16_t *)p->w, blocks);
+    if (order) {
+        m5_q8_order_kernel<<<p->rows/32,32>>>(order, (const uint16_t *)data + 16 * blocks, cols/32);
+        p->row_order = order;
+    }
+    p->packed = data;
+    return cuda_ok(cudaGetLastError(), "Mistral 5 Q8 pack");
+}
+#endif
+
 static void cuda_model_range_release_all(void) {
+#ifndef __HIP_PLATFORM_AMD__
+    for (const auto &it : g_m5_q8_cache) (void)cudaFree(it.second.data);
+    g_m5_q8_cache.clear();
+    for (const auto &it : g_m5_up_order) (void)cudaFree(it.second);
+    g_m5_up_order.clear();
+    g_m5_q8_full = false;
+#endif
     for (const cuda_model_range &r : g_model_ranges) {
         if (r.host_registered && r.registered_base) {
             (void)cudaHostUnregister(r.registered_base);
@@ -35718,7 +35845,8 @@ static struct {
     ds4_gpu_tp_big_exchange_fn big;
     void *ud, *staging;
     uint64_t vec_bytes, staging_bytes, row_seq, batch_seq;
-    bool failed;
+    cudaEvent_t ready;
+    bool pending, failed;
 } g_cuda_tp;
 
 extern "C" void ds4_gpu_tp_shutdown(void) {
@@ -35729,6 +35857,7 @@ extern "C" void ds4_gpu_tp_shutdown(void) {
     ds4_gpu_tensor_free(g_network_tp_pairs);
     g_network_tp_pairs = NULL;
     if (g_cuda_tp.staging) (void)cudaFreeHost(g_cuda_tp.staging);
+    if (g_cuda_tp.ready) (void)cudaEventDestroy(g_cuda_tp.ready);
     g_cuda_tp = {};
 }
 
@@ -35757,18 +35886,35 @@ extern "C" void ds4_gpu_tp_set_big_exchange(ds4_gpu_tp_big_exchange_fn fn) {
 extern "C" void ds4_gpu_tp_set_session_batch_mode(int enabled) { (void)enabled; }
 extern "C" int ds4_gpu_tp_decode_split_flush_safe(void) { return 1; }
 
+/* Mark the last producer before submitting independent expert work.
+ * The CPU can exchange that vector while the GPU runs the experts. */
+extern "C" int ds4_gpu_tp_mark_ready(void) {
+    if (!g_cuda_tp.row || g_cuda_tp.failed || g_cuda_tp.pending) return 0;
+    if (!g_cuda_tp.ready &&
+        !cuda_ok(cudaEventCreateWithFlags(&g_cuda_tp.ready, cudaEventDisableTiming), "TP event")) return 0;
+    g_cuda_tp.pending = cuda_ok(cudaEventRecord(g_cuda_tp.ready, cuda_decode_stream()), "TP ready");
+    return g_cuda_tp.pending;
+}
+
+static int cuda_tp_wait_ready(void) {
+    if (!g_cuda_tp.pending)
+        return cuda_ok(cudaStreamSynchronize(cuda_decode_stream()), "TP arrival");
+    g_cuda_tp.pending = false;
+    return cuda_ok(cudaEventSynchronize(g_cuda_tp.ready), "TP ready arrival");
+}
+
 extern "C" int ds4_gpu_tp_gate_encode(uint32_t layer, uint32_t gate) {
     if (!g_cuda_tp.row || g_cuda_tp.failed) return 0;
     /* Do not leave a GPU polling kernel waiting for a remote process. */
-    const int ok = cuda_ok(cudaStreamSynchronize(cuda_decode_stream()), "TP row arrival") &&
+    const int ok = cuda_tp_wait_ready() &&
         g_cuda_tp.row(g_cuda_tp.ud, layer, gate, ++g_cuda_tp.row_seq);
     if (!ok) g_cuda_tp.failed = true;
     return ok;
 }
 
 extern "C" int ds4_gpu_tp_batch_gate_encode(uint32_t layer, uint32_t rows) {
-    if (!g_cuda_tp.row || !g_cuda_tp.batch || g_cuda_tp.failed || !rows || rows > 8) return 0;
-    const int ok = cuda_ok(cudaStreamSynchronize(cuda_decode_stream()), "TP batch arrival") &&
+    if (!g_cuda_tp.row || !g_cuda_tp.batch || g_cuda_tp.failed || !rows || rows > 16) return 0;
+    const int ok = cuda_tp_wait_ready() &&
         g_cuda_tp.batch(g_cuda_tp.ud, layer, rows, ++g_cuda_tp.batch_seq);
     if (!ok) g_cuda_tp.failed = true;
     return ok;
@@ -35776,8 +35922,11 @@ extern "C" int ds4_gpu_tp_batch_gate_encode(uint32_t layer, uint32_t rows) {
 
 extern "C" int ds4_gpu_tp_big_gate_encode(uint32_t layer, uint32_t rows,
         const ds4_gpu_tensor *out_t, ds4_gpu_tensor *in_t, uint64_t bytes) {
+    /* A sharded activation can have fewer columns than the slab, but
+     * each row still contains a whole number of FP32 elements. */
     if (!g_cuda_tp.row || !g_cuda_tp.big || g_cuda_tp.failed || !out_t || !in_t ||
-        !rows || bytes == 0 || bytes > (uint64_t)rows * g_cuda_tp.vec_bytes ||
+        !rows || !bytes || bytes % ((uint64_t)rows * sizeof(float)) ||
+        bytes > (uint64_t)rows * g_cuda_tp.vec_bytes ||
         bytes > SIZE_MAX / 2 || bytes > out_t->bytes || bytes > in_t->bytes) return 0;
     if (bytes > g_cuda_tp.staging_bytes) {
         if (g_cuda_tp.staging) (void)cudaFreeHost(g_cuda_tp.staging);

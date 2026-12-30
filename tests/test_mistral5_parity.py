@@ -1018,7 +1018,7 @@ def test_server_and_snapshot_roundtrip(tmp: str) -> None:
     gpu_flag = detect_gpu_flag()
     backend_flag = gpu_flag if gpu_flag else "--cpu"
 
-    def run_server_once(extra_flags: list[str]) -> tuple[dict, str, str]:
+    def run_server_once(extra_flags: list[str], tp: bool = False, expect_hit: bool = False) -> tuple[dict, str, str]:
         port = _free_port()
         cmd = [
             DS4_SERVER_BIN, backend_flag, "-m", gguf,
@@ -1032,8 +1032,19 @@ def test_server_and_snapshot_roundtrip(tmp: str) -> None:
         ]
         env = os.environ.copy()
         env["DS4_LOCK_FILE"] = os.path.join(tmp, f"ds4_srv_{port}.lock")
+        worker = None
+        if tp:
+            tp_port = str(_free_port())
+            common = ["--tensor-parallel", "--transport", "tcp"]
+            cmd += [*common, "--role", "coordinator", "--listen", "127.0.0.1", tp_port]
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, text=True)
         try:
+            if tp:
+                worker = subprocess.Popen(
+                    [DS4_BIN, backend_flag, "-m", gguf, "--ctx", "128", *common,
+                     "--role", "worker", "--coordinator", "127.0.0.1", tp_port],
+                    env=dict(env, DS4_LOCK_FILE=os.path.join(tmp, "tp_snapshot_worker.lock")),
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             base = f"http://127.0.0.1:{port}"
             models = None
             for _ in range(100):
@@ -1063,14 +1074,20 @@ def test_server_and_snapshot_roundtrip(tmp: str) -> None:
                 "temperature": 0.0,
             })
             c2 = r2["choices"][0]["message"]["content"]
-            return models, c1, c2
         finally:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+            for child in (proc, worker):
+                if child is None:
+                    continue
+                child.terminate()
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+        if expect_hit:
+            log = proc.stderr.read()
+            assert "kv cache hit text" in log, log
+        return models, c1, c2
 
     models, c1_a, c2_a = run_server_once([])
     ids = [m["id"] for m in models["data"]]
@@ -1083,6 +1100,16 @@ def test_server_and_snapshot_roundtrip(tmp: str) -> None:
     _, c1_b, c2_b = run_server_once(extra)
     assert c1_a == c1_b and c2_a == c2_b, f"snapshot roundtrip mismatch: ({c1_a!r}, {c2_a!r}) != ({c1_b!r}, {c2_b!r})"
     print(f"[PASS] server_and_snapshot_roundtrip ({backend_flag}): models={ids}, snapshots={len(kv_files)}, exact_restore=True")
+
+    if gpu_flag == "--cuda":
+        # A local GDP shard cannot serve as a full snapshot. Require a real
+        # disk hit on restart and verify the continuation after token replay.
+        kv_dir = os.path.join(tmp, "kv_cache_tp")
+        os.makedirs(kv_dir)
+        _, c1_tp, c2_tp = run_server_once([], tp=True)
+        _, c1_next, c2_next = run_server_once([], tp=True, expect_hit=True)
+        assert (c1_a, c2_a) == (c1_tp, c2_tp) == (c1_next, c2_next)
+        print("[PASS] TP GDP snapshot replay and continuation match single GPU")
 
 
 def test_mtp_speculative_parity(tmp: str) -> None:
@@ -1339,10 +1366,15 @@ def test_tensor_parallel_parity(tmp: str) -> None:
         print("[SKIP] network tensor parallelism is unavailable on ROCm")
         return
 
-    for label, quant, exp_quant in (
-        ("m5_tp_f32_dsa", "f32", None),
-        ("m5_tp_q8_mxfp4", "q8_0", "mxfp4"),
-    ):
+    cases = [
+        ("m5_tp_f32_dsa", "f32", None, False, 0),
+        ("m5_tp_q8_mxfp4", "q8_0", "mxfp4", False, 0),
+    ]
+    if gpu_flag == "--cuda":
+        cases.append(("m5_tp_ssd_mxfp4", "q8_0", "mxfp4", True, 0))
+        for depth in (1, 2, 3):
+            cases.append((f"m5_tp_moe_mtp{depth}", "q8_0", "mxfp4", False, depth))
+    for label, quant, exp_quant, streaming, mtp in cases:
         gguf = os.path.join(tmp, f"{label}.gguf")
         conv = [
             sys.executable, CONVERTER,
@@ -1351,10 +1383,16 @@ def test_tensor_parallel_parity(tmp: str) -> None:
         ]
         if exp_quant:
             conv += ["--expert-quant", exp_quant]
+        if mtp:
+            conv.append("--with-moe-mtp")
         run(conv)
 
         base_gen = ["-m", gguf, "-p", "Hello world from Mistral 5 TP",
                     "--nothink", "-n", "12", "--temp", "0", "--ctx", "64"]
+        if streaming:
+            # Eight slots at top-4 force a two-token prefill. Match the
+            # reference batch size so both runs use the same CUDA kernels.
+            base_gen.extend(["--prefill-chunk", "2"])
         env_single = dict(os.environ, DS4_LOCK_FILE=os.path.join(tmp, f"{label}_single.lock"))
         p_single = run([DS4_BIN, gpu_flag, *base_gen], env=env_single, binary=True)
 
@@ -1373,6 +1411,12 @@ def test_tensor_parallel_parity(tmp: str) -> None:
             "-m", gguf, "--ctx", "64",
         ]
 
+        if streaming:
+            worker_cmd.extend(["--prefill-chunk", "2"])
+            for cmd in (leader_cmd, worker_cmd):
+                cmd.extend(["--ssd-streaming", "--ssd-streaming-cache-experts", "8"])
+        if mtp:
+            leader_cmd.extend(["--mtp-timing", "--mtp-draft", str(mtp)])
         leader = subprocess.Popen(leader_cmd, env=env_leader, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         time.sleep(0.3)
         worker = subprocess.Popen(worker_cmd, env=env_worker, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -1391,8 +1435,16 @@ def test_tensor_parallel_parity(tmp: str) -> None:
 
         assert leader.returncode == 0, f"{label} leader rc={leader.returncode}:\n{l_err.decode(errors='replace')}"
         assert worker.returncode == 0, f"{label} worker rc={worker.returncode}:\n{w_err.decode(errors='replace')}"
-        assert b"TP expert shard (rank 0)" in l_err, f"missing rank 0 shard log:\n{l_err.decode(errors='replace')}"
-        assert b"TP expert shard (rank 1)" in w_err, f"missing rank 1 shard log:\n{w_err.decode(errors='replace')}"
+        for rank, log in enumerate((l_err, w_err)):
+            expected = b"Mistral 5 SSD expert cache" if streaming else f"TP expert shard (rank {rank})".encode()
+            assert expected in log, f"missing rank {rank} placement log:\n{log.decode(errors='replace')}"
+            if gpu_flag == "--cuda":
+                split = f"TP GDP (rank {rank}): 2/4 heads per layer".encode()
+                assert (split in log) == (not streaming), f"{label} unexpected GDP placement on rank {rank}"
+                shared = b"TP shared FFN and vocabulary split"
+                assert (shared in log) == (not streaming), f"{label} unexpected shared FFN placement"
+        if mtp:
+            assert re.search(rb"Mistral 5 MTP stats: cycles=[1-9]", l_err), l_err
         assert l_out == p_single.stdout, (
             f"{label} TP vs single-GPU mismatch:\n"
             f"single={p_single.stdout!r}\ntp    ={l_out!r}"
