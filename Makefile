@@ -1562,10 +1562,11 @@ mxfp4-dot-test: tests/test_mxfp4_dot.c
 test-download-model:
 	python3 tests/test_model_download.py
 
-.PHONY: test-mistral5
 ifeq ($(UNAME_S),Darwin)
 test-mistral5: tests/test_metal_session_batch
 endif
+
+.PHONY: test-mistral5
 test-mistral5: ds4
 	$(MAKE) -C gguf-tools quants-shared
 	python3 tests/test_mistral5_parity.py
