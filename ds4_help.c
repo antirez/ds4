@@ -348,6 +348,7 @@ static void print_agent_sessions(FILE *fp, const help_colors *c) {
     opt(fp, c, "/connect", "Return to the previous endpoint with the updated conversation.");
     opt(fp, c, "/local [FILE.gguf]", "Continue on the local model. Supply its path the first time if needed.");
     opt(fp, c, "/save", "Save the current session in ~/.ds4/kvcache.");
+    opt(fp, c, "/fork [NAME]", "Save this frontier and continue as a new session.");
     opt(fp, c, "/compact", "Compact the current session context now.");
     opt(fp, c, "/list", "List saved sessions, sorted by recent update time.");
     opt(fp, c, "/switch ID", "Load a saved session and show recent history.");
