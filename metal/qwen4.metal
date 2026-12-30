@@ -4335,12 +4335,19 @@ static inline void qwen4_mm_stage16(device const char *row, uint b, uint q0, uin
  * register prefetch: Q4_K keeps the 16-byte header (d, dmin, scales) and the
  * 16 nibble bytes of the quarter pair; Q2_K keeps d|dmin, the group's scale
  * nibble and the 16 bit-plane bytes of its group pair; IQ2XXS keeps d, the
- * 32-bit grid indices and the sign/scale word of the block; MXFP4 keeps the
- * 17 block bytes. */
+ * 32-bit grid indices and the sign/scale word of the block; Q8_0 keeps d and
+ * the 16 code bytes of the quarter pair; MXFP4 keeps the 17 block bytes. */
 struct qwen4_raw16 { uint4 h; uint4 q; uchar m[17]; };
 static inline qwen4_raw16 qwen4_load_raw16(device const char *row, uint b, uint q0, uint type) {
     qwen4_raw16 r;
-    if (type == 12) {
+    if (type == 8) {
+        /* 34-byte blocks are only two-byte aligned: read halfwords. */
+        device const ushort *blk = (device const ushort *)(row + (uint64_t)b * 34);
+        device const ushort *qs = blk + 1 + q0 * 4;
+        r.h.x = blk[0];
+        r.q = uint4((uint)qs[0] | ((uint)qs[1] << 16), (uint)qs[2] | ((uint)qs[3] << 16),
+                    (uint)qs[4] | ((uint)qs[5] << 16), (uint)qs[6] | ((uint)qs[7] << 16));
+    } else if (type == 12) {
         const uint sb = b / 8, group = b % 8;
         device const uchar *blk = (device const uchar *)(row + (uint64_t)sb * 144);
         r.h = *(device const uint4 *)blk;
@@ -4396,6 +4403,18 @@ static inline void qwen4_load_raw16_next(thread qwen4_raw16 &r,
     r = qwen4_load_raw16(row, b, q0, type);
 }
 static inline void qwen4_dequant_raw16(qwen4_raw16 r, uint b, uint q0, uint type, threadgroup half *dst) {
+    if (type == 8) {
+        /* Same operand as qwen4_mm_stage8: d * q in FP32, one rounding to half. */
+        const float d = (float)as_type<half>((ushort)(r.h.x & 0xFFFFu));
+        for (uint j = 0; j < 4; j++) {
+            const char4 c = as_type<char4>(r.q[j]);
+            dst[j * 4 + 0] = (half)(d * (float)c.x);
+            dst[j * 4 + 1] = (half)(d * (float)c.y);
+            dst[j * 4 + 2] = (half)(d * (float)c.z);
+            dst[j * 4 + 3] = (half)(d * (float)c.w);
+        }
+        return;
+    }
     if (type == 12) {
         const uint group = b % 8;
         const float d = (float)as_type<half>((ushort)(r.h.x & 0xFFFFu));
