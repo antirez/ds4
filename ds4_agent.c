@@ -85,6 +85,9 @@ typedef struct {
     const char *gpu_vram_arg;
     const char *gpu_devices_arg;
     const char *chdir_path;
+    const char *api_base;
+    const char *api_effort;
+    bool tokens_set, seed_set;
     bool non_interactive;
     bool edit_upto;
     bool loop_escaping;
@@ -111,6 +114,7 @@ typedef struct {
     bool compact_thinking;
     double gen_tps;
     bool greedy_sampling;
+    bool api;
     int ctx_used;
     int ctx_size;
     int power_percent;
@@ -156,6 +160,9 @@ typedef struct {
     ds4_engine *engine;
     agent_config *cfg;
     ds4_session *session;
+    struct agent_api *api;         /* Non-NULL only while using remote inference. */
+    struct agent_api *connection;  /* Remember the endpoint across /local. */
+    char *local_path;              /* Owned when /local opened the engine. */
     ds4_tokens transcript;
     agent_images images;
     agent_chatlog chatlog;
@@ -202,7 +209,6 @@ typedef struct {
     char *queued_user_drain_text;
     bool datetime_context_injected;
     agent_hints hints;
-    int last_system_prompt_reminder_at;
     char more_path[PATH_MAX];
     int more_next_line;
     off_t more_byte_offset;
@@ -654,6 +660,8 @@ static bool agent_slash_command_known(const char *cmd) {
            !strcmp(cmd, "/quit") ||
            !strcmp(cmd, "/exit") ||
            !strcmp(cmd, "/new") ||
+           agent_slash_command_with_args(cmd, "/connect") ||
+           agent_slash_command_with_args(cmd, "/local") ||
            agent_slash_command_with_args(cmd, "/power") ||
            agent_slash_command_with_args(cmd, "/think") ||
            agent_slash_command_with_args(cmd, "/steer") ||
@@ -751,6 +759,8 @@ static agent_config parse_options(int argc, char **argv) {
         },
     };
 
+    bool model_set = false;
+    const char *native_only = NULL;
     bool steering_scale_set = false;
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
@@ -775,7 +785,7 @@ static agent_config parse_options(int argc, char **argv) {
                     dist_parse_err[0] ? dist_parse_err : "invalid distributed option");
             exit(2);
         }
-        if (dist_parse == DS4_DIST_CLI_MATCHED) continue;
+        if (dist_parse == DS4_DIST_CLI_MATCHED) { native_only = arg; continue; }
 
         char tp_parse_err[256] = {0};
         ds4_tp_cli_parse_result tp_parse =
@@ -793,8 +803,9 @@ static agent_config parse_options(int argc, char **argv) {
                     "invalid tensor-parallel option");
             exit(2);
         }
-        if (tp_parse == DS4_TP_CLI_MATCHED) continue;
+        if (tp_parse == DS4_TP_CLI_MATCHED) { native_only = arg; continue; }
 
+        bool common = true;
         if (!strcmp(arg, "-p") || !strcmp(arg, "--prompt")) {
             if (c.gen.prompt) {
                 fprintf(stderr,
@@ -820,7 +831,67 @@ static agent_config parse_options(int argc, char **argv) {
                 exit(2);
             }
             c.gen.prompt = c.gen.prompt_owned;
-        } else if (!strcmp(arg, "--prefix-file")) {
+        } else if (!strcmp(arg, "--non-interactive")) {
+            c.non_interactive = true;
+        } else if (!strcmp(arg, "--edit-upto")) {
+            c.edit_upto = true;
+        } else if (!strcmp(arg, "--no-loop-escaping")) {
+            c.loop_escaping = false;
+        } else if (!strcmp(arg, "-sys") || !strcmp(arg, "--system")) {
+            c.gen.system = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--trace")) {
+            c.gen.trace_path = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--api")) {
+            c.api_base = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "-m") || !strcmp(arg, "--model")) {
+            model_set = true;
+            c.engine.model_path = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "-c") || !strcmp(arg, "--ctx")) {
+            c.gen.ctx_size = parse_int(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "-n") || !strcmp(arg, "--tokens")) {
+            c.tokens_set = true;
+            c.gen.n_predict = parse_int(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--temp")) {
+            c.gen.sampling.temperature = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 100.0f);
+            c.gen.sampling.temperature_set = true;
+        } else if (!strcmp(arg, "--top-k")) {
+            c.gen.sampling.top_k = parse_nonnegative_int(need_arg(&i, argc, argv, arg), arg);
+            c.gen.sampling.top_k_set = true;
+        } else if (!strcmp(arg, "--presence-penalty")) {
+            c.gen.sampling.presence_penalty = parse_float_range(need_arg(&i, argc, argv, arg), arg, -2.0f, 2.0f);
+            c.gen.sampling.presence_penalty_set = true;
+        } else if (!strcmp(arg, "--top-p")) {
+            c.gen.sampling.top_p = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
+            c.gen.sampling.top_p_set = true;
+        } else if (!strcmp(arg, "--min-p")) {
+            c.gen.sampling.min_p = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
+            c.gen.sampling.min_p_set = true;
+        } else if (!strcmp(arg, "--seed")) {
+            c.seed_set = true;
+            c.gen.seed = parse_u64(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--think")) {
+            c.api_effort = "high";
+            c.gen.think_mode = DS4_THINK_HIGH;
+        } else if (!strcmp(arg, "--think-low")) {
+            c.api_effort = "low";
+            c.gen.think_mode = DS4_THINK_LOW;
+        } else if (!strcmp(arg, "--think-max")) {
+            c.api_effort = "xhigh";
+            c.gen.think_mode = DS4_THINK_MAX;
+        } else if (!strcmp(arg, "--nothink")) {
+            c.api_effort = "none";
+            c.gen.think_mode = DS4_THINK_NONE;
+        } else if (!strcmp(arg, "--chdir")) {
+            c.chdir_path = need_arg(&i, argc, argv, arg);
+        } else {
+            common = false;
+        }
+        if (common) continue;
+
+        /* --api may appear after these options. Remember the offending
+         * flag so a remote request never silently ignores local settings. */
+        native_only = arg;
+        if (!strcmp(arg, "--prefix-file")) {
             if (c.gen.prefix.count != 0) {
                 fprintf(stderr, "ds4-agent: specify --prefix-file only once\n");
                 exit(2);
@@ -833,20 +904,8 @@ static agent_config parse_options(int argc, char **argv) {
                         err[0] ? err : "invalid prefix file");
                 exit(2);
             }
-        } else if (!strcmp(arg, "--non-interactive")) {
-            c.non_interactive = true;
         } else if (!strcmp(arg, "--raw") || !strcmp(arg, "--raw-prompt")) {
             c.gen.raw_prompt = true;
-        } else if (!strcmp(arg, "--edit-upto")) {
-            c.edit_upto = true;
-        } else if (!strcmp(arg, "--no-loop-escaping")) {
-            c.loop_escaping = false;
-        } else if (!strcmp(arg, "-sys") || !strcmp(arg, "--system")) {
-            c.gen.system = need_arg(&i, argc, argv, arg);
-        } else if (!strcmp(arg, "--trace")) {
-            c.gen.trace_path = need_arg(&i, argc, argv, arg);
-        } else if (!strcmp(arg, "-m") || !strcmp(arg, "--model")) {
-            c.engine.model_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--vision")) {
             c.engine.vision_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--mtp")) {
@@ -872,40 +931,11 @@ static agent_config parse_options(int argc, char **argv) {
             c.engine.dspark_strict = true;
         } else if (!strcmp(arg, "--mtp-exact-sampling")) {
             c.engine.dspark_exact_sampling = true;
-        } else if (!strcmp(arg, "-c") || !strcmp(arg, "--ctx")) {
-            c.gen.ctx_size = parse_int(need_arg(&i, argc, argv, arg), arg);
-        } else if (!strcmp(arg, "-n") || !strcmp(arg, "--tokens")) {
-            c.gen.n_predict = parse_int(need_arg(&i, argc, argv, arg), arg);
-        } else if (!strcmp(arg, "--temp")) {
-            c.gen.sampling.temperature = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 100.0f);
-            c.gen.sampling.temperature_set = true;
-        } else if (!strcmp(arg, "--top-k")) {
-            c.gen.sampling.top_k = parse_nonnegative_int(need_arg(&i, argc, argv, arg), arg);
-            c.gen.sampling.top_k_set = true;
-        } else if (!strcmp(arg, "--presence-penalty")) {
-            c.gen.sampling.presence_penalty = parse_float_range(need_arg(&i, argc, argv, arg), arg, -2.0f, 2.0f);
-            c.gen.sampling.presence_penalty_set = true;
-        } else if (!strcmp(arg, "--top-p")) {
-            c.gen.sampling.top_p = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
-            c.gen.sampling.top_p_set = true;
-        } else if (!strcmp(arg, "--min-p")) {
-            c.gen.sampling.min_p = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
-            c.gen.sampling.min_p_set = true;
-        } else if (!strcmp(arg, "--seed")) {
-            c.gen.seed = parse_u64(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--think-level")) {
             if (!ds4_think_mode_parse_level(need_arg(&i, argc, argv, arg), &c.gen.think_mode)) {
                 fprintf(stderr, "ds4-agent: --think-level requires an integer from 0 to 100\n");
                 exit(2);
             }
-        } else if (!strcmp(arg, "--think")) {
-            c.gen.think_mode = DS4_THINK_HIGH;
-        } else if (!strcmp(arg, "--think-low")) {
-            c.gen.think_mode = DS4_THINK_LOW;
-        } else if (!strcmp(arg, "--think-max")) {
-            c.gen.think_mode = DS4_THINK_MAX;
-        } else if (!strcmp(arg, "--nothink")) {
-            c.gen.think_mode = DS4_THINK_NONE;
         } else if (!strcmp(arg, "--backend")) {
             c.engine.backend = parse_backend(need_arg(&i, argc, argv, arg));
         } else if (!strcmp(arg, "--metal")) {
@@ -927,8 +957,6 @@ static agent_config parse_options(int argc, char **argv) {
             c.engine.backend = DS4_BACKEND_CPU;
         } else if (!strcmp(arg, "-t") || !strcmp(arg, "--threads")) {
             c.engine.n_threads = parse_int(need_arg(&i, argc, argv, arg), arg);
-        } else if (!strcmp(arg, "--chdir")) {
-            c.chdir_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--quality")) {
             c.engine.quality = true;
         } else if (!strcmp(arg, "--ngrams-in-ram")) {
@@ -996,6 +1024,17 @@ static agent_config parse_options(int argc, char **argv) {
         }
     }
 
+    if (c.api_base) {
+        if (!model_set || !*c.engine.model_path || !*c.api_base) {
+            fprintf(stderr, "ds4-agent: --api BASE_URL requires --model MODEL_ID\n");
+            exit(2);
+        }
+        if (native_only) {
+            fprintf(stderr, "ds4-agent: %s requires local inference\n", native_only);
+            exit(2);
+        }
+        return c;
+    }
     if (c.engine.directional_steering_file && !steering_scale_set)
         c.engine.directional_steering_ffn = 1.0f;
     char tp_err[256];
@@ -1481,12 +1520,12 @@ static const char chatlog_instruction[] =
 /* Tekken separates the system instructions from a JSON array of tools.
  * Only the delimiters are control tokens. Schema strings and user-supplied
  * system text must stay ordinary text, even when they mention a delimiter. */
-static void agent_mistral_tools(ds4_engine *engine, ds4_tokens *tokens) {
+static char *agent_function_tools(bool vision) {
     agent_input_buf b = {0};
     const char *wrap = "{\"type\": \"function\", \"function\": ";
     const char *schemas[] = {agent_glm_tool_schemas, agent_vision_tool_schema};
     agent_input_buf_append(&b, "[", 1);
-    int count = ds4_engine_has_vision(engine) ? 2 : 1;
+    int count = vision ? 2 : 1;
     for (int i = 0; i < count; i++) {
         const char *p = schemas[i];
         while (*p) {
@@ -1502,14 +1541,19 @@ static void agent_mistral_tools(ds4_engine *engine, ds4_tokens *tokens) {
         }
     }
     agent_input_buf_append(&b, "]", 1);
+    return b.ptr;
+}
+
+static void agent_mistral_tools(ds4_engine *engine, ds4_tokens *tokens) {
+    char *tools = agent_function_tools(ds4_engine_has_vision(engine));
     ds4_tokenize_rendered_chat(engine, "[AVAILABLE_TOOLS]", tokens);
-    ds4_tokenize_text(engine, b.ptr, tokens);
+    ds4_tokenize_text(engine, tools, tokens);
     ds4_tokenize_rendered_chat(engine, "[/AVAILABLE_TOOLS]", tokens);
-    agent_input_buf_free(&b);
+    free(tools);
 }
 
 static char *agent_model_tools_prompt(ds4_engine *engine, bool edit_upto) {
-    if (ds4_engine_is_mistral5(engine)) {
+    if (!engine || ds4_engine_is_mistral5(engine)) {
         const char *edit = edit_upto ? agent_glm_tools_prompt_edit_upto : agent_glm_tools_prompt_edit_exact;
         const char *rules = "You are a coding agent. Use the available tools to complete the task.\n"
                             "- " AGENT_EDIT_TARGET_RULE "\n";
@@ -1564,8 +1608,6 @@ static const char agent_qwen_syntax_reminder[] =
     "Tool-call syntax reminder:\n"
     "<tool_call>\n<function=$TOOL_NAME>\n<parameter=$PARAMETER_NAME>\n$PARAMETER_VALUE\n</parameter>\n"
     "</function>\n</tool_call>\n";
-
-#define AGENT_SYSTEM_PROMPT_REMINDER_TOKENS 50000
 
 static const char agent_hints_prompt[] =
     "The user enabled programming hints. Occasionally explain a useful concept "
@@ -1623,18 +1665,6 @@ static void agent_worker_append_hints_context(agent_worker *w) {
     pthread_mutex_unlock(&w->mu);
 }
 
-static char *agent_build_system_prompt_reminder(ds4_engine *engine,
-                                                bool edit_upto) {
-    char *tools = agent_build_tools_prompt(engine, edit_upto);
-    const char *start = "\n\n[System prompt reminder follows.]\n";
-    const char *end = "[End system prompt reminder.]\n\n";
-    const size_t len = strlen(start) + strlen(tools) + strlen(end) + 1;
-    char *out = xmalloc(len);
-    snprintf(out, len, "%s%s%s", start, tools, end);
-    free(tools);
-    return out;
-}
-
 static void agent_append_system_prompt(ds4_engine *engine, ds4_tokens *tokens,
                                        const char *extra, bool edit_upto) {
     /* The built-in tool prompt is trusted DS4 control text.  Tokenize it like a
@@ -1651,7 +1681,6 @@ static void agent_append_system_prompt(ds4_engine *engine, ds4_tokens *tokens,
             strcpy(tools_prompt + len + 2, extra);
         }
         ds4_chat_append_message(engine, tokens, "system", tools_prompt);
-        agent_mistral_tools(engine, tokens);
         free(tools_prompt);
         return;
     }
@@ -1673,14 +1702,7 @@ static void agent_append_system_prompt(ds4_engine *engine, ds4_tokens *tokens,
     free(plain);
 }
 
-static void agent_worker_note_system_prompt_seen(agent_worker *w) {
-    w->last_system_prompt_reminder_at = w->transcript.len;
-}
-
-static void agent_worker_maybe_append_datetime_context(agent_worker *w) {
-    if (w->datetime_context_injected) return;
-
-    time_t now = time(NULL);
+static void agent_format_datetime_context(char *msg, size_t size, time_t now) {
     struct tm tm;
     localtime_r(&now, &tm);
 
@@ -1688,43 +1710,25 @@ static void agent_worker_maybe_append_datetime_context(agent_worker *w) {
     if (strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S %Z", &tm) == 0)
         snprintf(when, sizeof(when), "%lld", (long long)now);
 
-    char msg[256];
-    snprintf(msg, sizeof(msg),
+    snprintf(msg, size,
              "Current local date and time at session start: %s. "
              "Use this only when date or time matters.", when);
-    ds4_chat_append_message(w->engine, &w->transcript, "system", msg);
-    agent_trace_text(w, "datetime-context", msg, strlen(msg));
-    w->datetime_context_injected = true;
 }
 
-static void agent_worker_maybe_append_system_prompt_reminder(agent_worker *w) {
-    if (w->last_system_prompt_reminder_at <= 0) {
-        agent_worker_note_system_prompt_seen(w);
-        return;
+/* Mistral expects all initial system messages before AVAILABLE_TOOLS,
+ * then MODEL_SETTINGS immediately before the conversation. The clock
+ * therefore ends the reusable prefix just before the tool definitions. */
+static void agent_append_session_context(agent_worker *w, ds4_tokens *tokens, bool trace) {
+    char msg[256];
+    time_t start = w->session_created_at ? (time_t)w->session_created_at : time(NULL);
+    agent_format_datetime_context(msg, sizeof(msg), start);
+    ds4_chat_append_message(w->engine, tokens, "system", msg);
+    if (trace) agent_trace_text(w, "datetime-context", msg, strlen(msg));
+    if (ds4_engine_is_mistral5(w->engine)) {
+        agent_mistral_tools(w->engine, tokens);
+        ds4_chat_append_think_prefix(w->engine, tokens, effective_think_mode(w->cfg));
+        ds4_prompt_prefix_append(w->engine, tokens, &w->cfg->gen.prefix);
     }
-    if (w->transcript.len - w->last_system_prompt_reminder_at <
-        AGENT_SYSTEM_PROMPT_REMINDER_TOKENS) {
-        return;
-    }
-
-    char *reminder = agent_build_system_prompt_reminder(w->engine,
-                                                        w->cfg->edit_upto);
-    agent_publish_system_status(w, "Re-injecting system prompt reminder...");
-    agent_trace(w, "system prompt reminder injected at transcript=%d",
-                w->transcript.len);
-    if (ds4_engine_is_mistral5(w->engine) ||
-        agent_syntax_is_xml_tool_call(agent_tool_syntax_for_engine(w->engine))) {
-        ds4_chat_append_message(w->engine, &w->transcript, "system", reminder);
-    } else {
-        ds4_tokenize_rendered_chat(w->engine, reminder, &w->transcript);
-    }
-    free(reminder);
-
-    if (w->cfg->gen.system && w->cfg->gen.system[0]) {
-        ds4_chat_append_message(w->engine, &w->transcript, "system",
-                                w->cfg->gen.system);
-    }
-    agent_worker_note_system_prompt_seen(w);
 }
 
 /* Wake the UI thread after changing worker-visible state.  The byte in
@@ -5669,7 +5673,7 @@ static bool agent_kv_save_path(agent_worker *w, const char *path,
     return ok;
 }
 
-static void agent_worker_build_system_tokens(agent_worker *w, ds4_tokens *out) {
+static void agent_worker_build_cached_prefix(agent_worker *w, ds4_tokens *out) {
     ds4_chat_begin(w->engine, out);
     ds4_think_mode think_mode = effective_think_mode(w->cfg);
     if (ds4_engine_is_qwen4(w->engine)) {
@@ -5680,8 +5684,15 @@ static void agent_worker_build_system_tokens(agent_worker *w, ds4_tokens *out) {
     }
     agent_append_system_prompt(w->engine, out, w->cfg->gen.system,
                                w->cfg->edit_upto);
-    if (ds4_engine_is_mistral5(w->engine)) ds4_chat_append_think_prefix(w->engine, out, think_mode);
-    ds4_prompt_prefix_append(w->engine, out, &w->cfg->gen.prefix);
+    if (!ds4_engine_is_mistral5(w->engine))
+        ds4_prompt_prefix_append(w->engine, out, &w->cfg->gen.prefix);
+}
+
+/* Rebuild the complete preamble for compaction or an imported chat. */
+static void agent_worker_build_system_tokens(agent_worker *w, ds4_tokens *out) {
+    agent_worker_build_cached_prefix(w, out);
+    if (ds4_engine_is_mistral5(w->engine))
+        agent_append_session_context(w, out, false);
 }
 
 static void agent_publish_system_status(agent_worker *w, const char *msg) {
@@ -5889,7 +5900,7 @@ static int agent_worker_sync_tokens(agent_worker *w, const ds4_tokens *tokens,
 static bool agent_worker_reset_to_sysprompt(agent_worker *w, char *err, size_t err_len) {
     agent_images_free(&w->images);
     ds4_tokens sys = {0};
-    agent_worker_build_system_tokens(w, &sys);
+    agent_worker_build_cached_prefix(w, &sys);
 
     size_t text_len = 0;
     char *text = ds4_kvstore_render_tokens_text(w->engine, &sys, &text_len);
@@ -5949,7 +5960,6 @@ static bool agent_worker_reset_to_sysprompt(agent_worker *w, char *err, size_t e
         }
     }
 
-    agent_worker_note_system_prompt_seen(w);
     pthread_mutex_lock(&w->mu);
     w->user_activity = false;
     w->session_dirty = false;
@@ -9544,7 +9554,7 @@ static void *agent_bash_monitor(void *arg) {
 
 /* Do not fork the inference process: copying its wired, private model mappings
  * can exhaust memory before the child gets to exec, even with copy-on-write. */
-static int agent_bash_spawn(pid_t *pid, int tmpfd, const int pipefd[2], const char *log_path,
+static int agent_bash_spawn(bool api, pid_t *pid, int tmpfd, const int pipefd[2], const char *log_path,
                             const char *cmd) {
     posix_spawnattr_t attr;
     posix_spawn_file_actions_t actions;
@@ -9570,8 +9580,13 @@ static int agent_bash_spawn(pid_t *pid, int tmpfd, const int pipefd[2], const ch
     while (environ[nenv]) nenv++;
     char **env = xmalloc((nenv + 2) * sizeof(*env));
     size_t n = 0;
-    for (size_t i = 0; i < nenv; i++)
-        if (strncmp(environ[i], "DS4_CHAT_LOG=", 13)) env[n++] = environ[i];
+    for (size_t i = 0; i < nenv; i++) {
+        const char *e = environ[i];
+        if (api && (!strncmp(e, "DS4_API_KEY=", 12) ||
+                    !strncmp(e, "OPENROUTER_API_KEY=", 19) ||
+                    !strncmp(e, "OPENAI_API_KEY=", 15))) continue;
+        if (strncmp(e, "DS4_CHAT_LOG=", 13)) env[n++] = environ[i];
+    }
     agent_buf binding = {0};
     if (log_path) {
         agent_buf_puts(&binding, "DS4_CHAT_LOG=");
@@ -9617,7 +9632,7 @@ static agent_bash_job *agent_bash_start(agent_worker *w, const char *cmd,
                 fcntl(pipefd[0], F_SETFD, FD_CLOEXEC) < 0 ||
                 fcntl(pipefd[1], F_SETFD, FD_CLOEXEC) < 0)) rc = errno;
     pid_t pid;
-    if (!rc) rc = agent_bash_spawn(&pid, tmpfd, pipefd, w->chatlog.path, cmd);
+    if (!rc) rc = agent_bash_spawn(w->connection != NULL, &pid, tmpfd, pipefd, w->chatlog.path, cmd);
     if (rc) {
         snprintf(err, err_len, "failed to spawn shell: %s", strerror(rc));
         close(pipefd[0]);
@@ -10194,8 +10209,58 @@ static void chatlog_tool(agent_chatlog *log, const agent_tool_call *call, const 
     free(msg.ptr);
 }
 
+/* A model can repeat an entire thinking block, answer and tool call once
+ * per round. Keep a digest, since compaction can move or erase the tokens.
+ * A repeated command alone is normal, especially when monitoring a job. */
+typedef struct {
+    char previous[41];
+    int copies;
+} agent_tool_loop;
+
+static void agent_loop_begin_round(char round[41], const ds4_tokens *transcript,
+                                   int start, int thinking_tokens) {
+    /* As with an in-block loop, require at least 384 tokens of thinking
+     * over three copies. Include the whole reply and every tool argument. */
+    round[0] = 0;
+    if (thinking_tokens >= 128)
+        ds4_kvstore_sha1_bytes_hex(transcript->v + start,
+            (transcript->len - start) * sizeof(*transcript->v), round);
+}
+
+static void agent_loop_add_result(char round[41], const char *name, const char *result) {
+    if (!round[0]) return;
+    if (!name || !strcmp(name, "bash_status") || !strcmp(name, "bash_stop")) {
+        round[0] = 0;
+        return;
+    }
+    if (!strcmp(name, "bash") && !strncmp(result, "bash job=", 9)) {
+        /* Ignore the job number, PID and elapsed time of completed commands.
+         * Keep the exit status and all output. Never count a running job. */
+        const char *line = strchr(result, '\n');
+        const char *end = strstr(result, " timed_out=");
+        if (!line || !end || end >= line || strncmp(line+1, "exit_status=", 12)) {
+            round[0] = 0;
+            return;
+        }
+        result = end;
+    }
+    char pair[2][41];
+    memcpy(pair[0], round, sizeof(pair[0]));
+    ds4_kvstore_sha1_bytes_hex(result, strlen(result), pair[1]);
+    ds4_kvstore_sha1_bytes_hex(pair, sizeof(pair), round);
+}
+
+static int agent_loop_record_round(agent_tool_loop *loop, const char round[41]) {
+    if (!round[0] || strcmp(loop->previous, round)) loop->copies = 0;
+    if (round[0]) {
+        memcpy(loop->previous, round, sizeof(loop->previous));
+        loop->copies++;
+    }
+    return loop->copies;
+}
+
 static agent_tool_observation agent_execute_tool_observation(
-        agent_worker *w, const agent_tool_calls *calls) {
+        agent_worker *w, const agent_tool_calls *calls, char round[41]) {
     agent_tool_observation obs;
     agent_tool_observation_init(&obs);
     for (int i = 0; i < calls->len; i++) {
@@ -10204,12 +10269,14 @@ static agent_tool_observation agent_execute_tool_observation(
                  calls->v[i].name ? calls->v[i].name : "unknown");
         agent_tool_observation_puts(&obs, hdr);
         if (calls->v[i].name && !strcmp(calls->v[i].name, "view_image")) {
+            round[0] = 0;
             size_t before = obs.image_count;
             agent_tool_view_image(w, &calls->v[i], &obs);
             chatlog_tool(&w->chatlog, &calls->v[i], obs.image_count > before ? "ok" : "Tool error:");
             continue;
         }
         char *res = agent_execute_tool_call(w, &calls->v[i]);
+        agent_loop_add_result(round, calls->v[i].name, res);
         chatlog_tool(&w->chatlog, &calls->v[i], res);
         agent_tool_observation_puts(&obs, res);
         if (res[0] && res[strlen(res) - 1] != '\n')
@@ -10543,15 +10610,68 @@ static int agent_compact_image_boundary(const ds4_vision_span *images, size_t co
     return pos;
 }
 
-/* Perform the full compaction exchange and rebuild the live DS4 session from
- * the compacted transcript.  Any failure invalidates live KV because the model
- * may have just seen private compaction instructions that are not part of the
- * real conversation. */
+/* Work on a private copy. A failed rebuild must leave both the old
+ * transcript and its image positions intact. Only discard matched thinking
+ * blocks in past assistant messages. The turn being resumed, including a
+ * partially emitted tool call, is outside [start, end).
+ *
+ * A token budget can cut into an old thought. Start scanning at the preceding
+ * role so we also remove that fragment before quoting a truncated message. */
+static int agent_compact_clean_tail(ds4_tokens *t, int start, int end,
+                                    const agent_chat_headers *h,
+                                    const agent_compact_output *controls,
+                                    int tool_id, bool empty_pair,
+                                    agent_images *images) {
+    if (start >= end || controls->think_start < 0 || controls->think_end < 0) return 0;
+    int first = start;
+    while (first > 0 && !agent_after_mistral_result(h, t, first) &&
+           agent_role_at(h, t->v + first, end - first) == AGENT_ROLE_OTHER)
+        first--;
+
+    bool assistant = agent_after_mistral_result(h, t, first);
+    int open = -1, write = first;
+    size_t image = 0;
+    for (int i = first; i < t->len; i++) {
+        const int *at = t->v + i;
+        int left = t->len - i;
+        if (image < images->count && images->spans[image].token_start == (uint32_t)i) {
+            images->spans[image++].token_start = (uint32_t)write;
+            open = -1;
+        }
+        if (i < end) {
+            agent_role role = agent_role_at(h, at, left);
+            if (role != AGENT_ROLE_OTHER || *at == tool_id) {
+                assistant = role == AGENT_ROLE_ASSISTANT;
+                open = -1;
+            } else if (agent_header_matches(&h->mistral_result_end, at, left)) {
+                assistant = true;
+                open = -1;
+            } else if (assistant && *at == controls->think_start) {
+                open = write;
+            } else if (assistant && *at == controls->think_end && open >= 0) {
+                /* Do not move anything before the chosen boundary. Mistral
+                 * omits both tags, DeepSeek uses a bare close, and Qwen
+                 * and GLM use an empty pair for a direct answer. */
+                bool clipped = open < start;
+                if (i >= start) write = clipped ? start : open + (empty_pair ? 1 : 0);
+                open = -1;
+                if (i >= start && (clipped || h->mistral_result_end.len)) continue;
+            }
+        }
+        t->v[write++] = *at;
+    }
+    int removed = t->len - write;
+    t->len = write;
+    return removed;
+}
+
 /* Restore a valid message frame when a bounded tail or the unsummarized
  * suffix starts within a single very long, already finished message. */
-static int agent_compact_chatml_fragment(agent_worker *w, const agent_chat_headers *headers,
-                                         ds4_tokens *compacted, int tail_start, int bottom) {
-    const int *v = w->transcript.v;
+static int agent_compact_chatml_fragment(ds4_engine *engine, const ds4_tokens *t,
+                                         const agent_chat_headers *headers,
+                                         ds4_tokens *compacted, int tail_start) {
+    const int bottom = t->len;
+    const int *v = t->v;
     agent_role at = agent_role_at(headers, v + tail_start, bottom - tail_start);
     if (at == AGENT_ROLE_END) {
         tail_start += headers->header[AGENT_ROLE_END].len;
@@ -10570,21 +10690,21 @@ static int agent_compact_chatml_fragment(agent_worker *w, const agent_chat_heade
                 int end = tail_start;
                 while (end < bottom &&
                        agent_role_at(headers, v + end, bottom - end) == AGENT_ROLE_OTHER) end++;
-                ds4_tokens span = {.v = w->transcript.v + tail_start, .len = end - tail_start};
-                char *fragment = ds4_kvstore_render_tokens_text(w->engine, &span, NULL);
-                ds4_chat_append_assistant_prefix(w->engine, compacted, DS4_THINK_NONE);
-                ds4_tokenize_text(w->engine, "[Excerpt from an earlier assistant message]\n", compacted);
-                ds4_tokenize_text(w->engine, fragment, compacted);
-                ds4_tokenize_rendered_chat(w->engine, "<|im_end|>\n", compacted);
+                ds4_tokens span = {.v = t->v + tail_start, .len = end - tail_start};
+                char *fragment = ds4_kvstore_render_tokens_text(engine, &span, NULL);
+                ds4_chat_append_assistant_prefix(engine, compacted, DS4_THINK_NONE);
+                ds4_tokenize_text(engine, "[Excerpt from an earlier assistant message]\n", compacted);
+                ds4_tokenize_text(engine, fragment, compacted);
+                ds4_tokenize_rendered_chat(engine, "<|im_end|>\n", compacted);
                 free(fragment);
                 tail_start = end;
                 if (end < bottom && agent_role_at(headers, v + end, bottom - end) == AGENT_ROLE_END)
                     tail_start += headers->header[AGENT_ROLE_END].len;
             } else {
-                agent_tokens_append_range(compacted, &w->transcript, i, i + n);
+                agent_tokens_append_range(compacted, t, i, i + n);
                 if (role == AGENT_ROLE_USER) {
                     ds4_tokens wrapper = {0};
-                    ds4_tokenize_text(w->engine, "<tool_response>\n", &wrapper);
+                    ds4_tokenize_text(engine, "<tool_response>\n", &wrapper);
                     if (agent_header_matches(&wrapper, v + i + n, bottom - i - n)) {
                         if (tail_start < i + n + wrapper.len) tail_start = i + n;
                         else agent_tokens_append_range(compacted, &wrapper, 0, wrapper.len);
@@ -10595,12 +10715,16 @@ static int agent_compact_chatml_fragment(agent_worker *w, const agent_chat_heade
             break;
         }
     }
-    if (tail_start > 0 && tail_start < bottom && v[tail_start-1] == ds4_token_eos(w->engine) &&
-        v[tail_start] == agent_special_token_id(w->engine, "\n"))
+    if (tail_start > 0 && tail_start < bottom && v[tail_start-1] == ds4_token_eos(engine) &&
+        v[tail_start] == agent_special_token_id(engine, "\n"))
         tail_start++;
     return tail_start;
 }
 
+/* Perform the full compaction exchange and rebuild the live DS4 session from
+ * the compacted transcript.  Any failure invalidates live KV because the model
+ * may have just seen private compaction instructions that are not part of the
+ * real conversation. */
 static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
                                             int *open_assistant, bool keep_call,
                                             char *err, size_t err_len) {
@@ -10643,7 +10767,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     free(prompt_text);
     ds4_chat_append_assistant_prefix(w->engine, &summary_suffix, DS4_THINK_NONE);
     const bool mistral = ds4_engine_is_mistral5(w->engine);
-    /* Mistral starts with [THINK] even for a direct reply. Leave room for
+    /* Mistral may start with [THINK] even for a direct reply. Leave room for
      * an empty pair rather than forcing an unrelated first token. */
     int prefix_limit = ctx - summary_suffix.len - summary_budget - 1;
     if (mistral) prefix_limit -= 2;
@@ -10837,57 +10961,71 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     free(summary_msg.ptr);
     free(summary.ptr);
 
-    int resumed_start = -1;
-    /* Generation resumes inside the SAME assistant message, including any
-     * partial word or code line. A synthetic user request to "continue" can
-     * make the model skip the unfinished fragment or start a different task. */
-    if (open_assistant && tail_start > *open_assistant) {
-        bool in_think = false;
-        for (int i = *open_assistant; i < tail_start; i++) {
-            if (w->transcript.v[i] == out.think_start) in_think = true;
-            if (w->transcript.v[i] == out.think_end) in_think = false;
-        }
-        resumed_start = compacted.len;
-        ds4_chat_append_assistant_prefix(w->engine, &compacted,
-            in_think ? DS4_THINK_HIGH : DS4_THINK_NONE);
-    } else if (tail_start < bottom && ds4_engine_is_qwen4(w->engine)) {
-        tail_start = agent_compact_chatml_fragment(w, &headers, &compacted, tail_start, bottom);
-    } else if (tail_start < bottom &&
-               !agent_after_mistral_result(&headers, &w->transcript, tail_start) &&
-               w->transcript.v[tail_start] != ds4_token_user(w->engine) &&
-               w->transcript.v[tail_start] != ds4_token_assistant(w->engine)) {
-        ds4_chat_append_message(w->engine, &compacted, "user",
-            "[Verbatim tail of the previous conversation; it may begin mid-message.]\n");
-    }
-    agent_free_chat_headers(&headers);
-    const int tail_dst_start = compacted.len;
-    if (open_assistant && resumed_start < 0)
-        resumed_start = tail_dst_start + *open_assistant - tail_start;
-    agent_tokens_append_range(&compacted, &w->transcript, tail_start, bottom);
-    agent_trace_tokens(w, "compacted_transcript", &compacted, 0);
-    if (compacted.len >= ctx - agent_compact_reserve_tokens(w) - 128) {
-        snprintf(err, err_len, "compacted conversation leaves no working room; use a larger --ctx");
-        ds4_tokens_free(&compacted);
-        ds4_tokens_free(&sys);
-        ds4_session_invalidate(w->session);
-        return false;
-    }
-
     agent_images kept = {0};
     size_t first_kept = 0;
     for (size_t i = 0; i < w->images.count; i++) {
         ds4_vision_span span = w->images.spans[i];
         if (span.token_start >= (uint32_t)tail_start &&
             (uint64_t)span.token_start + span.embedding.token_count <= (uint64_t)bottom) {
-            span.token_start = (uint32_t)(tail_dst_start + (int)span.token_start - tail_start);
             if (!kept.count) first_kept = i;
             agent_images_append(&kept, span, w->images.files[i]);
         }
     }
 
+    ds4_tokens recent = {0};
+    ds4_tokens_copy(&recent, &w->transcript);
+    if (mistral)
+        ds4_tokenize_rendered_chat(w->engine, "[TOOL_RESULTS]", &headers.header[AGENT_ROLE_TOOL]);
+    int removed = agent_compact_clean_tail(&recent, tail_start,
+        open_assistant ? *open_assistant : bottom, &headers, &out, tool_id,
+        agent_syntax_is_xml_tool_call(syntax), &kept);
+    const int resume = open_assistant ? *open_assistant - removed : -1;
+    int resumed_start = -1;
+    /* Generation resumes inside the SAME assistant message, including any
+     * partial word or code line. A synthetic user request to "continue" can
+     * make the model skip the unfinished fragment or start a different task. */
+    if (open_assistant && tail_start > resume) {
+        bool in_think = false;
+        for (int i = resume; i < tail_start; i++) {
+            if (recent.v[i] == out.think_start) in_think = true;
+            if (recent.v[i] == out.think_end) in_think = false;
+        }
+        resumed_start = compacted.len;
+        ds4_chat_append_assistant_prefix(w->engine, &compacted,
+            in_think ? DS4_THINK_HIGH : DS4_THINK_NONE);
+    } else if (tail_start < recent.len && ds4_engine_is_qwen4(w->engine)) {
+        tail_start = agent_compact_chatml_fragment(w->engine, &recent, &headers,
+                                                    &compacted, tail_start);
+    } else if (tail_start < recent.len &&
+               !agent_after_mistral_result(&headers, &recent, tail_start) &&
+               recent.v[tail_start] != ds4_token_user(w->engine) &&
+               recent.v[tail_start] != ds4_token_assistant(w->engine)) {
+        ds4_chat_append_message(w->engine, &compacted, "user",
+            "[Verbatim tail of the previous conversation; it may begin mid-message.]\n");
+    }
+    agent_free_chat_headers(&headers);
+    const int tail_dst_start = compacted.len;
+    if (open_assistant && resumed_start < 0)
+        resumed_start = tail_dst_start + resume - tail_start;
+    agent_tokens_append_range(&compacted, &recent, tail_start, recent.len);
+    for (size_t i = 0; i < kept.count; i++)
+        kept.spans[i].token_start = tail_dst_start + (int)kept.spans[i].token_start - tail_start;
+    const int tail_len = recent.len - tail_start;
+    ds4_tokens_free(&recent);
+    agent_trace_tokens(w, "compacted_transcript", &compacted, 0);
+    if (compacted.len >= ctx - agent_compact_reserve_tokens(w) - 128) {
+        snprintf(err, err_len, "compacted conversation leaves no working room; use a larger --ctx");
+        free(kept.spans);
+        free(kept.files);
+        ds4_tokens_free(&compacted);
+        ds4_tokens_free(&sys);
+        ds4_session_invalidate(w->session);
+        return false;
+    }
+
     if (interactive) agent_publishf(w,
         "\x1b[1;95mCOMPACTING\x1b[0m rebuilding context: old=%d summary+tail=%d tail=%d\n",
-        bottom, compacted.len, bottom - tail_start);
+        bottom, compacted.len, tail_len);
 
     if (agent_worker_sync_tokens(w, &compacted, &kept, true, err, err_len) != 0) {
         ds4_session_invalidate(w->session);
@@ -10910,7 +11048,6 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     pthread_mutex_lock(&w->mu);
     agent_hints_compacted(&w->hints);
     pthread_mutex_unlock(&w->mu);
-    agent_worker_note_system_prompt_seen(w);
     ds4_tokens_free(&sys);
     /* Do not insert an observation inside a response we are still emitting. */
     char *bash_update = open_assistant ? NULL : agent_bash_jobs_compaction_observation(w);
@@ -10923,9 +11060,9 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
                           strlen("\x1b[90mCOMPACTING added bash job update after rebuild\x1b[0m\n"));
         free(bash_update);
     }
-    agent_trace(w, "compacted reason=\"%s\" old=%d new=%d tail_start=%d tail=%d",
+    agent_trace(w, "compacted reason=\"%s\" old=%d new=%d tail_start=%d tail=%d removed_thinking=%d",
                 reason ? reason : "", bottom, w->transcript.len,
-                tail_start, bottom - tail_start);
+                tail_start, tail_len, removed);
     if (open_assistant) *open_assistant = resumed_start;
     return true;
 }
@@ -11129,15 +11266,19 @@ static bool agent_stream_can_escape_loop(const agent_stream_renderer *s) {
            !s->dsml_start_len && !s->renderer->utf8_pending_len;
 }
 
+static bool agent_loop_escaping_enabled(agent_worker *w) {
+    pthread_mutex_lock(&w->mu);
+    bool enabled = w->cfg->loop_escaping;
+    pthread_mutex_unlock(&w->mu);
+    return enabled;
+}
+
 /* Return 1 after closing a loop, 0 to keep sampling, -1 on failure. */
 static int worker_break_thinking_loop(agent_worker *w, agent_stream_renderer *stream,
                                       int start, int max_tokens, int *generated,
                                       double t0, char *err, size_t err_len) {
     if (start < 0 || start >= w->transcript.len) return 0;
-    pthread_mutex_lock(&w->mu);
-    bool enabled = w->cfg->loop_escaping;
-    pthread_mutex_unlock(&w->mu);
-    if (!enabled) return 0;
+    if (!agent_loop_escaping_enabled(w)) return 0;
 
     int period = agent_thinking_period(w->transcript.v + start, w->transcript.len - start);
     if (!period) return 0;
@@ -11168,8 +11309,8 @@ static int worker_break_thinking_loop(agent_worker *w, agent_stream_renderer *st
 static int worker_run_turn(agent_worker *w, const char *user_text) {
     agent_config *cfg = w->cfg;
     ds4_think_mode think_mode = effective_think_mode(cfg);
-    const bool sample_tool_syntax = ds4_engine_is_qwen4_35b(w->engine) ||
-                                    ds4_engine_is_mistral5(w->engine);
+    const bool mistral = ds4_engine_is_mistral5(w->engine);
+    const bool sample_tool_syntax = ds4_engine_is_qwen4_35b(w->engine) || mistral;
     pthread_mutex_lock(&w->mu);
     w->interrupt = false;
     w->status.error[0] = '\0';
@@ -11188,7 +11329,10 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         agent_set_error(w, compact_err[0] ? compact_err : "context compaction failed");
         return 1;
     }
-    agent_worker_maybe_append_datetime_context(w);
+    if (!w->datetime_context_injected) {
+        agent_append_session_context(w, &w->transcript, true);
+        w->datetime_context_injected = true;
+    }
     agent_worker_append_hints_context(w);
     if (w->chatlog_needs_prompt) {
         ds4_chat_append_message(w->engine, &w->transcript, "system", chatlog_instruction);
@@ -11228,6 +11372,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
      * after a DSML stanza completes we terminate that assistant message, append
      * the tool result as a tool message, then ask the model to continue. */
     int carried_generation = 0, longest_tool = 0;
+    agent_tool_loop loop = {0};
     bool resume_assistant = false, resume_in_think = false;
     int resume_start = 0;
     for (int tool_round = 0; ; tool_round++) {
@@ -11246,11 +11391,13 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         }
         if (!resume_assistant) {
             ds4_session_begin_sampling(w->session, cfg->gen.sampling.presence_penalty);
-            agent_worker_maybe_append_system_prompt_reminder(w);
             agent_worker_append_hints_context(w);
         }
         int assistant_start = resume_assistant ? resume_start : w->transcript.len;
-        if (!resume_assistant)
+        /* Mistral has no assistant header. MODEL_SETTINGS requests the
+         * effort, but the model can also answer or call a tool directly.
+         * Let the stream parser enter thinking on a sampled [THINK]. */
+        if (!resume_assistant && !mistral)
             ds4_chat_append_assistant_prefix(w->engine, &w->transcript, think_mode);
 
         const ds4_tokens *prompt_for_sync = &w->transcript;
@@ -11322,7 +11469,8 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         }
 
         bool use_color = isatty(STDOUT_FILENO) != 0;
-        bool in_think = resume_assistant ? resume_in_think : ds4_think_mode_enabled(think_mode);
+        bool in_think = resume_assistant ? resume_in_think :
+                        !mistral && ds4_think_mode_enabled(think_mode);
         resume_assistant = false;
         agent_token_renderer renderer = {
             .engine = w->engine,
@@ -11362,6 +11510,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         pthread_mutex_unlock(&w->mu);
 
         int thinking_start = in_think ? assistant_start : -1;
+        int thinking_tokens = 0;
         int next_loop_check = 0;
         bool status_greedy_sampling = false;
         while (generated < max_tokens && !worker_should_interrupt(w)) {
@@ -11483,6 +11632,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
 
                 if (ds4_token_is_thinking_control(w->engine, token))
                     thinking_start = stream.in_think ? w->transcript.len : -1;
+                else if (stream.in_think) thinking_tokens++;
                 const bool next_greedy =
                     !sample_tool_syntax && agent_stream_wants_greedy_sampling(&stream);
                 if (next_greedy != status_greedy_sampling) {
@@ -11697,6 +11847,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
 
         agent_tool_observation observation;
         agent_tool_observation_init(&observation);
+        char round[41] = {0};
         if (early_tool_error) {
             const char *event = "Edit rejected before execution";
             chatlog_record(&w->chatlog, "event", event, strlen(event));
@@ -11726,8 +11877,19 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                 agent_glm_syntax_reminder : tool_syntax == AGENT_TOOL_SYNTAX_DSML41 ?
                 agent_dsml41_syntax_reminder : agent_dsml_syntax_reminder);
         } else {
+            if (!carried_generation && agent_loop_escaping_enabled(w))
+                agent_loop_begin_round(round, &w->transcript, assistant_start, thinking_tokens);
             agent_tool_observation_free(&observation);
-            observation = agent_execute_tool_observation(w, &dsml.calls);
+            observation = agent_execute_tool_observation(w, &dsml.calls, round);
+        }
+        if (round[0] && !agent_loop_escaping_enabled(w)) round[0] = 0;
+        if (agent_loop_record_round(&loop, round) == 3) {
+            agent_trace(w, "tool loop copies=3 thinking=%d generated=%d", thinking_tokens, generated);
+            agent_publish_system_status(w, "Repeated reasoning and tool results. Asking the model to change approach.");
+            agent_tool_observation_puts(&observation,
+                "\n[Agent reminder] You repeated the same reasoning and tool calls three times "
+                "and got the same results. Unless you are deliberately monitoring something, "
+                "use the result above and take a different next step.\n");
         }
         int projected_tokens = 0;
         int result_reserve = agent_tool_result_reserve_tokens(w);
@@ -11787,6 +11949,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
 
         char *queued_user = worker_request_queued_user_drain(w);
         if (queued_user && queued_user[0]) {
+            loop.copies = 0;
             agent_trace_text(w, "queued_user", queued_user, strlen(queued_user));
             if (!agent_worker_append_user(w, queued_user, compact_err, sizeof(compact_err))) {
                 free(queued_user);
@@ -11805,6 +11968,11 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             pthread_mutex_unlock(&w->mu);
         }
         free(queued_user);
+        if (loop.copies > 3 && agent_loop_escaping_enabled(w)) {
+            agent_trace(w, "tool loop copies=%d pausing", loop.copies);
+            agent_set_error(w, "Paused after the same reasoning, tool calls and results repeated despite a reminder.");
+            return 1;
+        }
         continue;
 
 observation_error:
@@ -12092,8 +12260,14 @@ static void worker_run_deferred_save(agent_worker *w) {
     agent_set_status(w, AGENT_WORKER_IDLE);
 }
 
+#include "ds4_agent_api.h"
+
 static void worker_run_deferred_compact(agent_worker *w) {
     if (!worker_take_compact_requested(w)) return;
+    if (w->api) {
+        if (api_compact(w) || worker_should_interrupt(w)) api_idle(w);
+        return;
+    }
     if (!agent_worker_has_user_session(w)) {
         agent_publishf(w, "\ncompact skipped: nothing to compact\n");
         return;
@@ -12131,15 +12305,15 @@ static void *worker_main(void *arg) {
                 w->cfg->engine.model_path ? w->cfg->engine.model_path : "",
                 w->cfg->gen.trace_path ? w->cfg->gen.trace_path : "");
     char init_err[160] = {0};
-    bool init_ok = agent_worker_wait_distributed_route(w, init_err, sizeof(init_err));
-    if (init_ok && !w->cfg->gen.raw_prompt)
+    bool init_ok = w->api || agent_worker_wait_distributed_route(w, init_err, sizeof(init_err));
+    if (init_ok && !w->api && !w->cfg->gen.raw_prompt)
         init_ok = agent_worker_reset_to_sysprompt(w, init_err, sizeof(init_err));
     if (!init_ok) {
         agent_set_error(w, init_err[0] ? init_err : "failed to initialize system prompt");
     }
     if (w->cfg->gen.raw_prompt)
         agent_trace(w, "raw one-shot prompt mode: skipping agent system prompt");
-    else
+    else if (!w->api)
         agent_trace_tokens(w, "initial_system_prompt", &w->transcript, 0);
     pthread_mutex_lock(&w->mu);
     w->initialized = true;
@@ -12184,7 +12358,9 @@ static void *worker_main(void *arg) {
         w->cmd_text = NULL;
         pthread_mutex_unlock(&w->mu);
 
-        if (w->cfg->gen.raw_prompt)
+        if (w->api)
+            api_turn(w, cmd);
+        else if (w->cfg->gen.raw_prompt)
             worker_run_raw_prompt(w, cmd);
         else
             worker_run_turn(w, cmd);
@@ -12304,7 +12480,7 @@ static void worker_consume(agent_worker *w, char **out, size_t *out_len, agent_s
         w->out_len = 0;
         w->out_cap = 0;
     }
-    w->status.ctx_used = w->transcript.len;
+    if (!w->api) w->status.ctx_used = w->transcript.len;
     w->status.ctx_size = agent_worker_effective_ctx_size(w);
     w->status.power_percent = worker_status_power_locked(w);
     if (status) *status = w->status;
@@ -12314,7 +12490,7 @@ static void worker_consume(agent_worker *w, char **out, size_t *out_len, agent_s
 
 static void worker_get_status(agent_worker *w, agent_status *status) {
     pthread_mutex_lock(&w->mu);
-    w->status.ctx_used = w->transcript.len;
+    if (!w->api) w->status.ctx_used = w->transcript.len;
     w->status.ctx_size = agent_worker_effective_ctx_size(w);
     w->status.power_percent = worker_status_power_locked(w);
     *status = w->status;
@@ -12332,7 +12508,7 @@ static bool worker_is_idle(agent_worker *w) {
 
 static bool worker_is_initialized(agent_worker *w, agent_status *status) {
     pthread_mutex_lock(&w->mu);
-    w->status.ctx_used = w->transcript.len;
+    if (!w->api) w->status.ctx_used = w->transcript.len;
     w->status.ctx_size = agent_worker_effective_ctx_size(w);
     w->status.power_percent = worker_status_power_locked(w);
     if (status) *status = w->status;
@@ -12393,8 +12569,7 @@ static void agent_progress_append(char *buf, size_t len, size_t *pos,
 }
 
 static void build_prompt_text(const agent_status *st, char *buf, size_t len) {
-    (void)st;
-    snprintf(buf, len, "ds4-agent> ");
+    snprintf(buf, len, "%s", st && st->api ? "ds4-agent [API]> " : "ds4-agent> ");
 }
 
 static void agent_progress_bar(int done, int total, double tps,
@@ -12469,6 +12644,13 @@ static void build_status_text(const agent_status *st, char *buf, size_t len) {
     agent_format_ctx_size(st->ctx_used, used, sizeof(used));
     agent_format_ctx_size(st->ctx_size, total_ctx, sizeof(total_ctx));
     agent_power_status_suffix(st, power, sizeof(power));
+    if (st->api) {
+        const char *activity = st->state == AGENT_WORKER_COMPACTING ? "compacting" :
+            st->state == AGENT_WORKER_ERROR ? "error" :
+            st->state == AGENT_WORKER_IDLE ? "ready" : "request in progress";
+        snprintf(buf, len, "API | ctx ~%s/%s | %s", used, total_ctx, activity);
+        return;
+    }
 
     switch (st->state) {
     case AGENT_WORKER_PREFILL: {
@@ -13603,6 +13785,10 @@ static void editor_cancel_input_with_hint(agent_editor *ed,
 static void runtime_help(void) {
     puts("Commands:");
     puts("  /help        Show this help.");
+    puts("  /connect HOST PORT [KEY [MODEL]]  Use a Chat Completions server at /v1.");
+    puts("  /connect BASE_URL MODEL [KEY]     Send this chat on the next request.");
+    puts("  /connect     Return to the last endpoint. Use - for no key or @DS4_API_KEY.");
+    puts("  /local [GGUF]  Continue locally. Specify a file if started with --api.");
     puts("  /save        Save the current session.");
     puts("  /compact     Compact the current session context now.");
     puts("  /list        List saved sessions.");
@@ -13670,7 +13856,11 @@ static int agent_worker_init(agent_worker *w, ds4_engine *engine, agent_config *
     int old_flags;
     set_nonblock(w->wake_fd[0], true, &old_flags);
     set_nonblock(w->wake_fd[1], true, &old_flags);
-    if (ds4_session_create(&w->session, engine, cfg->gen.ctx_size) != 0) {
+    if (cfg->api_base) {
+        if (!api_open(w, cfg->api_base, cfg->engine.model_path, getenv("DS4_API_KEY"))) return -1;
+        w->status.api = true;
+        api_usage(w);
+    } else if (ds4_session_create(&w->session, engine, cfg->gen.ctx_size) != 0) {
         fprintf(stderr, "ds4-agent: session backend is required\n");
         return -1;
     }
@@ -13712,6 +13902,11 @@ static void agent_worker_free(agent_worker *w) {
     agent_bash_jobs_free(w);
     ds4_web_free(w->web);
     ds4_session_free(w->session);
+    api_free(w->connection);
+    if (w->local_path) {
+        ds4_engine_close(w->engine);
+        free(w->local_path);
+    }
     ds4_tokens_free(&w->transcript);
     agent_images_free(&w->images);
     chatlog_close(&w->chatlog);
@@ -13812,13 +14007,29 @@ static bool agent_prompt_yes_no(const char *prompt) {
     return agent_prompt_yes_no_ex(prompt, NULL, NULL);
 }
 
+/* A native save needs the API suffix in the local model's format. Keep
+ * the API selected so that saving does not change the next turn. */
+static bool agent_save_interactive(agent_worker *w, char *err, size_t cap) {
+#ifdef DS4_AGENT_CURL
+    if (w->api) {
+        if (!w->engine || !api_import(w, err, cap)) return false;
+        bool ok = agent_worker_save_session(w, err, cap);
+        w->api = w->connection;
+        w->status.api = true;
+        api_usage(w);
+        return ok;
+    }
+#endif
+    return agent_worker_save_session(w, err, cap);
+}
+
 /* Ask before discarding a dirty user session.  Fresh sessions that contain only
  * the system prompt are deliberately ignored. */
 static bool agent_maybe_save_before_leaving_session(agent_worker *w) {
     if (!agent_worker_needs_save(w)) return true;
     if (!agent_prompt_yes_no("Save current session? (y/n) ")) return true;
     char err[160] = {0};
-    if (agent_worker_save_session(w, err, sizeof(err))) return true;
+    if (agent_save_interactive(w, err, sizeof(err))) return true;
     printf("save failed: %s\n", err);
     return agent_prompt_yes_no("Continue anyway? (y/n) ");
 }
@@ -13833,10 +14044,11 @@ typedef enum {
  * restored, declining the save can terminate immediately and let the OS reclaim
  * model/Metal resources instead of waiting for orderly teardown. */
 static agent_exit_save_result agent_maybe_save_before_exiting(agent_worker *w) {
+    if (w->api && !w->engine) return AGENT_EXIT_CLEAN;
     if (!agent_worker_needs_save(w)) return AGENT_EXIT_CLEAN;
     if (!agent_prompt_yes_no("Save current session? (y/n) ")) return AGENT_EXIT_NOW;
     char err[160] = {0};
-    if (agent_worker_save_session(w, err, sizeof(err))) return AGENT_EXIT_CLEAN;
+    if (agent_save_interactive(w, err, sizeof(err))) return AGENT_EXIT_CLEAN;
     printf("save failed: %s\n", err);
     return agent_prompt_yes_no("Continue anyway? (y/n) ") ?
         AGENT_EXIT_NOW : AGENT_EXIT_CANCEL;
@@ -14013,7 +14225,13 @@ static int run_agent_non_interactive(ds4_engine *engine, agent_config *cfg) {
      * loop exit.  This keeps stdout complete without adding another protocol. */
     char *out = NULL;
     size_t out_len = 0;
-    worker_consume(&worker, &out, &out_len, NULL);
+    /* The worker can fail between the last consume and the idle check. */
+    agent_status final;
+    worker_consume(&worker, &out, &out_len, &final);
+    if (!rc && final.state == AGENT_WORKER_ERROR) {
+        fprintf(stderr, "ds4-agent: %s\n", final.error[0] ? final.error : "worker error");
+        rc = 1;
+    }
     if (out && out_len) {
         write_all(STDOUT_FILENO, out, out_len);
         fflush(stdout);
@@ -14264,13 +14482,29 @@ static int run_agent(ds4_engine *engine, agent_config *cfg) {
                     /* Empty input: just reopen the editor. */
                 } else if (!strcmp(cmd, "/help")) {
                     runtime_help();
+                } else if (agent_slash_command_with_args(cmd, "/connect") ||
+                           agent_slash_command_with_args(cmd, "/local")) {
+                    bool connect = cmd[1] == 'c';
+                    char *arg = cmd + (connect ? 8 : 6);
+                    arg += strspn(arg, " \t");
+                    if (busy || queue.len || initial_pending) {
+                        puts("Wait for the current turn and queued prompts to finish before switching.");
+                    } else if (connect) api_connect(&worker, arg);
+                    else api_local(&worker, arg);
+                } else if (worker.api && !busy && !strcmp(cmd, "/new")) {
+                    if (!worker.engine || agent_maybe_save_before_leaving_session(&worker))
+                        api_new(&worker);
+                } else if (worker.api && agent_slash_command_known(cmd) &&
+                           strcmp(cmd, "/compact") && strcmp(cmd, "/quit") && strcmp(cmd, "/exit") &&
+                           (strcmp(cmd, "/save") || busy || !worker.engine)) {
+                    puts("This command requires local inference. Use /local to return.");
                 } else if (!strcmp(cmd, "/save")) {
                     if (busy) {
                         worker_request_save(&worker);
                         printf("save scheduled at next safe point\n");
                     } else {
                         char err[160] = {0};
-                        if (!agent_worker_save_session(&worker, err, sizeof(err)))
+                        if (!agent_save_interactive(&worker, err, sizeof(err)))
                             printf("save failed: %s\n", err);
                     }
                 } else if (!strcmp(cmd, "/compact")) {
@@ -14527,6 +14761,13 @@ static int run_agent(ds4_engine *engine, agent_config *cfg) {
 #ifndef DS4_AGENT_TEST_NO_MAIN
 int main(int argc, char **argv) {
     agent_config cfg = parse_options(argc, argv);
+#ifdef DS4_AGENT_CURL
+    if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
+        fprintf(stderr, "ds4-agent: libcurl initialization failed\n");
+        return 1;
+    }
+    atexit(curl_global_cleanup);
+#endif
     if (cfg.chdir_path) {
         struct stat st;
         if (stat(cfg.chdir_path, &st) != 0) {
@@ -14576,7 +14817,7 @@ int main(int argc, char **argv) {
             if (ds4_engine_create_with_gpu_config(
                     &engine, &cfg.engine, &gpu_cfg) != 0) return 1;
         }
-    } else if (ds4_engine_open(&engine, &cfg.engine) != 0) {
+    } else if (!cfg.api_base && ds4_engine_open(&engine, &cfg.engine) != 0) {
         return 1;
     }
     if (ds4_think_mode_level(cfg.gen.think_mode) >= 0 && !ds4_engine_is_deepseek41(engine)) {
