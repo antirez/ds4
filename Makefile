@@ -1574,6 +1574,10 @@ mxfp4-dot-test: tests/test_mxfp4_dot.c
 test-download-model:
 	python3 tests/test_model_download.py
 
+ifeq ($(UNAME_S),Darwin)
+test-mistral5: tests/test_metal_session_batch
+endif
+
 .PHONY: test-mistral5
 test-mistral5: ds4 ds4-agent
 	$(MAKE) -C gguf-tools quants-shared
