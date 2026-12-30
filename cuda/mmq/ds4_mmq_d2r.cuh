@@ -51,9 +51,11 @@ int ds4_mmq_q8_0_dense_d2r_launch(
 
 // M5 Q8 codes followed by their half scales. Pass one for unsplit
 // tiles, otherwise the number of blocks in the reference MMQ grid.
+// Width is the column tile used by that grid, padded for one-tile batches.
+// A row slice can provide the byte offset to its first scale explicitly.
 int ds4_mmq_q8_0_prompt_d2r_launch(
         const void *packed, const void *q8, float *out,
-        int M, int N, int K, int batches, int blocks, cudaStream_t stream);
+        int M, int N, int K, int batches, int blocks, int width, cudaStream_t stream, unsigned scale_offset);
 
 int ds4_mmq_iq2_xxs_moe_d2r_pair_launch(
     const void    * gate_soa,

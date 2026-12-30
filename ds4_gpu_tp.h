@@ -17,6 +17,8 @@ extern "C" {
 /* Keep the reference Stream-K reduction boundaries even when the
  * expert kernels consume several complete prompt tiles together. */
 #define DS4_M5_TP_PROMPT_ROWS 512u
+/* Bytes per row, used to address whole block-major MMQ tiles. */
+#define DS4_M5_TP_Q8_STRIDE(cols) ((cols) / 32u * 36u)
 
 typedef int (*ds4_gpu_tp_exchange_fn)(void *ud, uint32_t layer, uint32_t gate, uint64_t seq);
 typedef int (*ds4_gpu_tp_batch_exchange_fn)(void *ud, uint32_t layer,
@@ -34,6 +36,14 @@ int ds4_gpu_tp_init(uint32_t rank, ds4_gpu_tensor *slab,
                     ds4_gpu_tp_exchange_fn fn, void *ud);
 void ds4_gpu_tp_shutdown(void);
 int ds4_gpu_tp_failed(void);
+
+/* The first cut rows of the shared projection live on the left, the
+ * rest on the right. Both start at the same byte offset. */
+typedef struct {
+    const ds4_gpu_tensor *left, *right;
+    uint32_t cut, offset;
+} ds4_m5_tp_add;
+
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
 int ds4_gpu_tp_mark_ready(void);
 int ds4_gpu_tp_wait_ready(void);
@@ -64,11 +74,17 @@ int ds4_gpu_m5_tp_q2_prompt(ds4_gpu_tensor *out, ds4_gpu_tensor *partial, ds4_gp
 int ds4_gpu_m5_tp_prepare(const void *map, uint64_t size, uint64_t offset,
                            uint32_t type, uint32_t cols, uint32_t rows);
 int ds4_gpu_m5_tp_local_q8(void);
+/* Pack 9 to 8192 rows into disjoint storage for transfer or projection. */
+int ds4_gpu_m5_tp_pack_prompt(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+        uint32_t tokens, uint32_t cols, int sqrelu, float clamp);
 /* Optional scratch must be disjoint from all inputs and outputs. A
- * single full projection may use it for staging the original Q8 blocks. */
+ * single full projection may use it for staging the original Q8 blocks.
+ * Prequantized inputs use 512-row tiles when divisible, otherwise
+ * one tile spanning the batch. Include writable MMQ tail padding. */
 int ds4_gpu_m5_prompt_q8(ds4_gpu_tensor *const *out, const ds4_gpu_tensor *x,
         const void *map, uint64_t size, const uint64_t *offsets, const uint32_t *rows,
-        uint32_t count, uint32_t tokens, uint32_t cols, uint32_t half_mask, ds4_gpu_tensor *scratch);
+        uint32_t count, uint32_t tokens, uint32_t cols, uint32_t half_mask, ds4_gpu_tensor *scratch,
+        int prequantized);
 #endif
 int ds4_gpu_tp_gate_encode(uint32_t layer, uint32_t gate);
 void ds4_gpu_tp_set_batch_exchange(ds4_gpu_tp_batch_exchange_fn fn);
@@ -93,6 +109,8 @@ int ds4_gpu_tp_gate_prefetch_plan(uint32_t gate,
  * estimates per bucket for Q8_0 rescoring, only in the proposer. */
 #define DS4_M5_PCA_NOMINEES 8192
 #define DS4_M5_PCA_COUNT 2048
+#define DS4_M5_PCA_SAMPLE_COUNT 4096
+#define DS4_M5_PCA_RECENT 4
 /* A local superset of every token that can survive min-p >= 0.02
  * at temperature 1. Overflow or exceptional values require a full row. */
 #define DS4_M5_TP_CANDIDATES 256
@@ -110,10 +128,17 @@ typedef struct {
 } ds4_m5_tp_conv;
 int ds4_gpu_m5_tp_conv4(const ds4_m5_tp_conv qkv[3], const void *map, uint64_t size,
                          uint32_t rows);
+/* A paired mixer prepares the FFN input without writing the residual.
+ * When the shared result arrives, replay its update before the FFN's. */
+typedef struct {
+    const ds4_gpu_tensor *u;
+    uint64_t write, retain;
+} ds4_m5_tp_mixer;
 int ds4_gpu_m5_tp_wr_write_read(ds4_gpu_tensor *out, ds4_gpu_tensor *R,
-        const ds4_gpu_tensor *u, const ds4_gpu_tensor *add, const void *map, uint64_t size,
+        const ds4_gpu_tensor *u, const ds4_m5_tp_add *add, const void *map, uint64_t size,
         uint64_t write, uint64_t retain, uint64_t read, uint64_t norm, uint32_t T,
-        float eps, float forget, ds4_gpu_tensor *route, uint64_t sc_read, uint64_t sc_norm);
+        float eps, float forget, ds4_gpu_tensor *route, uint64_t sc_read, uint64_t sc_norm,
+        const ds4_m5_tp_mixer *mixer, int quantize);
 /* Uses qkv[].out, dec and beta as scratch. A non-null snap stores state
  * and qkv[].snap history at each interior 512-row boundary. */
 int ds4_gpu_m5_tp_prompt_gdp(const ds4_m5_tp_conv qkv[3], ds4_gpu_tensor *out,
@@ -124,7 +149,9 @@ int ds4_gpu_m5_tp_prompt_gdp(const ds4_m5_tp_conv qkv[3], ds4_gpu_tensor *out,
 int ds4_gpu_m5_tp_gdp_join(ds4_gpu_tensor *out, const ds4_gpu_tensor *left,
                            const ds4_gpu_tensor *right, const void *map, uint64_t size,
                            uint64_t offset, uint32_t rows, uint32_t shift, float eps);
-void ds4_gpu_m5_tp_verify(int active);
+/* Use decode reductions for wider blocks. For a nonzero sibling
+ * the last physical row resumes the prefix just before that row. */
+void ds4_gpu_m5_tp_verify(int wide, uint32_t sibling);
 /* Both ranks derive the same row split from the router IDs. The
  * shared expert may give extra work to the less busy rank. */
 int ds4_gpu_m5_tp_shared_q8(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,

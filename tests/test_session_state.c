@@ -354,6 +354,70 @@ static void test_m5_tp_suffix_drafts(void) {
     g_ds4_shape = saved;
 }
 
+/* Only the current prefix may seed the proposal shortlist. The first
+ * sample counts toward both the lookback and its bucket's capacity. */
+static void test_m5_tp_recent(void) {
+    const ds4_shape saved = g_ds4_shape;
+    g_ds4_shape = DS4_SHAPE_MISTRAL5_FLASH;
+    enum { G = DS4_M5_PCA_NOMINEES / 32, R = DS4_M5_PCA_RECENT };
+    int32_t ids[R][G], want[R][G];
+    int tokens[514];
+    ds4_tokens history = {.v = tokens, .len = 514};
+    memset(tokens, -1, sizeof(tokens));
+    tokens[2] = 15;
+    tokens[3] = 16;
+    tokens[504] = DS4_N_VOCAB + 23;
+    for (int i = 0; i <= R; ++i) tokens[512-i] = i*G+7;
+    tokens[513] = tokens[512];
+    assert(ds4_gpu_init());
+    ds4_m5_gpu_graph *g = xcalloc(1, sizeof(*g));
+    g->mtp_logits = ds4_gpu_tensor_alloc(64 + sizeof(ids));
+    assert(g->mtp_logits && m5_tp_recent(g, &history, 7+G));
+    assert(ds4_gpu_tensor_read(g->mtp_logits, 64, ids, sizeof(ids)));
+    memset(want, -1, sizeof(want));
+    want[0][16] = 16;
+    for (int i = 0; i < R; ++i) want[i][7] = 7 + (i < 2 ? 1-i : i)*G;
+    assert(!memcmp(want, ids, sizeof(want)));
+    history.len = 3;
+    assert(m5_tp_recent(g, &history, 13));
+    assert(ds4_gpu_tensor_read(g->mtp_logits, 64, ids, sizeof(ids)));
+    memset(want, -1, sizeof(want));
+    want[0][13] = 13;
+    want[0][15] = 15;
+    assert(!memcmp(want, ids, sizeof(want)));
+    ds4_gpu_tensor_free(g->mtp_logits);
+    free(g);
+    ds4_gpu_cleanup();
+    g_ds4_shape = saved;
+}
+
+static void test_m5_tp_rank_sample(void) {
+    sample_candidate pair[] = {
+        {.id = 4, .logit = 0, .prob = 1},
+        {.id = 71, .logit = 0, .prob = 1},
+    };
+    int token = 4, other = -1;
+    float vote = 0;
+    m5_tp_rank_sample(pair, 1, 0.9f, 1, &token, &other, &vote);
+    assert(token == 4 && other == -1 && vote == 0);
+    for (int i = 0; i <= 16; ++i) {
+        token = 4;
+        other = -1;
+        vote = 0;
+        m5_tp_rank_sample(pair, 2, i / 16.f, 0.5f, &token, &other, &vote);
+        assert(token == (i <= 8 ? 4 : 71));
+        assert(other == (i <= 8 ? 71 : 4));
+        assert(vote > 0 && vote <= 0.5f);
+    }
+    pair[0].logit = -80;
+    pair[0].prob = expf(-80);
+    token = 71;
+    other = -1;
+    vote = -1;
+    m5_tp_rank_sample(pair, 2, 0, 0.75f, &token, &other, &vote);
+    assert(token == 71 && other == 4 && isfinite(vote));
+}
+
 static void test_m5_tp_sampling(void) {
     const ds4_shape saved = g_ds4_shape;
     g_ds4_shape = DS4_SHAPE_MISTRAL5_FLASH;
@@ -1122,6 +1186,8 @@ int main(void) {
     test_m5_mtp_rewind();
 #ifdef DS4_HAS_MISTRAL5_GPU
     test_m5_tp_suffix_drafts();
+    test_m5_tp_recent();
+    test_m5_tp_rank_sample();
     test_m5_tp_sampling();
     test_m5_greedy_scores();
 #endif

@@ -425,12 +425,13 @@ static void check_extended_gate_schedule(void) {
             const uint64_t stride = DS4_TP_M5_COPY_ROWS * tp.vec_bytes;
             assert(ds4_tp_slab_batch_out_offset(&tp, 187) + stride <= tp.batch_in_off);
             assert(ds4_tp_slab_batch_in_offset(&tp, 187) + stride <= tp.mbox_in_off);
-            assert(tp.batch_in_off - tp.batch_out_off == DS4_TP_M5_WINDOW_ROWS * tp.vec_bytes);
-            assert(tp.mbox_in_off - tp.batch_in_off == DS4_TP_M5_WINDOW_ROWS * tp.vec_bytes);
+            const uint64_t window = DS4_TP_M5_WINDOW_ROWS * (tp.vec_bytes + DS4_TP_M5_LATENT * sizeof(float));
+            assert(tp.batch_in_off - tp.batch_out_off == window);
+            assert(tp.mbox_in_off - tp.batch_in_off == window);
             assert(ds4_tp_slab_size(&tp) == ds4_tp_slab_bytes(94, id.n_embd) +
-                   2u * (DS4_TP_M5_WINDOW_ROWS - 188u * DS4_TP_BATCH_MAX_ROWS) * tp.vec_bytes);
+                   2u * (window - 188u * DS4_TP_BATCH_MAX_ROWS * tp.vec_bytes));
             assert(!ds4_tp_prompt_split_active(&tp));
-            assert(!ds4_tp_exchange_prompt(&tp, 0, 512 * tp.vec_bytes, 512 * tp.vec_bytes, 0));
+            assert(!ds4_tp_exchange_prompt(&tp, 0, 512 * tp.vec_bytes, 512 * tp.vec_bytes, 0, 0));
         }
         close(fd[0]);
         close(fd[1]);
@@ -537,16 +538,27 @@ int main(void) {
     assert(memcmp(cmd.tokens, tokens, sizeof(tokens)) == 0);
     ds4_tp_command_free(&cmd);
     for (uint32_t flags = 0; flags <= DS4_TP_VERIFY_FLAGS; flags++) {
-        /* A seed block without a lockstep proposal is meaningless. */
-        const bool valid = (flags & DS4_TP_VERIFY_MIN_P) ? flags == DS4_TP_VERIFY_MIN_P :
-                           !(flags & DS4_TP_VERIFY_DSPARK_SEED) ||
-                           (flags & DS4_TP_VERIFY_DSPARK_TP);
+        /* Three rows can hold only an alternative to the second token. */
+        const bool valid = flags == DS4_TP_VERIFY_MIN_P ||
+            flags == (DS4_TP_VERIFY_MIN_P | (1u << DS4_TP_VERIFY_SIBLING_SHIFT)) ||
+            (!(flags & (DS4_TP_VERIFY_MIN_P | DS4_TP_VERIFY_SIBLING)) &&
+             (!(flags & DS4_TP_VERIFY_DSPARK_SEED) || (flags & DS4_TP_VERIFY_DSPARK_TP)));
         assert(ds4_tp_send_verify_flags(&leader, 42, tokens, 3, flags) == valid);
         if (!valid) continue;
         assert(ds4_tp_recv_command(&worker, &cmd, err, sizeof(err)));
         assert(cmd.type == DS4_TP_FRAME_VERIFY && cmd.n_tokens == 3 &&
                cmd.session_id == 42 && (uint32_t)cmd.value == flags);
         assert(!memcmp(cmd.tokens, tokens, sizeof(tokens)));
+        ds4_tp_command_free(&cmd);
+    }
+    const int branch[9] = {0, 1, 2, 3, 4};
+    for (unsigned j = 1; j <= 3; j++) {
+        const uint32_t flags = DS4_TP_VERIFY_MIN_P | (j << DS4_TP_VERIFY_SIBLING_SHIFT);
+        assert(!ds4_tp_send_verify_flags(&leader, 42, branch, 9, flags));
+        assert(!ds4_tp_send_verify_flags(&leader, 42, branch, j + 1, flags));
+        assert(ds4_tp_send_verify_flags(&leader, 42, branch, j + 2, flags));
+        assert(ds4_tp_recv_command(&worker, &cmd, err, sizeof(err)));
+        assert((uint32_t)cmd.value == flags && cmd.n_tokens == j + 2);
         ds4_tp_command_free(&cmd);
     }
     assert(!ds4_tp_send_verify_flags(&leader, 42, tokens, 3, DS4_TP_VERIFY_FLAGS + 1u));

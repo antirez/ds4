@@ -2706,6 +2706,8 @@ struct m5_q8_cache_entry {
     void *data;
     uint64_t bytes;
     const uint16_t *order;
+    const uint16_t *scale_table;
+    unsigned column_pitch;
 };
 static std::unordered_map<const void *, m5_q8_cache_entry> g_m5_q8_cache;
 static std::unordered_map<const void *, unsigned *> g_m5_up_order;
@@ -2763,7 +2765,7 @@ static bool m5_router_view(const float *w, const uint16_t **view) {
         return false;
     }
     if (flag) { (void)cudaFree(data); data = NULL; }
-    g_m5_q8_cache[w] = {data, bytes, NULL};
+    g_m5_q8_cache[w] = {data, bytes, NULL, NULL, 0};
     *view = data;
     return true;
 }
@@ -2780,7 +2782,69 @@ static __global__ void m5_q8_order_kernel(uint16_t *order, const uint16_t *scale
     order[blockIdx.x * 32 + dst] = row | (active ? 0u : 0x8000u);
 }
 
+/* Each distinct half gets its own code. The optional lookup is used
+ * only when every scale, including signed zeros, fits in the table. */
+static __global__ void m5_index_scales(const uint16_t *src, unsigned blocks, uint16_t *table,
+                                       unsigned *map) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= blocks) return;
+    const unsigned key = src[17*i];
+    if (atomicCAS(map + key, 0u, ~0u) != 0) return;
+    const unsigned code = atomicAdd(map + 65536, 1u);
+    if (code < 1024) {
+        table[code] = key;
+        atomicExch(map + key, code + 1);
+    }
+}
+
+static __global__ void m5_encode_scales(const uint16_t *src, unsigned blocks, unsigned *words,
+                                        const unsigned *map) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (3 * i >= blocks) return;
+    unsigned word = 0;
+#pragma unroll
+    for (unsigned j = 0; j < 3; j++) {
+        const unsigned off = 3*i+j;
+        if (off < blocks) word |= (map[src[17*off]] - 1) << (10*j);
+    }
+    words[i] = word;
+}
+
+/* Transpose the 32 code bytes of each Q8_0 block across 32 rows.
+ * The scales follow the codes in the same row groups. */
+static __global__ void m5_q8_column_pack(uint8_t *dst, const uint16_t *src, unsigned blocks, unsigned pitch) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= blocks) return;
+    const unsigned lane = i % 32, g = i / 32;
+    const unsigned block = (g/pitch * 32 + lane) * pitch + g%pitch;
+    const uint16_t *p = src + 17*block;
+    ((uint16_t *)(dst + 32*blocks))[i] = p[0];
+#pragma unroll
+    for (unsigned j = 0; j < 32; ++j) dst[(32*g+j)*32+lane] = ((const uint8_t *)(p+1))[j];
+}
+
+/* Find a contiguous Q8 row slice without allocating a second copy for
+ * prefill. The shared FFN on rank one starts its decode range at 1536,
+ * before the midpoint used by the prompt. Scales follow the entire
+ * original code plane. Column-packed rows use ordinary MMQ instead. */
+static void m5_q8_prompt_view(ds4_mmq_projection *p, unsigned cols) {
+    if (g_network_tp_rank < 0 || g_ssd_streaming_mode || g_network_tp_sharding_suspended) return;
+    const bool shared = (cols == 5632 && p->rows == 3584) || (cols == 7168 && p->rows == 2816);
+    const unsigned start = shared && g_network_tp_rank ? p->rows - 1536 : 0;
+    const unsigned first = start * (cols / 32);
+    const uintptr_t base = (uintptr_t)p->w - first * 34;
+    const auto it = g_m5_q8_cache.find((const void *)base);
+    if (it == g_m5_q8_cache.end()) return;
+    const auto &pack = it->second;
+    if (!pack.data || pack.column_pitch || pack.bytes % 34 ||
+        pack.bytes / 34 < first + p->rows * (cols / 32)) return;
+    p->packed = (const char *)pack.data + first * 32;
+    p->scale_offset = (pack.bytes / 34 - first) * 32 + first * 2;
+}
+
 static bool m5_q8_pack(ds4_mmq_projection *p, uint32_t cols) {
+    p->columns = NULL;
+    p->scale_table = NULL;
     p->packed = NULL;
     p->row_order = NULL;
     if (g_network_tp_rank < 0 || !ds4_gpu_device_is_spark() || g_ssd_streaming_mode ||
@@ -2791,8 +2855,11 @@ static bool m5_q8_pack(ds4_mmq_projection *p, uint32_t cols) {
     const uint64_t extra = cols == 5632 && p->rows == 5632 ? p->rows * sizeof(uint16_t) : 0;
     auto it = g_m5_q8_cache.find(p->w);
     if (it != g_m5_q8_cache.end()) {
-        if (it->second.bytes == bytes) {
-            p->packed = it->second.data;
+        if (it->second.bytes == bytes &&
+            (!it->second.column_pitch || it->second.column_pitch == cols/32)) {
+            if (it->second.column_pitch) p->columns = (const uint8_t *)it->second.data;
+            else p->packed = it->second.data;
+            p->scale_table = it->second.scale_table;
             if (extra) p->row_order = it->second.order;
         }
         return true;
@@ -2803,17 +2870,67 @@ static bool m5_q8_pack(ds4_mmq_projection *p, uint32_t cols) {
         g_m5_q8_full = true;
         return true;
     }
+    // Two rows distinguish a pruned down matrix from a dense one.
+    // The sample only chooses a layout. Every column is retained.
+    bool down = false;
+    if ((cols == 7168 && p->rows == 4096) || (cols == 22528 && p->rows == 2816)) {
+        const unsigned stride = cols / 32 * 34;
+        uint8_t sample[2 * (22528 / 32 * 34)];
+        if (cudaMemcpy(sample, p->w, 2 * stride, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+        unsigned zeros = 0;
+        for (unsigned j = 0; j < cols; ++j) {
+            unsigned q = 2 + j/32*34 + j%32;
+            zeros += !(sample[q] | sample[q + stride]);
+        }
+        down = zeros >= cols/12;
+    }
+    const unsigned pitch = down ? cols/32 : 0;
+    /* The original scale plane remains available to prefill and long
+     * verification blocks. Keep its extra index only with memory to spare. */
+    const uint64_t index = 1024*2 + (blocks+2)/3 * 4;
+    bool indexed = !down && !extra && blocks >= 65536 && available >= bytes + index + (13ull << 30);
     void *data = NULL;
-    cudaError_t err = cudaMalloc(&data, bytes + extra);
+    cudaError_t err = cudaMalloc(&data, bytes + extra + (indexed ? index : 0));
+    if (indexed && err == cudaErrorMemoryAllocation) {
+        (void)cudaGetLastError();
+        indexed = false;
+        err = cudaMalloc(&data, bytes + extra);
+    }
     if (err == cudaErrorMemoryAllocation) {
         (void)cudaGetLastError();
         g_m5_q8_full = true;
         return true;
     }
     if (err != cudaSuccess) return false;
-    uint16_t *order = extra ? (uint16_t *)((uint8_t *)data + bytes) : NULL;
-    g_m5_q8_cache[p->w] = {data, bytes, order};
-    m5_q8_pack_kernel<<<(blocks + 255)/256,256>>>((uint16_t *)data, (const uint16_t *)p->w, blocks);
+    const uint16_t *src = (const uint16_t *)p->w;
+    uint16_t *tail = (uint16_t *)data + 17 * blocks;
+    uint16_t *order = extra ? tail : NULL;
+    if (indexed) {
+        /* Borrow the start of the allocation until the ordinary pack
+         * overwrites it. No map of 65536 entries survives startup. */
+        unsigned *map = (unsigned *)data;
+        unsigned count;
+        if (cudaMemset(map, 0, 65537*sizeof(*map)) != cudaSuccess) {
+            (void)cudaFree(data);
+            return false;
+        }
+        m5_index_scales<<<(blocks + 255)/256,256>>>(src, blocks, tail, map);
+        if (cudaMemcpy(&count, map + 65536, sizeof(count), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            (void)cudaFree(data);
+            return false;
+        }
+        if (count <= 1024) {
+            m5_encode_scales<<<(blocks + 767)/768,256>>>(src, blocks, (unsigned *)(tail + 1024), map);
+            p->scale_table = tail;
+        }
+    }
+    g_m5_q8_cache[p->w] = {data, bytes, order, p->scale_table, pitch};
+    if (down) {
+        m5_q8_column_pack<<<(blocks + 255)/256,256>>>((uint8_t *)data, src, blocks, pitch);
+        p->columns = (const uint8_t *)data;
+        return cuda_ok(cudaGetLastError(), "Mistral 5 Q8 column pack");
+    }
+    m5_q8_pack_kernel<<<(blocks + 255)/256,256>>>((uint16_t *)data, src, blocks);
     if (order) {
         m5_q8_order_kernel<<<p->rows/32,32>>>(order, (const uint16_t *)data + 16 * blocks, cols/32);
         p->row_order = order;

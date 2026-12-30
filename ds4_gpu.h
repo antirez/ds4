@@ -3995,7 +3995,7 @@ int ds4_gpu_m5_flash_pair_tensor(
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
 int ds4_gpu_m5_pca_draft(ds4_gpu_tensor *id, ds4_gpu_tensor *scratch,
         const ds4_gpu_tensor *x, const ds4_gpu_tensor *pca,
-        const void *map, uint64_t size, uint64_t offset);
+        const void *map, uint64_t size, uint64_t offset, bool recent);
 /* Transpose private CUDA shards (1), leave other mappings intact (0),
  * or fail if a device operation failed (-1). Pass pack=false to restore. */
 int ds4_gpu_m5_tp_q2_layout(const void *map, uint64_t size, const uint64_t *offsets,

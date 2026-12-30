@@ -897,6 +897,7 @@ typedef struct {
     const void *w;
     float *out;
     int rows;
+    unsigned scale_offset; // prompt: bytes from packed to scales, zero for full matrices
     const void *packed; // optional Q8_0 quants followed by FP16 scales
     // A device-resident row interval for load-balanced TP projections.
     // Both endpoints must be even for blocks that produce two rows.
@@ -905,18 +906,34 @@ typedef struct {
     // Optional permutation in groups of 32. The high bit marks zero
     // scales throughout a row. Intervals must span complete groups.
     const uint16_t *row_order;
+    // Optional 1024 exact FP16 scales followed by three 10-bit indices per word.
+    const uint16_t *scale_table;
+    // Alternative down projection layout for short verification blocks.
+    // Codes for the same column in 32 consecutive rows are contiguous.
+    const uint8_t *columns;
 } ds4_mmq_projection;
 
+// Set prompt for prefill so 5..8 rows use the original two-warp
+// reduction. Verification must match single-token evaluation instead.
 int ds4_mmq_q8_0_project(const ds4_mmq_projection *proj, int count,
-                         const float *x, int n, int k, cudaStream_t stream);
+                         const float *x, int n, int k, int prompt, cudaStream_t stream);
 
 // Whether the exact packed path is usable for a single activation tile.
 int ds4_mmq_q8_0_prompt_packed(int m, int n, int k, int half_rows);
 
+// Optional side stream. Set bits identify independent output matrices.
+typedef struct {
+    cudaStream_t stream;
+    cudaEvent_t ready, done;
+    unsigned mask;
+} ds4_mmq_side;
+
 // Dense Q8_0 projections sharing a prompt. Each bit in half_mask
 // denotes a contiguous, tile-aligned half of the original output rows.
+// Nonzero prequantized_bytes includes writable tail slack after the MMQ data.
 int ds4_mmq_q8_0_prompt(const ds4_mmq_projection *proj, int count, unsigned half_mask,
-                        const float *x, int n, int k, int tile, cudaStream_t stream);
+                        const float *x, size_t prequantized_bytes, int n, int k, int tile,
+                        cudaStream_t stream, const ds4_mmq_side *side);
 
 // Dense vector matmul entry (Step 6). Same shape semantics as
 // ds4_mmq_q8_0_dense but routed through mmvq for batch counts that

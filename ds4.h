@@ -358,7 +358,7 @@ ds4_context_memory ds4_context_memory_estimate_with_prefill_mode(
         uint32_t prefill_chunk,
         bool ssd_streaming);
 /* Use the negotiated prompt window when a TP pair has been bound. */
-ds4_context_memory ds4_engine_context_memory(ds4_engine *e, int ctx_size);
+ds4_context_memory ds4_engine_context_memory(const ds4_engine *e, int ctx_size);
 bool ds4_log_is_tty(FILE *fp);
 void ds4_log(FILE *fp, ds4_log_type type, const char *fmt, ...);
 int ds4_engine_generate_argmax(ds4_engine *e, const ds4_tokens *prompt,

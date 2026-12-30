@@ -806,8 +806,13 @@ static void tp_slab_layout(ds4_tp *tp) {
     tp->batch_out_off = tp->gpu_flags_off + slots * 4;
     uint64_t rows = (uint64_t)tp->n_layer * DS4_TP_BATCH_GATES_PER_LAYER * ds4_tp_batch_rows(tp);
     if (tp->wide_verify && rows < DS4_TP_M5_WINDOW_ROWS) rows = DS4_TP_M5_WINDOW_ROWS;
-    tp->batch_in_off = tp->batch_out_off + rows * vec;
-    tp->mbox_in_off = tp->batch_in_off + rows * vec;
+    /* Keep a whole routed sum beside even a one-sided shared FFN.
+     * Gate messages still use the embedding-width pitch. */
+    uint64_t window = rows * vec;
+    if (tp->wide_verify && vec == 5632 * sizeof(float))
+        window += DS4_TP_M5_WINDOW_ROWS * DS4_TP_M5_LATENT * sizeof(float);
+    tp->batch_in_off = tp->batch_out_off + window;
+    tp->mbox_in_off = tp->batch_in_off + window;
     tp->mbox_out_off = tp->mbox_in_off + DS4_TP_MBOX_RING_BYTES;
     tp->begin_in_off = tp->mbox_out_off + DS4_TP_MBOX_RING_BYTES;
     tp->begin_out_off = tp->begin_in_off + 2u * DS4_TP_BEGIN_REC_BYTES;
@@ -2637,7 +2642,8 @@ int ds4_tp_agree_execution_mode(ds4_tp *tp, uint32_t flags, bool *full_experts, 
     }
     const uint32_t known = DS4_TP_MODE_EXPERT_INTERMEDIATE_SPLIT |
         DS4_TP_MODE_V41_SHARED_OWNER | DS4_TP_MODE_V41_SHARED_BALANCE |
-        DS4_TP_MODE_V41_DSPARK | DS4_TP_MODE_V41_SPLIT_HEAD | DS4_TP_MODE_M5_SPARK;
+        DS4_TP_MODE_V41_DSPARK | DS4_TP_MODE_V41_SPLIT_HEAD |
+        DS4_TP_MODE_M5_SPARK | DS4_TP_MODE_M5_PACKED;
     if (peer[0] != mine[0] || (peer[1] & ~full) != flags || (flags & ~known) != 0) {
         ds4_tp_mark_failed(tp);
         tp_set_err(err, errlen, "tp execution mode mismatch (peer 0x%x, local 0x%x); "
@@ -3034,19 +3040,20 @@ int ds4_tp_agree_prompt_split(ds4_tp *tp, bool local) {
 /* The split can be entirely one-sided. Check the full plan before
  * posting any data, even when the larger transfer has the same size.
  * The direction with no payload still publishes its completion words. */
-int ds4_tp_exchange_prompt(ds4_tp *tp, uint32_t step, uint32_t left, uint32_t right, uint64_t plan) {
+int ds4_tp_exchange_prompt(ds4_tp *tp, uint32_t step, uint32_t left, uint32_t right,
+                           uint64_t plan, uint32_t skip) {
 #ifdef DS4_TP_HAVE_VERBS
     if (!ds4_tp_prompt_split_active(tp) || ds4_tp_failed(tp) || tp->rdma.block_active ||
-        (!left && !right) || (left | right) % sizeof(float)) return 0;
+        (!left && !right) || (left | right | skip) % sizeof(float)) return 0;
     const uint64_t capacity = tp->batch_in_off - tp->batch_out_off;
-    if (left > capacity || right > capacity) return 0;
-    const uint64_t mine[] = {DS4_TP_PROMPT_MAGIC, step, left, right, plan};
-    uint64_t peer[5];
+    if (skip > capacity || left > capacity - skip || right > capacity - skip) return 0;
+    const uint64_t mine[] = {DS4_TP_PROMPT_MAGIC, step, left, right, plan, skip};
+    uint64_t peer[6];
     const uint32_t tx = tp->rank ? right : left;
     const uint32_t rx = tp->rank ? left : right;
     if (!tp_rdma_small_exchange(tp, mine, peer, sizeof(mine), tp_prompt_arrival_ms(tp)) ||
         memcmp(mine, peer, sizeof(mine)) || !tp_rdma_drain_decode_window(tp) ||
-        !tp_rdma_slab_write(tp, tp->batch_out_off, tp->batch_in_off, tx, rx, false)) {
+        !tp_rdma_slab_write(tp, tp->batch_out_off + skip, tp->batch_in_off + skip, tx, rx, false)) {
         fprintf(stderr, "ds4-tp: shared prompt exchange failed at step %u (%u/%u bytes)\n",
                 step, left, right);
         ds4_tp_mark_failed(tp);
@@ -3054,7 +3061,7 @@ int ds4_tp_exchange_prompt(ds4_tp *tp, uint32_t step, uint32_t left, uint32_t ri
     }
     return 1;
 #else
-    (void)tp; (void)step; (void)left; (void)right; (void)plan;
+    (void)tp; (void)step; (void)left; (void)right; (void)plan; (void)skip;
     return 0;
 #endif
 }
@@ -3184,9 +3191,13 @@ typedef struct {
 } ds4_tp_dspark_draft_command;
 
 /* A seed block is only meaningful for a lockstep-drafted proposal. */
-static bool tp_verify_flags_valid(uint32_t flags) {
-    if (flags & DS4_TP_VERIFY_MIN_P) return flags == DS4_TP_VERIFY_MIN_P;
-    return (flags & ~DS4_TP_VERIFY_FLAGS) == 0u &&
+static bool tp_verify_flags_valid(uint32_t flags, uint32_t n) {
+    const uint32_t sibling = (flags & DS4_TP_VERIFY_SIBLING) >> DS4_TP_VERIFY_SIBLING_SHIFT;
+    if (flags & DS4_TP_VERIFY_MIN_P) {
+        return (flags & ~DS4_TP_VERIFY_SIBLING) == DS4_TP_VERIFY_MIN_P &&
+               (!sibling || (n >= sibling + 2 && n <= DS4_TP_BATCH_MAX_ROWS));
+    }
+    return !sibling && (flags & ~DS4_TP_VERIFY_FLAGS) == 0u &&
            (!(flags & DS4_TP_VERIFY_DSPARK_SEED) || (flags & DS4_TP_VERIFY_DSPARK_TP));
 }
 
@@ -3605,7 +3616,7 @@ int ds4_tp_recv_command(ds4_tp *tp, ds4_tp_command *command,
         ok = tp_command_decode_tokens(command, payload, bytes, err, errlen);
         if (ok == 1 && (uint32_t)command->value != 0u &&
             (ftype != DS4_TP_FRAME_VERIFY ||
-             !tp_verify_flags_valid((uint32_t)command->value))) {
+             !tp_verify_flags_valid((uint32_t)command->value, command->n_tokens))) {
             tp_set_err(err, errlen, "tp: unknown token command flags 0x%x",
                        (unsigned)command->value);
             ok = 0;
@@ -3759,7 +3770,7 @@ int ds4_tp_send_verify(ds4_tp *tp, uint64_t session_id,
 
 int ds4_tp_send_verify_flags(ds4_tp *tp, uint64_t session_id,
                              const int *drafts, uint32_t n, uint32_t flags) {
-    if (!tp_verify_flags_valid(flags)) return 0;
+    if (!tp_verify_flags_valid(flags, n)) return 0;
     return tp_send_token_command_flags(tp, DS4_TP_FRAME_VERIFY, session_id,
                                        drafts, n, flags);
 }

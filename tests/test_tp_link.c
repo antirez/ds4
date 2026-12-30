@@ -13,8 +13,9 @@
  *                                   mixed and staged prompt exchanges.
  *   DS4_TEST_TP_M5_PACKED=1|2       with two Flash ports, check untouched
  *                                   tails (1) or width disagreement (2).
- *   DS4_TEST_TP_M5_DESYNC=1|2|3     with M5 and RDMA mailbox, require rejection
- *                                   of a mismatched length (1) or split (2).
+ *   DS4_TEST_TP_M5_DESYNC=1|2|3|4   with M5 and RDMA mailbox, require rejection
+ *                                   of different lengths (1), splits (2),
+ *                                   expert plans (3) or offsets (4).
  *   DS4_TEST_TP_PEER_EXIT=leader|worker  that rank exits without STOP; the
  *                                   other must detect it and pass (leader: it
  *                                   exits after the worker acknowledges the
@@ -304,12 +305,13 @@ int main(int argc, char **argv) {
     }
     if (getenv("DS4_TEST_TP_MODE_MISMATCH")) {
         const int test = atoi(getenv("DS4_TEST_TP_MODE_MISMATCH"));
-        const uint32_t mode = test == 5 ? DS4_TP_MODE_M5_SPARK :
+        const uint32_t common = test == 6 ? DS4_TP_MODE_M5_SPARK : 0;
+        const uint32_t mode = test == 6 ? DS4_TP_MODE_M5_PACKED :
+            test == 5 ? DS4_TP_MODE_M5_SPARK :
             test == 4 ? DS4_TP_MODE_V41_SPLIT_HEAD :
             test == 3 ? DS4_TP_MODE_V41_DSPARK :
             test == 2 ? DS4_TP_MODE_V41_SHARED_BALANCE : DS4_TP_MODE_EXPERT_INTERMEDIATE_SPLIT;
-        CHECK(!ds4_tp_agree_execution_mode(tp, rank ?
-            mode : 0, NULL, error, sizeof(error)));
+        CHECK(!ds4_tp_agree_execution_mode(tp, common | (rank ? mode : 0), NULL, error, sizeof(error)));
         CHECK(ds4_tp_failed(tp));
         CHECK(strstr(error, "execution mode mismatch") != NULL);
         fprintf(stderr, "rank=%d mismatched execution modes refused: PASS\n", rank);
@@ -317,7 +319,8 @@ int main(int argc, char **argv) {
         goto done;
     }
     if (spark) {
-        CHECK(ds4_tp_agree_execution_mode(tp, DS4_TP_MODE_M5_SPARK, NULL, error, sizeof(error)));
+        CHECK(ds4_tp_agree_execution_mode(tp, DS4_TP_MODE_M5_SPARK | DS4_TP_MODE_M5_PACKED,
+                                         NULL, error, sizeof(error)));
         CHECK(ds4_tp_slab_size(tp) > ds4_tp_slab_bytes(id.n_layer, width));
     }
     slab = calloc(1, ds4_tp_slab_size(tp));
@@ -505,33 +508,47 @@ int main(int argc, char **argv) {
             const char *desync = getenv("DS4_TEST_TP_M5_DESYNC");
             if (desync) {
                 CHECK(ds4_tp_command_mailbox_active(tp));
-                if (!strcmp(desync, "3"))
-                    CHECK(!ds4_tp_exchange_prompt(tp, 1, 512*vec, 512*vec, rank ? 0x30004 : 0x30005));
+                if (!strcmp(desync, "4"))
+                    CHECK(!ds4_tp_exchange_prompt(tp, 1, 512*vec, 512*vec, 0, rank ? vec : 0));
+                else if (!strcmp(desync, "3"))
+                    CHECK(!ds4_tp_exchange_prompt(tp, 1, 512*vec, 512*vec, rank ? 0x30004 : 0x30005, 0));
                 else if (!strcmp(desync, "2"))
                     CHECK(!ds4_tp_exchange_prompt(tp, 1, rank ? 512*vec : 1024*vec,
-                                                    rank ? 1024*vec : 512*vec, 0));
+                                                    rank ? 1024*vec : 512*vec, 0, 0));
                 else
                     CHECK(!ds4_tp_big_gate_exchange(tp, 1, 0, tx, rx, vec + rank * sizeof(float)));
                 CHECK(ds4_tp_failed(tp));
                 fprintf(stderr, "rank=%d mismatched prompt %s refused: PASS\n", rank,
-                        !strcmp(desync, "2") ? "split" : !strcmp(desync, "3") ? "expert" : "bytes");
+                        !strcmp(desync, "2") ? "split" : !strcmp(desync, "3") ? "expert" :
+                        !strcmp(desync, "4") ? "offset" : "bytes");
                 rc = 0;
                 goto done;
             }
             if (ds4_tp_prompt_split_active(tp)) {
-                CHECK(!ds4_tp_exchange_prompt(tp, 1, 0, 0, 0));
-                CHECK(!ds4_tp_exchange_prompt(tp, 1, UINT32_MAX-3, 0, 0));
-                const uint32_t split[] = {0, 512, 2048, 3584, 4096};
+                const uint32_t room = ds4_tp_slab_batch_in_offset(tp, 0) - ds4_tp_slab_batch_out_offset(tp, 0);
+                CHECK(!ds4_tp_exchange_prompt(tp, 1, 0, 0, 0, 0));
+                CHECK(!ds4_tp_exchange_prompt(tp, 1, UINT32_MAX-3, 0, 0, 0));
+                CHECK(!ds4_tp_exchange_prompt(tp, 1, vec, 0, 0, 1));
+                CHECK(!ds4_tp_exchange_prompt(tp, 1, vec, 0, 0, UINT32_MAX-3));
+                CHECK(!ds4_tp_exchange_prompt(tp, 1, 0, vec, 0, room - vec + 4));
+                CHECK(room == DS4_TP_M5_WINDOW_ROWS * (vec + DS4_TP_M5_LATENT * sizeof(float)));
+                /* The near-full send leaves a row for the receive canary. */
+                const uint32_t split[] = {0, 512, 2048, 3584, 4096, 8191};
                 for (unsigned j = 0; j < sizeof(split)/sizeof(*split); j++) {
                     const uint32_t epoch = 900 + phase * 8 + j;
-                    const uint32_t left = split[j], right = 4096 - left + (j == 2 ? 512 : 0);
+                    const uint32_t span = split[j] > 4096 ? DS4_TP_M5_WINDOW_ROWS : 4096;
+                    const uint32_t left = split[j], right = span - left + (j == 2 ? 512 : 0);
                     const uint32_t send = (rank ? right : left) * width;
                     const uint32_t recv = (rank ? left : right) * width;
-                    fill(tx, send, (unsigned)rank, epoch);
-                    if (recv < 4096 * width) rx[recv] = -1;
-                    CHECK(ds4_tp_exchange_prompt(tp, j, left*vec, right*vec, j == 2 ? 0x30004u : 0));
-                    CHECK(equal(rx, recv, 1u - (unsigned)rank, epoch));
-                    CHECK(recv == 4096 * width || rx[recv] == -1);
+                    const uint32_t off = j == 1 ? 0 : span * DS4_TP_M5_LATENT;
+                    fill(tx + off, send, (unsigned)rank, epoch);
+                    if (off) tx[off-1] = rx[off-1] = -2;
+                    rx[off + recv] = -1;
+                    CHECK(ds4_tp_exchange_prompt(tp, j, left*vec, right*vec,
+                                                 j == 2 ? 0x30004u : 0, off*sizeof(float)));
+                    CHECK(equal(rx + off, recv, 1u - (unsigned)rank, epoch));
+                    CHECK(!off || (tx[off-1] == -2 && rx[off-1] == -2));
+                    CHECK(rx[off + recv] == -1);
                 }
                 fprintf(stderr, "rank=%d shared prompt rows and empty ranges: PASS\n", rank);
             }

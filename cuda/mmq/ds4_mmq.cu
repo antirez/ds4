@@ -1271,7 +1271,7 @@ extern "C" int ds4_mmq_q8_0_quantize_ref(
  * (ib = kseg*N + row) matches the quantizer's exactly. */
 static int ds4_q8_0_dense_preq(
         const void * W, const void * Y_q8_mmq, size_t y_bytes, float * out,
-        int M, int N, int K, cudaStream_t stream, bool half_rows, int batches) {
+        int M, int N, int K, cudaStream_t stream, bool half_rows, int batches, bool pad) {
     const char *tag = "ds4_mmq_q8_0_dense_preq";
     if (!W || !Y_q8_mmq || !out) {
         fprintf(stderr, "%s: null pointer\n", tag);
@@ -1304,7 +1304,8 @@ static int ds4_q8_0_dense_preq(
     }
     /* Tail-tile slack: deterministic zeros (S1.1a).  ~18 KiB, stream-ordered
      * after the producer's emit on the same stream. */
-    (void)cudaMemsetAsync((char *)Y_q8_mmq + data_bytes, 0, slack_bytes, stream);
+    if (pad && cudaMemsetAsync((char *)Y_q8_mmq + data_bytes, 0, slack_bytes, stream) != cudaSuccess)
+        return -2;
 
     const int64_t s01 = (int64_t)K / QK8_0;
     const int64_t s12 = (int64_t)N * ne10_padded * sizeof(block_q8_1) / (QK8_1 * sizeof(int));
@@ -1347,15 +1348,15 @@ static int ds4_q8_0_dense_preq(
 extern "C" int ds4_mmq_q8_0_dense_preq(
         const void * W, const void * Y_q8_mmq, size_t y_bytes, float * out,
         int M, int N, int K, cudaStream_t stream) {
-    return ds4_q8_0_dense_preq(W, Y_q8_mmq, y_bytes, out, M, N, K, stream, false, 1);
+    return ds4_q8_0_dense_preq(W, Y_q8_mmq, y_bytes, out, M, N, K, stream, false, 1, true);
 }
 
 // Match the reference grid. With at least one tile per CTA the
 // reduction has at most one split, at an MMQ_ITER_K boundary.
 // Zero disables D2R, one denotes unsplit tiles, otherwise return the
 // actual number of blocks used to partition the K dimension.
-static int ds4_prompt_grid(int m, int n, int k, int half_rows) {
-    if (m < 1536 || m > 22528 || m % 128 || n < 128 || n > 512 ||
+static int ds4_prompt_grid(int m, int n, int k, int half_rows, int *width = nullptr) {
+    if (m < 1280 || m > 22528 || m % 128 || n <= 8 || n > 512 ||
         k < 1536 || k > 22528 || k % 512) return 0;
     const auto &dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
     if (dev.cc != GGML_CUDA_CC_DGX_SPARK || dev.nsm <= 0 || dev.nsm % 2 ||
@@ -1365,9 +1366,13 @@ static int ds4_prompt_grid(int m, int n, int k, int half_rows) {
     if (!x || get_mmq_y_host(dev.cc) != 128) return 0;
     const int tiles = (m / 128) * ((n + x - 1) / x);
     const int blocks = mmq_stream_k_blocks(dev.cc, nsm, tiles);
-    if (tiles % blocks == 0) return 1;
-    // A split must occur on the very same output tile in both kernels.
-    return x == 128 && tiles >= blocks ? blocks : 0;
+    // The two column warps work in pairs of eight. A single tile can
+    // be padded to that width without changing any split. For multiple
+    // tiles keep the reference width so the fixup lands on the same rows.
+    const int pitch = n <= x ? (n + 15) / 16 * 16 : x;
+    if (pitch % 16 || pitch > 128 || tiles < blocks) return 0;
+    if (width) *width = pitch;
+    return tiles % blocks == 0 ? 1 : blocks;
 }
 
 extern "C" int ds4_mmq_q8_0_prompt_packed(int m, int n, int k, int half_rows) {
@@ -1375,7 +1380,8 @@ extern "C" int ds4_mmq_q8_0_prompt_packed(int m, int n, int k, int half_rows) {
 }
 
 extern "C" int ds4_mmq_q8_0_prompt(const ds4_mmq_projection *proj, int count, unsigned half_mask,
-                                   const float *x, int n, int k, int tile, cudaStream_t stream) {
+                                   const float *x, size_t prequantized_bytes, int n, int k, int tile,
+                                   cudaStream_t stream, const ds4_mmq_side *side) {
     if (!proj || !x || count <= 0 || count > 6 || (half_mask >> count) ||
         n <= 8 || n > 8192 || (tile != n && tile != 512) || n % tile ||
         k < 1536 || k > 22528 || k % MATRIX_ROW_PADDING) return -1;
@@ -1390,28 +1396,66 @@ extern "C" int ds4_mmq_q8_0_prompt(const ds4_mmq_projection *proj, int count, un
     ggml_backend_cuda_context *ctx = get_ctx_for_device(dev);
     if (!ctx) return -1;
     ds4_pool_set_stream(stream);
-    const size_t bytes = (size_t)n * k * sizeof(block_q8_1) / QK8_1 +
-                         get_mmq_x_max_host(cc) * sizeof(block_q8_1_mmq);
-    ggml_cuda_pool_alloc<char> y(ctx->pool(), bytes);
+    const size_t tail = get_mmq_x_max_host(cc) * sizeof(block_q8_1_mmq);
+    const size_t bytes = (size_t)n * k * sizeof(block_q8_1) / QK8_1 + tail;
+    ggml_cuda_pool_alloc<char> scratch(ctx->pool());
     // Separate activation channels keep the per-512-token Q8 layout
     // and Stream-K reduction boundaries while sharing one launch.
     const int batches = n / tile;
-    // Q8_0 writes all four scales and 128 codes of every block. The
-    // conventional kernel clears its own slack and D2R bounds its loads.
-    ybuf_memset(y.get(), bytes, stream);
-    quantize_mmq_q8_1_cuda(x, nullptr, y.get(), GGML_TYPE_Q8_0, k, k, (int64_t)k * tile, 0,
-                           k, tile, batches, 1, stream);
-    if (cudaGetLastError() != cudaSuccess) return -2;
-    for (int i = 0; i < count; ++i) {
-        const bool half = half_mask & (1u << i);
-        const int grid = proj[i].packed ? ds4_prompt_grid(proj[i].rows, tile, k, half) : 0;
-        if (grid) {
-            if (ds4_mmq_q8_0_prompt_d2r_launch(proj[i].packed, y.get(), proj[i].out,
-                                                proj[i].rows, tile, k, batches, grid, stream)) return -3;
-        } else if (ds4_q8_0_dense_preq(proj[i].w, y.get(), bytes, proj[i].out,
-                                       proj[i].rows, tile, k, stream, half, batches)) return -3;
+    const void *y = x;
+    if (prequantized_bytes) {
+        if (prequantized_bytes < bytes) return -1;
+    } else {
+        char *buf = scratch.alloc(bytes);
+        ybuf_memset(buf, bytes, stream);
+        quantize_mmq_q8_1_cuda(x, nullptr, buf, GGML_TYPE_Q8_0, k, k, (int64_t)k * tile, 0,
+                               k, tile, batches, 1, stream);
+        if (cudaGetLastError() != cudaSuccess) return -2;
+        y = buf;
     }
-    return 0;
+    if (side) {
+        // Issue the padding store exactly once before either stream
+        // reads the shared activation. Reject overlapping destinations.
+        if (!side->stream || side->stream == stream || !side->ready || !side->done) return -1;
+        for (int i = 0; i < count; ++i) {
+            const uintptr_t a = (uintptr_t)proj[i].out;
+            const size_t size = (size_t)n * proj[i].rows * sizeof(float);
+            if (a < (uintptr_t)y + bytes && (uintptr_t)y < a + size) return -1;
+            for (int j = 0; j < i; ++j) {
+                const uintptr_t b = (uintptr_t)proj[j].out;
+                if (b < a + size && a < b + (size_t)n * proj[j].rows * sizeof(float)) return -1;
+            }
+        }
+        if (cudaMemsetAsync((char *)y + bytes - tail, 0, tail, stream) != cudaSuccess ||
+            cudaEventRecord(side->ready, stream) != cudaSuccess ||
+            cudaStreamWaitEvent(side->stream, side->ready, 0) != cudaSuccess) return -2;
+    }
+    int rc = 0;
+    for (int i = 0; i < count && !rc; ++i) {
+        const bool half = half_mask & (1u << i);
+        cudaStream_t dst = side && (side->mask & (1u << i)) ? side->stream : stream;
+        int width = 0;
+        const int grid = proj[i].packed ? ds4_prompt_grid(proj[i].rows, tile, k, half, &width) : 0;
+        if (grid) {
+            rc = ds4_mmq_q8_0_prompt_d2r_launch(proj[i].packed, y, proj[i].out,
+                                                proj[i].rows, tile, k, batches, grid, width, dst,
+                                                proj[i].scale_offset);
+        } else {
+            rc = ds4_q8_0_dense_preq(proj[i].w, y, bytes, proj[i].out,
+                                     proj[i].rows, tile, k, dst, half, batches, !side);
+        }
+    }
+    if (side) {
+        // A failed launch must still join outstanding work before
+        // scratch is returned to the caller's stream-ordered pool.
+        ds4_pool_set_stream(stream);
+        if (cudaEventRecord(side->done, side->stream) != cudaSuccess ||
+            cudaStreamWaitEvent(stream, side->done, 0) != cudaSuccess) {
+            (void)cudaStreamSynchronize(side->stream);
+            return -3;
+        }
+    }
+    return rc ? -3 : 0;
 }
 
 // Dense Q8_0 D2R entry: same activation quantize + scratch treatment as
@@ -3825,7 +3869,100 @@ static __global__ void ds4_q8_quantize_aligned(const float *x, int8_t *q, unsign
     if (!(i % 32)) ((half *)(q + size))[i / 32] = __float2half(scale);
 }
 
-template<int N, bool Packed, int AlignedRows = 0, bool Ordered = false>
+/* Q8 down projections after squared ReLU. Quantize as above, then
+ * mark a column only when its integer code is nonzero for at least
+ * one token. Every work item still contributes the same eight-code
+ * dot product to the same partial sum as ds4_q8_project_kernel. */
+template<int N> struct ds4_q8_columns {
+    int codes[2*N];
+    half scale[N];
+    unsigned mask;
+};
+
+template<int N>
+static __global__ void ds4_q8_column_input(ds4_q8_columns<N> *out, const float *x, int k) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    ds4_q8_columns<N> pack = {};
+#pragma unroll
+    for (int t = 0; t < N; ++t) {
+        const float *p = x + t*k + 8*i;
+        float a = 0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) a = fmaxf(a, fabsf(p[j]));
+        a = warp_reduce_max<4>(a);
+        const float d = a / 127.0f;
+        unsigned v[2] = {};
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const unsigned q = a == 0 ? 0u : (unsigned)(int)roundf(p[j] / d) & 255u;
+            v[j/4] |= q << (8*(j%4));
+            pack.mask |= (unsigned)(q != 0) << j;
+        }
+        pack.codes[2*t] = (int)v[0];
+        pack.codes[2*t+1] = (int)v[1];
+        pack.scale[t] = __float2half(d);
+    }
+    out[i] = pack;
+}
+
+template<int N>
+static __global__ void __launch_bounds__(1024, 1) ds4_q8_column_project(
+        float * __restrict__ out, const uint8_t * __restrict__ weights,
+        const ds4_q8_columns<N> * __restrict__ input, int k, int rows, const int *range) {
+    const int first = blockIdx.x * 32, lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    if (range && (first >= range[1] || first+32 <= range[0])) return;
+    const uint8_t *q = weights + first*k;
+    const half *d = (const half *)(weights + rows*k) + blockIdx.x*k;
+    float sum[4][N] = {};
+#pragma unroll 1
+    for (int base = warp; base < k/8; base += 128) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int i = base + r*32;
+            const ds4_q8_columns<N> x = input[i];
+            const half scale = d[i/4*32+lane];
+            int w[2];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                unsigned v = 0;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int col = 4*h + j;
+                    if (x.mask & (1u << col))
+                        v |= (unsigned)__ldcs(q + (8*i+col)*32 + lane) << (8*j);
+                }
+                w[h] = (int)v;
+            }
+#pragma unroll
+            for (int t = 0; t < N; ++t)
+                sum[r][t] += vec_dot_q8_0_q8_1_impl<float,2>(w, x.codes+2*t, scale, x.scale[t]);
+        }
+    }
+    // Exchange the K and output axes before the original warp reduction.
+    __shared__ float part[N][32][33];
+#pragma unroll
+    for (int t = 0; t < N; ++t)
+        part[t][warp][lane] = sum[0][t] + sum[1][t] + sum[2][t] + sum[3][t];
+    __syncthreads();
+    const int row = first+warp;
+    if (range && (row < range[0] || row >= range[1])) return;
+#pragma unroll
+    for (int t = 0; t < N; ++t) {
+        const float v = warp_reduce_sum<32>(part[t][lane][warp]);
+        if (!lane) out[t*rows + row] = v;
+    }
+}
+
+template<int N>
+static int ds4_q8_down(const ds4_mmq_projection &p, const float *x, char *scratch, int k, cudaStream_t stream) {
+    auto *input = (ds4_q8_columns<N> *)scratch;
+    ds4_q8_column_input<N><<<k/1024,128,0,stream>>>(input, x, k);
+    if (cudaGetLastError() != cudaSuccess) return -2;
+    ds4_q8_column_project<N><<<p.rows/32,1024,0,stream>>>(p.out, p.columns, input, k, p.rows, p.row_range);
+    return cudaGetLastError() == cudaSuccess ? 0 : -3;
+}
+
+template<int N, int Warps, bool Packed, int AlignedRows = 0, bool Ordered = false>
 static __global__ void ds4_q8_project_kernel(ds4_q8_group group, const block_q8_1 *x,
                                              int blocks, int pitch) {
     constexpr int R = AlignedRows ? AlignedRows : 1;
@@ -3857,7 +3994,7 @@ static __global__ void ds4_q8_project_kernel(ds4_q8_group group, const block_q8_
     // Load each row's codes before looping over the tokens. Limiting
     // unrolling on a full batch keeps two rows resident in registers.
 #pragma unroll (N > 8 ? 1 : AlignedRows && N >= 6 ? 4 : 2)
-    for (int b = tid / 4; b < blocks; b += 32) {
+    for (int b = tid / 4; b < blocks; b += 8*Warps) {
         int2 weight[R];
         half scale[R];
         if constexpr (Packed) {
@@ -3870,7 +4007,12 @@ static __global__ void ds4_q8_project_kernel(ds4_q8_group group, const block_q8_
                 // the repeatedly accessed activation rows stay cached.
                 const int2 *codes = q + id * 4 + tid % 4;
                 weight[r] = AlignedRows == 1 ? __ldcs(codes) : *codes;
-                scale[r] = AlignedRows == 1 ? __ldcs(d + id) : d[id];
+                if (AlignedRows == 1 && p.scale_table) {
+                    const unsigned *idx = (const unsigned *)(p.scale_table + 1024);
+                    const unsigned word = idx[(unsigned)id/3];
+                    const unsigned code = (word >> (10*((unsigned)id%3))) & 1023;
+                    scale[r] = ((const half *)p.scale_table)[code];
+                } else scale[r] = AlignedRows == 1 ? __ldcs(d + id) : d[id];
             }
         }
 #pragma unroll
@@ -3900,7 +4042,7 @@ static __global__ void ds4_q8_project_kernel(ds4_q8_group group, const block_q8_
             }
         }
     }
-    __shared__ float partial[3][N][R][32];
+    __shared__ float partial[Warps-1][N][R][32];
     if (warp) {
 #pragma unroll
         for (int t = 0; t < N; t++)
@@ -3914,7 +4056,7 @@ static __global__ void ds4_q8_project_kernel(ds4_q8_group group, const block_q8_
 #pragma unroll
         for (int r = 0; r < R; ++r) {
 #pragma unroll
-            for (int j = 0; j < 3; j++) sum[t][r] += partial[j][t][r][lane];
+            for (int j = 0; j < Warps-1; j++) sum[t][r] += partial[j][t][r][lane];
             const float v = warp_reduce_sum<32>(sum[t][r]);
             if (!lane) p.out[t * p.rows + index[r]] = v;
         }
@@ -3931,7 +4073,8 @@ int ds4_mmq_dense_vec_impl(
         int           M,
         int           N,
         int           K,
-        cudaStream_t  stream, const ds4_mmq_projection *proj = nullptr, int count = 1) {
+        cudaStream_t  stream, const ds4_mmq_projection *proj = nullptr,
+        int count = 1, bool prompt = false) {
 
     if (!W || !X_f32 || !out_f32) {
         fprintf(stderr, "%s: null pointer\n", tag);
@@ -3968,10 +4111,16 @@ int ds4_mmq_dense_vec_impl(
     const int64_t ne10_padded = GGML_PAD((int64_t)K, MATRIX_ROW_PADDING);
     const size_t  nbytes_q8_1 = (size_t)N * ne10_padded *
                                 sizeof(block_q8_1) / QK8_1;
+    size_t scratch_bytes = nbytes_q8_1;
+#ifndef GGML_USE_HIP
+    const bool columns = type == GGML_TYPE_Q8_0 && (!prompt || N <= 4) && proj && count == 1 && proj->columns &&
+                         N >= 2 && N <= 5 && !(K % 1024) && !(M % 32);
+    if (columns) scratch_bytes = (K/8) * sizeof(ds4_q8_columns<5>);
+#endif
     ggml_cuda_pool_alloc<char> src1_q8_1_pool;
-    char *src1_q8_1_ptr = (char *)ds4_mmq_get_persistent_q81_scratch(dev, nbytes_q8_1, stream);
+    char *src1_q8_1_ptr = (char *)ds4_mmq_get_persistent_q81_scratch(dev, scratch_bytes, stream);
     if (!src1_q8_1_ptr) {
-        src1_q8_1_pool.alloc(ctx->pool(), nbytes_q8_1);
+        src1_q8_1_pool.alloc(ctx->pool(), scratch_bytes);
         src1_q8_1_ptr = src1_q8_1_pool.get();
     }
 
@@ -3990,6 +4139,14 @@ int ds4_mmq_dense_vec_impl(
                 paired = paired && proj[i].packed && !(proj[i].rows % 2);
                 rows += proj[i].rows;
             }
+            if (columns) {
+                switch (N) {
+                    case 2: return ds4_q8_down<2>(*proj, X_f32, src1_q8_1_ptr, K, stream);
+                    case 3: return ds4_q8_down<3>(*proj, X_f32, src1_q8_1_ptr, K, stream);
+                    case 4: return ds4_q8_down<4>(*proj, X_f32, src1_q8_1_ptr, K, stream);
+                    case 5: return ds4_q8_down<5>(*proj, X_f32, src1_q8_1_ptr, K, stream);
+                }
+            }
             if (paired) {
                 ds4_q8_quantize_aligned<<<N*K/256,256,0,stream>>>(
                     X_f32, (int8_t *)src1_q8_1_ptr, N*K);
@@ -4003,20 +4160,28 @@ int ds4_mmq_dense_vec_impl(
             // Short verification blocks benefit from more independent
             // weight reads. Longer blocks reuse each aligned input across
             // two rows. The ordered zero-row map always describes pairs.
-#define DS4_PROJECT(T) case T: \
-    if (T >= 2 && paired && count == 1 && proj->row_order) ds4_q8_project_kernel<T,true,2,true><<<rows/2,128,0,stream>>>(group, x, K/32, pitch); \
+#define DS4_PROJECT(T, W) case T: \
+    if (T >= 2 && paired && count == 1 && proj->row_order) ds4_q8_project_kernel<T,W,true,2,true><<<rows/2,32*W,0,stream>>>(group, x, K/32, pitch); \
     else if (T >= 2 && paired) { \
         constexpr int R = T <= 5 ? 1 : 2; \
-        ds4_q8_project_kernel<T,true,R><<<rows/R,128,0,stream>>>(group, x, K/32, pitch); \
+        ds4_q8_project_kernel<T,W,true,R><<<rows/R,32*W,0,stream>>>(group, x, K/32, pitch); \
     } \
-    else if (packed) ds4_q8_project_kernel<T,true><<<rows,128,0,stream>>>(group, x, K/32, pitch); \
-    else ds4_q8_project_kernel<T,false><<<rows,128,0,stream>>>(group, x, K/32, pitch); \
+    else if (packed) ds4_q8_project_kernel<T,W,true><<<rows,32*W,0,stream>>>(group, x, K/32, pitch); \
+    else ds4_q8_project_kernel<T,W,false><<<rows,32*W,0,stream>>>(group, x, K/32, pitch); \
     break
-            switch (N) {
-                DS4_PROJECT(1); DS4_PROJECT(2); DS4_PROJECT(3); DS4_PROJECT(4);
-                DS4_PROJECT(5); DS4_PROJECT(6); DS4_PROJECT(7); DS4_PROJECT(8);
-                DS4_PROJECT(16);
-                default: return -1;
+            // Match the native two-warp reduction for 5..8 prompt
+            // rows. All verification rows follow single-token order.
+            if (prompt && N >= 5 && N <= 8) {
+                switch (N) {
+                    DS4_PROJECT(5,2); DS4_PROJECT(6,2); DS4_PROJECT(7,2); DS4_PROJECT(8,2);
+                }
+            } else {
+                switch (N) {
+                    DS4_PROJECT(1,4); DS4_PROJECT(2,4); DS4_PROJECT(3,4); DS4_PROJECT(4,4);
+                    DS4_PROJECT(5,4); DS4_PROJECT(6,4); DS4_PROJECT(7,4); DS4_PROJECT(8,4);
+                    DS4_PROJECT(16,4);
+                    default: return -1;
+                }
             }
 #undef DS4_PROJECT
             return cudaGetLastError() == cudaSuccess ? 0 : -3;
@@ -6289,10 +6454,10 @@ extern "C" int ds4_mmq_q4_K_moe_pair_raw_vec(
 }
 
 extern "C" int ds4_mmq_q8_0_project(const ds4_mmq_projection *proj, int count,
-                         const float *x, int n, int k, cudaStream_t stream) {
+                         const float *x, int n, int k, int prompt, cudaStream_t stream) {
     if (!proj || count < 1) return -1;
     return ds4_mmq_dense_vec_impl<GGML_TYPE_Q8_0>(
-        "ds4_mmq_q8_0_project", proj->w, x, proj->out, proj->rows, n, k, stream, proj, count);
+        "ds4_mmq_q8_0_project", proj->w, x, proj->out, proj->rows, n, k, stream, proj, count, prompt);
 }
 
 extern "C" int ds4_mmq_q8_0_dense_vec(
