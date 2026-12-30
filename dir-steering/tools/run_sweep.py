@@ -33,6 +33,10 @@ def main() -> None:
     ap.add_argument("--ctx", type=int, default=4096)
     ap.add_argument("--attn-scale", type=float, default=0.0)
     ap.add_argument("--nothink", action="store_true")
+    ap.add_argument("--ssd-streaming", action="store_true")
+    ap.add_argument("--prefix-file")
+    ap.add_argument("--inject")
+    ap.add_argument("--dir-steering-fade", type=int)
     args = ap.parse_args()
 
     prompts = read_prompts(Path(args.prompts))
@@ -57,6 +61,12 @@ def main() -> None:
             ]
             if args.nothink:
                 cmd.append("--nothink")
+            if args.ssd_streaming:
+                cmd.append("--ssd-streaming")
+            for flag in ("prefix-file", "inject", "dir-steering-fade"):
+                value = getattr(args, flag.replace("-", "_"))
+                if value is not None:
+                    cmd.extend(["--" + flag, str(value)])
             subprocess.run(cmd, check=True)
 
 

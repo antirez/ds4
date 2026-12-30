@@ -23,7 +23,8 @@ latency, but the gain depends on the model, link, and comparison setup.
 
 Two 128 GB Macs are useful for V4 Flash Q4/MXFP4 or GLM 5.3 Flash Q4.
 GLM 5.2 IQ2_XXS is another tested capacity setup. V4.1 Flash Q2 also runs
-on two 128 GB Macs, with disk-only Engram tables.
+on two 128 GB Macs. Download `ds41f-tq2` on each and pass the same `-m` path
+on both. The 1214 file and memory budget are described [below](#deepseek-v41-flash-1214).
 A larger quant may need larger machines even though its tensor layout is supported.
 
 ### Link setup
@@ -88,10 +89,12 @@ because a retry works.
 
 The coordinator can be `ds4`, `ds4-agent`, `ds4-server`, or `ds4-bench`;
 workers run `ds4`. For models with vision support, pass the same `--vision FILE`
-to both for image input.
+to both for image input. Use the same build on both machines. Starting
+with protocol version 22, V4.1 sends only the positions and identities of
+images already in the live prefix. Both ranks verify that prefix before
+using it.
 For GLM MTP, enable `--mtp` on both. For DeepSeek DSpark, both need the
-matching support model and DSpark options. V4.1 supports vision but not
-speculative decoding.
+matching support model and DSpark options. This includes V4.1.
 
 TP disk-cache restore currently rebuilds the exact saved token prefix on both
 ranks rather than restoring the coordinator alone. Expect prefill on restore.
@@ -114,12 +117,12 @@ For example, with the coordinator at `172.31.250.1` on the direct link:
 
 ```sh
 # Worker.
-./ds4 --cuda -m gguf/DeepSeek-V4.1-Flash-Q2.gguf --ctx 32768 \
+./ds4 --cuda -m gguf/DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf --ctx 32768 \
   --tensor-parallel --role worker --coordinator 172.31.250.1 9911 \
   --transport rdma
 
 # Coordinator.
-./ds4 --cuda -m gguf/DeepSeek-V4.1-Flash-Q2.gguf --ctx 32768 \
+./ds4 --cuda -m gguf/DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf --ctx 32768 \
   --tensor-parallel --role coordinator --listen 172.31.250.1 9911 \
   --transport rdma
 ```
@@ -141,7 +144,27 @@ sizes and any `--prefill-chunk` overrides on both sides. For V4.1, five or more
 ready sessions use native batched decode; smaller groups run in order.
 Use `--batched-session 8` on the server and allow memory for all eight contexts.
 Flash 0731 network sessions currently run in order, without native batching.
-CUDA network TP does not support vision, V4.1 DSpark or other model/quant layouts.
+CUDA network TP does not support vision or other model/quant layouts.
+
+## DeepSeek V4.1 Flash 1214
+
+On two Sparks, download `ds41f-q2` on each machine and use the commands
+above with the address of the coordinator on your direct link. On two Macs,
+download `ds41f-tq2` on each, replace `--cuda` with `--metal` and use
+`-m gguf/DeepSeek-V4.1-Flash-1214-TQ2-TQ2_5-layer.gguf` on both sides.
+
+Either file takes 341 GiB on each disk. Each GPU keeps 80.56 GiB of weights
+resident, including its half of the routed experts. Allow about 8 GiB more
+per GPU at 32K context. The two Engram tables account for another 189 GiB
+in the file. DwarfStar reads just the rows it needs from disk. Leave
+`--ssd-streaming` off.
+
+With the original IQ2 file, a 1024-token story prompt and 192 greedy tokens we measured
+52 tokens/s on two M5 Max Macs over Thunderbolt RDMA and 24 tokens/s on
+two DGX Sparks over RoCE. With the V4.1 DSpark file we got 46 and 22
+tokens/s on the same prompt. Try ordinary decoding first. If you have the
+[matching drafter](SPECULATIVE_DECODING.md), pass `--dspark --mtp-model FILE`
+to both processes to try it on your own prompts.
 
 ## Pipeline parallelism
 
@@ -169,25 +192,6 @@ Long prefill chunks can occupy different stages simultaneously. A single
 generation stream cannot use that overlap: each token must finish the route
 before the next one is sampled. Use pipeline mode primarily for capacity and
 long-prefill throughput, not as a guaranteed decode speedup.
-
-### Full PRO Q4
-
-For two 512 GB Mac Studios, use the split artifacts:
-
-```sh
-# Machine A.
-./download_model.sh pro-q4-layers00-30
-./ds4 -m gguf/DeepSeek-V4-Pro-Q4K-Layers00-30.gguf \
-  --role coordinator --layers 0:30 --listen 10.99.0.2 9911
-
-# Machine B.
-./download_model.sh pro-q4-layers31-output
-./ds4 -m gguf/DeepSeek-V4-Pro-Q4K-Layers-31-output.gguf \
-  --role worker --layers 31:output --coordinator 10.99.0.2 9911
-```
-
-These downloads do not change `ds4flash.gguf`. Startup is expensive because
-each side must make its model slice resident.
 
 ### Tuning and recovery
 

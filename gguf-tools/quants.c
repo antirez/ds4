@@ -68,7 +68,7 @@ static const ds4q_traits ds4q_type_traits[DS4Q_TYPE_COUNT] = {
     [DS4Q_TYPE_BF16]    = { "bf16",        1,   2, false, false },
     [DS4Q_TYPE_TQ1_0]   = { "tq1_0",   QK_K,  54, false, false },
     [DS4Q_TYPE_TQ2_0]   = { "tq2_0",   QK_K,  66, false, false },
-    [DS4Q_TYPE_MXFP4]   = { "mxfp4",      32,  17, false, false },
+    [DS4Q_TYPE_MXFP4]   = { "mxfp4",      32,  17, true,  false },
     [DS4Q_TYPE_NVFP4]   = { "nvfp4",      64,  36, false, false },
     [DS4Q_TYPE_Q1_0]    = { "q1_0",      128,  18, false, false },
 };
@@ -1149,6 +1149,62 @@ void ds4q_quantize_init(ds4q_type type) {
     }
 }
 
+static inline uint8_t ds4q_mxfp4_nibble(float v) {
+    uint8_t sign = 0;
+    if (v < 0.0f) {
+        sign = 8;
+        v = -v;
+    }
+    uint8_t idx = 0;
+    if (v >= 0.25f) idx = 1;
+    if (v >= 0.75f) idx = 2;
+    if (v >= 1.25f) idx = 3;
+    if (v >= 1.75f) idx = 4;
+    if (v >= 2.50f) idx = 5;
+    if (v >= 3.50f) idx = 6;
+    if (v >= 5.00f) idx = 7;
+    return (uint8_t)(sign | idx);
+}
+
+static size_t ds4q_quantize_mxfp4(const float *src, void *dst, int64_t start,
+                                  int64_t nrows, int64_t ncols) {
+    assert(ncols % 32 == 0);
+    const int64_t nblocks = ncols / 32;
+    const size_t row_bytes = (size_t)nblocks * 17;
+    uint8_t *out = (uint8_t *)dst;
+    for (int64_t r = 0; r < nrows; r++) {
+        const float *x = src + (start + r) * ncols;
+        uint8_t *o = out + (size_t)r * row_bytes;
+        for (int64_t b = 0; b < nblocks; b++) {
+            const float *xb = x + b * 32;
+            float amax = 0.0f;
+            for (int i = 0; i < 32; i++) {
+                float a = fabsf(xb[i]);
+                if (a > amax) amax = a;
+            }
+            uint8_t e = 0;
+            float inv_d = 0.0f;
+            if (amax > 0.0f) {
+                int exp_i = (int)ceilf(log2f(amax / 6.0f));
+                int ei = 127 + exp_i;
+                if (ei < 0) ei = 0;
+                if (ei > 254) ei = 254;
+                e = (uint8_t)ei;
+                float d = (e > 0) ? ldexpf(1.0f, (int)e - 127) : ldexpf(1.0f, -127);
+                inv_d = 1.0f / d;
+            }
+            o[0] = e;
+            for (int j = 0; j < 16; j++) {
+                uint8_t lo = ds4q_mxfp4_nibble(xb[j] * inv_d);
+                uint8_t hi = ds4q_mxfp4_nibble(xb[16 + j] * inv_d);
+                o[1 + j] = (uint8_t)(lo | (hi << 4));
+            }
+            o += 17;
+        }
+    }
+    return (size_t)nrows * row_bytes;
+}
+
 size_t ds4q_quantize_chunk(ds4q_type type, const float *src, void *dst,
                            int64_t start, int64_t nrows, int64_t ncols,
                            const float *imatrix) {
@@ -1159,6 +1215,10 @@ size_t ds4q_quantize_chunk(ds4q_type type, const float *src, void *dst,
     if (type == DS4Q_TYPE_Q8_0) {
         (void)imatrix;
         return ds4q_quantize_q8_0(src, dst, start, nrows, ncols);
+    }
+    if (type == DS4Q_TYPE_MXFP4) {
+        (void)imatrix;
+        return ds4q_quantize_mxfp4(src, dst, start, nrows, ncols);
     }
     if (type == DS4Q_TYPE_Q8_K) {
         (void)imatrix;
@@ -1216,4 +1276,335 @@ void ds4q_f32_to_bf16_row(const float *src, uint16_t *dst, int64_t n) {
             dst[i] = (uint16_t)((bits + (UINT32_C(0x7fff) + ((bits >> 16) & 1))) >> 16);
         }
     }
+}
+
+typedef struct {
+    ds4q_type   dst_type;
+    int         src_fmt; /* 0=F32, 1=F16, 2=BF16 */
+    const void *src;
+    uint8_t    *dst;
+    int64_t     row_start;
+    int64_t     row_end;
+    int64_t     ncols;
+    size_t      dst_row_bytes;
+} ds4q_mt_task;
+
+static void *ds4q_mt_worker(void *arg) {
+    const ds4q_mt_task *t = (const ds4q_mt_task *)arg;
+    const int64_t ncols = t->ncols;
+    float *row_f32 = NULL;
+    const bool need_f32 = !(t->src_fmt == 0 && t->dst_type == DS4Q_TYPE_F32) &&
+                          !(t->src_fmt == 1 && t->dst_type == DS4Q_TYPE_F16) &&
+                          !(t->src_fmt == 2 && t->dst_type == DS4Q_TYPE_BF16);
+    if (need_f32 && t->src_fmt != 0) {
+        row_f32 = (float *)malloc((size_t)ncols * sizeof(float));
+        if (!row_f32) return NULL;
+    }
+    for (int64_t r = t->row_start; r < t->row_end; r++) {
+        uint8_t *dst_row = t->dst + (size_t)r * t->dst_row_bytes;
+        if (!need_f32) {
+            const size_t elem_sz = (t->src_fmt == 0) ? 4 : 2;
+            memcpy(dst_row, (const uint8_t *)t->src + (size_t)r * (size_t)ncols * elem_sz,
+                   (size_t)ncols * elem_sz);
+            continue;
+        }
+        const float *fsrc = NULL;
+        if (t->src_fmt == 0) {
+            fsrc = (const float *)t->src + (size_t)r * (size_t)ncols;
+        } else if (t->src_fmt == 1) {
+            const uint16_t *hsrc = (const uint16_t *)t->src + (size_t)r * (size_t)ncols;
+            for (int64_t c = 0; c < ncols; c++) row_f32[c] = ds4q_f16_to_f32(hsrc[c]);
+            fsrc = row_f32;
+        } else {
+            const uint16_t *bsrc = (const uint16_t *)t->src + (size_t)r * (size_t)ncols;
+            for (int64_t c = 0; c < ncols; c++) row_f32[c] = ds4q_bf16_to_f32(bsrc[c]);
+            fsrc = row_f32;
+        }
+        if (t->dst_type == DS4Q_TYPE_F32) {
+            memcpy(dst_row, fsrc, (size_t)ncols * sizeof(float));
+        } else if (t->dst_type == DS4Q_TYPE_F16) {
+            ds4q_f32_to_f16_row(fsrc, (uint16_t *)dst_row, ncols);
+        } else if (t->dst_type == DS4Q_TYPE_BF16) {
+            ds4q_f32_to_bf16_row(fsrc, (uint16_t *)dst_row, ncols);
+        } else {
+            ds4q_quantize_chunk(t->dst_type, fsrc, dst_row, 0, 1, ncols, NULL);
+        }
+    }
+    free(row_f32);
+    return NULL;
+}
+
+/* IQ2 needs an importance vector. Keep it local to one expert: experts
+ * in the same layer have different input-channel distributions. */
+size_t ds4q_iq2_expert(const float *src, void *dst, int64_t nrows, int64_t ncols) {
+    if (!src || !dst || nrows <= 0 || !ds4q_row_size(DS4Q_TYPE_IQ2_XXS, ncols)) return 0;
+    float *energy = calloc((size_t)ncols, sizeof(*energy));
+    if (!energy) return 0;
+    for (int64_t r = 0; r < nrows; r++) {
+        const float *x = src + r * ncols;
+        for (int64_t c = 0; c < ncols; c++) energy[c] += x[c] * x[c];
+    }
+    const size_t n = ds4q_quantize_iq2_xxs(src, dst, 0, nrows, ncols, energy);
+    free(energy);
+    return n;
+}
+
+/* Mistral 5 projects the residual stream down to a small latent before
+ * the routed experts. A few correlated input directions account for much
+ * of its energy. For the quantization error r of one row, minimize
+ *
+ *     dot(r,r) + sum_k dot(r,pc[k])^2
+ *
+ * where pc holds four scaled eigenvectors from a calibration prefill.
+ * Coordinate descent changes only codes representable by the original
+ * GGUF type. The residual projections are updated after each change. */
+enum { M5_PC = 4, M5_MAX_LATENT = 1536 };
+
+static void m5_refine_iq2(const float *x, uint8_t *row, int w, const float *pc) {
+    const int groups = w / 32;
+    float proj[M5_PC] = {0}, basis[M5_MAX_LATENT/32][M5_PC];
+    float grad[M5_MAX_LATENT/32], norm[M5_MAX_LATENT/32], curvature[M5_MAX_LATENT/32];
+    for (int j = 0; j < groups; j++) {
+        const uint8_t *block = row + 66 * (j / 8);
+        const uint8_t *q = block + 2 + 8 * (j % 8);
+        uint16_t hd;
+        uint32_t bits;
+        memcpy(&hd, block, sizeof(hd));
+        memcpy(&bits, q + 4, sizeof(bits));
+        const float unit = ds4q_f16_to_f32(hd) * 0.25f;
+        const float scale = 0.5f + (bits >> 28);
+        float y[32], r[32], g = 0, n = 0;
+        for (int i = 0; i < 32; i++) {
+            const uint64_t grid = ds4q_iq2_xxs_data.grid[q[i/8]];
+            const int v = (grid >> (8 * (i % 8))) & 255;
+            /* The search grid uses 1,3,5. The GGML decoder uses 8,25,43. */
+            const int mag = v == 1 ? 8 : v == 3 ? 25 : 43;
+            unsigned signs = (bits >> (7 * (i/8))) & 127;
+            signs |= (unsigned)__builtin_parity(signs) << 7;
+            y[i] = unit * ((signs >> (i % 8)) & 1 ? -mag : mag);
+            r[i] = scale * y[i] - x[j*32 + i];
+            g += r[i] * y[i];
+            n += y[i] * y[i];
+        }
+        grad[j] = g;
+        norm[j] = n;
+        for (int k = 0; k < M5_PC; k++) {
+            const float *v = pc + k*w + j*32;
+            float dot = 0, err = 0;
+            for (int i = 0; i < 32; i++) {
+                dot += v[i] * y[i];
+                err += v[i] * r[i];
+            }
+            proj[k] += err;
+            basis[j][k] = dot;
+            n += dot * dot;
+        }
+        curvature[j] = n;
+    }
+
+    /* The high nibble scales all 32 weights in the group. */
+    for (int pass = 0; pass < 4; pass++) {
+        bool changed = false;
+        for (int j = 0; j < groups; j++) {
+            float g = grad[j];
+            for (int k = 0; k < M5_PC; k++) g += basis[j][k] * proj[k];
+            if (curvature[j] <= 0 || 2 * fabsf(g) <= curvature[j]) continue;
+            uint8_t *p = row + 66 * (j/8) + 2 + 8 * (j%8) + 7;
+            const int old = *p >> 4;
+            const int step = ds4q_nearest_int(fminf(15-old, fmaxf(-old, -g / curvature[j])));
+            if (!step) continue;
+            *p = (*p & 15) | ((old + step) << 4);
+            grad[j] += step * norm[j];
+            for (int k = 0; k < M5_PC; k++) proj[k] += step * basis[j][k];
+            changed = true;
+        }
+        if (!changed) break;
+    }
+}
+
+static void m5_refine_q2(const float *x, uint8_t *row, int w, const float *pc) {
+    float proj[M5_PC] = {0}, r[M5_MAX_LATENT], scale[M5_MAX_LATENT/16];
+    for (int j = 0; j < w/16; j++) {
+        const uint8_t *b = row + 84 * (j/16);
+        uint16_t d, m;
+        memcpy(&d, b + 80, 2);
+        memcpy(&m, b + 82, 2);
+        scale[j] = ds4q_f16_to_f32(d) * (b[j%16] & 15);
+        const float bias = ds4q_f16_to_f32(m) * (b[j%16] >> 4);
+        for (int i = j*16; i < (j+1)*16; i++) {
+            const uint8_t q = b[16 + (i%256)/128*32 + i%32];
+            const int code = (q >> (2 * (i%128/32))) & 3;
+            r[i] = scale[j] * code - bias - x[i];
+            for (int k = 0; k < M5_PC; k++) proj[k] += r[i] * pc[k*w+i];
+        }
+    }
+
+    /* Here each weight has its own two-bit code. Sweep in both directions. */
+    for (int pass = 0; pass < 3; pass++) {
+        bool changed = false;
+        for (int j = 0; j < w; j++) {
+            const int i = pass % 2 ? w - 1 - j : j;
+            const float d = scale[i/16];
+            if (d <= 0) continue;
+            float g = r[i], h = 1;
+            for (int k = 0; k < M5_PC; k++) {
+                const float v = pc[k*w+i];
+                g += v * proj[k];
+                h += v * v;
+            }
+            if (2 * fabsf(g) <= d * h) continue;
+            uint8_t *q = row + 84 * (i/256) + 16 + (i%256)/128*32 + i%32;
+            const int shift = 2 * (i%128/32);
+            const int old = (*q >> shift) & 3;
+            const int step = ds4q_nearest_int(fminf(3-old, fmaxf(-old, -g / (h*d))));
+            if (!step) continue;
+            *q ^= (old ^ (old + step)) << shift;
+            r[i] += step*d;
+            for (int k = 0; k < M5_PC; k++) proj[k] += step*d * pc[k*w+i];
+            changed = true;
+        }
+        if (!changed) break;
+    }
+}
+
+bool ds4q_mistral5_refine(ds4q_type type, const float *src, void *dst,
+                          int rows, int cols, const float *pc) {
+    if (!src || !dst || !pc || rows <= 0 || cols <= 0 || cols > M5_MAX_LATENT || cols % 256 ||
+        (type != DS4Q_TYPE_Q2_K && type != DS4Q_TYPE_IQ2_XXS)) return false;
+    if (type == DS4Q_TYPE_IQ2_XXS) ds4q_iq2_xxs_init();
+    const size_t stride = ds4q_row_size(type, cols);
+    for (int i = 0; i < rows; i++) {
+        uint8_t *row = (uint8_t *)dst + (size_t)i * stride;
+        const float *x = src + (size_t)i * cols;
+        if (type == DS4Q_TYPE_IQ2_XXS) m5_refine_iq2(x, row, cols, pc);
+        else m5_refine_q2(x, row, cols, pc);
+    }
+    return true;
+}
+
+
+size_t ds4q_quantize_raw_mt(ds4q_type dst_type, int src_fmt, const void *src, void *dst,
+                            int64_t nrows, int64_t ncols, int n_threads) {
+    if (nrows <= 0 || ncols <= 0) return 0;
+    const size_t row_bytes = ds4q_row_size(dst_type, ncols);
+    if (row_bytes == 0) return 0;
+    if (ds4q_requires_imatrix(dst_type)) return 0;
+    if (n_threads < 1) n_threads = 1;
+    if (n_threads > 64) n_threads = 64;
+    if ((int64_t)n_threads > nrows) n_threads = (int)nrows;
+    if (n_threads == 1 || nrows < 8) {
+        ds4q_mt_task task = { dst_type, src_fmt, src, (uint8_t *)dst, 0, nrows, ncols, row_bytes };
+        ds4q_mt_worker(&task);
+        return (size_t)nrows * row_bytes;
+    }
+    pthread_t th[64];
+    ds4q_mt_task tasks[64];
+    const int64_t base = nrows / n_threads;
+    const int64_t rem = nrows % n_threads;
+    int64_t cur = 0;
+    for (int i = 0; i < n_threads; i++) {
+        const int64_t cnt = base + (i < rem ? 1 : 0);
+        tasks[i] = (ds4q_mt_task){ dst_type, src_fmt, src, (uint8_t *)dst, cur, cur + cnt, ncols, row_bytes };
+        cur += cnt;
+        pthread_create(&th[i], NULL, ds4q_mt_worker, &tasks[i]);
+    }
+    for (int i = 0; i < n_threads; i++) pthread_join(th[i], NULL);
+    return (size_t)nrows * row_bytes;
+}
+
+typedef struct {
+    ds4q_type      dst_type;
+    const uint8_t *codes;
+    const uint8_t *scales;
+    uint8_t       *dst;
+    int64_t        row_start;
+    int64_t        row_end;
+    int64_t        ncols;
+    size_t         dst_row_bytes;
+} ds4q_mxfp4_mt_task;
+
+static void *ds4q_repack_mxfp4_worker(void *arg) {
+    static const float lut[16] = {
+        0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+       -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+    };
+    const ds4q_mxfp4_mt_task *t = (const ds4q_mxfp4_mt_task *)arg;
+    const int64_t ncols = t->ncols;
+    const int64_t nb = ncols / 32;
+    float *row_f32 = NULL;
+    if (t->dst_type != DS4Q_TYPE_MXFP4) {
+        row_f32 = (float *)malloc((size_t)ncols * sizeof(float));
+        if (!row_f32) return NULL;
+    }
+    for (int64_t r = t->row_start; r < t->row_end; r++) {
+        const uint8_t *crow = t->codes  + (size_t)r * (size_t)nb * 16;
+        const uint8_t *srow = t->scales + (size_t)r * (size_t)nb;
+        uint8_t *dst_row    = t->dst    + (size_t)r * t->dst_row_bytes;
+        if (t->dst_type == DS4Q_TYPE_MXFP4) {
+            for (int64_t b = 0; b < nb; b++) {
+                const uint8_t *cb = crow + (size_t)b * 16;
+                uint8_t *ob = dst_row + (size_t)b * 17;
+                ob[0] = srow[b];
+                /* Repack adjacent OCP pairs (2m, 2m+1) into GGML split-half (j, j+16). */
+                for (int m = 0; m < 8; m++) {
+                    const uint8_t lo8 = cb[m];
+                    const uint8_t hi8 = cb[8 + m];
+                    ob[1 + 2 * m]     = (uint8_t)((lo8 & 0x0Fu) | ((hi8 & 0x0Fu) << 4));
+                    ob[1 + 2 * m + 1] = (uint8_t)((lo8 >> 4)    | (hi8 & 0xF0u));
+                }
+            }
+            continue;
+        }
+        for (int64_t b = 0; b < nb; b++) {
+            const uint8_t *cb = crow + (size_t)b * 16;
+            const uint8_t e8 = srow[b];
+            const float d = (e8 == 0u) ? 0x1.0p-127f : ds4q_f32_from_bits((uint32_t)e8 << 23);
+            float *xb = row_f32 + (size_t)b * 32;
+            for (int j = 0; j < 16; j++) {
+                xb[2 * j]     = lut[cb[j] & 0x0Fu] * d;
+                xb[2 * j + 1] = lut[cb[j] >> 4]    * d;
+            }
+        }
+        if (t->dst_type == DS4Q_TYPE_F32) {
+            memcpy(dst_row, row_f32, (size_t)ncols * sizeof(float));
+        } else if (t->dst_type == DS4Q_TYPE_F16) {
+            ds4q_f32_to_f16_row(row_f32, (uint16_t *)dst_row, ncols);
+        } else if (t->dst_type == DS4Q_TYPE_BF16) {
+            ds4q_f32_to_bf16_row(row_f32, (uint16_t *)dst_row, ncols);
+        } else {
+            ds4q_quantize_chunk(t->dst_type, row_f32, dst_row, 0, 1, ncols, NULL);
+        }
+    }
+    free(row_f32);
+    return NULL;
+}
+
+size_t ds4q_repack_mxfp4_raw_mt(ds4q_type dst_type, const uint8_t *codes,
+                                const uint8_t *scales, void *dst,
+                                int64_t nrows, int64_t ncols, int n_threads) {
+    if (nrows <= 0 || ncols <= 0 || (ncols % 32) != 0 || !codes || !scales || !dst) return 0;
+    const size_t row_bytes = ds4q_row_size(dst_type, ncols);
+    if (row_bytes == 0) return 0;
+    if (ds4q_requires_imatrix(dst_type)) return 0;
+    if (n_threads < 1) n_threads = 1;
+    if (n_threads > 64) n_threads = 64;
+    if ((int64_t)n_threads > nrows) n_threads = (int)nrows;
+    if (n_threads == 1 || nrows < 8) {
+        ds4q_mxfp4_mt_task task = { dst_type, codes, scales, (uint8_t *)dst, 0, nrows, ncols, row_bytes };
+        ds4q_repack_mxfp4_worker(&task);
+        return (size_t)nrows * row_bytes;
+    }
+    pthread_t th[64];
+    ds4q_mxfp4_mt_task tasks[64];
+    const int64_t base = nrows / n_threads;
+    const int64_t rem = nrows % n_threads;
+    int64_t cur = 0;
+    for (int i = 0; i < n_threads; i++) {
+        const int64_t cnt = base + (i < rem ? 1 : 0);
+        tasks[i] = (ds4q_mxfp4_mt_task){ dst_type, codes, scales, (uint8_t *)dst, cur, cur + cnt, ncols, row_bytes };
+        cur += cnt;
+        pthread_create(&th[i], NULL, ds4q_repack_mxfp4_worker, &tasks[i]);
+    }
+    for (int i = 0; i < n_threads; i++) pthread_join(th[i], NULL);
+    return (size_t)nrows * row_bytes;
 }

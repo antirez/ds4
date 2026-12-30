@@ -38,6 +38,7 @@
 
 #define ANSI_RESET "\x1b[0m"
 #define ANSI_DIM "\x1b[90m"
+#define ANSI_THINKING "\x1b[0;3m"
 #define ANSI_RED "\x1b[31m"
 #define ANSI_GREEN "\x1b[32m"
 #define ANSI_YELLOW "\x1b[33m"
@@ -1186,9 +1187,7 @@ typedef struct {
     int ctx_size;
     int max_tokens;
     int question_limit;
-    float temperature;
-    float top_p;
-    float min_p;
+    ds4_sampling_options sampling;
     uint64_t seed;
     int pause_ms;
     int power_percent;
@@ -1207,6 +1206,7 @@ typedef struct {
     bool plain;
     bool warm_weights;
     bool quality;
+    bool ngrams_in_ram;
     bool ssd_streaming;
     bool ssd_streaming_cold;
     bool ssd_streaming_full_layers_set;
@@ -1604,8 +1604,7 @@ static eval_config parse_options(int argc, char **argv) {
         .backend = default_backend(),
         .max_tokens = 16000,
         .suite_mask = EVAL_SUITE_CORE,
-        .top_p = DS4_DEFAULT_TOP_P,
-        .min_p = DS4_DEFAULT_MIN_P,
+        .sampling = { .top_p = DS4_DEFAULT_TOP_P, .min_p = DS4_DEFAULT_MIN_P },
         .pause_ms = 350,
         .soft_limit_reply_budget = 1024,
         .hard_limit_reply_budget = 512,
@@ -1683,11 +1682,20 @@ static eval_config parse_options(int argc, char **argv) {
         } else if (!strcmp(arg, "--retry-incomplete")) {
             c.retry_incomplete = true;
         } else if (!strcmp(arg, "--temp")) {
-            c.temperature = parse_float_arg(need_arg(&i, argc, argv, arg), arg, 0.0f, 100.0f);
+            c.sampling.temperature = parse_float_arg(need_arg(&i, argc, argv, arg), arg, 0.0f, 100.0f);
+            c.sampling.temperature_set = true;
         } else if (!strcmp(arg, "--top-p")) {
-            c.top_p = parse_float_arg(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
+            c.sampling.top_p = parse_float_arg(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
+            c.sampling.top_p_set = true;
         } else if (!strcmp(arg, "--min-p")) {
-            c.min_p = parse_float_arg(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
+            c.sampling.min_p = parse_float_arg(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
+            c.sampling.min_p_set = true;
+        } else if (!strcmp(arg, "--top-k")) {
+            c.sampling.top_k = parse_nonnegative_int_arg(need_arg(&i, argc, argv, arg), arg);
+            c.sampling.top_k_set = true;
+        } else if (!strcmp(arg, "--presence-penalty")) {
+            c.sampling.presence_penalty = parse_float_arg(need_arg(&i, argc, argv, arg), arg, -2.0f, 2.0f);
+            c.sampling.presence_penalty_set = true;
         } else if (!strcmp(arg, "--seed")) {
             c.seed = parse_u64_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--trace")) {
@@ -1719,6 +1727,8 @@ static eval_config parse_options(int argc, char **argv) {
             c.backend = DS4_BACKEND_CPU;
         } else if (!strcmp(arg, "--quality")) {
             c.quality = true;
+        } else if (!strcmp(arg, "--ngrams-in-ram")) {
+            c.ngrams_in_ram = true;
         } else if (!strcmp(arg, "--ssd-streaming")) {
             c.ssd_streaming = true;
         } else if (!strcmp(arg, "--ssd-streaming-cold")) {
@@ -2367,7 +2377,7 @@ static void tui_draw_stream(eval_ui *ui) {
         for (size_t i = lines[li].start; i < lines[li].end && printed < width; i++) {
             unsigned char st = ui->styles.v[i];
             if (st != cur_style) {
-                fputs(st ? ANSI_DIM : ANSI_RESET, stdout);
+                fputs(st ? ANSI_THINKING : ANSI_RESET, stdout);
                 cur_style = st;
             }
             char c = ui->stream.v[i];
@@ -2501,8 +2511,8 @@ static void tui_free(eval_ui *ui) {
     memset(ui, 0, sizeof(*ui));
 }
 
-static void plain_set_thinking_color(bool use_color) {
-    if (use_color) fputs(ANSI_DIM, stdout);
+static void plain_set_thinking_style(bool use_color) {
+    if (use_color) fputs(ANSI_THINKING, stdout);
 }
 
 static void plain_reset_color(bool use_color) {
@@ -2762,6 +2772,8 @@ static void trace_write_header(FILE *trace, const eval_config *cfg,
             "temperature: %.6g\n"
             "top_p: %.6g\n"
             "min_p: %.6g\n"
+            "top_k: %d\n"
+            "presence_penalty: %.6g\n"
             "seed: %llu\n"
             "think_mode_requested: %s\n"
             "soft_limit_reply_budget: %d\n"
@@ -2781,9 +2793,11 @@ static void trace_write_header(FILE *trace, const eval_config *cfg,
             max_generation_tokens,
             max_prompt_tokens,
             ncases,
-            cfg->temperature,
-            cfg->top_p,
-            cfg->min_p,
+            cfg->sampling.temperature,
+            cfg->sampling.top_p,
+            cfg->sampling.min_p,
+            cfg->sampling.top_k,
+            cfg->sampling.presence_penalty,
             (unsigned long long)cfg->seed,
             ds4_think_mode_name(cfg->think_mode),
             cfg->soft_limit_reply_budget,
@@ -2828,6 +2842,8 @@ static void trace_write_case(FILE *trace,
             "temperature: %.6g\n"
             "top_p: %.6g\n"
             "min_p: %.6g\n"
+            "top_k: %d\n"
+            "presence_penalty: %.6g\n"
             "think_mode_effective: %s\n",
             idx + 1, ncases, tc->source, tc->id,
             (long long)time(NULL),
@@ -2842,9 +2858,11 @@ static void trace_write_case(FILE *trace,
             generated_tokens,
             generation_budget,
             elapsed_sec,
-            cfg->temperature,
-            cfg->top_p,
-            cfg->min_p,
+            cfg->sampling.temperature,
+            cfg->sampling.top_p,
+            cfg->sampling.min_p,
+            cfg->sampling.top_k,
+            cfg->sampling.presence_penalty,
             ds4_think_mode_name(effective_think_mode));
     if (think_close && think_close->kind != EVAL_THINK_CLOSE_NONE) {
         fprintf(trace,
@@ -4099,6 +4117,7 @@ static eval_run_result run_one_case(ds4_engine *engine, ds4_session *session,
     const eval_case *tc = &ui->cases[idx];
     const bool tty = ui->enabled;
     const bool use_plain_color = !tty && isatty(STDOUT_FILENO);
+    ds4_session_begin_sampling(session, cfg->sampling.presence_penalty);
     const ds4_think_mode think_mode = ds4_think_mode_for_context(cfg->think_mode, cfg->ctx_size);
     const char *system = eval_system_prompt();
 
@@ -4231,7 +4250,7 @@ static eval_run_result run_one_case(ds4_engine *engine, ds4_session *session,
     eval_think_close_info think_close = {0};
     ds4_tokens think_close_tokens = {0};
     if (generation_in_think) ds4_tokenize_text(engine, "</think>", &think_close_tokens);
-    if (!tty && plain_in_think) plain_set_thinking_color(use_plain_color);
+    if (!tty && plain_in_think) plain_set_thinking_style(use_plain_color);
     tui_refresh(ui, "thinking");
 
     double t0 = ui->phase_start_sec;
@@ -4337,8 +4356,8 @@ static eval_run_result run_one_case(ds4_engine *engine, ds4_session *session,
             }
         }
         if (token < 0)
-            token = ds4_session_sample(session, cfg->temperature, 0,
-                                       cfg->top_p, cfg->min_p, rng);
+            token = ds4_session_sample(session, cfg->sampling.temperature, cfg->sampling.top_k,
+                                       cfg->sampling.top_p, cfg->sampling.min_p, rng);
         if (ds4_token_is_stop(engine, token)) break;
         if (close_kind != EVAL_THINK_CLOSE_NONE &&
             think_close.kind == EVAL_THINK_CLOSE_NONE) {
@@ -4366,6 +4385,7 @@ static eval_run_result run_one_case(ds4_engine *engine, ds4_session *session,
         size_t len = 0;
         char *text = ds4_token_text(engine, token, &len);
         buf_append(&raw, text, len);
+        ds4_session_note_output(session, token);
         ui->generated++;
         ui->generated_tokens[idx] = ui->generated;
         tui_run_clock_tick(ui);
@@ -4785,6 +4805,7 @@ int main(int argc, char **argv) {
         .simulate_used_memory_bytes = cfg.simulate_used_memory_bytes,
         .warm_weights = cfg.warm_weights,
         .quality = cfg.quality,
+        .ngrams_in_ram = cfg.ngrams_in_ram,
         .ssd_streaming = cfg.ssd_streaming,
         .ssd_streaming_cold = cfg.ssd_streaming_cold,
         .ssd_streaming_full_layers_set = cfg.ssd_streaming_full_layers_set,
@@ -4815,6 +4836,8 @@ int main(int argc, char **argv) {
         free(cases);
         return 1;
     }
+
+    ds4_apply_qwen4_sampling_defaults(engine, cfg.think_mode, &cfg.sampling);
 
     int max_prompt_tokens = 0;
     int max_prompt_case = -1;

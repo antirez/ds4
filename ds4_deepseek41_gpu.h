@@ -21,6 +21,13 @@ typedef enum {
     DS4_V41_FP4_E8M0 = 2,
     DS4_V41_FP4_E4M3 = 3,
 } ds4_v41_activation_format;
+#ifdef __APPLE__
+enum { DS4_V41_LOOKAHEAD_EXPERTS = 4 };
+struct ds4_gpu_stream_expert_table;
+/* The selected IDs must already be readable on the host. */
+void ds4_gpu_dsv41_hint_experts(const struct ds4_gpu_stream_expert_table *table,
+                                ds4_gpu_tensor *selected);
+#endif
 /* One-token router: probabilities, biased top-k and normalised weights in one dispatch. */
 int ds4_gpu_dsv41_router_one(ds4_gpu_tensor *selected, ds4_gpu_tensor *weights,
                              ds4_gpu_tensor *probs, const ds4_gpu_tensor *logits,
@@ -234,6 +241,12 @@ int ds4_gpu_dsv41_project_pair_q8(ds4_gpu_tensor *out_a, ds4_gpu_tensor *out_b,
                                   const void *model_map, uint64_t model_size,
                                   uint64_t offset_a, uint64_t offset_b, uint32_t in_dim,
                                   uint32_t out_a_dim, uint32_t out_b_dim, const ds4_gpu_tensor *x);
+#if defined(DS4_ROCM_BUILD) || defined(__HIP_PLATFORM_AMD__)
+/* V4.1 Flash query-A and KV for a small batch, rounded once at the output. */
+int ds4_gpu_dsv41_q8_attention_pair_bf16(
+        ds4_gpu_tensor *q, ds4_gpu_tensor *kv, const void *map, uint64_t size,
+        uint64_t qa_offset, uint64_t kv_offset, uint32_t rows, const ds4_gpu_tensor *x);
+#endif
 /* The shared expert's SwiGLU input from the Q8_0 gate and up weights, as the
  * bf16 matvecs and the SwiGLU pass would produce it; gate/up are scratch. */
 int ds4_gpu_dsv41_shared_swiglu(ds4_gpu_tensor *mid, ds4_gpu_tensor *gate, ds4_gpu_tensor *up,
@@ -287,7 +300,7 @@ int ds4_gpu_dsv41_attention_low(ds4_gpu_tensor *low, const void *model_map, uint
                                 uint32_t n_groups, ds4_gpu_tensor *heads, uint32_t pos, bool compressed);
 /* Metal: one decode step's RoPE coefficient table (64 float2: (cos, sin) of float(pos) * frequency, entries 0..31
  * raw, 32..63 compressed). rope_quantize_heads_tab: rope + quantization of heads rows of width in place, in one
- * dispatch reading it. heads_once_arm: the next single-row decode reduce of 64 heads x 512 writes its heads already
+ * dispatch reading it. heads_once_arm: the next single-row decode reduce of 32 or 64 heads x 512 writes its heads already
  * bf16-rounded and inverse-roped with the table; take returns 1 when it did (and disarms), and attention_low_plain
  * then projects them. reduce_check (test entry): that reduce on tmp's partials, plain or transformed. */
 int ds4_gpu_dsv41_rope_coeff_table(ds4_gpu_tensor *tab, uint32_t pos);

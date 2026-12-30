@@ -58,7 +58,7 @@ and uses a different draft graph from V4 Flash. Do not interchange the files.
 See [conversion](../gguf-tools/README.md#convert-v41-dspark) to build it.
 
 ```sh
-./ds4 -m gguf/DeepSeek-V4.1-Flash-Q2.gguf \
+./ds4 -m gguf/DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf \
   --ssd-streaming --dspark \
   --mtp-model gguf/DeepSeek-V4.1-Flash-DSpark.gguf
 ```
@@ -89,13 +89,27 @@ GLM's draft block is already in its main GGUF:
 The current GLM cycle commits up to two tokens. No external support file is
 needed, and ordinary decode remains the default.
 
-## Qwen3.8: built-in MTP
+## Qwen4-35B-A3B
 
-Both Qwen downloads include MTP and native BF16 n-grams in the main GGUF:
+The main GGUF includes the predictor. Add `--mtp` to use it on Metal,
+CUDA or ROCm.
 
 ```sh
-./download_model.sh qwen38-q4k
-./ds4 --mtp
+./ds4 -m gguf/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf --mtp
+```
+
+Qwen4-35B automatically uses exact sampling at non-zero temperature. The
+predictor usually looks at the first 98,304 vocabulary entries, saving
+about 600 MB of memory traffic per draft. The main model still considers
+every token. The [Qwen4 guide](QWEN4_35B.md#generation-with-mtp) explains
+how this adapts to the text and how to measure the difference.
+
+## Qwen3.8: built-in MTP
+
+Existing Qwen3.8 Q2 and Q4 files include MTP and native BF16 n-grams in the main GGUF.
+
+```sh
+./ds4 -m gguf/Qwen3.8-Flash-Next-Q4.gguf --mtp
 ```
 
 Ordinary decode uses the same file with `--mtp` omitted. For non-zero

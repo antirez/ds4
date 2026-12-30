@@ -1,5 +1,6 @@
 #include "ds4_image.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -73,7 +74,42 @@ static int check_jpeg_sos_rejected(uint8_t ss, uint8_t se) {
     return 1;
 }
 
+static int check_mistral5_area(void) {
+    const float mean[3] = {0, 0, 0}, stddev[3] = {1, 1, 1};
+    char error[160] = {0};
+    ds4_image_patches out;
+    /* 3x1 -> 4x2. The two middle pixels each see 2/3 blue. Check
+     * the channel and patch order as well as the interpolation. */
+    uint8_t rgb[] = {0,255,0, 0,0,255, 255,0,0};
+    ds4_image image = {.width = 3, .height = 1, .rgb = rgb};
+    if (!ds4_image_preprocess_mistral5(&out, &image, 2, 1, 4, mean, stddev,
+                                       error, sizeof(error))) return 0;
+    int ok = out.grid_width == 2 && out.grid_height == 1 &&
+             fabsf(out.patches[4] - 1) < 1e-6f &&
+             fabsf(out.patches[9] - 2.0f/3) < 1e-6f &&
+             fabsf(out.patches[12] - 1.0f/3) < 1e-6f &&
+             fabsf(out.patches[22] - 2.0f/3) < 1e-6f;
+    ds4_image_patches_free(&out);
+    if (!ok) return 0;
+
+    /* 5x5 -> 2x2. Each output gets a quarter of the central red pixel
+     * over an area of 6.25. A bilinear resize would miss it entirely. */
+    uint8_t dot[5*5*3] = {0};
+    dot[(2*5+2)*3] = 255;
+    image = (ds4_image){.width = 5, .height = 5, .rgb = dot};
+    if (!ds4_image_preprocess_mistral5(&out, &image, 2, 1, 2, mean, stddev,
+                                       error, sizeof(error))) return 0;
+    ok = out.patch_count == 1;
+    for (int i = 0; i < 4; i++) ok &= fabsf(out.patches[i] - 0.04f) < 1e-6f;
+    ds4_image_patches_free(&out);
+    return ok;
+}
+
 int main(void) {
+    if (!check_mistral5_area()) {
+        fprintf(stderr, "Mistral 5 image resize or patch layout differs\n");
+        return 1;
+    }
     /* 24x16 grayscale progressive JPEG. Unpatched Iris yields different
      * pixels; patched decode matches libjpeg-turbo djpeg bit-exactly. */
     if (!check_jpeg("tests/vision-fixtures/jpeg/prog_ac_refine_zrl_gray.jpg",

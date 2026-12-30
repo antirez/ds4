@@ -184,6 +184,38 @@ static int check_seed_release(void *model, uint64_t bytes, uint64_t expert) {
         .gate_offset = 0, .up_offset = E * expert, .down_offset = 2 * E * expert,
         .gate_expert_bytes = expert, .down_expert_bytes = expert,
     };
+    /* A prefill may leave its last slab only partly filled. Fill the rest
+     * during decode, then check that returning the reserve leaves all the
+     * permanent slots intact, including on the next turn. */
+    if (!getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_SLABS") &&
+        !getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_COMBINED_BUFFER")) {
+        const uint32_t base = E / 2;
+        ds4_gpu_set_streaming_expert_cache_budget(base);
+        if (!ds4_gpu_begin_commands() ||
+            !ds4_gpu_stream_expert_cache_seed_experts_gpu_copy(&table, ids, NULL, base / 2) ||
+            !ds4_gpu_end_commands()) return 0;
+        uint64_t warm = 0;
+        for (int pass = 0; pass < 6; pass++) {
+            if (!ds4_gpu_stream_expert_cache_decode_reserve(bytes) ||
+                ds4_gpu_stream_expert_cache_configured_count() != base ||
+                !ds4_gpu_begin_commands() ||
+                !ds4_gpu_stream_expert_cache_seed_experts_gpu_copy(&table, ids, NULL, E) ||
+                !ds4_gpu_end_commands() ||
+                ds4_gpu_stream_expert_cache_current_count() != (uint32_t)E ||
+                !ds4_gpu_stream_expert_cache_decode_reserve(0) ||
+                ds4_gpu_stream_expert_cache_current_count() != base) {
+                fprintf(stderr, "SSD decode reserve did not preserve the base cache on pass %d\n", pass);
+                return 0;
+            }
+            const uint64_t footprint = memory_footprint();
+            if (footprint == UINT64_MAX) return 0;
+            if (pass == 1) warm = footprint;
+            if (pass > 1 && footprint > warm + bytes + (UINT64_C(16) << 20)) {
+                fprintf(stderr, "SSD decode reserve retains discarded Metal buffers\n");
+                return 0;
+            }
+        }
+    }
     /* Repeatedly replace a small seeded cache, without a caller-owned ObjC
      * pool. Logical entry counts alone cannot detect retained Metal buffers. */
     uint64_t baseline = 0;

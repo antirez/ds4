@@ -1215,6 +1215,11 @@ The agent is the most stateful component.  Test it manually, not only by build.
   Repeat with `--think --tokens 3000`, GLM `--mtp`, and DeepSeek
   `--dspark MATCHING_SUPPORT.gguf`. Summaries must record unfinished work,
   not invent its solution; validate the resulting code independently.
+- Run the same script with `--long-tool-only --ctx 8192 --tokens 3000`
+  on DeepSeek or Qwen. It forces compaction during a write and checks that
+  the agent finishes one call and writes all 175 numbered lines exactly once.
+  Repeat with `--interrupt-only` as well to cancel during compaction. Check
+  that the file is absent and the next request can still run a command.
 - Restore an already full session saved by the previous release and continue a
   coding task. Summary generation must have reserved space or summarize a
   bounded prefix while retaining every unsummarized token. Cancel compaction
@@ -1513,6 +1518,22 @@ Also score the 100 short general prompts in
 when comparing quantizations. Keep this broader probability check separate from
 the long sparse-boundary tests; neither substitutes for the other.
 
+### Updating the V4.1 Flash checkpoint
+
+- Add the upstream commit to `CHECKPOINTS` in `gguf-tools/deepseek41_metadata.py`.
+  Build the [BF16 vision encoder](gguf-tools/README.md#convert-v41-vision) from
+  the same snapshot and `--source-revision` as the language GGUFs. Tensor
+  shapes can stay the same even when every vision tensor has changed.
+- Run `deepseek41_vision.py` with `--validate FILE --verify-payload` against
+  that snapshot. Check the matching and mismatched pairs on Metal as described
+  below. Publish one dated encoder per checkpoint alongside the language files.
+  TQ2, Q2 and MXFP4 from the same checkpoint share it.
+- Update `ds41f-vision` with the default language downloads. Keep older encoders
+  available for every release we still serve, including Q4. Update filenames,
+  sizes and SHA-256 values in `download_model.sh` and `tests/test_model_download.py`,
+  the pairing table in `docs/MODELS.md` and the Hugging Face model card.
+  Test the public downloads in an empty directory.
+
 ### Metal
 
 - Audit the completed GGUF against its pinned source with
@@ -1526,9 +1547,15 @@ the long sparse-boundary tests; neither substitutes for the other.
   the V4.1 manifest tests and the official RoPE/quantization primitive checks.
   Run `make test-download-model` to check verified downloads, damaged files,
   partial transfers and the default model link. Check the published artifacts
-  using `ds41f-q2`, `ds41f-q4` and `ds41f-vision` on a runtime host. Q4 comes
-  in two transport parts: check interrupted assembly, insufficient disk space,
-  corrupt parts and the final complete-file checksum before opening the model.
+  using `ds41f-tq2`, `ds41f-q2` and `ds41f-mxfp4` on a runtime host.
+  For TQ2 verify the unchanged layout against Q2 before applying fitted scales.
+  Compare the final GGUF with the scale fit evaluated in memory. For MXFP4
+  test interrupted assembly and the final checksum before opening the model.
+- On Metal, check each [V4.1 encoder](docs/MODELS.md#deepseek-v41-flash)
+  with `./ds4 --inspect -m MODEL --vision ENCODER`. Require a matching pair
+  to load and a different release to fail. With SSD streaming, ask the model
+  to read the access code in `tests/vision-fixtures/glm53/text.png` and check
+  that it returns `MINT-731`.
 - With real weights, run `tests/test_deepseek41_graph MODEL --session-fixture`
   and `tests/test_deepseek41_graph MODEL --partitions` under Metal API validation.
   Check restored continuation logits, compression carry, sliding-window wrap,
@@ -1650,8 +1677,8 @@ the long sparse-boundary tests; neither substitutes for the other.
   It must inspect two images separately, edit code from their contents, pass
   an independent output check and retain the prefix at every tool continuation.
   Omit `--ssd-streaming` only on a host admitted for full residency. Allow
-  headroom above the 50K input for image tokens, tools and system reminders;
-  a task compacted into a short context does not pass the long-context gate.
+  room above the 50K input for image tokens and tools. A task compacted
+  into a short context does not pass the long-context check.
 - Verify that Engram tables remain unmapped and unpinned in every mode, including
   weight warming and TP. On 128 GiB Macs, never try full main-model residency;
   use SSD streaming or one half of a two-Mac TP setup. Increase context gradually
@@ -1672,8 +1699,9 @@ the long sparse-boundary tests; neither substitutes for the other.
   save/restore, cached-prefix reuse, generation budgets and recovery after an
   oversized message. Compile and independently test the generated code.
   The small-context run must exercise mid-generation compaction. The long run
-  must retain at least 75% of its context for the coding turn, not compact
-  before it; allow room for the system reminder inserted after 50K tokens.
+  must reach the coding turn without compaction and retain at least 75%
+  of its context. Check that the agent keeps the system instructions at the
+  start of the context even after crossing 50K tokens.
   Repeat with `--interrupt-only` and a fresh output directory to interrupt
   generation and verify a real tool call in the same conversation afterward.
   For a served V4.1 model, run `tests/test_server_vision_agent.py` with

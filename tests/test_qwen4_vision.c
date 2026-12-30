@@ -1,4 +1,4 @@
-/* Dump the Qwen3.8 vision tower output for one image; tests/qwen4_vision_ref.py
+/* Dump the Qwen vision tower output for one image; tests/qwen4_vision_ref.py
  * compares it against the HF vision model */
 #include "ds4.h"
 
@@ -11,7 +11,7 @@ int ds4_qwen4_vision_dump(const char *vision_path, const char *image_path, const
 
 int main(int argc, char **argv) {
     if (argc < 4) {
-        fprintf(stderr, "usage: %s mmproj.gguf image out.bin [min_tokens max_tokens]\n", argv[0]);
+        fprintf(stderr, "usage: %s model-or-mmproj.gguf image out.bin [min_tokens max_tokens]\n", argv[0]);
         return 2;
     }
     const uint32_t min_tokens = argc > 4 ? (uint32_t)atoi(argv[4]) : 64u;

@@ -280,12 +280,9 @@ int ds4_image_decode_memory(
     return 0;
 }
 
-int ds4_image_decode_file(
-        ds4_image *out,
-        const char *path,
-        char *error,
-        size_t error_cap) {
-    if (!out || !path || !path[0]) {
+int ds4_image_read_file(const char *path, uint8_t **bytes, size_t *size,
+                        char *error, size_t error_cap) {
+    if (!bytes || !size || !path || !path[0]) {
         ds4_image_error(error, error_cap, "image path is empty");
         return 0;
     }
@@ -314,14 +311,27 @@ int ds4_image_decode_file(
         goto io_error;
     }
     fclose(fp);
-    int ok = ds4_image_decode_memory(out, data, len, error, error_cap);
-    free(data);
-    return ok;
+    *bytes = data;
+    *size = len;
+    return 1;
 
 io_error:
     if (error && error_cap) snprintf(error, error_cap, "%s: %s", path, strerror(errno));
     fclose(fp);
     return 0;
+}
+
+int ds4_image_decode_file(
+        ds4_image *out,
+        const char *path,
+        char *error,
+        size_t error_cap) {
+    uint8_t *data;
+    size_t len;
+    if (!ds4_image_read_file(path, &data, &len, error, error_cap)) return 0;
+    int ok = ds4_image_decode_memory(out, data, len, error, error_cap);
+    free(data);
+    return ok;
 }
 
 void ds4_image_free(ds4_image *image) {
@@ -703,6 +713,117 @@ int ds4_image_preprocess_qwen4(
     return 1;
 }
 
+/* One output pixel covers a run of source pixels. Only the two edges
+ * can be partially covered. */
+typedef struct {
+    uint32_t first, last;
+    float left, right, interior;
+} ds4_area_span;
+
+static ds4_area_span ds4_mistral5_span(uint32_t src, uint32_t dst, uint32_t i, bool grow) {
+    const double ratio = (double)dst / src;
+    const double scale = 1.0 / ratio;
+    const double start = i * scale;
+    const uint32_t first = (uint32_t)start;
+
+    /* mistral-common uses OpenCV INTER_AREA. If either axis grows, it
+     * interpolates two neighbours on BOTH axes using the pixel edges. */
+    if (grow) {
+        float f = (float)((i + 1) - (first + 1) * ratio);
+        f = f > 0 ? f - floorf(f) : 0;
+        if (first + 1 >= src) return (ds4_area_span){first, first, 1, 0, 0};
+        return (ds4_area_span){first, first + 1, 1 - f, f, 0};
+    }
+
+    /* When reducing, average over the whole footprint. The reference
+     * discards slivers smaller than 0.001 of a source pixel. */
+    const double end = fmin(start + scale, src);
+    const uint32_t last = (uint32_t)ceil(end) - 1;
+    const double a = first + 1 - start, b = end - last;
+    return (ds4_area_span){first, last, a > 1e-3 ? a * ratio : 0,
+                           b > 1e-3 ? b * ratio : 0, ratio};
+}
+
+static float ds4_area_weight(ds4_area_span span, uint32_t i) {
+    return i == span.first ? span.left : i == span.last ? span.right : span.interior;
+}
+
+int ds4_image_preprocess_mistral5(
+        ds4_image_patches *out,
+        const ds4_image *image,
+        uint32_t patch, uint32_t merge, uint32_t max_side,
+        const float mean[3], const float stddev[3],
+        char *error, size_t error_cap) {
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    if (!image || !image->rgb || !image->width || !image->height ||
+        !patch || !merge || (uint64_t)patch * merge > max_side ||
+        max_side > DS4_IMAGE_MAX_DIMENSION || !mean || !stddev) {
+        ds4_image_error(error, error_cap, "invalid Mistral 5 image preprocessing parameters");
+        return 0;
+    }
+
+    /* Cap the long side first, then round UP to whole merged patches.
+     * For example, 320x240 gives 12x9 tokens at 28 pixels per token. */
+    const uint32_t unit = patch * merge;
+    uint32_t w = image->width, h = image->height;
+    if (w > max_side || h > max_side) {
+        double ratio = (double)(w > h ? w : h) / max_side;
+        w = (uint32_t)nearbyint(w / ratio);
+        h = (uint32_t)nearbyint(h / ratio);
+    }
+    w = ds4_align_u32(w ? w : 1, unit);
+    h = ds4_align_u32(h ? h : 1, unit);
+    if ((uint64_t)w * h > DS4_IMAGE_MAX_PIXELS) {
+        ds4_image_error(error, error_cap, "Mistral 5 image is too large");
+        return 0;
+    }
+
+    float *patches = malloc((size_t)w * h * 3 * sizeof(float));
+    ds4_area_span *cols = malloc(w * sizeof(*cols));
+    if (!patches || !cols) {
+        free(patches);
+        free(cols);
+        ds4_image_error(error, error_cap, "unable to allocate Mistral 5 image patches");
+        return 0;
+    }
+    const bool grow = w > image->width || h > image->height;
+    for (uint32_t x = 0; x < w; x++)
+        cols[x] = ds4_mistral5_span(image->width, w, x, grow);
+
+    /* Write normalized RGB directly in [patch_y, patch_x, C, y, x] order. */
+    for (uint32_t y = 0; y < h; y++) {
+        ds4_area_span rows = ds4_mistral5_span(image->height, h, y, grow);
+        for (uint32_t x = 0; x < w; x++) {
+            ds4_area_span col = cols[x];
+            float rgb[3] = {0};
+            for (uint32_t j = rows.first; j <= rows.last; j++) {
+                float row[3] = {0};
+                for (uint32_t i = col.first; i <= col.last; i++) {
+                    const uint8_t *pixel = image->rgb + ((size_t)j * image->width + i) * 3;
+                    for (int c = 0; c < 3; c++) row[c] += pixel[c] * ds4_area_weight(col, i);
+                }
+                for (int c = 0; c < 3; c++) rgb[c] += row[c] * ds4_area_weight(rows, j);
+            }
+            size_t p = (y / patch) * (w / patch) + x / patch;
+            size_t offset = (y % patch) * patch + x % patch;
+            for (int c = 0; c < 3; c++) {
+                patches[(3 * p + c) * patch * patch + offset] =
+                    (rgb[c] / 255.0f - mean[c]) / stddev[c];
+            }
+        }
+    }
+    free(cols);
+    out->content_width = out->padded_width = w;
+    out->content_height = out->padded_height = h;
+    out->grid_width = w / patch;
+    out->grid_height = h / patch;
+    out->patch_count = out->grid_width * out->grid_height;
+    out->image_token_count = (w / unit) * (h / unit);
+    out->patches = patches;
+    return 1;
+}
+
 void ds4_image_patches_free(ds4_image_patches *patches) {
     if (!patches) return;
     free(patches->patches);
@@ -789,20 +910,12 @@ static int ds4_deepseek4_safe_resize(
     return 1;
 }
 
-static int ds4_image_preprocess_deepseek(
-        ds4_deepseek4_image_patches *out,
-        const ds4_image *image,
-        char *error,
-        size_t error_cap,
-        bool v41) {
-    if (!out) return 0;
-    memset(out, 0, sizeof(*out));
-    if (!image || !image->rgb || image->width == 0 || image->height == 0) {
-        ds4_image_error(error, error_cap,
-                        "invalid DeepSeek V4 image preprocessing input");
-        return 0;
-    }
-
+/* Use exactly the same resize when counting V4.1 placeholders before
+ * inference as when building the actual patch tensor. */
+static int deepseek_image_grid(const ds4_image *image, bool v41,
+                                uint32_t *width, uint32_t *height,
+                                uint32_t *cols, uint32_t *rows,
+                                char *error, size_t error_cap) {
     uint32_t planned_width = image->width;
     uint32_t planned_height = image->height;
     if (!v41 && (uint64_t)planned_width > (uint64_t)planned_height * 8u) {
@@ -836,6 +949,38 @@ static int ds4_image_preprocess_deepseek(
                         "resized image exceeds the decoded image limits");
         return 0;
     }
+
+    *width = best_width;
+    *height = best_height;
+    *cols = llm_width;
+    *rows = llm_height;
+    return 1;
+}
+
+int ds4_deepseek41_image_grid(const ds4_image *image, uint32_t *cols,
+                               uint32_t *rows, char *error, size_t error_cap) {
+    uint32_t w, h;
+    return image && image->width && image->height && cols && rows &&
+        deepseek_image_grid(image, true, &w, &h, cols, rows, error, error_cap);
+}
+
+static int ds4_image_preprocess_deepseek(
+        ds4_deepseek4_image_patches *out,
+        const ds4_image *image,
+        char *error,
+        size_t error_cap,
+        bool v41) {
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    if (!image || !image->rgb || image->width == 0 || image->height == 0) {
+        ds4_image_error(error, error_cap,
+                        "invalid DeepSeek V4 image preprocessing input");
+        return 0;
+    }
+
+    uint32_t best_width, best_height, llm_width, llm_height;
+    if (!deepseek_image_grid(image, v41, &best_width, &best_height,
+                             &llm_width, &llm_height, error, error_cap)) return 0;
 
     size_t canvas_values = (size_t)best_width * best_height * 3u;
     float *canvas = malloc(canvas_values * sizeof(*canvas));
