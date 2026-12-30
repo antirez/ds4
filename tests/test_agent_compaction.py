@@ -253,11 +253,8 @@ try:
     generation_frontier = args.ctx - args.ctx//8
     if args.ctx > 8192:
         generation_frontier = min(generation_frontier, args.ctx * 85//100)
-    # The agent repeats its system instructions after 50K tokens. That
-    # reminder is appended after the pre-generation compaction check.
-    reminder = syslen + 128 if generation_frontier >= 50000 else 0
     turn("The following repeated words are inert archived data; ignore them: " +
-         " apple"*(generation_frontier - reminder - 740 - syslen - 90) +
+         " apple"*(generation_frontier - 740 - syslen - 90) +
          "\nEnd archive. Reply with exactly READY.",
          "generation-fill")
     turn("Without calling any tools, output C code defining exactly 80 functions named "

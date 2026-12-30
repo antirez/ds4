@@ -567,10 +567,36 @@ def test_tekken_pieces(tmp: str) -> None:
     print("[PASS] Tekken case transitions and right-aligned number groups")
 
 
+def test_agent_prompt(tmp: str, gguf_path: str) -> None:
+    # Reuse the same KV file with different settings. Only the system
+    # rules are stable. The clock belongs before the tools on both runs.
+    agent = os.path.join(REPO_ROOT, "ds4-agent")
+    for mode in ("--think", "--nothink"):
+        trace = os.path.join(tmp, "agent" + mode + ".trace")
+        run([agent, "--cpu", "--non-interactive", "-m", gguf_path, "--ctx", "32768",
+             mode, "-p", "Hello", "--tokens", "1", "--seed", "42", "--trace", trace],
+            env={"HOME": tmp, "DS4_LOCK_FILE": os.path.join(tmp, "ds4.lock")}, binary=True)
+        # One generated token may be a partial UTF-8 character.
+        with open(trace, "rb") as fp:
+            prompt = fp.read().split(b"prefill sync done tool_round=0")[0].decode()
+        if mode == "--nothink":
+            assert "sysprompt kv hit" in prompt
+        ids = [int(x) for x in re.findall(r"token index=\d+ id=(\d+)", prompt)]
+        control = [i for i in ids if i < 64]
+        expected = [1, 17, 18, 17, 18, 5, 6]
+        if mode == "--think":
+            expected += [36, 37]
+        expected += [3, 4]  # The model generates the first assistant token.
+        assert control == expected, control
+    print("[PASS] Mistral agent system messages, tools and settings on cold and cached starts")
+
+
 def test_tokenizer_and_generation(tmp: str) -> None:
     gguf_path = os.path.join(tmp, "gen_mini.gguf")
     run([sys.executable, CONVERTER, "--synthetic-mini", "--out", gguf_path, "--quant", "f32"])
     lock_env = {"DS4_LOCK_FILE": os.path.join(tmp, "ds4.lock")}
+
+    test_agent_prompt(tmp, gguf_path)
 
     # 1. Tekken chat template with system + think
     p_think = run(

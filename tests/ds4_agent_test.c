@@ -639,6 +639,16 @@ static void test_thinking_style(void) {
     AGENT_TEST_ASSERT(!strcmp(out, "plan\n\nanswer\n\n"));
     free(out);
 
+    /* Mistral may start with text, a tool call or a thinking block. */
+    out = test_stream_capture("answer", 0, true, true, AGENT_TOOL_SYNTAX_MISTRAL5, NULL);
+    AGENT_TEST_ASSERT(strstr(out, "answer") && !strstr(out, "Thinking"));
+    free(out);
+    int calls = 0;
+    out = test_stream_capture("[TOOL_CALLS]bash[ARGS]{\"command\":\"printf HINT_OK\"}",
+                              6, true, true, AGENT_TOOL_SYNTAX_MISTRAL5, &calls);
+    AGENT_TEST_ASSERT(calls == 1 && !strstr(out, "Thinking"));
+    free(out);
+
     sample = "[THINK]\nplan\n再見[/THINK]answer";
     for (size_t split = 0; split <= strlen(sample) + 1; split++) {
         out = test_stream_capture(sample, split, true, true, AGENT_TOOL_SYNTAX_MISTRAL5, NULL);
@@ -1025,6 +1035,46 @@ static void test_tool_headroom(void) {
     AGENT_TEST_ASSERT(agent_tool_headroom(ctx, INT_MAX, INT_MAX, 4500) == ctx / 4);
     AGENT_TEST_ASSERT(agent_tool_headroom(4096, 2000, INT_MAX, 1100) == 1100);
     AGENT_TEST_ASSERT(agent_tool_headroom(ctx, 0, INT_MAX, 4500) == 4500);
+}
+
+static void test_compact_past_thinking(void) {
+    int user = 3, assistant = 4, tool = 7, result = 8, call = 9, eos = 2;
+    agent_chat_headers h = {0};
+    h.header[AGENT_ROLE_USER] = (ds4_tokens){.v = &user, .len = 1};
+    h.header[AGENT_ROLE_ASSISTANT] = (ds4_tokens){.v = &assistant, .len = 1};
+    h.header[AGENT_ROLE_TOOL] = (ds4_tokens){.v = &tool, .len = 1};
+    h.header[AGENT_ROLE_END] = (ds4_tokens){.v = &eos, .len = 1};
+    h.mistral_result_end = (ds4_tokens){.v = &result, .len = 1};
+    agent_compact_output markers = {.think_start = 34, .think_end = 35};
+    /* Leave tags in user text, tool arguments and results alone. A live
+     * call must be identical starting at the adjusted resume position. */
+    int ids[] = {3,34,41,35,4,34,51,52,35,53,9,34,54,35,2,
+                 7,34,55,35,8,34,56,35,57,2,3,10,10,4,34,58,35,9,59};
+    int expected[] = {3,34,41,35,4,53,9,34,54,35,2,
+                      7,34,55,35,8,57,2,3,10,10,4,34,58,35,9,59};
+    ds4_tokens t = {.v = ids, .len = sizeof(ids)/sizeof(*ids)};
+    ds4_vision_span span = {.token_start = 26, .embedding = {.token_count = 2}};
+    agent_images images = {.spans = &span, .count = 1};
+    int removed = agent_compact_clean_tail(&t, 0, 29, &h, &markers, call, false, &images);
+    AGENT_TEST_ASSERT(removed == 7 && span.token_start == 19 && t.v[29-removed] == 34);
+    AGENT_TEST_ASSERT(t.len == (int)(sizeof(expected)/sizeof(*expected)) &&
+                      !memcmp(ids, expected, sizeof(expected)));
+
+    images.count = 0;
+    int cut[] = {7,42,8,34,61,62,63,35,64,2,3,4,34,65,2,3,66,35};
+    t = (ds4_tokens){.v = cut, .len = sizeof(cut)/sizeof(*cut)};
+    removed = agent_compact_clean_tail(&t, 5, t.len, &h, &markers, call, false, &images);
+    AGENT_TEST_ASSERT(removed == 3 && cut[5] == 64 && cut[9] == 34 && cut[10] == 65);
+
+    /* Direct-answer framing differs across the other model families. */
+    h.mistral_result_end.len = 0;
+    for (int pair = 0; pair <= 1; pair++) {
+        int other[] = {4,34,70,71,35,72,2};
+        t = (ds4_tokens){.v = other, .len = 7};
+        removed = agent_compact_clean_tail(&t, 0, 7, &h, &markers, call, pair, &images);
+        AGENT_TEST_ASSERT(removed == 3-pair && other[1+pair] == 35 && other[2+pair] == 72);
+        AGENT_TEST_ASSERT(!pair || other[1] == 34);
+    }
 }
 
 static void test_compaction_boundaries(void) {
@@ -1433,6 +1483,49 @@ static void test_thinking_period(void) {
     }
 }
 
+static void test_tool_loop(void) {
+    agent_tool_loop loop = {0};
+    int tokens[1500] = {0};
+    ds4_tokens transcript = {.v = tokens, .len = 1500};
+    char round[41], output[256];
+    /* A long, identical assistant message and command. The prefix and
+     * shell metadata change every time, as in the Nano regression. */
+    for (int i = 1; i <= 4; i++) {
+        tokens[0] = i;
+        agent_loop_begin_round(round, &transcript, 31, 850);
+        snprintf(output, sizeof(output),
+                 "bash job=%d pid=%d status=done elapsed_sec=%d.0 timed_out=0\n"
+                 "exit_status=0\n<output>\nsame\n</output>\n", i, 100+i, i);
+        agent_loop_add_result(round, "bash", output);
+        AGENT_TEST_ASSERT(agent_loop_record_round(&loop, round) == i);
+    }
+
+    /* Any change to the result, reasoning or arguments breaks the run. */
+    const int changed[] = {-1, 41, 1498};
+    for (int i = 0; i < 3; i++) {
+        if (changed[i] >= 0) tokens[changed[i]]++;
+        agent_loop_begin_round(round, &transcript, 31, 850);
+        agent_loop_add_result(round, "bash",
+            "bash job=5 pid=1 status=done elapsed_sec=0.1 timed_out=0\n"
+            "exit_status=0\n<output>\nchanged\n</output>\n");
+        AGENT_TEST_ASSERT(agent_loop_record_round(&loop, round) == 1);
+        AGENT_TEST_ASSERT(agent_loop_record_round(&loop, round) == 2);
+    }
+    agent_loop_begin_round(round, &transcript, 31, 127);
+    agent_loop_add_result(round, "bash", output);
+    AGENT_TEST_ASSERT(!agent_loop_record_round(&loop, round));
+    agent_loop_begin_round(round, &transcript, 31, 128);
+    agent_loop_add_result(round, "read", "text");
+    AGENT_TEST_ASSERT(agent_loop_record_round(&loop, round) == 1);
+    agent_loop_add_result(round, "bash_status", "waiting");
+    agent_loop_add_result(round, "read", "text");
+    AGENT_TEST_ASSERT(!agent_loop_record_round(&loop, round));
+    agent_loop_begin_round(round, &transcript, 31, 850);
+    agent_loop_add_result(round, "bash",
+        "bash job=1 pid=2 status=running elapsed_sec=1.0 timeout_sec=60\n");
+    AGENT_TEST_ASSERT(!agent_loop_record_round(&loop, round));
+}
+
 static void test_thinking_loop_scope(void) {
     int repeated[512] = {0}, generated = 0;
     agent_config cfg = {0};
@@ -1465,6 +1558,26 @@ static void test_thinking_loop_scope(void) {
     AGENT_TEST_ASSERT(!agent_stream_can_escape_loop(&s));
 }
 
+#ifdef DS4_AGENT_CURL
+static void test_api_idle_timeout(void) {
+    agent_worker w = {0};
+    pthread_mutex_init(&w.mu, NULL);
+    api_reply r = {.w = &w, .last_progress = now_sec() - 601};
+    AGENT_TEST_ASSERT(!api_cancel(&r, 0, 0, 100, 50));  /* uploading history */
+    AGENT_TEST_ASSERT(!api_cancel(&r, 0, 0, 100, 50));
+    r.last_progress -= 601;
+    AGENT_TEST_ASSERT(!api_cancel(&r, 0, 3, 100, 100));
+    r.last_progress -= 601;
+    AGENT_TEST_ASSERT(!api_cancel(&r, 0, 6, 100, 100)); /* SSE ping */
+    r.last_progress -= 601;
+    AGENT_TEST_ASSERT(api_cancel(&r, 0, 6, 100, 100));
+    AGENT_TEST_ASSERT(strstr(r.error, "No API traffic"));
+    w.interrupt = true;
+    AGENT_TEST_ASSERT(api_cancel(&r, 0, 7, 100, 100));
+    pthread_mutex_destroy(&w.mu);
+}
+#endif
+
 int main(int argc, char **argv) {
     if ((argc == 3 || argc == 4) && !strcmp(argv[1], "--image-session"))
         return test_image_session(argv[2], argc == 4 ? argv[3] : NULL);
@@ -1472,7 +1585,11 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "--think-fixture")) return test_v41_thinking(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "--terminal-driver")) return test_terminal_driver();
     if (argc == 3 && !strcmp(argv[1], "--terminal-fixtures")) test_output_dir = argv[2];
+#ifdef DS4_AGENT_CURL
+    test_api_idle_timeout();
+#endif
     test_thinking_period();
+    test_tool_loop();
     test_thinking_loop_scope();
     char *options[] = {"ds4-agent", "--model", "qwen.gguf",
                     "--vision", "mmproj.gguf", "--non-interactive", "-p", "test"};
@@ -1495,6 +1612,7 @@ int main(int argc, char **argv) {
     test_v41_tool_syntax();
     test_qwen_tool_syntax();
     test_compaction_thinking();
+    test_compact_past_thinking();
     test_compaction_boundaries();
     test_tool_headroom();
     test_observation_error_is_not_context_exhaustion();

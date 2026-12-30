@@ -938,6 +938,25 @@ static void test_dspark_tp_split_reserve(void) {
     g_ds4_shape = saved_shape;
 }
 
+static void test_mistral5_sampling(void) {
+    ds4_shape saved = g_ds4_shape;
+    const ds4_shape *models[] = {&DS4_SHAPE_MISTRAL5_NANO, &DS4_SHAPE_MISTRAL5_FLASH};
+    for (size_t i = 0; i < sizeof(models) / sizeof(*models); i++) {
+        g_ds4_shape = *models[i];
+        ds4_sampling_options o = {.min_p = DS4_DEFAULT_MIN_P};
+        ds4_apply_qwen4_sampling_defaults(NULL, DS4_THINK_HIGH, &o);
+        assert(o.min_p == 0.005f && !o.min_p_set);
+        o.min_p = 0.05f;
+        o.min_p_set = true;
+        ds4_apply_qwen4_sampling_defaults(NULL, DS4_THINK_HIGH, &o);
+        assert(o.min_p == 0.05f);
+        o.min_p = 0;
+        ds4_apply_qwen4_sampling_defaults(NULL, DS4_THINK_NONE, &o);
+        assert(o.min_p == 0);
+    }
+    g_ds4_shape = saved;
+}
+
 static void test_qwen4_sampling(void) {
     ds4_shape saved = g_ds4_shape;
     ds4_sampling_options o = {0};
@@ -985,6 +1004,7 @@ static void test_qwen4_sampling(void) {
 }
 
 int main(void) {
+    test_mistral5_sampling();
     test_qwen4_sampling();
     test_dspark_tp_verify_flags();
     test_dspark_tp_split_reserve();

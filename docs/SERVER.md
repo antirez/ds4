@@ -53,7 +53,8 @@ running the tool. A truncated call can have deltas and never finish.
 The server also sends an SSE comment every five seconds during quiet
 stretches of generation, for instance when reasoning is hidden.
 
-The default sampling settings are temperature 1, top-p 1, and min-p 0.05.
+DeepSeek and Mistral 5 default to temperature 1 and top-p 1. The default
+`min_p` is 0.05 for DeepSeek and 0.005 for Mistral 5.
 For DeepSeek, thinking is on by default. `reasoning_effort=max` selects Think
 Max only with sufficient context; otherwise it falls back to normal thinking.
 `xhigh` maps to normal thinking, not Think Max. Use `think:false`, a disabled

@@ -1677,8 +1677,8 @@ the long sparse-boundary tests; neither substitutes for the other.
   It must inspect two images separately, edit code from their contents, pass
   an independent output check and retain the prefix at every tool continuation.
   Omit `--ssd-streaming` only on a host admitted for full residency. Allow
-  headroom above the 50K input for image tokens, tools and system reminders;
-  a task compacted into a short context does not pass the long-context gate.
+  room above the 50K input for image tokens and tools. A task compacted
+  into a short context does not pass the long-context check.
 - Verify that Engram tables remain unmapped and unpinned in every mode, including
   weight warming and TP. On 128 GiB Macs, never try full main-model residency;
   use SSD streaming or one half of a two-Mac TP setup. Increase context gradually
@@ -1699,8 +1699,9 @@ the long sparse-boundary tests; neither substitutes for the other.
   save/restore, cached-prefix reuse, generation budgets and recovery after an
   oversized message. Compile and independently test the generated code.
   The small-context run must exercise mid-generation compaction. The long run
-  must retain at least 75% of its context for the coding turn, not compact
-  before it; allow room for the system reminder inserted after 50K tokens.
+  must reach the coding turn without compaction and retain at least 75%
+  of its context. Check that the agent keeps the system instructions at the
+  start of the context even after crossing 50K tokens.
   Repeat with `--interrupt-only` and a fresh output directory to interrupt
   generation and verify a real tool call in the same conversation afterward.
   For a served V4.1 model, run `tests/test_server_vision_agent.py` with
