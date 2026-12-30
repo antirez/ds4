@@ -216,6 +216,19 @@ int main(void) {
                "BF16 prefill output read");
     for (uint32_t i = 0; i < BF16_ROWS * BF16_OUT; i++)
         require_close("BF16 prefill matmul", bf16_actual[i], bf16_expected[i], 2e-4f);
+    /* The same rows above the half range: the product scales with them. */
+    const float bf16_wide = 1048576.0f;
+    for (uint32_t i = 0; i < BF16_ROWS * BF16_IN; i++) bf16_input[i] *= bf16_wide;
+    require_ok(ds4_gpu_tensor_write(bf16_x, 0, bf16_input, sizeof(bf16_input)),
+               "BF16 wide input write");
+    require_ok(ds4_gpu_glm53_matmul_bf16(
+        bf16_out, model, MODEL_BYTES, BF16_OFFSET,
+        BF16_IN, BF16_OUT, bf16_x, BF16_ROWS), "BF16 wide prefill matmul");
+    require_ok(ds4_gpu_tensor_read(bf16_out, 0, bf16_actual, sizeof(bf16_actual)),
+               "BF16 wide prefill output read");
+    for (uint32_t i = 0; i < BF16_ROWS * BF16_OUT; i++)
+        require_close("BF16 wide prefill matmul", bf16_actual[i],
+                      bf16_expected[i] * bf16_wide, 2e-4f * bf16_wide);
 
 #ifdef DS4_ROCM_BUILD
     test_block_q4_K *q4_weights = (test_block_q4_K *)(model + Q4_OFFSET);
