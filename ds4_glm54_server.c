@@ -110,16 +110,16 @@ static int glm54_server_prefill(ds4_session *s, const ds4_tokens *prompt,
             snprintf(err, errlen, "interrupted");
             return DS4_SESSION_SYNC_INTERRUPTED;
         }
-        const int remaining = (pos < anchor ? anchor : prompt->len) - pos;
+        const int remaining = prompt->len - pos;
         const int count = remaining < GLM54_BATCH ? remaining : GLM54_BATCH;
+        const int save = pos < anchor && anchor <= pos + count ? anchor - pos : 0;
         if (!glm54_prefill(prompt->v + pos, count, s->sync_images, (uint32_t)s->sync_image_count,
-                           count == remaining ? &logits : NULL)) {
+                           save, count == remaining ? &logits : NULL)) {
             ds4_session_invalidate(s);
             snprintf(err, errlen, "GLM prefill failed at token %d", pos);
             return 1;
         }
         pos += count;
-        if (pos == anchor) glm54_save_prompt(logits);
         const bool report = pos == prompt->len || (pos - start) % 256 == 0;
         ds4_session_report_progress(s, report ? "prefill_chunk" : "prefill_display", pos, prompt->len);
     }

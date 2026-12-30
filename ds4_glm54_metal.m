@@ -71,9 +71,9 @@ static void norm(qwen4_bind out, qwen4_bind in, glm54_span scale, uint32_t width
     RUN(RMS, n, 256, args, in, weight(scale), out);
 }
 
-static void bf16(int out, glm54_span w, qwen4_bind in, uint32_t rows, uint32_t cols, uint32_t n) {
+static void bf16(qwen4_bind out, glm54_span w, qwen4_bind in, uint32_t rows, uint32_t cols, uint32_t n) {
     uint32_t args[] = {cols, rows, n};
-    RUN(BF16_MV, rows / 4, 128, args, weight(w), in, tmp(out));
+    RUN(BF16_MV, rows / 4, 128, args, weight(w), in, out);
 }
 
 static void project(int out, glm54_matrix m, int in, uint32_t rows, uint32_t cols, uint32_t mode, uint32_t n) {
@@ -91,7 +91,7 @@ static bool index_keys(uint32_t il, uint32_t start, uint32_t angle, uint32_t n, 
     project(IDX_K, l->idx_k, NORM, 128, HIDDEN, 0, n);
     if (!kv_only && start + n > TOP_K) {
         project(IDX_Q, l->idx_q, QA, 4096, 2048, 0, n);
-        bf16(IDX_W, l->idx_weights, tmp(NORM), 32, HIDDEN, n);
+        bf16(tmp(IDX_W), l->idx_weights, tmp(NORM), 32, HIDDEN, n);
     }
     for (uint32_t t = 0; t < n; t++) {
         uint32_t p = start + t, k[] = {compact ? 0 : p, 1};
@@ -164,7 +164,7 @@ static bool layer(uint32_t il, bool second, uint32_t start, uint32_t angle, uint
     if (!ds4_gpu_swiglu_tensor(scratch[MID], scratch[GATE], scratch[UP], inner*n, 0, 1)) return false;
     project(DELTA, l->shared.down, MID, HIDDEN, inner, 0, n);
     if (il >= 3) {
-        bf16(ROUTER, l->router, tmp(NORM), GLM54_EXPERTS, HIDDEN, n);
+        bf16(tmp(ROUTER), l->router, tmp(NORM), GLM54_EXPERTS, HIDDEN, n);
         ds4_gpu_glm_router_select_one_args router = {GLM54_EXPERTS, 8, 2.5f, 0};
         RUN(ROUTE, n, GLM54_EXPERTS, router, tmp(ROUTER), weight(l->correction), tmp(IDS), tmp(WEIGHTS), tmp(PROBS));
         qwen4_bind table = {expert_addresses, 0};
@@ -175,7 +175,7 @@ static bool layer(uint32_t il, bool second, uint32_t start, uint32_t angle, uint
     return ds4_gpu_add_tensor(scratch[X], scratch[X], scratch[DELTA], HIDDEN*n);
 }
 
-static bool forward(uint32_t n, uint32_t heads) {
+static bool forward(uint32_t n, uint32_t heads, uint32_t save) {
     for (uint32_t i = 0; i < LOOP_START; i++) if (!layer(i, false, position, 1, n, false)) return false;
     for (int pass = 0; pass < 2; pass++) {
         if (!ds4_gpu_tensor_copy(scratch[START], 0, scratch[X], 0, n * HIDDEN * sizeof(float))) return false;
@@ -187,8 +187,10 @@ static bool forward(uint32_t n, uint32_t heads) {
         RUN(BLEND, n, 32, skip, tmp(START), tmp(X), w, b);
     }
     for (uint32_t i = LOOP_END; i < GLM54_LAYERS; i++) if (!layer(i, false, position, 1, n, false)) return false;
-    if (heads || use_mtp) norm(tmp(FINAL), tmp(X), model.norm, HIDDEN, n);
-    if (heads) bf16(LOGITS, model.output, row(FINAL, n-heads, HIDDEN), GLM54_VOCAB, HIDDEN, heads);
+    if (heads || save || use_mtp) norm(tmp(FINAL), tmp(X), model.norm, HIDDEN, n);
+    if (heads) bf16(tmp(LOGITS), model.output, row(FINAL, n-heads, HIDDEN), GLM54_VOCAB, HIDDEN, heads);
+    // Prefill leaves the verifier's second logit row free for the prompt boundary.
+    if (save) bf16(row(LOGITS, 1, GLM54_VOCAB), model.output, row(FINAL, save-1, HIDDEN), GLM54_VOCAB, HIDDEN, 1);
     return true;
 }
 
@@ -198,11 +200,11 @@ static bool predict(uint32_t t, bool kv_only) {
     qwen4_bind prev = t ? row(FINAL, t-1, HIDDEN) : tmp(PREV);
     norm(tmp(EH), p ? row(EMBEDDINGS, t, HIDDEN) : tmp(ZERO), model.enorm, HIDDEN, 1);
     norm(row(EH, 1, HIDDEN), prev, model.hnorm, HIDDEN, 1);
-    bf16(X, model.eh, tmp(EH), HIDDEN, 2*HIDDEN, 1);
+    bf16(tmp(X), model.eh, tmp(EH), HIDDEN, 2*HIDDEN, 1);
     if (!layer(DRAFT, false, p, t, 1, kv_only)) return false;
     if (!kv_only) {
         norm(tmp(NORM), tmp(X), model.draft_norm, HIDDEN, 1);
-        bf16(LOGITS, model.output, tmp(NORM), GLM54_VOCAB, HIDDEN, 1);
+        bf16(tmp(LOGITS), model.output, tmp(NORM), GLM54_VOCAB, HIDDEN, 1);
     }
     return true;
 }
@@ -236,7 +238,7 @@ int glm54_greedy(const float *v) {
 }
 
 static const float *evaluate(const int *ids, uint32_t n, const ds4_vision_span *images,
-                             uint32_t n_images, uint32_t heads, int *accepted) {
+                             uint32_t n_images, uint32_t heads, int *accepted, uint32_t save) {
     if (!n || n > BATCH || n > capacity-position) return NULL;
     float *cs = ds4_gpu_tensor_contents(scratch[ROPE]);
     uint32_t next[BATCH+1] = {rope_pos};
@@ -266,7 +268,7 @@ static const float *evaluate(const int *ids, uint32_t n, const ds4_vision_span *
     if (!overlay) embed(0, n, dst);
     else for (uint32_t t = 0; t < n; t++) if (!(overlay & (1u << t))) embed(t, 1, dst);
     bool ok = !use_mtp || ds4_gpu_tensor_copy(scratch[X], 0, scratch[EMBEDDINGS], 0, n*HIDDEN*sizeof(float));
-    ok = ok && forward(n, heads);
+    ok = ok && forward(n, heads, save);
     if (use_mtp) {
         for (uint32_t t = position && !accepted ? 0 : 1; t < n && ok; t++) ok = predict(t, true);
     }
@@ -292,7 +294,7 @@ static const float *evaluate(const int *ids, uint32_t n, const ds4_vision_span *
 
 // The first-pass KV and index rows are append-only. Only the loop windows wrap.
 static struct {
-    uint32_t pos, rope;
+    uint32_t pos;
     float logits[GLM54_TEXT_TOKENS], prev[HIDDEN], angle[64];
     uint8_t windows[];
 } *saved;
@@ -314,49 +316,65 @@ static size_t cache_row_bytes(void) {
     return compact ? 648 : 576 * sizeof(float);
 }
 
-static void copy_windows(bool restore) {
+static void copy_windows(uint32_t from, uint32_t end, bool restore) {
     const size_t stride = cache_row_bytes();
-    const size_t bytes = MIN(saved->pos, WINDOW) * stride;
-    for (int i = LOOP_START; i < LOOP_END; i++) {
-        uint8_t *live = (uint8_t *)ds4_gpu_tensor_contents(cache[i]) + capacity * stride;
-        uint8_t *copy = saved->windows + (i - LOOP_START) * bytes;
-        if (restore) memcpy(live, copy, bytes);
-        else memcpy(copy, live, bytes);
+    while (from < end) {
+        const uint32_t slot = from % WINDOW, count = MIN(end - from, WINDOW - slot);
+        for (int i = LOOP_START; i < LOOP_END; i++) {
+            uint8_t *live = (uint8_t *)ds4_gpu_tensor_contents(cache[i]) + (capacity + slot) * stride;
+            uint8_t *copy = saved->windows + ((i - LOOP_START) * WINDOW + slot) * stride;
+            if (restore) memcpy(live, copy, count * stride);
+            else memcpy(copy, live, count * stride);
+        }
+        from += count;
     }
 }
 
-void glm54_save_prompt(const float *logits) {
+// Later tokens in the batch can evict rows still visible at the prompt boundary.
+static bool begin_prompt(uint32_t start, uint32_t save) {
     if (!saved) {
         saved = malloc(sizeof(*saved) + (LOOP_END - LOOP_START) * WINDOW * cache_row_bytes());
-        if (!saved) return;
+        if (!saved) return false;
     }
-    saved->pos = position;
-    saved->rope = rope_pos;
+    saved->pos = 0;
+    const uint32_t end = start + save;
+    copy_windows(end > WINDOW ? end - WINDOW : 0, start, false);
+    return true;
+}
+
+static void finish_prompt(uint32_t start, uint32_t save, const float *logits) {
+    copy_windows(start, start + save, false);
     memcpy(saved->logits, logits, sizeof(saved->logits));
     if (use_mtp) {
-        memcpy(saved->prev, ds4_gpu_tensor_contents(scratch[PREV]), sizeof(saved->prev));
-        memcpy(saved->angle, ds4_gpu_tensor_contents(scratch[ROPE]), sizeof(saved->angle));
+        const float *hidden = ds4_gpu_tensor_contents(scratch[FINAL]);
+        const float *cs = ds4_gpu_tensor_contents(scratch[ROPE]);
+        memcpy(saved->prev, hidden + (save-1)*HIDDEN, sizeof(saved->prev));
+        memcpy(saved->angle, cs + save*64, sizeof(saved->angle));
     }
-    copy_windows(false);
+    saved->pos = start + save;
 }
 
 bool glm54_restore_prompt(uint32_t pos, float *logits) {
     if (!pos || pos >= position || pos != glm54_prompt_position()) return false;
-    copy_windows(true);
+    copy_windows(0, MIN(pos, WINDOW), true);
     if (use_mtp) {
         memcpy(ds4_gpu_tensor_contents(scratch[PREV]), saved->prev, sizeof(saved->prev));
         memcpy(ds4_gpu_tensor_contents(scratch[ROPE]), saved->angle, sizeof(saved->angle));
     }
     memcpy(logits, saved->logits, sizeof(saved->logits));
-    position = pos;
-    rope_pos = saved->rope;
+    position = rope_pos = pos;
     return true;
 }
 
 bool glm54_prefill(const int *ids, uint32_t n, const ds4_vision_span *images, uint32_t n_images,
-                   const float **logits) {
+                   uint32_t save, const float **logits) {
     @autoreleasepool {
-        const float *result = evaluate(ids, n, images, n_images, logits != NULL, NULL);
+        const uint32_t start = position;
+        if (save && (n_images || save > n || n > BATCH)) return false;
+        if (save && !begin_prompt(start, save)) save = 0;
+        const uint32_t extra = logits && save == n ? 0 : save;
+        const float *result = evaluate(ids, n, images, n_images, logits != NULL, NULL, extra);
+        if (result && save) finish_prompt(start, save, extra ? result + GLM54_VOCAB : result);
         if (logits) *logits = result;
         return result != NULL;
     }
@@ -364,7 +382,7 @@ bool glm54_prefill(const int *ids, uint32_t n, const ds4_vision_span *images, ui
 
 const float *glm54_step(uint32_t token, bool logits) {
     int id = (int)token;
-    @autoreleasepool { return evaluate(&id, 1, NULL, 0, logits, NULL); }
+    @autoreleasepool { return evaluate(&id, 1, NULL, 0, logits, NULL, 0); }
 }
 
 int glm54_verify(int first, int *second, const float **logits) {
@@ -386,7 +404,7 @@ int glm54_verify(int first, int *second, const float **logits) {
             return *logits ? 1 : -1;
         }
         int pair[] = {first, id}, n = 0;
-        *logits = evaluate(pair, 2, NULL, 0, 2, &n);
+        *logits = evaluate(pair, 2, NULL, 0, 2, &n, 0);
         if (n == 2) *second = id;
         return *logits ? n : -1;
     }

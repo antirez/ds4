@@ -104,7 +104,9 @@ static void check_indexer(void) {
 static void check_saved_prompt(void) {
     capacity = 320;
     scratch[PREV] = lc_tensor(HIDDEN * sizeof(float));
+    scratch[FINAL] = lc_tensor(BATCH * HIDDEN * sizeof(float));
     float *prev = ds4_gpu_tensor_contents(scratch[PREV]);
+    float *hidden = ds4_gpu_tensor_contents(scratch[FINAL]);
     float *cs = ds4_gpu_tensor_contents(scratch[ROPE]);
     float *scores = calloc(GLM54_TEXT_TOKENS, sizeof(float));
     assert(scores);
@@ -113,18 +115,24 @@ static void check_saved_prompt(void) {
         const size_t stride = cache_row_bytes();
         for (int i = LOOP_START; i < LOOP_END; i++)
             cache[i] = lc_tensor((capacity + WINDOW) * stride);
-        for (uint32_t n = 1; n <= WINDOW + 1; n += WINDOW) {
-            position = rope_pos = n;
+        const uint32_t ends[] = {1, 7, WINDOW-1, WINDOW, WINDOW+1, WINDOW+13};
+        for (size_t k = 0; k < sizeof(ends)/sizeof(ends[0]); k++) {
+            const uint32_t n = ends[k], save = MIN(n, 5u), start = n - save;
             use_mtp = n > 1;
             scores[GLM54_TEXT_TOKENS-1] = n;
-            prev[HIDDEN-1] = n;
-            cs[63] = n;
-            const size_t offset = capacity * stride, bytes = MIN(n, WINDOW) * stride;
+            hidden[save*HIDDEN-1] = n;
+            cs[save*64+63] = n;
+            const size_t offset = capacity * stride;
             for (int i = LOOP_START; i < LOOP_END; i++)
-                memset((uint8_t *)ds4_gpu_tensor_contents(cache[i]) + offset, i, bytes);
-            glm54_save_prompt(scores);
-            position += WINDOW;
-            rope_pos += WINDOW;
+                memset((uint8_t *)ds4_gpu_tensor_contents(cache[i]) + offset, i, WINDOW * stride);
+            assert(begin_prompt(start, save));
+            for (int i = LOOP_START; i < LOOP_END; i++) {
+                uint8_t *ring = (uint8_t *)ds4_gpu_tensor_contents(cache[i]) + offset;
+                for (uint32_t t = start; t < start + BATCH; t++)
+                    memset(ring + (t % WINDOW) * stride, t < n ? i+1 : 255, stride);
+            }
+            finish_prompt(start, save, scores);
+            position = rope_pos = n + WINDOW;
             prev[HIDDEN-1] = cs[63] = scores[GLM54_TEXT_TOKENS-1] = 0;
             for (int i = LOOP_START; i < LOOP_END; i++)
                 memset(ds4_gpu_tensor_contents(cache[i]), 0, (capacity + WINDOW) * stride);
@@ -134,7 +142,12 @@ static void check_saved_prompt(void) {
             if (use_mtp) assert(prev[HIDDEN-1] == n && cs[63] == n);
             for (int i = LOOP_START; i < LOOP_END; i++) {
                 uint8_t *ring = (uint8_t *)ds4_gpu_tensor_contents(cache[i]) + offset;
-                assert(!ring[-1] && ring[0] == i && ring[bytes-1] == i);
+                assert(!ring[-1]);
+                for (uint32_t t = n > WINDOW ? n-WINDOW : 0; t < n; t++) {
+                    uint8_t *slot = ring + (t % WINDOW) * stride;
+                    int want = t < start ? i : i+1;
+                    assert(slot[0] == want && slot[stride-1] == want);
+                }
             }
             glm54_reset();
             position = n + 1;

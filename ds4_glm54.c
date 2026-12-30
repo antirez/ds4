@@ -94,7 +94,7 @@ static bool generate(ds4_engine *text, const token_vec *prompt, int limit, const
     const float *logits = NULL;
     for (int i = 0; i < prompt->len; i += chunk) {
         int rows = prompt->len - i < chunk ? prompt->len - i : chunk;
-        if (!glm54_prefill(prompt->v + i, rows, image, image ? 1 : 0, i + rows == prompt->len ? &logits : NULL)) {
+        if (!glm54_prefill(prompt->v + i, rows, image, image ? 1 : 0, 0, i + rows == prompt->len ? &logits : NULL)) {
             fprintf(stderr, "ds4-glm54: prefill failed at position %d\n", i);
             return false;
         }
