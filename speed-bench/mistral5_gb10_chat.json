@@ -1,0 +1,80 @@
+{
+  "model": "DeepSeek-V4.1-Flash-1214-DERISKED",
+  "messages": [
+    {
+      "role": "system",
+      "content": "该助手为DeepSeek，由深度求索公司创造。"
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Come funziona la memoria di un modello linguistico durante una conversazione? Spiegamelo in italiano a un lettore curioso, con un esempio concreto e qualche dettaglio tecnico. Non usare il web."
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "<system-reminder>\n2026-12-28,Monday,,Web,English\n</system-reminder>"
+        }
+      ]
+    }
+  ],
+  "stream": true,
+  "stream_options": {
+    "include_usage": true
+  },
+  "store": false,
+  "max_completion_tokens": 512,
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "web_fetch",
+        "description": "Fetch the content of a specific HTTP(S) URL and return it decoded to text.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "url": {
+              "type": "string",
+              "description": "The HTTP(S) URL to fetch."
+            }
+          },
+          "required": [
+            "url"
+          ]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "web_search",
+        "description": "Search the web for current information. Returns an optional summary answer and a list of source URLs.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "queries": {
+              "type": "array",
+              "description": "1–10 search queries; their results are merged.",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "queries"
+          ]
+        }
+      }
+    }
+  ],
+  "thinking": {
+    "type": "disabled"
+  },
+  "seed": 1432
+}

@@ -27,6 +27,12 @@ python3 speed-bench/plot_speed.py speed-bench/m3_max.csv --title "M3 Max t/s"
 The script uses only the Python standard library. By default it writes a file
 next to the CSV using the `_ts.svg` suffix, such as `speed-bench/m3_max_ts.svg`.
 
+### Mistral 5 Flash on two GB10 GPUs
+
+The [two-Spark benchmark](mistral5_gb10.md) covers the Flash 422B
+Q8_0 + Q2_K GGUF. It includes a matched TCP comparison, RDMA timings,
+logit checks and seeded streaming requests for prefill and generation.
+
 ### Metal decode schedule A/B
 
 Build the balanced, same-engine Metal decode comparison with:
