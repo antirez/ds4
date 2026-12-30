@@ -7,12 +7,9 @@ language models on consumer hardware (that is, hardware that people
 can actually own). To reach this goal, we are building
 a small native inference engine optimized first for
 **DeepSeek V4 Flash** (including the experimental vision model),
-**DeepSeek V4.1 Flash** (Metal, and text inference on CUDA),
-**[Mistral 5 Nano and Flash](docs/MODELS.md#mistral-5)** (text and vision on Metal, CUDA and ROCm),
-and additionally **GLM 5.2 and 5.3**, **GLM 5.3 Flash** and
-**DeepSeek V4 PRO**, and **Qwen3.8 Flash Next** (Metal, CUDA and ROCm on Strix Halo).
-If you want a smaller model that answers quickly, we also support
-**Qwen4-35B-A3B** for text and images on Metal, CUDA and ROCm.
+**DeepSeek V4.1 Flash**, **[Mistral 5 Nano and Flash](docs/MODELS.md#mistral-5)**,
+**GLM 5.3 and 5.3 Flash** and **Qwen4-35B-A3B**. You can still run existing
+DeepSeek V4 PRO, GLM 5.2 and Qwen3.8 Flash Next files.
 The code is self-contained and
 deliberately narrow, not a general GGUF runner: you need to use the
 GGUF files the project produces, that are part of the project
@@ -24,7 +21,7 @@ The repository also includes tools and data for GGUF, imatrix, quality, and spee
 
 ## Supported hardware
 
-* **Metal**, the primary target, on Macs with 64 GB (for Qwen Flash next) and 96 GB or more (for DeepSeek and GLM). Smaller machines can use SSD streaming. SSD streaming is also needed in order to run very large models such as full GLM 5.x (not Flash) on 128GB systems.
+* **Metal**, the primary target, on Macs with 64 GB (for Qwen4 or Mistral 5 Nano) and 96 GB or more (for DeepSeek and GLM). Smaller machines can use SSD streaming. SSD streaming is also needed in order to run very large models such as full GLM 5.x (not Flash) on 128GB systems.
 * **NVIDIA CUDA**, the DGX Spark is our main gaol. DwarfStar also supports multi-GPU systems that are not supported by other backends, for instance it can run DeepSeek v4 Flash on Ada Lovelace cards.
 * **ROCm** on Strix Halo systems such as the Framework Desktop.
 
@@ -40,13 +37,13 @@ workstations. A model may be removed when a better replacement arrives.
 
 * You can run a very capable models in your consumer hardware, a MacBook, a DGX Spark, or a Strix Halo for example. Even if you have not enough RAM, with SSD streaming, you can run it at a decent speed.
 * You can use multiple CUDA cards as a multi-user LLM server. Ada Lovelace, including L40S, is supported: newer models can run here even when their other inference implementations require newer GPUs. Our eight-L40S Flash setup has reached about 126 t/s aggregate generation with 16 sessions.
-* Using two 128 GB Macs connected with RDMA, you can run 4-bit DeepSeek Flash or GLM 5.3 Flash with tensor parallelism. Larger GLM 5.2 quants need larger machines, such as Mac Studios.
+* Using two 128 GB Macs connected with RDMA, you can run 4-bit DeepSeek Flash or GLM 5.3 Flash with tensor parallelism.
 * You can also use pipeline paralellism to glue together multiple systems to sum their RAM and run larger models.
 
 ## Motivations
 
 * Capable open-weight models now fit on high-end personal machines.
-* DeepSeek V4 Flash and PRO, GLM 5.2, tolerate aggressive routed-expert quantization.
+* DeepSeek V4 and V4.1 Flash tolerate aggressive routed-expert quantization.
 * Compressed KV caches and fast local SSDs make long contexts practical.
 * The idea of an inference system specialized for a few models.
 
@@ -66,6 +63,31 @@ Some source-level pieces are retained or adapted here under the MIT license: GGU
 quant layouts and tables, CPU quant/dot logic, and certain kernels. For this
 reason, and because we are genuinely grateful, we keep the GGML authors copyright
 notice in our `LICENSE` file.
+
+## Two-bit experts
+
+For DeepSeek V4.1 Flash and Mistral 5 Nano and Flash we tried the
+trellis quantization technique described by Liu Liu ([@liuliu](https://x.com/liuliu/status/2135233272477331671))
+in *LLM & Quantization*. Two bits per weight needn't limit you to four
+possible values. The bits used for the previous weights help select the
+value of the current one. When making the GGUF we pick the best sequence
+of codes for 16 weights at a time. At inference time the GPU can look up
+each weight independently.
+
+We keep the old encoding for any block where it does a better job.
+This gave us lower perplexity for exactly the same number of bytes.
+If you want the smallest file for one of these models,
+I would get the TQ2 version. Pick one of the following commands.
+
+```sh
+./download_model.sh ds41f-tq2
+./download_model.sh mistral5-nano-tq2
+./download_model.sh mistral5-flash-tq2
+```
+
+These files use two new DwarfStar tensor types, so rebuild before
+using them. The old GGUFs still work. For DeepSeek on two DGX Sparks
+use `ds41f-q2`. See the [recipe and measurements](gguf-tools/ds41-fit/README.md).
 
 ## Status
 
@@ -134,7 +156,7 @@ Run each binary with `--help` for its full options.
 
 ### Native coding agent
 
-`ds4-agent` runs inference directly, without a separate HTTP server. It keeps
+By default `ds4-agent` runs inference directly, without a separate HTTP server. It keeps
 the token history and live model state together, shows prefill progress, and
 uses the model's native tool format. DeepSeek and GLM have their own templates.
 
@@ -143,12 +165,34 @@ behind the work, and `/hints off` to stop them. Changes take effect at the next
 conversation boundary without rebuilding the cached context. New and resumed
 sessions start with hints off.
 
+Sometimes a model gets stuck repeating the same passage while thinking.
+The agent looks for passages up to 2,048 tokens long that repeat verbatim
+at least three times and cover at least 384 tokens in a row. When it finds
+one, it adds a short sentence pointing out the loop and closes the thinking
+block. The model can then reply or call a tool.
+
+The model can also get stuck across tool calls. After three identical
+rounds in a row the agent asks it to change approach. If the fourth
+round is still identical, the agent gives you back the prompt (or exits
+with an error in non-interactive mode). Repeating a command is fine.
+It takes at least 128 thinking tokens per round and an exact match of
+the whole reply, tool arguments and results to trigger this check.
+We ignore shell job numbers, PIDs and elapsed time. Running jobs,
+`bash_status`, `bash_stop` and image results are left alone.
+
+Loop escaping is on by default for all models. Use `--no-loop-escaping` to
+start with it off. You can also type `/loop-escaping off` or
+`/loop-escaping on` while the model is working, or just `/loop-escaping`
+to check the current setting.
+
 The agent can look up an earlier exchange with ordinary shell commands. For
 example, `grep -nF 'build failed' "$DS4_CHAT_LOG"` finds the original lines
 even after context compaction. The file lives under `~/.ds4/chatlogs/` and
 records each line of your messages and the agent's replies with a turn number
-and a speaker. Tool entries give the name, path when available, and outcome.
-Private reasoning and tool output are omitted.
+and a speaker. Tool entries include the name, path when available, and outcome.
+For shell commands you can also grep for the job number and up to 160 bytes
+of the first command line. Any credentials in that preview stay in the log
+in plain text. The log omits private reasoning and tool output.
 
 Each new chat gets its own file. When you resume a saved session, the new log
 starts with the history up to that save. For sessions saved by older versions,
@@ -166,22 +210,71 @@ Sessions are stored in `~/.ds4/kvcache`:
 | `/strip <sha>` | Keep text and title, removing the large KV payload |
 
 Compatible local KV snapshots avoid rebuilding the prompt. Stripped sessions
-and network TP restores require prefill. Sessions containing images cannot yet
-be saved. Saved conversations and traces may contain private information.
+and network TP restores require prefill. When the current context contains
+images, `/save` stores their original bytes in the session file along with
+the tokens, skipping the KV snapshot. `/switch` runs the vision encoder and
+prefills the conversation again. You need the same model with vision enabled,
+but you can move or delete the original images. Saved conversations and
+traces may contain private information.
 
 For Pi, OpenCode, Codex CLI, or Claude Code, use `ds4-server` instead and follow
 the [client setup guide](docs/CLIENTS.md).
+
+#### Changing models in the middle of a chat
+
+Sometimes I want to discuss a design with a bigger model, write the code
+locally, then ask the bigger model to review the diff. There is no need to
+copy and paste the conversation. From a running `ds4-agent`, try
+
+```
+/connect https://openrouter.ai/api/v1 mistralai/mistral-5-nano
+```
+
+Use `/local` to go back to your GGUF, and `/connect` without arguments to
+return to the last endpoint. Each model sees the conversation so far,
+including what the tools did. Switching back may take a prefill. The
+agent keeps the local model loaded while you use the API.
+
+You can also start without loading a GGUF.
+
+```sh
+./ds4-agent --api https://openrouter.ai/api/v1 -m mistralai/mistral-5-nano
+```
+
+In this case give `/local` the path to your GGUF the first time. Once a
+local model is loaded, `/save` can save the chat in its format. The API
+key is never needed to open the saved session.
+
+Any server implementing Chat Completions with tools can be used. The base
+URL includes the path up to, but excluding, `/chat/completions`. For a
+server using `/v1` there is also `/connect HOST PORT [KEY [MODEL]]`. This
+form uses HTTPS on port 443 and plain HTTP otherwise. To use TLS on a
+different port supply the full URL. Use `/connect localhost 8080 - my-model`
+for a local server with no key.
+
+With `--api` you can set `DS4_API_KEY` in the environment. With `/connect`
+write `@DS4_API_KEY` in place of the key to avoid showing it on the screen.
+For OpenRouter and OpenAI you can just set `OPENROUTER_API_KEY` or
+`OPENAI_API_KEY` respectively. Use only endpoints you trust. Your next
+request sends the chat, including earlier tool output and images, and the
+model can execute commands on this computer.
+
+The provider controls generation. Features that require access to individual
+tokens, such as escaping a loop during thinking, work only locally. Context
+usage on the API is an estimate between responses. On Linux install the
+libcurl development package and pkg-config before building for API support.
+The local agent also builds without libcurl.
 
 ### Models, images, and speculation
 
 [Models and vision](docs/MODELS.md) lists the supported downloads and memory
 requirements. DeepSeek Vision Experimental uses a different checkpoint from
-Flash 0731; GLM 5.3 Flash and Qwen3.8 Flash Next add vision to the same text
-model through a separate encoder.
+Flash 0731. GLM 5.3 Flash and DeepSeek V4.1 Flash use separate image encoders.
 
-DeepSeek V4.1 Flash text and vision run on Metal; text also runs on a DGX Spark.
-Q2 runs with SSD streaming on one 128 GB Mac or Spark, or resident across two
-Macs or two Sparks using RDMA. Q4 needs SSD streaming or a 512 GB Mac.
+DeepSeek V4.1 Flash runs on Metal, CUDA and ROCm. Use Metal for vision.
+For one 128 GB machine use `ds41f-tq2` with `--ssd-streaming`. With RDMA
+you can keep the experts resident on two Macs (`ds41f-tq2`) or two
+Sparks (`ds41f-q2`).
 Engram tables remain on disk in every mode, so use a fast
 local SSD. See the [model guide](docs/MODELS.md#deepseek-v41-flash) for downloads
 and setup.
@@ -193,23 +286,6 @@ For [Mistral 5](docs/MODELS.md#mistral-5), run `./download_model.sh mistral5`
 to compare the files before downloading anything. On a 128 GB machine
 I'd start with `./download_model.sh mistral5-nano-best`. On a 64 GB Mac
 I'd use `mistral5-nano-balanced`. Both have the image encoder built in.
-
-Qwen3.8's smaller Q2 release has **41.73 GiB** of main/MTP weights,
-with imatrix IQ2_XXS gate/up experts and padded Q2_K down projections.
-It is the starting option for 64 GB Macs.
-The GGUF also contains 95.37 GiB of original BF16 n-grams, read directly
-from disk rather than loaded into RAM. Keep it on a fast SSD. Start with 8K context:
-
-```sh
-./download_model.sh qwen38-q2
-./ds4 --ctx 8192 --prefill-chunk 1024
-```
-
-The download fetches one 137.10 GiB file and updates `ds4flash.gguf`.
-Add `--mtp` for speculative decoding. The larger
-`qwen38-q4k` target is also available. Download the optional vision encoder
-with `./download_model.sh qwen38-vision` and pass it with `--vision`.
-See [Qwen setup](docs/QWEN38_FLASH_NEXT.md) for details.
 
 In the Q4 version of **Qwen4-35B-A3B** only the routed experts are quantized.
 The n-gram table takes up 38 GiB of the 62 GiB GGUF, but you can leave it
@@ -262,8 +338,9 @@ For V4.1, `ds4` and `ds4-agent` also accept
 `--think-level 25` or `/think 25`: 1 to 100 sets the reasoning effort, and
 0 disables thinking. `--think` selects 75, `--think-max` selects 100.
 Changing the level in a conversation rebuilds its cached prefix.
-The normal sampling defaults are temperature 1, top-p 1, and min-p 0.05;
-`--temp 0` selects greedy output.
+DeepSeek defaults to temperature 1, top-p 1 and min-p 0.05. Mistral 5
+uses the same settings except for min-p, which defaults to 0.005.
+Use `--temp 0` for greedy output.
 
 For DeepSeek V4, `--power N` trades throughput for lower sustained GPU load.
 The default is 100. V4.1 and GLM currently require `--power 100`.

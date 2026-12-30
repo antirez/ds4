@@ -229,6 +229,116 @@ static void test_payload_tokens(void) {
     fclose(fp);
 }
 
+/* A tool call can finish on the first token of an accepted Mistral pair.
+ * The following tool result must extend that checkpoint directly. */
+static void test_m5_mtp_rewind(void) {
+    const ds4_shape shape = g_ds4_shape;
+    const ds4_mistral5_cfg cfg = g_ds4_m5;
+    g_ds4_shape = DS4_SHAPE_MISTRAL5_MINI;
+    g_ds4_shape.n_nextn_predict = 1;
+    g_ds4_m5 = (ds4_mistral5_cfg){
+        .n_blocks = 2, .block = {{.mixer = 'M'}, {.mixer = '*'}},
+        .gdp_v_head = 1, .gdp_qk_head = 1, .gdp_qk_head_dim = 2,
+        .gdp_v_head_dim = 2, .gdp_num_householder = 2, .gdp_conv_kernel = 3,
+    };
+    ds4_engine e = {.backend = DS4_BACKEND_CPU};
+    ds4_session *s = calloc(1, sizeof(*s));
+    assert(s);
+    s->engine = &e;
+    s->ctx_size = 16;
+    s->logits = xcalloc(DS4_N_VOCAB, sizeof(float));
+    s->m5_verify_logits = xcalloc(2 * DS4_N_VOCAB, sizeof(float));
+    s->m5_state_ready = true;
+    mistral5_ref_state *st = &s->m5_state;
+    mistral5_ref_state_init(st, s->ctx_size);
+    for (int i = 0; i < 9; i++) ds4_tokens_push(&s->checkpoint, i);
+    s->checkpoint_valid = true;
+    s->m5_rewind_end = 9;
+    s->m5_rewind_mtp_pos = 2;
+    st->mtp_pos = 3;
+    st->last_h_prev[0] = 4;
+    st->snap_gdp_state[0][0] = 5;
+    st->snap_gdp_k_hist[0][0] = 6;
+    s->m5_verify_logits[11] = 7;
+    s->logits[12] = 8;
+    assert(!ds4_session_rewind_speculative(s, 7));
+    assert(ds4_session_pos(s) == 9 && ds4_session_argmax(s) == 12);
+    ds4_session_rewind(s, 8);
+    assert(ds4_session_common_prefix(s, &s->checkpoint) == 8);
+    assert(st->mtp_pos == 2 && st->last_h[0] == 4);
+    assert(st->gdp_state[0][0] == 5 && st->gdp_k_hist[0][0] == 6);
+    assert(ds4_session_argmax(s) == 11);
+    ds4_session_snapshot snap = {0};
+    char err[192] = {0};
+    st->kv_v[1][0] = 9;
+    assert(!ds4_session_save_snapshot(s, &snap, err, sizeof(err)));
+    st->kv_v[1][0] = 0;
+    st->gdp_state[0][0] = 0;
+    st->last_h_valid = true;
+    s->logits[11] = 0;
+    assert(!ds4_session_load_snapshot(s, &snap, err, sizeof(err)));
+    assert(st->kv_v[1][0] == 9 && st->gdp_state[0][0] == 5);
+    assert(!st->last_h_valid && st->mtp_pos == 0 && ds4_session_argmax(s) == 11);
+    ds4_session_snapshot_free(&snap);
+    /* A replacement at the same position must not revive the old pair. */
+    ds4_tokens_push(&s->checkpoint, 13);
+    assert(!ds4_session_rewind_speculative(s, 8));
+    ds4_session_rewind(s, 8);
+    assert(!ds4_session_checkpoint_valid(s));
+    ds4_session_free(s);
+    g_ds4_m5 = cfg;
+    g_ds4_shape = shape;
+}
+
+#ifdef DS4_HAS_MISTRAL5_GPU
+/* Greedy verification normally keeps both score rows on the device. */
+static void test_m5_greedy_scores(void) {
+    const ds4_shape saved = g_ds4_shape;
+    g_ds4_shape = DS4_SHAPE_MISTRAL5_MINI;
+    assert(ds4_gpu_init());
+    ds4_engine e = {.backend = DS4_BACKEND_METAL};
+    ds4_session *s = xcalloc(1, sizeof(*s));
+    s->engine = &e;
+    s->ctx_size = 16;
+    const size_t bytes = DS4_N_VOCAB * sizeof(float);
+    s->logits = xcalloc(1, bytes);
+    s->sample_probs = xcalloc(1, bytes);
+    s->m5_graph_ready = true;
+    s->m5_graph.logits = ds4_gpu_tensor_alloc(2 * bytes);
+    float *scores = xcalloc(2, bytes);
+    scores[11] = 100;
+    scores[DS4_N_VOCAB + 12] = 100;
+    assert(ds4_gpu_tensor_write(s->m5_graph.logits, 0, scores, 2 * bytes));
+    ds4_tokens_push(&s->checkpoint, 1);
+    ds4_tokens_push(&s->checkpoint, 2);
+    s->checkpoint_valid = true;
+    s->m5_graph.pos = s->m5_graph.mtp_h_rows = 2;
+    s->m5_argmax_valid = true;
+    s->m5_argmax_tok = 12;
+    s->m5_rewind_end = 2;
+    s->m5_rewind_gpu = true;
+    uint64_t rng = 42;
+    assert(ds4_session_sample(s, 0, 0, 1, 0, &rng) == 12);
+    assert(ds4_session_sample(s, 1, 1, 1, 0, &rng) == 12);
+    assert(ds4_session_rewind_speculative(s, 1));
+    assert(ds4_session_argmax(s) == 11);
+
+    /* A sync with no new tokens must not expose stale host scores. */
+    s->logits[11] = 0;
+    s->m5_argmax_valid = true;
+    s->m5_argmax_tok = 11;
+    char err[128];
+    assert(!ds4_session_sync(s, &s->checkpoint, err, sizeof(err)));
+    assert(ds4_session_argmax(s) == 11);
+    assert(ds4_session_copy_logits(s, scores, DS4_N_VOCAB) == (int)DS4_N_VOCAB);
+    assert(scores[11] == 100);
+    free(scores);
+    ds4_session_free(s);
+    ds4_gpu_cleanup();
+    g_ds4_shape = saved;
+}
+#endif
+
 static void test_snapshot_bytes(void) {
     const ds4_shape saved_shape = g_ds4_shape;
     const uint32_t saved_ratio = g_ds4_compress_ratios[0];
@@ -828,6 +938,25 @@ static void test_dspark_tp_split_reserve(void) {
     g_ds4_shape = saved_shape;
 }
 
+static void test_mistral5_sampling(void) {
+    ds4_shape saved = g_ds4_shape;
+    const ds4_shape *models[] = {&DS4_SHAPE_MISTRAL5_NANO, &DS4_SHAPE_MISTRAL5_FLASH};
+    for (size_t i = 0; i < sizeof(models) / sizeof(*models); i++) {
+        g_ds4_shape = *models[i];
+        ds4_sampling_options o = {.min_p = DS4_DEFAULT_MIN_P};
+        ds4_apply_qwen4_sampling_defaults(NULL, DS4_THINK_HIGH, &o);
+        assert(o.min_p == 0.005f && !o.min_p_set);
+        o.min_p = 0.05f;
+        o.min_p_set = true;
+        ds4_apply_qwen4_sampling_defaults(NULL, DS4_THINK_HIGH, &o);
+        assert(o.min_p == 0.05f);
+        o.min_p = 0;
+        ds4_apply_qwen4_sampling_defaults(NULL, DS4_THINK_NONE, &o);
+        assert(o.min_p == 0);
+    }
+    g_ds4_shape = saved;
+}
+
 static void test_qwen4_sampling(void) {
     ds4_shape saved = g_ds4_shape;
     ds4_sampling_options o = {0};
@@ -951,12 +1080,17 @@ static void test_glm53_pipeline(void) {
 
 int main(void) {
     test_pipeline_hidden_width();
+    test_mistral5_sampling();
     test_qwen4_sampling();
     test_dspark_tp_verify_flags();
     test_dspark_tp_split_reserve();
     test_vision_prefix();
     test_vision_fingerprint_prefix();
     test_rewind();
+    test_m5_mtp_rewind();
+#ifdef DS4_HAS_MISTRAL5_GPU
+    test_m5_greedy_scores();
+#endif
     test_session_memory();
     test_payload_tokens();
     test_snapshot_bytes();
