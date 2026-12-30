@@ -67520,6 +67520,7 @@ uint64_t ds4_session_payload_bytes(ds4_session *s) {
     if (!s || !s->checkpoint_valid) return 0;
     if (s->distributed) return 0;
     if (ds4_model_is_mistral5()) {
+        if (ds4_session_has_vision_state(s)) return 0;
         const uint32_t rows = (uint32_t)s->checkpoint.len;
         return (DS4_SESSION_PAYLOAD_U32_FIELDS + (uint64_t)rows) * sizeof(uint32_t) +
                (uint64_t)DS4_N_VOCAB * sizeof(float) + mistral5_payload_tensor_bytes(rows);
@@ -67966,6 +67967,10 @@ static bool m5_ensure_logits(ds4_session *s) {
 }
 
 static int mistral5_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) {
+    if (ds4_session_has_vision_state(s)) {
+        payload_set_err(err, errlen, "Mistral 5 payloads cannot store image identities");
+        return 1;
+    }
     const bool cpu_ok = s->m5_state_ready;
 #ifdef DS4_HAS_MISTRAL5_GPU
     const bool gpu_ok = s->m5_graph_ready;
@@ -67977,8 +67982,8 @@ static int mistral5_session_save_payload(ds4_session *s, FILE *fp, char *err, si
         return 1;
     }
 #ifdef DS4_HAS_MISTRAL5_GPU
-    if (gpu_ok && ds4_gpu_synchronize() == 0) {
-        payload_set_err(err, errlen, "failed to synchronize accelerator before Mistral 5 snapshot");
+    if (gpu_ok && (s->m5_graph.pos != (uint32_t)s->checkpoint.len || !ds4_gpu_synchronize())) {
+        payload_set_err(err, errlen, "failed to capture Mistral 5 graph at checkpoint");
         return 1;
     }
     if (gpu_ok && !m5_ensure_logits(s)) {
@@ -68116,6 +68121,8 @@ static int mistral5_session_load_payload(ds4_session *s, FILE *fp, const uint32_
         token_vec_push(&new_checkpoint, (int)tok);
     }
     s->checkpoint_valid = false;
+    s->m5_rewind_end = 0;
+    s->m5_argmax_valid = false;
     if (payload_read_bytes(fp, s->logits, (uint64_t)DS4_N_VOCAB * sizeof(float), remaining, err, errlen) != 0) {
         token_vec_free(&new_checkpoint);
         return 1;
@@ -68125,8 +68132,6 @@ static int mistral5_session_load_payload(ds4_session *s, FILE *fp, const uint32_
         payload_set_err(err, errlen, "Mistral 5 checkpoint tensor lengths do not match its layout");
         return 1;
     }
-    s->m5_rewind_end = 0;
-    s->m5_argmax_valid = false;
 #ifdef DS4_HAS_MISTRAL5_GPU
     if (gpu_ok && ds4_gpu_synchronize() == 0) {
         token_vec_free(&new_checkpoint);
@@ -68210,6 +68215,9 @@ static int mistral5_session_load_payload(ds4_session *s, FILE *fp, const uint32_
         st->mtp_pos = 0;
         st->last_h_valid = false;
     }
+    free(s->checkpoint_images);
+    s->checkpoint_images = NULL;
+    s->checkpoint_image_count = 0;
     token_vec_free(&s->checkpoint);
     s->checkpoint = new_checkpoint;
     s->checkpoint_valid = true;
@@ -85201,24 +85209,27 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
 #endif
     if (ds4_session_is_cpu(s)) {
         ds4_engine *e = s->engine;
-        if (s->checkpoint_valid &&
-            prompt->len >= s->checkpoint.len &&
-            ds4_tokens_starts_with(prompt, &s->checkpoint))
-        {
+        const bool resume = s->checkpoint_valid && ds4_tokens_starts_with(prompt, &s->checkpoint);
+        if (!resume && s->m5_state_ready) {
+            session_cpu_reset_cache(s);
+            s->checkpoint.len = 0;
+            s->checkpoint_valid = false;
+        }
+        if (resume || s->m5_state_ready) {
             s->mtp_draft_valid = false;
             for (int i = s->checkpoint.len; i < prompt->len; i++) {
                 if (ds4_session_cancelled(s)) {
                     snprintf(err, errlen, "interrupted");
-                    s->checkpoint_valid = true;
-                    s->mtp_draft_valid = false;
                     return DS4_SESSION_SYNC_INTERRUPTED;
                 }
                 if (s->m5_state_ready) {
                     s->m5_state.vis_spans = s->sync_images;
                     s->m5_state.vis_span_count = s->sync_image_count;
+                    const bool head = i + 1 == prompt->len ||
+                        (!s->sync_image_count && (s->progress || s->cancel));
                     mistral5_ref_forward_token(&e->model, &e->weights, &s->m5_state,
-                                               prompt->v[i], (uint32_t)s->checkpoint.len,
-                                               i + 1 == prompt->len ? s->logits : NULL);
+                                               prompt->v[i], (uint32_t)i, head ? s->logits : NULL);
+                    s->checkpoint_valid = head && !s->sync_image_count;
                     s->m5_state.vis_spans = NULL;
                     s->m5_state.vis_span_count = 0;
                 } else {
@@ -85243,36 +85254,14 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
         }
 
         session_cpu_reset_cache(s);
-        if (s->m5_state_ready) {
-            s->m5_state.vis_spans = s->sync_images;
-            s->m5_state.vis_span_count = s->sync_image_count;
-            for (int i = 0; i < prompt->len; i++) {
-                if (ds4_session_cancelled(s)) {
-                    s->m5_state.vis_spans = NULL;
-                    s->m5_state.vis_span_count = 0;
-                    snprintf(err, errlen, "interrupted");
-                    s->checkpoint.len = i;
-                    s->checkpoint_valid = i > 0;
-                    s->mtp_draft_valid = false;
-                    return DS4_SESSION_SYNC_INTERRUPTED;
-                }
-                mistral5_ref_forward_token(&e->model, &e->weights, &s->m5_state,
-                                           prompt->v[i], (uint32_t)i,
-                                           i + 1 == prompt->len ? s->logits : NULL);
-                if (s->progress) s->progress(s->progress_ud, "prefill_chunk", i + 1, prompt->len);
-            }
-            s->m5_state.vis_spans = NULL;
-            s->m5_state.vis_span_count = 0;
-        } else {
-            prefill_layer_major_cpu(s->logits,
-                                    &e->model,
-                                    &e->weights,
-                                    &s->cpu_cache,
-                                    prompt,
-                                    e->directional_steering_dirs,
-                                    e->directional_steering_attn_scale,
-                                    e->directional_steering_ffn_scale);
-        }
+        prefill_layer_major_cpu(s->logits,
+                                &e->model,
+                                &e->weights,
+                                &s->cpu_cache,
+                                prompt,
+                                e->directional_steering_dirs,
+                                e->directional_steering_attn_scale,
+                                e->directional_steering_ffn_scale);
         ds4_tokens_copy(&s->checkpoint, prompt);
         s->checkpoint_valid = true;
         s->mtp_draft_valid = false;
@@ -85302,8 +85291,8 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             m5_graph_reset(&s->m5_graph);
             s->checkpoint.len = 0;
             s->checkpoint_valid = false;
+            s->m5_argmax_valid = false;
         }
-        if (s->checkpoint.len != prompt->len) s->m5_argmax_valid = false;
         s->m5_graph.vis_spans = s->sync_images;
         s->m5_graph.vis_span_count = s->sync_image_count;
         for (int i = s->checkpoint.len; i < prompt->len;) {
@@ -85311,14 +85300,19 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
                 s->m5_graph.vis_spans = NULL;
                 s->m5_graph.vis_span_count = 0;
                 snprintf(err, errlen, "interrupted");
-                s->checkpoint_valid = s->checkpoint.len > 0;
                 return DS4_SESSION_SYNC_INTERRUPTED;
             }
+            /* A resumed prompt must still reach the original checkpoint boundaries. */
+            const uint32_t cap = s->m5_graph.cap_tokens;
+            const uint32_t to_boundary = cap - (uint32_t)i % cap;
             const uint32_t rem = (uint32_t)(prompt->len - i);
-            const uint32_t step = rem < s->m5_graph.cap_tokens ? rem : s->m5_graph.cap_tokens;
+            const uint32_t step = rem < to_boundary ? rem : to_boundary;
+            const bool checkpoint = !s->sync_image_count && (s->progress || s->cancel);
             const bool last = (i + (int)step == prompt->len);
+            /* Cancellation before the first chunk must preserve the greedy winner. */
+            s->m5_argmax_valid = false;
             if (!m5_graph_forward_tokens(&s->m5_graph, &e->model, &e->weights,
-                                         prompt->v + i, step, false, last ? s->logits : NULL)) {
+                                         prompt->v + i, step, false, last || checkpoint ? s->logits : NULL)) {
                 s->m5_graph.vis_spans = NULL;
                 s->m5_graph.vis_span_count = 0;
                 s->checkpoint_valid = false;
@@ -85327,6 +85321,8 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             }
             for (uint32_t j = 0; j < step; j++) token_vec_push(&s->checkpoint, prompt->v[i + (int)j]);
             i += (int)step;
+            /* Image identities commit only after the full sync succeeds. */
+            s->checkpoint_valid = checkpoint;
             if (s->progress) s->progress(s->progress_ud, "prefill_chunk", i, prompt->len);
         }
         s->m5_graph.vis_spans = NULL;
