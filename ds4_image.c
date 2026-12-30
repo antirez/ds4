@@ -400,14 +400,157 @@ static double ds4_cubic(double x, double a) {
 }
 
 typedef struct {
+    int *t0;
+    int *t1;
+    size_t *off;
+    double *weights;
+    int max_taps;
+} ds4_bicubic_axis;
+
+static void ds4_bicubic_axis_free(ds4_bicubic_axis *axis) {
+    free(axis->t0);
+    free(axis->t1);
+    free(axis->off);
+    free(axis->weights);
+    memset(axis, 0, sizeof(*axis));
+}
+
+static int ds4_bicubic_axis_build(
+        ds4_bicubic_axis *axis,
+        uint32_t src_len,
+        uint32_t dst_len) {
+    memset(axis, 0, sizeof(*axis));
+    axis->t0 = malloc((size_t)dst_len * sizeof(*axis->t0));
+    axis->t1 = malloc((size_t)dst_len * sizeof(*axis->t1));
+    axis->off = malloc((size_t)dst_len * sizeof(*axis->off));
+    if (!axis->t0 || !axis->t1 || !axis->off) {
+        ds4_bicubic_axis_free(axis);
+        return 0;
+    }
+
+    const double scale = (double)src_len / dst_len;
+    const double filter = scale >= 1.0 ? 1.0 / scale : 1.0;
+    const double support = scale >= 1.0 ? 2.0 * scale : 2.0;
+    size_t total_taps = 0;
+    int max_taps = 0;
+
+    for (uint32_t d = 0; d < dst_len; d++) {
+        const double center = scale * ((double)d + 0.5);
+        int i0 = (int)(center - support + 0.5);
+        int i1 = (int)(center + support + 0.5);
+        if (i0 < 0) i0 = 0;
+        if (i1 > (int)src_len) i1 = (int)src_len;
+        const int count = i1 > i0 ? i1 - i0 : 0;
+        axis->t0[d] = i0;
+        axis->t1[d] = i1;
+        axis->off[d] = total_taps;
+        total_taps += (size_t)count;
+        if (count > max_taps) max_taps = count;
+    }
+
+    axis->max_taps = max_taps;
+    axis->weights = malloc((total_taps > 0 ? total_taps : 1u) * sizeof(*axis->weights));
+    if (!axis->weights) {
+        ds4_bicubic_axis_free(axis);
+        return 0;
+    }
+
+    for (uint32_t d = 0; d < dst_len; d++) {
+        const double center = scale * ((double)d + 0.5);
+        const int i0 = axis->t0[d];
+        const int count = axis->t1[d] - i0;
+        double *w = axis->weights + axis->off[d];
+        double wsum = 0.0;
+        for (int k = 0; k < count; k++) {
+            const double wk = ds4_cubic(((double)(i0 + k) + 0.5 - center) * filter, -0.5);
+            w[k] = wk;
+            wsum += wk;
+        }
+        if (wsum != 0.0) {
+            const double inv_wsum = 1.0 / wsum;
+            for (int k = 0; k < count; k++) w[k] *= inv_wsum;
+        } else {
+            for (int k = 0; k < count; k++) w[k] = 0.0;
+        }
+    }
+    return 1;
+}
+
+static void ds4_bicubic_horiz_row(
+        const uint8_t *restrict src_row,
+        uint32_t src_width,
+        double *restrict src_r,
+        double *restrict src_g,
+        double *restrict src_b,
+        double *restrict hrow,
+        uint32_t dst_width,
+        const ds4_bicubic_axis *ax_x) {
+    /* Deinterleave one RGB source row into unit-stride double channels once so
+     * the horizontal tap dot products vectorize cleanly across all channels. */
+    for (uint32_t x = 0; x < src_width; x++) {
+        src_r[x] = (double)src_row[(size_t)x * 3u + 0u];
+        src_g[x] = (double)src_row[(size_t)x * 3u + 1u];
+        src_b[x] = (double)src_row[(size_t)x * 3u + 2u];
+    }
+    for (uint32_t dx = 0; dx < dst_width; dx++) {
+        const int x0 = ax_x->t0[dx];
+        const int count = ax_x->t1[dx] - x0;
+        const double *w = ax_x->weights + ax_x->off[dx];
+        const double *r = src_r + x0;
+        const double *g = src_g + x0;
+        const double *b = src_b + x0;
+        double s0 = 0.0, s1 = 0.0, s2 = 0.0;
+        for (int k = 0; k < count; k++) {
+            const double wk = w[k];
+            s0 += r[k] * wk;
+            s1 += g[k] * wk;
+            s2 += b[k] * wk;
+        }
+        double *out = hrow + (size_t)dx * 3u;
+        out[0] = s0;
+        out[1] = s1;
+        out[2] = s2;
+    }
+}
+
+static void ds4_bicubic_vert_scale(
+        double *restrict acc,
+        const double *restrict hrow,
+        size_t count,
+        double wy) {
+    for (size_t i = 0; i < count; i++) acc[i] = hrow[i] * wy;
+}
+
+static void ds4_bicubic_vert_axpy(
+        double *restrict acc,
+        const double *restrict hrow,
+        size_t count,
+        double wy) {
+    for (size_t i = 0; i < count; i++) acc[i] += hrow[i] * wy;
+}
+
+static void ds4_bicubic_finalize_row(
+        const double *restrict acc,
+        float *restrict dst_row,
+        size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        double value = round(acc[i]);
+        if (value < 0.0) value = 0.0;
+        if (value > 255.0) value = 255.0;
+        dst_row[i] = (float)value;
+    }
+}
+
+typedef struct {
     const uint8_t *src;
     float *dst;
     uint32_t src_width, src_height, dst_width, dst_height, dst_stride;
     uint32_t first_y, end_y;
+    const ds4_bicubic_axis *ax_x;
+    const ds4_bicubic_axis *ax_y;
 } ds4_resize_rows;
 
-static void *ds4_resize_bicubic_rows(void *context) {
-    const ds4_resize_rows *rows = context;
+static void ds4_resize_bicubic_rows_2d(const ds4_resize_rows *rows) {
     const uint8_t *src = rows->src;
     float *dst = rows->dst;
     const uint32_t src_width = rows->src_width, src_height = rows->src_height;
@@ -458,6 +601,135 @@ static void *ds4_resize_bicubic_rows(void *context) {
             }
         }
     }
+}
+
+static void *ds4_resize_bicubic_rows(void *context) {
+    const ds4_resize_rows *rows = context;
+    if (rows->first_y >= rows->end_y) return NULL;
+    if (!rows->ax_x || !rows->ax_y) {
+        ds4_resize_bicubic_rows_2d(rows);
+        return NULL;
+    }
+
+    const uint8_t *src = rows->src;
+    float *dst = rows->dst;
+    const uint32_t src_width = rows->src_width;
+    const uint32_t dst_width = rows->dst_width;
+    const uint32_t dst_stride = rows->dst_stride;
+    const ds4_bicubic_axis *ax_x = rows->ax_x;
+    const ds4_bicubic_axis *ax_y = rows->ax_y;
+    const size_t src_row_bytes = (size_t)src_width * 3u;
+    const size_t row_vals = (size_t)dst_width * 3u;
+
+    /* For upscaling and mild downscaling (<= 8 vertical taps), cache the
+     * small sliding window of horizontally filtered source rows in a ring. */
+    const size_t planar_vals = (size_t)src_width * 3u;
+    if (ax_y->max_taps <= 8) {
+        const size_t ring_cap = ax_y->max_taps > 0 ? (size_t)ax_y->max_taps : 1u;
+        double *scratch = malloc(((ring_cap + 1u) * row_vals + planar_vals) * sizeof(*scratch));
+        if (!scratch) {
+            ds4_resize_bicubic_rows_2d(rows);
+            return NULL;
+        }
+        double *acc = scratch;
+        double *ring = acc + row_vals;
+        double *src_r = ring + ring_cap * row_vals;
+        double *src_g = src_r + src_width;
+        double *src_b = src_g + src_width;
+        int cached_end = ax_y->t0[rows->first_y];
+
+        for (uint32_t dy = rows->first_y; dy < rows->end_y; dy++) {
+            const int y0 = ax_y->t0[dy];
+            const int y1 = ax_y->t1[dy];
+            if (cached_end < y0) cached_end = y0;
+            while (cached_end < y1) {
+                double *hrow = ring + ((size_t)cached_end % ring_cap) * row_vals;
+                ds4_bicubic_horiz_row(src + (size_t)cached_end * src_row_bytes,
+                                      src_width, src_r, src_g, src_b,
+                                      hrow, dst_width, ax_x);
+                cached_end++;
+            }
+            const double *wy = ax_y->weights + ax_y->off[dy];
+            if (y0 < y1) {
+                const double *hrow0 = ring + ((size_t)y0 % ring_cap) * row_vals;
+                ds4_bicubic_vert_scale(acc, hrow0, row_vals, wy[0]);
+                for (int iy = y0 + 1; iy < y1; iy++) {
+                    const double *hrow = ring + ((size_t)iy % ring_cap) * row_vals;
+                    ds4_bicubic_vert_axpy(acc, hrow, row_vals, wy[iy - y0]);
+                }
+            } else {
+                memset(acc, 0, row_vals * sizeof(*acc));
+            }
+            ds4_bicubic_finalize_row(acc, dst + (size_t)dy * dst_stride * 3u, row_vals);
+        }
+        free(scratch);
+        return NULL;
+    }
+
+    /* For heavier downscaling (> 8 vertical taps), stream each source row once
+     * into a small ring of active output accumulators (at most 5-6 active rows
+     * for any scale_y >= 1.0, keeping working memory O(dst_width) in L2). */
+    const int y_start = ax_y->t0[rows->first_y];
+    const int y_end = ax_y->t1[rows->end_y - 1u];
+    size_t acc_cap = 1u;
+    {
+        uint32_t lo = rows->first_y, hi = rows->first_y;
+        for (int iy = y_start; iy < y_end; iy++) {
+            while (lo < hi && ax_y->t1[lo] <= iy) lo++;
+            while (hi < rows->end_y && ax_y->t0[hi] <= iy) hi++;
+            if ((size_t)(hi - lo) > acc_cap) acc_cap = (size_t)(hi - lo);
+        }
+    }
+
+    double *scratch = malloc(((acc_cap + 1u) * row_vals + planar_vals) * sizeof(*scratch));
+    if (!scratch) {
+        ds4_resize_bicubic_rows_2d(rows);
+        return NULL;
+    }
+    double *hrow = scratch;
+    double *acc_ring = hrow + row_vals;
+    double *src_r = acc_ring + acc_cap * row_vals;
+    double *src_g = src_r + src_width;
+    double *src_b = src_g + src_width;
+
+    uint32_t lo = rows->first_y, hi = rows->first_y;
+    for (int iy = y_start; iy < y_end; iy++) {
+        while (lo < hi && ax_y->t1[lo] <= iy) {
+            const double *acc = acc_ring + ((size_t)lo % acc_cap) * row_vals;
+            ds4_bicubic_finalize_row(acc, dst + (size_t)lo * dst_stride * 3u, row_vals);
+            lo++;
+        }
+        while (hi < rows->end_y && ax_y->t0[hi] <= iy) {
+            if (ax_y->t1[hi] <= iy) {
+                double *acc = acc_ring + ((size_t)hi % acc_cap) * row_vals;
+                memset(acc, 0, row_vals * sizeof(*acc));
+            }
+            hi++;
+        }
+        if (lo == hi) continue;
+
+        ds4_bicubic_horiz_row(src + (size_t)iy * src_row_bytes,
+                              src_width, src_r, src_g, src_b,
+                              hrow, dst_width, ax_x);
+        for (uint32_t dy = lo; dy < hi; dy++) {
+            const int y0 = ax_y->t0[dy];
+            if (iy >= ax_y->t1[dy]) continue;
+            const double wy = ax_y->weights[ax_y->off[dy] + (size_t)(iy - y0)];
+            double *acc = acc_ring + ((size_t)dy % acc_cap) * row_vals;
+            if (iy == y0) ds4_bicubic_vert_scale(acc, hrow, row_vals, wy);
+            else ds4_bicubic_vert_axpy(acc, hrow, row_vals, wy);
+        }
+    }
+    while (lo < hi) {
+        const double *acc = acc_ring + ((size_t)lo % acc_cap) * row_vals;
+        ds4_bicubic_finalize_row(acc, dst + (size_t)lo * dst_stride * 3u, row_vals);
+        lo++;
+    }
+    while (hi < rows->end_y) {
+        memset(dst + (size_t)hi * dst_stride * 3u, 0, row_vals * sizeof(*dst));
+        hi++;
+    }
+    free(scratch);
     return NULL;
 }
 
@@ -470,6 +742,14 @@ static void ds4_resize_rgb_bicubic(
         uint32_t dst_height,
         uint32_t dst_stride) {
     enum { MAX_WORKERS = 8 };
+    ds4_bicubic_axis ax_x = {0}, ax_y = {0};
+    const int have_axes = ds4_bicubic_axis_build(&ax_x, src_width, dst_width) &&
+                          ds4_bicubic_axis_build(&ax_y, src_height, dst_height);
+    if (!have_axes) {
+        ds4_bicubic_axis_free(&ax_x);
+        ds4_bicubic_axis_free(&ax_y);
+    }
+
     /* Separate output row ranges use the original horizontal and vertical
      * coordinates, including when the destination is a padded canvas. */
     const uint64_t work = (uint64_t)(src_width > dst_width ? src_width : dst_width) *
@@ -477,9 +757,14 @@ static void ds4_resize_rgb_bicubic(
     uint32_t workers = work / 65536u < MAX_WORKERS ? (uint32_t)(work / 65536u) : MAX_WORKERS;
     if (workers > dst_height) workers = dst_height;
     ds4_resize_rows whole = {src, dst, src_width, src_height, dst_width, dst_height,
-                             dst_stride, 0, dst_height};
+                             dst_stride, 0, dst_height,
+                             have_axes ? &ax_x : NULL, have_axes ? &ax_y : NULL};
     if (workers < 2u) {
         ds4_resize_bicubic_rows(&whole);
+        if (have_axes) {
+            ds4_bicubic_axis_free(&ax_x);
+            ds4_bicubic_axis_free(&ax_y);
+        }
         return;
     }
     ds4_resize_rows rows[MAX_WORKERS];
@@ -495,6 +780,10 @@ static void ds4_resize_rgb_bicubic(
     ds4_resize_bicubic_rows(&whole);
     for (uint32_t i = 0; i < started; i++) {
         if (pthread_join(threads[i], NULL)) abort();
+    }
+    if (have_axes) {
+        ds4_bicubic_axis_free(&ax_x);
+        ds4_bicubic_axis_free(&ax_y);
     }
 }
 
