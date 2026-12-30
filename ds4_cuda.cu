@@ -2712,11 +2712,15 @@ static std::unordered_map<const void *, unsigned *> g_m5_up_order;
 static bool g_m5_q8_full;
 
 static __global__ void m5_q8_pack_kernel(uint16_t *dst, const uint16_t *src, unsigned blocks) {
-    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= blocks) return;
-    dst[16 * blocks + i] = src[17 * i];
-#pragma unroll
-    for (unsigned j = 0; j < 16; j++) dst[16 * i + j] = src[17 * i + 1 + j];
+    // Stage a contiguous group of Q8_0 blocks so that both the GGUF
+    // loads and the stores to the codes/scales planes are coalesced.
+    __shared__ uint16_t tile[256 * 17];
+    const unsigned start = blockIdx.x * 256, t = threadIdx.x;
+    const unsigned n = min(256u, blocks - start);
+    for (unsigned j = t; j < n * 17; j += 256) tile[j] = src[start * 17 + j];
+    __syncthreads();
+    if (t < n) dst[16 * blocks + start + t] = tile[17 * t];
+    for (unsigned j = t; j < n * 16; j += 256) dst[start * 16 + j] = tile[j + j / 16 + 1];
 }
 
 /* Most Flash FP32 routers were expanded from BF16. Check every
@@ -35844,6 +35848,7 @@ static struct {
     ds4_gpu_tp_batch_exchange_fn batch;
     ds4_gpu_tp_big_exchange_fn big;
     void *ud, *staging;
+    ds4_gpu_tensor bulk_out, bulk_in;
     uint64_t vec_bytes, staging_bytes, row_seq, batch_seq;
     cudaEvent_t ready;
     bool pending, failed;
@@ -35881,6 +35886,21 @@ extern "C" void ds4_gpu_tp_set_batch_exchange(ds4_gpu_tp_batch_exchange_fn fn) {
 
 extern "C" void ds4_gpu_tp_set_big_exchange(ds4_gpu_tp_big_exchange_fn fn) {
     g_cuda_tp.big = fn;
+}
+
+extern "C" int ds4_gpu_tp_set_bulk_slab(ds4_gpu_tensor *slab, uint64_t out_off, uint64_t in_off) {
+    if (!g_cuda_tp.row || !slab || slab->owner != 2 || in_off <= out_off ||
+        in_off > slab->bytes || in_off - out_off > slab->bytes - in_off) return 0;
+    g_cuda_tp.bulk_out = {(char *)slab->ptr + out_off, in_off - out_off, 0, slab->device_id};
+    g_cuda_tp.bulk_in = {(char *)slab->ptr + in_off, in_off - out_off, 0, slab->device_id};
+    return 1;
+}
+
+extern "C" int ds4_gpu_tp_bulk_views(uint64_t bytes, ds4_gpu_tensor **out, ds4_gpu_tensor **in) {
+    if (!bytes || bytes > g_cuda_tp.bulk_out.bytes || !out || !in || g_cuda_tp.failed) return 0;
+    *out = &g_cuda_tp.bulk_out;
+    *in = &g_cuda_tp.bulk_in;
+    return 1;
 }
 
 extern "C" void ds4_gpu_tp_set_session_batch_mode(int enabled) { (void)enabled; }
@@ -35928,7 +35948,10 @@ extern "C" int ds4_gpu_tp_big_gate_encode(uint32_t layer, uint32_t rows,
         !rows || !bytes || bytes % ((uint64_t)rows * sizeof(float)) ||
         bytes > (uint64_t)rows * g_cuda_tp.vec_bytes ||
         bytes > SIZE_MAX / 2 || bytes > out_t->bytes || bytes > in_t->bytes) return 0;
-    if (bytes > g_cuda_tp.staging_bytes) {
+    /* Outside verification the registered windows are idle. Copy directly
+     * between device memory and those windows to avoid both CPU copies. */
+    const bool direct = bytes <= g_cuda_tp.bulk_out.bytes;
+    if (!direct && bytes > g_cuda_tp.staging_bytes) {
         if (g_cuda_tp.staging) (void)cudaFreeHost(g_cuda_tp.staging);
         g_cuda_tp.staging = NULL;
         g_cuda_tp.staging_bytes = 0;
@@ -35939,12 +35962,12 @@ extern "C" int ds4_gpu_tp_big_gate_encode(uint32_t layer, uint32_t rows,
         }
         g_cuda_tp.staging_bytes = bytes;
     }
-    void *peer = (char *)g_cuda_tp.staging + g_cuda_tp.staging_bytes;
-    const int ok = cuda_ok(cudaStreamSynchronize(cuda_decode_stream()), "TP bulk arrival") &&
-        ds4_gpu_tensor_read(out_t, 0, g_cuda_tp.staging, bytes) &&
-        g_cuda_tp.big(g_cuda_tp.ud, layer, ++g_cuda_tp.batch_seq,
-                      g_cuda_tp.staging, peer, bytes) &&
-        ds4_gpu_tensor_write(in_t, 0, peer, bytes);
+    void *local = direct ? g_cuda_tp.bulk_out.ptr : g_cuda_tp.staging;
+    void *peer = direct ? g_cuda_tp.bulk_in.ptr : (char *)local + g_cuda_tp.staging_bytes;
+    const int ok = cuda_tp_wait_ready() &&
+        (out_t->ptr == local || ds4_gpu_tensor_read(out_t, 0, local, bytes)) &&
+        g_cuda_tp.big(g_cuda_tp.ud, layer, ++g_cuda_tp.batch_seq, local, peer, bytes) &&
+        (in_t->ptr == peer || ds4_gpu_tensor_write(in_t, 0, peer, bytes));
     if (!ok) g_cuda_tp.failed = true;
     return ok;
 }

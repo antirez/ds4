@@ -1269,9 +1269,9 @@ extern "C" int ds4_mmq_q8_0_quantize_ref(
  * the producer's sticky scratch may hold stale bytes).  Requires the
  * padded row width to equal K so the producer's block addressing
  * (ib = kseg*N + row) matches the quantizer's exactly. */
-extern "C" int ds4_mmq_q8_0_dense_preq(
+static int ds4_q8_0_dense_preq(
         const void * W, const void * Y_q8_mmq, size_t y_bytes, float * out,
-        int M, int N, int K, cudaStream_t stream) {
+        int M, int N, int K, cudaStream_t stream, bool half_rows, int batches) {
     const char *tag = "ds4_mmq_q8_0_dense_preq";
     if (!W || !Y_q8_mmq || !out) {
         fprintf(stderr, "%s: null pointer\n", tag);
@@ -1294,7 +1294,7 @@ extern "C" int ds4_mmq_q8_0_dense_preq(
     ds4_pool_set_stream(stream);
 
     const size_t data_bytes =
-        (size_t)N * (size_t)ne10_padded * sizeof(block_q8_1) / QK8_1;
+        (size_t)batches * N * (size_t)ne10_padded * sizeof(block_q8_1) / QK8_1;
     const size_t slack_bytes =
         (size_t)get_mmq_x_max_host(cc) * sizeof(block_q8_1_mmq);
     if (y_bytes < data_bytes + slack_bytes) {
@@ -1314,7 +1314,7 @@ extern "C" int ds4_mmq_q8_0_dense_preq(
         GGML_CUDA_CC_IS_CDNA(cc);
 
     if (out_memset_enabled()) {
-        (void)cudaMemsetAsync(out, 0, (size_t)M * (size_t)N * sizeof(float), stream);
+        (void)cudaMemsetAsync(out, 0, (size_t)M * N * batches * sizeof(float), stream);
     }
 
     const mmq_args args = {
@@ -1332,6 +1332,7 @@ extern "C" int ds4_mmq_q8_0_dense_preq(
         /*stride_sample_x=*/0, /*stride_sample_y=*/s12, /*stride_sample_dst=*/0,
         /*use_stream_k=*/use_stream_k,
         /*ncols_max=*/(int64_t)N,
+        /*x_soa=*/nullptr, /*soa_blocks=*/0, /*half_rows=*/half_rows, /*prompt_batches=*/batches,
     };
     mul_mat_q_case<GGML_TYPE_Q8_0>(*ctx, args, stream);
     cudaError_t err = cudaGetLastError();
@@ -1339,7 +1340,75 @@ extern "C" int ds4_mmq_q8_0_dense_preq(
         fprintf(stderr, "%s: mul_mat_q_case launch failed: %s\n", tag, cudaGetErrorString(err));
         return -3;
     }
-    ds4_mmq_sanitize_f32(out, (uint64_t)M * (uint64_t)N, stream);
+    ds4_mmq_sanitize_f32(out, (uint64_t)M * N * batches, stream);
+    return 0;
+}
+
+extern "C" int ds4_mmq_q8_0_dense_preq(
+        const void * W, const void * Y_q8_mmq, size_t y_bytes, float * out,
+        int M, int N, int K, cudaStream_t stream) {
+    return ds4_q8_0_dense_preq(W, Y_q8_mmq, y_bytes, out, M, N, K, stream, false, 1);
+}
+
+// Match the reference grid. With at least one tile per CTA the
+// reduction has at most one split, at an MMQ_ITER_K boundary.
+// Zero disables D2R, one denotes unsplit tiles, otherwise return the
+// actual number of blocks used to partition the K dimension.
+static int ds4_prompt_grid(int m, int n, int k, int half_rows) {
+    if (m < 2560 || m > 22528 || m % 128 || n < 128 || n > 512 ||
+        k < 5632 || k > 22528 || k % 512) return 0;
+    const auto &dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
+    if (dev.cc != GGML_CUDA_CC_DGX_SPARK || dev.nsm <= 0 || dev.nsm % 2 ||
+        !ds4_mmq_q8_0_dense_d2r_available(dev.cc)) return 0;
+    const int nsm = dev.nsm / (half_rows ? 2 : 1);
+    const int x = mmq_select_x<GGML_TYPE_Q8_0>(n);
+    if (!x || get_mmq_y_host(dev.cc) != 128) return 0;
+    const int tiles = (m / 128) * ((n + x - 1) / x);
+    const int blocks = mmq_stream_k_blocks(dev.cc, nsm, tiles);
+    if (tiles % blocks == 0) return 1;
+    // A split must occur on the very same output tile in both kernels.
+    return x == 128 && tiles >= blocks ? blocks : 0;
+}
+
+extern "C" int ds4_mmq_q8_0_prompt_packed(int m, int n, int k, int half_rows) {
+    return ds4_prompt_grid(m, n, k, half_rows) > 0;
+}
+
+extern "C" int ds4_mmq_q8_0_prompt(const ds4_mmq_projection *proj, int count, unsigned half_mask,
+                                   const float *x, int n, int k, int tile, cudaStream_t stream) {
+    if (!proj || !x || count <= 0 || count > 6 || (half_mask >> count) ||
+        n <= 16 || n > 8192 || (tile != n && tile != 512) || n % tile ||
+        k < 5632 || k > 22528 || k % MATRIX_ROW_PADDING) return -1;
+    const int dev = ggml_cuda_get_device();
+    const int cc = ggml_cuda_info().devices[dev].cc;
+    const int nsm = ggml_cuda_info().devices[dev].nsm;
+    if (cc != GGML_CUDA_CC_DGX_SPARK || nsm <= 0 || nsm % 2) return -1;
+    for (int i = 0; i < count; ++i) {
+        if (!proj[i].w || !proj[i].out || proj[i].rows <= 0 || proj[i].rows > 22528 ||
+            ((half_mask & (1u << i)) && proj[i].rows % get_mmq_y_host(cc))) return -1;
+    }
+    ggml_backend_cuda_context *ctx = get_ctx_for_device(dev);
+    if (!ctx) return -1;
+    ds4_pool_set_stream(stream);
+    const size_t bytes = (size_t)n * k * sizeof(block_q8_1) / QK8_1 +
+                         get_mmq_x_max_host(cc) * sizeof(block_q8_1_mmq);
+    ggml_cuda_pool_alloc<char> y(ctx->pool(), bytes);
+    // Separate activation channels keep the per-512-token Q8 layout
+    // and Stream-K reduction boundaries while sharing one launch.
+    const int batches = n / tile;
+    (void)cudaMemsetAsync(y.get(), 0, bytes, stream);
+    quantize_mmq_q8_1_cuda(x, nullptr, y.get(), GGML_TYPE_Q8_0, k, k, (int64_t)k * tile, 0,
+                           k, tile, batches, 1, stream);
+    if (cudaGetLastError() != cudaSuccess) return -2;
+    for (int i = 0; i < count; ++i) {
+        const bool half = half_mask & (1u << i);
+        const int grid = proj[i].packed ? ds4_prompt_grid(proj[i].rows, tile, k, half) : 0;
+        if (grid) {
+            if (ds4_mmq_q8_0_prompt_d2r_launch(proj[i].packed, y.get(), proj[i].out,
+                                                proj[i].rows, tile, k, batches, grid, stream)) return -3;
+        } else if (ds4_q8_0_dense_preq(proj[i].w, y.get(), bytes, proj[i].out,
+                                       proj[i].rows, tile, k, stream, half, batches)) return -3;
+    }
     return 0;
 }
 

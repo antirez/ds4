@@ -910,6 +910,14 @@ typedef struct {
 int ds4_mmq_q8_0_project(const ds4_mmq_projection *proj, int count,
                          const float *x, int n, int k, cudaStream_t stream);
 
+// Whether the exact packed path is usable for a single activation tile.
+int ds4_mmq_q8_0_prompt_packed(int m, int n, int k, int half_rows);
+
+// Dense Q8_0 projections sharing a prompt. Each bit in half_mask
+// denotes a contiguous, tile-aligned half of the original output rows.
+int ds4_mmq_q8_0_prompt(const ds4_mmq_projection *proj, int count, unsigned half_mask,
+                        const float *x, int n, int k, int tile, cudaStream_t stream);
+
 // Dense vector matmul entry (Step 6). Same shape semantics as
 // ds4_mmq_q8_0_dense but routed through mmvq for batch counts that
 // favour the vec path (n_tokens <= 8 on Blackwell).

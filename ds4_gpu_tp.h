@@ -14,6 +14,10 @@ extern "C" {
  * with events or flags. CUDA waits for its local stream and calls the exchange
  * synchronously. Callbacks return nonzero on success; both ranks must issue
  * the same gate sequence. Shutdown precedes transport/slab destruction. */
+/* Keep the reference Stream-K reduction boundaries even when the
+ * expert kernels consume several complete prompt tiles together. */
+#define DS4_M5_TP_PROMPT_ROWS 512u
+
 typedef int (*ds4_gpu_tp_exchange_fn)(void *ud, uint32_t layer, uint32_t gate, uint64_t seq);
 typedef int (*ds4_gpu_tp_batch_exchange_fn)(void *ud, uint32_t layer,
                                           uint32_t rows, uint64_t seq);
@@ -32,6 +36,19 @@ void ds4_gpu_tp_shutdown(void);
 int ds4_gpu_tp_failed(void);
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
 int ds4_gpu_tp_mark_ready(void);
+/* Reuse the registered verify windows for non-overlapping prompt exchanges. */
+int ds4_gpu_tp_set_bulk_slab(ds4_gpu_tensor *slab, uint64_t out_off, uint64_t in_off);
+/* Borrowed until shutdown. Use only outside verify blocks, in stream order. */
+int ds4_gpu_tp_bulk_views(uint64_t bytes, ds4_gpu_tensor **out, ds4_gpu_tensor **in);
+int ds4_gpu_m5_tp_q2_prompt(ds4_gpu_tensor *partial, ds4_gpu_tensor *hidden,
+        const ds4_gpu_tensor *x, const ds4_gpu_tensor *lists, ds4_gpu_tensor *counts,
+        const void *map, uint64_t size, uint64_t up, uint64_t down, uint32_t ne,
+        uint32_t tokens, uint32_t top_k, uint32_t latent, uint32_t width, float clamp);
+/* Optional scratch must be disjoint from all inputs and outputs. A
+ * single full projection may use it for staging the original Q8 blocks. */
+int ds4_gpu_m5_prompt_q8(ds4_gpu_tensor *const *out, const ds4_gpu_tensor *x,
+        const void *map, uint64_t size, const uint64_t *offsets, const uint32_t *rows,
+        uint32_t count, uint32_t tokens, uint32_t cols, uint32_t half_mask, ds4_gpu_tensor *scratch);
 #endif
 int ds4_gpu_tp_gate_encode(uint32_t layer, uint32_t gate);
 void ds4_gpu_tp_set_batch_exchange(ds4_gpu_tp_batch_exchange_fn fn);
@@ -73,6 +90,14 @@ typedef struct {
 } ds4_m5_tp_conv;
 int ds4_gpu_m5_tp_conv4(const ds4_m5_tp_conv qkv[3], const void *map, uint64_t size,
                          uint32_t rows);
+int ds4_gpu_m5_tp_wr_write_read(ds4_gpu_tensor *out, ds4_gpu_tensor *R,
+        const ds4_gpu_tensor *u, const ds4_gpu_tensor *add, const void *map, uint64_t size,
+        uint64_t write, uint64_t retain, uint64_t read, uint64_t norm, uint32_t T,
+        float eps, float forget);
+/* Uses qkv[].out, dec and beta as scratch. History and state are updated in place. */
+int ds4_gpu_m5_tp_prompt_gdp(const ds4_m5_tp_conv qkv[3], ds4_gpu_tensor *out,
+        ds4_gpu_tensor *state, ds4_gpu_tensor *dec, ds4_gpu_tensor *beta, const void *map,
+        uint64_t size, uint64_t a_offset, uint64_t dt_offset, uint32_t rows, float lower);
 void ds4_gpu_m5_tp_verify(int active);
 /* Both ranks derive the same row split from the router IDs. The
  * shared expert may give extra work to the less busy rank. */

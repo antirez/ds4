@@ -623,6 +623,8 @@ int ds4_session_glm_tp_spec_cycle(ds4_session *s, int token, int limit,
  * DS4_TP_DSPARK_* value).  Only called from ds4_tp_worker_run. */
 int ds4_session_tp_dspark_draft(ds4_session *s, int token, int pos,
                                 uint32_t mode, char *err, size_t errlen);
+/* Worker side of a single Flash MTP proposal. Does not advance the session. */
+int ds4_session_tp_m5_draft(ds4_session *s);
 /* Internal TP restore: no collectives and no logits exchange. Return 0 after
  * restoring a recent verifier prefix, 1 if unavailable, -1 on copy failure.
  * Logits are valid only at the block start; otherwise replay before sampling. */

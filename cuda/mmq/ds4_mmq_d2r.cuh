@@ -49,6 +49,12 @@ int ds4_mmq_q8_0_dense_d2r_launch(
     int            K,
     cudaStream_t   stream);
 
+// M5 Q8 codes followed by their half scales. Pass one for unsplit
+// tiles, otherwise the number of blocks in the reference MMQ grid.
+int ds4_mmq_q8_0_prompt_d2r_launch(
+        const void *packed, const void *q8, float *out,
+        int M, int N, int K, int batches, int blocks, cudaStream_t stream);
+
 int ds4_mmq_iq2_xxs_moe_d2r_pair_launch(
     const void    * gate_soa,
     const void    * up_soa,

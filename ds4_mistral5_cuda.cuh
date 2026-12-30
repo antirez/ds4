@@ -114,23 +114,30 @@ __global__ void wr_read_rms_kernel(float *out, const float *R,
         const float4 *Rt4 = (const float4 *)Rt;
         const float4 *nw4 = (const float4 *)norm_w;
         float4 *yt4 = (float4 *)yt;
-        /* Fast path: when E <= 4 * blockDim.x (covers Nano E=3072/4096, Flash E=4096),
-         * keep acc4 in registers to eliminate the yt global write+reread round-trip! */
-        if (E4 <= blockDim.x) {
-            float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            const uint32_t d4 = threadIdx.x;
-            if (d4 < E4) {
+        /* Flash has 1408 float4s per row. Keep both passes in registers,
+         * preserving the per-thread sum and block reduction order. */
+        if (E4 <= 2 * blockDim.x) {
+            float4 tmp[2];
+#pragma unroll
+            for (int i = 0; i < 2; i++) {
+                const uint32_t d4 = threadIdx.x + i * blockDim.x;
+                if (d4 >= E4) continue;
+                float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 for (uint32_t s = 0; s < WR; s++) {
                     const float w = sw[s];
                     const float4 v = Rt4[(uint64_t)s * E4 + d4];
                     acc.x += w * v.x; acc.y += w * v.y;
                     acc.z += w * v.z; acc.w += w * v.w;
                 }
-                ss = acc.x * acc.x + acc.y * acc.y + acc.z * acc.z + acc.w * acc.w;
+                tmp[i] = acc;
+                ss += acc.x * acc.x + acc.y * acc.y + acc.z * acc.z + acc.w * acc.w;
             }
             const float inv_rms = rsqrtf(block_sum(ss, sh_sum) / (float)E + eps);
-            if (d4 < E4) {
-                const float4 nw = nw4[d4];
+#pragma unroll
+            for (int i = 0; i < 2; i++) {
+                const uint32_t d4 = threadIdx.x + i * blockDim.x;
+                if (d4 >= E4) continue;
+                const float4 nw = nw4[d4], acc = tmp[i];
                 yt4[d4] = make_float4(acc.x * inv_rms * nw.x, acc.y * inv_rms * nw.y,
                                       acc.z * inv_rms * nw.z, acc.w * inv_rms * nw.w);
             }
@@ -191,6 +198,55 @@ __global__ void wr_write_kernel(float *R, const float *u, const float *u_add,
         Rt[idx] = disc[s] * Rt[idx] + ww[s] * val;
     }
 }
+
+#ifndef __HIP_PLATFORM_AMD__
+/* Feed the updated three residuals straight into the next reader.
+ * Both kernels use 1024 threads and the same two float4s per lane. */
+template<bool Add>
+__global__ void tp_wr_write_read(float4 *out, float4 *R, const float4 *u, const float4 *add,
+        const float *wl, const float *rl, const float *read, const float4 *norm, float eps, float forget) {
+    constexpr unsigned D = 5632 / 4;
+    const unsigned t = blockIdx.x, x = threadIdx.x;
+    __shared__ float ww[3], keep[3], sw[3], sh[32];
+    if (x < 3) {
+        ww[x] = 2.0f * sigmoidf(wl[x]);
+        keep[x] = 1.0f - forget * sigmoidf(-rl[x]);
+        sw[x] = sigmoidf(read[x]);
+    }
+    __syncthreads();
+    float ss = 0;
+    float4 tmp[2];
+#pragma unroll
+    for (unsigned j = 0; j < 2; ++j) {
+        const unsigned i = x + j * blockDim.x;
+        if (i >= D) continue;
+        float4 v = u[t*D+i];
+        const float4 z = Add ? add[t*D+i] : make_float4(0, 0, 0, 0);
+        v.x += z.x; v.y += z.y; v.z += z.z; v.w += z.w;
+        float4 m = make_float4(0, 0, 0, 0);
+#pragma unroll
+        for (unsigned h = 0; h < 3; ++h) {
+            const unsigned k = (t*3+h)*D+i;
+            float4 a = R[k];
+            const float p = keep[h], q = ww[h], s = sw[h];
+            a.x = p*a.x + __fmul_rn(q, v.x); a.y = p*a.y + __fmul_rn(q, v.y);
+            a.z = p*a.z + __fmul_rn(q, v.z); a.w = p*a.w + __fmul_rn(q, v.w);
+            R[k] = a;
+            m.x += s*a.x; m.y += s*a.y; m.z += s*a.z; m.w += s*a.w;
+        }
+        tmp[j] = m;
+        ss += m.x*m.x + m.y*m.y + m.z*m.z + m.w*m.w;
+    }
+    const float inv = rsqrtf(block_sum(ss, sh) / 5632.0f + eps);
+#pragma unroll
+    for (unsigned j = 0; j < 2; ++j) {
+        const unsigned i = x + j * blockDim.x;
+        if (i >= D) continue;
+        const float4 f = norm[i], v = tmp[j];
+        out[t*D+i] = make_float4(v.x*inv*f.x, v.y*inv*f.y, v.z*inv*f.z, v.w*inv*f.w);
+    }
+}
+#endif
 
 /* 4. Standalone RMSNorm */
 __global__ void rmsnorm_kernel(float *out, const float *x, const float *w,
@@ -359,11 +415,54 @@ __global__ void tp_conv4(m5_conv_args q, m5_conv_args k, m5_conv_args v, unsigne
         h0 = h1; h1 = h2; h2 = u;
     }
 }
+
+/* One warp owns the 128 channels of one query or key. Fold the
+ * normalization into its convolution, before the 64 value columns
+ * would repeat it. Only the first tile reads or replaces history. */
+__device__ __forceinline__ float tp_conv_silu(float a, float b, float c, float d, float4 w) {
+    // Match the rounded second product of the tiled conv1d kernel.
+    return siluf(a * w.x + __fmul_rn(b, w.y) + c * w.z + d * w.w);
+}
+
+template<bool Query>
+__global__ void tp_conv_norm(m5_conv_args a, float *scalar, const float *al, const float *dt,
+                             unsigned T, float lower) {
+    constexpr unsigned H = Query ? 20 : 60, C = H * 32;
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x, h = i / 32;
+    const unsigned first = blockIdx.y * 4;
+    const float4 *x = (const float4 *)a.x;
+    float4 *hist = (float4 *)a.hist;
+    const float4 *prev = first ? x + (first - 3) * C : hist;
+    float4 p = prev[i], q = prev[C+i], r = prev[2*C+i];
+    const float4 *w = (const float4 *)a.weight + i * 4;
+    for (unsigned t = first; t < T && t < first + 4; ++t) {
+        const float4 v = x[t*C+i];
+        const float4 y = make_float4(tp_conv_silu(p.x, q.x, r.x, v.x, w[0]),
+                                     tp_conv_silu(p.y, q.y, r.y, v.y, w[1]),
+                                     tp_conv_silu(p.z, q.z, r.z, v.z, w[2]),
+                                     tp_conv_silu(p.w, q.w, r.w, v.w, w[3]));
+        float scale = rsqrtf(sum(y.x*y.x + y.y*y.y + y.z*y.z + y.w*y.w) + 1e-6f);
+        if (Query) scale *= rsqrtf(128.0f);
+        ((float4 *)a.out)[t*C+i] = make_float4(y.x*scale, y.y*scale, y.z*scale, y.w*scale);
+        p = q; q = r; r = v;
+        if (!(i & 31)) {
+            const unsigned j = t*H + h;
+            if (Query) {
+                const float ld = -expf(al[h]) * softplusf(scalar[j] + dt[h]);
+                scalar[j] = expf(lower < 0 ? fmaxf(ld, lower) : ld);
+            } else scalar[j] = sigmoidf(scalar[j]);
+        }
+    }
+    if (!first) {
+        for (unsigned j = 0; j < 3; ++j) hist[j*C+i] = x[(T-3+j)*C+i];
+    }
+}
 #endif
 
 /* A value column has no dependencies on its neighbours. Split each
  * 128-element column across a warp and keep four state values per lane.
  * The three Householder updates still run in order, in float. */
+template<bool Prepared = false>
 __global__ void gdp_scan_warp_kernel(float *out, float *state, float *snap,
         const float4 *q, const float4 *k, const float *v,
         const float *dec, const float *beta, const float *a_log, const float *dt_bias,
@@ -372,20 +471,25 @@ __global__ void gdp_scan_warp_kernel(float *out, float *state, float *snap,
     const uint32_t col = blockIdx.x * 4 + threadIdx.x / 32;
     float *base = state + (h * 128u + 4u * lane) * 64u + col;
     float sx = base[0], sy = base[64], sz = base[128], sw = base[192];
-    const float a = -expf(a_log[h]), b = dt_bias[h];
+    const float a = Prepared ? 0 : -expf(a_log[h]), b = Prepared ? 0 : dt_bias[h];
     for (uint32_t t = 0; t < T; t++) {
         const uint32_t row = t * H + h;
-        const float ld = a * softplusf(dec[row] + b);
-        const float decay = expf(decay_lb < 0 ? fmaxf(ld, decay_lb) : ld);
+        float decay = dec[row];
+        if (!Prepared) {
+            const float ld = a * softplusf(decay + b);
+            decay = expf(decay_lb < 0 ? fmaxf(ld, decay_lb) : ld);
+        }
         sx *= decay; sy *= decay; sz *= decay; sw *= decay;
 #pragma unroll
         for (int u = 0; u < 3; u++) {
             const uint32_t step = 3u * row + u;
             float4 key = k[step * 32u + lane];
-            const float norm = rsqrtf(sum(key.x*key.x + key.y*key.y + key.z*key.z + key.w*key.w) + 1e-6f);
-            key.x *= norm; key.y *= norm; key.z *= norm; key.w *= norm;
+            if (!Prepared) {
+                const float norm = rsqrtf(sum(key.x*key.x + key.y*key.y + key.z*key.z + key.w*key.w) + 1e-6f);
+                key.x *= norm; key.y *= norm; key.z *= norm; key.w *= norm;
+            }
             const float pred = sum(sx*key.x + sy*key.y + sz*key.z + sw*key.w);
-            const float delta = sigmoidf(beta[step]) * (v[step * 64u + col] - pred);
+            const float delta = (Prepared ? beta[step] : sigmoidf(beta[step])) * (v[step * 64u + col] - pred);
             sx += key.x * delta; sy += key.y * delta;
             sz += key.z * delta; sw += key.w * delta;
         }
@@ -395,9 +499,11 @@ __global__ void gdp_scan_warp_kernel(float *out, float *state, float *snap,
             saved[0] = sx; saved[64] = sy; saved[128] = sz; saved[192] = sw;
         }
         float4 query = q[row * 32u + lane];
-        const float norm = rsqrtf(sum(query.x*query.x + query.y*query.y +
-                                      query.z*query.z + query.w*query.w) + 1e-6f) * rsqrtf(128.0f);
-        query.x *= norm; query.y *= norm; query.z *= norm; query.w *= norm;
+        if (!Prepared) {
+            const float norm = rsqrtf(sum(query.x*query.x + query.y*query.y +
+                                          query.z*query.z + query.w*query.w) + 1e-6f) * rsqrtf(128.0f);
+            query.x *= norm; query.y *= norm; query.z *= norm; query.w *= norm;
+        }
         const float value = sum(sx*query.x + sy*query.y + sz*query.z + sw*query.w);
         if (!lane) out[row * 64u + col] = value;
     }
@@ -670,6 +776,34 @@ __global__ void dsa_topk_kernel(int32_t *sel, float *scores,
                 }
             }
             __syncthreads();
+#ifndef __HIP_PLATFORM_AMD__
+            /* Scan the histogram from high to low in groups of 32. Only
+             * the lane containing the requested rank updates the prefix.
+             * Keep the same position order for ties in the pass below. */
+            if (tid < 32) {
+                unsigned need = sh_need;
+#pragma unroll
+                for (int j = 0; j < 8; j++) {
+                    const unsigned bucket = 255u - (32 * j + tid);
+                    const unsigned c = hist[bucket];
+                    unsigned p = c;
+#pragma unroll
+                    for (int d = 1; d < 32; d *= 2) {
+                        const unsigned q = __shfl_up_sync(0xffffffffu, p, d);
+                        if (tid >= d) p += q;
+                    }
+                    const unsigned total = __shfl_sync(0xffffffffu, p, 31);
+                    if (total >= need) {
+                        if (p >= need && p - c < need) {
+                            sh_prefix = prefix | (bucket << shift);
+                            sh_need = need - (p - c);
+                        }
+                        break;
+                    }
+                    need -= total;
+                }
+            }
+#else
             if (tid == 0) {
                 uint32_t need = sh_need;
                 for (int b = 255; b >= 0; b--) {
@@ -683,6 +817,7 @@ __global__ void dsa_topk_kernel(int32_t *sel, float *scores,
                     }
                 }
             }
+#endif
             __syncthreads();
         }
 
@@ -763,8 +898,8 @@ __global__ void attn_nope_mqa_kernel(float *out, const float *q,
     if (t >= T || h >= n_heads || d >= head_dim) return;
 
     const uint32_t pos0 = d_pos0 ? *d_pos0 : pos0_arg;
-    const uint32_t kh = h / (n_heads / n_kv_heads);
-    const uint32_t kv_dim = n_kv_heads * head_dim;
+    const uint32_t kh = H == 4 ? 0 : h / (n_heads / n_kv_heads);
+    const uint32_t kv_dim = H == 4 ? 256 : n_kv_heads * head_dim;
     const uint32_t seq_len = pos0 + t + 1u;
     const bool sparse = sel != NULL && seq_len > dsa_top_k;
     const uint32_t n_iter = sparse ? dsa_top_k : seq_len;
@@ -776,7 +911,7 @@ __global__ void attn_nope_mqa_kernel(float *out, const float *q,
         const uint32_t lane = d % 32, warp = d / 32;
         const uint64_t row = ((uint64_t)t * n_heads + h) * 256u;
         // With a single KV head, neighbouring queries share every
-        // key and value load. Their two online softmaxes are independent.
+        // key and value load. Their online softmaxes are independent.
         float query[H][8], accum[H][8] = {}, peak[H], den[H] = {};
 #pragma unroll
         for (int u = 0; u < H; u++) {
@@ -788,7 +923,8 @@ __global__ void attn_nope_mqa_kernel(float *out, const float *q,
          * same short-history reduction for decode and either row of MTP.
          * The length is dynamic even inside a captured CUDA graph. */
         const unsigned parts = n_iter <= 256 ? 1 : gridDim.z;
-        const unsigned first = blockIdx.z < parts ? blockIdx.z * 8 + warp : n_iter;
+        const unsigned first = (blockIdx.z < parts ? blockIdx.z * 8 + warp : n_iter);
+#pragma unroll 1
         for (uint32_t it = first; it < n_iter; it += parts * 8) {
             const uint32_t pos = sparse ? (uint32_t)sel[(uint64_t)t * dsa_top_k + it] : it;
             if (pos >= seq_len) continue;
@@ -811,30 +947,30 @@ __global__ void attn_nope_mqa_kernel(float *out, const float *q,
                 peak[u] = next;
             }
         }
-        __shared__ float part[H][8][256], high[H][8], weight[H][8];
+        /* Recycle a single head's partials. Four independent buffers
+         * would halve the number of resident blocks on Spark. */
+        __shared__ float part[8][256], high[8], weight[8];
 #pragma unroll
         for (int u = 0; u < H; u++) {
-            if (!lane) { high[u][warp] = peak[u]; weight[u][warp] = den[u]; }
+            if (u) __syncthreads();
+            if (!lane) { high[warp] = peak[u]; weight[warp] = den[u]; }
 #pragma unroll
-            for (int i = 0; i < 8; i++) part[u][warp][32*i + lane] = accum[u][i];
-        }
-        __syncthreads();
+            for (int i = 0; i < 8; i++) part[warp][32*i + lane] = accum[u][i];
+            __syncthreads();
+            float m = high[0];
 #pragma unroll
-        for (int u = 0; u < H; u++) {
-            float m = high[u][0];
-#pragma unroll
-            for (int i = 1; i < 8; i++) m = fmaxf(m, high[u][i]);
+            for (int i = 1; i < 8; i++) m = fmaxf(m, high[i]);
             float total = 0, val = 0;
 #pragma unroll
             for (int i = 0; i < 8; i++) {
-                const float a = expf(high[u][i] - m);
-                total += a * weight[u][i];
-                val += a * part[u][i][d];
+                const float a = expf(high[i] - m);
+                total += a * weight[i];
+                val += a * part[i][d];
             }
             if (gridDim.z == 1) {
                 out[row + 256*u + d] = total > 0 ? val / total : 0;
             } else {
-                float *p = out + (((t * n_heads + h) * gridDim.z + blockIdx.z) * 258u);
+                float *p = out + (((t * n_heads + h + u) * gridDim.z + blockIdx.z) * 258u);
                 p[d] = val;
                 if (d == 0) { p[256] = m; p[257] = total; }
             }
@@ -1370,37 +1506,75 @@ __global__ void tp_q2_layout(unsigned *weights, unsigned blocks) {
     }
 }
 
-template<int B>
+/* Each half block has eight scales and four possible values per scale.
+ * Build those 32 floats once across the warp. The lookup changes neither
+ * the dequantization expression nor the sequence of FMAs in a lane. */
+template<int B, bool Packed>
 __device__ __forceinline__ void q2_tile_dot(const char *w, const float *const *x,
-                                             unsigned cols, float *acc) {
+                                               unsigned blocks, float *acc) {
     const unsigned lane = threadIdx.x % 32;
     const unsigned *tile = (const unsigned *)w;
 #pragma unroll 1
-    for (unsigned i = 0; i < cols / 256; ++i) {
-        const unsigned *p = tile + (cols / 256) * 64 + 20*i;
+    for (unsigned i = 0; i < blocks; ++i) {
+        const unsigned *p = tile + blocks * 64 + 20*i;
         const uint2 codes = ((const uint2 *)tile)[32*i + lane];
         const unsigned word = p[lane < 20 ? lane : 19];
 #pragma unroll
-        for (int r = 0; r < 4; r++) {
-            const unsigned packed = __shfl_sync(0xffffffffu, word, 16+r);
-            const float d = dev_f16_to_f32((uint16_t)packed);
-            const float m = dev_f16_to_f32((uint16_t)(packed >> 16));
+        for (int r = 0; r < 4; ++r) {
+            const unsigned h = __shfl_sync(0xffffffffu, word, 16+r);
+            const float d = dev_f16_to_f32((uint16_t)h);
+            const float m = dev_f16_to_f32((uint16_t)(h >> 16));
             const unsigned q = r < 2 ? codes.x : codes.y;
 #pragma unroll
-            for (unsigned j = 0; j < 4; ++j) {
-                const unsigned scales = __shfl_sync(0xffffffffu, word, r*4+j) >> ((lane >> 4) * 8);
+            for (int j = 0; j < 2; ++j) {
+                const unsigned scales = __shfl_sync(0xffffffffu, word, 4*r + 2*j + lane/16);
+                const unsigned sc = scales >> (8 * ((lane/4) & 3));
+                const float val = d * ((sc & 15) * (lane & 3)) - m * ((sc >> 4) & 15);
 #pragma unroll
-                for (unsigned k = 0; k < 2; ++k) {
-                    const unsigned sc = (scales >> (k * 16)) & 255;
-                    const unsigned vq = (q >> (16*(r%2) + j*4 + k*2)) & 3;
-                    const float v = d * ((sc & 15) * vq) - m * (sc >> 4);
-                    const unsigned col = i * 256 + j * 64 + k * 32 + lane;
+                for (int k = 0; k < 4; ++k) {
+                    const unsigned code = (q >> (16*(r%2) + 8*j + 2*k)) & 3;
+                    const float v = __shfl_sync(0xffffffffu, val, 8*k + 4*(lane/16) + code);
+                    const unsigned col = i*256 + (j*4+k)*32 + lane;
 #pragma unroll
-                    for (int n = 0; n < B; ++n) acc[r*B+n] += v * x[n][col];
+                    for (int n = 0; n < B; ++n) {
+                        if constexpr (Packed) {
+                            const float4 vec = ((const float4 *)x[n/4])[col];
+                            acc[4*n+r] += v * (n%4 == 0 ? vec.x : n%4 == 1 ? vec.y : n%4 == 2 ? vec.z : vec.w);
+                        } else {
+                            acc[4*n+r] += v * x[n][col];
+                        }
+                    }
                 }
             }
         }
     }
+}
+
+/* Preserve the 16,8,4,2,1 XOR tree of sum(). Once both halves have
+ * the same partial, keep a different output in each half. This leaves
+ * result j in lane j, so adjacent lanes also store adjacent rows. */
+template<int N>
+__device__ __forceinline__ float q2_tile_sum(float *s) {
+    const unsigned lane = threadIdx.x % 32;
+#pragma unroll
+    for (int delta = 16; delta; delta /= 2) {
+        if (delta >= N) {
+#pragma unroll
+            for (int j = 0; j < N; ++j) s[j] += __shfl_xor_sync(0xffffffffu, s[j], delta);
+        } else {
+#pragma unroll
+            for (int j = 0; j < delta; ++j) {
+                if (j + delta >= N) {
+                    s[j] += __shfl_xor_sync(0xffffffffu, s[j], delta);
+                    continue;
+                }
+                const float a = s[j], b = s[j+delta];
+                const float other = __shfl_xor_sync(0xffffffffu, lane & delta ? a : b, delta);
+                s[j] = (lane & delta ? b : a) + other;
+            }
+        }
+    }
+    return s[0];
 }
 
 struct __align__(16) tp_group {
@@ -1426,7 +1600,7 @@ __global__ void tp_decode_groups(tp_group *groups, const int *ids, int pairs, in
             group.count = 1;
             for (int j = i + 1; j < pairs && group.count < limit; ++j)
                 if (ids[j] == e) group.slots[group.count++] = j;
-            /* The six-slot specialization can repeat its first output. */
+            /* Fill the sixth input on a five-slot tail. */
             if (group.count == 5) group.slots[5] = i;
             groups[atomicAdd(&count, 1)] = group;
         }
@@ -1496,8 +1670,19 @@ __device__ __forceinline__ void tp_decode_dot(float *out, const float *x, const 
     float acc[4*B] = {};
 #pragma unroll
     for (int j = 0; j < B; ++j) src[j] = x + (Up ? slots[j] / K : slots[j]) * cols;
-    if constexpr (Tiled) q2_tile_dot<B>(w, src, cols, acc);
-    else q2_dot<B,4>(w, src, cols, acc);
+    if constexpr (Tiled) {
+        q2_tile_dot<B,false>(w, src, cols/256, acc);
+        const float v = q2_tile_sum<4*B>(acc);
+        const unsigned lane = threadIdx.x % 32, r = lane % 4, j = lane / 4;
+        /* The six-slot specialization pads a five-token group with
+         * its first slot. Never have two lanes write that result. */
+        if (j < B && !(B == 6 && j == 5 && slots[j] == slots[0])) {
+            const unsigned ch = Compact ? (row & ~31u) + ((order >> (8*r)) & 31) : row+r;
+            out[slots[j] * rows + ch] = Up ? clamp_sqreluf(v, clamp) : v;
+        }
+        return;
+    }
+    q2_dot<B,4>(w, src, cols, acc);
 #pragma unroll
     for (int r = 0; r < 4; ++r) {
 #pragma unroll
@@ -1532,26 +1717,97 @@ __global__ void tp_decode_rows(float *out, const float *x, const tp_group *group
     }
 }
 
-/* Prompt batches use the same tiled weights, with one list per expert.
- * Pad the final group with the first valid slot. Each result is written
- * by the same lane and the reduction still follows the original routes. */
-template<bool Up>
-__global__ void tp_q2_tiled_rows(float *out, const float *x, const int *lists,
-        const int *counts, const char *weights, unsigned T, unsigned top_k,
-        unsigned cols, unsigned rows, float clamp, const unsigned *order = NULL) {
+template<bool Up, int B, bool Packed>
+__device__ __forceinline__ void q2_prompt_group(float *out, const float *x, const char *w,
+        const int *list, unsigned count, unsigned ch, bool zero,
+        unsigned top_k, unsigned cols, unsigned rows, float clamp) {
+    const unsigned lane = threadIdx.x % 32;
+    float acc[4*B] = {};
+    if (!Up || !zero) {
+        const float *src[B];
+#pragma unroll
+        for (int j = 0; j < (Packed ? (B+3)/4 : B); ++j) {
+            if constexpr (Packed) src[j] = x + 4*j*cols;
+            else {
+                const unsigned slot = list[j < count ? j : 0];
+                src[j] = x + (Up ? slot / top_k : slot) * cols;
+            }
+        }
+        q2_tile_dot<B,Packed>(w, src, cols/256, acc);
+    }
+    /* A warp retires eight routed results at a time (four channels
+     * per result). Reuse the same decoded weights for a longer tail. */
+#pragma unroll
+    for (int i = 0; i < (B + 7) / 8; ++i) {
+        float v = 0;
+        if (!Up || !zero) {
+            if constexpr (B <= 8) v = q2_tile_sum<4*B>(acc);
+            else v = i ? q2_tile_sum<4*(B-8)>(acc+32) : q2_tile_sum<32>(acc);
+            if constexpr (Up) v = clamp_sqreluf(v, clamp);
+        }
+        const unsigned n = 8*i + lane/4;
+        if constexpr (Packed && Up) {
+            if (n < (B < 4 ? 4 : B)) out[(n/4 * rows + ch)*4 + n%4] = n < count ? v : 0;
+        } else if (n < B && n < count) {
+            out[(uint64_t)list[n] * rows + ch] = v;
+        }
+    }
+}
+
+/* Keep one warp on four weight rows across the entire expert list.
+ * A short last group can reuse its first input but writes each slot once. */
+template<bool Up, bool Packed = false>
+__global__ void __launch_bounds__(128, Packed && !Up ? 3 : 4) tp_q2_tiled_rows(
+        float *__restrict__ out, const float *__restrict__ x, const int *__restrict__ lists,
+        const int *__restrict__ counts, const char *__restrict__ weights, unsigned T, unsigned top_k,
+        unsigned cols, unsigned rows, float clamp, const unsigned *__restrict__ order = NULL) {
     const unsigned e = blockIdx.y, count = counts[e];
-    const unsigned row = 4 * (blockIdx.x * 2 + threadIdx.x / 32);
+    const unsigned row = 4 * ((blockIdx.x * blockDim.x + threadIdx.x) / 32);
+    if (!count || row >= rows) return;
     const int *list = lists + e * T;
+    if constexpr (Packed) {
+        x += counts[gridDim.y+e] * cols;
+        if constexpr (Up) out += counts[gridDim.y+e] * rows;
+    }
     const char *w = weights + ((uint64_t)e * rows + row) * (cols / 256 * 84);
-    for (unsigned first = 4 * blockIdx.z; first < count; first += 4 * gridDim.z) {
-        const int i = list[first];
-        const int slots[] = {i, first+1 < count ? list[first+1] : i,
-                first+2 < count ? list[first+2] : i, first+3 < count ? list[first+3] : i};
-        if (Up && order)
-            tp_decode_dot<4,Up,true,true>(out, x, w, slots, row, cols, rows, top_k, clamp,
-                                         order[(e*rows + row)/4]);
-        else
-            tp_decode_dot<4,Up,true>(out, x, w, slots, row, cols, rows, top_k, clamp);
+    const unsigned perm = Up && order ? order[(e*rows+row)/4] : 0;
+    const unsigned r = threadIdx.x % 4;
+    const unsigned ch = Up && order ? (row & ~31u) + ((perm >> (8*r)) & 31) : row+r;
+    const bool zero = (perm & 0x80000000u) != 0;
+#pragma unroll 1
+    for (unsigned first = 0; first < count; first += Packed ? 12 : 8) {
+        const unsigned n = count - first;
+        const float *src = Packed ? x + first * cols : x;
+        float *dst = (Packed && Up) ? out + first * rows : out;
+        if (n <= 2) q2_prompt_group<Up,2,Packed>(dst, src, w, list+first, n, ch, zero, top_k, cols, rows, clamp);
+        else if (n <= 4) q2_prompt_group<Up,4,Packed>(dst, src, w, list+first, n, ch, zero, top_k, cols, rows, clamp);
+        else if (!Packed || n <= 8) q2_prompt_group<Up,8,Packed>(dst, src, w, list+first, n, ch, zero, top_k, cols, rows, clamp);
+        else if constexpr (Packed) q2_prompt_group<Up,12,true>(dst, src, w, list+first, n, ch, zero, top_k, cols, rows, clamp);
+    }
+}
+
+/* Prefix the per-expert list lengths in groups of four. One warp per
+ * expert keeps the scan independent of the number of prompt tokens. */
+__global__ void tp_prompt_offsets(int *counts) {
+    unsigned base = 0;
+    for (unsigned j = threadIdx.x; j < blockIdx.x; j += 32) base += (counts[j] + 3) & ~3;
+#pragma unroll
+    for (int d = 16; d > 0; d /= 2) base += __shfl_down_sync(0xffffffffu, base, d);
+    if (!threadIdx.x) counts[gridDim.x + blockIdx.x] = base;
+}
+
+__global__ void tp_prompt_inputs(float4 *out, const float *x, const int *lists, const int *counts,
+                                  unsigned T, unsigned top_k, unsigned cols) {
+    const unsigned e = blockIdx.y, count = counts[e];
+    for (unsigned i = blockIdx.x*4; i < count; i += gridDim.x*4) {
+        const int *list = lists + e*T + i;
+        float4 *dst = out + ((counts[gridDim.y+e] + i)/4) * cols;
+        const float *src[4];
+#pragma unroll
+        for (unsigned n = 0; n < 4; ++n)
+            src[n] = x + (list[i+n < count ? n : 0] / top_k) * cols;
+        for (unsigned j = threadIdx.x; j < cols; j += blockDim.x)
+            dst[j] = make_float4(src[0][j], src[1][j], src[2][j], src[3][j]);
     }
 }
 #endif
@@ -2022,7 +2278,13 @@ extern "C" int ds4_gpu_m5_dsa_select_tensor(
         !m5_gpu::has_bytes(wi, (uint64_t)n_tokens * idx_heads * sizeof(float)) ||
         !m5_gpu::has_bytes(idx_k, (uint64_t)max_seq * idx_head_dim * sizeof(float))) return 0;
     if (!m5_gpu::g_m5_d_pos0 && max_seq <= top_k) return 1;
-    if (!m5_gpu::g_m5_d_pos0 && !m5_gpu::tp_verify && n_tokens >= 8 && idx_head_dim == 128 && (idx_heads == 4 || idx_heads == 8)) {
+    bool tiled = !m5_gpu::tp_verify && n_tokens >= 8;
+#ifndef __HIP_PLATFORM_AMD__
+    /* Once the context exceeds top_k, transposing the keys also pays
+     * off for a single Flash query. Each dot still walks d in order. */
+    if (g_network_tp_rank >= 0 && idx_heads == 8 && ds4_gpu_device_is_spark()) tiled = true;
+#endif
+    if (!m5_gpu::g_m5_d_pos0 && tiled && idx_head_dim == 128 && (idx_heads == 4 || idx_heads == 8)) {
         const uint32_t cols = (max_seq + 31u) / 32u;
         if (idx_heads == 4) {
             const dim3 tiles(cols, (n_tokens + 31u) / 32u);
@@ -2069,12 +2331,23 @@ extern "C" int ds4_gpu_m5_attn_nope_mqa_tensor(
     /* Keep the same reduction tree for decode and speculative verification. */
     const bool split = head_dim == 256 && (n_tokens <= 4 || m5_gpu::tp_verify) &&
         m5_gpu::has_bytes(scratch, (uint64_t)n_tokens * n_heads * parts * 258 * sizeof(float));
-    const dim3 grid(paired ? n_heads / 2 : n_heads, n_tokens, split ? parts : 1);
+    unsigned group = paired && !split ? 2 : 1;
+#ifndef __HIP_PLATFORM_AMD__
+    /* The common one-to-four-row batches already use split attention
+     * without the wider TP verification flag. Share their KV loads too. */
+    if ((group == 2 || split) && n_kv_heads == 1 && n_heads % 4 == 0 &&
+        !m5_gpu::g_m5_d_pos0 && g_network_tp_rank >= 0 && ds4_gpu_device_is_spark()) group = 4;
+#endif
+    const dim3 grid(n_heads / group, n_tokens, split ? parts : 1);
 #define M5_ATTN(H) m5_gpu::attn_nope_mqa_kernel<H><<<grid, head_dim, 0, cuda_decode_stream()>>>( \
         (float *)(split ? scratch : out)->ptr, (const float *)q->ptr, (const float *)kv_k->ptr, (const float *)kv_v->ptr, \
         sel ? (const int32_t *)sel->ptr : NULL, \
         n_tokens, pos0, m5_gpu::g_m5_d_pos0, n_heads, n_kv_heads, head_dim, dsa_top_k)
-    if (paired) M5_ATTN(2);
+#ifndef __HIP_PLATFORM_AMD__
+    if (group == 4) M5_ATTN(4);
+    else
+#endif
+    if (group == 2) M5_ATTN(2);
     else M5_ATTN(1);
 #undef M5_ATTN
     if (split) {
@@ -2291,6 +2564,40 @@ extern "C" int ds4_gpu_m5_tp_q2_decode(
     return m5_gpu::ok_launch("Mistral 5 Q2_K TP decode");
 }
 
+/* Keep groups of four contiguous across both projections. The partial
+ * buffer is idle until the down product, so it doubles as packed input. */
+extern "C" int ds4_gpu_m5_tp_q2_prompt(ds4_gpu_tensor *partial, ds4_gpu_tensor *hidden,
+        const ds4_gpu_tensor *x, const ds4_gpu_tensor *lists, ds4_gpu_tensor *counts,
+        const void *map, uint64_t size, uint64_t up, uint64_t down, uint32_t ne,
+        uint32_t tokens, uint32_t top_k, uint32_t latent, uint32_t width, float clamp) {
+    const uint64_t pairs = (uint64_t)tokens * top_k, padded = pairs + 3u*ne;
+    if (!ne || ne > 512 || !tokens || !top_k || !latent || !width || latent % 256 || width % 256 ||
+        padded > UINT32_MAX / latent || padded > UINT32_MAX / width ||
+        !m5_gpu::has_bytes(x, (uint64_t)tokens * latent * 4) ||
+        !m5_gpu::has_bytes(lists, (uint64_t)ne * tokens * 4) ||
+        !m5_gpu::has_bytes(counts, (uint64_t)ne * 8) ||
+        !m5_gpu::has_bytes(partial, padded * latent * 4) ||
+        !m5_gpu::has_bytes(hidden, padded * width * 4)) return 0;
+    const uint64_t bytes = (uint64_t)ne * width * (latent / 256 * 84);
+    const char *wu = m5_gpu::weight_ptr(map, size, up, bytes);
+    const char *wd = m5_gpu::weight_ptr(map, size, down, bytes);
+    if (!wu || !wd) return 0;
+    cudaStream_t stream = cuda_decode_stream();
+    int *n = (int *)counts->ptr;
+    const int *list = (const int *)lists->ptr;
+    float *h = (float *)hidden->ptr, *part = (float *)partial->ptr;
+    m5_gpu::tp_prompt_offsets<<<ne,32,0,stream>>>(n);
+    m5_gpu::tp_prompt_inputs<<<dim3(8,ne),256,0,stream>>>(
+        (float4 *)part, (const float *)x->ptr, list, n, tokens, top_k, latent);
+    m5_gpu::tp_q2_tiled_rows<true,true><<<dim3(width/16,ne),128,0,stream>>>(
+        h, part, list, n, wu, tokens, top_k, latent, width, clamp, m5_up_order(wu));
+    /* Nonlocal routes must contribute zero to the original top-k sum. */
+    if (!cuda_ok(cudaMemsetAsync(part, 0, pairs * latent * 4, stream), "Mistral 5 Q2_K partials")) return 0;
+    m5_gpu::tp_q2_tiled_rows<false,true><<<dim3(latent/16,ne),128,0,stream>>>(
+        part, h, list, n, wd, tokens, top_k, width, latent, 0);
+    return m5_gpu::ok_launch("Mistral 5 Q2_K TP prompt");
+}
+
 extern "C" int ds4_gpu_m5_tp_q2_rows(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         const ds4_gpu_tensor *lists, const ds4_gpu_tensor *counts,
@@ -2309,11 +2616,11 @@ extern "C" int ds4_gpu_m5_tp_q2_rows(
     if (!w) return 0;
     if (tiled) {
         if (rows % 8) return 0;
-        const dim3 grid(rows / 8, ne, tokens >= 512 ? 3 : 1);
-        if (up) m5_gpu::tp_q2_tiled_rows<true><<<grid,64,0,cuda_decode_stream()>>>(
+        const dim3 grid((rows + 15) / 16, ne);
+        if (up) m5_gpu::tp_q2_tiled_rows<true><<<grid,128,0,cuda_decode_stream()>>>(
             (float *)out->ptr, (const float *)x->ptr, (const int *)lists->ptr,
             (const int *)counts->ptr, w, tokens, top_k, cols, rows, clamp, m5_up_order(w));
-        else m5_gpu::tp_q2_tiled_rows<false><<<grid,64,0,cuda_decode_stream()>>>(
+        else m5_gpu::tp_q2_tiled_rows<false><<<grid,128,0,cuda_decode_stream()>>>(
             (float *)out->ptr, (const float *)x->ptr, (const int *)lists->ptr,
             (const int *)counts->ptr, w, tokens, top_k, cols, rows, clamp);
         return m5_gpu::ok_launch("Mistral 5 Q2_K TP tiled prompt");
@@ -2579,6 +2886,44 @@ extern "C" int ds4_gpu_m5_project_q8_tensor(
     }
     return ds4_mmq_q8_0_project(proj, count, (const float *)x->ptr, tokens, cols, cuda_decode_stream()) == 0 ? 1 : -1;
 }
+
+extern "C" int ds4_gpu_m5_prompt_q8(ds4_gpu_tensor *const *out, const ds4_gpu_tensor *x,
+        const void *map, uint64_t size, const uint64_t *offsets, const uint32_t *rows,
+        uint32_t count, uint32_t tokens, uint32_t cols, uint32_t half_mask, ds4_gpu_tensor *scratch) {
+    if (g_quality_mode || g_q8_dequant_gemm_enabled || !cuda_use_mmq() ||
+        !ds4_gpu_device_is_spark() || tokens <= 16 || tokens > 8192 ||
+        cols < 5632 || cols > 22528 || cols % 512) return 0;
+    if (!out || !offsets || !rows || !count || count > 6 ||
+        !m5_gpu::has_bytes(x, (uint64_t)tokens * cols * sizeof(float))) return -1;
+    const unsigned tile = tokens % DS4_M5_TP_PROMPT_ROWS ? tokens : DS4_M5_TP_PROMPT_ROWS;
+    ds4_mmq_projection proj[6] = {};
+    for (unsigned i = 0; i < count; ++i) {
+        if (!rows[i] || rows[i] > 22528 ||
+            !m5_gpu::has_bytes(out[i], (uint64_t)tokens * rows[i] * sizeof(float))) return -1;
+        proj[i].w = m5_gpu::weight_ptr(map, size, offsets[i], (uint64_t)rows[i] * (cols/32) * 34);
+        proj[i].out = (float *)out[i]->ptr;
+        proj[i].rows = rows[i];
+        if (!proj[i].w) return -1;
+        const bool split_rows = half_mask & (1u << i);
+        if (!ds4_mmq_q8_0_prompt_packed(rows[i], tile, cols, split_rows)) continue;
+        if (split_rows) {
+            // Mixer halves are also the decode weights.
+            if (!m5_q8_pack(&proj[i], cols)) return -1;
+        } else if (count == 1 && tokens >= 1024 && scratch) {
+            // The verification FFN uses partial projections. Keep its
+            // cache available and stage one full matrix for all tiles.
+            const unsigned blocks = rows[i] * (cols / 32);
+            if (!m5_gpu::has_bytes(scratch, (uint64_t)blocks * 34)) continue;
+            m5_q8_pack_kernel<<<(blocks + 255)/256,256,0,cuda_decode_stream()>>>(
+                    (uint16_t *)scratch->ptr, (const uint16_t *)proj[i].w, blocks);
+            if (!m5_gpu::ok_launch("Mistral 5 Q8 prompt pack")) return -1;
+            proj[i].packed = scratch->ptr;
+        }
+    }
+    if (ds4_mmq_q8_0_prompt(proj, count, half_mask, (const float *)x->ptr, tokens, cols,
+                            tile, cuda_decode_stream())) return -1;
+    return 1;
+}
 #endif
 
 #ifndef __HIP_PLATFORM_AMD__
@@ -2618,11 +2963,9 @@ extern "C" int ds4_gpu_m5_tp_candidates(ds4_gpu_tensor *out, const ds4_gpu_tenso
     return m5_gpu::ok_launch("Mistral 5 TP min-p candidates");
 }
 
-extern "C" int ds4_gpu_m5_tp_conv4(const ds4_m5_tp_conv qkv[3], const void *map, uint64_t size,
-                                    uint32_t rows) {
-    if (!qkv || rows < 2 || rows > 16) return 0;
+static bool m5_tp_conv_views(m5_gpu::m5_conv_args a[3], const ds4_m5_tp_conv qkv[3],
+                             const void *map, uint64_t size, uint32_t rows, bool save) {
     constexpr unsigned channels[] = {2560, 7680, 3840};
-    m5_gpu::m5_conv_args a[3];
     for (unsigned j = 0; j < 3; ++j) {
         const ds4_m5_tp_conv &p = qkv[j];
         const unsigned stride = channels[j] * sizeof(float);
@@ -2630,12 +2973,68 @@ extern "C" int ds4_gpu_m5_tp_conv4(const ds4_m5_tp_conv qkv[3], const void *map,
         if (!w || (uintptr_t)w % alignof(float4) ||
             !m5_gpu::has_bytes(p.x, rows * stride) || !m5_gpu::has_bytes(p.out, rows * stride) ||
             !m5_gpu::has_bytes(p.hist, 3 * stride) ||
-            !m5_gpu::has_bytes(p.snap, 3 * (rows-1) * stride)) return 0;
-        a[j] = {(float *)p.out->ptr, (float *)p.hist->ptr, (float *)p.snap->ptr,
+            (save && !m5_gpu::has_bytes(p.snap, 3 * (rows-1) * stride))) return false;
+        a[j] = {(float *)p.out->ptr, (float *)p.hist->ptr, save ? (float *)p.snap->ptr : NULL,
                 (const float *)p.x->ptr, (const float *)w};
     }
+    return true;
+}
+
+extern "C" int ds4_gpu_m5_tp_conv4(const ds4_m5_tp_conv qkv[3], const void *map, uint64_t size,
+                                    uint32_t rows) {
+    if (!qkv || rows < 2 || rows > 16) return 0;
+    m5_gpu::m5_conv_args a[3];
+    if (!m5_tp_conv_views(a, qkv, map, size, rows, true)) return 0;
     m5_gpu::tp_conv4<<<(2560+7680+3840)/256,256,0,cuda_decode_stream()>>>(a[0], a[1], a[2], rows);
     return m5_gpu::ok_launch("Mistral 5 TP GDP convolutions");
+}
+
+extern "C" int ds4_gpu_m5_tp_wr_write_read(ds4_gpu_tensor *out, ds4_gpu_tensor *R,
+        const ds4_gpu_tensor *u, const ds4_gpu_tensor *add, const void *map, uint64_t size,
+        uint64_t write, uint64_t retain, uint64_t read, uint64_t norm, uint32_t T,
+        float eps, float forget) {
+    const uint64_t bytes = 5632ull * T * sizeof(float);
+    const float *wl = (const float *)m5_gpu::weight_ptr(map, size, write, 3 * sizeof(float));
+    const float *rl = (const float *)m5_gpu::weight_ptr(map, size, retain, 3 * sizeof(float));
+    const float *sw = (const float *)m5_gpu::weight_ptr(map, size, read, 3 * sizeof(float));
+    const float4 *nw = (const float4 *)m5_gpu::weight_ptr(map, size, norm, 5632 * sizeof(float));
+    if (!T || T > 8192 || !wl || !rl || !sw || !nw || (uintptr_t)nw % alignof(float4) ||
+        !m5_gpu::has_bytes(out, bytes) || !m5_gpu::has_bytes(R, 3 * bytes) ||
+        !m5_gpu::has_bytes(u, bytes) || (add && !m5_gpu::has_bytes(add, bytes))) return 0;
+    if (add) m5_gpu::tp_wr_write_read<true><<<T,1024,0,cuda_decode_stream()>>>(
+        (float4 *)out->ptr, (float4 *)R->ptr, (const float4 *)u->ptr, (const float4 *)add->ptr,
+        wl, rl, sw, nw, eps, forget);
+    else m5_gpu::tp_wr_write_read<false><<<T,1024,0,cuda_decode_stream()>>>(
+        (float4 *)out->ptr, (float4 *)R->ptr, (const float4 *)u->ptr, NULL,
+        wl, rl, sw, nw, eps, forget);
+    return m5_gpu::ok_launch("Mistral 5 TP wide residual write and read");
+}
+
+extern "C" int ds4_gpu_m5_tp_prompt_gdp(const ds4_m5_tp_conv qkv[3], ds4_gpu_tensor *out,
+        ds4_gpu_tensor *state, ds4_gpu_tensor *dec, ds4_gpu_tensor *beta, const void *map,
+        uint64_t size, uint64_t a_offset, uint64_t dt_offset, uint32_t rows, float lower) {
+    constexpr unsigned H = 20;
+    const uint64_t row = H * sizeof(float);
+    const float *al = (const float *)m5_gpu::weight_ptr(map, size, a_offset, row);
+    const float *dt = (const float *)m5_gpu::weight_ptr(map, size, dt_offset, row);
+    m5_gpu::m5_conv_args a[3];
+    if (!qkv || rows <= 16 || rows > 8192 || !al || !dt ||
+        !m5_tp_conv_views(a, qkv, map, size, rows, false) ||
+        !m5_gpu::has_bytes(out, rows*row*64) || !m5_gpu::has_bytes(state, row*128*64) ||
+        !m5_gpu::has_bytes(dec, rows*row) || !m5_gpu::has_bytes(beta, rows*row*3)) return 0;
+    cudaStream_t stream = cuda_decode_stream();
+    const unsigned tiles = (rows+3)/4;
+    m5_gpu::tp_conv_norm<true><<<dim3(5,tiles),128,0,stream>>>(
+        a[0], (float *)dec->ptr, al, dt, rows, lower);
+    m5_gpu::tp_conv_norm<false><<<dim3(15,tiles),128,0,stream>>>(
+        a[1], (float *)beta->ptr, NULL, NULL, rows, lower);
+    m5_gpu::conv1d_silu_kernel<<<dim3(15,(rows+7)/8),256,0,stream>>>(
+        a[2].out, a[2].hist, NULL, a[2].x, a[2].weight, rows, 3840, 4);
+    m5_gpu::gdp_scan_warp_kernel<true><<<dim3(16,H),128,0,stream>>>(
+        (float *)out->ptr, (float *)state->ptr, NULL,
+        (const float4 *)a[0].out, (const float4 *)a[1].out, a[2].out,
+        (const float *)dec->ptr, (const float *)beta->ptr, NULL, NULL, rows, H, lower);
+    return m5_gpu::ok_launch("Mistral 5 TP prompt GDP");
 }
 
 /* Derive the same pivot on both ranks without another exchange.
@@ -2779,7 +3178,8 @@ extern "C" int ds4_gpu_m5_tp_join(ds4_gpu_tensor *out, ds4_gpu_tensor *routed,
                  !(latent == 1536 ? width == 2816 : latent == 0 && width == 3584))) return 0;
     const unsigned pitch = plan ? 5632 - latent : width;
     const uint64_t cols = (uint64_t)rows * width, extra = (uint64_t)rows * latent;
-    if (!rows || rows > 16 || !width || cols + extra > UINT32_MAX / 2 ||
+    if (!rows || rows > 65535 || (rows > 16 && (shift || plan || tail || latent)) ||
+        !width || cols + extra > UINT32_MAX / 2 ||
         !m5_gpu::has_bytes(out, cols * 8) || (extra && !m5_gpu::has_bytes(routed, extra * 4)) ||
         !m5_gpu::has_bytes(left, ((uint64_t)rows * (pitch+shift+(tail2 ? 0 : tail_width)) + extra) * 4) ||
         !m5_gpu::has_bytes(right, ((uint64_t)rows * (pitch-shift+(tail2 ? 2*tail_width : 0)) + extra) * 4)) return 0;

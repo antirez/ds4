@@ -74,6 +74,8 @@ enum { WIDTH = 5120, ROWS = 513 };
 typedef struct {
     ds4_gpu_tensor *slab;
     float *host;
+    const void *bulk;
+    uint64_t window;
     uint64_t row_seq, batch_seq;
     unsigned calls;
     int fail;
@@ -102,6 +104,10 @@ static int batch(void *ud, uint32_t layer, uint32_t rows, uint64_t seq) {
 static int big(void *ud, uint32_t layer, uint64_t seq, const void *out, void *in, uint64_t bytes) {
     gate_test *t = ud;
     assert(layer == 7 && seq == ++t->batch_seq && bytes % (WIDTH * sizeof(float)) == 0);
+    if (t->bulk) {
+        assert((out == t->bulk) == (bytes <= t->window));
+        if (out == t->bulk) assert(in == (const char *)out + t->window);
+    }
     t->calls++;
     if (t->fail) return 0;
     const float *a = out;
@@ -163,6 +169,65 @@ static void attention_head_layout(void) {
     puts("CUDA TP compact and intra-host attention head layouts: exact PASS");
 }
 
+/* Check every tail of an eight-token group, a long list, and untouched
+ * nonlocal slots. Compare both projections before the weighted sum. */
+static void grouped_q2_prompt(const void *model, uint64_t size) {
+    enum { T = 513, K = 3, E = 12, D = 1536, H = 512 };
+    const int lengths[E] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 13, 16, T};
+    int slots[T*E] = {0};
+    unsigned slot = 0;
+    for (unsigned e = 0; e < E-1; ++e)
+        for (int i = 0; i < lengths[e]; ++i) slots[e*T+i] = K * slot++ + 1;
+    for (int i = 0; i < T; ++i) slots[(E-1)*T+i] = K * (T-1-i);
+    const uint64_t offsets[] = {0, size/2};
+    const uint64_t up = T*K*H*4, down = T*K*D*4;
+    float *expected = malloc(up+down), *got = malloc(up+down);
+    ds4_gpu_tensor *x = ds4_gpu_tensor_alloc(T*D*4), *h = ds4_gpu_tensor_alloc(up+3*E*H*4);
+    ds4_gpu_tensor *part = ds4_gpu_tensor_alloc(down+3*E*D*4);
+    ds4_gpu_tensor *lists = ds4_gpu_tensor_alloc(sizeof(slots)), *counts = ds4_gpu_tensor_alloc(2*sizeof(lengths));
+    assert(expected && got && x && h && part && lists && counts);
+    for (unsigned i = 0; i < T*D; ++i) got[i] = ((int)(i*127 % 1859) - 929) / 1234.0f;
+    assert(ds4_gpu_tensor_write(x, 0, got, T*D*4));
+    assert(ds4_gpu_tensor_write(lists, 0, slots, sizeof(slots)));
+    assert(ds4_gpu_tensor_write(counts, 0, lengths, sizeof(lengths)));
+    for (int tiled = 0; tiled < 2; ++tiled) {
+        if (tiled) assert(ds4_gpu_m5_tp_q2_layout(model, size, offsets, 2, E, D, H, true) == 1);
+        assert(ds4_gpu_tensor_fill_f32(h, -17, T*K*H));
+        assert(ds4_gpu_tensor_fill_f32(part, -19, T*K*D));
+        assert(ds4_gpu_m5_tp_q2_rows(h, x, lists, counts, model, size, 0, E, T, K, D, H, true, 16, tiled));
+        assert(ds4_gpu_m5_tp_q2_rows(part, h, lists, counts, model, size, size/2, E, T, K, H, D, false, 0, tiled));
+        float *buf = tiled ? got : expected;
+        assert(ds4_gpu_tensor_read(h, 0, buf, up));
+        assert(ds4_gpu_tensor_read(part, 0, buf+T*K*H, down));
+    }
+    assert(!memcmp(expected, got, up+down));
+    assert(ds4_gpu_m5_tp_q2_prompt(part, h, x, lists, counts, model, size, 0, size/2,
+                                   E, T, K, D, H, 16));
+    assert(ds4_gpu_tensor_read(part, 0, got+T*K*H, down));
+    int base = 0;
+    bool local[T*K] = {0};
+    for (unsigned e = 0; e < E; ++e) {
+        int padded = (lengths[e]+3)&~3;
+        if (padded) assert(ds4_gpu_tensor_read(h, base*H*4, got, padded*H*4));
+        for (int j = 0; j < lengths[e]; ++j) {
+            const int pos = slots[e*T+j];
+            local[pos] = true;
+            for (int r = 0; r < H; ++r)
+                assert(!memcmp(got+(j/4*H+r)*4+j%4, expected+pos*H+r, 4));
+        }
+        base += padded;
+    }
+    for (int i = 0; i < T*K; ++i) {
+        if (!local[i]) memset(expected+T*K*H+i*D, 0, D*4);
+    }
+    assert(!memcmp(expected+T*K*H, got+T*K*H, down));
+    assert(ds4_gpu_m5_tp_q2_layout(model, size, offsets, 2, E, D, H, false) == 1);
+    ds4_gpu_tensor_free(x); ds4_gpu_tensor_free(h); ds4_gpu_tensor_free(part);
+    ds4_gpu_tensor_free(lists); ds4_gpu_tensor_free(counts);
+    free(expected); free(got);
+    puts("CUDA TP Q2_K prompt groups and tails: exact PASS");
+}
+
 /* The same expert can occupy different top-k slots in many rows.
  * The grouped verifier must preserve the order of the weighted sum. */
 static void grouped_q2_decode(void) {
@@ -187,6 +252,7 @@ static void grouped_q2_decode(void) {
     assert(fd && fwrite(model, 1, size, fd) == size && fflush(fd) == 0);
     assert(ds4_gpu_set_model_fd_for_map(fileno(fd), model));
     assert(ds4_gpu_cache_model_range(model, size, 0, size, "grouped Q2_K"));
+    grouped_q2_prompt(model, size);
     int routes[T*K];
     for (int i = 0; i < T*K; ++i)
         routes[i] = i / K == 7 || i % 11 == 0 ? -1 : (i * 5 + i / K) % E;
@@ -334,6 +400,168 @@ static void flash_projections(void) {
     ds4_gpu_cleanup();
     free(model);
     puts("CUDA TP Flash projections and router: exact PASS");
+}
+
+static void flash_prompt_projections(void) {
+    assert(ds4_gpu_init());
+    if (!ds4_gpu_device_is_spark()) {
+        ds4_gpu_cleanup();
+        return;
+    }
+    enum { D = 5632, T = 2048, M = 15360, P = 10, stride = D / 32 * 34, FF = 22528 };
+    const uint32_t rows[P] = {2560, 7680, 3840, 40, 120, 1280, 4096, 256, 7168, 5632};
+    const uint32_t halves = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 5) | (1u << 6);
+    const int tokens[] = {17, 43, 127, 128, 129, 192, 255, 256, 257, 384, 500, 511, 512, 513, 1024, 1536, 2048};
+    const uint64_t size = (uint64_t)FF * stride, offset = 0;
+    unsigned char *model = malloc(size);
+    float *expected = malloc(T*M*4), *actual = malloc(T*M*2);
+    assert(expected && actual && model);
+    for (unsigned i = 0; i < size; i += 34) {
+        const uint16_t scale = 0x2100 + i % 1024;
+        memcpy(model+i, &scale, sizeof(scale));
+        for (unsigned j = 0; j < 32; ++j) model[i+2+j] = (i*37 + j*71 + i/34) & 255;
+    }
+    assert(ds4_gpu_set_model_map_spans(model, size, &offset, &size, 1, 0));
+    assert(ds4_gpu_cache_model_range(model, size, 0, size, "Flash prompt projections"));
+    ds4_gpu_tensor *x = ds4_gpu_tensor_alloc(T*D*4);
+    ds4_gpu_tensor *ref = ds4_gpu_tensor_alloc(T*M*4);
+    ds4_gpu_tensor *out[P];
+    for (int i = 0; i < P; ++i) {
+        out[i] = ds4_gpu_tensor_alloc(T*rows[i]*4);
+        assert(out[i]);
+    }
+    for (int i = 0; i < T*D; ++i) expected[i] = (i*17 % 43 - 21) / 31.0f;
+    assert(x && ref && ds4_gpu_tensor_write(x, 0, expected, T*D*4));
+    ds4_gpu_tensor *slab = ds4_gpu_tensor_alloc(8192);
+    for (int rank = 0; rank < 2; ++rank) {
+        assert(slab && ds4_gpu_tp_init(rank, slab, 4096, 0, 4096, row, NULL));
+        uint64_t offs[P], base[P];
+        for (int i = 0; i < P; ++i) {
+            // Different projections need distinct addresses in the pack cache.
+            base[i] = i == 1 ? 0 : (uint64_t)(i + 1) * stride;
+            offs[i] = base[i] + ((halves & (1u << i)) ? (uint64_t)rank*rows[i]*stride : 0);
+        }
+        for (unsigned j = 0; j < sizeof(tokens)/sizeof(*tokens); ++j) {
+            const int n = tokens[j];
+            assert(ds4_gpu_m5_prompt_q8(out, x, model, size, offs, rows, 6, n, D, halves & 63, NULL) == 1);
+            assert(ds4_gpu_m5_prompt_q8(out+6, x, model, size, offs+6, rows+6, P-6, n, D, halves >> 6, NULL) == 1);
+            if (n >= 1024) {
+                for (int i = 8; i < P; ++i)
+                    assert(ds4_gpu_m5_prompt_q8(out+i, x, model, size, offs+i, rows+i, 1, n, D, 0, ref) == 1);
+            }
+            for (int i = 0; i < P; ++i) {
+                const int width = (halves & (1u << i)) ? 2*rows[i] : rows[i];
+                const int tile = n % 512 ? n : 512;
+                for (int first = 0; first < n; first += tile) {
+                    ds4_gpu_tensor *src = ds4_gpu_tensor_view(x, first*D*4, tile*D*4);
+                    ds4_gpu_tensor *dst = ds4_gpu_tensor_view(ref, first*width*4, tile*width*4);
+                    assert(src && dst && ds4_gpu_matmul_q8_0_tensor(dst, model, size, base[i], D, width, src, tile));
+                    ds4_gpu_tensor_free(src);
+                    ds4_gpu_tensor_free(dst);
+                }
+                assert(ds4_gpu_tensor_read(ref, 0, expected, n*width*4));
+                assert(ds4_gpu_tensor_read(out[i], 0, actual, n*rows[i]*4));
+                for (int t = 0; t < n; ++t)
+                    assert(!memcmp(expected + t*width + (offs[i]-base[i])/stride, actual + t*rows[i], rows[i]*4));
+            }
+        }
+        ds4_gpu_tp_shutdown();
+    }
+    ds4_gpu_tensor_free(slab);
+    ds4_gpu_tensor_free(x); ds4_gpu_tensor_free(ref);
+    for (int i = 0; i < P; ++i) ds4_gpu_tensor_free(out[i]);
+
+    /* Full mixer and FFN products use temporary packed weights. Check
+     * both 512-token slices, including the longest reduction at K=22528. */
+    const uint32_t shapes[][2] = {{D, FF}, {7168, D}, {8192, D}, {FF, D}};
+    enum { tile = 512, n = 2 * tile };
+    x = ds4_gpu_tensor_alloc(n*FF*4);
+    ref = ds4_gpu_tensor_alloc(tile*FF*4);
+    ds4_gpu_tensor *full = ds4_gpu_tensor_alloc(n*FF*4);
+    ds4_gpu_tensor *scratch = ds4_gpu_tensor_alloc(size);
+    for (int i = 0; i < n*FF; ++i) expected[i] = (i*23 % 89 - 44) / 37.0f;
+    assert(x && ref && full && scratch && ds4_gpu_tensor_write(x, 0, expected, n*FF*4));
+    for (unsigned j = 0; j < sizeof(shapes)/sizeof(*shapes); ++j) {
+        const uint32_t k = shapes[j][0], m = shapes[j][1];
+        assert(ds4_gpu_m5_prompt_q8(&full, x, model, size, &offset, &m, 1, n, k, 0, scratch) == 1);
+        for (int first = 0; first < n; first += tile) {
+            ds4_gpu_tensor *src = ds4_gpu_tensor_view(x, first*k*4, tile*k*4);
+            assert(src && ds4_gpu_matmul_q8_0_tensor(ref, model, size, offset, k, m, src, tile));
+            ds4_gpu_tensor_free(src);
+            assert(ds4_gpu_tensor_read(ref, 0, expected, tile*m*4));
+            assert(ds4_gpu_tensor_read(full, first*m*4, actual, tile*m*4));
+            assert(!memcmp(expected, actual, tile*m*4));
+        }
+    }
+    ds4_gpu_tensor_free(x); ds4_gpu_tensor_free(ref);
+    ds4_gpu_tensor_free(full); ds4_gpu_tensor_free(scratch);
+    ds4_gpu_cleanup();
+    free(expected); free(actual); free(model);
+    puts("CUDA TP Flash prompt MMQ halves and full shared products: exact PASS");
+}
+
+static ds4_gpu_tensor *flash_values(unsigned count, unsigned seed) {
+    float *data = malloc(count * sizeof(float));
+    ds4_gpu_tensor *t = ds4_gpu_tensor_alloc(count * sizeof(float));
+    assert(data && t);
+    for (unsigned i = 0; i < count; ++i) {
+        seed = 1664525u * seed + 1013904223u;
+        data[i] = ((int)(seed >> 16) - 32768) / 65536.0f;
+    }
+    assert(ds4_gpu_tensor_write(t, 0, data, count * sizeof(float)));
+    free(data);
+    return t;
+}
+
+/* Compare all index scores, selected positions and attention outputs to
+ * the original CUDA paths. Include the two partition boundaries, sparse
+ * tails and a flat distribution with more than 2048 equal scores. */
+static void flash_attention(void) {
+    assert(ds4_gpu_init());
+    if (!ds4_gpu_device_is_spark()) {
+        ds4_gpu_cleanup();
+        return;
+    }
+    enum { T = 33, C = 8192, K = 2048, H = 4, D = 256, I = 8, J = 128 };
+    const unsigned cases[][2] = {{3, 252}, {7, 253}, {16, 2041}, {1, 2374},
+                                  {3, 4146}, {16, C-16}, {33, 2176}};
+    ds4_gpu_tensor *q = flash_values(T*H*D, 1), *k = flash_values(C*D, 2), *v = flash_values(C*D, 3);
+    ds4_gpu_tensor *qi = flash_values(T*I*J, 4), *wi = flash_values(T*I, 5), *ki = flash_values(C*J, 6);
+    ds4_gpu_tensor *slab = ds4_gpu_tensor_alloc(8192);
+    const unsigned bytes = T * H * 8 * 258 * sizeof(float);
+    float *ref = malloc(bytes), *got = malloc(bytes), *index_ref = malloc(bytes);
+    ds4_gpu_tensor *sel = ds4_gpu_tensor_alloc(T*K*4), *scores = ds4_gpu_tensor_alloc(bytes);
+    ds4_gpu_tensor *out = ds4_gpu_tensor_alloc(T*H*D*4);
+    assert(slab && ref && got && index_ref && sel && scores && out);
+    for (unsigned c = 0; c < sizeof(cases) / sizeof(*cases); ++c) {
+        const unsigned n = cases[c][0], pos = cases[c][1];
+        const unsigned active = n * (K + H*D) * sizeof(float);
+        float *results[2] = {ref, got};
+        if (n == T) assert(ds4_gpu_tensor_fill_f32(wi, 0, T*I));
+        ds4_gpu_m5_tp_verify(n > 4 && n <= 16);
+        for (int tp = 0; tp < 2; tp++) {
+            if (tp) assert(ds4_gpu_tp_init(0, slab, 4096, 0, 4096, row, NULL));
+            assert(ds4_gpu_tensor_fill_f32(scores, 0, bytes / 4));
+            assert(ds4_gpu_tensor_fill_f32(sel, 0, n*K));
+            assert(ds4_gpu_m5_dsa_select_tensor(sel, scores, qi, wi, ki, n, pos, I, J, K));
+            assert(ds4_gpu_tensor_read(scores, 0, tp ? got : index_ref, bytes));
+            if (tp) assert(!memcmp(index_ref, got, bytes));
+            assert(ds4_gpu_m5_attn_nope_mqa_tensor(out, scores, q, k, v, sel, n, pos, H, 1, D, K));
+            assert(ds4_gpu_tensor_read(sel, 0, results[tp], n*K*4));
+            assert(ds4_gpu_tensor_read(out, 0, results[tp] + n*K, n*H*D*4));
+            if (tp) ds4_gpu_tp_shutdown();
+        }
+        assert(!memcmp(ref, got, active));
+        if (n == T) for (unsigned j = 0; j < n*K; j++) assert(((int *)got)[j] == (int)(j % K));
+    }
+    ds4_gpu_m5_tp_verify(0);
+    ds4_gpu_tensor_free(q); ds4_gpu_tensor_free(k); ds4_gpu_tensor_free(v);
+    ds4_gpu_tensor_free(qi); ds4_gpu_tensor_free(wi); ds4_gpu_tensor_free(ki);
+    ds4_gpu_tensor_free(scores); ds4_gpu_tensor_free(sel); ds4_gpu_tensor_free(out);
+    ds4_gpu_tensor_free(slab);
+    free(ref); free(got); free(index_ref);
+    ds4_gpu_cleanup();
+    puts("CUDA TP Flash sparse index and grouped attention: exact PASS");
 }
 
 static void min_p_candidates(void) {
@@ -495,7 +723,7 @@ static void mixer_exchange(void) {
 }
 
 static void flash_conv_history(void) {
-    enum { T = 16, MAX_C = 7680, WEIGHTS = 4*(2560+7680+3840) };
+    enum { T = 16, P = 53, MAX_C = 7680, WEIGHTS = 4*(2560+7680+3840) };
     const unsigned channels[] = {2560, 7680, 3840};
     const uint64_t size = WEIGHTS * sizeof(float), offset = 0;
     const unsigned bytes = 4*T*MAX_C*sizeof(float);
@@ -511,7 +739,7 @@ static void flash_conv_history(void) {
     uint64_t off = 0;
     for (int j = 0; j < 3; ++j) {
         const unsigned row = channels[j]*sizeof(float);
-        qkv[j] = (ds4_m5_tp_conv){ds4_gpu_tensor_alloc(T*row), ds4_gpu_tensor_alloc(3*row),
+        qkv[j] = (ds4_m5_tp_conv){ds4_gpu_tensor_alloc(P*row), ds4_gpu_tensor_alloc(3*row),
                                   ds4_gpu_tensor_alloc(3*(T-1)*row), x, off};
         assert(qkv[j].out && qkv[j].hist && qkv[j].snap);
         off += 4*row;
@@ -538,6 +766,51 @@ static void flash_conv_history(void) {
             assert(!memcmp(ref, got, total));
         }
     }
+    /* Use the multi-tile reference, including its rounding of the first
+     * two products. Check every output, the final state and all histories. */
+    const unsigned state_bytes = 20*128*64*sizeof(float);
+    ds4_gpu_tensor *state = ds4_gpu_tensor_alloc(state_bytes);
+    ds4_gpu_tensor *out = ds4_gpu_tensor_alloc(P*1280*sizeof(float));
+    ds4_gpu_tensor *dec = ds4_gpu_tensor_alloc(P*20*sizeof(float));
+    ds4_gpu_tensor *beta = ds4_gpu_tensor_alloc(P*60*sizeof(float));
+    assert(state && out && dec && beta);
+    const unsigned cases[] = {17, 24, 33, P};
+    for (unsigned i = 0; i < sizeof(cases)/sizeof(*cases); ++i) {
+        const unsigned n = cases[i];
+        const float lower = i % 2 ? -4 : 0;
+        unsigned total = 0;
+        for (int fused = 0; fused < 2; ++fused) {
+            assert(ds4_gpu_tensor_write(state, 0, src, state_bytes));
+            assert(ds4_gpu_tensor_write(dec, 0, src+3, n*20*sizeof(float)));
+            assert(ds4_gpu_tensor_write(beta, 0, src+7, n*60*sizeof(float)));
+            for (int j = 0; j < 3; ++j) {
+                ds4_m5_tp_conv *p = &qkv[j];
+                assert(ds4_gpu_tensor_write(p->hist, 0, src+37+j, 3*channels[j]*sizeof(float)));
+                if (!fused) assert(ds4_gpu_m5_conv1d_silu_tensor(p->out, p->hist, NULL, x,
+                                   model, size, p->weight_offset, n, channels[j], 4));
+            }
+            if (fused) {
+                assert(ds4_gpu_m5_tp_prompt_gdp(qkv, out, state, dec, beta, model, size, 0, 80, n, lower));
+            } else {
+                assert(ds4_gpu_m5_gdp_scan_tensor(out, state, NULL, qkv[0].out, qkv[1].out, qkv[2].out,
+                               dec, beta, model, size, 0, 80, n, 20, 20, 128, 64, 3, lower));
+            }
+            char *dst = (char *)(fused ? got : ref);
+            const unsigned data = n*1280*sizeof(float);
+            assert(ds4_gpu_tensor_read(out, 0, dst, data));
+            assert(ds4_gpu_tensor_read(state, 0, dst+data, state_bytes));
+            total = data + state_bytes;
+            for (int j = 0; j < 3; ++j) {
+                unsigned hist = 3*channels[j]*sizeof(float);
+                assert(total + hist <= bytes);
+                assert(ds4_gpu_tensor_read(qkv[j].hist, 0, dst+total, hist));
+                total += hist;
+            }
+        }
+        assert(!memcmp(ref, got, total));
+    }
+    ds4_gpu_tensor_free(state); ds4_gpu_tensor_free(out);
+    ds4_gpu_tensor_free(dec); ds4_gpu_tensor_free(beta);
     for (int j = 0; j < 3; ++j) {
         ds4_gpu_tensor_free(qkv[j].out);
         ds4_gpu_tensor_free(qkv[j].hist);
@@ -545,15 +818,49 @@ static void flash_conv_history(void) {
     }
     ds4_gpu_tensor_free(x); ds4_gpu_cleanup();
     free(model); free(src); free(ref); free(got);
-    puts("CUDA TP fused QKV convolution outputs and all prefix histories: exact PASS");
+    puts("CUDA TP fused QKV convolution, prompt GDP state and all prefix histories: exact PASS");
+}
+
+static void flash_residual(void) {
+    enum { T = 133, D = 5632, S = T*D*sizeof(float) };
+    const uint64_t size = (D+12)*sizeof(float), offset = 0;
+    float *src = malloc(4*S), *ref = malloc(4*S), *got = malloc(4*S);
+    assert(src && ref && got && ds4_gpu_init());
+    for (unsigned i = 0; i < 4*T*D; ++i) src[i] = ((int)(i*137%1009)-504)/127.0f;
+    assert(ds4_gpu_set_model_map_spans(src, size, &offset, &size, 1, 0));
+    assert(ds4_gpu_cache_model_range(src, size, 0, size, "Flash WR"));
+    ds4_gpu_tensor *R = ds4_gpu_tensor_alloc(3*S), *u = ds4_gpu_tensor_alloc(S);
+    ds4_gpu_tensor *v = ds4_gpu_tensor_alloc(S), *out = ds4_gpu_tensor_alloc(S);
+    assert(R && u && v && out);
+    assert(ds4_gpu_tensor_write(u, 0, src+13, S) && ds4_gpu_tensor_write(v, 0, src+159, S));
+    for (int j = 0; j < 2; ++j) {
+        ds4_gpu_tensor *add = j ? v : NULL;
+        assert(ds4_gpu_tensor_write(R, 0, src+77, 3*S));
+        assert(ds4_gpu_m5_wr_write_tensor(R, u, add, src, size, 0, 16, T, D, 3, 0.1f));
+        assert(ds4_gpu_m5_wr_read_rms_tensor(out, R, src, size, 32, 48, T, D, 3, 1e-5f));
+        assert(ds4_gpu_tensor_read(R, 0, ref, 3*S));
+        assert(ds4_gpu_tensor_read(out, 0, ref+3*T*D, S));
+        assert(ds4_gpu_tensor_write(R, 0, src+77, 3*S));
+        assert(ds4_gpu_m5_tp_wr_write_read(out, R, u, add, src, size, 0, 16, 32, 48, T, 1e-5f, 0.1f));
+        assert(ds4_gpu_tensor_read(R, 0, got, 3*S));
+        assert(ds4_gpu_tensor_read(out, 0, got+3*T*D, S));
+        assert(!memcmp(ref, got, 4*S));
+    }
+    ds4_gpu_tensor_free(R); ds4_gpu_tensor_free(u); ds4_gpu_tensor_free(v); ds4_gpu_tensor_free(out);
+    ds4_gpu_cleanup();
+    free(src); free(ref); free(got);
+    puts("CUDA TP fused wide residual and normalized read: exact PASS");
 }
 
 int main(void) {
+    flash_attention();
+    flash_residual();
     flash_conv_history();
     mixer_exchange();
     shared_split();
     min_p_candidates();
     flash_projections();
+    flash_prompt_projections();
     grouped_q2_decode();
     attention_ranges(32);
     attention_ranges(512);
@@ -573,6 +880,7 @@ int main(void) {
         gate_test t = {.slab = slab, .host = host};
         assert(!ds4_gpu_tp_init(2, slab, vec, 0, vec, row, &t));
         assert(ds4_gpu_tp_init(cycle, slab, vec, 0, vec, row, &t));
+        assert(!ds4_gpu_tp_set_bulk_slab(slab, 0, vec));
         assert(!ds4_gpu_tp_init(cycle, slab, vec, 0, vec, row, &t));
         ds4_gpu_tp_set_batch_exchange(batch);
         ds4_gpu_tp_set_big_exchange(big);
@@ -601,6 +909,38 @@ int main(void) {
         assert(t.calls == calls);
         ds4_gpu_tp_shutdown();
         assert(!ds4_gpu_tp_failed());
+    }
+    if (ds4_gpu_device_is_spark() && !getenv("DS4_CUDA_DISABLE_TP_HOST_SLAB")) {
+        const uint64_t window = 7 * vec;
+        ds4_gpu_tensor *mapped = ds4_gpu_tp_slab_alloc(2*window + vec);
+        assert(mapped && ds4_gpu_tensor_contents(mapped));
+        gate_test t = {.slab = mapped, .host = host, .window = window,
+                       .bulk = (const char *)ds4_gpu_tensor_contents(mapped) + vec};
+        assert(ds4_gpu_tp_init(0, mapped, vec, 0, vec, row, &t));
+        ds4_gpu_tp_set_big_exchange(big);
+        assert(!ds4_gpu_tp_set_bulk_slab(mapped, vec, vec));
+        assert(!ds4_gpu_tp_set_bulk_slab(mapped, vec, vec+window+1));
+        assert(ds4_gpu_tp_set_bulk_slab(mapped, vec, vec+window));
+        const unsigned counts[] = {7, ROWS, 3};
+        for (unsigned i = 0; i < 3; ++i) {
+            const uint64_t used = counts[i]*vec;
+            assert(ds4_gpu_tp_big_gate_encode(7, counts[i], out, in, used));
+            assert(ds4_gpu_tensor_read(in, 0, host, used));
+            for (unsigned j = 0; j < used/4; ++j) assert(host[j] == (float)(j%WIDTH) + 2);
+        }
+        ds4_gpu_tensor *send = NULL, *recv = NULL;
+        assert(!ds4_gpu_tp_bulk_views(window+1, &send, &recv));
+        assert(ds4_gpu_tp_bulk_views(window, &send, &recv));
+        assert(ds4_gpu_tensor_copy(send, 0, out, 0, window));
+        assert(ds4_gpu_tp_mark_ready() && !ds4_gpu_tp_mark_ready());
+        assert(ds4_gpu_tensor_fill_f32(in, -1.0f, window/4));
+        assert(ds4_gpu_tp_big_gate_encode(7, 7, send, recv, window));
+        assert(ds4_gpu_add_tensor(in, send, recv, window/4));
+        assert(ds4_gpu_tensor_read(in, 0, host, window));
+        for (unsigned j = 0; j < window/4; ++j) assert(host[j] == 2*(float)(j%WIDTH) + 2);
+        ds4_gpu_tp_shutdown();
+        assert(!ds4_gpu_tp_bulk_views(vec, &send, &recv));
+        ds4_gpu_tensor_free(mapped);
     }
     gate_test final = {.slab = slab, .host = host};
     assert(ds4_gpu_tp_init(0, slab, vec, 0, vec, row, &final));

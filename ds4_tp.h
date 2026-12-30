@@ -116,7 +116,9 @@ enum {
     DS4_TP_MODE_V41_DSPARK = 8u,
     DS4_TP_MODE_FULL_EXPERTS = 16u, /* optional, agreed independently */
     DS4_TP_MODE_V41_SPLIT_HEAD = 32u,
-    DS4_TP_MODE_M5_SPARK = 64u,
+    /* Bit 6 was the original Spark schedule. Split prompt attention adds
+     * a gate, so reject mixed schedules before registering either slab. */
+    DS4_TP_MODE_M5_SPARK = 128u,
 };
 /* Call on both engines before binding the GPU slab. Resident layouts and
  * shared-expert ownership must match before either rank can reduce results.
@@ -249,6 +251,7 @@ typedef enum {
     DS4_TP_FRAME_SYNC_CHECKPOINT = 22,
     DS4_TP_FRAME_DSPARK_DRAFT = 23,
     DS4_TP_FRAME_SPEC_RESTORE = 24,
+    DS4_TP_FRAME_M5_DRAFT = 25,
 } ds4_tp_frame_type;
 
 typedef struct {
@@ -351,6 +354,22 @@ int ds4_tp_small_exchange(ds4_tp *tp, const void *mine, void *peer, uint32_t byt
 float *ds4_tp_head_row_out(ds4_tp *tp);
 int ds4_tp_head_row_send(ds4_tp *tp, uint32_t row, uint32_t floats);
 int ds4_tp_head_row_recv(ds4_tp *tp, uint32_t row, float *dst, uint32_t floats);
+
+/* A Flash proposal uses the head-row buffers while no verify block is
+ * active. Write ds4_tp_head_row_out() before each send. Consume the
+ * returned row before sending the next request or reply. */
+enum {
+    DS4_TP_M5_DRAFT_EH,
+    DS4_TP_M5_DRAFT_Q,
+    DS4_TP_M5_DRAFT_OUT,
+    DS4_TP_M5_DRAFT_SHARED,
+    DS4_TP_M5_DRAFT_STAGES
+};
+bool ds4_tp_m5_draft_available(const ds4_tp *tp);
+int ds4_tp_m5_draft_begin(ds4_tp *tp, uint64_t session_id);
+int ds4_tp_m5_draft_send(ds4_tp *tp, uint32_t stage, uint32_t floats);
+const float *ds4_tp_m5_draft_recv(ds4_tp *tp, uint32_t stage, uint32_t floats);
+
 int ds4_tp_send_verify_commit(ds4_tp *tp, int32_t mode, int32_t token_count);
 int ds4_tp_recv_verify_commit(ds4_tp *tp, int32_t *mode, int32_t *token_count);
 

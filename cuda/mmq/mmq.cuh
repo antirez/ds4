@@ -3886,10 +3886,17 @@ static __global__ void mul_mat_q(
     }
     __syncthreads();
 
-    // Stream-k always launches a 1D grid. Honor the host's XY fallback
-    // on newer GPUs too when the flattened work index would overflow.
+    // Prompt batches use independent 1D Stream-K grids. XY tiling has
+    // grid.z == nchannels_y*nsamples_y, so the two layouts are disjoint.
+    const bool prompt = type == GGML_TYPE_Q8_0 && gridDim.z > 1 &&
+                        nchannels_y.z == 1 && nsamples_y.z == 1;
+    if (prompt) {
+        y += blockIdx.z * stride_channel_y;
+        dst += blockIdx.z * ncols_dst * stride_col_dst;
+        if (tmp_fixup) tmp_fixup += blockIdx.z * gridDim.x * mmq_x * mmq_y;
+    }
 #if (!defined(GGML_USE_HIP) || defined(CDNA)) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
-    if (gridDim.y > 1 || gridDim.z > 1)
+    if (!prompt && (gridDim.y > 1 || gridDim.z > 1))
 #endif
     {
         const uint2 tmp2 = fast_div_modulo(blockIdx.z, nchannels_y);
@@ -4120,6 +4127,10 @@ static __global__ void mul_mat_q_stream_k_fixup(
     constexpr int nwarps = mmq_get_nwarps_device()/2;
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
+    if (type == GGML_TYPE_Q8_0 && gridDim.z > 1) {
+        dst += blockIdx.z * ncols_dst * stride_col_dst;
+        tmp_last_tile += blockIdx.z * gridDim.x * mmq_x * mmq_y;
+    }
     float sum[mmq_x / nwarps] = {0.0f};
     const int i = blockIdx.y*warp_size + threadIdx.x;
 
@@ -4259,6 +4270,11 @@ struct mmq_args {
     // ignored; soa_blocks = pair count (Q2_K) or block count (IQ2_XXS).
     // Trailing fields so existing aggregate initializers value-init them.
     const char * x_soa; int64_t soa_blocks;
+    // A tile-aligned half of a dense projection. Retain the full product's
+    // Stream-K intervals (and fixup order) by halving the grid with the work.
+    bool half_rows;
+    // Number of independent prompt slices with shared weights (0 means one).
+    int prompt_batches;
 };
 
 template<ggml_type type>
@@ -4271,11 +4287,17 @@ static size_t mmq_get_nbytes_shared(const int mmq_x, const int mmq_y, const int 
     return nbs_ids + nbs_x + GGML_PAD(nbs_y, nwarps*warp_size*sizeof(int));
 }
 
+static inline int mmq_stream_k_blocks(int cc, int nsm, int tiles) {
+    const int waves = (tiles + nsm - 1) / nsm;
+    const int efficiency = 100 * tiles / (nsm * waves);
+    return GGML_CUDA_CC_IS_NVIDIA(cc) && efficiency >= 90 ? tiles : nsm;
+}
+
 template <ggml_type type, int mmq_x>
 static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
     const int id = ggml_cuda_get_device();
     const int cc = ggml_cuda_info().devices[id].cc;
-    const int nsm = ggml_cuda_info().devices[id].nsm;
+    const int nsm = ggml_cuda_info().devices[id].nsm / (args.half_rows ? 2 : 1);
     const int warp_size = ggml_cuda_info().devices[id].warp_size;
     const int nwarps = mmq_get_nwarps_host(cc, warp_size);
     const int mmq_y = get_mmq_y_host(cc);
@@ -4332,22 +4354,21 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     // For the stream-k kernel it is possible to run it with tiling by setting the number of CUDA blocks equal to the number of tiles.
     // This is worthwhile if the efficiency of tiling is high and skipping the fixup kernel is more important.
     const int ntiles_dst = ntx * nty * ntzw;
-    const int tiles_nwaves = (ntiles_dst + nsm - 1) / nsm;
-    const int tiles_efficiency_percent = 100 * ntiles_dst / (nsm*tiles_nwaves);
-    const dim3 block_nums_stream_k(GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent >= 90 ? ntiles_dst : nsm, 1, 1);
+    const int batches = args.prompt_batches > 1 ? args.prompt_batches : 1;
+    const dim3 block_nums_stream_k(mmq_stream_k_blocks(cc, nsm, ntiles_dst), 1, batches);
 
     const bool fixup_needed = ntiles_dst % block_nums_stream_k.x != 0;
 
     ggml_cuda_pool & pool = ctx.pool(id);
     ggml_cuda_pool_alloc<float> tmp_fixup(pool);
     if (fixup_needed) {
-        tmp_fixup.alloc(block_nums_stream_k.x * mmq_x*mmq_y);
+        tmp_fixup.alloc(batches * block_nums_stream_k.x * mmq_x*mmq_y);
         CUDA_CHECK(cudaMemsetAsync(tmp_fixup.ptr, 0,
-                    (size_t)block_nums_stream_k.x * (size_t)mmq_x * (size_t)mmq_y * sizeof(float),
+                    (size_t)batches * block_nums_stream_k.x * (size_t)mmq_x * (size_t)mmq_y * sizeof(float),
                     stream));
     }
 
-    const dim3 block_nums_fixup(block_nums_stream_k.x, mmq_y/warp_size, 1);
+    const dim3 block_nums_fixup(block_nums_stream_k.x, mmq_y/warp_size, batches);
     const dim3 block_dims_fixup(block_dims.x, block_dims.y/2, block_dims.z);
 
     if (args.nrows_x % mmq_y == 0) {
@@ -4390,7 +4411,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
 }
 
 template <ggml_type type>
-void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
+static int mmq_select_x(int64_t ncols_max) {
     const int    id     = ggml_cuda_get_device();
     const int    cc     = ggml_cuda_info().devices[id].cc;
     const size_t smpbo  = ggml_cuda_info().devices[id].smpbo;
@@ -4410,14 +4431,19 @@ void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cuda
             continue;
         }
 
-        const int ntiles_x = (args.ncols_max + mmq_x - 1) / mmq_x;
+        const int ntiles_x = (ncols_max + mmq_x - 1) / mmq_x;
 
         if (ntiles_x < ntiles_x_best) {
             mmq_x_best = mmq_x;
             ntiles_x_best = ntiles_x;
         }
     }
+    return mmq_x_best;
+}
 
+template <ggml_type type>
+void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
+    const int mmq_x_best = mmq_select_x<type>(args.ncols_max);
     switch (mmq_x_best) {
         case   8:
             launch_mul_mat_q<type,   8>(ctx, args, stream);
