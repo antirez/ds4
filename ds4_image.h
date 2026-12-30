@@ -96,6 +96,17 @@ int ds4_image_preprocess_qwen4(
         char              *error,
         size_t             error_cap);
 
+int ds4_image_preprocess_mistral5(
+        ds4_image_patches *out,
+        const ds4_image   *image,
+        uint32_t           patch,
+        uint32_t           merge,
+        uint32_t           max_side,
+        const float        mean[3],
+        const float        stddev[3],
+        char              *error,
+        size_t             error_cap);
+
 void ds4_image_patches_free(ds4_image_patches *patches);
 
 int ds4_image_preprocess_deepseek4(

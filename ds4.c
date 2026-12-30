@@ -74316,79 +74316,22 @@ static int mistral5_vision_encode_image(
         if (err && err_cap) snprintf(err, err_cap, "invalid Mistral 5 vision input");
         return 0;
     }
-    const uint32_t P = vw->patch_size;
+    /* 1-2. Resize, normalize and extract non-overlapping patches. */
+    ds4_image_patches patches;
+    if (!ds4_image_preprocess_mistral5(&patches, image, vw->patch_size, vw->spatial_merge_size,
+                                       vw->max_image_size, vw->mean, vw->std, err, err_cap)) return 0;
     const uint32_t S = vw->spatial_merge_size;
-    const uint32_t unit = P * S;
-    uint32_t th = image->height, tw = image->width;
-    const uint32_t max_side = vw->max_image_size;
-    if (th > max_side || tw > max_side) {
-        const double sc = (double)max_side / (double)(th > tw ? th : tw);
-        th = (uint32_t)lround((double)th * sc);
-        tw = (uint32_t)lround((double)tw * sc);
-    }
-    th = ((th + unit / 2u) / unit) * unit;
-    tw = ((tw + unit / 2u) / unit) * unit;
-    if (th < unit) th = unit;
-    if (tw < unit) tw = unit;
-    if (th > max_side) th = (max_side / unit) * unit;
-    if (tw > max_side) tw = (max_side / unit) * unit;
-
-    const uint32_t Hp = th / P, Wp = tw / P;
-    const uint32_t Np = Hp * Wp;
+    const uint32_t Hp = patches.grid_height, Wp = patches.grid_width;
+    const uint32_t th = patches.content_height, tw = patches.content_width;
+    const uint32_t Np = patches.patch_count;
     const uint32_t Hm = Hp / S, Wm = Wp / S;
-    const uint32_t Nm = Hm * Wm;
+    const uint32_t Nm = patches.image_token_count;
     const uint32_t D = vw->dim, HD = vw->head_dim, E = vw->proj_dim;
-
-    /* 1. Bilinear resize + CLIP RGB normalization into CHW float buffer */
-    float *chw = xmalloc((size_t)3u * th * tw * sizeof(float));
-    for (uint32_t y = 0; y < th; y++) {
-        const double sy = ((double)y + 0.5) * (double)image->height / (double)th - 0.5;
-        int y0 = (int)floor(sy);
-        const double fy = sy - (double)y0;
-        int y1 = y0 + 1;
-        if (y0 < 0) y0 = 0;
-        if (y1 >= (int)image->height) y1 = (int)image->height - 1;
-        for (uint32_t x = 0; x < tw; x++) {
-            const double sx = ((double)x + 0.5) * (double)image->width / (double)tw - 0.5;
-            int x0 = (int)floor(sx);
-            const double fx = sx - (double)x0;
-            int x1 = x0 + 1;
-            if (x0 < 0) x0 = 0;
-            if (x1 >= (int)image->width) x1 = (int)image->width - 1;
-            const uint8_t *p00 = image->rgb + ((size_t)y0 * image->width + (size_t)x0) * 3u;
-            const uint8_t *p01 = image->rgb + ((size_t)y0 * image->width + (size_t)x1) * 3u;
-            const uint8_t *p10 = image->rgb + ((size_t)y1 * image->width + (size_t)x0) * 3u;
-            const uint8_t *p11 = image->rgb + ((size_t)y1 * image->width + (size_t)x1) * 3u;
-            for (uint32_t c = 0; c < 3u; c++) {
-                const double v0 = (double)p00[c] * (1.0 - fx) + (double)p01[c] * fx;
-                const double v1 = (double)p10[c] * (1.0 - fx) + (double)p11[c] * fx;
-                const float val = (float)((v0 * (1.0 - fy) + v1 * fy) / 255.0);
-                chw[((size_t)c * th + y) * tw + x] = (val - vw->mean[c]) / vw->std[c];
-            }
-        }
-    }
-
-    /* 2. Extract non-overlapping patches [Np, 3*P*P] in [C, py, px] order */
-    const uint32_t patch_dim = 3u * P * P;
-    float *patches = xmalloc((size_t)Np * patch_dim * sizeof(float));
-    for (uint32_t py = 0; py < Hp; py++) {
-        for (uint32_t px = 0; px < Wp; px++) {
-            float *dst = patches + ((size_t)py * Wp + px) * patch_dim;
-            uint32_t k = 0;
-            for (uint32_t c = 0; c < 3u; c++) {
-                for (uint32_t dy = 0; dy < P; dy++) {
-                    const float *row = chw + ((size_t)c * th + (py * P + dy)) * tw + (px * P);
-                    for (uint32_t dx = 0; dx < P; dx++) dst[k++] = row[dx];
-                }
-            }
-        }
-    }
-    free(chw);
 
     /* 3. patch_conv + ln_pre */
     float *h = xmalloc((size_t)Np * D * sizeof(float));
-    m5_vis_mm_mt(vm, vw->patch_conv, patches, h, Np);
-    free(patches);
+    m5_vis_mm_mt(vm, vw->patch_conv, patches.patches, h, Np);
+    ds4_image_patches_free(&patches);
     if (vw->ln_pre) {
         const float *g = qwen4_ref_f32(vm, vw->ln_pre);
         for (uint32_t i = 0; i < Np; i++) {

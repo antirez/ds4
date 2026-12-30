@@ -515,8 +515,10 @@ def test_real_checkpoint_converter(tmp: str) -> None:
                     env={"DS4_LOCK_FILE": os.path.join(tmp, "ds4.lock")})
             print("[PASS] capture, reset, calibrate and reload IQ2_XXS and Q2_K")
 
-    img_test = os.path.join(tmp, "packed_vis_48x32.png")
-    _write_rgb_png(img_test, 48, 32, "gradient")
+    # Just over two merged patches by one. Rounding to the nearest
+    # multiple of 16 would silently lose a column and a row.
+    img_test = os.path.join(tmp, "packed_vis_33x17.png")
+    _write_rgb_png(img_test, 33, 17, "gradient")
     p_vtok = run(
         [DS4_BIN, "--cpu", "-m", out_packed_mxfp4, "--vision", out_packed_vis,
          "--image", img_test, "--dump-tokens", "-p", "Hi", "--nothink"],
