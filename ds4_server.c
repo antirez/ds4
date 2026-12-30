@@ -22495,6 +22495,174 @@ static void test_kv_cache_lookup_rejects_stale_payload_abi(void) {
     rmdir(dir);
 }
 
+static char test_kv_open_log[512];
+
+static void test_kv_open_log_cb(void *ud, ds4_kvstore_log_type type,
+                                const char *msg) {
+    (void)ud;
+    (void)type;
+    snprintf(test_kv_open_log, sizeof(test_kv_open_log), "%s", msg);
+}
+
+static bool test_kv_open_dir(const char *dir) {
+    kv_disk_cache kc;
+    test_kv_open_log[0] = '\0';
+    bool ok = ds4_kvstore_open(&kc, dir, 64, false, kv_cache_default_options(),
+                               "test", test_kv_open_log_cb, NULL);
+    kv_cache_close(&kc);
+    return ok;
+}
+
+static void test_kv_cache_open_requires_private_directory(void) {
+    char tmpl[] = "/tmp/ds4-kv-open-dir-test.XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    TEST_ASSERT(dir != NULL);
+    if (!dir) return;
+
+    TEST_ASSERT(test_kv_open_dir(dir));
+
+    /* mkdir under umask 002 gives 0775: refused, the log says how to fix it,
+     * and the mode is left alone. */
+    TEST_ASSERT(chmod(dir, 0775) == 0);
+    TEST_ASSERT(!test_kv_open_dir(dir));
+    TEST_ASSERT(strstr(test_kv_open_log, "chmod go-w") != NULL);
+    TEST_ASSERT(strstr(test_kv_open_log, dir) != NULL);
+    struct stat st;
+    TEST_ASSERT(stat(dir, &st) == 0 && (st.st_mode & 07777) == 0775);
+
+    TEST_ASSERT(chmod(dir, 0777) == 0);
+    TEST_ASSERT(!test_kv_open_dir(dir));
+
+    TEST_ASSERT(chmod(dir, 0700) == 0);
+    TEST_ASSERT(test_kv_open_dir(dir));
+
+    /* A directory owned by someone else is refused whatever its mode. */
+    if (geteuid() != 0) {
+        TEST_ASSERT(!test_kv_open_dir("/"));
+        TEST_ASSERT(strstr(test_kv_open_log, "owned by uid 0") != NULL);
+    }
+
+    /* The path itself must be the directory.  A symbolic link to a private
+     * directory is refused, with or without a trailing slash: in a shared
+     * parent such as /tmp anyone can leave one at the configured name.  A
+     * link earlier in the path is fine. */
+    char base_tmpl[] = "/tmp/ds4-kv-open-link-test.XXXXXX";
+    char *base = mkdtemp(base_tmpl);
+    TEST_ASSERT(base != NULL);
+    if (base) {
+        char *link = path_join(base, "link");
+        char *link_slash = path_join(link, "");
+        char *through = path_join(link, "sub");
+        char *sub = path_join(dir, "sub");
+        char *dir_slash = path_join(dir, "");
+        TEST_ASSERT(link_slash[strlen(link_slash) - 1] == '/');
+        TEST_ASSERT(symlink(dir, link) == 0);
+
+        TEST_ASSERT(!test_kv_open_dir(link));
+        TEST_ASSERT(strstr(test_kv_open_log, "symbolic link") != NULL);
+        TEST_ASSERT(!test_kv_open_dir(link_slash));
+        TEST_ASSERT(strstr(test_kv_open_log, "symbolic link") != NULL);
+
+        TEST_ASSERT(test_kv_open_dir(dir_slash));
+        TEST_ASSERT(test_kv_open_dir(through));
+        TEST_ASSERT(stat(sub, &st) == 0 && S_ISDIR(st.st_mode));
+
+        rmdir(sub);
+        unlink(link);
+        rmdir(base);
+        free(dir_slash);
+        free(sub);
+        free(through);
+        free(link_slash);
+        free(link);
+    }
+    rmdir(dir);
+}
+
+static void test_kv_cache_lookup_skips_empty_text(void) {
+    char tmpl[] = "/tmp/ds4-kv-empty-text-test.XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    TEST_ASSERT(dir != NULL);
+    if (!dir) return;
+
+    /* An empty text is a byte prefix of every prompt. */
+    test_kv_text_stub_file(dir, "", KV_REASON_COLD, 512, 0);
+
+    kv_disk_cache kc = {0};
+    kc.enabled = true;
+    kc.dir = xstrdup(dir);
+    kc.opt = kv_cache_default_options();
+
+    TEST_ASSERT(kv_cache_find_text_prefix(&kc, "any prompt at all", 2, 32768) < 0);
+    /* The file still counts for the budget and can be evicted. */
+    TEST_ASSERT(kc.len == 1);
+
+    kv_cache_close(&kc);
+    char sha[41];
+    sha1_bytes_hex("", 0, sha);
+    char name[44];
+    snprintf(name, sizeof(name), "%.40s.kv", sha);
+    char *path = path_join(dir, name);
+    unlink(path);
+    free(path);
+    rmdir(dir);
+}
+
+static void test_kv_cache_opens_only_regular_files(void) {
+    char tmpl[] = "/tmp/ds4-kv-file-type-test.XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    TEST_ASSERT(dir != NULL);
+    if (!dir) return;
+    char out_tmpl[] = "/tmp/ds4-kv-file-type-out.XXXXXX";
+    char *out = mkdtemp(out_tmpl);
+    TEST_ASSERT(out != NULL);
+    if (!out) {
+        rmdir(dir);
+        return;
+    }
+
+    /* A valid checkpoint outside the cache directory, reached by a symlink
+     * under a checkpoint name: it is not an entry, and touching it must not
+     * write through the link. */
+    const char *text = "checkpoint outside the cache directory";
+    test_kv_text_stub_file(out, text, KV_REASON_COLD, 512, 0);
+    char sha[41];
+    sha1_bytes_hex(text, strlen(text), sha);
+    char name[44];
+    snprintf(name, sizeof(name), "%.40s.kv", sha);
+    char *target = path_join(out, name);
+    char *link = path_join(dir, name);
+    TEST_ASSERT(symlink(target, link) == 0);
+
+    ds4_kvstore_entry e = {0};
+    TEST_ASSERT(ds4_kvstore_read_entry_file(target, sha, &e));
+    const uint32_t hits = e.hits;
+    ds4_kvstore_entry_free(&e);
+    TEST_ASSERT(!ds4_kvstore_read_entry_file(link, sha, &e));
+    TEST_ASSERT(!ds4_kvstore_touch_file(link, hits + 5));
+    TEST_ASSERT(ds4_kvstore_read_entry_file(target, sha, &e));
+    TEST_ASSERT(e.hits == hits);
+    ds4_kvstore_entry_free(&e);
+
+    /* A FIFO under a checkpoint name is refused without reading from it.
+     * A blocking read would hang the whole run: the alarm turns that into a
+     * failure. */
+    char *fifo = path_join(dir, "0000000000000000000000000000000000000000.kv");
+    TEST_ASSERT(mkfifo(fifo, 0600) == 0);
+    alarm(10);
+    TEST_ASSERT(!ds4_kvstore_touch_file(fifo, 1));
+    alarm(0);
+
+    unlink(fifo);
+    unlink(link);
+    unlink(target);
+    free(fifo);
+    free(link);
+    free(target);
+    rmdir(out);
+    rmdir(dir);
+}
+
 static void test_kv_tool_map_filters_by_dsml_text(void) {
     const char *dsml_keep =
         "\n\n<｜DSML｜tool_calls>\n"
@@ -23786,6 +23954,9 @@ static void ds4_server_unit_tests_run(void) {
     test_kv_cache_lookup_uses_longest_text_prefix();
     test_kv_cache_lookup_rejects_wrong_model();
     test_kv_cache_lookup_rejects_stale_payload_abi();
+    test_kv_cache_open_requires_private_directory();
+    test_kv_cache_lookup_skips_empty_text();
+    test_kv_cache_opens_only_regular_files();
     test_kv_cache_eviction_values_fresh_snapshots();
     test_kv_cache_eviction_prefers_anchor_reason();
     test_kv_cache_eviction_makes_room_before_store();
