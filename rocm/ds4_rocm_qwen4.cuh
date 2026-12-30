@@ -1005,6 +1005,7 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
         unsigned NS, unsigned NO, unsigned K, unsigned M, unsigned cap, bool down) {
     const dim3 grid((M + 15) / 16, lists ? NE : 1, std::min(8u, (T + 15) / 16));
     const uint64_t rb = expert_row_bytes(type, K);
+#ifndef DS4_ROCM_GFX1201
         if (ds4_rocm_is_gfx1151() && lists && !g_quality_mode && (type == 16 || type == 10 || type == 12 || type == 39)) {
             // Keep bulk Q2 prefetch and wide down tiles; group the remaining
             // matrix work by actual expert occupancy instead of padding every
@@ -1062,6 +1063,7 @@ static int matrix_dispatch(float *out, const float *x, const char *w0, const cha
             }
             return launched();
         }
+#endif
 #define QWEN_MM(TYPE) case TYPE: \
     if (!lists) matrix<TYPE,false,false><<<grid,256,0,0>>>(out,x,w0,w1,lists,counts,T,NS,NO,K,M,cap,rb); \
     else if (down) matrix<TYPE,true,true><<<grid,256,0,0>>>(out,x,w0,w1,lists,counts,T,NS,NO,K,M,cap,rb); \
@@ -1972,7 +1974,12 @@ extern "C" int ds4_gpu_qwen4_gdn_scan_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor
 #define QWEN_GDN(ROWS, DIM) gdn_scan<ROWS,DIM><<<dim3((DIM+4*ROWS-1)/(4*ROWS),Hv),128,0,0>>>((float *)out->ptr, \
         (float *)state->ptr,(const float *)qkv->ptr,(const float *)a->ptr,(const float *)b->ptr, \
         T,Hk,Hv,snap ? (float *)snap->ptr : NULL,st,snap2 ? (float *)snap2->ptr : NULL,st2)
+#ifdef DS4_ROCM_GFX1201
+    /* Keep split and batched prefill bit-identical across the eight-token boundary. */
+#define QWEN_GDN_DIM(DIM) case DIM: QWEN_GDN(1,DIM); break
+#else
 #define QWEN_GDN_DIM(DIM) case DIM: if (T > 8) { QWEN_GDN(4,DIM); } else { QWEN_GDN(1,DIM); } break
+#endif
     if (D == 128 && Hk == 16 && Hv == 32 && T > 8 && ds4_rocm_is_gfx1151()) {
         if (T >= 64 && !(T % 4) && !snap && !snap2 && !((uintptr_t)qkv->ptr & 15)) {
             gdn_prefill<<<dim3(8,Hv),128,0,0>>>((float *)out->ptr, (float *)state->ptr,
@@ -2200,6 +2207,7 @@ extern "C" int ds4_gpu_qwen4_dense_mm_tensor(ds4_gpu_tensor *out, const ds4_gpu_
     if (T <= 8) return matvec_dispatch((float *)out->ptr, w, (const float *)x->ptr, type, T, K, M);
     /* Smaller products cannot fill enough native matrix tiles to amortize
      * staging the two BF16 activation parts in shared memory. */
+#ifndef DS4_ROCM_GFX1201
     const uint64_t bf16_tiles = ((uint64_t)M + 63) / 64 * (((uint64_t)T + 63) / 64);
     if (type == 30 && T >= 32 && M >= 32 && bf16_tiles >= 8 && !(K % 64) &&
         ds4_rocm_is_gfx1151() && !g_quality_mode) {
@@ -2218,6 +2226,7 @@ extern "C" int ds4_gpu_qwen4_dense_mm_tensor(ds4_gpu_tensor *out, const ds4_gpu_
         }
         return launched();
     }
+#endif
     if (type == 1 && T >= 32 && T <= INT_MAX && K <= INT_MAX && M <= INT_MAX &&
         g_cublas_ready && !g_quality_mode)
         return dense_f16_blas((float *)out->ptr,(const float *)x->ptr,(const __half *)w,T,K,M);

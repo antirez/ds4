@@ -4316,9 +4316,19 @@ static void test_multi_gemv(arena_t *a, uint32_t E, uint32_t T) {
 }
 
 #ifndef __APPLE__
-/* Check half-operand expert tiles independently at every CUDA tile width.
+static double expert_operand(float x, bool half) {
+    return half ? (double)(_Float16)x : (double)x;
+}
+
+/* Check expert tiles independently at every CUDA tile width.
  * The existing tests above still bound their error versus unrounded weights. */
 static void test_half_expert_tiles(arena_t *a, uint32_t T, uint32_t type, uint32_t dtype, uint32_t F) {
+    /* The generic ROCm matrix kernel stages both operands in FP32. */
+#ifdef DS4_ROCM_BUILD
+    const bool half = ds4_gpu_dspark_gfx1151_fast_path();
+#else
+    const bool half = true;
+#endif
     const uint32_t E = 256, NE = 4, NS = 2, NO = 3, cap = T+7, guard = 16;
     const uint32_t DF = dtype == 10 ? (F+255u)/256u*256u : F;
     double *gw, *uw, *dw;
@@ -4365,23 +4375,23 @@ static void test_half_expert_tiles(arena_t *a, uint32_t T, uint32_t type, uint32
             for (uint32_t f = 0; f < F; f++) {
                 double g = 0, u = 0;
                 for (uint32_t k = 0; k < E; k++) {
-                    double v = (_Float16)x[(uint64_t)t*E+k];
-                    g += (double)(_Float16)(float)gw[((uint64_t)e*F+f)*E+k]*v;
-                    u += (double)(_Float16)(float)uw[((uint64_t)e*F+f)*E+k]*v;
+                    double v = expert_operand(x[(uint64_t)t*E+k], half);
+                    g += expert_operand(gw[((uint64_t)e*F+f)*E+k], half)*v;
+                    u += expert_operand(uw[((uint64_t)e*F+f)*E+k], half)*v;
                 }
                 got[n] = mid[((uint64_t)t*NO+s)*F+f]; ref[n++] = silu_d(g)*u;
             }
             for (uint32_t r = 0; r < E; r++) {
                 double v = 0;
                 for (uint32_t k = 0; k < F; k++)
-                    v += (double)(_Float16)(float)dw[((uint64_t)e*E+r)*DF+k]*
-                         (double)(_Float16)mid[((uint64_t)t*NO+s)*F+k];
+                    v += expert_operand(dw[((uint64_t)e*E+r)*DF+k], half)*
+                         expert_operand(mid[((uint64_t)t*NO+s)*F+k], half);
                 got[n] = part[((uint64_t)t*NO+s)*E+r]; ref[n++] = v;
             }
         }
     }
     char name[96];
-    snprintf(name,sizeof(name),"half expert reference type=%u/%u T=%u F=%u",type,dtype,T,F);
+    snprintf(name,sizeof(name),"%s expert reference type=%u/%u T=%u F=%u",half ? "half" : "float",type,dtype,T,F);
     check_close(name,got,ref,n,3e-5);
     free(mid); free(part); free(sel); free(x); free(gw); free(uw); free(dw);
     ds4_gpu_tensor_free(gx); ds4_gpu_tensor_free(gs); ds4_gpu_tensor_free(gl);
