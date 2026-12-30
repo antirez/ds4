@@ -3615,10 +3615,15 @@ static void append_mistral_conversation(buf *out, const chat_msgs *msgs,
             if (m->content) buf_puts(out, m->content);
             buf_puts(out, "[/TOOL_RESULTS]");
         } else if (!strcmp(m->role, "assistant")) {
+            const char *c = m->content ? m->content : "";
+            /* Always emit [THINK]...[/THINK] on history turns so multi-turn
+             * DS4_THINK_NONE and reasoning-less replays match live/disk KV. */
             if (m->reasoning && m->reasoning[0]) {
                 buf_puts(out, "[THINK]");
                 buf_puts(out, m->reasoning);
                 buf_puts(out, "[/THINK]");
+            } else if (strncmp(c, "[THINK]", 7) != 0 && strncmp(c, "[/THINK]", 8) != 0) {
+                buf_puts(out, "[THINK][/THINK]");
             }
             if (m->content) buf_puts(out, m->content);
             append_mistral_calls(out, &m->calls);
@@ -3627,6 +3632,8 @@ static void append_mistral_conversation(buf *out, const chat_msgs *msgs,
     }
     if (ds4_think_mode_enabled(think_mode)) {
         buf_puts(out, "[THINK]");
+    } else {
+        buf_puts(out, "[THINK][/THINK]");
     }
 }
 
@@ -12598,7 +12605,7 @@ static char *build_invalid_tool_call_error_suffix(const request *r,
     if (r && r->model_syntax == SERVER_MODEL_SYNTAX_MISTRAL5)
         return xstrdup(ds4_think_mode_enabled(r->think_mode) ?
             "</s>[TOOL_RESULTS]Invalid tool call. Use [TOOL_CALLS]name[ARGS] followed by a JSON object.[/TOOL_RESULTS][THINK]" :
-            "</s>[TOOL_RESULTS]Invalid tool call. Use [TOOL_CALLS]name[ARGS] followed by a JSON object.[/TOOL_RESULTS]");
+            "</s>[TOOL_RESULTS]Invalid tool call. Use [TOOL_CALLS]name[ARGS] followed by a JSON object.[/TOOL_RESULTS][THINK][/THINK]");
     return build_invalid_dsml_tool_error_suffix(r, thinking, detail);
 }
 
@@ -13177,8 +13184,11 @@ static char *build_thinking_visible_text(const request *r,
         const char *m5_tag = "[THINK]";
         const size_t m5_len = strlen(m5_tag);
         if (pt_len < m5_len || memcmp(r->prompt_text + pt_len - m5_len, m5_tag, m5_len) != 0) return NULL;
+        /* Keep [THINK] and close it so visible-thinking and Responses KV
+         * checkpoints match the rendered history prefix. */
         buf visible = {0};
-        buf_append(&visible, r->prompt_text, pt_len - m5_len);
+        buf_append(&visible, r->prompt_text, pt_len);
+        buf_puts(&visible, "[/THINK]");
         buf_puts(&visible, content ? content : "");
         buf_puts(&visible, "</s>");
         return buf_take(&visible);
@@ -18944,6 +18954,23 @@ static void test_mistral5_tool_round_trip(void) {
     TEST_ASSERT(strstr(full, "[INST]Hi[/INST][THINK]plan[/THINK]ok[TOOL_CALLS]read[ARGS]"));
     char *tail = render_live_tool_tail_for_syntax(r.model_syntax, &msgs, 2, NULL, r.think_mode);
     TEST_ASSERT(!strcmp(tail, "</s>[TOOL_RESULTS]42[/TOOL_RESULTS][THINK]") && strstr(full, tail));
+
+    /* Verify DS4_THINK_NONE prompt, tool tail, and invalid-tool suffix while
+     * msgs buffers are still live. */
+    request rn = {0};
+    rn.model_syntax = SERVER_MODEL_SYNTAX_MISTRAL5;
+    rn.think_mode = DS4_THINK_NONE;
+    char *full_nt = render_mistral5_chat_prompt_text(&msgs, "{\"name\":\"read\"}", rn.think_mode);
+    TEST_ASSERT(!strstr(full_nt, "[MODEL_SETTINGS]"));
+    TEST_ASSERT(strstr(full_nt, "[INST]Hi[/INST][THINK]plan[/THINK]ok[TOOL_CALLS]read[ARGS]"));
+    char *tail_nt = render_live_tool_tail_for_syntax(rn.model_syntax, &msgs, 2, NULL, rn.think_mode);
+    TEST_ASSERT(!strcmp(tail_nt, "</s>[TOOL_RESULTS]42[/TOOL_RESULTS][THINK][/THINK]") && strstr(full_nt, tail_nt));
+    rn.prompt_text = full_nt;
+    TEST_ASSERT(!thinking_state_from_prompt(&rn).inside);
+    char *inv_nt = build_invalid_tool_call_error_suffix(&rn, false, NULL);
+    TEST_ASSERT(strstr(inv_nt, "[/TOOL_RESULTS][THINK][/THINK]"));
+    free(inv_nt);
+
     free(full); free(tail); free(suffix); free(content); free(reason);
     buf_free(&raw);
     tool_calls_free(&parsed);
@@ -18951,6 +18978,24 @@ static void test_mistral5_tool_round_trip(void) {
         "[TOOL_CALLS]a[ARGS]{}[TOOL_CALLS]b[ARGS]{", false, &content, &reason, &parsed));
     TEST_ASSERT(!parsed.len);
     free(content); free(reason);
+
+    /* Verify multi-turn KV prefix alignment. */
+    chat_msg turn1[] = {{.role="user", .content="Hi"}};
+    chat_msgs m1 = {.v=turn1, .len=1};
+    request rh = {0};
+    rh.model_syntax = SERVER_MODEL_SYNTAX_MISTRAL5;
+    rh.think_mode = DS4_THINK_HIGH;
+    rh.prompt_text = render_mistral5_chat_prompt_text(&m1, NULL, DS4_THINK_HIGH);
+    char *vis = build_thinking_visible_text(&rh, "ans");
+    TEST_ASSERT(vis && strstr(vis, "[INST]Hi[/INST][THINK][/THINK]ans</s>"));
+    chat_msg turn2[] = {{.role="user", .content="Hi"},
+                        {.role="assistant", .content="ans"},
+                        {.role="user", .content="Next"}};
+    chat_msgs m2 = {.v=turn2, .len=3};
+    char *full2 = render_mistral5_chat_prompt_text(&m2, NULL, DS4_THINK_HIGH);
+    TEST_ASSERT(!strncmp(full2, vis, strlen(vis)));
+    free(rh.prompt_text); free(vis); free(full2);
+    free(full_nt); free(tail_nt);
 }
 
 static void test_render_qwen_chat_prompt_text(void) {
