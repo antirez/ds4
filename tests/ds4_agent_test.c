@@ -591,6 +591,12 @@ static void test_markdown_literals(void) {
     free(out);
 }
 
+static void test_mistral_header(agent_stream_renderer *sr, const char *name) {
+    agent_stream_token(sr, "[TOOL_CALLS]", strlen("[TOOL_CALLS]"), true);
+    for (const char *s = name; *s; s++) agent_stream_token(sr, s, 1, false);
+    agent_stream_token(sr, "[ARGS]", strlen("[ARGS]"), true);
+}
+
 static char *test_stream_capture(const char *text, size_t split, bool markdown,
                                  bool color, agent_tool_syntax syntax, int *calls) {
     agent_tail_capture capture = {.cap = 32768};
@@ -598,6 +604,8 @@ static char *test_stream_capture(const char *text, size_t split, bool markdown,
         .format_markdown = markdown, .use_color = color, .last_output_newline = true};
     agent_dsml_parser parser = {.syntax = syntax, .state = AGENT_DSML_SEARCH};
     agent_stream_renderer stream = {.renderer = &renderer, .parser = &parser, .syntax = syntax};
+    // Tekken encodes the header controls as single tokens. Split only the argument text.
+    if (syntax == AGENT_TOOL_SYNTAX_MISTRAL5 && calls) test_mistral_header(&stream, "bash");
     size_t n = strlen(text);
     if (split <= n) {
         agent_stream_text(&stream, text, split, false);
@@ -644,7 +652,7 @@ static void test_thinking_style(void) {
     AGENT_TEST_ASSERT(strstr(out, "answer") && !strstr(out, "Thinking"));
     free(out);
     int calls = 0;
-    out = test_stream_capture("[TOOL_CALLS]bash[ARGS]{\"command\":\"printf HINT_OK\"}",
+    out = test_stream_capture("{\"command\":\"printf HINT_OK\"}",
                               6, true, true, AGENT_TOOL_SYNTAX_MISTRAL5, &calls);
     AGENT_TEST_ASSERT(calls == 1 && !strstr(out, "Thinking"));
     free(out);
@@ -694,12 +702,6 @@ static void test_thinking_markdown(void) {
         agent_dsml_parser_free(&p);
         pthread_mutex_destroy(&w.mu);
     }
-}
-
-static void test_mistral_header(agent_stream_renderer *sr, const char *name) {
-    agent_stream_token(sr, "[TOOL_CALLS]", strlen("[TOOL_CALLS]"), true);
-    for (const char *s = name; *s; s++) agent_stream_token(sr, s, 1, false);
-    agent_stream_token(sr, "[ARGS]", strlen("[ARGS]"), true);
 }
 
 static void test_mistral_preview(void) {
