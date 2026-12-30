@@ -8,24 +8,24 @@ text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
 .legend { font-size: 13px; font-weight: 600; fill: #1f2933; }
 </style>
 <rect width="960" height="540" fill="#ffffff"/>
-<text class="title" x="480.0" y="34" text-anchor="middle">Jetson AGX Thor t/s</text>
+<text class="title" x="480.0" y="34" text-anchor="middle">Jetson AGX Thor, Mistral 5 Nano MXFP4 t/s</text>
 <line x1="82" y1="468.00" x2="878" y2="468.00" stroke="#e2e8f0" stroke-width="1"/>
 <text class="tick" x="70" y="472.00" text-anchor="end">0</text>
 <line x1="82" y1="387.60" x2="878" y2="387.60" stroke="#e2e8f0" stroke-width="1"/>
-<text class="tick" x="70" y="391.60" text-anchor="end">100</text>
+<text class="tick" x="70" y="391.60" text-anchor="end">200</text>
 <line x1="82" y1="307.20" x2="878" y2="307.20" stroke="#e2e8f0" stroke-width="1"/>
-<text class="tick" x="70" y="311.20" text-anchor="end">200</text>
+<text class="tick" x="70" y="311.20" text-anchor="end">400</text>
 <line x1="82" y1="226.80" x2="878" y2="226.80" stroke="#e2e8f0" stroke-width="1"/>
-<text class="tick" x="70" y="230.80" text-anchor="end">300</text>
+<text class="tick" x="70" y="230.80" text-anchor="end">600</text>
 <line x1="82" y1="146.40" x2="878" y2="146.40" stroke="#e2e8f0" stroke-width="1"/>
-<text class="tick" x="70" y="150.40" text-anchor="end">400</text>
+<text class="tick" x="70" y="150.40" text-anchor="end">800</text>
 <line x1="82" y1="66.00" x2="878" y2="66.00" stroke="#e2e8f0" stroke-width="1"/>
-<text class="tick" x="70" y="70.00" text-anchor="end">500</text>
+<text class="tick" x="70" y="70.00" text-anchor="end">1k</text>
 <text class="tick" x="890" y="472.00" text-anchor="start">0</text>
-<text class="tick" x="890" y="371.50" text-anchor="start">5</text>
-<text class="tick" x="890" y="271.00" text-anchor="start">10</text>
-<text class="tick" x="890" y="170.50" text-anchor="start">15</text>
-<text class="tick" x="890" y="70.00" text-anchor="start">20</text>
+<text class="tick" x="890" y="371.50" text-anchor="start">10</text>
+<text class="tick" x="890" y="271.00" text-anchor="start">20</text>
+<text class="tick" x="890" y="170.50" text-anchor="start">30</text>
+<text class="tick" x="890" y="70.00" text-anchor="start">40</text>
 <line x1="82.00" y1="66" x2="82.00" y2="468" stroke="#e2e8f0" stroke-width="1"/>
 <text class="tick" x="82.00" y="492" text-anchor="middle">0</text>
 <line x1="324.92" y1="66" x2="324.92" y2="468" stroke="#e2e8f0" stroke-width="1"/>
@@ -40,8 +40,8 @@ text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
 <text class="axis-label" x="480.0" y="520" text-anchor="middle">ctx size</text>
 <text class="axis-label" x="22" y="267.0" text-anchor="middle" transform="rotate(-90 22 267.0)">prefill t/s</text>
 <text class="axis-label" x="938" y="267.0" text-anchor="middle" transform="rotate(90 938 267.0)">generation t/s</text>
-<polyline fill="none" stroke="#2563eb" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" points="106.88,116.54 131.75,113.29 156.62,123.72 181.50,128.36 206.38,136.66 231.25,139.21 256.12,142.02 281.00,137.25 305.88,138.85 330.75,141.33 355.62,144.77 380.50,144.92 405.38,147.45 430.25,149.02 455.12,151.02 480.00,152.16 504.88,156.68 529.75,156.61 554.62,157.99 579.50,161.73 604.38,166.44 629.25,167.93 654.12,167.55 679.00,169.55 703.88,169.03 728.75,169.88 753.62,173.70 778.50,173.33 803.38,176.98 828.25,177.05 853.12,180.67 878.00,179.17"/>
-<polyline fill="none" stroke="#dc2626" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" points="106.88,203.89 131.75,231.62 156.62,234.04 181.50,238.06 206.38,239.06 231.25,239.26 256.12,240.67 281.00,239.66 305.88,241.67 330.75,242.88 355.62,243.68 380.50,244.69 405.38,245.49 430.25,246.90 455.12,248.71 480.00,255.54 504.88,256.95 529.75,258.36 554.62,258.56 579.50,258.96 604.38,260.37 629.25,261.17 654.12,262.58 679.00,263.38 703.88,263.99 728.75,264.59 753.62,265.19 778.50,267.20 803.38,268.21 828.25,269.01 853.12,269.81 878.00,270.01"/>
+<polyline fill="none" stroke="#2563eb" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" points="106.88,247.90 131.75,251.85 156.62,254.18 181.50,252.12 206.38,250.88 231.25,252.46 256.12,257.43 281.00,257.20 305.88,257.84 330.75,260.72 355.62,260.93 380.50,266.61 405.38,262.52 430.25,263.31 455.12,268.41 480.00,265.48 504.88,266.51 529.75,268.25 554.62,270.01 579.50,273.89 604.38,272.61 629.25,273.24 654.12,275.76 679.00,274.98 703.88,277.89 728.75,281.35 753.62,281.59 778.50,282.42 803.38,283.82 828.25,284.13 853.12,286.19 878.00,288.45"/>
+<polyline fill="none" stroke="#dc2626" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" points="106.88,174.64 131.75,171.63 156.62,178.86 181.50,179.77 206.38,180.97 231.25,184.29 256.12,185.29 281.00,192.63 305.88,197.76 330.75,198.26 355.62,201.68 380.50,202.38 405.38,204.09 430.25,207.20 455.12,207.60 480.00,214.24 504.88,217.35 529.75,218.06 554.62,223.08 579.50,221.47 604.38,223.48 629.25,227.60 654.12,227.60 679.00,234.44 703.88,238.66 728.75,239.97 753.62,244.29 778.50,244.69 803.38,246.60 828.25,248.81 853.12,250.42 878.00,254.04"/>
 <rect x="694" y="66" width="176" height="62" rx="6" fill="#ffffff" stroke="#cbd5e1"/>
 <rect x="708" y="78" width="12" height="12" fill="#2563eb"/>
 <text class="legend" x="730" y="89">prefill</text>
