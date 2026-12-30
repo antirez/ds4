@@ -1719,3 +1719,12 @@ qwen4-rocm-qa-build:
 		DS4_LINK="$(HIPCC) $(ROCM_CFLAGS)" \
 		DS4_LINK_LIBS="$(ROCM_LDLIBS)" \
 		NVCC="$(HIPCC)" NVCCFLAGS="$(ROCM_CFLAGS)" CUDA_LDLIBS="$(ROCM_LDLIBS)"
+
+# DeepSeek V4.1 Flash 1214 on an M1 Max with 64 GB, a program of its own in m1max/
+.PHONY: deepseek deepseek-setup deepseek-plan
+deepseek:
+	$(MAKE) -j8 -C m1max
+deepseek-setup: deepseek
+	@python3 -B m1max/setup.py
+deepseek-plan:
+	@python3 -B m1max/setup.py plan
