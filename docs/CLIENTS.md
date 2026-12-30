@@ -5,7 +5,7 @@
 Start the server first:
 
 ```sh
-./ds4-server --ctx 100000 --kv-disk-dir /tmp/ds4-kv --kv-disk-space-mb 8192
+./ds4-server --ctx 100000 --kv-disk-dir ~/.ds4/kv --kv-disk-space-mb 8192
 ```
 
 Set the client's context limit no higher than the server's. Output tokens also

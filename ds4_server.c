@@ -6989,6 +6989,7 @@ static bool http_response(int fd, bool enable_cors, int code, const char *type, 
     const char *reason = code == 200 ? "OK" :
                          code == 204 ? "No Content" :
                          code == 400 ? "Bad Request" :
+                         code == 403 ? "Forbidden" :
                          code == 404 ? "Not Found" :
                          code == 408 ? "Request Timeout" :
                          code == 409 ? "Conflict" :
@@ -10377,6 +10378,7 @@ struct server {
     server_image_cache image_cache; /* Protected by inference_mu. */
     bool disable_exact_dsml_tool_replay;
     bool enable_cors;
+    const char *host;
     pthread_mutex_t tool_mu;
     pthread_mutex_t kv_mu;
     pthread_mutex_t inference_mu;
@@ -15324,6 +15326,8 @@ static void *slot_worker_main(void *arg) {
 typedef struct {
     char method[8];
     char path[256];
+    char host[256];
+    bool has_origin;
     char *body;
     size_t body_len;
 } http_request;
@@ -15360,6 +15364,69 @@ static long content_length(const char *h, size_t n) {
     return 0;
 }
 
+static bool extract_header_value(const char *h, size_t n, const char *name_colon,
+                                 char *out, size_t out_cap) {
+    const size_t namelen = strlen(name_colon);
+    const char *p = h, *end = h + n;
+    while (p < end) {
+        const char *line = p;
+        while (p < end && *p != '\n') p++;
+        size_t len = (size_t)(p - line);
+        if (len && line[len - 1] == '\r') len--;
+        if (len >= namelen && strncasecmp(line, name_colon, namelen) == 0) {
+            const char *v = line + namelen;
+            while (v < line + len && (*v == ' ' || *v == '\t')) v++;
+            size_t vlen = (size_t)(line + len - v);
+            while (vlen && (v[vlen - 1] == ' ' || v[vlen - 1] == '\t')) vlen--;
+            if (out && out_cap) {
+                if (vlen >= out_cap) return false;
+                memcpy(out, v, vlen);
+                out[vlen] = '\0';
+            }
+            return true;
+        }
+        if (p < end) p++;
+    }
+    if (out && out_cap) out[0] = '\0';
+    return false;
+}
+
+static bool http_host_allowed(const char *host_hdr, const char *bind_host) {
+    if (!host_hdr || !host_hdr[0]) return false;
+    for (const unsigned char *p = (const unsigned char *)host_hdr; *p; p++) {
+        if (*p <= 0x20 || *p >= 0x7f) return false;
+    }
+    if (bind_host && (!strcmp(bind_host, "0.0.0.0") || !strcmp(bind_host, "::"))) {
+        return true;
+    }
+    char name[256];
+    size_t len = 0;
+    if (host_hdr[0] == '[') {
+        const char *rb = strchr(host_hdr + 1, ']');
+        if (!rb || rb == host_hdr + 1) return false;
+        if (rb[1] != '\0' && rb[1] != ':') return false;
+        len = (size_t)(rb - (host_hdr + 1));
+        if (len >= sizeof(name)) return false;
+        memcpy(name, host_hdr + 1, len);
+    } else {
+        const char *colon = strchr(host_hdr, ':');
+        len = colon ? (size_t)(colon - host_hdr) : strlen(host_hdr);
+        if (len == 0 || len >= sizeof(name)) return false;
+        memcpy(name, host_hdr, len);
+    }
+    name[len] = '\0';
+    if (strcasecmp(name, "127.0.0.1") == 0 ||
+        strcasecmp(name, "localhost") == 0 ||
+        strcmp(name, "::1") == 0)
+    {
+        return true;
+    }
+    if (bind_host && bind_host[0] && strcasecmp(name, bind_host) == 0) {
+        return true;
+    }
+    return false;
+}
+
 /* Return zero on success or the HTTP error to send before queuing any work. */
 static int read_http_request(int fd, http_request *r) {
     buf b = {0};
@@ -15389,6 +15456,11 @@ static int read_http_request(int fd, http_request *r) {
     if (sscanf(line, "%7s %255s", r->method, r->path) != 2) goto fail;
     char *q = strchr(r->path, '?');
     if (q) *q = '\0';
+
+    if (!extract_header_value(b.ptr, (size_t)hend, "Host:", r->host, sizeof(r->host))) {
+        r->host[0] = '\0';
+    }
+    r->has_origin = extract_header_value(b.ptr, (size_t)hend, "Origin:", NULL, 0);
 
     long clen = content_length(b.ptr, (size_t)hend);
     if (clen < 0 || (size_t)clen > max_body) goto fail;
@@ -15624,6 +15696,18 @@ static void *client_main(void *arg) {
     if (status) {
         http_error(fd, s->enable_cors, status,
                    status == 408 ? "request timed out" : "bad HTTP request");
+        goto done;
+    }
+
+    if (!http_host_allowed(hr.host, s->host)) {
+        http_error(fd, false, 403, "rejected Host header");
+        http_request_free(&hr);
+        goto done;
+    }
+
+    if (hr.has_origin && !s->enable_cors) {
+        http_error(fd, false, 403, "cross-origin request rejected (pass --cors to allow)");
+        http_request_free(&hr);
         goto done;
     }
 
@@ -16297,6 +16381,7 @@ int main(int argc, char **argv) {
     s.disable_exact_dsml_tool_replay = cfg.disable_exact_dsml_tool_replay;
     s.tool_mem.max_entries = cfg.tool_memory_max_ids;
     s.enable_cors = cfg.enable_cors;
+    s.host = cfg.host;
     s.slots = xmalloc((size_t)slot_count * sizeof(*s.slots));
     memset(s.slots, 0, (size_t)slot_count * sizeof(*s.slots));
     if (s.batched_mode) {
@@ -16352,7 +16437,17 @@ int main(int argc, char **argv) {
         }
     }
     if (cfg.trace_path) {
-        s.trace = fopen(cfg.trace_path, "w");
+        int tfd = open(cfg.trace_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (tfd >= 0) {
+            struct stat tst;
+            if (fstat(tfd, &tst) != 0 || !S_ISREG(tst.st_mode) || tst.st_uid != geteuid()) {
+                close(tfd);
+                tfd = -1;
+                errno = EACCES;
+            }
+        }
+        s.trace = tfd >= 0 ? fdopen(tfd, "w") : NULL;
+        if (!s.trace && tfd >= 0) close(tfd);
         if (!s.trace) {
             server_log(DS4_LOG_DEFAULT, "ds4-server: failed to open trace file %s: %s",
                        cfg.trace_path, strerror(errno));

@@ -12,6 +12,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -365,6 +366,15 @@ static bool kv_mkdir_p(const char *path) {
         *p = '/';
     }
     bool ok = mkdir(tmp, 0700) == 0 || errno == EEXIST;
+    if (ok) {
+        struct stat st;
+        if (lstat(tmp, &st) != 0 || !S_ISDIR(st.st_mode) ||
+            st.st_uid != geteuid() || (st.st_mode & 0022) != 0)
+        {
+            errno = EACCES;
+            ok = false;
+        }
+    }
     free(tmp);
     return ok;
 }
@@ -1075,10 +1085,19 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
     ds4_kvstore_evict(kc, live_tokens, est_file_bytes, &incoming);
 
     kv_buf tmpb = {0};
-    kv_buf_printf(&tmpb, "%s.tmp.%ld", path, (long)getpid());
+    static unsigned long tmp_seq = 0;
+    unsigned long seq = __sync_fetch_and_add(&tmp_seq, 1);
+    kv_buf_printf(&tmpb, "%s.tmp.%ld.%lu", path, (long)getpid(), seq);
     char *tmp = kv_buf_take(&tmpb);
     const double save_t0 = kv_now_sec();
-    FILE *fp = fopen(tmp, "wb");
+    int tmp_fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    FILE *fp = tmp_fd >= 0 ? fdopen(tmp_fd, "wb") : NULL;
+    if (!fp && tmp_fd >= 0) {
+        int saved = errno;
+        close(tmp_fd);
+        unlink(tmp);
+        errno = saved;
+    }
     if (!fp) {
         kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
                 "%s: kv cache failed to create %s: %s save=%.1f ms",

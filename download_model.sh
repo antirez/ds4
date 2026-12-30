@@ -673,7 +673,7 @@ download_one_hf() {
     echo "If the download stops, run the same command again to resume it."
 
     if [ -n "$TOKEN" ]; then
-        "$HF_CMD" download "$REPO" "$file" --repo-type model --local-dir "$OUT_DIR" --token "$TOKEN"
+        HF_TOKEN="$TOKEN" "$HF_CMD" download "$REPO" "$file" --repo-type model --local-dir "$OUT_DIR"
     else
         "$HF_CMD" download "$REPO" "$file" --repo-type model --local-dir "$OUT_DIR"
     fi
@@ -715,9 +715,10 @@ download_one() {
     echo "If the download stops, run the same command again to resume it."
 
     if [ -n "$TOKEN" ]; then
-        curl -fL --progress-meter -C - -H "Authorization: Bearer $TOKEN" -o "$part" "$url"
+        printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | \
+            curl -fL --proto '=https' --proto-redir '=https' --progress-meter -C - -K - -o "$part" "$url"
     else
-        curl -fL --progress-meter -C - -o "$part" "$url"
+        curl -fL --proto '=https' --proto-redir '=https' --progress-meter -C - -o "$part" "$url"
     fi
 
     mv "$part" "$out"

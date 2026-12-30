@@ -479,13 +479,50 @@ static void generation_done(void *ud) {
     fflush(p->fp);
 }
 
-static void token_printer_write_text(token_printer *p, const char *text, size_t len) {
-    if (p->format_thinking) {
-        token_printer_process(p, text, len, false);
-    } else if (len) {
-        fwrite(text, 1, len, p->fp);
-        p->last_output_newline = text[len - 1] == '\n';
+static size_t sanitize_terminal_output(const char *src, size_t len, char *dst) {
+    size_t out = 0;
+    for (size_t i = 0; i < len; ) {
+        unsigned char c = (unsigned char)src[i++];
+        if (c == 0x1b) {
+            if (i < len) {
+                char kind = src[i++];
+                if (kind == '[') {
+                    while (i < len && (unsigned char)src[i] < 0x40) i++;
+                    if (i < len) i++;
+                } else if (kind == ']' || kind == 'P' || kind == '_' || kind == '^' || kind == 'X') {
+                    while (i < len) {
+                        if (src[i++] == '\a' && kind == ']') break;
+                        if (i >= 2 && src[i - 2] == 0x1b && src[i - 1] == '\\') break;
+                    }
+                }
+            }
+            continue;
+        }
+        if ((c < 0x20 && c != '\n' && c != '\r' && c != '\t') || c == 0x7f) {
+            continue;
+        }
+        if (c == 0xc2 && i < len && (unsigned char)src[i] >= 0x80 && (unsigned char)src[i] <= 0x9f) {
+            i++;
+            continue;
+        }
+        dst[out++] = (char)c;
     }
+    return out;
+}
+
+static void token_printer_write_text(token_printer *p, const char *text, size_t len) {
+    if (!text || !len) return;
+    char stack_buf[512];
+    char *safe = len <= sizeof(stack_buf) ? stack_buf : malloc(len);
+    if (!safe) return;
+    size_t safe_len = sanitize_terminal_output(text, len, safe);
+    if (p->format_thinking) {
+        token_printer_process(p, safe, safe_len, false);
+    } else if (safe_len) {
+        fwrite(safe, 1, safe_len, p->fp);
+        p->last_output_newline = safe[safe_len - 1] == '\n';
+    }
+    if (safe != stack_buf) free(safe);
 }
 
 /* An injected opening is already in the KV cache. Echo it once, after
