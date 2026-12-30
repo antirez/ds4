@@ -7317,6 +7317,13 @@ static void openai_stream_free(openai_stream *st) {
     openai_tool_stream_free(&st->tool);
 }
 
+/* After a tool error was appended to the session the model answers again:
+ * project that answer from its first byte.  What was sent stays sent. */
+static void openai_stream_restart(const request *r, openai_stream *st) {
+    openai_stream_free(st);
+    openai_stream_start(r, st);
+}
+
 static bool openai_tool_stream_has_id(const openai_tool_stream *ts,
                                       const char *id, int upto) {
     if (!ts || !id || !id[0]) return false;
@@ -14745,8 +14752,12 @@ decode_again:
             /* parse_generated_message failed even though DSML was present.
              * Semantic repair is intentionally avoided: if the parser cannot
              * execute the block, feed the model a tool error and the protocol
-             * reminder so it owns the corrected next action. */
-            if (!j->req.stream && !dsml_recovery_attempted &&
+             * reminder so it owns the corrected next action.  A streamed
+             * Mistral 5 call is withheld until it parses: the client has seen
+             * none of it, so the model can retry there as well. */
+            const bool stream_retry = openai_live_chat &&
+                j->req.model_syntax == SERVER_MODEL_SYNTAX_MISTRAL5;
+            if ((!j->req.stream || stream_retry) && !dsml_recovery_attempted &&
                 strcmp(final_finish, "length") != 0 && !client_stop &&
                 completion < max_tokens) {
                 int recovery_tokens = 0;
@@ -14780,6 +14791,7 @@ decode_again:
                     free(parsed_reasoning);
                     tool_calls_free(&parsed_calls);
                     buf_free(&text);
+                    if (stream_retry) openai_stream_restart(&j->req, &openai_live);
                     goto decode_again;
                 }
                 final_finish = "error";
@@ -22106,6 +22118,56 @@ static void test_thinking_state_tracks_prompt_and_generated_tags(void) {
     request_free(&r);
 }
 
+/* A Mistral 5 call that does not parse was withheld from the stream.  After
+ * the restart the second answer is projected from its first byte, and the
+ * client gets both think blocks and the call that parsed. */
+static void test_mistral5_stream_tool_retry(void) {
+    request r;
+    request_init(&r, REQ_CHAT, 128);
+    r.model_syntax = SERVER_MODEL_SYNTAX_MISTRAL5;
+    r.think_mode = DS4_THINK_HIGH;
+    r.has_tools = true;
+    int fds[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+
+    const char *bad = "first[/THINK][TOOL_CALLS]f[ARGS]{\"a\": [1}";
+    const char *good = "second[/THINK][TOOL_CALLS]f[ARGS]{\"a\": [1]}";
+    char *content = NULL;
+    char *reasoning = NULL;
+    tool_calls calls = {0};
+    TEST_ASSERT(!parse_mistral5_generated_message_ex(bad, true, &content, &reasoning, &calls));
+    free(content);
+    free(reasoning);
+
+    openai_stream st;
+    openai_stream_start(&r, &st);
+    TEST_ASSERT(openai_sse_stream_update(fds[1], NULL, &r, "chatcmpl-m5", &st,
+                                         bad, strlen(bad), false));
+    TEST_ASSERT(st.mode == OPENAI_STREAM_SUPPRESS && !st.tool.emitted_any);
+    openai_stream_restart(&r, &st);
+    TEST_ASSERT(st.mode == OPENAI_STREAM_THINKING && st.emit_pos == 0);
+
+    TEST_ASSERT(parse_mistral5_generated_message_ex(good, true, &content, &reasoning, &calls));
+    TEST_ASSERT(calls.len == 1);
+    TEST_ASSERT(openai_sse_finish_live(fds[1], NULL, &r, "chatcmpl-m5", &st,
+                                       good, strlen(good), &calls, "tool_calls", 1, 2));
+    shutdown(fds[1], SHUT_WR);
+    char *out = read_socket_text(fds[0]);
+    TEST_ASSERT(strstr(out, "\"reasoning_content\":\"first\"") != NULL);
+    TEST_ASSERT(strstr(out, "\"reasoning_content\":\"second\"") != NULL);
+    TEST_ASSERT(strstr(out, "\"name\":\"f\"") != NULL);
+    TEST_ASSERT(strstr(out, "\"finish_reason\":\"tool_calls\"") != NULL);
+    TEST_ASSERT(strstr(out, "[TOOL_CALLS]") == NULL && strstr(out, "[1}") == NULL);
+    free(out);
+    close(fds[0]);
+    close(fds[1]);
+    free(content);
+    free(reasoning);
+    tool_calls_free(&calls);
+    openai_stream_free(&st);
+    request_free(&r);
+}
+
 static void test_thinking_checkpoint_remember_gate(void) {
     request r;
     request_init(&r, REQ_CHAT, 128);
@@ -23773,6 +23835,7 @@ static void ds4_server_unit_tests_run(void) {
     test_cancel_running_job_keeps_worker_ownership();
     test_cancel_withdraws_only_pending_decode();
     test_thinking_state_tracks_prompt_and_generated_tags();
+    test_mistral5_stream_tool_retry();
     test_thinking_checkpoint_remember_gate();
     test_tool_marker_state_ignores_orphan_end();
     test_canonical_rewrite_rebuilds_when_live_tail_changes();
