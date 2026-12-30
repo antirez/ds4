@@ -85,6 +85,7 @@
 /tests/test_rocm_memory
 /tests/test_qwen4_kernels
 /tests/test_qwen4_cuda
+/tests/test_qwen4_cuda_cache
 /tests/test_qwen4_cuda_production
 /tests/test_qwen4_rocm
 /ds4-kernel-qwen-production
