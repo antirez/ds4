@@ -87,6 +87,7 @@
 /tests/test_qwen4_cuda
 /tests/test_qwen4_cuda_production
 /tests/test_qwen4_rocm
+/tests/test_mistral5_dsa_rocm
 /ds4-kernel-qwen-production
 /tests/test_metal_device_policy
 /tests/test_metal_q8_reduction
