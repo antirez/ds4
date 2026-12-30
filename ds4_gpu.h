@@ -3969,7 +3969,14 @@ int ds4_gpu_m5_moe_router_tensor(
         const void *model_map, uint64_t model_size, uint64_t bias_offset,
         uint32_t n_tokens, uint32_t n_experts, uint32_t top_k,
         bool bias_logit, float routed_scale);
+typedef struct ds4_gpu_m5_screen ds4_gpu_m5_screen;
 #if defined(__APPLE__) && !defined(DS4_NO_GPU)
+int ds4_gpu_m5_screen_open(ds4_gpu_m5_screen **out, const void *map, uint64_t size,
+                          uint64_t offset, uint64_t *bytes);
+void ds4_gpu_m5_screen_free(ds4_gpu_m5_screen *screen);
+int ds4_gpu_m5_screen_argmax(ds4_gpu_m5_screen *screen, ds4_gpu_tensor *winner,
+                            ds4_gpu_tensor *logits, const ds4_gpu_tensor *x);
+
 /* Short Nano batches share the route pairs after the expert counts.
  * The two projections must receive the same counts buffer, in order. */
 int ds4_gpu_m5_nano_tuning(void);

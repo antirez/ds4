@@ -5009,6 +5009,52 @@ static void test_metal_router_simd_finalize_exact(void) {
     free(model_raw);
 }
 
+static void test_metal_m5_screen(void) {
+    if (!test_env_bool("DS4_METAL_M5_DRAFT_SCREEN")) return;
+    enum { E = 5632, V = 262144, stride = E / 32 * 34 };
+    const size_t bytes = (size_t)V * stride;
+    void *model = NULL;
+    TEST_ASSERT(posix_memalign(&model, (size_t)getpagesize(), bytes) == 0);
+    if (!model) return;
+    memset(model, 0, bytes);
+    // One nonzero row in each of the last 512 blocks, with a unique winner.
+    for (int i = V-1; i >= V-512*128; i -= 128) {
+        unsigned char *b = (unsigned char *)model + (size_t)(i+1) * stride - 34;
+        b[1] = 0x3c;
+        b[33] = i == V-1 ? 2 : 1;
+    }
+    ds4_gpu_m5_screen *screen = NULL;
+    uint64_t extra = 0;
+    ds4_gpu_tensor *x = ds4_gpu_tensor_alloc(E * sizeof(float));
+    ds4_gpu_tensor *y = ds4_gpu_tensor_alloc(V * sizeof(float));
+    ds4_gpu_tensor *winner = ds4_gpu_tensor_alloc(sizeof(int));
+    TEST_ASSERT(ds4_gpu_set_model_map(model, bytes));
+    TEST_ASSERT(ds4_gpu_m5_screen_open(&screen, model, bytes, 0, &extra));
+    TEST_ASSERT(screen && x && y && winner);
+    if (screen && x && y && winner) {
+        float *v = ds4_gpu_tensor_contents(x);
+        float *scores = ds4_gpu_tensor_contents(y);
+        memset(v, 0, E * sizeof(float));
+        for (int i = 0; i < 3; i++) {
+            v[E-1] = i == 1 ? 0 : 1;
+            TEST_ASSERT(ds4_gpu_begin_commands());
+            TEST_ASSERT(ds4_gpu_m5_screen_argmax(screen, winner, y, x));
+            TEST_ASSERT(ds4_gpu_end_commands());
+            TEST_ASSERT(*(int *)ds4_gpu_tensor_contents(winner) == (i == 1 ? 0 : V-1));
+            TEST_ASSERT(scores[V-1] == 2 * v[E-1] && scores[V-129] == v[E-1]);
+            TEST_ASSERT(scores[V-2] == 0);
+            uint32_t first;
+            memcpy(&first, scores, sizeof(first));
+            TEST_ASSERT(i == 1 ? scores[0] == 0 : first == 0xff800000u);
+        }
+    }
+    ds4_gpu_m5_screen_free(screen);
+    ds4_gpu_tensor_free(x);
+    ds4_gpu_tensor_free(y);
+    ds4_gpu_tensor_free(winner);
+    free(model);
+}
+
 static void test_metal_m5_gate(int E, int T) {
     enum { NE = 512 };
     const size_t bytes = (size_t)E * NE * sizeof(float);
@@ -5333,6 +5379,7 @@ static void test_metal_kernel_group(void) {
     test_metal_hc_rms_scale_project_f16_exact();
     test_metal_router_simd_finalize_exact();
     test_metal_router_weights_batch_exact();
+    test_metal_m5_screen();
     /* Check the dispatch boundaries and incomplete final tiles on both routers. */
     test_metal_m5_gate(3072, 31);
     test_metal_m5_gate(3072, 32);

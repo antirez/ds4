@@ -55669,6 +55669,114 @@ int ds4_gpu_m5_flash_tuning(void) {
     return g_m5_simd_tuning && !g_batch_encoder_concurrent && !ds4_gpu_tp_world_is_two();
 }
 
+enum {
+    M5_SIGN, M5_MEANS, M5_PLANES, M5_ESTIMATE, M5_MAXIMA, M5_RANKED, M5_GRID, M5_PAIRS, M5_SCREEN_COUNT,
+    M5_SCREEN_WIDTH = 5632, M5_SCREEN_ROWS = 262144
+};
+
+struct ds4_gpu_m5_screen {
+    ds4_gpu_tensor *t[M5_SCREEN_COUNT];
+    const void *map;
+    uint64_t size, offset;
+};
+
+void ds4_gpu_m5_screen_free(ds4_gpu_m5_screen *screen) {
+    if (!screen) return;
+    for (int i = 0; i < M5_SCREEN_COUNT; i++) ds4_gpu_tensor_free(screen->t[i]);
+    free(screen);
+}
+
+static bool m5_screen_weight(qwen4_bind *w, const ds4_gpu_m5_screen *s) {
+    const uint64_t bytes = (uint64_t)M5_SCREEN_ROWS * (M5_SCREEN_WIDTH / 32) * 34;
+    return qwen4_bind_weight(w, s->map, s->size, s->offset, bytes, "Mistral draft head");
+}
+
+static bool m5_screen_run(const char *name, uint32_t groups, const ds4_gpu_tensor *const *args,
+                          int n, const qwen4_bind *weight) {
+    id<MTLComputePipelineState> pipeline = ds4_gpu_get_pipeline(name);
+    if (!pipeline || pipeline.threadExecutionWidth != 32) return false;
+    id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(g_batch_cb);
+    if (!enc) return false;
+    [enc setComputePipelineState:pipeline];
+    if (weight) [enc setBuffer:weight->buf offset:weight->off atIndex:0];
+    for (int i = 0; i < n; i++) {
+        [enc setBuffer:ds4_gpu_tensor_buffer(args[i]) offset:ds4_gpu_tensor_offset(args[i])
+               atIndex:i + (weight != NULL)];
+    }
+    [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    return true;
+}
+
+int ds4_gpu_m5_screen_open(ds4_gpu_m5_screen **out, const void *map, uint64_t size,
+                          uint64_t offset, uint64_t *bytes) {
+    if (ds4_gpu_env_bool("DS4_METAL_M5_DRAFT_SCREEN") != 1) return 1;
+    const uint32_t words = M5_SCREEN_WIDTH / 32, rows = M5_SCREEN_ROWS;
+    const size_t sizes[] = {
+        [M5_SIGN] = rows * words * 4, [M5_MEANS] = rows * words,
+        [M5_PLANES] = words * 40, [M5_ESTIMATE] = rows * 4,
+        [M5_MAXIMA] = rows / 128 * 4, [M5_RANKED] = 512 * 4,
+        [M5_GRID] = 3 * 4, [M5_PAIRS] = rows / 2 * 4
+    };
+    ds4_gpu_m5_screen *s = calloc(1, sizeof(*s));
+    if (!s) return 0;
+    s->map = map;
+    s->size = size;
+    s->offset = offset;
+    qwen4_bind w;
+    if (!m5_screen_weight(&w, s)) goto fail;
+    for (int i = 0; i < M5_SCREEN_COUNT; i++) {
+        s->t[i] = ds4_gpu_tensor_alloc(sizes[i]);
+        if (!s->t[i]) goto fail;
+        *bytes += sizes[i];
+    }
+    if (!ds4_gpu_begin_commands()) goto fail;
+    const ds4_gpu_tensor *args[] = {s->t[M5_SIGN], s->t[M5_MEANS]};
+    bool ok = m5_screen_run("kernel_m5_screen_pack", rows * words / 16, args, 2, &w);
+    if (!ds4_gpu_end_commands() || !ok) goto fail;
+    *out = s;
+    return 1;
+fail:
+    ds4_gpu_m5_screen_free(s);
+    return 0;
+}
+
+int ds4_gpu_m5_screen_argmax(ds4_gpu_m5_screen *screen, ds4_gpu_tensor *winner,
+                            ds4_gpu_tensor *logits, const ds4_gpu_tensor *x) {
+    const uint32_t rows = M5_SCREEN_ROWS;
+    qwen4_bind w;
+    if (!screen || !g_batch_cb || g_batch_encoder_concurrent ||
+        ds4_gpu_tensor_bytes(x) < M5_SCREEN_WIDTH * sizeof(float) ||
+        ds4_gpu_tensor_bytes(logits) < rows * sizeof(float) ||
+        !m5_screen_weight(&w, screen)) return 0;
+    ds4_gpu_tensor **t = screen->t;
+    const ds4_gpu_tensor *input[] = {x, t[M5_PLANES]};
+    const ds4_gpu_tensor *score[] = {t[M5_SIGN], t[M5_MEANS], t[M5_PLANES], t[M5_ESTIMATE]};
+    const ds4_gpu_tensor *maxima[] = {t[M5_ESTIMATE], t[M5_MAXIMA], t[M5_GRID]};
+    const ds4_gpu_tensor *keep[] = {t[M5_ESTIMATE], t[M5_MAXIMA], t[M5_RANKED], t[M5_GRID], t[M5_PAIRS], logits};
+    if (!m5_screen_run("kernel_m5_screen_input", M5_SCREEN_WIDTH / 128, input, 2, NULL) ||
+        !m5_screen_run("kernel_m5_screen_score", rows / 4, score, 4, NULL) ||
+        !m5_screen_run("kernel_m5_screen_max", rows / 512, maxima, 3, NULL) ||
+        !ds4_gpu_indexer_topk_tensor(t[M5_RANKED], t[M5_MAXIMA], rows / 128, 1, 512) ||
+        !m5_screen_run("kernel_m5_screen_keep", rows / 256, keep, 6, NULL)) return 0;
+
+    id<MTLComputePipelineState> pipeline = ds4_gpu_get_mul_mv_pipeline("kernel_m5_screen_rescore", 8);
+    if (!pipeline) return 0;
+    ds4_gpu_q8_0_matvec_args args = ds4_gpu_make_q8_0_mv_args(M5_SCREEN_WIDTH, rows);
+    args.nr0 = 2;
+    id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(g_batch_cb);
+    if (!enc) return 0;
+    [enc setComputePipelineState:pipeline];
+    [enc setBytes:&args length:sizeof(args) atIndex:0];
+    [enc setBuffer:w.buf offset:w.off atIndex:1];
+    [enc setBuffer:ds4_gpu_tensor_buffer(x) offset:ds4_gpu_tensor_offset(x) atIndex:2];
+    [enc setBuffer:ds4_gpu_tensor_buffer(logits) offset:ds4_gpu_tensor_offset(logits) atIndex:3];
+    [enc setBuffer:ds4_gpu_tensor_buffer(t[M5_PAIRS]) offset:0 atIndex:4];
+    [enc setThreadgroupMemoryLength:2 * 32 * sizeof(float) atIndex:0];
+    [enc dispatchThreadgroupsWithIndirectBuffer:ds4_gpu_tensor_buffer(t[M5_GRID])
+                          indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+    return ds4_gpu_argmax_tensor(winner, logits, rows);
+}
+
 // The transposed intermediate is private to this pair. Keep the final
 // reduction in the original route order even when the weights use SSD slots.
 int ds4_gpu_m5_flash_pair_tensor(
