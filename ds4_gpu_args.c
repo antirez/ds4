@@ -124,6 +124,15 @@ int parse_gpu_vram_arg(const char     *vram_arg,
                                 "--gpu-devices") != 0) {
             return 1;
         }
+        for (int i = 1; i < dev_count; i++) {
+            for (int j = 0; j < i; j++) {
+                if (dev_list[i] == dev_list[j]) {
+                    errbuf_setf(errbuf, errbuflen,
+                                "--gpu-devices: duplicate device index %ld", dev_list[i]);
+                    return 1;
+                }
+            }
+        }
     }
 
     /* Case 1: vram_arg unset. */
