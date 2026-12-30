@@ -290,7 +290,68 @@ static const float *evaluate(const int *ids, uint32_t n, const ds4_vision_span *
     return logits;
 }
 
-void glm54_reset(void) { position = rope_pos = 0; }
+// The first-pass KV and index rows are append-only. Only the loop windows wrap.
+static struct {
+    uint32_t pos, rope;
+    float logits[GLM54_TEXT_TOKENS], prev[HIDDEN], angle[64];
+    uint8_t windows[];
+} *saved;
+
+void glm54_forget_prompt(void) {
+    if (saved) saved->pos = 0;
+}
+
+void glm54_reset(void) {
+    position = rope_pos = 0;
+    glm54_forget_prompt();
+}
+
+uint32_t glm54_prompt_position(void) {
+    return saved ? saved->pos : 0;
+}
+
+static size_t cache_row_bytes(void) {
+    return compact ? 648 : 576 * sizeof(float);
+}
+
+static void copy_windows(bool restore) {
+    const size_t stride = cache_row_bytes();
+    const size_t bytes = MIN(saved->pos, WINDOW) * stride;
+    for (int i = LOOP_START; i < LOOP_END; i++) {
+        uint8_t *live = (uint8_t *)ds4_gpu_tensor_contents(cache[i]) + capacity * stride;
+        uint8_t *copy = saved->windows + (i - LOOP_START) * bytes;
+        if (restore) memcpy(live, copy, bytes);
+        else memcpy(copy, live, bytes);
+    }
+}
+
+void glm54_save_prompt(const float *logits) {
+    if (!saved) {
+        saved = malloc(sizeof(*saved) + (LOOP_END - LOOP_START) * WINDOW * cache_row_bytes());
+        if (!saved) return;
+    }
+    saved->pos = position;
+    saved->rope = rope_pos;
+    memcpy(saved->logits, logits, sizeof(saved->logits));
+    if (use_mtp) {
+        memcpy(saved->prev, ds4_gpu_tensor_contents(scratch[PREV]), sizeof(saved->prev));
+        memcpy(saved->angle, ds4_gpu_tensor_contents(scratch[ROPE]), sizeof(saved->angle));
+    }
+    copy_windows(false);
+}
+
+bool glm54_restore_prompt(uint32_t pos, float *logits) {
+    if (!pos || pos >= position || pos != glm54_prompt_position()) return false;
+    copy_windows(true);
+    if (use_mtp) {
+        memcpy(ds4_gpu_tensor_contents(scratch[PREV]), saved->prev, sizeof(saved->prev));
+        memcpy(ds4_gpu_tensor_contents(scratch[ROPE]), saved->angle, sizeof(saved->angle));
+    }
+    memcpy(logits, saved->logits, sizeof(saved->logits));
+    position = pos;
+    rope_pos = saved->rope;
+    return true;
+}
 
 bool glm54_prefill(const int *ids, uint32_t n, const ds4_vision_span *images, uint32_t n_images,
                    const float **logits) {
@@ -372,7 +433,7 @@ static bool allocate_state(void) {
     if (use_mtp) memset(ds4_gpu_tensor_contents(scratch[ZERO]), 0, HIDDEN*sizeof(float));
     for (uint32_t i = 0; i < layers; i++) {
         const uint32_t rows = capacity + (i >= LOOP_START && i < LOOP_END ? WINDOW : 0);
-        cache[i] = ds4_gpu_tensor_alloc((uint64_t)rows * (compact ? 648 : 576 * sizeof(float)));
+        cache[i] = ds4_gpu_tensor_alloc((uint64_t)rows * cache_row_bytes());
         if (!cache[i]) return false;
         if (capacity > TOP_K && model.layer[i].owner == i) {
             keys[i] = ds4_gpu_tensor_alloc((uint64_t)capacity * (compact ? 144 : 128 * sizeof(float)));
@@ -400,6 +461,8 @@ void glm54_close(void) {
         memset(keys, 0, sizeof(keys));
         memset(selected, 0, sizeof(selected));
         capacity = 0;
+        free(saved);
+        saved = NULL;
         for (int i = 0; i < KERNELS; i++) pipelines[i] = nil;
         expert_addresses = nil;
         shards = nil;
@@ -422,7 +485,7 @@ bool glm54_open(const char *root, uint32_t count, bool mtp) {
         shards = glm54_load(g_device, root, &model, mtp);
         if (!shards) goto fail;
         uint64_t rows = (uint64_t)count * layers + (LOOP_END - LOOP_START) * WINDOW;
-        uint64_t bytes = rows * (compact ? 648 : 2304);
+        uint64_t bytes = rows * cache_row_bytes();
         if (count > TOP_K) bytes += (uint64_t)count * (21 + mtp) * (compact ? 144 : 512);
         fprintf(stderr, "ds4: GLM-5.4 context %u, %s cache %.2f GiB\n", count, compact ? "Q8" : "F32", bytes / 1073741824.);
         for (id<MTLBuffer> b in shards) bytes += b.length;

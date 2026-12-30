@@ -92,6 +92,17 @@ static int glm54_server_prefill(ds4_session *s, const ds4_tokens *prompt,
     }
     const int start = s->checkpoint.len;
     if (start == prompt->len) return 0;
+    // Appending user text moves the final assistant and thinking controls.
+    const ds4_vocab *v = &s->engine->vocab;
+    int anchor = prompt->len;
+    if (anchor && prompt->v[anchor-1] == v->think_end_id) anchor--;
+    if (anchor && prompt->v[anchor-1] == v->think_start_id) anchor--;
+    if (anchor && prompt->v[anchor-1] == v->assistant_id) anchor--;
+    else anchor = prompt->len;
+    if (s->sync_image_count) {
+        glm54_forget_prompt();
+        anchor = 0;
+    }
     const float *logits = NULL;
     for (int pos = start; pos < prompt->len;) {
         if (ds4_session_cancelled(s)) {
@@ -99,7 +110,7 @@ static int glm54_server_prefill(ds4_session *s, const ds4_tokens *prompt,
             snprintf(err, errlen, "interrupted");
             return DS4_SESSION_SYNC_INTERRUPTED;
         }
-        const int remaining = prompt->len - pos;
+        const int remaining = (pos < anchor ? anchor : prompt->len) - pos;
         const int count = remaining < GLM54_BATCH ? remaining : GLM54_BATCH;
         if (!glm54_prefill(prompt->v + pos, count, s->sync_images, (uint32_t)s->sync_image_count,
                            count == remaining ? &logits : NULL)) {
@@ -108,6 +119,7 @@ static int glm54_server_prefill(ds4_session *s, const ds4_tokens *prompt,
             return 1;
         }
         pos += count;
+        if (pos == anchor) glm54_save_prompt(logits);
         const bool report = pos == prompt->len || (pos - start) % 256 == 0;
         ds4_session_report_progress(s, report ? "prefill_chunk" : "prefill_display", pos, prompt->len);
     }

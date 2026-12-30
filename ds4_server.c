@@ -10850,6 +10850,9 @@ static void anthropic_live_clear(server *s, server_slot *slot) {
 }
 
 static void request_live_state_clear(server *s, server_slot *slot) {
+#ifdef DS4_GLM54_SERVER
+    glm54_forget_prompt();
+#endif
     responses_live_clear(s, slot);
     anthropic_live_clear(s, slot);
     thinking_live_clear(s, slot);
@@ -12032,6 +12035,13 @@ static slot_reuse slot_probe_reuse_locked(server *s, server_slot *slot,
         return pr;
     }
 
+#ifdef DS4_GLM54_SERVER
+    const int saved = (int)glm54_prompt_position();
+    if (!req->image_count && saved > 0 && saved < live_pos && common >= saved) {
+        pr.kind = REUSE_MEMORY_REWIND;
+        pr.reuse_tokens = saved;
+    }
+#endif
     return pr;
 }
 
@@ -13930,7 +13940,11 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             cache_source = "memory-rewind";
             cache_diag.rewind_to = reuse.reuse_tokens;
             server_log(DS4_LOG_KVCACHE,
+#ifdef DS4_GLM54_SERVER
+                       "ds4-server: restored GLM-5.4 prompt from %d to %d tokens",
+#else
                        "ds4-server: rewound GLM live prefix from %d to %d; final prompt token will be reevaluated",
+#endif
                        old_pos, reuse.reuse_tokens);
         } else {
             cached = 0;

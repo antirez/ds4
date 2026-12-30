@@ -185,7 +185,11 @@ Both commands accept `--mtp` to verify one draft token during greedy decoding.
 For `/v1/chat/completions`, use `glm-5.4` for reasoning or `glm-5.4-chat`
 for a direct answer. Set `temperature: 0` for greedy decoding. The server
 keeps one live session and accepts streaming requests and inline image data
-URLs. It does not support disk checkpoints or parallel decoding.
+URLs. The server saves the last text prompt before the final assistant
+marker. When a request repeats or extends that token prefix, the server
+reuses it and evaluates the new suffix. This takes up to 8.5 MiB of extra
+memory. Image requests still need the live session or a full replay.
+The server does not support disk checkpoints or parallel decoding.
 
 The image encoder needs the vision weights in shards 141 and 142. For image
 questions, try `--nothink` or `glm-5.4-chat` first. In a solid-color test,

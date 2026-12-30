@@ -96060,6 +96060,9 @@ int ds4_session_eval_speculative(ds4_session *s, int first_token,
 
 void ds4_session_invalidate(ds4_session *s) {
     if (!s) return;
+#ifdef DS4_GLM54_SERVER
+    glm54_forget_prompt();
+#endif
     if (ds4_session_tp_leader(s) &&
         !ds4_tp_failed(s->engine->tp.ctx)) {
         (void)ds4_tp_send_invalidate(s->engine->tp.ctx, s->tp_session_id);
@@ -96247,9 +96250,10 @@ void ds4_session_rewind(ds4_session *s, int pos) {
     if (pos < 0) pos = 0;
     if (pos >= s->checkpoint.len) return;
 #ifdef DS4_GLM54_SERVER
-    /* Keep the tokens for replay. The native cache can only reset to zero. */
+    s->checkpoint_valid = s->checkpoint_valid && !s->checkpoint_image_count &&
+                          glm54_restore_prompt((uint32_t)pos, s->logits);
+    if (!s->checkpoint_valid) glm54_forget_prompt();
     s->checkpoint.len = pos;
-    s->checkpoint_valid = false;
     return;
 #endif
     if (ds4_session_rewind_speculative(s, pos)) return;

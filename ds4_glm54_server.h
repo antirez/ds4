@@ -1,7 +1,7 @@
 #ifndef DS4_GLM54_SERVER_H
 #define DS4_GLM54_SERVER_H
 
-#include "ds4.h"
+#include "ds4_glm54.h"
 
 ds4_engine *glm54_server_open(const ds4_engine_options *opt);
 void glm54_server_close(ds4_engine *e);

@@ -112,7 +112,7 @@ ds4-glm54: ds4_glm54.o $(GLM54_OBJS)
 ds4-glm54-server: ds4_glm54_server.o ds4_glm54_http.o ds4_help.o ds4_kvstore.o rax.o ds4_gpu_args.o $(GLM54_OBJS)
 	$(CC) -o $@ $^ $(METAL_LDLIBS)
 
-ds4_glm54_http.o: ds4_server.c ds4_glm54_server.h ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_kvstore.h rax.h ds4_json.h ds4_tool_text.h
+ds4_glm54_http.o: ds4_server.c ds4_glm54_server.h ds4_glm54.h ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_kvstore.h rax.h ds4_json.h ds4_tool_text.h
 	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -DDS4_GLM54_SERVER -c -o $@ $<
 
 ds4_glm54.o: ds4_glm54.c ds4.c $(GLM54_HEADERS)

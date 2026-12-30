@@ -101,6 +101,53 @@ static void check_indexer(void) {
     }
 }
 
+static void check_saved_prompt(void) {
+    capacity = 320;
+    scratch[PREV] = lc_tensor(HIDDEN * sizeof(float));
+    float *prev = ds4_gpu_tensor_contents(scratch[PREV]);
+    float *cs = ds4_gpu_tensor_contents(scratch[ROPE]);
+    float *scores = calloc(GLM54_TEXT_TOKENS, sizeof(float));
+    assert(scores);
+    for (int mode = 0; mode < 2; mode++) {
+        compact = mode;
+        const size_t stride = cache_row_bytes();
+        for (int i = LOOP_START; i < LOOP_END; i++)
+            cache[i] = lc_tensor((capacity + WINDOW) * stride);
+        for (uint32_t n = 1; n <= WINDOW + 1; n += WINDOW) {
+            position = rope_pos = n;
+            use_mtp = n > 1;
+            scores[GLM54_TEXT_TOKENS-1] = n;
+            prev[HIDDEN-1] = n;
+            cs[63] = n;
+            const size_t offset = capacity * stride, bytes = MIN(n, WINDOW) * stride;
+            for (int i = LOOP_START; i < LOOP_END; i++)
+                memset((uint8_t *)ds4_gpu_tensor_contents(cache[i]) + offset, i, bytes);
+            glm54_save_prompt(scores);
+            position += WINDOW;
+            rope_pos += WINDOW;
+            prev[HIDDEN-1] = cs[63] = scores[GLM54_TEXT_TOKENS-1] = 0;
+            for (int i = LOOP_START; i < LOOP_END; i++)
+                memset(ds4_gpu_tensor_contents(cache[i]), 0, (capacity + WINDOW) * stride);
+            assert(!glm54_restore_prompt(n + 1, scores));
+            assert(glm54_restore_prompt(n, scores));
+            assert(position == n && rope_pos == n && scores[GLM54_TEXT_TOKENS-1] == n);
+            if (use_mtp) assert(prev[HIDDEN-1] == n && cs[63] == n);
+            for (int i = LOOP_START; i < LOOP_END; i++) {
+                uint8_t *ring = (uint8_t *)ds4_gpu_tensor_contents(cache[i]) + offset;
+                assert(!ring[-1] && ring[0] == i && ring[bytes-1] == i);
+            }
+            glm54_reset();
+            position = n + 1;
+            assert(!glm54_restore_prompt(n, scores));
+        }
+        for (int i = LOOP_START; i < LOOP_END; i++) {
+            ds4_gpu_tensor_free(cache[i]);
+            cache[i] = NULL;
+        }
+    }
+    free(scores);
+}
+
 int main(void) {
     @autoreleasepool {
         assert(ds4_gpu_init());
@@ -125,6 +172,7 @@ int main(void) {
         check_attention();
         check_indexer();
         check_long_cache();
+        check_saved_prompt();
         glm54_close();
         puts("GLM-5.4 Metal: dual-bank attention, index rotation and 1M Q8 cache passed");
     }
