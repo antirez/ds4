@@ -417,6 +417,15 @@ if [ -x ./ds4-agent ]; then
     rm -f "$PROMPT_FILE"
 fi
 
+# Keep the CUDA layout diagnostic out of the benchmark CSV stream.
+if [ -x ./ds4-bench ]; then
+    BENCH_ERR=$(mktemp)
+    ./ds4-bench --gpu-vram 40,12 --prompt-file /dev/null -m /dev/null > "$LOG" 2> "$BENCH_ERR"
+    assert_not_grep "ds4-bench keeps GPU layout out of stdout" "GPU config:" "$LOG"
+    assert_grep "ds4-bench reports GPU layout on stderr" "GPU config: 2 devices" "$BENCH_ERR"
+    rm -f "$BENCH_ERR"
+fi
+
 # 7: --gpu-vram 40,12 layout line.
 if [ -x ./ds4 ]; then
     ./ds4 --gpu-vram 40,12 -m /dev/null > "$LOG" 2>&1

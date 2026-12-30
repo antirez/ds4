@@ -46,7 +46,7 @@ int parse_gpu_vram_arg(
     char           *errbuf,
     size_t          errbuflen);
 
-/* Format the layout echo line written to stdout right before
+/* Format the layout echo line written right before
  * ds4_engine_create_with_gpu_config is called.
  *
  * Example output:
