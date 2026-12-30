@@ -242,15 +242,8 @@ static ds4_backend default_backend(void) {
 #endif
 }
 
-static void log_context_memory(ds4_backend backend,
-                               int         ctx_size,
-                               uint32_t    prefill_chunk,
-                               bool        ssd_streaming) {
-    ds4_context_memory m =
-        ds4_context_memory_estimate_with_prefill_mode(backend,
-                                                      ctx_size,
-                                                      prefill_chunk,
-                                                      ssd_streaming);
+static void log_context_memory(ds4_engine *engine, ds4_backend backend, int ctx_size) {
+    ds4_context_memory m = ds4_engine_context_memory(engine, ctx_size);
     const uint64_t kv_bytes = m.raw_bytes + m.compressed_bytes;
     const uint64_t total_bytes = kv_bytes + m.scratch_bytes;
     const bool color = ds4_log_is_tty(stderr);
@@ -1935,10 +1928,7 @@ static int run_repl(ds4_engine *engine, cli_config *cfg) {
                 fprintf(stderr, "ds4: /ctx needs a positive integer\n");
             } else {
                 cfg->gen.ctx_size = parse_int(arg, "/ctx");
-                log_context_memory(cfg->engine.backend,
-                                   cfg->gen.ctx_size,
-                                   ds4_engine_prefill_chunk(engine),
-                                   cfg->engine.ssd_streaming);
+                log_context_memory(engine, cfg->engine.backend, cfg->gen.ctx_size);
                 rc = repl_chat_set_ctx(engine, &chat, cfg->gen.ctx_size);
                 if (rc != 0) {
                     linenoiseFree(line);
@@ -2565,10 +2555,7 @@ int main(int argc, char **argv) {
         return rc;
     }
     if (!cfg.inspect) {
-        log_context_memory(cfg.engine.backend,
-                           cfg.gen.ctx_size,
-                           ds4_engine_prefill_chunk(engine),
-                           cfg.engine.ssd_streaming);
+        log_context_memory(engine, cfg.engine.backend, cfg.gen.ctx_size);
         cli_warn_think_max_downgraded(&cfg.gen, "--think-max");
     }
     int rc = 0;

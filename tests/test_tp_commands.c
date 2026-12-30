@@ -143,7 +143,8 @@ static void check_backend_options(void) {
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
     assert(ds4_tp_validate_engine_options(&opt, err, sizeof(err)));
     opt.ssd_streaming = true;
-    assert(!ds4_tp_validate_engine_options(&opt, err, sizeof(err)));
+    /* Model-specific SSD support is checked after reading the GGUF. */
+    assert(ds4_tp_validate_engine_options(&opt, err, sizeof(err)));
     opt.ssd_streaming = false;
     opt.cuda_tensor_parallel = true;
     assert(!ds4_tp_validate_engine_options(&opt, err, sizeof(err)));
@@ -392,7 +393,73 @@ static void check_mailbox_verify_commits(void) {
 }
 #endif
 
+/* A Flash decode can require more than two exchanges per model layer.
+ * The batch buffers and the row buffers must grow together. */
+static void check_extended_gate_schedule(void) {
+    for (int bad = 0; bad < 3; ++bad) {
+        int fd[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
+        ds4_tp tp = {.control_fd = fd[0], .opt.role = DS4_TP_LEADER};
+        ds4_tp_identity id = {.n_layer = 56, .n_embd = 5632, .gate_slot_step = 1,
+                              .gates_per_token = 188};
+        for (unsigned i = 0; i < id.gates_per_token; ++i)
+            id.gate_slot_mask[i / 64] |= UINT64_C(1) << (i % 64);
+        if (bad == 1) id.gate_slot_mask[0] &= ~UINT64_C(1);
+        if (bad == 2) id.gate_slot_mask[2] ^= UINT64_C(3) << 59;
+        ds4_tp_hello_fixed peer = {.magic = DS4_TP_MAGIC, .version = DS4_TP_PROTOCOL_VERSION,
+            .role = DS4_TP_WORKER, .n_layer = id.n_layer, .n_embd = id.n_embd,
+            .gate_slot_step = 1, .gates_per_token = id.gates_per_token};
+        memcpy(peer.gate_slot_mask, id.gate_slot_mask, sizeof(id.gate_slot_mask));
+        assert(tp_write_full(fd[1], &peer, sizeof(peer)));
+        char err[160];
+        assert(tp_hello_exchange(&tp, &id, 0, err, sizeof(err)) == !bad);
+        if (!bad) {
+            assert(tp.n_slots == 188 && tp.n_layer == 94);
+            assert(tp.slab_bytes == ds4_tp_slab_bytes(94, id.n_embd));
+            assert(ds4_tp_batch_rows(&tp) == DS4_TP_BATCH_MAX_ROWS);
+            tp.data_fd = fd[0];
+            const uint32_t mode[2] = {DS4_TP_MAGIC, DS4_TP_MODE_M5_SPARK};
+            assert(tp_write_full(fd[1], mode, sizeof(mode)));
+            assert(ds4_tp_agree_execution_mode(&tp, mode[1], NULL, err, sizeof(err)));
+            assert(ds4_tp_batch_rows(&tp) == DS4_TP_M5_COPY_ROWS);
+            const uint64_t stride = DS4_TP_M5_COPY_ROWS * tp.vec_bytes;
+            assert(ds4_tp_slab_batch_out_offset(&tp, 187) + stride <= tp.batch_in_off);
+            assert(ds4_tp_slab_batch_in_offset(&tp, 187) + stride <= tp.mbox_in_off);
+            const uint64_t window = DS4_TP_M5_WINDOW_ROWS * (tp.vec_bytes + DS4_TP_M5_LATENT * sizeof(float));
+            assert(tp.batch_in_off - tp.batch_out_off == window);
+            assert(tp.mbox_in_off - tp.batch_in_off == window);
+            assert(ds4_tp_slab_size(&tp) == ds4_tp_slab_bytes(94, id.n_embd) +
+                   2u * (window - 188u * DS4_TP_BATCH_MAX_ROWS * tp.vec_bytes));
+            assert(!ds4_tp_prompt_split_active(&tp));
+            assert(!ds4_tp_exchange_prompt(&tp, 0, 512 * tp.vec_bytes, 512 * tp.vec_bytes, 0, 0));
+        }
+        close(fd[0]);
+        close(fd[1]);
+    }
+}
+
+static void check_rdma_devices(void) {
+    char *inputs[] = {"", "a,", ",b", "a,b,c", "abc,abc", "rocep1s0f0", "rocep1s0f0,roceP2p1s0f0"};
+    assert(tp_device_count(NULL) == 1);
+    for (unsigned j = 0; j < sizeof(inputs)/sizeof(inputs[0]); ++j) {
+        int i = 0;
+        char *args[] = {"--rdma-device", inputs[j]};
+        ds4_tp_options opt = {0};
+        char err[128] = {0};
+        int rc = ds4_tp_parse_cli_arg(args[0], &i, 2, args, &opt, err, sizeof(err));
+        int expected = j == 5;
+#ifdef __linux__
+        if (j == 6) expected = 2;
+#endif
+        if (!expected) assert(rc == DS4_TP_CLI_ERROR && err[0]);
+        else assert(rc == DS4_TP_CLI_MATCHED && i == 1 && tp_device_count(opt.rdma_device) == expected);
+    }
+    puts("TP RDMA device selection: ok");
+}
+
 int main(void) {
+    check_rdma_devices();
+    check_extended_gate_schedule();
     check_backend_options();
     check_dspark_agreement();
     check_bulk_exchange();
@@ -471,15 +538,27 @@ int main(void) {
     assert(memcmp(cmd.tokens, tokens, sizeof(tokens)) == 0);
     ds4_tp_command_free(&cmd);
     for (uint32_t flags = 0; flags <= DS4_TP_VERIFY_FLAGS; flags++) {
-        /* A seed block without a lockstep proposal is meaningless. */
-        const bool valid = !(flags & DS4_TP_VERIFY_DSPARK_SEED) ||
-                           (flags & DS4_TP_VERIFY_DSPARK_TP);
+        /* Three rows can hold only an alternative to the second token. */
+        const bool valid = flags == DS4_TP_VERIFY_MIN_P ||
+            flags == (DS4_TP_VERIFY_MIN_P | (1u << DS4_TP_VERIFY_SIBLING_SHIFT)) ||
+            (!(flags & (DS4_TP_VERIFY_MIN_P | DS4_TP_VERIFY_SIBLING)) &&
+             (!(flags & DS4_TP_VERIFY_DSPARK_SEED) || (flags & DS4_TP_VERIFY_DSPARK_TP)));
         assert(ds4_tp_send_verify_flags(&leader, 42, tokens, 3, flags) == valid);
         if (!valid) continue;
         assert(ds4_tp_recv_command(&worker, &cmd, err, sizeof(err)));
         assert(cmd.type == DS4_TP_FRAME_VERIFY && cmd.n_tokens == 3 &&
                cmd.session_id == 42 && (uint32_t)cmd.value == flags);
         assert(!memcmp(cmd.tokens, tokens, sizeof(tokens)));
+        ds4_tp_command_free(&cmd);
+    }
+    const int branch[9] = {0, 1, 2, 3, 4};
+    for (unsigned j = 1; j <= 3; j++) {
+        const uint32_t flags = DS4_TP_VERIFY_MIN_P | (j << DS4_TP_VERIFY_SIBLING_SHIFT);
+        assert(!ds4_tp_send_verify_flags(&leader, 42, branch, 9, flags));
+        assert(!ds4_tp_send_verify_flags(&leader, 42, branch, j + 1, flags));
+        assert(ds4_tp_send_verify_flags(&leader, 42, branch, j + 2, flags));
+        assert(ds4_tp_recv_command(&worker, &cmd, err, sizeof(err)));
+        assert((uint32_t)cmd.value == flags && cmd.n_tokens == j + 2);
         ds4_tp_command_free(&cmd);
     }
     assert(!ds4_tp_send_verify_flags(&leader, 42, tokens, 3, DS4_TP_VERIFY_FLAGS + 1u));

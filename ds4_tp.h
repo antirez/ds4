@@ -32,6 +32,9 @@ enum {
     DS4_TP_GATES_PER_LAYER = 2,
     /* Includes the seed row as well as drafted tokens. */
     DS4_TP_BATCH_MAX_ROWS = 8,
+    DS4_TP_M5_COPY_ROWS = 16,
+    DS4_TP_M5_WINDOW_ROWS = 8192,
+    DS4_TP_M5_LATENT = 1536,
     DS4_TP_BATCH_GATES_PER_LAYER = 2,
 };
 
@@ -115,6 +118,10 @@ enum {
     DS4_TP_MODE_V41_DSPARK = 8u,
     DS4_TP_MODE_FULL_EXPERTS = 16u, /* optional, agreed independently */
     DS4_TP_MODE_V41_SPLIT_HEAD = 32u,
+    /* Paired Flash peers must agree on the exchange layout, prompt
+     * window and rewind boundaries before the first session starts. */
+    DS4_TP_MODE_M5_SPARK = 16777216u,
+    DS4_TP_MODE_M5_PACKED = 134217728u, /* MMQ heads and batched single-row exchanges */
 };
 /* Call on both engines before binding the GPU slab. Resident layouts and
  * shared-expert ownership must match before either rank can reduce results.
@@ -132,11 +139,17 @@ void ds4_tp_mark_failed(ds4_tp *tp);
  *   in  seq flags S * 8           written strictly after each in vector
  *   token slot    16              {seq u64, token i32, pad} leader->worker
  *   (gpu flags, then batch out/in:
- *    n_layer * BATCH_GATES_PER_LAYER * BATCH_MAX_ROWS * vec_bytes
- *    each, row partials for the speculative verify-block gates)
+ *    n_layer * BATCH_GATES_PER_LAYER * batch_rows * vec_bytes
+ *    each, row partials for the speculative verify-block gates.
+ *    Paired Spark windows also hold DS4_TP_M5_WINDOW_ROWS prompt rows.
+ *    For Flash, each prompt row includes space for the routed sum.)
  *
  * vec_bytes = n_embd * 4 (f32 partials, never quantized on the wire). */
+/* The default layout uses DS4_TP_BATCH_MAX_ROWS. Read the negotiated
+ * layout before allocating the engine slab. */
 uint64_t ds4_tp_slab_bytes(uint32_t n_layer, uint32_t n_embd);
+uint64_t ds4_tp_slab_size(const ds4_tp *tp);
+uint32_t ds4_tp_batch_rows(const ds4_tp *tp);
 uint64_t ds4_tp_slab_out_offset(const ds4_tp *tp, uint32_t layer, uint32_t gate);
 uint64_t ds4_tp_slab_in_offset(const ds4_tp *tp, uint32_t layer, uint32_t gate);
 uint64_t ds4_tp_slab_batch_out_offset(const ds4_tp *tp, uint32_t layer);
@@ -152,6 +165,9 @@ void ds4_tp_detach_slab(ds4_tp *tp);
  * Called from the GPU gate service thread.  Returns 0 on failure. */
 int ds4_tp_gate_exchange(ds4_tp *tp, uint32_t layer, uint32_t gate, uint64_t seq);
 
+/* Optional packed FP32 widths for the next synchronous Flash batch gate.
+ * Other transports keep exchanging the full registered row. */
+int ds4_tp_batch_gate_columns(ds4_tp *tp, uint32_t layer, uint32_t left, uint32_t right);
 /* Verify-block batch gate: exchange `rows` row partials for one layer in one
  * bulk RDMA transfer, with a symmetric TCP transfer as fallback. Called from
  * the GPU gate service thread. */
@@ -171,6 +187,15 @@ int ds4_tp_batch_block_end(ds4_tp *tp);
  * RDMA, with interleaved 2MB TCP rounds as fallback (see ds4_tp.c). */
 int ds4_tp_big_gate_exchange(ds4_tp *tp, uint32_t layer, uint64_t seq,
                              const void *out, void *in, uint64_t bytes);
+
+/* Paired Flash only. Negotiate direct access to both prompt windows
+ * before using them to exchange complementary ranges of complete rows. */
+int ds4_tp_agree_prompt_split(ds4_tp *tp, bool local);
+bool ds4_tp_prompt_split_active(const ds4_tp *tp);
+/* Both ranks agree on the step, expert plan, lengths and byte offset
+ * before writing into the registered prompt windows. */
+int ds4_tp_exchange_prompt(ds4_tp *tp, uint32_t step, uint32_t left, uint32_t right,
+                           uint64_t plan, uint32_t skip);
 
 /* Lockstep mirroring (leader side) and worker loop primitives. */
 typedef struct {
@@ -243,6 +268,7 @@ typedef enum {
     DS4_TP_FRAME_SYNC_CHECKPOINT = 22,
     DS4_TP_FRAME_DSPARK_DRAFT = 23,
     DS4_TP_FRAME_SPEC_RESTORE = 24,
+    DS4_TP_FRAME_M5_DRAFT = 25,
 } ds4_tp_frame_type;
 
 typedef struct {
@@ -299,8 +325,16 @@ int ds4_tp_send_verify(ds4_tp *tp, uint64_t session_id,
  * starts with the seed, so the proposal rows are drafts[1..]. */
 #define DS4_TP_VERIFY_DSPARK_TP 2u
 #define DS4_TP_VERIFY_DSPARK_SEED 4u
+/* Mistral 5 only. Exchange conservative min-p candidate lists,
+ * then transfer the full committed row as for a greedy split. */
+#define DS4_TP_VERIFY_MIN_P 8u
+/* For min-p on the Spark pair only, the last physical row may
+ * replace main path row 1, 2 or 3. Zero denotes a linear block. */
+#define DS4_TP_VERIFY_SIBLING_SHIFT 4u
+#define DS4_TP_VERIFY_SIBLING (3u << DS4_TP_VERIFY_SIBLING_SHIFT)
 #define DS4_TP_VERIFY_FLAGS \
-    (DS4_TP_VERIFY_HEAD_SPLIT | DS4_TP_VERIFY_DSPARK_TP | DS4_TP_VERIFY_DSPARK_SEED)
+    (DS4_TP_VERIFY_HEAD_SPLIT | DS4_TP_VERIFY_DSPARK_TP | DS4_TP_VERIFY_DSPARK_SEED | \
+     DS4_TP_VERIFY_MIN_P | DS4_TP_VERIFY_SIBLING)
 int ds4_tp_send_verify_flags(ds4_tp *tp, uint64_t session_id,
                              const int *drafts, uint32_t n, uint32_t flags);
 
@@ -342,6 +376,22 @@ int ds4_tp_small_exchange(ds4_tp *tp, const void *mine, void *peer, uint32_t byt
 float *ds4_tp_head_row_out(ds4_tp *tp);
 int ds4_tp_head_row_send(ds4_tp *tp, uint32_t row, uint32_t floats);
 int ds4_tp_head_row_recv(ds4_tp *tp, uint32_t row, float *dst, uint32_t floats);
+
+/* A Flash proposal uses the head-row buffers while no verify block is
+ * active. Write ds4_tp_head_row_out() before each send. Consume the
+ * returned row before sending the next request or reply. */
+enum {
+    DS4_TP_M5_DRAFT_EH,
+    DS4_TP_M5_DRAFT_Q,
+    DS4_TP_M5_DRAFT_OUT,
+    DS4_TP_M5_DRAFT_SHARED,
+    DS4_TP_M5_DRAFT_STAGES
+};
+bool ds4_tp_m5_draft_available(const ds4_tp *tp);
+int ds4_tp_m5_draft_begin(ds4_tp *tp, uint64_t session_id);
+int ds4_tp_m5_draft_send(ds4_tp *tp, uint32_t stage, uint32_t floats);
+const float *ds4_tp_m5_draft_recv(ds4_tp *tp, uint32_t stage, uint32_t floats);
+
 int ds4_tp_send_verify_commit(ds4_tp *tp, int32_t mode, int32_t token_count);
 int ds4_tp_recv_verify_commit(ds4_tp *tp, int32_t *mode, int32_t *token_count);
 

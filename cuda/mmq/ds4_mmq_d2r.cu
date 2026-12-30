@@ -3039,7 +3039,8 @@ int ds4_mmq_iq2_xxs_moe_d2r_fused_launch(
 // Reads the kind-5 aligned artifact (CUDA_DERIVED_Q8_0_ALIGNED_DENSE, weight
 // server --repack-q8-aligned, ADDITIVE) in place: [half dq[nblk]][pad to 64B]
 // [int8 qs[nblk*32]], nblk = M*K/32, raw (row-major) block order.  m128n128
-// CTA, 16 warps (8 row x 2 col, one CTA/SM), 3-stage rings at k64 cadence
+// CTA, 16 warps (8 row x 2 col, one CTA/SM). The aligned artifact uses
+// three stages and the packed Flash prompt uses four. Ring buffers run at k64
 // with a single barrier per iter (wait -> sync -> issue), split q8 staging
 // (d4 headers @k128 + 64 B qs halves @k64, both 80 B padded rows), t-phased
 // mma.m16n8k32.s8 with per-k32 float fold.
@@ -3063,26 +3064,24 @@ namespace {
 namespace dq8 {
 
 constexpr int kDqMTile   = 128;
-constexpr int kDqNTile   = 128;
 constexpr int kDqRowWarps = 8;
 constexpr int kDqColWarps = 2;
 constexpr int kDqWarps   = kDqRowWarps * kDqColWarps;
 constexpr int kDqThreads = 32 * kDqWarps;
-constexpr int kDqStages  = 3;
 constexpr int kDqRowPad  = 80;  // 64 B payload + 16 B: 20-int ldmatrix stride rotates banks
-constexpr int kDqNFrag   = kDqNTile / 8;
-constexpr int kDqNFragPerWarp = kDqNFrag / kDqColWarps;
 
-constexpr size_t kDqSmemWQBytes  = (size_t)kDqStages * kDqMTile * kDqRowPad;
-constexpr size_t kDqSmemQ8QBytes = (size_t)kDqStages * kDqNTile * kDqRowPad;
-constexpr size_t kDqSmemQ8HBytes = (size_t)kDqStages * kDqNTile * 16;
-constexpr size_t kDqSmemWDBytes  = (size_t)kDqStages * kDqMTile * sizeof(uint32_t);
-constexpr size_t kDqSmemWQOff  = 0;
-constexpr size_t kDqSmemQ8QOff = kDqSmemWQOff + kDqSmemWQBytes;
-constexpr size_t kDqSmemQ8HOff = kDqSmemQ8QOff + kDqSmemQ8QBytes;
-constexpr size_t kDqSmemWDOff  = kDqSmemQ8HOff + kDqSmemQ8HBytes;
-constexpr size_t kDqSmemTotalBytes = kDqSmemWDOff + kDqSmemWDBytes;
-static_assert(kDqSmemTotalBytes <= 99ull * 1024ull, "dense D2R dynamic smem exceeds sm limit");
+// Four stages let a Flash prompt overlap three K tiles with the
+// current product. Keep the existing aligned-weight kernel at three.
+template<bool Prompt, int kDqNTile>
+struct alignas(16) DenseQ8Storage {
+    static_assert(kDqNTile % (8 * kDqColWarps) == 0 && kDqNTile <= 128);
+    static constexpr int stages = Prompt ? 4 : 3;
+    int8_t wq[stages][kDqMTile][kDqRowPad];
+    int8_t q8q[stages][kDqNTile][kDqRowPad];
+    float q8h[stages][kDqNTile][4];
+    uint32_t wd[stages][kDqMTile];
+};
+static_assert(sizeof(DenseQ8Storage<true, 128>) <= 99ull * 1024ull, "dense D2R dynamic smem exceeds sm limit");
 
 struct DenseQ8Params {
     const char *wd_row0;       // dq plane at cta_row0 (row stride nb*2 = K/16)
@@ -3092,6 +3091,10 @@ struct DenseQ8Params {
     uint32_t wq_row_stride;    // K bytes
     int k64_iters;
     int k128_iters;
+    int split;
+    float *dst;
+    int dst_m;
+    int dst_n;
 };
 
 __device__ __forceinline__ void dq8_cp_async_4B(void *dst, const void *src, bool pred) {
@@ -3112,15 +3115,17 @@ __device__ __forceinline__ void dq8_cp_async_4B(void *dst, const void *src, bool
 #endif
 }
 
+template<int Stages, int kDqNTile>
 __device__ __forceinline__ void dq8_issue_q8_qs(
-        int8_t (&s_q8q)[kDqStages][kDqNTile][kDqRowPad],
+        int8_t (&s_q8q)[Stages][kDqNTile][kDqRowPad],
         const DenseQ8Params &p, int k64_iter) {
     const bool pred = k64_iter < p.k64_iters;
     const char *base = p.q8_tile +
                        (uint64_t)(k64_iter >> 1) * p.q8_k128_stride_bytes +
                        16u + (uint64_t)(k64_iter & 1) * 64u;
-    const int buf = k64_iter % kDqStages;
+    const int buf = k64_iter % Stages;
     const int chunk = d2r_tid();
+    if (chunk >= kDqNTile * 4) return;
     const int col = chunk >> 2;
     const int h = chunk & 3;
     void *dst = &s_q8q[buf][col][h * 16];
@@ -3128,8 +3133,9 @@ __device__ __forceinline__ void dq8_issue_q8_qs(
     cp_async_16B(dst, src, pred);
 }
 
+template<int Stages, int kDqNTile>
 __device__ __forceinline__ void dq8_issue_q8_hdr(
-        float (&s_q8h)[kDqStages][kDqNTile][4],
+        float (&s_q8h)[Stages][kDqNTile][4],
         const DenseQ8Params &p, int k128_iter) {
     if (d2r_tid() >= kDqNTile) {
         return;
@@ -3137,17 +3143,18 @@ __device__ __forceinline__ void dq8_issue_q8_hdr(
     const bool pred = k128_iter < p.k128_iters;
     const char *base = p.q8_tile + (uint64_t)k128_iter * p.q8_k128_stride_bytes;
     const int col = d2r_tid();
-    void *dst = &s_q8h[k128_iter % kDqStages][col][0];
+    void *dst = &s_q8h[k128_iter % Stages][col][0];
     const void *src = base + (uint64_t)col * sizeof(block_q8_1_mmq);
     cp_async_16B(dst, src, pred);
 }
 
+template<int Stages>
 __device__ __forceinline__ void dq8_issue_w(
-        int8_t (&s_wq)[kDqStages][kDqMTile][kDqRowPad],
-        uint32_t (&s_wd)[kDqStages][kDqMTile],
+        int8_t (&s_wq)[Stages][kDqMTile][kDqRowPad],
+        uint32_t (&s_wd)[Stages][kDqMTile],
         const DenseQ8Params &p, int k64_iter) {
     const bool pred = k64_iter < p.k64_iters;
-    const int wst = k64_iter % kDqStages;
+    const int wst = k64_iter % Stages;
     const char *wq = p.wq_row0 + (uint64_t)k64_iter * 64u;
     const char *wd = p.wd_row0 + (uint64_t)k64_iter * 4u;
     const uint32_t wq_row_stride = p.wq_row_stride;
@@ -3165,48 +3172,65 @@ __device__ __forceinline__ void dq8_issue_w(
     }
 }
 
-template <typename TileA, typename TileB, typename TileC>
+template <bool Prompt, bool Split, typename TileA, typename TileB, typename TileC, int Stages, int kDqNTile>
 __device__ __forceinline__ void dq8_mainloop(
-        float (&acc)[kDqNFragPerWarp][4],
-        float (&s_q8h)[kDqStages][kDqNTile][4],
-        int8_t (&s_q8q)[kDqStages][kDqNTile][kDqRowPad],
-        int8_t (&s_wq)[kDqStages][kDqMTile][kDqRowPad],
-        uint32_t (&s_wd)[kDqStages][kDqMTile],
+        float (&acc)[kDqNTile / (8 * kDqColWarps)][4],
+        float (&s_q8h)[Stages][kDqNTile][4],
+        int8_t (&s_q8q)[Stages][kDqNTile][kDqRowPad],
+        int8_t (&s_wq)[Stages][kDqMTile][kDqRowPad],
+        uint32_t (&s_wd)[Stages][kDqMTile],
         const DenseQ8Params &p) {
     static_assert(TileC::ne == 4, "expected m16n8 s32 accumulator fragment");
     const int k64_iters = p.k64_iters;
     const int lane = d2r_lane();
     const int group = lane >> 2;
     const int wrow = (d2r_warp() >> 1) * 16;
+    constexpr int kDqNFragPerWarp = kDqNTile / (8 * kDqColWarps);
     const int nf0 = (d2r_warp() & 1) * kDqNFragPerWarp;
     const int c0 = TileC::get_j(0);
     const int c1 = TileC::get_j(1);
 
-    dq8_issue_w(s_wq, s_wd, p, 0);
-    dq8_issue_q8_qs(s_q8q, p, 0);
-    dq8_issue_q8_hdr(s_q8h, p, 0);
-    cp_async_commit();
-    dq8_issue_w(s_wq, s_wd, p, 1);
-    dq8_issue_q8_qs(s_q8q, p, 1);
-    dq8_issue_q8_hdr(s_q8h, p, 1);
-    cp_async_commit();
+#pragma unroll
+    for (int i = 0; i < Stages - 1; ++i) {
+        dq8_issue_w(s_wq, s_wd, p, i);
+        dq8_issue_q8_qs(s_q8q, p, i);
+        dq8_issue_q8_hdr(s_q8h, p, i);
+        cp_async_commit();
+    }
 
+    constexpr int group_steps = Prompt ? 4 : 1;
+#pragma unroll group_steps
     for (int i = 0; i < k64_iters; ++i) {
-        // wait -> barrier -> issue: the barrier both publishes stage i CTA-wide
-        // and proves all warps finished stage i-1, whose buffer ((i-1)%3 ==
-        // (i+2)%3) the issues below overwrite.
-        cp_async_wait_group<1>();
+        // Publish stage i to every warp before recycling stage i-1.
+        cp_async_wait_group<Stages - 2>();
         __syncthreads();
-        dq8_issue_w(s_wq, s_wd, p, i + 2);
-        dq8_issue_q8_qs(s_q8q, p, i + 2);
+        dq8_issue_w(s_wq, s_wd, p, i + Stages - 1);
+        dq8_issue_q8_qs(s_q8q, p, i + Stages - 1);
         if ((i & 1) == 0) {
-            dq8_issue_q8_hdr(s_q8h, p, (i >> 1) + 2);
+            dq8_issue_q8_hdr(s_q8h, p, (i >> 1) + Stages - 1);
         }
         cp_async_commit();
 
-        const int wst = i % kDqStages;
-        const int qbuf = i % kDqStages;
-        const int hbuf = (i >> 1) % kDqStages;
+        // Each thread owns the same elements throughout the tile.
+        // Save the prefix in its final location, just as a Stream-K
+        // CTA would write to the fixup buffer, then restart from zero.
+        if constexpr (Split) {
+            if (i == p.split) {
+#pragma unroll
+                for (int nf = 0; nf < kDqNFragPerWarp; ++nf) {
+#pragma unroll
+                    for (int l = 0; l < TileC::ne; ++l) {
+                        const int col = (nf0 + nf) * 8 + TileC::get_j(l);
+                        const int row = wrow + TileC::get_i(l);
+                        if (col < p.dst_n) p.dst[col * p.dst_m + row] = acc[nf][l];
+                        acc[nf][l] = 0.0f;
+                    }
+                }
+            }
+        }
+        const int wst = i % Stages;
+        const int qbuf = i % Stages;
+        const int hbuf = (i >> 1) % Stages;
         const uint32_t dw0_bits = s_wd[wst][wrow + group];
         const uint32_t dw1_bits = s_wd[wst][wrow + group + 8];
         const float2 dw0 = __half22float2(*reinterpret_cast<const half2 *>(&dw0_bits));
@@ -3231,31 +3255,38 @@ __device__ __forceinline__ void dq8_mainloop(
                 ggml_cuda_mma::mma(C, A, B);
                 const float da0 = s_q8h[hbuf][(nf0 + nf) * 8 + c0][tq8];
                 const float da1 = s_q8h[hbuf][(nf0 + nf) * 8 + c1][tq8];
-                acc[nf][0] = fmaf((float)C.x[0], dwr0 * da0, acc[nf][0]);
-                acc[nf][1] = fmaf((float)C.x[1], dwr0 * da1, acc[nf][1]);
-                acc[nf][2] = fmaf((float)C.x[2], dwr1 * da0, acc[nf][2]);
-                acc[nf][3] = fmaf((float)C.x[3], dwr1 * da1, acc[nf][3]);
+                if constexpr (Prompt) {
+                    // Match the MMQ dot product, including its rounding before
+                    // the fused multiply-add with the activation scale.
+                    acc[nf][0] = __fmaf_rn(__fmul_rn((float)C.x[0], dwr0), da0, acc[nf][0]);
+                    acc[nf][1] = __fmaf_rn(__fmul_rn((float)C.x[1], dwr0), da1, acc[nf][1]);
+                    acc[nf][2] = __fmaf_rn(__fmul_rn((float)C.x[2], dwr1), da0, acc[nf][2]);
+                    acc[nf][3] = __fmaf_rn(__fmul_rn((float)C.x[3], dwr1), da1, acc[nf][3]);
+                } else {
+                    acc[nf][0] = fmaf((float)C.x[0], dwr0 * da0, acc[nf][0]);
+                    acc[nf][1] = fmaf((float)C.x[1], dwr0 * da1, acc[nf][1]);
+                    acc[nf][2] = fmaf((float)C.x[2], dwr1 * da0, acc[nf][2]);
+                    acc[nf][3] = fmaf((float)C.x[3], dwr1 * da1, acc[nf][3]);
+                }
             }
         }
     }
 }
 
+template <bool Prompt, bool Split, int kDqNTile>
 __global__ __launch_bounds__(kDqThreads, 1)
 void dense_q8_d2r_kernel(const char * __restrict__ wd_plane,
                          const char * __restrict__ wq_plane,
                          const block_q8_1_mmq * __restrict__ q8,
                          float * __restrict__ out,
-                         int M, int N, int K, int group_m) {
+                         int M, int N, int K, int group_m, int blocks) {
 #if defined(TURING_MMA_AVAILABLE)
     using tile_A = ggml_cuda_mma::tile<16, 8, int>;
     using tile_B = ggml_cuda_mma::tile<8, 8, int>;
     using tile_C = ggml_cuda_mma::tile<16, 8, int>;
 
     extern __shared__ __align__(16) char dq8_smem[];
-    auto &s_wq  = *reinterpret_cast<int8_t (*)[kDqStages][kDqMTile][kDqRowPad]>(dq8_smem + kDqSmemWQOff);
-    auto &s_q8q = *reinterpret_cast<int8_t (*)[kDqStages][kDqNTile][kDqRowPad]>(dq8_smem + kDqSmemQ8QOff);
-    auto &s_q8h = *reinterpret_cast<float (*)[kDqStages][kDqNTile][4]>(dq8_smem + kDqSmemQ8HOff);
-    auto &s_wd  = *reinterpret_cast<uint32_t (*)[kDqStages][kDqMTile]>(dq8_smem + kDqSmemWDOff);
+    auto &storage = *reinterpret_cast<DenseQ8Storage<Prompt, kDqNTile> *>(dq8_smem);
 
     // Grouped supertile order: group_m row-tiles stay L2-hot while col tiles
     // stream past them.
@@ -3274,6 +3305,10 @@ void dense_q8_d2r_kernel(const char * __restrict__ wd_plane,
     const int cta_row0 = pid_m * kDqMTile;
     const int col_lo = pid_n * kDqNTile;
 
+    if constexpr (Prompt) {
+        q8 += (uint64_t)blockIdx.z * N * (K / 128);
+        out += (uint64_t)blockIdx.z * N * M;
+    }
     DenseQ8Params p;
     p.wd_row0 = wd_plane + (uint64_t)cta_row0 * (uint64_t)(K >> 4);
     p.wq_row0 = wq_plane + (uint64_t)cta_row0 * (uint64_t)K;
@@ -3283,10 +3318,23 @@ void dense_q8_d2r_kernel(const char * __restrict__ wd_plane,
     p.wq_row_stride = (uint32_t)K;
     p.k64_iters = K >> 6;
     p.k128_iters = K >> 7;
+    if constexpr (Split) {
+        const int tiles = num_m * num_n;
+        const int tile = pid_m * num_n + pid_n;
+        const int next = (tile * blocks) / tiles + 1;
+        const int steps = K / MMQ_ITER_K;
+        const int split = next * tiles * steps / blocks - tile * steps;
+        p.split = split > 0 && split < steps ? split * (MMQ_ITER_K / 64) : -1;
+        p.dst = out + (uint64_t)col_lo * M + cta_row0;
+        p.dst_m = M;
+        p.dst_n = N - col_lo;
+    }
 
+    constexpr int kDqNFragPerWarp = kDqNTile / (8 * kDqColWarps);
     float acc[kDqNFragPerWarp][tile_C::ne] = {};
 
-    dq8_mainloop<tile_A, tile_B, tile_C>(acc, s_q8h, s_q8q, s_wq, s_wd, p);
+    dq8_mainloop<Prompt, Split, tile_A, tile_B, tile_C>(
+        acc, storage.q8h, storage.q8q, storage.wq, storage.wd, p);
 
     // Column-major out [N][M]; rows always in range (M % 128 == 0 validated).
     // The isfinite guard preserves the sanitize contract of the mmq path.
@@ -3300,13 +3348,16 @@ void dense_q8_d2r_kernel(const char * __restrict__ wd_plane,
             const int row = out_row0 + tile_C::get_i(l);
             const int col = col_frag0 + tile_C::get_j(l);
             if (col < N) {
+                if constexpr (Split) {
+                    if (p.split > 0) acc[nf][l] += __fadd_rn(0.0f, out[(uint64_t)col * M + row]);
+                }
                 const float v = isfinite(acc[nf][l]) ? acc[nf][l] : 0.0f;
                 out[(uint64_t)col * (uint64_t)M + (uint64_t)row] = v;
             }
         }
     }
 #else
-    GGML_UNUSED_VARS(wd_plane, wq_plane, q8, out, M, N, K, group_m);
+    GGML_UNUSED_VARS(wd_plane, wq_plane, q8, out, M, N, K, group_m, blocks);
     NO_DEVICE_CODE;
 #endif
 }
@@ -3329,23 +3380,25 @@ bool ds4_mmq_q8_0_dense_d2r_available(int cc) {
 // (D4 layout, [k128][col] with stride N, over-allocated by >= 128 blocks for
 // the guarded last col tile - the mmq Y buffer's own mmq_x_max slack covers
 // this).  out is column-major [N][M] f32, every element written.
-int ds4_mmq_q8_0_dense_d2r_launch(
+template <bool Prompt, bool Split, int kDqNTile = 128>
+static int dense_q8_launch(
         const void *W_aligned, const void *q8, float *out,
-        int M, int N, int K, cudaStream_t stream) {
+        int M, int N, int K, int batches, int blocks, cudaStream_t stream, unsigned scale_offset = 0) {
     using namespace dq8;
+    const char *tag = Prompt ? "ds4_mmq_q8_0_prompt_d2r_launch" : "ds4_mmq_q8_0_dense_d2r_launch";
     if (!W_aligned || !q8 || !out ||
         M <= 0 || (M % kDqMTile) != 0 || N <= 0 || K <= 0 ||
-        (K % 1024) != 0 || (K >> 6) < kDqStages) {
-        fprintf(stderr, "ds4_mmq_q8_0_dense_d2r_launch: bad args M=%d N=%d K=%d\n", M, N, K);
+        batches < 1 || batches > 65535 || K % (Prompt ? 512 : 1024) || (K >> 6) < DenseQ8Storage<Prompt, kDqNTile>::stages) {
+        fprintf(stderr, "%s: bad args M=%d N=%d K=%d\n", tag, M, N, K);
         return -1;
     }
     static int smem_opted = 0;
     if (!smem_opted) {
         const cudaError_t aerr = cudaFuncSetAttribute(
-            dense_q8_d2r_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-            (int)kDqSmemTotalBytes);
+            dense_q8_d2r_kernel<Prompt, Split, kDqNTile>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+            (int)sizeof(DenseQ8Storage<Prompt, kDqNTile>));
         if (aerr != cudaSuccess) {
-            fprintf(stderr, "ds4_mmq_q8_0_dense_d2r_launch: smem opt-in failed: %s\n",
+            fprintf(stderr, "%s: smem opt-in failed: %s\n", tag,
                     cudaGetErrorString(aerr));
             return -2;
         }
@@ -3353,22 +3406,56 @@ int ds4_mmq_q8_0_dense_d2r_launch(
     }
     const uint64_t nblk = (uint64_t)M * (uint64_t)(K / 32);
     const uint64_t dq_bytes = (nblk * 2u + 63u) & ~63ull;
-    const char *wd_plane = (const char *)W_aligned;
-    const char *wq_plane = (const char *)W_aligned + dq_bytes;
-    // Grouped-order sweep verdicts from the proto: shallow K prefers
-    // ungrouped (down/q_b group_m=1), K=4096 prefers 4.
-    const int group_m = (K <= 2048) ? 1 : 4;
+    // M5 reuses the decode cache (codes then scales). The original
+    // kind-5 artifact has the opposite layout.
+    const char *base = (const char *)W_aligned;
+    const char *wd_plane = base;
+    if (Prompt) wd_plane += scale_offset ? scale_offset : (uint64_t)M * K;
+    const char *wq_plane = base + (Prompt ? 0 : dq_bytes);
+    // The aligned artifact prefers groups of four at K=4096.
+    // The tiled prompt path favors streaming one row tile at a time.
+    const int group_m = (Prompt || K <= 2048) ? 1 : 4;
     const int num_m = M / kDqMTile;
     const int num_n = (N + kDqNTile - 1) / kDqNTile;
-    const dim3 grid((unsigned)(num_m * num_n), 1, 1);
+    const dim3 grid((unsigned)(num_m * num_n), 1, batches);
     const dim3 block(32, kDqWarps, 1);
-    dense_q8_d2r_kernel<<<grid, block, kDqSmemTotalBytes, stream>>>(
-        wd_plane, wq_plane, (const block_q8_1_mmq *)q8, out, M, N, K, group_m);
+    dense_q8_d2r_kernel<Prompt, Split, kDqNTile><<<grid, block, sizeof(DenseQ8Storage<Prompt, kDqNTile>), stream>>>(
+        wd_plane, wq_plane, (const block_q8_1_mmq *)q8, out, M, N, K, group_m, blocks);
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
-        fprintf(stderr, "ds4_mmq_q8_0_dense_d2r_launch: launch failed: %s\n",
+        fprintf(stderr, "%s: launch failed: %s\n", tag,
                 cudaGetErrorString(err));
         return -3;
     }
     return 0;
+}
+
+int ds4_mmq_q8_0_dense_d2r_launch(
+        const void *W_aligned, const void *q8, float *out,
+        int M, int N, int K, cudaStream_t stream) {
+    return dense_q8_launch<false, false>(W_aligned, q8, out, M, N, K, 1, 1, stream);
+}
+
+int ds4_mmq_q8_0_prompt_d2r_launch(
+        const void *packed, const void *q8, float *out,
+        int M, int N, int K, int batches, int blocks, int width, cudaStream_t stream, unsigned scale_offset) {
+    if (width < 16 || width > 128 || N <= 8 || N > 512 || blocks < 1 ||
+        (int64_t)blocks > (int64_t)(M / 128) * ((N + width - 1) / width)) return -1;
+    auto launch = [&](auto tile) {
+        constexpr int cols = decltype(tile)::value;
+        if (blocks > 1)
+            return dense_q8_launch<true, true, cols>(packed, q8, out, M, N, K, batches, blocks, stream, scale_offset);
+        return dense_q8_launch<true, false, cols>(packed, q8, out, M, N, K, batches, blocks, stream, scale_offset);
+    };
+    switch (width) {
+        case  16: return launch(std::integral_constant<int, 16>{});
+        case  32: return launch(std::integral_constant<int, 32>{});
+        case  48: return launch(std::integral_constant<int, 48>{});
+        case  64: return launch(std::integral_constant<int, 64>{});
+        case  80: return launch(std::integral_constant<int, 80>{});
+        case  96: return launch(std::integral_constant<int, 96>{});
+        case 112: return launch(std::integral_constant<int, 112>{});
+        case 128: return launch(std::integral_constant<int, 128>{});
+        default: return -1;
+    }
 }

@@ -144,12 +144,157 @@ sizes and any `--prefill-chunk` overrides on both sides. For V4.1, five or more
 ready sessions use native batched decode; smaller groups run in order.
 Use `--batched-session 8` on the server and allow memory for all eight contexts.
 Flash 0731 network sessions currently run in order, without native batching.
-CUDA network TP does not support vision or other model/quant layouts.
+The DeepSeek CUDA network TP configurations above are text-only.
+
+### Mistral 5 Flash Q8_0 + Q2_K on two Sparks
+
+Use one GB10 per rank, the same GGUF on each host and the same build
+on both. CUDA network TP requires leaving `--quality` off. These commands
+run the model with resident weights. The coordinator maps about 79 GiB
+of weights and the worker about 77 GiB. Allow additional memory for the
+vision encoder, context, projection caches and registered transfer buffers.
+
+```sh
+# On both hosts, set the path and the coordinator's direct-link address.
+model=gguf/NemoChonk-Flash-422B-A24B-Preview-Q8_0-Q2_K.gguf
+leader=172.31.250.1
+
+# Coordinator
+./ds4-server --cuda -m "$model" --ctx 16384 --prefill-chunk 8192 \
+  --tensor-parallel --role coordinator --listen "$leader" 9911 \
+  --transport rdma --mtp --mtp-draft 15 --port 8000
+
+# Worker
+./ds4 --cuda -m "$model" --ctx 16384 --prefill-chunk 8192 \
+  --tensor-parallel --role worker --coordinator "$leader" 9911 --transport rdma
+```
+
+The coordinator listens on loopback by default. Keep the context and
+prefill settings in sync. The 16,384-token context includes the prompt,
+cached history and generated response. Check the startup logs for
+`20/40 heads per layer`, `188 decode gates` and `tiled Q2_K experts`.
+The prompt window requires registered buffers and tiled expert dispatch
+on both ranks. Check for `prefill_cap=8192` after the handshake. Use a
+smaller chunk on both hosts if memory is tight.
+
+With two direct RoCE links on Linux, pass both local device names in
+matching link order, for example `--rdma-device mlx5_0,mlx5_1` on each
+host. Check the RoCE v2 GIDs and connectivity on each link first. A
+single `--rdma-gid-index` must work on both local ports. Both ranks must
+agree on the device count. With the RDMA command mailbox active, large
+prompt and verification transfers can use both links. The receiver waits
+for both completions. A single device still works. For TCP, change the
+transport on both hosts and omit the verbs options.
+
+#### Prefill and prompt reuse
+
+The two ranks split GDP heads, attention queries and FFN work. During
+prefill, full 512-token tiles retain the reduction order of an individual
+512-token chunk. A final partial tile runs separately. The experts can
+reuse their weights across the larger batch. Both ranks exchange the
+Q8_1 blocks used by the next Q8_0 projection when the shape allows it.
+This transfers 36 bytes per 32 values in place of 128 bytes of FP32.
+
+The tiled Q2_K path rearranges each rank's private weights at startup.
+For uneven routing, a rank can send work for up to two busy experts to
+its peer. Each result goes back to its original top-k position before
+the contributions are added. Sparse kernels skip exact zeros and fall
+back to the regular kernel if the compact representation does not fit.
+The GGUF on disk is unchanged.
+
+A live text session can retain up to 32 checkpoints, including up to
+four chunk boundaries. For example, an 8,192-token chunk can keep 15
+interior checkpoints spaced 512 tokens apart. After an edit, both ranks
+restore a matching boundary compatible with the new reduction schedule.
+The coordinator recomputes logits from the saved residual when needed.
+A full retry can also use the previous answer as proposals, subject to
+target verification.
+
+A sharded GDP checkpoint on disk stores the token history. Restoring it
+replays the tokens on both nodes. Use separate disk cache directories
+for TP and single-GPU runs.
+
+#### Optional MTP acceleration
+
+`--mtp-draft 15` allows up to 15 proposals after the first token. The
+predictor can copy a matching suffix from the session or shorten an
+uncertain draft. The target model verifies proposals. The two ranks
+restore GDP state, convolution history and KV rows for the accepted
+prefix. Only committed tokens advance the request's random generator.
+
+To accelerate proposals, install NumPy and run these commands on the
+coordinator **before** starting the server. The optional PCA file is
+about 131 MiB. Regenerate it for each GGUF.
+
+```sh
+python3 gguf-tools/mistral5_draft_pca.py "$model" gguf/flash-q8-draft.pca
+export DS4_M5_DRAFT_PCA="$PWD/gguf/flash-q8-draft.pca"
+```
+
+Check the log for `PCA-256`. A missing or incompatible file falls back
+to the full draft head. The shortlist changes proposals only. The target
+still scores the full vocabulary. For acceptance statistics at session
+close use `--mtp-timing` in place of `--mtp`. Omit the MTP options for
+ordinary decoding.
+
+At temperature 1 with top-k disabled, top-p 1 and `0.02 <= min_p < 1`,
+the RDMA mailbox can exchange only candidates within four logit units
+of each local maximum. The coordinator restores token ID order before
+sampling. Overflow and nonfinite scores trigger a full exchange. With
+PCA and enough scratch space, a spare row can verify an alternative
+proposal from the same prefix. The target samples once at that position.
+The Mistral 5 default `min_p=0.005` uses the full exchange and skips the
+alternative row. PCA can still accelerate proposals.
+
+See the [GB10 benchmark](../speed-bench/mistral5_gb10.md) for timings,
+response checks and the difference between the two sampling cutoffs.
+
+#### Which weights can use these paths?
+
+The resident CUDA split depends on tensor shapes. Mistral 5 Nano can
+divide its 24 GDP heads and split the shared FFN and vocabulary. The
+wider verification window and dual-link transfers require Flash on
+two GB10 GPUs. SSD streaming skips the resident split.
+
+The 8,192-token window also requires 512 experts with 10 selected per
+token, 5,632 hidden units and Q2_K up and down expert matrices of
+1,536 × 7,168 and 7,168 × 1,536 throughout the routed layers. Mixed
+IQ2_XXS/Q2_K, TQ2 and MXFP4 Flash weights use the regular expert path.
+A Q2_K tensor in a different model family does not enable these kernels.
+
+### Mistral 5 Flash MXFP4 on two Sparks
+
+The 422B MXFP4 model needs about 120 GiB of weights per rank before
+the image encoder and runtime buffers. Use SSD streaming on both nodes.
+Each rank reads only its half of the routed experts and caches them on
+its own GPU. Both nodes need the complete GGUF on local SSD and the same
+build. The options below give each rank a 61.36 GiB expert cache.
+
+```sh
+# On both machines, set the path and the coordinator's direct-link address.
+model=gguf/NemoChonk-Flash-422B-A24B-Preview-Q8_0-MXFP4.gguf
+leader=172.31.250.1
+
+# Worker
+./ds4 --cuda -m "$model" --ctx 8192 --prefill-chunk 512 \
+  --tensor-parallel --role worker --coordinator "$leader" 9911 \
+  --transport rdma --ssd-streaming --ssd-streaming-cache-experts 5632
+
+# Coordinator
+./ds4-server --cuda -m "$model" --ctx 8192 --prefill-chunk 512 \
+  --tensor-parallel --role coordinator --listen "$leader" 9911 \
+  --transport rdma --ssd-streaming --ssd-streaming-cache-experts 5632
+```
+
+Check both logs for `50/50 expert ownership, rdma transport`. The HTTP
+server listens on loopback by default. CUDA network TP with SSD streaming
+is specific to Mistral 5 and requires leaving `--quality` off.
 
 ## DeepSeek V4.1 Flash 1214
 
-On two Sparks, download `ds41f-q2` on each machine and use the commands
-above with the address of the coordinator on your direct link. On two Macs,
+On two Sparks, download `ds41f-q2` on each machine and use the
+[DeepSeek TP commands](#tensor-parallelism-between-two-sparks) with
+the coordinator's direct-link address. On two Macs,
 download `ds41f-tq2` on each, replace `--cuda` with `--metal` and use
 `-m gguf/DeepSeek-V4.1-Flash-1214-TQ2-TQ2_5-layer.gguf` on both sides.
 

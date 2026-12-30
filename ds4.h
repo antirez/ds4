@@ -357,6 +357,8 @@ ds4_context_memory ds4_context_memory_estimate_with_prefill_mode(
         int ctx_size,
         uint32_t prefill_chunk,
         bool ssd_streaming);
+/* Use the negotiated prompt window when a TP pair has been bound. */
+ds4_context_memory ds4_engine_context_memory(const ds4_engine *e, int ctx_size);
 bool ds4_log_is_tty(FILE *fp);
 void ds4_log(FILE *fp, ds4_log_type type, const char *fmt, ...);
 int ds4_engine_generate_argmax(ds4_engine *e, const ds4_tokens *prompt,
@@ -503,6 +505,8 @@ ds4_session_rewrite_result ds4_session_rewrite_from_common(
         ds4_session *s, const ds4_tokens *prompt, int common,
         char *err, size_t errlen);
 int ds4_session_common_prefix(ds4_session *s, const ds4_tokens *prompt);
+/* Restorable prompt or chunk length within the common token prefix, or zero. */
+int ds4_session_prompt_checkpoint(const ds4_session *s, int prompt_len, int common);
 bool ds4_session_checkpoint_valid(const ds4_session *s);
 /* Test helpers (ds4-test): allocate a session shell holding only the given
  * checkpoint tokens, for server-side routing/probe unit tests.  Not usable
@@ -623,9 +627,11 @@ int ds4_session_glm_tp_spec_cycle(ds4_session *s, int token, int limit,
  * DS4_TP_DSPARK_* value).  Only called from ds4_tp_worker_run. */
 int ds4_session_tp_dspark_draft(ds4_session *s, int token, int pos,
                                 uint32_t mode, char *err, size_t errlen);
+/* Worker side of a single Flash MTP proposal. Does not advance the session. */
+int ds4_session_tp_m5_draft(ds4_session *s);
 /* Internal TP restore: no collectives and no logits exchange. Return 0 after
- * restoring a recent verifier prefix, 1 if unavailable, -1 on copy failure.
- * Logits are valid only at the block start; otherwise replay before sampling. */
+ * restoring a prompt or verifier prefix, 1 if unavailable, -1 on fatal failure.
+ * An M5 prompt includes logits. Replay DSpark prefixes past the block start. */
 int ds4_session_restore_speculative_prefix(ds4_session *s, int pos);
 void ds4_session_invalidate(ds4_session *s);
 /* Try a recent speculative rewind, including valid next-token logits. False

@@ -268,7 +268,7 @@ static void print_distributed(FILE *fp, const help_colors *c) {
     fputc('\n', fp);
     opt(fp, c, "--tensor-parallel", "Switch --role/--listen/--coordinator to two-machine tensor parallelism.");
     opt(fp, c, "--transport auto|rdma|tcp", "Tensor gate transport. Default: auto");
-    opt(fp, c, "--rdma-device NAME", "Select a verbs device when auto-detection is ambiguous.");
+    opt(fp, c, "--rdma-device NAME[,NAME]", "Select a verbs device. On Linux, two devices on each host can share Flash prompt transfers. The GID index applies to both local devices.");
     opt(fp, c, "--rdma-gid-index N", "Select the local verbs GID index.");
     opt(fp, c, "--tensor-parallel-token-prefill", "GLM diagnostic: prefill one token at a time for exact arithmetic.");
     opt(fp, c, "--debug-hash N", "Cross-check hidden state every N tokens.");

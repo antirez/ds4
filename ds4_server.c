@@ -11789,9 +11789,8 @@ static bool build_live_prompt_suffix(server *s, server_slot *slot,
  * - anthropic-tool-output: /v1/messages has no server-side response object,
  *   but tool_use_id is a precise continuation handle inside a live local
  *   agent loop.
- * - memory-rewind (GLM only): the prompt is a strict truncation of the
- *   checkpoint; the live KV is rewound and the final prompt token
- *   reevaluated.
+ * - memory-rewind: GLM rewinds its live KV and reevaluates the final
+ *   token. M5 can restore the full text prompt and its next-token logits.
  * - memory-token: the checkpoint is an exact token prefix of the prompt.
  * - thinking-visible: after a tool-less thinking answer the next prompt
  *   omits the hidden reasoning by design; the remembered visible transcript
@@ -11807,7 +11806,7 @@ static bool build_live_prompt_suffix(server *s, server_slot *slot,
  * it while scoring); slot_probe_reuse() is the worker-path wrapper.
  * ========================================================================= */
 
-static int live_prefix_rewind_target(bool backend_can_rewind,
+static int live_prefix_rewind_target(bool glm, int saved_prompt,
                                      int old_pos, int prompt_len, int common);
 
 typedef enum {
@@ -11912,8 +11911,10 @@ static slot_reuse slot_probe_reuse_locked(server *s, server_slot *slot,
     const int common = ds4_session_common_prefix(slot->session, &req->prompt);
     const bool token_image_prefix = ds4_session_vision_prefix_matches(
         slot->session, req->images, req->image_count);
+    const int saved = req->image_count ? 0 :
+        ds4_session_prompt_checkpoint(slot->session, req->prompt.len, common);
     const int rewind_to = live_prefix_rewind_target(
-        ds4_engine_is_glm_dsa(s->engine), live_pos, req->prompt.len, common);
+        ds4_engine_is_glm_dsa(s->engine), saved, live_pos, req->prompt.len, common);
     if (rewind_to >= 0 && token_image_prefix) {
         pr.kind = REUSE_MEMORY_REWIND;
         pr.reuse_tokens = rewind_to;
@@ -11961,6 +11962,12 @@ static slot_reuse slot_probe_reuse_locked(server *s, server_slot *slot,
         return pr;
     }
 
+    /* A partial chunk must not displace a live continuation, which can
+     * carry sampled tokens omitted from the rendered conversation. */
+    if (saved > 0 && saved < req->prompt.len && token_image_prefix) {
+        pr.kind = REUSE_MEMORY_REWIND;
+        pr.reuse_tokens = saved;
+    }
     return pr;
 }
 
@@ -12186,11 +12193,11 @@ static void trace_write_cache_diag(
     }
 }
 
-static int live_prefix_rewind_target(bool backend_can_rewind,
+static int live_prefix_rewind_target(bool glm, int saved_prompt,
                                      int old_pos, int prompt_len, int common) {
-    if (!backend_can_rewind || prompt_len <= 1 || prompt_len >= old_pos) return -1;
-    if (common != prompt_len) return -1;
-    return prompt_len - 1;
+    if (prompt_len <= 0 || prompt_len >= old_pos || common != prompt_len) return -1;
+    if (saved_prompt == prompt_len) return prompt_len;
+    return glm && prompt_len > 1 ? prompt_len - 1 : -1;
 }
 
 static void trace_time(FILE *fp) {
@@ -13847,12 +13854,12 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             cache_source = "memory-rewind";
             cache_diag.rewind_to = reuse.reuse_tokens;
             server_log(DS4_LOG_KVCACHE,
-                       "ds4-server: rewound GLM live prefix from %d to %d; final prompt token will be reevaluated",
+                       "ds4-server: rewound live prefix from %d to %d",
                        old_pos, reuse.reuse_tokens);
         } else {
             cached = 0;
             server_log(DS4_LOG_KVCACHE,
-                       "ds4-server: GLM live prefix rewind from %d to %d requires rebuild",
+                       "ds4-server: live prefix rewind from %d to %d requires rebuild",
                        old_pos, reuse.reuse_tokens);
         }
         break;
@@ -15815,15 +15822,8 @@ static const char *need_arg(int *i, int argc, char **argv, const char *opt) {
     return argv[++(*i)];
 }
 
-static void log_context_memory(ds4_backend backend, int ctx_size,
-                               uint32_t prefill_chunk,
-                               bool ssd_streaming,
-                               int session_count) {
-    ds4_context_memory m =
-        ds4_context_memory_estimate_with_prefill_mode(backend,
-                                                      ctx_size,
-                                                      prefill_chunk,
-                                                      ssd_streaming);
+static void log_context_memory(ds4_engine *engine, ds4_backend backend, int ctx_size, int session_count) {
+    ds4_context_memory m = ds4_engine_context_memory(engine, ctx_size);
     server_log(DS4_LOG_DEFAULT,
                "ds4-server: context buffers %.2f MiB (ctx=%d, backend=%s, prefill_chunk=%u, raw_kv_rows=%u, compressed_kv_rows=%u)",
                (double)m.total_bytes / (1024.0 * 1024.0),
@@ -16273,18 +16273,12 @@ int main(int argc, char **argv) {
     }
 
     const int slot_count = cfg.batched_sessions > 0 ? cfg.batched_sessions : 1;
-    log_context_memory(cfg.engine.backend,
-                       cfg.ctx_size,
-                       ds4_engine_prefill_chunk(engine),
-                       cfg.engine.ssd_streaming,
-                       slot_count);
+    log_context_memory(engine, cfg.engine.backend, cfg.ctx_size, slot_count);
 
     server s = {0};
     s.engine = engine;
     if (ds4_engine_is_deepseek41(engine))
-        s.idle_prefill_quantum = (int)ds4_context_memory_estimate_with_prefill_mode(
-            cfg.engine.backend, cfg.ctx_size, ds4_engine_prefill_chunk(engine),
-            cfg.engine.ssd_streaming).prefill_cap;
+        s.idle_prefill_quantum = (int)ds4_engine_context_memory(engine, cfg.ctx_size).prefill_cap;
     s.tp_leader = tp_leader;
     s.ctx_size = cfg.ctx_size;
     s.slot_count = slot_count;
@@ -21703,12 +21697,17 @@ static void test_model_metadata_reports_modalities(void) {
 }
 
 static void test_live_prefix_rewind_target(void) {
-    TEST_ASSERT(live_prefix_rewind_target(true, 17, 8, 8) == 7);
-    TEST_ASSERT(live_prefix_rewind_target(true, 49826, 48379, 48379) == 48378);
-    TEST_ASSERT(live_prefix_rewind_target(false, 17, 8, 8) == -1);
-    TEST_ASSERT(live_prefix_rewind_target(true, 17, 8, 7) == -1);
-    TEST_ASSERT(live_prefix_rewind_target(true, 8, 8, 8) == -1);
-    TEST_ASSERT(live_prefix_rewind_target(true, 17, 1, 1) == -1);
+    TEST_ASSERT(live_prefix_rewind_target(false, 2815, 3345, 2815, 2815) == 2815);
+    TEST_ASSERT(live_prefix_rewind_target(false, 2815, 3345, 2815, 2814) == -1);
+    TEST_ASSERT(live_prefix_rewind_target(false, 2815, 3345, 2814, 2814) == -1);
+    TEST_ASSERT(live_prefix_rewind_target(false, 2815, 3345, 2816, 2816) == -1);
+    TEST_ASSERT(live_prefix_rewind_target(false, 2815, 2815, 2815, 2815) == -1);
+    TEST_ASSERT(live_prefix_rewind_target(true, 0, 17, 8, 8) == 7);
+    TEST_ASSERT(live_prefix_rewind_target(true, 0, 49826, 48379, 48379) == 48378);
+    TEST_ASSERT(live_prefix_rewind_target(false, 0, 17, 8, 8) == -1);
+    TEST_ASSERT(live_prefix_rewind_target(true, 0, 17, 8, 7) == -1);
+    TEST_ASSERT(live_prefix_rewind_target(true, 0, 8, 8, 8) == -1);
+    TEST_ASSERT(live_prefix_rewind_target(true, 0, 17, 1, 1) == -1);
 }
 
 static void test_http_request_read_errors(void) {
