@@ -11,7 +11,8 @@ Metal supports streaming for DeepSeek, GLM, [Qwen3.8](QWEN38_FLASH_NEXT.md)
 and both the Q4 and BF16 versions of [Qwen4-35B](QWEN4_35B.md). On Qwen4
 the vision encoder stays in memory. The n-gram table stays on disk unless
 you pass `--ngrams-in-ram`.
-CUDA has streaming paths too, and ROCm supports GLM 5.2/5.3 streaming.
+CUDA has streaming paths too, including [Qwen4-35B on a single GPU](QWEN4_CUDA_SSD_STREAMING.md),
+and ROCm supports GLM 5.2/5.3 streaming.
 Do not infer support for every model
 and tensor layout from the existence of the flag.
 
