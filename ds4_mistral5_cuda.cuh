@@ -1982,8 +1982,8 @@ extern "C" int ds4_gpu_m5_tp_filter_experts_tensor(
     return m5_gpu::ok_launch("Mistral 5 tp_filter_experts");
 }
 
-/* One warp owns a patch/head. Rotate Q and K once, then accumulate the
- * bidirectional softmax without materializing a patches-by-patches matrix. */
+/* Rotate Q and K once, then accumulate the bidirectional softmax without
+ * materializing a patches-by-patches matrix. */
 namespace m5_gpu {
 __global__ void vis_rotate(float2 *q, float2 *k, const float *cs, const float *sn, unsigned heads) {
     unsigned pair = threadIdx.x;
@@ -1995,6 +1995,81 @@ __global__ void vis_rotate(float2 *q, float2 *k, const float *cs, const float *s
     k[i] = make_float2(b.x*c - b.y*s, b.x*s + b.y*c);
 }
 
+#ifdef __HIP_PLATFORM_AMD__
+/* 128 queries of one head per block. Half of the waves keep the queries
+ * in registers and turn a tile of keys into probabilities, the other half
+ * keep the output rows and add the values of the previous tile. A lane
+ * owns a whole row, so every key and value row is a uniform load shared
+ * by the wave and there is no horizontal sum. */
+__global__ __launch_bounds__(256) void vis_attend(float *out, const float *q, const float *k, const float *v,
+                                unsigned rows, unsigned heads) {
+    constexpr unsigned TILE = 16, Q = 128;
+    __shared__ float prob[2][TILE][Q], decay[2][Q], total[Q];
+    const unsigned slot = threadIdx.x % Q;
+    const bool values = threadIdx.x >= Q;
+    const unsigned row = blockIdx.x * Q + slot, h = blockIdx.y;
+    const size_t at = ((size_t)(row < rows ? row : rows - 1) * heads + h) * 128;
+    const unsigned tiles = (rows + TILE - 1) / TILE;
+    const size_t stride = (size_t)heads * 128;
+    float r[128];
+    if (!values) {
+#pragma unroll
+        for (unsigned d = 0; d < 128; d++) r[d] = q[at + d];
+        float mx = -INFINITY, den = 0;
+        for (unsigned t = 0; t <= tiles; t++) {
+            if (t < tiles) {
+                const unsigned first = t * TILE, n = rows - first < TILE ? rows - first : TILE;
+                float next = mx;
+                for (unsigned j = 0; j < n; j++) {
+                    const float *key = k + (first + j) * stride + h * 128;
+                    float score = 0;
+#pragma unroll
+                    for (unsigned d = 0; d < 128; d++) score = fmaf(r[d], key[d], score);
+                    score *= rsqrtf(128.0f);
+                    prob[t & 1][j][slot] = score;
+                    next = fmaxf(next, score);
+                }
+                const float old = expf(mx - next);
+                den *= old;
+                for (unsigned j = 0; j < n; j++) {
+                    const float p = expf(prob[t & 1][j][slot] - next);
+                    prob[t & 1][j][slot] = p;
+                    den += p;
+                }
+                decay[t & 1][slot] = old;
+                mx = next;
+            }
+            if (t == tiles) total[slot] = den;
+            __syncthreads();
+        }
+    } else {
+#pragma unroll
+        for (unsigned d = 0; d < 128; d++) r[d] = 0;
+        for (unsigned t = 0; t <= tiles; t++) {
+            if (t) {
+                const unsigned b = (t - 1) & 1, first = (t - 1) * TILE;
+                const unsigned n = rows - first < TILE ? rows - first : TILE;
+                const float old = decay[b][slot];
+#pragma unroll
+                for (unsigned d = 0; d < 128; d++) r[d] *= old;
+                for (unsigned j = 0; j < n; j++) {
+                    const float *val = v + (first + j) * stride + h * 128;
+                    const float p = prob[b][j][slot];
+#pragma unroll
+                    for (unsigned d = 0; d < 128; d++) r[d] = fmaf(p, val[d], r[d]);
+                }
+            }
+            __syncthreads();
+        }
+        if (row < rows) {
+            const float inv = 1.0f / total[slot];
+#pragma unroll
+            for (unsigned d = 0; d < 128; d++) out[at + d] = r[d] * inv;
+        }
+    }
+}
+#else
+/* One warp owns a patch/head. */
 __global__ void vis_attend(float4 *out, const float4 *q, const float4 *k, const float4 *v,
                             unsigned rows, unsigned heads) {
     unsigned h = blockIdx.y;
@@ -2017,6 +2092,7 @@ __global__ void vis_attend(float4 *out, const float4 *q, const float4 *k, const 
     }
     out[i] = make_float4(acc.x/den, acc.y/den, acc.z/den, acc.w/den);
 }
+#endif
 }
 
 extern "C" int ds4_gpu_m5_vision_attention_tensor(
@@ -2031,17 +2107,17 @@ extern "C" int ds4_gpu_m5_vision_attention_tensor(
     m5_gpu::vis_rotate<<<rows*heads,64,0,cuda_decode_stream()>>>(
         (float2 *)q->ptr, (float2 *)k->ptr, (const float *)cosine->ptr, (const float *)sine->ptr, heads);
     if (!m5_gpu::ok_launch("Mistral vision RoPE")) return 0;
-    /* Neighbouring queries in the same head read the same K and V rows.
-     * Group them so they can share cache lines. On Strix Halo the old
-     * per-patch layout could time out the GPU on a single large image. */
 #ifdef __HIP_PLATFORM_AMD__
-    const unsigned queries = 32;
+    m5_gpu::vis_attend<<<dim3((rows + 127) / 128, heads), 256, 0, cuda_decode_stream()>>>(
+        (float *)out->ptr, (const float *)q->ptr, (const float *)k->ptr, (const float *)v->ptr, rows, heads);
 #else
+    /* Neighbouring queries in the same head read the same K and V rows.
+     * Group them so they can share cache lines. */
     const unsigned queries = 8;
-#endif
     const dim3 grid((rows + queries - 1) / queries, heads);
     m5_gpu::vis_attend<<<grid,dim3(32, queries),0,cuda_decode_stream()>>>(
         (float4 *)out->ptr, (const float4 *)q->ptr, (const float4 *)k->ptr, (const float4 *)v->ptr,
         rows, heads);
+#endif
     return m5_gpu::ok_launch("Mistral vision attention");
 }
