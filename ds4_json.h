@@ -14,6 +14,20 @@ typedef struct {
     size_t len, cap;
 } json_bytes;
 
+static void json_bytes_append(json_bytes *b, const char *src, size_t n) {
+    if (n == 0) return;
+    size_t need = b->len + n;
+    if (need > b->cap) {
+        size_t cap = b->cap ? b->cap : 64;
+        while (cap < need)
+            cap = cap > (size_t)-1 / 2 ? need : cap * 2;
+        b->cap = cap;
+        b->data = xrealloc(b->data, b->cap);
+    }
+    memcpy(b->data + b->len, src, n);
+    b->len = need;
+}
+
 static void json_byte(json_bytes *b, char c) {
     if (b->len == b->cap) {
         b->cap = b->cap ? b->cap * 2 : 64;
@@ -109,6 +123,49 @@ static bool json_string_escape(const char **p, json_bytes *b) {
     return true;
 }
 
+static bool json_skip_escape(const char **p) {
+    if (!(*p)[1]) return false;
+    char c = (*p)[1];
+    if (c == 'u') {
+        uint32_t cp = 0, lo = 0;
+        if (!json_u16(p, &cp) || !cp) return false;
+        if (cp >= 0xd800 && cp <= 0xdbff) {
+            const char *low = *p;
+            if (!*low || (*low == '\\' && !low[1])) return false;
+            if (*low == '\\' && low[1] == 'u') {
+                if (!json_u16(p, &lo)) return false;
+                if (lo < 0xdc00 || lo > 0xdfff) *p = low;
+            }
+        }
+        return true;
+    }
+    switch (c) {
+    case '"': case '\\': case '/':
+    case 'b': case 'f': case 'n': case 'r': case 't':
+        *p += 2;
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool json_skip_string(const char **p) {
+    json_ws(p);
+    if (**p != '"') return false;
+    (*p)++;
+    while (**p && **p != '"') {
+        if ((unsigned char)**p < 0x20) return false;
+        if (**p != '\\') {
+            (*p)++;
+        } else if (!json_skip_escape(p)) {
+            return false;
+        }
+    }
+    if (**p != '"') return false;
+    (*p)++;
+    return true;
+}
+
 static bool json_string(const char **p, char **out) {
     /* Always define *out. Every failure path below returns false without
      * producing a string, and several callers reparse in place with
@@ -123,8 +180,15 @@ static bool json_string(const char **p, char **out) {
     json_bytes b = {0};
     while (**p && **p != '"') {
         if ((unsigned char)**p < 0x20) goto fail;
-        if (**p != '\\') json_byte(&b, *(*p)++);
-        else if (!json_string_escape(p, &b)) goto fail;
+        if (**p != '\\') {
+            const char *start = *p;
+            do {
+                (*p)++;
+            } while ((unsigned char)**p >= 0x20 && **p != '"' && **p != '\\');
+            json_bytes_append(&b, start, (size_t)(*p - start));
+        } else if (!json_string_escape(p, &b)) {
+            goto fail;
+        }
     }
     if (**p != '"') goto fail;
     (*p)++;
@@ -187,9 +251,7 @@ static bool json_skip_object_depth(const char **p, int depth) {
         return true;
     }
     for (;;) {
-        char *key = NULL;
-        if (!json_string(p, &key)) return false;
-        free(key);
+        if (!json_skip_string(p)) return false;
         json_ws(p);
         if (**p != ':') return false;
         (*p)++;
@@ -206,12 +268,7 @@ static bool json_skip_object_depth(const char **p, int depth) {
 
 static bool json_skip_value_depth(const char **p, int depth) {
     json_ws(p);
-    if (**p == '"') {
-        char *s = NULL;
-        bool ok = json_string(p, &s);
-        free(s);
-        return ok;
-    }
+    if (**p == '"') return json_skip_string(p);
     if (**p == '{') return json_skip_object_depth(p, depth);
     if (**p == '[') return json_skip_array_depth(p, depth);
     if (json_lit(p, "true") || json_lit(p, "false") || json_lit(p, "null")) return true;
