@@ -46196,6 +46196,8 @@ struct ds4_engine {
     ds4_glm53_vision_weights vision_weights;
     ds4_deepseek4_vision_weights deepseek4_vision_weights;
     ds4_qwen4_vision_weights qwen4_vision_weights;
+    ds4_gpu_m5_screen *m5_screen;
+    uint64_t m5_screen_bytes;
 #endif
     ds4_mistral5_vision_weights mistral5_vision_weights;
     ds4_vision_kind vision_kind;
@@ -46377,6 +46379,7 @@ static void ds4_engine_print_startup_memory(
         e->ssd_streaming_prefill_headroom_bytes;
     uint64_t resident_model_bytes = e->startup_model_span_bytes;
 #ifndef DS4_NO_GPU
+    mem.scratch_bytes = ds4_add_sat_u64(mem.scratch_bytes, e->m5_screen_bytes);
     if (e->ssd_streaming_static_decode_map &&
         e->ssd_streaming_decode_map_bytes != 0) {
         resident_model_bytes = e->ssd_streaming_decode_map_bytes;
@@ -65103,7 +65106,8 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
 static bool m5_graph_mtp_predict(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
                                  uint32_t h_row, int tok, float *logits_out);
 static bool m5_graph_mtp_predict_ex(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
-                                    uint32_t h_row, int tok, float *logits_out, int32_t *argmax_out);
+                                    uint32_t h_row, int tok, float *logits_out, int32_t *argmax_out,
+                                    ds4_gpu_m5_screen *screen);
 static void m5_graph_snap_restore(ds4_m5_gpu_graph *g);
 #endif
 
@@ -76405,7 +76409,8 @@ static void m5_graph_snap_restore(ds4_m5_gpu_graph *g) {
 }
 
 static bool m5_graph_mtp_predict_ex(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
-                                    uint32_t h_row, int tok, float *logits_out, int32_t *argmax_out) {
+                                    uint32_t h_row, int tok, float *logits_out, int32_t *argmax_out,
+                                    ds4_gpu_m5_screen *screen) {
     if (!g || !g->mtp_h || h_row >= g->mtp_h_rows || !w->m5_mtp_eh_proj) return false;
     const uint32_t E = DS4_N_EMBD, V = DS4_N_VOCAB, FD = DS4_N_FF_DENSE;
     const uint32_t NE = DS4_N_EXPERT, K = DS4_N_EXPERT_USED;
@@ -76579,9 +76584,14 @@ static bool m5_graph_mtp_predict_ex(ds4_m5_gpu_graph *g, const ds4_model *m, con
         if (ok) {
             ok = ok && ds4_gpu_m5_rmsnorm_tensor(g->mtp_xn, g->mtp_x, m->map, m->size,
                           w->m5_mtp_shared_head_norm->abs_offset, 1, E, 0, DS4_RMS_EPS);
-            ok = ok && m5_graph_dense_mm(g->mtp_logits, m, w->output, g->mtp_xn, 1);
-            if (ok && argmax_out) {
-                ok = ds4_gpu_argmax_tensor(g->argmax_id, g->mtp_logits, V) != 0;
+#ifdef __APPLE__
+            if (screen && argmax_out && !logits_out) {
+                ok = ok && ds4_gpu_m5_screen_argmax(screen, g->argmax_id, g->mtp_logits, g->mtp_xn);
+            } else
+#endif
+            {
+                ok = ok && m5_graph_dense_mm(g->mtp_logits, m, w->output, g->mtp_xn, 1);
+                if (ok && argmax_out) ok = ds4_gpu_argmax_tensor(g->argmax_id, g->mtp_logits, V) != 0;
             }
         }
     }
@@ -76592,7 +76602,7 @@ static bool m5_graph_mtp_predict_ex(ds4_m5_gpu_graph *g, const ds4_model *m, con
             ds4_gpu_decode_graph_abort(&dg_key);
         } else if (ds4_gpu_decode_graph_end(&dg_key) != 0) {
             ds4_gpu_tensor_free(h_view);
-            return m5_graph_mtp_predict_ex(g, m, w, h_row, tok, logits_out, argmax_out);
+            return m5_graph_mtp_predict_ex(g, m, w, h_row, tok, logits_out, argmax_out, screen);
         } else {
             if (!ds4_gpu_end_commands()) ok = false;
         }
@@ -76608,7 +76618,7 @@ static bool m5_graph_mtp_predict_ex(ds4_m5_gpu_graph *g, const ds4_model *m, con
 
 static bool m5_graph_mtp_predict(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
                                  uint32_t h_row, int tok, float *logits_out) {
-    return m5_graph_mtp_predict_ex(g, m, w, h_row, tok, logits_out, NULL);
+    return m5_graph_mtp_predict_ex(g, m, w, h_row, tok, logits_out, NULL, NULL);
 }
 #endif
 
@@ -81019,6 +81029,18 @@ static int ds4_engine_open_internal(ds4_engine **out,
                 return 1;
             }
         }
+#ifdef __APPLE__
+        if (!opt->inspect_only && e->glm_mtp && !e->quality && !e->ssd_streaming && !e->tp.active &&
+            DS4_MODEL_VARIANT == DS4_VARIANT_MISTRAL5_FLASH && DS4_N_EMBD == 5632 && DS4_N_VOCAB == 262144 &&
+            e->weights.output->type == DS4_TENSOR_Q8_0 && ds4_gpu_m5_flash_tuning() &&
+            !ds4_gpu_m5_screen_open(&e->m5_screen, e->model.map, e->model.size,
+                                    e->weights.output->abs_offset, &e->m5_screen_bytes)) {
+            fprintf(stderr, "ds4: cannot prepare the Mistral 5 draft screen\n");
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+#endif
         fprintf(stderr, "ds4: %s backend initialized for graph diagnostics\n",
                 ds4_backend_name(e->backend));
     }
@@ -82187,6 +82209,9 @@ bool ds4_engine_is_deepseek41(ds4_engine *e) {
 void ds4_engine_close(ds4_engine *e) {
     if (!e) return;
     ds4_engine_tp_unbind(e);
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    ds4_gpu_m5_screen_free(e->m5_screen);
+#endif
 #if !defined(DS4_NO_GPU) && !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
     /* Built at open but never bound. */
     if (e->tp.dspark_split_built) {
@@ -94893,7 +94918,8 @@ static int ds4_session_m5_spec_cycle(ds4_session *s, int first_token, float temp
     else if (use_gpu) {
         const uint32_t h_row = s->m5_graph.mtp_h_rows - 1u;
         int32_t draft_i32 = -1;
-        ok = m5_graph_mtp_predict_ex(&s->m5_graph, m, w, h_row, first_token, NULL, &draft_i32);
+        ds4_gpu_m5_screen *screen = temperature <= 0.0f && s->presence_penalty == 0.0f ? e->m5_screen : NULL;
+        ok = m5_graph_mtp_predict_ex(&s->m5_graph, m, w, h_row, first_token, NULL, &draft_i32, screen);
         if (ok) draft = (int)draft_i32;
     }
 #endif

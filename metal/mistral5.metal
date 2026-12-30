@@ -2445,3 +2445,104 @@ kernel void kernel_m5_vis_attend(
     }
     out[i] = acc / den;
 }
+
+// Flash draft head: one bit per weight and two means per 128 input channels.
+struct m5_screen_word { uint bits[8]; float scale, sum; };
+
+kernel void kernel_m5_screen_pack(
+        device const block_q8_0 *w, device uint *signs, device half2 *means,
+        uint index [[thread_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+    const uint group = index / 32;
+    float4 y;
+    for (uint j = 0; j < 4; j++) {
+        device const block_q8_0 &b = w[4*group + j];
+        y[j] = float(b.d) * float(b.qs[lane]);
+    }
+    const float mean = simd_sum(y.x + y.y + y.z + y.w) / 128;
+    float hi = 0, lo = 0;
+    uint n = 0;
+    for (uint j = 0; j < 4; j++) {
+        const bool bit = y[j] > mean;
+        const uint word = simd_sum(uint(bit) << lane);
+        if (!lane) signs[group*4 + j] = word;
+        hi += bit ? y[j] : 0;
+        lo += bit ? 0 : y[j];
+        n += bit;
+    }
+    hi = simd_sum(hi);
+    lo = simd_sum(lo);
+    n = simd_sum(n);
+    if (!lane) {
+        const float2 pair = float2(lo / max(128u-n, 1u), hi / max(n, 1u));
+        means[group] = half2(clamp(pair, -65504.0f, 65504.0f));
+    }
+}
+
+// Store signed activation bit planes once for all 262144 rows.
+kernel void kernel_m5_screen_input(
+        device const float *x, device m5_screen_word *act,
+        uint index [[thread_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+    const float y = x[index];
+    const uint j = index / 32;
+    const float scale = simd_max(abs(y)) / 127.0f;
+    const int q = scale > 0 ? int(rint(y / scale)) : 0;
+    for (uint b = 0; b < 8; b++) {
+        const uint bits = simd_sum(((uint(q) >> b) & 1u) << lane);
+        if (!lane) act[j].bits[b] = bits;
+    }
+    const int sum = simd_sum(q);
+    if (!lane) {
+        act[j].scale = scale;
+        act[j].sum = scale * sum;
+    }
+}
+
+kernel void kernel_m5_screen_score(
+        device const uint *signs, device const half2 *means,
+        device const m5_screen_word *act, device float *scores,
+        uint index [[thread_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+    const uint row = index / 32;
+    float sum = 0;
+    for (uint j = lane; j < 176; j += 32) {
+        const uint mask = signs[row*176 + j];
+        const float2 mean = float2(means[row*44 + j/4]);
+        int v = -128 * int(popcount(mask & act[j].bits[7]));
+        for (uint b = 0; b < 7; b++) v += int(popcount(mask & act[j].bits[b])) << b;
+        sum += mean.x * act[j].sum + (mean.y - mean.x) * (act[j].scale * v);
+    }
+    sum = simd_sum(sum);
+    if (!lane) scores[row] = sum;
+}
+
+kernel void kernel_m5_screen_max(
+        device const float4 *scores, device float *maxima, device uint *grid,
+        uint index [[thread_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+    const float4 s = scores[index];
+    const float v = simd_max(max(max(s.x, s.y), max(s.z, s.w)));
+    if (!lane) maxima[index/32] = v;
+    if (!index) {
+        grid[0] = 0;
+        grid[1] = grid[2] = 1;
+    }
+}
+
+// Keep both rows of the original matvec tile. Ties can select every tile.
+kernel void kernel_m5_screen_keep(
+        device const float2 *scores, device const float *maxima, device const uint *ranked,
+        device atomic_uint *grid, device uint *ids, device float2 *out,
+        uint pair [[thread_position_in_grid]]) {
+    out[pair] = float2(-INFINITY);
+    if (any(scores[pair] >= maxima[ranked[511]])) {
+        ids[atomic_fetch_add_explicit(grid, 1, memory_order_relaxed)] = pair;
+    }
+}
+
+kernel void kernel_m5_screen_rescore(
+        constant ds4_metal_args_mul_mv &args, device const char *w, device const char *x,
+        device char *out, device const uint *ids, threadgroup char *smem [[threadgroup(0)]],
+        uint3 group [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    group.x = ids[group.x];
+    kernel_mul_mv_q8_0_f32_plain_impl<2, constant ds4_metal_args_mul_mv &>(
+        args, w, x, out, smem, group, lane, sg);
+}

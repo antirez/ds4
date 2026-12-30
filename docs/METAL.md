@@ -29,6 +29,13 @@ For an A/B test, set `DS4_METAL_DISABLE_MISTRAL5_TUNING=1` before starting
 the process to disable the device-specific kernels and Flash expert cache
 tuning. Keep the model, prompt and prefill chunk size the same in both runs.
 
+For resident Mistral 5 Flash with a Q8_0 output head, try
+`DS4_METAL_M5_DRAFT_SCREEN=1` with `--mtp --temp 0`. This uses about
+222 MiB per engine. A one-bit estimate selects candidate token pairs.
+The original Q8_0 head scores those pairs. The estimate can miss a draft
+winner and change acceptance. The target still verifies every proposal.
+Sampling, presence penalties and `--quality` keep the full draft head.
+
 ## Choose a model
 
 | Memory | Starting point |
