@@ -184,9 +184,11 @@ typedef struct {
     bool stop;
     bool interrupt;
     bool initialized;
+    bool worker_busy;
     bool save_requested;
     bool compact_requested;
     bool power_requested;
+    bool power_applying;
     int requested_power;
     bool think_requested;
     ds4_think_mode requested_think;
@@ -479,12 +481,19 @@ static bool agent_syntax_is_xml_tool_call(agent_tool_syntax syntax) {
     return syntax == AGENT_TOOL_SYNTAX_GLM || syntax == AGENT_TOOL_SYNTAX_QWEN;
 }
 
+static void worker_publish_ctx_used(agent_worker *w) {
+    pthread_mutex_lock(&w->mu);
+    w->status.ctx_used = w->transcript.len;
+    pthread_mutex_unlock(&w->mu);
+}
+
 static void agent_worker_append_assistant_turn_end(agent_worker *w) {
     agent_tool_syntax syntax = agent_tool_syntax_for_engine(w->engine);
     if (agent_tool_syntax_assistant_turn_uses_eos(syntax))
         ds4_tokens_push(&w->transcript, ds4_token_eos(w->engine));
     if (syntax == AGENT_TOOL_SYNTAX_QWEN)
         ds4_tokenize_text(w->engine, "\n", &w->transcript);
+    worker_publish_ctx_used(w);
 }
 
 static int agent_worker_effective_ctx_size(const agent_worker *w) {
@@ -1662,6 +1671,7 @@ static void agent_worker_append_hints_context(agent_worker *w) {
     agent_trace_text(w, "hints-context", note, strlen(note));
     pthread_mutex_lock(&w->mu);
     w->session_dirty = true;
+    w->status.ctx_used = w->transcript.len;
     pthread_mutex_unlock(&w->mu);
 }
 
@@ -1786,6 +1796,8 @@ static void agent_publishf(agent_worker *w, const char *fmt, ...) {
 }
 
 static bool worker_is_idle(agent_worker *w);
+static bool worker_is_initialized(agent_worker *w, agent_status *status);
+static int worker_status_power_locked(agent_worker *w);
 
 static void agent_set_status(agent_worker *w, agent_worker_state state) {
     pthread_mutex_lock(&w->mu);
@@ -5898,6 +5910,10 @@ static int agent_worker_sync_tokens(agent_worker *w, const ds4_tokens *tokens,
  * by Flash and Pro; agent_kv_load_path() checks the model id, so switching
  * model families rebuilds this cache instead of restoring incompatible KV. */
 static bool agent_worker_reset_to_sysprompt(agent_worker *w, char *err, size_t err_len) {
+    if (worker_is_initialized(w, NULL) && !worker_is_idle(w)) {
+        snprintf(err, err_len, "model is busy");
+        return false;
+    }
     agent_images_free(&w->images);
     ds4_tokens sys = {0};
     agent_worker_build_cached_prefix(w, &sys);
@@ -5928,7 +5944,10 @@ static bool agent_worker_reset_to_sysprompt(agent_worker *w, char *err, size_t e
             agent_publish_system_status(w, "Updating system prompt cache...");
         ds4_tokens_free(&w->transcript);
         ds4_tokens_copy(&w->transcript, &sys);
+        worker_publish_ctx_used(w);
         if (agent_worker_sync_tokens(w, &w->transcript, &w->images, true, err, err_len) != 0) {
+            if (worker_is_initialized(w, NULL))
+                agent_set_status(w, AGENT_WORKER_IDLE);
             free(text);
             ds4_tokens_free(&sys);
             return false;
@@ -5964,6 +5983,7 @@ static bool agent_worker_reset_to_sysprompt(agent_worker *w, char *err, size_t e
     w->user_activity = false;
     w->session_dirty = false;
     w->status.state = AGENT_WORKER_IDLE;
+    w->status.ctx_used = w->transcript.len;
     w->progress_direct = false;
     w->status.prefill_done = 0;
     w->status.prefill_total = 0;
@@ -10395,6 +10415,7 @@ static bool agent_tool_observation_commit(agent_worker *w,
         return false;
     ds4_tokens_free(&w->transcript);
     w->transcript = next;
+    worker_publish_ctx_used(w);
     for (size_t i = 0; i < obs->image_count; i++) {
         agent_images_append(&w->images, spans[i], obs->files[i]);
         obs->files[i].data = NULL;
@@ -11047,13 +11068,17 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     w->transcript = compacted;
     pthread_mutex_lock(&w->mu);
     agent_hints_compacted(&w->hints);
+    w->status.ctx_used = w->transcript.len;
     pthread_mutex_unlock(&w->mu);
     ds4_tokens_free(&sys);
     /* Do not insert an observation inside a response we are still emitting. */
     char *bash_update = open_assistant ? NULL : agent_bash_jobs_compaction_observation(w);
     if (bash_update) {
         ds4_chat_append_message(w->engine, &w->transcript, "tool", bash_update);
+        pthread_mutex_lock(&w->mu);
         w->session_dirty = true;
+        w->status.ctx_used = w->transcript.len;
+        pthread_mutex_unlock(&w->mu);
         agent_trace_text(w, "tool-after-compaction", bash_update, strlen(bash_update));
         if (interactive)
             agent_publish(w, "\x1b[90mCOMPACTING added bash job update after rebuild\x1b[0m\n",
@@ -11099,7 +11124,10 @@ static bool agent_worker_append_user(agent_worker *w, const char *text,
         if (ferror(w->chatlog.fp)) {
             snprintf(err, err_len, "writing chat log: %s", strerror(errno));
             ok = false;
-        } else agent_tokens_append_range(&w->transcript, &message, 0, message.len);
+        } else {
+            agent_tokens_append_range(&w->transcript, &message, 0, message.len);
+            worker_publish_ctx_used(w);
+        }
     }
     ds4_tokens_free(&message);
     return ok;
@@ -11144,6 +11172,7 @@ static int worker_finish_generated_token(agent_worker *w,
 
     double dt = now_sec() - t0;
     pthread_mutex_lock(&w->mu);
+    w->status.ctx_used = w->transcript.len;
     w->status.generated = *generated;
     w->status.gen_tps = dt > 0.0 ? (double)*generated / dt : 0.0;
     agent_wake_locked(w);
@@ -11323,7 +11352,6 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
     {
         if (agent_err_is_interrupted(compact_err)) {
             worker_clear_interrupt(w);
-            agent_set_status(w, AGENT_WORKER_IDLE);
             return 0;
         }
         agent_set_error(w, compact_err[0] ? compact_err : "context compaction failed");
@@ -11343,7 +11371,6 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
     if (!agent_worker_append_user(w, user_text, compact_err, sizeof(compact_err))) {
         if (agent_err_is_interrupted(compact_err)) {
             worker_clear_interrupt(w);
-            agent_set_status(w, AGENT_WORKER_IDLE);
             return 0;
         }
         agent_set_error(w, compact_err);
@@ -11381,7 +11408,6 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                                       compact_err, sizeof(compact_err))) {
                 if (agent_err_is_interrupted(compact_err)) {
                     worker_clear_interrupt(w);
-                    agent_set_status(w, AGENT_WORKER_IDLE);
                     return 0;
                 }
                 agent_set_error(w, compact_err[0] ? compact_err : "context compaction failed");
@@ -11415,6 +11441,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         unsigned prefill_label = w->status.state == AGENT_WORKER_PREFILL ?
             w->status.prefill_label : agent_next_prefill_label();
         w->status.state = AGENT_WORKER_PREFILL;
+        w->status.ctx_used = w->transcript.len;
         w->progress_base = cached;
         w->progress_direct = false;
         w->progress_started_at = now_sec();
@@ -11450,7 +11477,6 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                 w, "Model reading interrupted; the model may only be aware of the prefix processed so far.");
             agent_worker_append_assistant_turn_end(w);
             worker_clear_interrupt(w);
-            agent_set_status(w, AGENT_WORKER_IDLE);
             return 0;
         }
         if (sync_rc != 0) {
@@ -11703,7 +11729,6 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                     agent_dsml_parser_free(&dsml);
                     if (agent_err_is_interrupted(err)) {
                         worker_clear_interrupt(w);
-                        agent_set_status(w, AGENT_WORKER_IDLE);
                         return 0;
                     }
                     agent_set_error(w, err);
@@ -11764,7 +11789,6 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             agent_dsml_parser_free(&dsml);
             agent_publish_system_status(w, "Stopped by user");
             worker_clear_interrupt(w);
-            agent_set_status(w, AGENT_WORKER_IDLE);
             return 0;
         }
         if (compact) {
@@ -11774,6 +11798,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                 /* No tool from this unfinished round has run. Remove the
                  * partial arguments before asking the model to retry. */
                 w->transcript.len = assistant_start;
+                worker_publish_ctx_used(w);
                 ds4_session_invalidate(w->session);
             }
             agent_dsml_parser_free(&dsml);
@@ -11785,7 +11810,6 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                                        compact_err, sizeof(compact_err))) {
                 if (agent_err_is_interrupted(compact_err)) {
                     worker_clear_interrupt(w);
-                    agent_set_status(w, AGENT_WORKER_IDLE);
                     return 0;
                 }
                 agent_set_error(w, compact_err);
@@ -11796,6 +11820,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                 "The last tool call was interrupted by context compaction and was NOT executed. "
                 "Continue the user's task, respecting its constraints. If a tool is needed, "
                 "retry with smaller arguments or smaller edits.\n");
+                worker_publish_ctx_used(w);
             } else {
                 resume_assistant = true;
                 resume_start = open_assistant;
@@ -11841,7 +11866,6 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                 if (cfg->non_interactive) fprintf(stderr, "ds4-agent: %s\n", msg);
                 else agent_publish_system_status(w, msg);
             }
-            agent_set_status(w, AGENT_WORKER_IDLE);
             return 0;
         }
 
@@ -11906,7 +11930,6 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                 agent_dsml_parser_free(&dsml);
                 if (agent_err_is_interrupted(compact_err)) {
                     worker_clear_interrupt(w);
-                    agent_set_status(w, AGENT_WORKER_IDLE);
                     return 0;
                 }
                 agent_set_error(w, compact_err[0] ? compact_err : "context compaction failed");
@@ -11955,7 +11978,6 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                 free(queued_user);
                 if (agent_err_is_interrupted(compact_err)) {
                     worker_clear_interrupt(w);
-                    agent_set_status(w, AGENT_WORKER_IDLE);
                     return 0;
                 }
                 agent_set_error(w, compact_err);
@@ -12008,7 +12030,6 @@ static int worker_run_raw_prompt(agent_worker *w, const char *user_text) {
     int sync_rc = agent_worker_sync_tokens(w, &prompt, &w->images, true, err, sizeof(err));
     if (sync_rc == DS4_SESSION_SYNC_INTERRUPTED) {
         worker_clear_interrupt(w);
-        agent_set_status(w, AGENT_WORKER_IDLE);
         ds4_tokens_free(&prompt);
         return 0;
     }
@@ -12034,6 +12055,7 @@ static int worker_run_raw_prompt(agent_worker *w, const char *user_text) {
 
     pthread_mutex_lock(&w->mu);
     w->status.state = AGENT_WORKER_GENERATING;
+    w->status.ctx_used = w->transcript.len;
     w->status.prefill_tps = 0.0;
     w->status.generated = 0;
     w->status.gen_tps = 0.0;
@@ -12101,6 +12123,7 @@ static int worker_run_raw_prompt(agent_worker *w, const char *user_text) {
 
         double dt = now_sec() - t0;
         pthread_mutex_lock(&w->mu);
+        w->status.ctx_used = w->transcript.len;
         w->status.generated = generated;
         w->status.gen_tps = dt > 0.0 ? (double)generated / dt : 0.0;
         agent_wake_locked(w);
@@ -12110,12 +12133,10 @@ static int worker_run_raw_prompt(agent_worker *w, const char *user_text) {
 
     if (worker_should_interrupt(w)) {
         worker_clear_interrupt(w);
-        agent_set_status(w, AGENT_WORKER_IDLE);
         ds4_tokens_free(&prompt);
         return 0;
     }
 
-    agent_set_status(w, AGENT_WORKER_IDLE);
     ds4_tokens_free(&prompt);
     return 0;
 }
@@ -12206,10 +12227,59 @@ static void worker_apply_requested_think(agent_worker *w) {
     agent_publishf(w, "\nThinking mode: %s.\n", ds4_think_mode_name(mode));
 }
 
+static bool worker_has_pending_work_locked(const agent_worker *w) {
+    return w->cmd_text != NULL || w->save_requested ||
+           w->compact_requested || w->power_requested || w->think_requested;
+}
+
+static void worker_finish_deferred_locked(agent_worker *w) {
+    if (w->cmd_text || w->think_requested)
+        w->status.state = AGENT_WORKER_PREFILL;
+    else if (w->compact_requested)
+        w->status.state = AGENT_WORKER_COMPACTING;
+    else if (w->save_requested)
+        w->status.state = AGENT_WORKER_SAVING;
+    else
+        w->status.state = AGENT_WORKER_IDLE;
+    w->status.prefill_tps = 0.0;
+    w->status.greedy_sampling = false;
+    agent_wake_locked(w);
+}
+
+static void worker_finish_deferred(agent_worker *w) {
+    pthread_mutex_lock(&w->mu);
+    worker_finish_deferred_locked(w);
+    pthread_mutex_unlock(&w->mu);
+}
+
+static void worker_finish_turn(agent_worker *w) {
+    pthread_mutex_lock(&w->mu);
+    if (w->status.state != AGENT_WORKER_ERROR)
+        worker_finish_deferred_locked(w);
+    pthread_mutex_unlock(&w->mu);
+}
+
+static bool worker_abort_deferred_on_error(agent_worker *w, bool force_error) {
+    pthread_mutex_lock(&w->mu);
+    bool errored = force_error || w->status.state == AGENT_WORKER_ERROR;
+    if (errored) {
+        w->compact_requested = false;
+        w->save_requested = false;
+    }
+    pthread_mutex_unlock(&w->mu);
+    return errored;
+}
+
 static bool worker_take_save_requested(agent_worker *w) {
     pthread_mutex_lock(&w->mu);
     bool requested = w->save_requested;
-    w->save_requested = false;
+    if (requested) {
+        w->save_requested = false;
+        w->status.state = AGENT_WORKER_SAVING;
+        w->status.prefill_tps = 0.0;
+        w->status.greedy_sampling = false;
+        agent_wake_locked(w);
+    }
     pthread_mutex_unlock(&w->mu);
     return requested;
 }
@@ -12217,17 +12287,13 @@ static bool worker_take_save_requested(agent_worker *w) {
 static bool worker_take_compact_requested(agent_worker *w) {
     pthread_mutex_lock(&w->mu);
     bool requested = w->compact_requested;
-    w->compact_requested = false;
-    pthread_mutex_unlock(&w->mu);
-    return requested;
-}
-
-static bool worker_take_power_requested(agent_worker *w, int *power) {
-    pthread_mutex_lock(&w->mu);
-    bool requested = w->power_requested;
     if (requested) {
-        if (power) *power = w->requested_power;
-        w->power_requested = false;
+        w->compact_requested = false;
+        w->status.state = AGENT_WORKER_COMPACTING;
+        w->status.compact_thinking = false;
+        w->status.prefill_tps = 0.0;
+        w->status.greedy_sampling = false;
+        agent_wake_locked(w);
     }
     pthread_mutex_unlock(&w->mu);
     return requested;
@@ -12235,21 +12301,32 @@ static bool worker_take_power_requested(agent_worker *w, int *power) {
 
 static void worker_apply_pending_power(agent_worker *w) {
     int power = 0;
-    if (!worker_take_power_requested(w, &power)) return;
-    if (ds4_session_set_power(w->session, power) != 0) {
-        agent_publishf(w, "\npower change failed\n");
-        return;
-    }
     pthread_mutex_lock(&w->mu);
-    w->cfg->engine.power_percent = power;
-    w->status.power_percent = power;
+    bool requested = w->power_requested;
+    if (requested) {
+        power = w->requested_power;
+        w->power_requested = false;
+        w->power_applying = true;
+    }
+    pthread_mutex_unlock(&w->mu);
+    if (!requested) return;
+    int rc = ds4_session_set_power(w->session, power);
+    pthread_mutex_lock(&w->mu);
+    if (rc == 0) {
+        w->cfg->engine.power_percent = power;
+        w->status.power_percent = power;
+    } else {
+        w->status.power_percent = worker_status_power_locked(w);
+    }
+    w->power_applying = false;
     agent_wake_locked(w);
     pthread_mutex_unlock(&w->mu);
+    if (rc != 0)
+        agent_publishf(w, "\npower change failed\n");
 }
 
 static void worker_run_deferred_save(agent_worker *w) {
     if (!worker_take_save_requested(w)) return;
-    agent_set_status(w, AGENT_WORKER_SAVING);
     char err[160] = {0};
     char sha[41];
     int tokens = 0;
@@ -12257,7 +12334,7 @@ static void worker_run_deferred_save(agent_worker *w) {
         agent_publishf(w, "\nsaved session %.8s (%d tokens)\n", sha, tokens);
     else
         agent_publishf(w, "\nsave failed: %s\n", err[0] ? err : "unknown error");
-    agent_set_status(w, AGENT_WORKER_IDLE);
+    worker_finish_deferred(w);
 }
 
 #include "ds4_agent_api.h"
@@ -12265,11 +12342,17 @@ static void worker_run_deferred_save(agent_worker *w) {
 static void worker_run_deferred_compact(agent_worker *w) {
     if (!worker_take_compact_requested(w)) return;
     if (w->api) {
-        if (api_compact(w) || worker_should_interrupt(w)) api_idle(w);
+        if (api_compact(w) || worker_should_interrupt(w)) {
+            api_note_interrupted(w);
+            worker_finish_deferred(w);
+        } else {
+            worker_abort_deferred_on_error(w, true);
+        }
         return;
     }
     if (!agent_worker_has_user_session(w)) {
         agent_publishf(w, "\ncompact skipped: nothing to compact\n");
+        worker_finish_deferred(w);
         return;
     }
 
@@ -12279,20 +12362,30 @@ static void worker_run_deferred_compact(agent_worker *w) {
         if (w->transcript.len != before) {
             pthread_mutex_lock(&w->mu);
             w->session_dirty = true;
+            w->status.ctx_used = w->transcript.len;
             agent_wake_locked(w);
             pthread_mutex_unlock(&w->mu);
         } else {
             agent_publishf(w, "\ncompact skipped: nothing to compact\n");
         }
-        agent_set_status(w, AGENT_WORKER_IDLE);
+        worker_finish_deferred(w);
     } else {
         if (agent_err_is_interrupted(err)) {
             worker_clear_interrupt(w);
-            agent_set_status(w, AGENT_WORKER_IDLE);
+            worker_finish_deferred(w);
             return;
         }
         agent_set_error(w, err[0] ? err : "context compaction failed");
+        worker_abort_deferred_on_error(w, true);
     }
+}
+
+static void worker_run_post_turn_deferred(agent_worker *w, bool turn_failed) {
+    worker_apply_pending_power(w);
+    if (worker_abort_deferred_on_error(w, turn_failed)) return;
+    worker_run_deferred_compact(w);
+    if (worker_abort_deferred_on_error(w, false)) return;
+    worker_run_deferred_save(w);
 }
 
 /* Worker thread entry point.  The UI thread submits plain user text; this
@@ -12318,20 +12411,24 @@ static void *worker_main(void *arg) {
     pthread_mutex_lock(&w->mu);
     w->initialized = true;
     agent_wake_locked(w);
-    pthread_mutex_unlock(&w->mu);
 
     while (true) {
-        pthread_mutex_lock(&w->mu);
-        while (!w->stop && !w->cmd_text && !w->save_requested &&
-               !w->compact_requested && !w->power_requested && !w->think_requested)
+        if (w->worker_busy && (w->stop || !worker_has_pending_work_locked(w))) {
+            w->worker_busy = false;
+            agent_wake_locked(w);
+        }
+        while (!w->stop && !worker_has_pending_work_locked(w))
             pthread_cond_wait(&w->cond, &w->mu);
         if (w->stop) {
+            w->worker_busy = false;
             pthread_mutex_unlock(&w->mu);
             break;
         }
+        w->worker_busy = true;
         if (w->power_requested) {
             pthread_mutex_unlock(&w->mu);
             worker_apply_pending_power(w);
+            pthread_mutex_lock(&w->mu);
             continue;
         }
         if (w->think_requested) {
@@ -12339,35 +12436,36 @@ static void *worker_main(void *arg) {
             pthread_mutex_unlock(&w->mu);
             worker_apply_requested_think(w);
             pthread_mutex_lock(&w->mu);
-            w->status.state = w->cmd_text ? AGENT_WORKER_PREFILL : AGENT_WORKER_IDLE;
-            agent_wake_locked(w);
-            pthread_mutex_unlock(&w->mu);
-            continue;
-        }
-        if (!w->cmd_text && w->save_requested) {
-            pthread_mutex_unlock(&w->mu);
-            worker_run_deferred_save(w);
+            worker_finish_deferred_locked(w);
             continue;
         }
         if (!w->cmd_text && w->compact_requested) {
             pthread_mutex_unlock(&w->mu);
             worker_run_deferred_compact(w);
+            pthread_mutex_lock(&w->mu);
+            continue;
+        }
+        if (!w->cmd_text && w->save_requested) {
+            pthread_mutex_unlock(&w->mu);
+            worker_run_deferred_save(w);
+            pthread_mutex_lock(&w->mu);
             continue;
         }
         char *cmd = w->cmd_text;
         w->cmd_text = NULL;
         pthread_mutex_unlock(&w->mu);
 
+        bool turn_failed = false;
         if (w->api)
-            api_turn(w, cmd);
+            turn_failed = !api_turn(w, cmd);
         else if (w->cfg->gen.raw_prompt)
-            worker_run_raw_prompt(w, cmd);
+            turn_failed = worker_run_raw_prompt(w, cmd) != 0;
         else
-            worker_run_turn(w, cmd);
+            turn_failed = worker_run_turn(w, cmd) != 0;
         free(cmd);
-        worker_apply_pending_power(w);
-        worker_run_deferred_compact(w);
-        worker_run_deferred_save(w);
+        worker_run_post_turn_deferred(w, turn_failed);
+        worker_finish_turn(w);
+        pthread_mutex_lock(&w->mu);
     }
 
     agent_set_status(w, AGENT_WORKER_STOPPED);
@@ -12414,8 +12512,9 @@ static void drain_wake_fd(int fd) {
  * the UI can keep the typed text editable instead of silently queueing it. */
 static bool worker_submit(agent_worker *w, const char *text) {
     pthread_mutex_lock(&w->mu);
-    bool ok = w->initialized && w->status.state == AGENT_WORKER_IDLE &&
-              !w->cmd_text && !w->think_requested;
+    bool ok = w->initialized && !w->worker_busy && !w->power_applying &&
+              w->status.state == AGENT_WORKER_IDLE &&
+              !worker_has_pending_work_locked(w);
     if (ok) {
         w->cmd_text = xstrdup(text);
         /* A submitted turn is no longer idle, even if the worker thread has
@@ -12480,7 +12579,6 @@ static void worker_consume(agent_worker *w, char **out, size_t *out_len, agent_s
         w->out_len = 0;
         w->out_cap = 0;
     }
-    if (!w->api) w->status.ctx_used = w->transcript.len;
     w->status.ctx_size = agent_worker_effective_ctx_size(w);
     w->status.power_percent = worker_status_power_locked(w);
     if (status) *status = w->status;
@@ -12490,7 +12588,6 @@ static void worker_consume(agent_worker *w, char **out, size_t *out_len, agent_s
 
 static void worker_get_status(agent_worker *w, agent_status *status) {
     pthread_mutex_lock(&w->mu);
-    if (!w->api) w->status.ctx_used = w->transcript.len;
     w->status.ctx_size = agent_worker_effective_ctx_size(w);
     w->status.power_percent = worker_status_power_locked(w);
     *status = w->status;
@@ -12499,7 +12596,8 @@ static void worker_get_status(agent_worker *w, agent_status *status) {
 
 static bool worker_is_idle(agent_worker *w) {
     pthread_mutex_lock(&w->mu);
-    bool idle = w->initialized && !w->think_requested &&
+    bool idle = w->initialized && !w->worker_busy && !w->power_applying &&
+        !worker_has_pending_work_locked(w) &&
         (w->status.state == AGENT_WORKER_IDLE ||
          w->status.state == AGENT_WORKER_ERROR);
     pthread_mutex_unlock(&w->mu);
@@ -12508,7 +12606,6 @@ static bool worker_is_idle(agent_worker *w) {
 
 static bool worker_is_initialized(agent_worker *w, agent_status *status) {
     pthread_mutex_lock(&w->mu);
-    if (!w->api) w->status.ctx_used = w->transcript.len;
     w->status.ctx_size = agent_worker_effective_ctx_size(w);
     w->status.power_percent = worker_status_power_locked(w);
     if (status) *status = w->status;
@@ -14010,12 +14107,18 @@ static bool agent_prompt_yes_no(const char *prompt) {
 /* A native save needs the API suffix in the local model's format. Keep
  * the API selected so that saving does not change the next turn. */
 static bool agent_save_interactive(agent_worker *w, char *err, size_t cap) {
+    if (!worker_is_idle(w)) {
+        snprintf(err, cap, "model is busy");
+        return false;
+    }
 #ifdef DS4_AGENT_CURL
     if (w->api) {
         if (!w->engine || !api_import(w, err, cap)) return false;
         bool ok = agent_worker_save_session(w, err, cap);
         w->api = w->connection;
+        pthread_mutex_lock(&w->mu);
         w->status.api = true;
+        pthread_mutex_unlock(&w->mu);
         api_usage(w);
         return ok;
     }
@@ -14356,10 +14459,12 @@ static int run_agent(ds4_engine *engine, agent_config *cfg) {
             editor_write_async(&editor, msg, n > 0 ? (size_t)n : 0,
                                prompt, statusline, true);
             pthread_mutex_lock(&worker.mu);
-            worker.status.state = AGENT_WORKER_IDLE;
-            worker.status.prefill_tps = 0.0;
-            worker.status.greedy_sampling = false;
-            worker.status.error[0] = '\0';
+            if (worker.status.state == AGENT_WORKER_ERROR) {
+                worker.status.state = AGENT_WORKER_IDLE;
+                worker.status.prefill_tps = 0.0;
+                worker.status.greedy_sampling = false;
+                worker.status.error[0] = '\0';
+            }
             pthread_mutex_unlock(&worker.mu);
         }
         free(out);

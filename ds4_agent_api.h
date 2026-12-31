@@ -814,30 +814,35 @@ static bool api_compact(agent_worker *w) {
     return ok;
 }
 
-static void api_idle(agent_worker *w) {
+static void api_note_interrupted(agent_worker *w) {
     if (worker_should_interrupt(w)) {
         worker_clear_interrupt(w);
         agent_publish_system_status(w, "Interrupted.");
     }
-    agent_set_status(w, AGENT_WORKER_IDLE);
 }
 
-static void api_turn(agent_worker *w, const char *cmd) {
+static bool api_turn(agent_worker *w, const char *cmd) {
     agent_api *a = w->api;
     /* Keep a newly arrived prompt verbatim even if it causes compaction. */
     const int64_t threshold = (int64_t)w->cfg->gen.ctx_size * AGENT_COMPACT_SOFT_PERCENT / 100;
     if (a->count && a->used + (int64_t)strlen(cmd) / 3 >= threshold && !api_compact(w)) {
-        if (worker_should_interrupt(w)) api_idle(w);
-        return;
+        if (worker_should_interrupt(w)) {
+            api_note_interrupted(w);
+            return true;
+        }
+        return false;
     }
-    if (!api_user(w, cmd)) return;
+    if (!api_user(w, cmd)) return false;
     bool first = true;
     while (!worker_should_interrupt(w)) {
         if (worker_take_compact_requested(w) ||
             (!first && a->used >= threshold)) {
             if (!api_compact(w)) {
-                if (worker_should_interrupt(w)) api_idle(w);
-                return;
+                if (worker_should_interrupt(w)) {
+                    api_note_interrupted(w);
+                    return true;
+                }
+                return false;
             }
         }
         first = false;
@@ -851,16 +856,20 @@ static void api_turn(agent_worker *w, const char *cmd) {
         }
         api_reply_free(&r);
         if (!ok) {
-            if (worker_should_interrupt(w)) api_idle(w);
-            return;
+            if (worker_should_interrupt(w)) {
+                api_note_interrupted(w);
+                return true;
+            }
+            return false;
         }
         if (!tools || worker_should_interrupt(w)) break;
         char *queued = worker_request_queued_user_drain(w);
         ok = !queued || !*queued || api_user(w, queued);
         free(queued);
-        if (!ok) return;
+        if (!ok) return false;
     }
-    api_idle(w);
+    api_note_interrupted(w);
+    return true;
 }
 
 /* Switching is possible only between turns. Keep the local token prefix
@@ -1003,14 +1012,18 @@ static bool api_import(agent_worker *w, char *error, size_t cap) {
     free(images.spans);
     ds4_tokens_free(&w->transcript);
     w->transcript = t;
-    w->session_dirty |= a->rebuild || a->synced != a->count;
-    w->user_activity = a->count > 0;
+    const bool dirty = a->rebuild || a->synced != a->count;
     api_forget_reasoning(a);
     a->rebuild = false;
     a->native_len = t.len;
     ds4_kvstore_sha1_bytes_hex(t.v, (size_t)t.len * sizeof(int), a->native_digest);
     a->synced = a->count;
+    pthread_mutex_lock(&w->mu);
+    w->session_dirty |= dirty;
+    w->user_activity = a->count > 0;
+    w->status.ctx_used = w->transcript.len;
     w->status.api = false;
+    pthread_mutex_unlock(&w->mu);
     w->api = NULL;
     return true;
 failed:
@@ -1100,7 +1113,9 @@ static void api_connect(agent_worker *w, char *args) {
         if (!api_open(w, base, model, key)) return;
     }
     if (from_local) api_export_local(w);
+    pthread_mutex_lock(&w->mu);
     w->status.api = true;
+    pthread_mutex_unlock(&w->mu);
     api_usage(w);
     printf("API %s at %s\nThe next request includes this conversation. Tools still run here.\n",
            w->api->model, w->api->url);
@@ -1114,7 +1129,9 @@ static void api_new(agent_worker *w) {
     agent_worker_clear_session_identity(w);
     api_clear(w->api);
     w->api->rebuild = true;
+    pthread_mutex_lock(&w->mu);
     w->session_dirty = w->user_activity = false;
+    pthread_mutex_unlock(&w->mu);
     w->more_valid = false;
     api_system(w);
     api_usage(w);
@@ -1133,7 +1150,7 @@ static void api_usage(agent_worker *w) { (void)w; }
 static void api_connect(agent_worker *w, char *args) { (void)args; api_open(w, NULL, NULL, NULL); }
 static void api_local(agent_worker *w, char *args) { (void)w; (void)args; puts("Using local inference."); }
 static void api_new(agent_worker *w) { (void)w; }
-static void api_turn(agent_worker *w, const char *cmd) { (void)w; (void)cmd; }
+static bool api_turn(agent_worker *w, const char *cmd) { (void)w; (void)cmd; return true; }
 static bool api_compact(agent_worker *w) { (void)w; return false; }
-static void api_idle(agent_worker *w) { (void)w; }
+static void api_note_interrupted(agent_worker *w) { (void)w; }
 #endif

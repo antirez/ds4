@@ -1536,6 +1536,341 @@ static void test_thinking_loop_scope(void) {
     AGENT_TEST_ASSERT(!agent_stream_can_escape_loop(&s));
 }
 
+typedef struct {
+    agent_worker *w;
+    pthread_mutex_t mu;
+    int phase;
+    bool done;
+    int checksum;
+} worker_compact_race_ctx;
+
+static void *test_compact_race_worker(void *arg) {
+    worker_compact_race_ctx *ctx = arg;
+    agent_worker *w = ctx->w;
+    for (;;) {
+        pthread_mutex_lock(&ctx->mu);
+        bool done = ctx->done;
+        pthread_mutex_unlock(&ctx->mu);
+        if (done) break;
+        if (worker_take_compact_requested(w)) {
+            struct timespec ts = {0, 500000L};
+            nanosleep(&ts, NULL);
+            int sum = 0;
+            for (int i = 0; i < w->transcript.len; i++)
+                sum += w->transcript.v[i];
+            worker_finish_deferred(w);
+            pthread_mutex_lock(&ctx->mu);
+            ctx->checksum += sum;
+            ctx->phase = 2;
+            pthread_mutex_unlock(&ctx->mu);
+        } else {
+            struct timespec ts = {0, 50000L};
+            nanosleep(&ts, NULL);
+        }
+    }
+    return NULL;
+}
+
+typedef struct {
+    agent_worker *w;
+    pthread_mutex_t mu;
+    bool done;
+} worker_ctx_race_ctx;
+
+static void *test_ctx_used_writer(void *arg) {
+    worker_ctx_race_ctx *ctx = arg;
+    agent_worker *w = ctx->w;
+    for (int i = 0; i < 1000; i++) {
+        ds4_tokens_push(&w->transcript, i);
+        worker_publish_ctx_used(w);
+    }
+    pthread_mutex_lock(&ctx->mu);
+    ctx->done = true;
+    pthread_mutex_unlock(&ctx->mu);
+    return NULL;
+}
+
+typedef struct {
+    agent_worker *w;
+    pthread_mutex_t mu;
+    bool epilogue_done;
+    int checksum;
+} worker_error_epilogue_ctx;
+
+static void *test_error_epilogue_worker(void *arg) {
+    worker_error_epilogue_ctx *ctx = arg;
+    agent_worker *w = ctx->w;
+
+    agent_set_error(w, "epilogue error");
+    /* Simulate epilogue work between agent_set_error and returning to wait. */
+    struct timespec ts = {0, 1000000L};
+    nanosleep(&ts, NULL);
+    int sum = 0;
+    for (int i = 0; i < w->transcript.len; i++)
+        sum += w->transcript.v[i];
+    worker_run_post_turn_deferred(w, true);
+    worker_finish_turn(w);
+
+    pthread_mutex_lock(&w->mu);
+    w->worker_busy = false;
+    agent_wake_locked(w);
+    pthread_mutex_unlock(&w->mu);
+
+    pthread_mutex_lock(&ctx->mu);
+    ctx->checksum = sum;
+    ctx->epilogue_done = true;
+    pthread_mutex_unlock(&ctx->mu);
+    return NULL;
+}
+
+static void test_worker_idle_and_deferred_state(void) {
+    agent_config cfg = {.gen = {.ctx_size = 256}};
+    agent_worker w = {.cfg = &cfg, .initialized = true,
+        .wake_fd = {-1, -1}, .status = {.state = AGENT_WORKER_IDLE}};
+    pthread_mutex_init(&w.mu, NULL);
+    pthread_cond_init(&w.cond, NULL);
+
+    AGENT_TEST_ASSERT(worker_is_idle(&w));
+
+    /* Pending /compact blocks idle checks, submits, and /new resets. */
+    worker_request_compact(&w);
+    AGENT_TEST_ASSERT(!worker_is_idle(&w));
+    AGENT_TEST_ASSERT(!worker_submit(&w, "blocked"));
+    char err[160] = {0};
+    AGENT_TEST_ASSERT(!agent_worker_reset_to_sysprompt(&w, err, sizeof(err)));
+    AGENT_TEST_ASSERT(strstr(err, "busy") != NULL);
+    err[0] = '\0';
+    AGENT_TEST_ASSERT(!agent_save_interactive(&w, err, sizeof(err)));
+    AGENT_TEST_ASSERT(strstr(err, "busy") != NULL);
+
+    /* Taking compact atomically enters AGENT_WORKER_COMPACTING. */
+    AGENT_TEST_ASSERT(worker_take_compact_requested(&w));
+    AGENT_TEST_ASSERT(w.status.state == AGENT_WORKER_COMPACTING);
+    AGENT_TEST_ASSERT(!worker_is_idle(&w));
+    AGENT_TEST_ASSERT(!worker_submit(&w, "blocked"));
+
+    /* Pending /save blocks idle checks and atomically enters SAVING. */
+    agent_set_status(&w, AGENT_WORKER_IDLE);
+    worker_request_save(&w);
+    AGENT_TEST_ASSERT(!worker_is_idle(&w));
+    AGENT_TEST_ASSERT(!worker_submit(&w, "blocked"));
+    AGENT_TEST_ASSERT(worker_take_save_requested(&w));
+    AGENT_TEST_ASSERT(w.status.state == AGENT_WORKER_SAVING);
+    AGENT_TEST_ASSERT(!worker_is_idle(&w));
+    AGENT_TEST_ASSERT(!worker_submit(&w, "blocked"));
+
+    /* Pending /power and active power application block idle checks. */
+    agent_set_status(&w, AGENT_WORKER_IDLE);
+    worker_request_power(&w, 80);
+    AGENT_TEST_ASSERT(!worker_is_idle(&w));
+    AGENT_TEST_ASSERT(!worker_submit(&w, "blocked"));
+    w.power_requested = false;
+    w.power_applying = true;
+    AGENT_TEST_ASSERT(!worker_is_idle(&w));
+    AGENT_TEST_ASSERT(!worker_submit(&w, "blocked"));
+    w.power_applying = false;
+    AGENT_TEST_ASSERT(worker_is_idle(&w));
+
+    /* Pending cmd_text blocks idle checks even if state were IDLE. */
+    w.cmd_text = xstrdup("pending");
+    AGENT_TEST_ASSERT(!worker_is_idle(&w));
+    AGENT_TEST_ASSERT(!worker_submit(&w, "blocked"));
+    free(w.cmd_text);
+    w.cmd_text = NULL;
+
+    /* Deferred compact early skip returns to IDLE when nothing is queued. */
+    worker_request_compact(&w);
+    worker_run_deferred_compact(&w);
+    AGENT_TEST_ASSERT(w.status.state == AGENT_WORKER_IDLE);
+    AGENT_TEST_ASSERT(worker_is_idle(&w));
+
+    /* Deferred compact preserves PREFILL when cmd_text is pending. */
+    w.cmd_text = xstrdup("queued");
+    w.status.state = AGENT_WORKER_PREFILL;
+    worker_request_compact(&w);
+    worker_run_deferred_compact(&w);
+    AGENT_TEST_ASSERT(w.status.state == AGENT_WORKER_PREFILL);
+    AGENT_TEST_ASSERT(!worker_is_idle(&w));
+    free(w.cmd_text);
+    w.cmd_text = NULL;
+
+    /* Deferred compact transitions to SAVING when save is also queued. */
+    agent_set_status(&w, AGENT_WORKER_IDLE);
+    worker_request_compact(&w);
+    worker_request_save(&w);
+    worker_run_deferred_compact(&w);
+    AGENT_TEST_ASSERT(w.status.state == AGENT_WORKER_SAVING);
+    AGENT_TEST_ASSERT(!worker_is_idle(&w));
+    worker_run_deferred_save(&w);
+    AGENT_TEST_ASSERT(w.status.state == AGENT_WORKER_IDLE);
+    AGENT_TEST_ASSERT(worker_is_idle(&w));
+
+    /* Deferred save preserves PREFILL when cmd_text is pending. */
+    w.cmd_text = xstrdup("queued-save");
+    w.status.state = AGENT_WORKER_PREFILL;
+    worker_request_save(&w);
+    worker_run_deferred_save(&w);
+    AGENT_TEST_ASSERT(w.status.state == AGENT_WORKER_PREFILL);
+    AGENT_TEST_ASSERT(!worker_is_idle(&w));
+    free(w.cmd_text);
+    w.cmd_text = NULL;
+
+    /* worker_finish_turn preserves ERROR and pending deferred states. */
+    agent_set_status(&w, AGENT_WORKER_GENERATING);
+    worker_finish_turn(&w);
+    AGENT_TEST_ASSERT(w.status.state == AGENT_WORKER_IDLE);
+    agent_set_status(&w, AGENT_WORKER_GENERATING);
+    worker_request_compact(&w);
+    worker_finish_turn(&w);
+    AGENT_TEST_ASSERT(w.status.state == AGENT_WORKER_COMPACTING);
+    w.compact_requested = false;
+    agent_set_error(&w, "turn error");
+    worker_finish_turn(&w);
+    AGENT_TEST_ASSERT(w.status.state == AGENT_WORKER_ERROR);
+
+    /* P2-1: post-turn error cancels queued compact/save and preserves ERROR. */
+    worker_request_compact(&w);
+    worker_request_save(&w);
+    worker_run_post_turn_deferred(&w, true);
+    worker_finish_turn(&w);
+    AGENT_TEST_ASSERT(w.status.state == AGENT_WORKER_ERROR);
+    AGENT_TEST_ASSERT(strcmp(w.status.error, "turn error") == 0);
+    AGENT_TEST_ASSERT(!w.compact_requested && !w.save_requested);
+    AGENT_TEST_ASSERT(worker_is_idle(&w));
+
+    /* P2-1: error state with turn_failed=false (e.g. failed compact) also
+     * cancels queued save without overwriting AGENT_WORKER_ERROR. */
+    worker_request_save(&w);
+    worker_run_post_turn_deferred(&w, false);
+    worker_finish_turn(&w);
+    AGENT_TEST_ASSERT(w.status.state == AGENT_WORKER_ERROR);
+    AGENT_TEST_ASSERT(!w.save_requested);
+    AGENT_TEST_ASSERT(worker_is_idle(&w));
+
+    /* P2-1: even if UI already cleared ERROR->IDLE during epilogue,
+     * turn_failed=true still cancels queued compact/save cleanly. */
+    agent_set_status(&w, AGENT_WORKER_IDLE);
+    worker_request_compact(&w);
+    worker_request_save(&w);
+    worker_run_post_turn_deferred(&w, true);
+    worker_finish_turn(&w);
+    AGENT_TEST_ASSERT(w.status.state == AGENT_WORKER_IDLE);
+    AGENT_TEST_ASSERT(!w.compact_requested && !w.save_requested);
+    AGENT_TEST_ASSERT(worker_is_idle(&w));
+
+    /* P1: worker_busy blocks idle/submit/reset even in AGENT_WORKER_ERROR
+     * until the worker finishes its epilogue and clears worker_busy. */
+    w.worker_busy = true;
+    agent_set_error(&w, "busy error");
+    AGENT_TEST_ASSERT(!worker_is_idle(&w));
+    AGENT_TEST_ASSERT(!worker_submit(&w, "blocked"));
+    err[0] = '\0';
+    AGENT_TEST_ASSERT(!agent_worker_reset_to_sysprompt(&w, err, sizeof(err)));
+    AGENT_TEST_ASSERT(strstr(err, "busy") != NULL);
+    /* Even after UI clears ERROR->IDLE, worker_busy still blocks until done. */
+    agent_set_status(&w, AGENT_WORKER_IDLE);
+    AGENT_TEST_ASSERT(!worker_is_idle(&w));
+    AGENT_TEST_ASSERT(!worker_submit(&w, "blocked"));
+    w.worker_busy = false;
+    AGENT_TEST_ASSERT(worker_is_idle(&w));
+
+    /* P1 multithreaded: UI polling after agent_set_error (with no pending
+     * request flags) must not observe idle or free transcript before the
+     * worker epilogue clears worker_busy. */
+    for (int i = 0; i < 64; i++) ds4_tokens_push(&w.transcript, i + 1);
+    worker_publish_ctx_used(&w);
+    w.worker_busy = true;
+    worker_error_epilogue_ctx ectx = {.w = &w};
+    pthread_mutex_init(&ectx.mu, NULL);
+    pthread_t eth;
+    AGENT_TEST_ASSERT(pthread_create(&eth, NULL, test_error_epilogue_worker, &ectx) == 0);
+    for (;;) {
+        if (worker_is_idle(&w)) {
+            ds4_tokens_free(&w.transcript);
+            worker_publish_ctx_used(&w);
+            break;
+        }
+        struct timespec ts = {0, 100000L};
+        nanosleep(&ts, NULL);
+    }
+    pthread_join(eth, NULL);
+    AGENT_TEST_ASSERT(ectx.checksum == 64 * 65 / 2);
+    AGENT_TEST_ASSERT(w.status.state == AGENT_WORKER_ERROR);
+    AGENT_TEST_ASSERT(worker_is_idle(&w));
+    pthread_mutex_destroy(&ectx.mu);
+    ds4_tokens_free(&w.transcript);
+    worker_publish_ctx_used(&w);
+    agent_set_status(&w, AGENT_WORKER_IDLE);
+
+    /* Concurrent /compact vs /new reset must never observe idle mid-compact. */
+    for (int i = 0; i < 64; i++) ds4_tokens_push(&w.transcript, i + 1);
+    worker_publish_ctx_used(&w);
+    worker_compact_race_ctx rctx = {.w = &w};
+    pthread_mutex_init(&rctx.mu, NULL);
+    pthread_t rth;
+    AGENT_TEST_ASSERT(pthread_create(&rth, NULL, test_compact_race_worker, &rctx) == 0);
+    for (int iter = 0; iter < 10; iter++) {
+        pthread_mutex_lock(&rctx.mu);
+        rctx.phase = 1;
+        pthread_mutex_unlock(&rctx.mu);
+        worker_request_compact(&w);
+        for (;;) {
+            pthread_mutex_lock(&rctx.mu);
+            int phase = rctx.phase;
+            pthread_mutex_unlock(&rctx.mu);
+            if (phase == 2) break;
+            if (worker_is_idle(&w)) {
+                ds4_tokens_free(&w.transcript);
+                for (int i = 0; i < 64; i++) ds4_tokens_push(&w.transcript, i + 1);
+                worker_publish_ctx_used(&w);
+            }
+            struct timespec ts = {0, 100000L};
+            nanosleep(&ts, NULL);
+        }
+    }
+    pthread_mutex_lock(&rctx.mu);
+    rctx.done = true;
+    pthread_mutex_unlock(&rctx.mu);
+    pthread_join(rth, NULL);
+    AGENT_TEST_ASSERT(rctx.checksum == 10 * (64 * 65 / 2));
+    pthread_mutex_destroy(&rctx.mu);
+    ds4_tokens_free(&w.transcript);
+    worker_publish_ctx_used(&w);
+
+    /* Concurrent transcript growth vs status polling must be data-race free. */
+    agent_set_status(&w, AGENT_WORKER_GENERATING);
+    worker_ctx_race_ctx cctx = {.w = &w};
+    pthread_mutex_init(&cctx.mu, NULL);
+    pthread_t cth;
+    AGENT_TEST_ASSERT(pthread_create(&cth, NULL, test_ctx_used_writer, &cctx) == 0);
+    int last_used = -1;
+    for (;;) {
+        char *out = NULL;
+        size_t out_len = 0;
+        agent_status st = {0};
+        worker_consume(&w, &out, &out_len, &st);
+        free(out);
+        AGENT_TEST_ASSERT(st.ctx_used >= last_used);
+        last_used = st.ctx_used;
+        worker_get_status(&w, &st);
+        AGENT_TEST_ASSERT(worker_is_initialized(&w, &st));
+        pthread_mutex_lock(&cctx.mu);
+        bool done = cctx.done;
+        pthread_mutex_unlock(&cctx.mu);
+        if (done) break;
+    }
+    pthread_join(cth, NULL);
+    agent_status final_st = {0};
+    worker_get_status(&w, &final_st);
+    AGENT_TEST_ASSERT(final_st.ctx_used == 1000);
+    pthread_mutex_destroy(&cctx.mu);
+
+    ds4_tokens_free(&w.transcript);
+    free(w.out);
+    pthread_cond_destroy(&w.cond);
+    pthread_mutex_destroy(&w.mu);
+}
+
 #ifdef DS4_AGENT_CURL
 static void test_api_idle_timeout(void) {
     agent_worker w = {0};
@@ -1569,6 +1904,7 @@ int main(int argc, char **argv) {
     test_thinking_period();
     test_tool_loop();
     test_thinking_loop_scope();
+    test_worker_idle_and_deferred_state();
     char *options[] = {"ds4-agent", "--model", "qwen.gguf",
                     "--vision", "mmproj.gguf", "--non-interactive", "-p", "test"};
     agent_config cfg = parse_options((int)(sizeof(options) / sizeof(options[0])), options);
