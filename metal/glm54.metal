@@ -115,6 +115,16 @@ static inline float2 glm54_dot_pair(device const ulong *matrix, device const flo
     return glm54_dot_rows<false>(matrix, x, x, row, width, lane).xy;
 }
 
+// Pair consecutive occurrences of each expert in the 64 slots. Only the first
+// slot computes the pair. A final unpaired slot gets the sentinel 64.
+static inline bool glm54_expert_pair(device const uint *ids, uint slot, uint expert, ushort lane, thread uint &peer) {
+    const uint a = ids[lane] == expert ? uint(lane) : 64u;
+    const uint b = ids[lane + 32] == expert ? uint(lane + 32) : 64u;
+    if (simd_sum(uint(a < slot) + uint(b < slot)) & 1u) return false;
+    peer = simd_min(min(a > slot ? a : 64u, b > slot ? b : 64u));
+    return true;
+}
+
 template<bool batch>
 kernel void kernel_glm54_expert_up_impl(
         constant uint &layer, device const ulong *table, device const uint *ids,
@@ -125,12 +135,8 @@ kernel void kernel_glm54_expert_up_impl(
     device const ulong *m = table + (layer * 256 + expert) * 6;
     device const float4 *input = x + slot / 8 * (6144 / 4);
     if (batch) {
-        // Eight tokens select 64 slots. Pair consecutive occurrences of each expert.
-        // The even occurrence writes both slots, so the down projection keeps its original order.
-        const uint a = ids[lane] == expert ? uint(lane) : 64u;
-        const uint b = ids[lane + 32] == expert ? uint(lane + 32) : 64u;
-        if (simd_sum(uint(a < slot) + uint(b < slot)) & 1u) return;
-        const uint peer = simd_min(min(a > slot ? a : 64u, b > slot ? b : 64u));
+        uint peer;
+        if (!glm54_expert_pair(ids, slot, expert, lane, peer)) return;
         if (peer < 64) {
             device const float4 *other = x + peer / 8 * (6144 / 4);
             const float4 gate = glm54_dot_rows<true>(m, input, other, row, 6144, lane);
@@ -171,6 +177,38 @@ kernel void kernel_glm54_expert_down(
         shared[row] += sum.x;
         shared[row+1] += sum.y;
     }
+}
+
+kernel void kernel_glm54_expert_down_batch(
+        constant uint &layer, device const ulong *table, device const uint *ids,
+        device const float4 *mid, device float2 *out,
+        uint index [[thread_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+    const uint i = index / 32, slot = i / 3072, row = i % 3072;
+    const uint expert = ids[slot];
+    uint peer;
+    if (!glm54_expert_pair(ids, slot, expert, lane, peer)) return;
+    device const ulong *m = table + (layer * 256 + expert) * 6 + 4;
+    device const float4 *x = mid + slot * 512;
+    if (peer < 64) {
+        const float4 v = glm54_dot_rows<true>(m, x, mid + peer * 512, row * 2, 2048, lane);
+        if (!lane) {
+            out[i] = v.xy;
+            out[peer * 3072 + row] = v.zw;
+        }
+    } else {
+        const float2 v = glm54_dot_pair(m, x, row * 2, 2048, lane);
+        if (!lane) out[i] = v;
+    }
+}
+
+// Keep the fused kernel's slot order even when two tokens share a projection.
+kernel void kernel_glm54_combine(
+        constant uint &width, device const float4 *rows, device const float *weights,
+        device float4 *shared, uint i [[thread_position_in_grid]]) {
+    const uint base = (i / width) * 8;
+    float4 sum = 0;
+    for (uint k = base; k < base + 8; k++) sum += rows[k * width + i % width] * weights[k];
+    shared[i] += sum;
 }
 
 static inline float2 glm54_rotate(float2 v, float2 cs) {
