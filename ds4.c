@@ -2428,7 +2428,7 @@ static bool read_f32_binary_file(const char *path, float *data, uint64_t n) {
         return false;
     }
     const size_t nr = fread(data, sizeof(float), (size_t)n, fp);
-    const bool ok = nr == (size_t)n && fclose(fp) == 0;
+    const bool ok = fclose(fp) == 0 && nr == (size_t)n;
     if (!ok) {
         fprintf(stderr, "ds4: failed to read %s\n", path);
         return false;
@@ -46558,7 +46558,7 @@ static void cpu_directional_steering_project_rows(
     }
 }
 
-static bool cpu_load_directional_steering(ds4_engine *e) {
+static bool host_load_directional_steering(ds4_engine *e) {
     if (!e ||
         (e->directional_steering_attn_scale == 0.0f &&
          e->directional_steering_ffn_scale == 0.0f)) {
@@ -46581,6 +46581,7 @@ static bool cpu_load_directional_steering(ds4_engine *e) {
         fprintf(stderr, "ds4: failed to load directional steering vectors from %s\n", path);
         return false;
     }
+    if (e->check_only) return true;
     fprintf(stderr, "ds4: CPU directional steering enabled: %s attn=%g ffn=%g\n",
             path,
             (double)e->directional_steering_attn_scale,
@@ -80331,7 +80332,9 @@ static int ds4_engine_open_internal(ds4_engine *e,
         *out = e;
         return 0;
     }
-    if (e->backend == DS4_BACKEND_CPU && !cpu_load_directional_steering(e)) {
+    /* A lazy start has no GPU session yet. Check the file on the host and
+     * let the temporary engine release the vectors after validation. */
+    if ((e->backend == DS4_BACKEND_CPU || e->check_only) && !host_load_directional_steering(e)) {
         ds4_engine_close(e);
         *out = NULL;
         return 1;

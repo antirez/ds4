@@ -162,10 +162,11 @@ def check_startup(tmp, backend):
     cases = [(["--vision", missing], "cannot open or map model"),
              (["--vision", model], "expected a Mistral 5 vision encoder"),
              (["--dspark"], "--dspark requires --mtp-model"),
-             (["--mtp-model", missing], "Mistral 5 supports")]
+             (["--mtp-model", missing], "Mistral 5 supports"),
+             (["--dir-steering-file", missing], missing),
+             (["--dir-steering-file", model], "has size")]
     if backend == "--cpu":
-        cases += [(["--ssd-streaming"], "Mistral 5 supports"),
-                  (["--dir-steering-file", missing], missing)]
+        cases.append((["--ssd-streaming"], "Mistral 5 supports"))
     for flags, message in cases:
         proc = subprocess.run(
             [str(ROOT / "ds4-server"), backend, "-m", model, "--port", "1", "--lazy-load", *flags],
