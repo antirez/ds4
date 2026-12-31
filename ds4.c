@@ -90327,6 +90327,70 @@ int ds4_sessions_eval_batch_speculative_argmax(ds4_decode_item *items, int count
     return 0;
 }
 
+#if defined(__APPLE__) && defined(DS4_HAS_MISTRAL5_GPU)
+static bool m5_batch_head_supported(ds4_engine *e, const ds4_decode_item *items, int count) {
+    // Only large heads on the eight-SIMD-group Q8 path amortize another command buffer.
+    if (count > 8 || DS4_N_VOCAB <= 65536u || e->backend != DS4_BACKEND_METAL ||
+        e->tp.active || e->ssd_streaming) return false;
+    for (int i = 0; i < count; i++) {
+        const ds4_session *s = items[i].session;
+        if (s->distributed || !s->m5_graph_ready || !s->checkpoint_valid ||
+            s->m5_graph.pos != (uint32_t)s->checkpoint.len) return false;
+    }
+    const ds4_m5_gpu_graph *g = &items[0].session->m5_graph;
+    return e->weights.output->type == DS4_TENSOR_Q8_0 && g->cap_tokens >= (uint32_t)count &&
+           ds4_gpu_tensor_bytes(g->moe_h) >= (uint64_t)count * DS4_N_VOCAB * sizeof(float);
+}
+
+static int m5_eval_batch_head(ds4_engine *e, const ds4_decode_item *items, int count,
+                              char *err, size_t errlen) {
+    const ds4_model *m = &e->model;
+    const ds4_weights *w = &e->weights;
+    const uint32_t streams = g_ds4_m5.wide_residual_count;
+    const uint64_t embed = DS4_N_EMBD * sizeof(float), residual = streams * embed;
+    const uint64_t vocab = DS4_N_VOCAB * sizeof(float);
+    ds4_m5_gpu_graph *a = &items[0].session->m5_graph;
+    for (int i = 0; i < count; i++) {
+        ds4_session *s = items[i].session;
+        s->m5_argmax_valid = false;
+        if (!m5_graph_forward_tokens(&s->m5_graph, m, w, &items[i].token, 1, false, NULL)) goto failed;
+    }
+
+    // After the last layer, the first session has spare residual rows and idle expert scratch.
+    if (!ds4_gpu_begin_commands()) goto failed;
+    bool ok = true;
+    for (int i = 1; ok && i < count; i++) {
+        ok = ds4_gpu_tensor_copy(a->R, i * residual, items[i].session->m5_graph.R, 0, residual);
+    }
+    ok = ok && ds4_gpu_m5_wr_read_rms_tensor(a->normed, a->R, m->map, m->size,
+            w->output_wide_read->abs_offset, w->output_norm->abs_offset, count, DS4_N_EMBD, streams, DS4_RMS_EPS);
+    ok = ok && ds4_gpu_matmul_q8_0_decode_rows_exact_tensor(a->moe_h, m->map, m->size,
+            w->output->abs_offset, DS4_N_EMBD, DS4_N_VOCAB, a->normed, count);
+    for (int i = 0; ok && i < count; i++) {
+        ds4_m5_gpu_graph *g = &items[i].session->m5_graph;
+        if (g->mtp_h) {
+            ok = ds4_gpu_tensor_copy(g->mtp_h, 0, a->normed, i * embed, embed);
+            g->mtp_h_rows = 1;
+        }
+        ok = ok && ds4_gpu_tensor_copy(g->logits, 0, a->moe_h, i * vocab, vocab);
+    }
+    if (!ds4_gpu_end_commands() || !ok) goto failed;
+    for (int i = 0; i < count; i++) {
+        ds4_session *s = items[i].session;
+        if (!ds4_gpu_tensor_read(s->m5_graph.logits, 0, s->logits, vocab)) goto failed;
+        token_vec_push(&s->checkpoint, items[i].token);
+        if (m5_check_logits(s, err, errlen)) goto invalidate;
+    }
+    return 0;
+
+failed:
+    if (err && errlen) snprintf(err, errlen, "Mistral 5 batched readout failed");
+invalidate:
+    for (int i = 0; i < count; i++) ds4_session_invalidate(items[i].session);
+    return 1;
+}
+#endif
+
 int ds4_sessions_eval_batch(ds4_decode_item *items, int count,
                             char *err, size_t errlen) {
     if (!items || count <= 0) {
@@ -90386,6 +90450,10 @@ int ds4_sessions_eval_batch(ds4_decode_item *items, int count,
         if (ds4_sessions_eval_batch_metal_supported(items, count, e)) {
             return ds4_sessions_eval_batch_native(items, count, e, NULL, NULL, err, errlen);
         }
+#if defined(__APPLE__) && defined(DS4_HAS_MISTRAL5_GPU)
+    } else if (m5_batch_head_supported(e, items, count)) {
+        return m5_eval_batch_head(e, items, count, err, errlen);
+#endif
     }
 #endif
 

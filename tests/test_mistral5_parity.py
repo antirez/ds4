@@ -857,13 +857,14 @@ def test_metal_vs_cpu_parity(tmp: str) -> None:
         if not os.path.isfile(batch):
             print("[SKIP] Metal session batch (run make test-mistral5 to build the test)")
             return
-        run([batch], env={
-            **lock_env,
-            "DS4_TEST_MODEL": os.path.join(tmp, "m5_metal_f32_logit_dsa.gguf"),
-            "DS4_TEST_SESSION_COUNT": "2",
-            "DS4_TEST_DECODE_STEPS": "2",
-        })
-        print("[PASS] Mistral 5 Metal batch and mixed prefill match isolated sessions")
+        for label, count in (("m5_metal_f32_logit_dsa", 2), ("m5_metal_q8_logit_dsa", 6)):
+            run([batch], env={
+                **lock_env,
+                "DS4_TEST_MODEL": os.path.join(tmp, f"{label}.gguf"),
+                "DS4_TEST_SESSION_COUNT": str(count),
+                "DS4_TEST_DECODE_STEPS": "2",
+            })
+            print(f"[PASS] {label} Metal batch and mixed prefill match isolated sessions")
 
 
 def test_metal_ssd_streaming_parity(tmp: str) -> None:
