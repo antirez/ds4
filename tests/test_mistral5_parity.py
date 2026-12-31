@@ -854,6 +854,20 @@ def test_metal_vs_cpu_parity(tmp: str) -> None:
         assert p_cpu.stdout == p_gpu.stdout, f"{label} greedy generation mismatch:\nCPU: {p_cpu.stdout!r}\nGPU: {p_gpu.stdout!r}"
         print(f"[PASS] live_generation_parity ({label}): CPU == {gpu_name} ({len(p_gpu.stdout.strip())} bytes)")
 
+    if gpu_flag == "--metal":
+        batch = os.path.join(REPO_ROOT, "tests", "test_metal_session_batch")
+        if not os.path.isfile(batch):
+            print("[SKIP] Metal session batch (run make test-mistral5 to build the test)")
+            return
+        for label, count in (("m5_metal_f32_logit_dsa", 2), ("m5_metal_q8_logit_dsa", 6)):
+            run([batch], env={
+                **lock_env,
+                "DS4_TEST_MODEL": os.path.join(tmp, f"{label}.gguf"),
+                "DS4_TEST_SESSION_COUNT": str(count),
+                "DS4_TEST_DECODE_STEPS": "2",
+            })
+            print(f"[PASS] {label} Metal batch and mixed prefill match isolated sessions")
+
 
 def test_metal_ssd_streaming_parity(tmp: str) -> None:
     """Verify GPU SSD expert streaming under aggressive LRU eviction (8 slots for 48 total experts)
