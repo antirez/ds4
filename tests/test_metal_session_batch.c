@@ -18,6 +18,11 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef DS4_ROCM_BUILD
+#define TEST_BACKEND DS4_BACKEND_CUDA /* ROCm shares the CUDA backend id */
+#else
+#define TEST_BACKEND DS4_BACKEND_METAL
+#endif
 #define MAX_SESSION_COUNT 16
 #define MAX_DECODE_STEPS 64
 #define DEFAULT_DECODE_STEPS 6
@@ -439,7 +444,7 @@ int main(void) {
     const int tp_port = tp_port_from_env();
     ds4_engine_options opt = {
         .model_path = model,
-        .backend = DS4_BACKEND_METAL,
+        .backend = TEST_BACKEND,
         .n_threads = 1,
         .context_size = context_size,
         .placement_session_count_hint = session_count,

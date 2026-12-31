@@ -46251,6 +46251,7 @@ struct ds4_engine {
 #ifndef DS4_NO_GPU
     bool shared_prefill_workspace_ready;
     ds4_gpu_graph shared_prefill_workspace;
+    struct ds4_m5_session_batch *m5_session_batch; /* rows shared by the sessions of one decode step */
     /* Qwen keeps the same idea in its own graph shape; the first session
      * allocates the arena and hands ownership here. */
     struct ds4_qwen4_gpu_graph *qwen4_shared_workspace;
@@ -65087,6 +65088,7 @@ typedef struct {
     ds4_gpu_tensor *mtp_snap_gdp_v_hist[DS4_MAX_LAYER];
     bool            mtp_state_swapped;
     uint32_t        mtp_h_rows;
+    struct ds4_m5_session_batch *batch; /* set when each row is the next token of another session */
 } ds4_m5_gpu_graph;
 
 static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
@@ -75879,6 +75881,117 @@ static bool m5_select_keys(ds4_m5_gpu_graph *g, uint32_t il, uint32_t T,
     return true;
 }
 
+#ifdef DS4_ROCM_BUILD
+/* One decode step of several sessions. m5_graph_forward_tokens_ex() runs it
+ * as a block of tokens that reads the weights once. Only the middle of each
+ * mixer belongs to a session: its caches, recurrent state and position. There
+ * every row takes the one-token kernels, on views of the block's tensors. */
+#define M5_SESSION_BATCH_MAX 8u
+
+struct ds4_m5_session_batch {
+    ds4_m5_gpu_graph g;                            /* the block; its own caches stay unused */
+    ds4_m5_gpu_graph gdp[M5_SESSION_BATCH_MAX];    /* row views, one set per packing */
+    ds4_m5_gpu_graph attn[M5_SESSION_BATCH_MAX];
+    ds4_m5_gpu_graph *session[M5_SESSION_BATCH_MAX];
+    float *logits;
+};
+
+static void m5_session_batch_free(struct ds4_m5_session_batch *b) {
+    if (!b) return;
+    for (uint32_t i = 0; i < M5_SESSION_BATCH_MAX; i++) {
+        m5_graph_free(&b->gdp[i]);
+        m5_graph_free(&b->attn[i]);
+    }
+    m5_graph_free(&b->g);
+    free(b->logits);
+    free(b);
+}
+
+static struct ds4_m5_session_batch *m5_session_batch_new(const ds4_model *m, const ds4_weights *w) {
+    const uint32_t T = M5_SESSION_BATCH_MAX;
+    const uint64_t Q = (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM, KV = (uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM;
+    const uint64_t QK = (uint64_t)g_ds4_m5.gdp_qk_head * g_ds4_m5.gdp_qk_head_dim;
+    const uint64_t VD = (uint64_t)g_ds4_m5.gdp_v_head * g_ds4_m5.gdp_v_head_dim;
+    const uint64_t NH = g_ds4_m5.gdp_num_householder, VH = g_ds4_m5.gdp_v_head;
+    const uint64_t IH = g_ds4_m5.dsa_n_head, ID = g_ds4_m5.dsa_head_dim;
+    struct ds4_m5_session_batch *b = xcalloc(1, sizeof(*b));
+    b->logits = xmalloc((size_t)T * DS4_N_VOCAB * sizeof(float));
+    bool ok = m5_graph_alloc(&b->g, m, w, T, T, T, false, 0, 0, false);
+    b->g.batch = b;
+    for (uint32_t i = 0; ok && i < T; i++) {
+#define M5_ROW(set, field, n) \
+        ok = ok && (b->set[i].field = ds4_gpu_tensor_view(b->g.field, i * (n) * 4u, (n) * 4u)) != NULL
+        M5_ROW(gdp, q_buf, QK);       M5_ROW(gdp, q_conv, QK);
+        M5_ROW(gdp, k_buf, NH * QK);  M5_ROW(gdp, k_conv, NH * QK);
+        M5_ROW(gdp, v_buf, NH * VD);  M5_ROW(gdp, v_conv, NH * VD);
+        M5_ROW(gdp, dec_buf, VH);     M5_ROW(gdp, beta_buf, NH * VH);
+        M5_ROW(gdp, o_buf, VD);
+        M5_ROW(attn, q_buf, Q);       M5_ROW(attn, o_buf, Q);
+        M5_ROW(attn, k_buf, KV);      M5_ROW(attn, v_buf, KV);
+        if (IH) {
+            M5_ROW(attn, idx_qi, IH * ID);  M5_ROW(attn, idx_ki_raw, ID);
+            M5_ROW(attn, idx_wi, IH);       M5_ROW(attn, idx_sel, (uint64_t)g_ds4_m5.dsa_top_k);
+        }
+#undef M5_ROW
+    }
+    if (ok) return b;
+    m5_session_batch_free(b);
+    return NULL;
+}
+
+/* The mixer after its input projections, up to the residual write. */
+static bool m5_batch_mixer(struct ds4_m5_session_batch *b, const ds4_model *m,
+                           const ds4_layer_weights *l, uint32_t il, uint32_t T) {
+    ds4_m5_gpu_graph *g = &b->g;
+    const uint32_t qk_h = g_ds4_m5.gdp_qk_head, v_h = g_ds4_m5.gdp_v_head;
+    const uint32_t qk_d = g_ds4_m5.gdp_qk_head_dim, v_d = g_ds4_m5.gdp_v_head_dim;
+    const uint32_t qk_dim = qk_h * qk_d, v_dim = v_h * v_d;
+    const uint32_t nh = g_ds4_m5.gdp_num_householder, ck = g_ds4_m5.gdp_conv_kernel;
+    const uint32_t ih = g_ds4_m5.dsa_n_head, id = g_ds4_m5.dsa_head_dim;
+    bool ok = true;
+    if (ds4_m5_is_gdp(il)) {
+        for (uint32_t i = 0; ok && i < T; i++) {
+            const ds4_m5_gpu_graph *r = &b->gdp[i], *s = b->session[i];
+            ok = ds4_gpu_m5_conv1d_silu_tensor(r->q_conv, s->gdp_q_hist[il], NULL, r->q_buf,
+                        m->map, m->size, l->m5_gdp_q_conv->abs_offset, 1, qk_dim, ck) &&
+                 ds4_gpu_m5_conv1d_silu_tensor(r->k_conv, s->gdp_k_hist[il], NULL, r->k_buf,
+                        m->map, m->size, l->m5_gdp_k_conv->abs_offset, 1, nh * qk_dim, ck) &&
+                 ds4_gpu_m5_conv1d_silu_tensor(r->v_conv, s->gdp_v_hist[il], NULL, r->v_buf,
+                        m->map, m->size, l->m5_gdp_v_conv->abs_offset, 1, nh * v_dim, ck) &&
+                 ds4_gpu_m5_gdp_scan_tensor(r->o_buf, s->gdp_state[il], NULL,
+                        r->q_conv, r->k_conv, r->v_conv, r->dec_buf, r->beta_buf,
+                        m->map, m->size, l->m5_gdp_a_log->abs_offset, l->m5_gdp_dt_bias->abs_offset,
+                        1, qk_h, v_h, qk_d, v_d, nh, g_ds4_m5.gdp_decay_lower_bound);
+        }
+        return ok && ds4_gpu_m5_gdp_gated_rms_tensor(g->normed_o, g->o_buf, g->gate_buf,
+                    m->map, m->size, l->m5_gdp_o_norm->abs_offset, T, qk_h, v_dim / qk_h, DS4_RMS_EPS) &&
+               m5_graph_dense_mm(g->u, m, l->m5_gdp_out, g->normed_o, T);
+    }
+    if (ih) {
+        ok = ds4_gpu_m5_layernorm_tensor(g->idx_qin, g->normed, m->map, m->size,
+                    l->m5_idx_q_norm->abs_offset, l->m5_idx_q_norm_bias->abs_offset, T, DS4_N_EMBD, 0, 1e-6f) &&
+             m5_graph_dense_mm(g->idx_qi, m, l->m5_idx_wq_b, g->idx_qin, T) &&
+             m5_graph_dense_mm(g->idx_ki_raw, m, l->m5_idx_wk, g->normed, T) &&
+             m5_graph_dense_mm(g->idx_wi, m, l->m5_idx_weights, g->normed, T);
+    }
+    for (uint32_t i = 0; ok && i < T; i++) {
+        const ds4_m5_gpu_graph *r = &b->attn[i], *s = b->session[i];
+        ok = ds4_gpu_m5_kv_store_tensor(s->kv_k[il], s->kv_v[il], r->k_buf, r->v_buf,
+                    1, DS4_N_HEAD_KV * DS4_N_HEAD_DIM, s->pos) != 0;
+        if (ih) {
+            ok = ok && ds4_gpu_m5_layernorm_tensor(s->idx_k[il], r->idx_ki_raw, m->map, m->size,
+                        l->m5_idx_k_norm->abs_offset, l->m5_idx_k_norm_bias->abs_offset, 1, id, s->pos, 1e-6f) &&
+                 ds4_gpu_m5_dsa_select_tensor(r->idx_sel, s->idx_scores, r->idx_qi, r->idx_wi, s->idx_k[il],
+                        1, s->pos, ih, id, g_ds4_m5.dsa_top_k);
+        }
+        ok = ok && ds4_gpu_m5_attn_nope_mqa_tensor(r->o_buf, s->idx_scores, r->q_buf, s->kv_k[il], s->kv_v[il],
+                    ih ? r->idx_sel : NULL, 1, s->pos, DS4_N_HEAD, DS4_N_HEAD_KV, DS4_N_HEAD_DIM,
+                    g_ds4_m5.dsa_top_k);
+    }
+    return ok && m5_graph_dense_mm(g->u, m, l->attn_output, g->o_buf, T);
+}
+#endif
+
 static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
                                        const int *tokens, uint32_t n_tokens, bool all_logits,
                                        float *logits_out, int32_t *argmax_out) {
@@ -76086,6 +76199,10 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
             ok = ok && ds4_gpu_m5_wr_read_rms_tensor(g->normed, g->R, m->map, m->size,
                     l->m5_attn_read->abs_offset, l->attn_norm->abs_offset, T, E, WR, DS4_RMS_EPS);
             ok = ok && m5_mixer_input(g, m, l, T);
+#ifdef DS4_ROCM_BUILD
+            if (g->batch) ok = ok && m5_batch_mixer(g->batch, m, l, il, T);
+            else
+#endif
             if (ds4_m5_is_gdp(il)) {
                 const bool snap_t0 = (T == 2u && all_logits && g->mtp_h != NULL);
                 ok = ok && ds4_gpu_m5_conv1d_silu_tensor(g->q_conv, g->gdp_q_hist[il],
@@ -82149,6 +82266,10 @@ void ds4_engine_close(ds4_engine *e) {
     if (e->vision_model.map) model_close(&e->vision_model);
     model_close(&e->model);
 #ifndef DS4_NO_GPU
+#if defined(DS4_HAS_MISTRAL5_GPU) && defined(DS4_ROCM_BUILD)
+    m5_session_batch_free(e->m5_session_batch);
+    e->m5_session_batch = NULL;
+#endif
 #ifdef DS4_HAS_QWEN4_GPU
     qwen4_state_pool_free(e);
     if (e->qwen4_shared_workspace) {
@@ -90270,6 +90391,60 @@ int ds4_sessions_eval_batch_speculative_argmax(ds4_decode_item *items, int count
     return 0;
 }
 
+#if defined(DS4_HAS_MISTRAL5_GPU) && defined(DS4_ROCM_BUILD)
+/* 1 when the batch was decoded, 0 to use the ordered fallback, -1 on error. */
+static int m5_sessions_eval_batch(ds4_decode_item *items, int count, char *err, size_t errlen) {
+    ds4_engine *e = items[0].session->engine;
+    const char *env = getenv("DS4_M5_SESSION_BATCH");
+    if ((env && !strcmp(env, "0")) || e->tp.active || e->ssd_streaming) return 0;
+    for (int i = 0; i < count; i++) {
+        const ds4_session *s = items[i].session;
+        if (!s->m5_graph_ready || !s->checkpoint_valid || s->m5_graph.pos != (uint32_t)s->checkpoint.len ||
+            s->m5_graph.pos >= s->m5_graph.ctx_cap) return 0;
+    }
+    if (!e->m5_session_batch) e->m5_session_batch = m5_session_batch_new(&e->model, &e->weights);
+    struct ds4_m5_session_batch *b = e->m5_session_batch;
+    if (!b) return 0;
+
+    const uint64_t row = (uint64_t)DS4_N_EMBD * sizeof(float);
+    bool ok = true;
+    for (int first = 0; ok && first < count; first += (int)M5_SESSION_BATCH_MAX) {
+        const int left = count - first, n = left < (int)M5_SESSION_BATCH_MAX ? left : (int)M5_SESSION_BATCH_MAX;
+        int tokens[M5_SESSION_BATCH_MAX];
+        for (int i = 0; i < n; i++) {
+            b->session[i] = &items[first + i].session->m5_graph;
+            tokens[i] = items[first + i].token;
+        }
+        b->g.pos = 0;
+        ok = m5_graph_forward_tokens_ex(&b->g, &e->model, &e->weights, tokens, (uint32_t)n, true, b->logits, NULL);
+        for (int i = 0; ok && i < n; i++) {
+            ds4_session *s = items[first + i].session;
+            ds4_m5_gpu_graph *g = &s->m5_graph;
+            memcpy(s->logits, b->logits + (size_t)i * DS4_N_VOCAB, (size_t)DS4_N_VOCAB * sizeof(float));
+            s->m5_argmax_valid = false;
+            token_vec_push(&s->checkpoint, items[first + i].token);
+            g->pos++;
+            if (g->mtp_h) { /* The next draft starts from this row. */
+                ok = ds4_gpu_tensor_copy(g->mtp_h, 0, b->g.normed, (uint64_t)i * row, row) != 0;
+                g->mtp_h_rows = 1u;
+            }
+        }
+    }
+    if (!ok) {
+        (void)ds4_gpu_synchronize();
+        if (err && errlen) snprintf(err, errlen, "Mistral 5 batched decode failed");
+    }
+    for (int i = 0; ok && i < count; i++) ok = m5_check_logits(items[i].session, err, errlen) == 0;
+    if (!ok) {
+        for (int i = 0; i < count; i++) ds4_session_invalidate(items[i].session);
+        return -1;
+    }
+    if (getenv("DS4_METAL_SESSION_BATCH_LOG"))
+        fprintf(stderr, "ds4: Mistral 5 session batch decode_rows=%d\n", count);
+    return 1;
+}
+#endif
+
 int ds4_sessions_eval_batch(ds4_decode_item *items, int count,
                             char *err, size_t errlen) {
     if (!items || count <= 0) {
@@ -90320,6 +90495,12 @@ int ds4_sessions_eval_batch(ds4_decode_item *items, int count,
         }
     }
 
+#if defined(DS4_HAS_MISTRAL5_GPU) && defined(DS4_ROCM_BUILD)
+    if (ds4_model_is_mistral5()) {
+        const int rc = m5_sessions_eval_batch(items, count, err, errlen);
+        if (rc) return rc > 0 ? 0 : 1;
+    }
+#endif
 #ifndef DS4_NO_GPU
     if (e->backend == DS4_BACKEND_CUDA) {
         return ds4_sessions_eval_batch_cuda(items, count, err, errlen);
@@ -94416,7 +94597,7 @@ static int ds4_sessions_eval_batch_cuda(ds4_decode_item *items, int count,
     if (e->backend == DS4_BACKEND_CUDA &&
         !e->tp.active &&
         !ds4_session_is_glm(first) && !ds4_session_is_ds41(first) &&
-        !ds4_session_is_qwen4(first) &&
+        !ds4_session_is_qwen4(first) && !ds4_model_is_mistral5() &&
         e->support_kind == DS4_SUPPORT_NONE) {
         bool ok = ds4_gpu_begin_commands() != 0;
         for (int i = 0; ok && i < count; i++) {

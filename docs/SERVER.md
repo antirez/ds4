@@ -89,6 +89,7 @@ The startup line reports both figures.
 | CUDA, supported multi-GPU Flash TP layout | Native grouped decode and mixed prefill/decode |
 | Metal, Qwen3.8 Flash Next with SSD expert streaming | Ordered fallback with per-session streaming workspaces |
 | Single-GPU CUDA, including Spark | Ordered fallback |
+| ROCm, Mistral 5 with resident weights | Native batching of the shared work, up to 8 sessions per pass; caches and recurrent state stay per session |
 
 Fallback executes the rows separately. It provides concurrency and scheduling
 fairness, not the aggregate speedup of native batching. Native grouping may
