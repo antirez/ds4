@@ -103,7 +103,8 @@ Session-batched serving uses ordinary target decoding, except Qwen3.8 on
 Metal, where `--mtp` also batches speculative decoding with resident weights
 and uses ordered speculative cycles with SSD expert streaming. Its
 `--mtp-exact-sampling` mode uses ordinary batches for nonzero-temperature
-requests. Other models do not use MTP/DSpark while session batching is active.
+requests. Mistral 5 uses `--mtp` while a single session is generating. Other
+models do not use MTP/DSpark while session batching is active.
 For the eight-L40S example, see [CUDA GPUs](CUDA_MULTI_GPU.md#serve-multiple-users).
 
 ## Images

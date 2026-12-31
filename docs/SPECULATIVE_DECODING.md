@@ -190,4 +190,4 @@ speculative acceptance path. They do not promise identical output across
 different hardware or execution configurations.
 
 Session-batched serving uses ordinary target decoding instead of combining
-DSpark/MTP with the session batch. See [serving](SERVER.md#multiple-sessions).
+DSpark/MTP with the session batch, with a few exceptions. See [serving](SERVER.md#multiple-sessions).

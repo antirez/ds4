@@ -10384,6 +10384,7 @@ struct server {
     pthread_cond_t model_cv;
     bool model_busy;
     bool qwen4_batch_mtp;
+    bool solo_mtp; /* speculate while a single session is generating */
     bool model_stopping;
     int decode_pending;
     int active_generations;
@@ -12654,6 +12655,20 @@ static void server_prefill_leave(server *s) {
     pthread_mutex_unlock(&s->model_mu);
 }
 
+/* With one active generation there is nothing to batch: let it speculate as
+ * it would without resident sessions. Any other work waiting for the model
+ * sends the token through the shared scheduler instead. */
+static bool server_solo_enter(server *s) {
+    if (!s->batched_mode || !s->solo_mtp) return false;
+    pthread_mutex_lock(&s->model_mu);
+    bool solo = s->active_generations == 1 && !s->model_busy && s->decode_pending == 0 &&
+                server_next_prefill_slot_locked(s) < 0;
+    if (solo) s->model_busy = true;
+    pthread_mutex_unlock(&s->model_mu);
+    if (solo) pthread_mutex_lock(&s->inference_mu);
+    return solo;
+}
+
 static int server_prefill_quantum_for(const server *s,
                                       bool generation_active) {
     int quantum = generation_active ? s->mixed_prefill_quantum :
@@ -14295,10 +14310,10 @@ decode_again:
         int toks[17];
         int ntok = 0;
         const int block_start = ds4_session_pos(slot->session);
-        if (!s->batched_mode &&
-            ds4_engine_mtp_draft_tokens(s->engine) > 1 &&
-            getenv("DS4_MTP_SPEC_DISABLE") == NULL)
-        {
+        const bool can_speculate = ds4_engine_mtp_draft_tokens(s->engine) > 1 &&
+                                   getenv("DS4_MTP_SPEC_DISABLE") == NULL;
+        const bool solo = can_speculate && server_solo_enter(s);
+        if (can_speculate && (!s->batched_mode || solo)) {
             if (j->req.ignore_eos) {
                 ntok = ds4_session_eval_speculative_argmax_ignoring_eos(
                     slot->session, token, max_tokens - completion,
@@ -14312,6 +14327,7 @@ decode_again:
                     toks, (int)(sizeof(toks) / sizeof(toks[0])),
                     err, sizeof(err));
             }
+            if (solo) server_prefill_leave(s);
             if (ntok < 0) {
                 finish = "error";
                 break;
@@ -16291,6 +16307,7 @@ int main(int argc, char **argv) {
     s.batched_mode = cfg.batched_sessions > 0;
     s.qwen4_batch_mtp = cfg.engine.backend == DS4_BACKEND_METAL &&
                        ds4_engine_is_qwen4(engine) && ds4_engine_mtp_draft_tokens(engine) > 1;
+    s.solo_mtp = ds4_engine_is_mistral5(engine) && ds4_engine_mtp_draft_tokens(engine) > 1;
     s.mixed_prefill_quantum = cfg.mixed_prefill_quantum;
     s.last_prefill_slot = slot_count - 1;
     s.default_tokens = cfg.default_tokens;
@@ -16347,7 +16364,8 @@ int main(int argc, char **argv) {
                    server_prefill_quantum_for(&s, true),
                    server_decode_coalesce_us());
         if (ds4_engine_mtp_draft_tokens(engine) > 1 && !s.qwen4_batch_mtp) {
-            server_log(DS4_LOG_DEFAULT,
+            server_log(DS4_LOG_DEFAULT, s.solo_mtp ?
+                       "ds4-server: MTP speculative decoding is used while a single session is generating" :
                        "ds4-server: MTP speculative decoding is disabled while native session batching is active");
         }
     }
@@ -16497,6 +16515,44 @@ static void test_server_bind_slot(server *s, server_slot *slot) {
     slot->id = 0;
     s->slots = slot;
     s->slot_count = 1;
+}
+
+/* A lone generation may take the model to speculate. It must not when
+ * another session is generating, or work is already waiting. */
+static void test_solo_speculation_gate(void) {
+    server s = {0};
+    server_slot slots[2] = {0};
+    s.slots = slots;
+    s.slot_count = 2;
+    s.batched_mode = true;
+    s.solo_mtp = true;
+    s.active_generations = 1;
+    pthread_mutex_init(&s.model_mu, NULL);
+    pthread_cond_init(&s.model_cv, NULL);
+    pthread_mutex_init(&s.inference_mu, NULL);
+
+    TEST_ASSERT(server_solo_enter(&s));
+    TEST_ASSERT(s.model_busy);
+    TEST_ASSERT(!server_solo_enter(&s));
+    server_prefill_leave(&s);
+    TEST_ASSERT(!s.model_busy);
+
+    s.active_generations = 2;
+    TEST_ASSERT(!server_solo_enter(&s));
+    s.active_generations = 1;
+    s.decode_pending = 1;
+    TEST_ASSERT(!server_solo_enter(&s));
+    s.decode_pending = 0;
+    slots[1].prefill_waiting = true;
+    TEST_ASSERT(!server_solo_enter(&s));
+    slots[1].prefill_waiting = false;
+    s.solo_mtp = false;
+    TEST_ASSERT(!server_solo_enter(&s));
+    TEST_ASSERT(!s.model_busy);
+
+    pthread_mutex_destroy(&s.inference_mu);
+    pthread_cond_destroy(&s.model_cv);
+    pthread_mutex_destroy(&s.model_mu);
 }
 
 static void test_batched_prefill_round_robin(void) {
@@ -23626,6 +23682,7 @@ static void ds4_server_unit_tests_run(void) {
     test_anthropic_tool_image_output();
     test_responses_tool_image_output();
     test_server_image_embedding_cache();
+    test_solo_speculation_gate();
     test_batched_prefill_round_robin();
     test_mixed_prefill_quantum_option();
     test_multimodal_prefill_resume_frontier();
