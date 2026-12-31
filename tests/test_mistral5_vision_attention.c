@@ -2,9 +2,9 @@
  * without model weights.
  *
  * The backend runs one head per GPU block and groups neighbouring queries in
- * it (32 on ROCm, 8 on CUDA).  Both row counts below leave a partial last
- * group on either backend, and the large case spans many groups, so a wrong
- * head, row or grid size changes the result. */
+ * it.  The group size depends on the backend (up to 128), so the row counts
+ * below include a single row, full groups, one row past a full group and
+ * partial last groups.  A wrong head, row or grid size changes the result. */
 
 #include "ds4_gpu.h"
 
@@ -133,7 +133,12 @@ static void run_case(uint32_t rows, uint32_t heads) {
 
 int main(void) {
     require_ok(ds4_gpu_init(), "GPU initialization");
+    run_case(1, 2);
+    run_case(16, 2);
     run_case(27, 2);      /* a single partial group */
+    run_case(128, 2);
+    run_case(129, 2);
+    run_case(300, 16);
     run_case(1531, 4);    /* many groups and a partial last one */
     ds4_gpu_cleanup();
     printf("mistral5 vision attention: PASS\n");
