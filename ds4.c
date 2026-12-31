@@ -74178,9 +74178,17 @@ static bool m5_vis_gpu(const ds4_model *vm, const ds4_mistral5_vision_weights *v
         ds4_gpu_tensor_write(sine, 0, sn, rot * sizeof(float));
     for (uint32_t i = 0; ok && i < vw->n_layers; i++) {
         if (!ds4_gpu_begin_commands()) { ok = false; break; }
+#ifdef DS4_ROCM_BUILD
+        /* Faster on gfx1151, and it does not round the activations to BF16. */
+#define M5_VIS_MM(dst, src, field) \
+        ds4_gpu_qwen4_dense_mm_tensor(dst, src, vm->map, vm->size, vw->layer[i].field->abs_offset, \
+                                      DS4_TENSOR_BF16, rows, vw->layer[i].field->dim[0], \
+                                      vw->layer[i].field->dim[1])
+#else
 #define M5_VIS_MM(dst, src, field) \
         ds4_gpu_glm53_matmul_bf16(dst, vm->map, vm->size, vw->layer[i].field->abs_offset, \
                                   vw->layer[i].field->dim[0], vw->layer[i].field->dim[1], src, rows)
+#endif
         ok = ds4_gpu_m5_rmsnorm_tensor(norm, x, vm->map, vm->size,
                     vw->layer[i].attn_norm->abs_offset, rows, vw->dim, 0, vw->norm_eps) &&
              M5_VIS_MM(q, norm, attn_q) && M5_VIS_MM(k, norm, attn_k) && M5_VIS_MM(v, norm, attn_v) &&
