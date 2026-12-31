@@ -149,6 +149,8 @@ root; use `--chdir /path/to/ds4` when launching elsewhere.
 
 The server listens at `http://127.0.0.1:8000` by default; see [serving](docs/SERVER.md)
 for API access and multiple sessions.
+Use `./ds4-server --lazy-load --keep-alive 600` to [load on demand](docs/SERVER.md#on-demand-loading-and-idle-unloading)
+and release model memory after ten idle minutes.
 
 The interactive CLI keeps a multi-turn conversation. Use `/help`, `/read FILE`,
 `/ctx N`, and `/quit`. Ctrl+C interrupts generation and returns to the prompt.

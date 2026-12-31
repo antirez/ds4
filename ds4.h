@@ -234,6 +234,9 @@ typedef struct {
     uint64_t bytes;
 } ds4_session_payload_file;
 
+/* Select the process-wide model shape for metadata queries before opening
+ * an engine. Reads GGUF directories only. Returns the configured vision flag. */
+bool ds4_probe_model_metadata(const ds4_engine_options *opt);
 int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt);
 
 /* Multi-GPU pipeline-parallel entry point (wave 2).

@@ -10362,7 +10362,38 @@ static void server_image_cache_put(server_image_cache *cache,
 static bool id_list_contains(const stop_list *ids, const char *id);
 static void id_list_push_unique(stop_list *ids, const char *id);
 
+typedef struct {
+    ds4_engine_options engine;
+    bool lazy_load;
+    int keep_alive;
+    ds4_gpu_config gpu_config;
+    bool use_gpu_config;
+    const char *gpu_vram_arg;
+    const char *gpu_devices_arg;
+    const char *host;
+    int port;
+    int ctx_size;
+    int default_tokens;
+    const char *chdir_path;
+    const char *trace_path;
+    const char *kv_disk_dir;
+    uint64_t kv_disk_space_mb;
+    kv_cache_options kv_cache;
+    bool kv_cache_reject_different_quant;
+    bool disable_exact_dsml_tool_replay;
+    int tool_memory_max_ids;
+    bool enable_cors;
+    int batched_sessions;
+    int mixed_prefill_quantum;
+} server_config;
+
 struct server {
+    const server_config *config;
+    /* Protected by mu. A request pins the model from tokenization through
+     * queueing, generation and the worker's final checkpoint refresh. */
+    int model_users;
+    double idle_since;
+    bool has_vision;
     ds4_engine *engine;
     ds4_tp *tp_leader;
     server_slot *slots;
@@ -15256,9 +15287,32 @@ static bool enqueue(server *s, job *j) {
     return true;
 }
 
+static void server_persist_slots(server *s, const char *reason);
+static void server_release_model(server *s);
+static bool server_acquire_model(server *s);
+
+static void server_wait_for_work_locked(server *s) {
+    if (s->engine && !s->model_users && !s->stopping && s->config->keep_alive >= 0) {
+        double left = s->idle_since + s->config->keep_alive - now_sec();
+        if (left <= 0) {
+            server_persist_slots(s, "evict");
+            server_release_model(s);
+            server_log(DS4_LOG_DEFAULT, "ds4-server: model unloaded after %d idle seconds",
+                       s->config->keep_alive);
+            return;
+        }
+        struct timespec deadline;
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        timespec_add_us(&deadline, (long)(fmin(left, 60.0) * 1e6) + 1);
+        pthread_cond_timedwait(&s->cv, &s->mu, &deadline);
+        return;
+    }
+    pthread_cond_wait(&s->cv, &s->mu);
+}
+
 static job *dequeue(server *s) {
     pthread_mutex_lock(&s->mu);
-    while (!s->head && !s->stopping) pthread_cond_wait(&s->cv, &s->mu);
+    while (!s->head && !s->stopping) server_wait_for_work_locked(s);
     if (!s->head) {
         pthread_mutex_unlock(&s->mu);
         return NULL;
@@ -15277,12 +15331,12 @@ static void *worker_main(void *arg) {
         job *j = dequeue(s);
         if (!j) break;
         generate_job(s, &s->slots[0], j);
-        job_complete(j);
         /* Mirror slot_worker_main: the checkpoint may have changed in any way
          * during the job, and the memory-text probe tier plus the staleness
          * tiers read the slot's rendered-text cache and activity stamp. */
         slot_refresh_live_text(s, &s->slots[0]);
         s->slots[0].last_used = time(NULL);
+        job_complete(j);
     }
     return NULL;
 }
@@ -15293,7 +15347,8 @@ static void *slot_worker_main(void *arg) {
     for (;;) {
         pthread_mutex_lock(&s->mu);
         while (!slot->assigned && (!s->stopping || s->head)) {
-            pthread_cond_wait(&s->cv, &s->mu);
+            if (!slot->id) server_wait_for_work_locked(s);
+            else pthread_cond_wait(&s->cv, &s->mu);
         }
         if (!slot->assigned && s->stopping && !s->head) {
             pthread_mutex_unlock(&s->mu);
@@ -15304,7 +15359,6 @@ static void *slot_worker_main(void *arg) {
         pthread_mutex_unlock(&s->mu);
 
         generate_job(s, slot, j);
-        job_complete(j);
         /* The checkpoint may have changed in any way during the job (sync,
          * rewind, generation, disk load, reset); refresh the rendered-text
          * cache the memory-text probe relies on before the slot becomes
@@ -15317,6 +15371,7 @@ static void *slot_worker_main(void *arg) {
         slot->busy = false;
         dispatch_jobs_locked(s);
         pthread_mutex_unlock(&s->mu);
+        job_complete(j);
     }
     return NULL;
 }
@@ -15472,12 +15527,14 @@ static void append_model_json(buf *b, const server *s, const char *id) {
                              ds4_engine_model_name(s->engine),
                              s->ctx_size,
                              s->default_tokens,
-                             ds4_engine_has_vision(s->engine));
+                             s->has_vision);
 }
 
 static bool send_model(server *s, int fd, const char *id) {
     buf b = {0};
+    pthread_mutex_lock(&s->mu);
     append_model_json(&b, s, id);
+    pthread_mutex_unlock(&s->mu);
     buf_putc(&b, '\n');
     bool ok = http_response(fd, s->enable_cors, 200, "application/json", b.ptr);
     buf_free(&b);
@@ -15485,6 +15542,7 @@ static bool send_model(server *s, int fd, const char *id) {
 }
 
 static bool send_models(server *s, int fd) {
+    pthread_mutex_lock(&s->mu);
     buf b = {0};
     buf_puts(&b, "{\"object\":\"list\",\"data\":[");
     if (ds4_engine_is_deepseek41(s->engine)) {
@@ -15504,14 +15562,19 @@ static bool send_models(server *s, int fd) {
         buf_putc(&b, ',');
         append_model_json(&b, s, "deepseek-v4-pro");
     }
+    pthread_mutex_unlock(&s->mu);
     buf_puts(&b, "]}\n");
     bool ok = http_response(fd, s->enable_cors, 200, "application/json", b.ptr);
     buf_free(&b);
     return ok;
 }
 
-static void client_done(server *s) {
+static void client_done(server *s, bool acquired) {
     pthread_mutex_lock(&s->mu);
+    if (acquired && --s->model_users == 0 && s->config->keep_alive >= 0) {
+        s->idle_since = now_sec();
+        pthread_cond_broadcast(&s->cv);
+    }
     if (s->clients > 0) s->clients--;
     pthread_cond_broadcast(&s->clients_cv);
     pthread_mutex_unlock(&s->mu);
@@ -15619,6 +15682,7 @@ static void *client_main(void *arg) {
     int fd = ca->fd;
     free(ca);
 
+    bool acquired = false;
     http_request hr = {0};
     int status = read_http_request(fd, &hr);
     if (status) {
@@ -15649,26 +15713,35 @@ static void *client_main(void *arg) {
         goto done;
     }
 
+    if (strcmp(hr.method, "POST") ||
+        (strcmp(hr.path, "/v1/messages") && strcmp(hr.path, "/v1/chat/completions") &&
+         strcmp(hr.path, "/v1/responses") && strcmp(hr.path, "/v1/completions"))) {
+        http_error(fd, s->enable_cors, 404, "unknown endpoint");
+        http_request_free(&hr);
+        goto done;
+    }
+    acquired = server_acquire_model(s);
+    if (!acquired) {
+        http_error(fd, s->enable_cors, 503, "model unavailable");
+        http_request_free(&hr);
+        goto done;
+    }
     request req;
     char err[160];
     bool ok = false;
     const int ctx_size = s->ctx_size;
-    if (!strcmp(hr.method, "POST") && !strcmp(hr.path, "/v1/messages")) {
+    if (!strcmp(hr.path, "/v1/messages")) {
         ok = parse_anthropic_request(s->engine, s, hr.body, s->default_tokens,
                                      ctx_size, &req, err, sizeof(err));
-    } else if (!strcmp(hr.method, "POST") && !strcmp(hr.path, "/v1/chat/completions")) {
+    } else if (!strcmp(hr.path, "/v1/chat/completions")) {
         ok = parse_chat_request(s->engine, s, hr.body, s->default_tokens,
                                 ctx_size, &req, err, sizeof(err));
-    } else if (!strcmp(hr.method, "POST") && !strcmp(hr.path, "/v1/responses")) {
+    } else if (!strcmp(hr.path, "/v1/responses")) {
         ok = parse_responses_request(s->engine, s, hr.body, s->default_tokens,
                                      ctx_size, &req, err, sizeof(err));
-    } else if (!strcmp(hr.method, "POST") && !strcmp(hr.path, "/v1/completions")) {
+    } else {
         ok = parse_completion_request(s->engine, hr.body, s->default_tokens,
                                       ctx_size, &req, err, sizeof(err));
-    } else {
-        http_error(fd, s->enable_cors, 404, "unknown endpoint");
-        http_request_free(&hr);
-        goto done;
     }
     if (ok) req.raw_body = xstrndup(hr.body, hr.body_len);
     http_request_free(&hr);
@@ -15708,7 +15781,7 @@ static void *client_main(void *arg) {
     request_free(&j.req);
 done:
     close(fd);
-    client_done(s);
+    client_done(s, acquired);
     return NULL;
 }
 
@@ -15755,27 +15828,6 @@ static void set_client_socket_nonblocking(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags >= 0) (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
-
-typedef struct {
-    ds4_engine_options engine;
-    const char *gpu_vram_arg;
-    const char *gpu_devices_arg;
-    const char *host;
-    int port;
-    int ctx_size;
-    int default_tokens;
-    const char *chdir_path;
-    const char *trace_path;
-    const char *kv_disk_dir;
-    uint64_t kv_disk_space_mb;
-    kv_cache_options kv_cache;
-    bool kv_cache_reject_different_quant;
-    bool disable_exact_dsml_tool_replay;
-    int tool_memory_max_ids;
-    bool enable_cors;
-    int batched_sessions;
-    int mixed_prefill_quantum;
-} server_config;
 
 static int parse_int_arg(const char *s, const char *opt) {
     char *end = NULL;
@@ -15846,13 +15898,68 @@ static void log_context_memory(ds4_backend backend, int ctx_size,
                    (caches * (double)session_count + (double)m.scratch_bytes) / gib);
     }
 }
-static void server_close_resources(server *s) {
-    if (s->trace) {
-        fclose(s->trace);
-        s->trace = NULL;
+static int server_open_engine(ds4_engine **engine, const server_config *cfg) {
+    return cfg->use_gpu_config ?
+        ds4_engine_create_with_gpu_config(engine, &cfg->engine, &cfg->gpu_config) :
+        ds4_engine_open(engine, &cfg->engine);
+}
+
+static bool server_create_sessions(server *s) {
+    const server_config *cfg = s->config;
+    ds4_engine *engine = s->engine;
+    const int slot_count = s->slot_count;
+    s->has_vision = ds4_engine_has_vision(engine);
+    log_context_memory(cfg->engine.backend,
+                       cfg->ctx_size,
+                       ds4_engine_prefill_chunk(engine),
+                       cfg->engine.ssd_streaming,
+                       slot_count);
+
+    if (ds4_engine_is_deepseek41(engine))
+        s->idle_prefill_quantum = (int)ds4_context_memory_estimate_with_prefill_mode(
+            cfg->engine.backend, cfg->ctx_size, ds4_engine_prefill_chunk(engine),
+            cfg->engine.ssd_streaming).prefill_cap;
+    s->qwen4_batch_mtp = cfg->engine.backend == DS4_BACKEND_METAL &&
+                       ds4_engine_is_qwen4(engine) && ds4_engine_mtp_draft_tokens(engine) > 1;
+    for (int i = 0; i < slot_count; i++) {
+        server_slot *slot = &s->slots[i];
+        if (ds4_session_create(&slot->session, engine, cfg->ctx_size) != 0) {
+            server_log(DS4_LOG_DEFAULT,
+                       "ds4-server: failed to create %s session %d/%d",
+                       ds4_backend_name(cfg->engine.backend), i + 1, slot_count);
+            return false;
+        }
     }
-    kv_cache_close(&s->kv);
-    tool_memory_free(&s->tool_mem);
+
+    if (s->batched_mode) {
+        server_log(DS4_LOG_DEFAULT,
+                   "ds4-server: batched mode enabled resident_sessions=%d prefill_quantum=%d mixed_prefill_quantum=%d decode_coalesce_us=%ld",
+                   s->slot_count,
+                   server_prefill_quantum_for(s, false),
+                   server_prefill_quantum_for(s, true),
+                   server_decode_coalesce_us());
+        if (ds4_engine_mtp_draft_tokens(engine) > 1 && !s->qwen4_batch_mtp) {
+            server_log(DS4_LOG_DEFAULT,
+                       "ds4-server: MTP speculative decoding is disabled while native session batching is active");
+        }
+    }
+    return true;
+}
+
+static void server_persist_slots(server *s, const char *reason) {
+    if (!s->engine) return;
+    for (int i = 0; s->kv.enabled && i < s->slot_count; i++) {
+        server_slot *slot = &s->slots[i];
+        const ds4_tokens *tokens = ds4_session_tokens(slot->session);
+        if (!tokens || tokens->len < s->kv.opt.min_tokens) continue;
+        server_log(DS4_LOG_KVCACHE,
+                   "ds4-server: persisting resident KV cache before %s slot=%d tokens=%d",
+                   reason, i, tokens->len);
+        kv_cache_store_current(s, slot, reason);
+    }
+}
+
+static void server_release_model(server *s) {
     server_image_cache_clear(&s->image_cache);
     for (int i = 0; i < s->slot_count; i++) {
         server_slot *slot = &s->slots[i];
@@ -15861,7 +15968,45 @@ static void server_close_resources(server *s) {
         visible_live_free(&slot->thinking_live);
         free(slot->live_text);
         if (slot->session) ds4_session_free(slot->session);
+        /* The worker owns the slot address and reads srv even at startup. */
+        slot->session = NULL;
+        slot->live_text = NULL;
+        slot->live_text_len = 0;
+        slot->live_text_pos = 0;
+        slot->last_used = 0;
+        slot->continued_last_store_tokens = 0;
     }
+    if (s->tp_leader) ds4_tp_send_stop(s->tp_leader);
+    ds4_engine_close(s->engine);
+    s->engine = NULL;
+}
+
+/* Only one cold start at a time. No worker can access a session without
+ * an outstanding request, including requests cancelled while queued. */
+static bool server_acquire_model(server *s) {
+    pthread_mutex_lock(&s->mu);
+    if (!s->stopping && !g_stop_requested && !s->engine) {
+        server_log(DS4_LOG_DEFAULT, "ds4-server: loading model on demand");
+        ds4_engine *engine = NULL;
+        if (server_open_engine(&engine, s->config) == 0) {
+            s->engine = engine;
+            if (!server_create_sessions(s)) server_release_model(s);
+        }
+    }
+    bool ready = s->engine && !s->stopping && !g_stop_requested;
+    if (ready) s->model_users++;
+    pthread_mutex_unlock(&s->mu);
+    return ready;
+}
+
+static void server_close_resources(server *s) {
+    if (s->trace) {
+        fclose(s->trace);
+        s->trace = NULL;
+    }
+    kv_cache_close(&s->kv);
+    tool_memory_free(&s->tool_mem);
+    server_release_model(s);
     free(s->slot_threads);
     free(s->slots);
     pthread_mutex_destroy(&s->tool_mu);
@@ -15873,8 +16018,6 @@ static void server_close_resources(server *s) {
     pthread_cond_destroy(&s->clients_cv);
     pthread_cond_destroy(&s->cv);
     pthread_mutex_destroy(&s->mu);
-    if (s->tp_leader) ds4_tp_send_stop(s->tp_leader);
-    ds4_engine_close(s->engine);
     ds4_tp_free(s->tp_leader);
     memset(s, 0, sizeof(*s));
 }
@@ -15918,6 +16061,7 @@ static server_config parse_options(int argc, char **argv) {
             .mtp_draft_tokens = 1,
             .mtp_margin = 3.0f,
         },
+        .keep_alive = -1,
         .host = "127.0.0.1",
         .port = 8000,
         .ctx_size = 32768,
@@ -16010,6 +16154,10 @@ static server_config parse_options(int argc, char **argv) {
             c.host = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--port")) {
             c.port = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--lazy-load")) {
+            c.lazy_load = true;
+        } else if (!strcmp(arg, "--keep-alive")) {
+            c.keep_alive = parse_nonneg_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--cors")) {
             c.enable_cors = true;
         } else if (!strcmp(arg, "--trace")) {
@@ -16158,6 +16306,12 @@ static server_config parse_options(int argc, char **argv) {
         server_log(DS4_LOG_DEFAULT, "ds4-server: %s", tp_err);
         exit(2);
     }
+    if (c.lazy_load && c.keep_alive < 0) c.keep_alive = 300;
+    if (c.keep_alive >= 0 && (c.engine.tp.role != DS4_TP_NONE ||
+                              c.engine.distributed.role != DS4_DISTRIBUTED_NONE)) {
+        server_log(DS4_LOG_DEFAULT, "ds4-server: --lazy-load and --keep-alive require a single host");
+        exit(2);
+    }
     if (c.engine.tp.role == DS4_TP_WORKER) {
         server_log(DS4_LOG_DEFAULT,
                    "ds4-server: --role worker is a serving mode; start tensor-parallel workers with ./ds4");
@@ -16206,34 +16360,30 @@ int main(int argc, char **argv) {
     cfg.engine.share_session_prefill_workspace = cfg.batched_sessions > 0;
     ds4_engine *engine = NULL;
     if (cfg.gpu_vram_arg || cfg.gpu_devices_arg) {
-        ds4_gpu_config gpu_cfg = {0};
+        ds4_gpu_config *gpu_cfg = &cfg.gpu_config;
         bool skip_cuda = false;
         char gpu_err[256];
         if (parse_gpu_vram_arg(cfg.gpu_vram_arg, cfg.gpu_devices_arg,
-                               &gpu_cfg, &skip_cuda,
+                               gpu_cfg, &skip_cuda,
                                gpu_err, sizeof(gpu_err)) != 0) {
             fprintf(stderr, "ds4-server: %s\n", gpu_err);
             return 2;
         }
         cfg.engine.backend = skip_cuda ? DS4_BACKEND_CPU : DS4_BACKEND_CUDA;
-        if (skip_cuda) {
-            if (ds4_engine_open(&engine, &cfg.engine) != 0) return 1;
-        } else {
+        cfg.use_gpu_config = !skip_cuda;
+        if (!skip_cuda) {
             const bool was_auto =
                 (cfg.gpu_vram_arg && !strcmp(cfg.gpu_vram_arg, "auto")) ||
                 (!cfg.gpu_vram_arg && cfg.gpu_devices_arg);
             char layout[256];
-            if (format_gpu_layout_line(&gpu_cfg, was_auto,
+            if (format_gpu_layout_line(gpu_cfg, was_auto,
                                        layout, sizeof(layout)) > 0) {
                 fprintf(stdout, "%s\n", layout);
                 fflush(stdout);
             }
-            if (ds4_engine_create_with_gpu_config(
-                    &engine, &cfg.engine, &gpu_cfg) != 0) return 1;
         }
-    } else if (ds4_engine_open(&engine, &cfg.engine) != 0) {
-        return 1;
     }
+    if (!cfg.lazy_load && server_open_engine(&engine, &cfg) != 0) return 1;
 
     if (cfg.engine.distributed.role == DS4_DISTRIBUTED_WORKER) {
         ds4_dist_generation_options gen = {
@@ -16273,24 +16423,18 @@ int main(int argc, char **argv) {
     }
 
     const int slot_count = cfg.batched_sessions > 0 ? cfg.batched_sessions : 1;
-    log_context_memory(cfg.engine.backend,
-                       cfg.ctx_size,
-                       ds4_engine_prefill_chunk(engine),
-                       cfg.engine.ssd_streaming,
-                       slot_count);
-
     server s = {0};
+    s.config = &cfg;
     s.engine = engine;
-    if (ds4_engine_is_deepseek41(engine))
-        s.idle_prefill_quantum = (int)ds4_context_memory_estimate_with_prefill_mode(
-            cfg.engine.backend, cfg.ctx_size, ds4_engine_prefill_chunk(engine),
-            cfg.engine.ssd_streaming).prefill_cap;
+    if (cfg.lazy_load) {
+        s.has_vision = ds4_probe_model_metadata(&cfg.engine);
+        server_log(DS4_LOG_DEFAULT, "ds4-server: lazy loading enabled, idle timeout %d seconds",
+                   cfg.keep_alive);
+    }
     s.tp_leader = tp_leader;
     s.ctx_size = cfg.ctx_size;
     s.slot_count = slot_count;
     s.batched_mode = cfg.batched_sessions > 0;
-    s.qwen4_batch_mtp = cfg.engine.backend == DS4_BACKEND_METAL &&
-                       ds4_engine_is_qwen4(engine) && ds4_engine_mtp_draft_tokens(engine) > 1;
     s.mixed_prefill_quantum = cfg.mixed_prefill_quantum;
     s.last_prefill_slot = slot_count - 1;
     s.default_tokens = cfg.default_tokens;
@@ -16319,18 +16463,13 @@ int main(int argc, char **argv) {
     pthread_mutex_init(&s.trace_mu, NULL);
 
     for (int i = 0; i < slot_count; i++) {
-        server_slot *slot = &s.slots[i];
-        slot->srv = &s;
-        slot->id = i;
-        if (ds4_session_create(&slot->session, engine, cfg.ctx_size) != 0) {
-            server_log(DS4_LOG_DEFAULT,
-                       "ds4-server: failed to create %s session %d/%d",
-                       ds4_backend_name(cfg.engine.backend), i + 1, slot_count);
-            server_close_resources(&s);
-            return 1;
-        }
+        s.slots[i].srv = &s;
+        s.slots[i].id = i;
     }
-
+    if (engine && !server_create_sessions(&s)) {
+        server_close_resources(&s);
+        return 1;
+    }
     if (cfg.kv_disk_dir) {
         kv_cache_open(&s.kv, cfg.kv_disk_dir, cfg.kv_disk_space_mb,
                       cfg.kv_cache_reject_different_quant, cfg.kv_cache);
@@ -16338,18 +16477,6 @@ int main(int argc, char **argv) {
     if (s.disable_exact_dsml_tool_replay) {
         server_log(DS4_LOG_DEFAULT,
                    "ds4-server: exact DSML tool replay disabled; tool history uses canonical JSON rendering");
-    }
-    if (s.batched_mode) {
-        server_log(DS4_LOG_DEFAULT,
-                   "ds4-server: batched mode enabled resident_sessions=%d prefill_quantum=%d mixed_prefill_quantum=%d decode_coalesce_us=%ld",
-                   s.slot_count,
-                   server_prefill_quantum_for(&s, false),
-                   server_prefill_quantum_for(&s, true),
-                   server_decode_coalesce_us());
-        if (ds4_engine_mtp_draft_tokens(engine) > 1 && !s.qwen4_batch_mtp) {
-            server_log(DS4_LOG_DEFAULT,
-                       "ds4-server: MTP speculative decoding is disabled while native session batching is active");
-        }
     }
     if (cfg.trace_path) {
         s.trace = fopen(cfg.trace_path, "w");
@@ -16363,6 +16490,7 @@ int main(int argc, char **argv) {
         server_log(DS4_LOG_DEFAULT, "ds4-server: tracing session to %s", cfg.trace_path);
     }
 
+    s.idle_since = now_sec();
     pthread_t worker = (pthread_t){0};
     int slot_threads_started = 0;
     bool decode_thread_started = false;
@@ -16467,15 +16595,7 @@ int main(int argc, char **argv) {
     while (s.clients > 0) pthread_cond_wait(&s.clients_cv, &s.mu);
     pthread_mutex_unlock(&s.mu);
 
-    for (int i = 0; s.kv.enabled && i < s.slot_count; i++) {
-        server_slot *slot = &s.slots[i];
-        const ds4_tokens *tokens = ds4_session_tokens(slot->session);
-        if (!tokens || tokens->len < s.kv.opt.min_tokens) continue;
-        server_log(DS4_LOG_KVCACHE,
-                   "ds4-server: persisting resident KV cache before shutdown slot=%d tokens=%d",
-                   i, tokens->len);
-        kv_cache_store_current(&s, slot, "shutdown");
-    }
+    server_persist_slots(&s, "shutdown");
     server_close_resources(&s);
     return 0;
 }
@@ -16518,6 +16638,21 @@ static void test_batched_prefill_round_robin(void) {
     slots[0].prefill_waiting = false;
     slots[2].prefill_waiting = false;
     TEST_ASSERT(server_next_prefill_slot_locked(&s) == -1);
+}
+
+static void test_model_lifecycle_options(void) {
+    char *normal[] = {"ds4-server"};
+    server_config cfg = parse_options(1, normal);
+    TEST_ASSERT(!cfg.lazy_load && cfg.keep_alive < 0);
+    char *lazy[] = {"ds4-server", "--lazy-load"};
+    cfg = parse_options(2, lazy);
+    TEST_ASSERT(cfg.lazy_load && cfg.keep_alive == 300);
+    char *custom[] = {"ds4-server", "--keep-alive", "600", "--lazy-load"};
+    cfg = parse_options(4, custom);
+    TEST_ASSERT(cfg.lazy_load && cfg.keep_alive == 600);
+    char *zero[] = {"ds4-server", "--keep-alive", "0"};
+    cfg = parse_options(3, zero);
+    TEST_ASSERT(!cfg.lazy_load && cfg.keep_alive == 0);
 }
 
 static void test_mixed_prefill_quantum_option(void) {
@@ -23627,6 +23762,7 @@ static void ds4_server_unit_tests_run(void) {
     test_responses_tool_image_output();
     test_server_image_embedding_cache();
     test_batched_prefill_round_robin();
+    test_model_lifecycle_options();
     test_mixed_prefill_quantum_option();
     test_multimodal_prefill_resume_frontier();
     test_batched_live_continuation_slot_binding();

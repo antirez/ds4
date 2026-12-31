@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""Exercise the real HTTP server with a tiny synthetic GGUF and an isolated lock."""
+
+import argparse
+import concurrent.futures
+import fcntl
+import http.client
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def run_case(tmp, backend, flags, *, eager=False, immediate=False):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    lock = tmp / "model.lock"
+    log = tmp / "server.log"
+    cmd = [str(ROOT / "ds4-server"), backend, "-m", str(tmp / "mini.gguf"),
+           "--ctx", "128", "--port", str(port), "--kv-disk-dir", str(tmp / str(port)),
+           "--kv-cache-min-tokens", "1", "--kv-cache-boundary-trim-tokens", "0",
+           "--kv-cache-boundary-align-tokens", "1", *flags]
+    with log.open("w") as out:
+        proc = subprocess.Popen(cmd, cwd=ROOT, stdout=out, stderr=out,
+                                env=dict(os.environ, DS4_LOCK_FILE=str(lock)))
+
+    def wait_log(message, count=1):
+        deadline = time.monotonic() + 45
+        while time.monotonic() < deadline and proc.poll() is None:
+            if log.read_text().count(message) >= count:
+                return
+            time.sleep(0.03)
+        raise AssertionError(f"waiting for {message!r} (x{count})")
+
+    def request(path, body=None, status=200, method=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+        try:
+            conn.request(method or ("GET" if body is None else "POST"), path,
+                         None if body is None else json.dumps(body),
+                         {"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            data = resp.read()
+            assert resp.status == status, (resp.status, data)
+            if resp.getheader("Content-Type", "").startswith("text/event-stream"):
+                assert b"data: [DONE]" in data and b'"error"' not in data, data
+                return data
+            return json.loads(data) if data else None
+        finally:
+            conn.close()
+
+    def chat(_=None):
+        choice = request("/v1/chat/completions", {
+            "model": "mistral-5-mini-chat", "max_tokens": 4, "temperature": 0,
+            "messages": [{"role": "user", "content": "Hello Mistral"}],
+        })["choices"][0]
+        assert choice["finish_reason"] in ("stop", "length"), choice
+        return choice["message"]["content"]
+
+    try:
+        wait_log("listening on")
+        model = request("/v1/models")["data"][0]
+        assert model["id"] == "mistral-5-mini"
+        request("/v1/chat/completions", status=204, method="OPTIONS")
+        request("/bad", {}, status=404)
+        if eager:
+            wait_log("model unloaded")
+        else:
+            assert "context buffers" not in log.read_text()
+        with lock.open("a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            request("/v1/completions", {"prompt": "hi"}, status=503)
+        gguf = tmp / "mini.gguf"
+        moved = gguf.rename(tmp / "offline.gguf")
+        try:
+            request("/v1/completions", {"prompt": "hi"}, status=503)
+        finally:
+            moved.rename(gguf)
+        assert request("/v1/models/mistral-5-mini") == model
+        before = log.read_text().count("loading model on demand")
+        # Exercise concurrent slots on CPU. The native Metal batch path
+        # assumes a DeepSeek KV layout, unlike this Mistral fixture.
+        clients = 1 if immediate or (eager and backend == "--metal") else 3
+        with concurrent.futures.ThreadPoolExecutor(max_workers=clients) as pool:
+            results = list(pool.map(chat, range(clients)))
+        assert len(set(results)) == 1
+        if not immediate:
+            time.sleep(0.6)
+            assert chat() == results[0]
+            time.sleep(0.55)
+            assert log.read_text().count("model unloaded") == int(eager)
+        assert log.read_text().count("loading model on demand") == before + 1
+        wait_log("model unloaded", 1 + int(eager))
+        assert "persisting resident KV cache" in log.read_text()
+        with lock.open("a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert request("/v1/models")["data"][0] == model
+        previous_hits = log.read_text().count("kv cache hit text")
+        assert chat() == results[0]
+        assert log.read_text().count("kv cache hit text") > previous_hits
+        wait_log("model unloaded", 2 + int(eager))
+        assert log.read_text().count("loading model on demand") == before + 2
+        if immediate:
+            data = request("/v1/chat/completions", {
+                "model": "mistral-5-mini-chat", "stream": True, "max_tokens": 8,
+                "messages": [{"role": "user", "content": "Hello again"}],
+            })
+            assert isinstance(data, bytes)
+            wait_log("model unloaded", 3)
+            request("/v1/chat/completions", {}, status=400)
+            wait_log("model unloaded", 4)
+        assert proc.poll() is None
+        print("OK", backend, *flags, flush=True)
+    except Exception:
+        print(log.read_text(), file=sys.stderr)
+        raise
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            raise
+    assert proc.returncode == 0, log.read_text()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--metal", action="store_true")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        subprocess.run([sys.executable, str(ROOT / "gguf-tools/mistral5_convert.py"),
+                        "--synthetic-mini", "--out", str(tmp / "mini.gguf"),
+                        "--quant", "f32", "--bias-space", "logit", "--with-dsa"], check=True)
+        backend = "--metal" if args.metal else "--cpu"
+        run_case(tmp, backend, ["--lazy-load", "--keep-alive", "1"])
+        run_case(tmp, backend, ["--keep-alive", "1", "--batched-session", "2"], eager=True)
+        run_case(tmp, backend, ["--lazy-load", "--keep-alive", "0"], immediate=True)
+
+
+if __name__ == "__main__":
+    main()

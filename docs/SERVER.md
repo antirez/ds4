@@ -19,6 +19,38 @@ The selected build chooses the backend. Pass `-m FILE` for an explicit model.
 Use `--chdir /path/to/ds4` when starting outside the project directory so
 relative runtime files such as Metal kernels can be found.
 
+## On-demand loading and idle unloading
+
+To keep the HTTP server available while releasing model memory between uses,
+start it with an idle timeout in seconds. For example, to unload after ten
+minutes of inactivity, run
+
+```sh
+./ds4-server --lazy-load --keep-alive 600 --ctx 32768
+```
+
+| Options | Startup | After the last inference request |
+| --- | --- | --- |
+| Neither | Load immediately | Stay loaded |
+| `--lazy-load` | Read GGUF metadata only | Unload after 300 seconds |
+| `--lazy-load --keep-alive N` | Read GGUF metadata only | Unload after N seconds |
+| `--keep-alive N` | Load immediately | Unload after N seconds, including initial idle time |
+
+Use `0` for immediate unloading. The next inference POST loads the engine
+and all session slots before tokenizing the request. Allow extra time for
+that first response. Concurrent requests share the load. Model listing,
+individual model queries and OPTIONS requests neither load weights nor reset
+the countdown. A queued request or an active stream keeps the model resident.
+
+Unloading frees the engine, sessions and image cache and releases the ds4
+instance lock. If another process has acquired the lock, inference returns
+HTTP 503. Retry when that process releases it. With `--kv-disk-dir`, the
+server saves eligible prefixes before unloading. Resend the full conversation
+to allow reuse, since live-only state is lost. See [disk KV cache](#disk-kv-cache).
+
+Both options support single-host operation, including `--batched-session`.
+Multi-host pipeline and tensor-parallel peers require a persistent connection.
+
 ## APIs
 
 | Endpoint | Use |
