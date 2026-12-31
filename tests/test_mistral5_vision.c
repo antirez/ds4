@@ -25,6 +25,37 @@ static bool check_patch_rows(const ds4_model *vm, const ds4_tensor *w) {
     return ok;
 }
 
+static bool check_wide_projection(const ds4_model *vm, const ds4_tensor *w) {
+    const uint32_t in = w->dim[0], out = w->dim[1];
+    const uint16_t *weights = tensor_data(vm, w);
+    const uint32_t counts[] = {8, 9, 64, 65};
+    ds4_gpu_tensor *x = ds4_gpu_tensor_alloc(65ull * in * sizeof(float));
+    ds4_gpu_tensor *y = ds4_gpu_tensor_alloc(65ull * out * sizeof(float));
+    bool ok = x && y;
+    for (unsigned i = 0; ok && i < 4; i++) {
+        const uint32_t n = counts[i];
+        float *input = ds4_gpu_tensor_contents(x);
+        memset(input, 0, (size_t)n * in * sizeof(float));
+        for (uint32_t t = 0; t < n; t++) input[(size_t)t * in + t % in] = 131072.0f;
+        memset(ds4_gpu_tensor_contents(y), 0xff, (size_t)n * out * sizeof(float));
+        ok = ds4_gpu_m5_vision_mm(y, x, vm->map, vm->size, w->abs_offset, n, in, out);
+        const float *result = ds4_gpu_tensor_contents(y);
+        for (uint32_t t = 0; ok && t < n; t++) {
+            for (uint32_t j = 0; j < out; j++) {
+                float expected = ds4_vision_bf16_to_f32(weights[(size_t)j * in + t % in]) * 131072.0f;
+                if (result[(size_t)t * out + j] != expected) {
+                    fprintf(stderr, "BF16 projection mismatch at %u rows, row %u, channel %u\n", n, t, j);
+                    ok = false;
+                    break;
+                }
+            }
+        }
+    }
+    ds4_gpu_tensor_free(y);
+    ds4_gpu_tensor_free(x);
+    return ok;
+}
+
 static bool check(ds4_engine *engine, uint32_t width, uint32_t height) {
     ds4_image image = {.width = width, .height = height};
     image.rgb = xmalloc((size_t)width * height * 3);
@@ -77,6 +108,10 @@ int main(int argc, char **argv) {
               m5_vis_metal_projector(&e->mistral5_vision_weights);
     if (!ok) fprintf(stderr, "Expected a BF16 encoder with a Metal-compatible projector\n");
     ok = ok && check_patch_rows(vm, e->mistral5_vision_weights.patch_conv);
+    if (ok) {
+        const ds4_mistral5_vision_weights *vw = &e->mistral5_vision_weights;
+        ok = check_wide_projection(vm, vw->layer[vw->n_layers - 1].ffn_down);
+    }
     ok = ok && check(e, 28, 28) && check(e, 83, 57) && check(e, 140, 112);
     if (ok && e->mistral5_vision_weights.n_layers > 7) {
         e->mistral5_vision_weights.n_layers = 7;

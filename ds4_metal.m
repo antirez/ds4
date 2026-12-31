@@ -47,6 +47,7 @@ enum {
     DS4_METAL_TENSOR_Q6_K    = 14,
     DS4_METAL_TENSOR_Q8_K    = 15,
     DS4_METAL_TENSOR_IQ2_XXS = 16,
+    DS4_METAL_TENSOR_BF16    = 30,
     DS4_METAL_TENSOR_MXFP4   = 39,
 };
 
@@ -54704,10 +54705,10 @@ static bool qwen4_dense_mm_partials_ensure(uint64_t bytes) {
     return true;
 }
 
-int ds4_gpu_qwen4_dense_mm_tensor(
+static int qwen4_dense_mm(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         const void *model_map, uint64_t model_size, uint64_t weight_offset, uint32_t weight_type,
-        uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows) {
+        uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows, bool split_k) {
     const uint32_t row_bytes = weight_type == 0u ? in_dim * 4u : (weight_type == 1u || weight_type == 30u) ? in_dim * 2u :
                                qwen4_expert_row_bytes(weight_type, in_dim);
     struct { uint32_t n_tokens, in_dim, out_rows, weight_type, row_bytes, n_split, pad1, pad2; } args =
@@ -54734,7 +54735,7 @@ int ds4_gpu_qwen4_dense_mm_tensor(
     const uint32_t tiles = (out_rows + 31u) / 32u;
     const uint32_t threadgroups = tiles * ((n_tokens + 31u) / 32u);
     uint32_t n_split = 1u;
-    if (!ds4_gpu_env_u64("DS4_QWEN4_NO_DENSE_MM_KSPLIT", 0u, 0u, 1u)) {
+    if (split_k && !ds4_gpu_env_u64("DS4_QWEN4_NO_DENSE_MM_KSPLIT", 0u, 0u, 1u)) {
         const uint32_t nk = (in_dim + 31u) / 32u;
         const uint32_t target = 128u;
         const uint32_t want = threadgroups >= target ? 1u : (target + threadgroups - 1u) / threadgroups;
@@ -54779,6 +54780,14 @@ int ds4_gpu_qwen4_dense_mm_tensor(
     const uint64_t n = (uint64_t)n_tokens * out_rows;
     return qwen4_dispatch(QWEN4_K_DENSE_MM_REDUCE, &args, sizeof(args), br, 2,
                           MTLSizeMake((NSUInteger)((n + 255) / 256), 1, 1), MTLSizeMake(256, 1, 1), 0);
+}
+
+int ds4_gpu_qwen4_dense_mm_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+        const void *model_map, uint64_t model_size, uint64_t weight_offset, uint32_t weight_type,
+        uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows) {
+    return qwen4_dense_mm(out, x, model_map, model_size, weight_offset, weight_type,
+                          n_tokens, in_dim, out_rows, true);
 }
 
 /* Decode batch of 8 or 16 rows against a Q8 matrix (kernel_qwen4_batch_mm_q8):
@@ -55111,6 +55120,15 @@ static int m5_dispatch(int kernel, const void *args, size_t args_len,
     }
 }
 
+int ds4_gpu_m5_vision_mm(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const void *map, uint64_t size,
+        uint64_t offset, uint32_t rows, uint32_t in_dim, uint32_t out_dim) {
+    if (rows <= 8 || in_dim % 8)
+        return ds4_gpu_glm53_matmul_bf16(out, map, size, offset, in_dim, out_dim, x, rows);
+    // Pixtral's last SwiGLU can exceed half range. Keep F32 inputs without split-K scratch.
+    return qwen4_dense_mm(out, x, map, size, offset, DS4_METAL_TENSOR_BF16, rows, in_dim, out_dim, false);
+}
+
 int ds4_gpu_m5_vision_project(
         ds4_gpu_tensor *x, ds4_gpu_tensor *tmp, const void *map, uint64_t size,
         uint64_t merger, uint64_t proj0, uint64_t proj2, uint32_t width,
@@ -55125,11 +55143,11 @@ int ds4_gpu_m5_vision_project(
            qwen4_vis_t(&b[1], tmp, n, "m5 merged patches") &&
            m5_dispatch(M5_K_VIS_MERGE, shape, sizeof(shape), b, 2,
                        MTLSizeMake((dim + 255u) / 256u, rows, 1), MTLSizeMake(256, 1, 1)) &&
-           ds4_gpu_glm53_matmul_bf16(x, map, size, merger, 4u * dim, dim, tmp, rows) &&
-           ds4_gpu_glm53_matmul_bf16(tmp, map, size, proj0, dim, out_dim, x, rows) &&
+           ds4_gpu_m5_vision_mm(x, tmp, map, size, merger, rows, 4u * dim, dim) &&
+           ds4_gpu_m5_vision_mm(tmp, x, map, size, proj0, rows, dim, out_dim) &&
            m5_dispatch(M5_K_VIS_GELU, act, sizeof(act), &b[1], 1,
                        MTLSizeMake((act[0] + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1)) &&
-           ds4_gpu_glm53_matmul_bf16(x, map, size, proj2, out_dim, out_dim, tmp, rows);
+           ds4_gpu_m5_vision_mm(x, tmp, map, size, proj2, rows, out_dim, out_dim);
 }
 
 int ds4_gpu_m5_vision_attention_tensor(
