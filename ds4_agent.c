@@ -9911,39 +9911,81 @@ static char *agent_terminal_safe_text(const char *text, size_t len) {
 static void agent_bash_publish_observation(agent_worker *w, const char *obs) {
     if (!obs || !obs[0]) return;
     const char *body = NULL;
-    const char *label = strstr(obs, "\n<head ");
     const char *close = NULL;
-    if (label) {
-        close = "</head>";
-    } else {
-        label = strstr(obs, "\n<tail ");
-        if (label) close = "</tail>";
-    }
-    if (label) {
-        const char *tag_end = strstr(label, ">\n");
-        if (tag_end) {
-            agent_publish(w, "\x1b[90m", 5);
-            if (strstr(label, "\n<head ") == label)
-                agent_publish(w, "[showing first output lines]\n",
-                              strlen("[showing first output lines]\n"));
-            else
-                agent_publish(w, "[showing last output lines]\n",
-                              strlen("[showing last output lines]\n"));
-            agent_publish(w, "\x1b[0m", 4);
-            body = tag_end + 2;
-        }
-    } else {
-        label = strstr(obs, "\n<output>\n");
-        if (label) {
-            body = label + strlen("\n<output>\n");
+    bool status_done = false;
+    bool exit_zero = false;
+    const char *p = obs;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t line_len = nl ? (size_t)(nl - p) : strlen(p);
+        if (nl && line_len == strlen("<output>") &&
+            memcmp(p, "<output>", line_len) == 0) {
+            body = nl + 1;
             close = "</output>";
+            break;
         }
+        if (nl && line_len > strlen("<head ") &&
+            memcmp(p, "<head ", strlen("<head ")) == 0 &&
+            p[line_len - 1] == '>') {
+            agent_publish(w, "\x1b[90m", 5);
+            agent_publish(w, "[showing first output lines]\n",
+                          strlen("[showing first output lines]\n"));
+            agent_publish(w, "\x1b[0m", 4);
+            body = nl + 1;
+            close = "</head>";
+            break;
+        }
+        if (nl && line_len > strlen("<tail ") &&
+            memcmp(p, "<tail ", strlen("<tail ")) == 0 &&
+            p[line_len - 1] == '>') {
+            agent_publish(w, "\x1b[90m", 5);
+            agent_publish(w, "[showing last output lines]\n",
+                          strlen("[showing last output lines]\n"));
+            agent_publish(w, "\x1b[0m", 4);
+            body = nl + 1;
+            close = "</tail>";
+            break;
+        }
+        if (line_len >= strlen("bash ") &&
+            memcmp(p, "bash ", strlen("bash ")) == 0) {
+            const char *s = p;
+            const char *line_end = p + line_len;
+            const size_t tok_len = strlen(" status=done");
+            while ((size_t)(line_end - s) >= tok_len) {
+                const char *hit = memchr(s, ' ', (size_t)(line_end - s));
+                if (!hit) break;
+                if ((size_t)(line_end - hit) >= tok_len &&
+                    memcmp(hit, " status=done", tok_len) == 0 &&
+                    (hit + tok_len == line_end || hit[tok_len] == ' ')) {
+                    status_done = true;
+                    break;
+                }
+                s = hit + 1;
+            }
+        } else if (line_len == strlen("exit_status=0") &&
+                   memcmp(p, "exit_status=0", line_len) == 0) {
+            exit_zero = true;
+        }
+        if (!nl) break;
+        p = nl + 1;
     }
     if (!body || !body[0]) return;
-    const char *end = close ? strstr(body, close) : NULL;
+    const char *end = NULL;
+    if (close) {
+        size_t close_len = strlen(close);
+        const char *q = body;
+        while (*q) {
+            const char *nl = strchr(q, '\n');
+            size_t line_len = nl ? (size_t)(nl - q) : strlen(q);
+            if (line_len == close_len && memcmp(q, close, close_len) == 0)
+                end = q;
+            if (!nl) break;
+            q = nl + 1;
+        }
+    }
     size_t n = end ? (size_t)(end - body) : strlen(body);
     if (n) {
-        bool failed = strstr(obs, "status=done") && !strstr(obs, "exit_status=0\n");
+        bool failed = status_done && !exit_zero;
         if (failed) agent_publish(w, "\x1b[38;5;208m", 11);
         char *safe = agent_terminal_safe_text(body, n);
         agent_publish(w, safe, strlen(safe));
