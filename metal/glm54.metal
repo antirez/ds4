@@ -86,38 +86,75 @@ template [[host_name("kernel_glm54_absorb_pair")]] kernel glm54_absorb_fn kernel
 template [[host_name("kernel_glm54_absorb_batch")]] kernel glm54_absorb_fn kernel_glm54_absorb_impl<8>;
 
 // Each row has adjacent E2M1 pairs and a separate E8M0 scale for every 32 values.
-static inline float2 glm54_dot_pair(device const ulong *matrix, device const float4 *x,
-                                    uint row, uint width, ushort lane) {
+template<bool paired>
+static inline float4 glm54_dot_rows(device const ulong *matrix, device const float4 *x,
+                                    device const float4 *y, uint row, uint width, ushort lane) {
     device const uchar4 *w = (device const uchar4 *)matrix[0] + row * (width / 8);
     device const uchar *s = (device const uchar *)matrix[1] + row * (width / 32);
-    float2 sum = 0;
+    float4 sum = 0;
     for (uint j = lane; j < width / 8; j += 32) {
         const float4 x0 = x[2*j], x1 = x[2*j+1];
+        float4 y0, y1;
+        if (paired) { y0 = y[2*j]; y1 = y[2*j+1]; }
         for (uint r = 0; r < 2; r++) {
             const uchar4 b = w[j + r * (width / 8)];
             const float4 a = float4(ds4_metal_mxfp4_values[b.x & 15], ds4_metal_mxfp4_values[b.x >> 4],
                                     ds4_metal_mxfp4_values[b.y & 15], ds4_metal_mxfp4_values[b.y >> 4]);
             const float4 c = float4(ds4_metal_mxfp4_values[b.z & 15], ds4_metal_mxfp4_values[b.z >> 4],
                                     ds4_metal_mxfp4_values[b.w & 15], ds4_metal_mxfp4_values[b.w >> 4]);
-            sum[r] += (dot(x0, a) + dot(x1, c)) * ds4_metal_e8m0_to_f32(s[j / 4 + r * (width / 32)]);
+            const float scale = ds4_metal_e8m0_to_f32(s[j / 4 + r * (width / 32)]);
+            sum[r] += (dot(x0, a) + dot(x1, c)) * scale;
+            if (paired) sum[r+2] += (dot(y0, a) + dot(y1, c)) * scale;
         }
     }
     return simd_sum(sum);
 }
 
-kernel void kernel_glm54_expert_up(
+static inline float2 glm54_dot_pair(device const ulong *matrix, device const float4 *x,
+                                    uint row, uint width, ushort lane) {
+    return glm54_dot_rows<false>(matrix, x, x, row, width, lane).xy;
+}
+
+template<bool batch>
+kernel void kernel_glm54_expert_up_impl(
         constant uint &layer, device const ulong *table, device const uint *ids,
         device const float4 *x, device float *mid,
         uint index [[thread_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
-    const uint i = (index / 32) * 2;
-    device const ulong *m = table + (layer * 256 + ids[i / 2048]) * 6;
-    device const float4 *input = x + i / (8 * 2048) * (6144 / 4);
-    const float2 gate = glm54_dot_pair(m, input, i % 2048, 6144, lane);
-    const float2 up = glm54_dot_pair(m + 2, input, i % 2048, 6144, lane);
+    const uint i = (index / 32) * 2, slot = i / 2048, row = i % 2048;
+    const uint expert = ids[slot];
+    device const ulong *m = table + (layer * 256 + expert) * 6;
+    device const float4 *input = x + slot / 8 * (6144 / 4);
+    if (batch) {
+        // Eight tokens select 64 slots. Pair consecutive occurrences of each expert.
+        // The even occurrence writes both slots, so the down projection keeps its original order.
+        const uint a = ids[lane] == expert ? uint(lane) : 64u;
+        const uint b = ids[lane + 32] == expert ? uint(lane + 32) : 64u;
+        if (simd_sum(uint(a < slot) + uint(b < slot)) & 1u) return;
+        const uint peer = simd_min(min(a > slot ? a : 64u, b > slot ? b : 64u));
+        if (peer < 64) {
+            device const float4 *other = x + peer / 8 * (6144 / 4);
+            const float4 gate = glm54_dot_rows<true>(m, input, other, row, 6144, lane);
+            const float4 up = glm54_dot_rows<true>(m + 2, input, other, row, 6144, lane);
+            if (!lane) {
+                const float4 value = (gate / (1.0f + exp(-gate))) * up;
+                for (uint r = 0; r < 2; r++) {
+                    mid[i+r] = value[r];
+                    mid[peer * 2048 + row + r] = value[r+2];
+                }
+            }
+            return;
+        }
+    }
+    const float2 gate = glm54_dot_pair(m, input, row, 6144, lane);
+    const float2 up = glm54_dot_pair(m + 2, input, row, 6144, lane);
     if (!lane) {
         for (uint r = 0; r < 2; r++) mid[i+r] = (gate[r] / (1.0f + exp(-gate[r]))) * up[r];
     }
 }
+
+typedef decltype(kernel_glm54_expert_up_impl<false>) glm54_expert_up_fn;
+template [[host_name("kernel_glm54_expert_up")]] kernel glm54_expert_up_fn kernel_glm54_expert_up_impl<false>;
+template [[host_name("kernel_glm54_expert_up_batch")]] kernel glm54_expert_up_fn kernel_glm54_expert_up_impl<true>;
 
 kernel void kernel_glm54_expert_down(
         constant uint &layer, device const ulong *table, device const uint *ids,

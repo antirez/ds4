@@ -44,6 +44,46 @@ static void check_projections(void) {
     shards = nil;
 }
 
+static void check_expert_pairs(void) {
+    enum { slots = 64, width = 2048, codes = width * HIDDEN / 2, scales = width * HIDDEN / 32 };
+    id<MTLBuffer> data = [g_device newBufferWithLength:codes + scales + slots*4 options:MTLResourceStorageModeShared];
+    expert_addresses = [g_device newBufferWithLength:slots * 6 * sizeof(uint64_t) options:MTLResourceStorageModeShared];
+    assert(data && expert_addresses);
+    expert_shards[0] = @[data];
+    uint8_t *bytes = data.contents;
+    for (uint32_t j = 0; j < codes + slots*4; j++) bytes[j] = (j * 17 + j / 19) & 255;
+    memset(bytes + codes + slots*4, 120, scales);
+    uint64_t *table = expert_addresses.contents, base = ds4_gpu_buffer_address(data, 0);
+    for (unsigned i = 0; i < slots; i++) {
+        table[6*i] = base + i*4;
+        table[6*i+2] = base + (slots-1-i)*4;
+        table[6*i+1] = table[6*i+3] = base + codes + slots*4;
+    }
+    ds4_gpu_tensor *input = lc_tensor(8 * HIDDEN * sizeof(float));
+    lc_input(ds4_gpu_tensor_contents(input), 8 * HIDDEN, 5);
+    const size_t size = slots * width * sizeof(float);
+    ds4_gpu_tensor *ref = lc_tensor(size), *batched = lc_tensor(size);
+    uint32_t *ids = ds4_gpu_tensor_contents(scratch[IDS]);
+    const uint32_t layer = 0;
+    const qwen4_bind weights = {expert_addresses, 0};
+    // Include singletons, odd counts and pairs across the two halves of the slot array.
+    const uint32_t periods[] = {64, 63, 27, 8};
+    for (int k = 0; k < 4; k++) {
+        for (uint32_t i = 0; i < slots; i++) ids[i] = i % periods[k];
+        memset(ds4_gpu_tensor_contents(batched), 0xff, size);
+        assert(ds4_gpu_begin_commands());
+        RUN(EXPERT_UP, slots * width / 8, 128, layer, weights, tmp(IDS), tensor(input), tensor(ref));
+        RUN(EXPERT_UP_BATCH, slots * width / 8, 128, layer, weights, tmp(IDS), tensor(input), tensor(batched));
+        assert(ds4_gpu_end_commands());
+        assert(!memcmp(ds4_gpu_tensor_contents(ref), ds4_gpu_tensor_contents(batched), size));
+    }
+    ds4_gpu_tensor_free(ref);
+    ds4_gpu_tensor_free(batched);
+    ds4_gpu_tensor_free(input);
+    expert_shards[0] = nil;
+    expert_addresses = nil;
+}
+
 /* First-pass row zero should drop out at 2049. The second bank wraps at 128. */
 static void check_attention(void) {
     const uint32_t cap = TOP_K + 1;
@@ -182,6 +222,7 @@ int main(void) {
         free(logits);
         scratch[SCORES] = lc_tensor(PARTIAL_FLOATS * sizeof(float));
         check_projections();
+        check_expert_pairs();
         check_attention();
         check_indexer();
         check_long_cache();

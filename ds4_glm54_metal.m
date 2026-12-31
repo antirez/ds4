@@ -20,7 +20,7 @@ static bool compact, use_mtp;
 
 enum {
     EMBED, RMS, BF16_MV, PROJECT, PAIR, PANEL, ABSORB, ABSORB_PAIR, ABSORB_PANEL,
-    STORE, INDEX, ATTENTION, ROUTE, EXPERT_UP, EXPERT_DOWN,
+    STORE, INDEX, ATTENTION, ROUTE, EXPERT_UP, EXPERT_UP_BATCH, EXPERT_DOWN,
     BLEND, STORE_Q8, ATTENTION_Q8, INDEX_STORE_Q8, SCORES_Q8, MERGE, KERNELS
 };
 static const char *const names[KERNELS] = {
@@ -28,7 +28,8 @@ static const char *const names[KERNELS] = {
     "kernel_glm54_project", "kernel_glm54_project_pair", "kernel_glm54_project_batch",
     "kernel_glm54_absorb", "kernel_glm54_absorb_pair", "kernel_glm54_absorb_batch",
     "kernel_glm54_store", "kernel_glm54_index", "kernel_glm54_attention",
-    "kernel_glm_router_select_one", "kernel_glm54_expert_up", "kernel_glm54_expert_down", "kernel_glm54_blend",
+    "kernel_glm_router_select_one", "kernel_glm54_expert_up", "kernel_glm54_expert_up_batch",
+    "kernel_glm54_expert_down", "kernel_glm54_blend",
     "kernel_glm54_store_q8", "kernel_glm54_attention_q8", "kernel_glm54_index_store_q8", "kernel_glm54_scores_q8",
     "kernel_glm54_merge"
 };
@@ -53,7 +54,7 @@ static void encode(int op, uint32_t groups, uint32_t threads, const void *args, 
     for (size_t i = 0; i < count; i++) [enc setBuffer:binds[i].buf offset:binds[i].off atIndex:i+1];
     if (op == RMS) [enc setThreadgroupMemoryLength:32 atIndex:0];
     if (op == ROUTE) [enc setThreadgroupMemoryLength:GLM54_EXPERTS * 8 atIndex:0];
-    if (op == EXPERT_UP || op == EXPERT_DOWN) {
+    if (op == EXPERT_UP || op == EXPERT_UP_BATCH || op == EXPERT_DOWN) {
         const uint32_t il = *(const uint32_t *)args;
         for (id<MTLBuffer> b in expert_shards[il]) [enc useResource:b usage:MTLResourceUsageRead];
     }
@@ -169,7 +170,7 @@ static bool layer(uint32_t il, bool second, uint32_t start, uint32_t angle, uint
         RUN(ROUTE, n, GLM54_EXPERTS, router, tmp(ROUTER), weight(l->correction), tmp(IDS), tmp(WEIGHTS), tmp(PROBS));
         qwen4_bind table = {expert_addresses, 0};
         // Four SIMD groups compute two adjacent outputs each.
-        RUN(EXPERT_UP, 8 * 2048 * n / 8, 128, il, table, tmp(IDS), tmp(NORM), tmp(MID));
+        RUN(n == 8 ? EXPERT_UP_BATCH : EXPERT_UP, 8 * 2048 * n / 8, 128, il, table, tmp(IDS), tmp(NORM), tmp(MID));
         RUN(EXPERT_DOWN, HIDDEN * n / 8, 128, il, table, tmp(IDS), tmp(MID), tmp(WEIGHTS), tmp(DELTA));
     }
     return ds4_gpu_add_tensor(scratch[X], scratch[X], scratch[DELTA], HIDDEN*n);
