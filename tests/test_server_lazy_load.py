@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -65,7 +66,8 @@ def run_case(tmp, backend, flags, *, eager=False, immediate=False):
 
     try:
         wait_log("listening on")
-        model = request("/v1/models")["data"][0]
+        models = request("/v1/models")["data"]
+        model = models[0]
         assert model["id"] == "mistral-5-mini"
         request("/v1/chat/completions", status=204, method="OPTIONS")
         request("/bad", {}, status=404)
@@ -82,10 +84,16 @@ def run_case(tmp, backend, flags, *, eager=False, immediate=False):
             request("/v1/completions", {"prompt": "hi"}, status=503)
         finally:
             moved.rename(gguf)
-        # A bad file must fail the request, not the server. Each one stops the
-        # load at a different stage: header, tensor table, weights, tokenizer.
+        # A bad header, shape, tensor table or tokenizer must only fail the request.
         original = gguf.read_bytes()
-        for broken in (b"\0" * 4096, original[:len(original) // 2],
+        # Select Nano before validation fails on Mini's layer count. Even a
+        # partially parsed replacement must not change the advertised model.
+        wrong_shape = bytearray(original)
+        key = b"mistral5.embedding_length"
+        offset = original.index(key) + len(key) + 4  # Skip the GGUF value type.
+        assert struct.unpack_from("<I", original, offset)[0] == 128
+        struct.pack_into("<I", wrong_shape, offset, 3072)
+        for broken in (wrong_shape, b"\0" * 4096, original[:len(original) // 2],
                        original.replace(b"token_embd.weight", b"token_embd.weighz"),
                        original.replace(b"tokenizer.ggml.merges", b"tokenizer.ggml.mergez")):
             assert broken != original
@@ -94,6 +102,7 @@ def run_case(tmp, backend, flags, *, eager=False, immediate=False):
                 gguf.write_bytes(broken)
                 request("/v1/completions", {"prompt": "hi"}, status=503)
                 assert proc.poll() is None
+                assert request("/v1/models")["data"] == models
             finally:
                 moved.replace(gguf)
         assert request("/v1/models/mistral-5-mini") == model

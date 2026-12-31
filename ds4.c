@@ -79558,12 +79558,40 @@ static int ds4_engine_open_checked(ds4_engine **out,
                                    const ds4_engine_options *opt,
                                    const ds4_gpu_config *gpu_cfg,
                                    bool check_only) {
+    /* Validation selects the process-wide model before all files have been
+     * checked. Keep the last good configuration for discovery after a failed
+     * reload. Cleanup must still see the candidate's shape. */
+    const ds4_shape shape = g_ds4_shape;
+    const bool flash_vision = g_ds4_flash_vision_exp;
+    const ds4_mistral5_cfg m5 = g_ds4_m5;
+    const ds4_qwen4_ple_hash ple = g_ds4_qwen4_ple;
+    const float mscale = g_qwen4_rope_mscale;
+    const uint32_t native_ctx = g_qwen4_native_ctx;
+    const bool yarn = g_qwen4_rope_yarn;
+    uint32_t ratios[DS4_MAX_LAYER];
+    float freq[sizeof(g_qwen4_rope_freq) / sizeof(float)];
+    memcpy(ratios, g_ds4_compress_ratios, sizeof(ratios));
+    memcpy(freq, g_qwen4_rope_freq, sizeof(freq));
+
     ds4_engine_open_args a = {.out = out, .opt = opt, .gpu_cfg = gpu_cfg,
                               .check_only = check_only};
-    if (ds4_try(ds4_engine_open_step, &a)) return a.rc;
-    ds4_engine_close(a.e);
+    if (!ds4_try(ds4_engine_open_step, &a)) {
+        ds4_engine_close(a.e);
+        a.rc = 1;
+    }
+    if (a.rc == 0) return 0;
+
+    g_ds4_shape = shape;
+    g_ds4_flash_vision_exp = flash_vision;
+    g_ds4_m5 = m5;
+    g_ds4_qwen4_ple = ple;
+    g_qwen4_rope_mscale = mscale;
+    g_qwen4_native_ctx = native_ctx;
+    g_qwen4_rope_yarn = yarn;
+    memcpy(g_ds4_compress_ratios, ratios, sizeof(ratios));
+    memcpy(g_qwen4_rope_freq, freq, sizeof(freq));
     *out = NULL;
-    return 1;
+    return a.rc;
 }
 
 int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
