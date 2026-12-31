@@ -234,9 +234,6 @@ typedef struct {
     uint64_t bytes;
 } ds4_session_payload_file;
 
-/* Select the process-wide model shape for metadata queries before opening
- * an engine. Reads GGUF directories only. Returns the configured vision flag. */
-bool ds4_probe_model_metadata(const ds4_engine_options *opt);
 int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt);
 
 /* Multi-GPU pipeline-parallel entry point (wave 2).
@@ -259,6 +256,13 @@ struct ds4_gpu_config;
 int ds4_engine_create_with_gpu_config(ds4_engine **out,
                                        const ds4_engine_options *opt,
                                        const struct ds4_gpu_config *gpu_cfg);
+/* Reject the options and model files that opening an engine would reject,
+ * without taking the instance lock, touching the GPU or loading weights.
+ * Memory is not checked. Also selects the process-wide model shape, so metadata
+ * queries work before an engine is open. gpu_cfg may be NULL. Returns 0 if OK. */
+int ds4_engine_check(const ds4_engine_options *opt,
+                     const struct ds4_gpu_config *gpu_cfg,
+                     bool *has_vision);
 void ds4_engine_close(ds4_engine *e);
 void ds4_engine_summary(ds4_engine *e);
 int ds4_engine_vocab_size(ds4_engine *e);

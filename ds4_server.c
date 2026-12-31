@@ -16427,7 +16427,8 @@ int main(int argc, char **argv) {
     s.config = &cfg;
     s.engine = engine;
     if (cfg.lazy_load) {
-        s.has_vision = ds4_probe_model_metadata(&cfg.engine);
+        if (ds4_engine_check(&cfg.engine, cfg.use_gpu_config ? &cfg.gpu_config : NULL,
+                             &s.has_vision) != 0) return 1;
         server_log(DS4_LOG_DEFAULT, "ds4-server: lazy loading enabled, idle timeout %d seconds",
                    cfg.keep_alive);
     }

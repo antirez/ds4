@@ -146,6 +146,27 @@ def run_case(tmp, backend, flags, *, eager=False, immediate=False):
     assert proc.returncode == 0, log.read_text()
 
 
+def check_startup(tmp, backend):
+    # An on-demand load must not hide options that can never work.
+    missing = str(tmp / "missing.gguf")
+    model = str(tmp / "mini.gguf")
+    cases = [(["--vision", missing], "cannot open or map model"),
+             (["--vision", model], "expected a Mistral 5 vision encoder"),
+             (["--dspark"], "--dspark requires --mtp-model"),
+             (["--mtp-model", missing], "Mistral 5 supports")]
+    if backend == "--cpu":
+        cases += [(["--ssd-streaming"], "Mistral 5 supports"),
+                  (["--dir-steering-file", missing], missing)]
+    for flags, message in cases:
+        proc = subprocess.run(
+            [str(ROOT / "ds4-server"), backend, "-m", model, "--port", "1", "--lazy-load", *flags],
+            cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60,
+            env=dict(os.environ, DS4_LOCK_FILE=str(tmp / "model.lock")))
+        assert proc.returncode == 1 and message in proc.stdout, (flags, proc.stdout)
+        assert "listening on" not in proc.stdout and "lazy loading enabled" not in proc.stdout
+    print("OK", backend, "rejects bad options at startup", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--metal", action="store_true")
@@ -156,6 +177,7 @@ def main():
                         "--synthetic-mini", "--out", str(tmp / "mini.gguf"),
                         "--quant", "f32", "--bias-space", "logit", "--with-dsa"], check=True)
         backend = "--metal" if args.metal else "--cpu"
+        check_startup(tmp, backend)
         run_case(tmp, backend, ["--lazy-load", "--keep-alive", "1"])
         run_case(tmp, backend, ["--keep-alive", "1", "--batched-session", "2"], eager=True)
         run_case(tmp, backend, ["--lazy-load", "--keep-alive", "0"], immediate=True)

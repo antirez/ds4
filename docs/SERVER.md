@@ -41,6 +41,9 @@ and all session slots before tokenizing the request. Allow extra time for
 that first response. Concurrent requests share the load. Model listing,
 individual model queries and OPTIONS requests neither load weights nor reset
 the countdown. A queued request or an active stream keeps the model resident.
+Model queries and shutdown wait for a load or unload in progress. Loading a
+large model that is not in the OS file cache can take more than a minute, so
+allow for it in health checks and stop timeouts.
 
 Unloading frees the engine, sessions and image cache and releases the ds4
 instance lock. If another process has acquired the lock, inference returns

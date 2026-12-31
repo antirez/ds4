@@ -3269,19 +3269,15 @@ static void model_parse_directory(ds4_model *m) {
  * by a complete encoder GGUF on a 64 KiB boundary. Give each directory
  * its own page-aligned part of the original mmap. model_close() can
  * then unmap them independently, with only one owner of the file fd. */
-static uint64_t model_mistral5_vision_offset(const ds4_model *m) {
+static bool model_take_mistral5_vision(ds4_model *vision, ds4_model *m) {
     uint64_t end = m->tensor_data_pos;
     for (uint64_t i = 0; i < m->n_tensors; i++) {
         const ds4_tensor *t = &m->tensors[i];
-        if (!t->bytes) return 0;
+        if (!t->bytes) return false;
         if (end < t->abs_offset + t->bytes) end = t->abs_offset + t->bytes;
     }
-    return align_up(end, 65536);
-}
-
-static bool model_take_mistral5_vision(ds4_model *vision, ds4_model *m) {
-    const uint64_t off = model_mistral5_vision_offset(m);
-    if (!off || off >= m->size) return false; /* Original text-only GGUF. */
+    const uint64_t off = align_up(end, 65536);
+    if (off >= m->size) return false; /* Original text-only GGUF. */
     const uint64_t size = m->size - off;
     if (size < 4 || memcmp(m->map + off, "GGUF", 4))
         ds4_die("invalid built-in Mistral 5 vision encoder");
@@ -3447,7 +3443,7 @@ static void model_open_qwen_split(ds4_model *m, const char *path, int flags) {
 /* A cold server only needs the directory. Keep the actual file length for
  * tensor bounds checks even when the mapping covers just the header. */
 static bool model_try_open(ds4_model *m, const char *path, bool metal_mapping,
-                           bool prefetch_cpu, bool directory_only) {
+                           bool prefetch_cpu) {
     memset(m, 0, sizeof(*m));
     m->fd = -1;
     m->ngram_fd = -1;
@@ -3475,19 +3471,15 @@ static bool model_try_open(ds4_model *m, const char *path, bool metal_mapping,
      * avoids that VM accounting path while preserving normal file-backed reads.
      */
     const int mmap_flags = metal_mapping ? MAP_SHARED : MAP_PRIVATE;
-    const uint64_t header_limit = 256u << 20;
-    size_t length = (size_t)st.st_size;
-    if (directory_only && length > header_limit) length = header_limit;
-    void *map = mmap(NULL, length, PROT_READ, mmap_flags, fd, 0);
+    void *map = mmap(NULL, (size_t)st.st_size, PROT_READ, mmap_flags, fd, 0);
     if (map == MAP_FAILED) goto failed;
 
     m->fd = fd;
     m->map = map;
-    m->size = length;
-    m->file_size = (uint64_t)st.st_size;
+    m->size = (uint64_t)st.st_size;
+    m->file_size = m->size;
 
     model_parse_directory(m);
-    if (directory_only) return true;
     if (model_find_kv(m, "split.count")) model_open_qwen_split(m, path, mmap_flags);
     model_unmap_engram(m);
     if (!m->ngram_tensor) model_unmap_qwen_ngrams(m, path);
@@ -3503,7 +3495,7 @@ failed:
 
 static void model_open(ds4_model *m, const char *path, bool metal_mapping,
                        bool prefetch_cpu) {
-    if (!model_try_open(m, path, metal_mapping, prefetch_cpu, false)) exit(1);
+    if (!model_try_open(m, path, metal_mapping, prefetch_cpu)) exit(1);
 }
 
 static void print_size(uint64_t bytes) {
@@ -46329,6 +46321,7 @@ struct ds4_engine {
     bool metal_ready;
     bool mtp_ready;
     bool vision_ready;
+    bool check_only; /* Validate options and files, then stop: see ds4_engine_check(). */
     bool vision_map_ready;
     bool share_session_prefill_workspace;
 #ifndef DS4_NO_GPU
@@ -79545,45 +79538,28 @@ static bool ds41_memory_admit(ds4_engine *e, uint64_t graph_bytes, bool fit_cach
 }
 #endif
 
-bool ds4_probe_model_metadata(const ds4_engine_options *opt) {
-    ds4_model m;
-    if (!model_try_open(&m, opt->model_path, false, false, true)) exit(1);
-    config_validate_model(&m);
-    bool has_vision = opt->vision_path && opt->vision_path[0];
-    uint64_t offset = 0;
-    if (ds4_model_is_mistral5()) {
-        offset = model_mistral5_vision_offset(&m);
-    } else if (DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B &&
-               ds4_backend_uses_graph(opt->backend) && !model_find_kv(&m, "split.count")) {
-        const ds4_tensor *table = model_find_tensor(&m, "per_layer_token_embd.weight");
-        if (table) offset = align_up(table->abs_offset + table->bytes, m.alignment);
-    }
-    if (offset && offset < m.file_size) {
-        char magic[4];
-        has_vision |= pread(m.fd, magic, 4, (off_t)offset) == 4 && !memcmp(magic, "GGUF", 4);
-    }
-    model_close(&m);
-    return has_vision;
-}
-
 typedef struct {
     ds4_engine *e;
     ds4_engine **out;
     const ds4_engine_options *opt;
     const ds4_gpu_config *gpu_cfg;
+    bool check_only;
     int rc;
 } ds4_engine_open_args;
 
 static void ds4_engine_open_step(void *arg) {
     ds4_engine_open_args *a = arg;
     a->e = xcalloc(1, sizeof(*a->e));
+    a->e->check_only = a->check_only;
     a->rc = ds4_engine_open_internal(a->e, a->out, a->opt, a->gpu_cfg);
 }
 
 static int ds4_engine_open_checked(ds4_engine **out,
                                    const ds4_engine_options *opt,
-                                   const ds4_gpu_config *gpu_cfg) {
-    ds4_engine_open_args a = {.out = out, .opt = opt, .gpu_cfg = gpu_cfg};
+                                   const ds4_gpu_config *gpu_cfg,
+                                   bool check_only) {
+    ds4_engine_open_args a = {.out = out, .opt = opt, .gpu_cfg = gpu_cfg,
+                              .check_only = check_only};
     if (ds4_try(ds4_engine_open_step, &a)) return a.rc;
     ds4_engine_close(a.e);
     *out = NULL;
@@ -79591,13 +79567,27 @@ static int ds4_engine_open_checked(ds4_engine **out,
 }
 
 int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
-    return ds4_engine_open_checked(out, opt, NULL);
+    return ds4_engine_open_checked(out, opt, NULL, false);
 }
 
 int ds4_engine_create_with_gpu_config(ds4_engine **out,
                                        const ds4_engine_options *opt,
                                        const struct ds4_gpu_config *gpu_cfg) {
-    return ds4_engine_open_checked(out, opt, gpu_cfg);
+    return ds4_engine_open_checked(out, opt, gpu_cfg, false);
+}
+
+int ds4_engine_check(const ds4_engine_options *opt,
+                     const struct ds4_gpu_config *gpu_cfg,
+                     bool *has_vision) {
+    ds4_engine_options check = *opt;
+    check.warm_weights = false;
+    check.ngrams_in_ram = false;
+    check.simulate_used_memory_bytes = 0;
+    ds4_engine *e = NULL;
+    if (ds4_engine_open_checked(&e, &check, gpu_cfg, true) != 0) return 1;
+    *has_vision = e->vision_ready;
+    ds4_engine_close(e);
+    return 0;
 }
 
 static int ds4_engine_open_internal(ds4_engine *e,
@@ -79680,7 +79670,7 @@ static int ds4_engine_open_internal(ds4_engine *e,
      * server scheduler. Do not allocate a full prefill workspace per session. */
     e->share_session_prefill_workspace = opt->share_session_prefill_workspace ||
         opt->tp.role == DS4_TP_WORKER;
-    if (!ds4_acquire_instance_lock()) {
+    if (!e->check_only && !ds4_acquire_instance_lock()) {
         free(e->directional_steering_file);
         free(e);
         *out = NULL;
@@ -79715,8 +79705,9 @@ static int ds4_engine_open_internal(ds4_engine *e,
     }
 
     const bool graph_backend = ds4_backend_uses_graph(opt->backend);
-    if (graph_backend) ds4_linux_graph_backend_set_oom_score(opt->backend);
-    if (!model_try_open(&e->model, opt->model_path, graph_backend, !opt->inspect_only, false)) goto open_failed;
+    if (graph_backend && !e->check_only) ds4_linux_graph_backend_set_oom_score(opt->backend);
+    if (!model_try_open(&e->model, opt->model_path, graph_backend,
+                        !opt->inspect_only && !e->check_only)) goto open_failed;
     if (e->model.fd < 0 && opt->ssd_streaming && !opt->inspect_only) {
         fprintf(stderr, "ds4: routed-expert SSD streaming requires a single GGUF. "
                         "The split BF16 model reads n-grams from disk by default.\n");
@@ -79734,14 +79725,14 @@ static int ds4_engine_open_internal(ds4_engine *e,
     for (uint64_t i = 0; i < e->model.n_tensors; ++i)
         e->trellis |= tensor_is_trellis(e->model.tensors[i].type);
 #if defined(__APPLE__) && !defined(DS4_NO_GPU)
-    if (e->backend == DS4_BACKEND_METAL && !opt->inspect_only &&
+    if (e->backend == DS4_BACKEND_METAL && !opt->inspect_only && !e->check_only &&
         !ds4_gpu_set_trellis(e->trellis)) {
         ds4_engine_close(e);
         *out = NULL;
         return 1;
     }
     /* V4.1's model views are read-only to the GPU: untracked by default */
-    if (e->backend == DS4_BACKEND_METAL)
+    if (e->backend == DS4_BACKEND_METAL && !e->check_only)
         ds4_gpu_set_model_untracked_default(DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41);
 #endif
     /* A sampled Qwen4 reply must use the same target distribution with MTP. */
@@ -79856,12 +79847,13 @@ static int ds4_engine_open_internal(ds4_engine *e,
             return 1;
         }
         if (ds4_model_is_mistral5()) {
-            if (external_vision && !model_try_open(&e->vision_model, opt->vision_path, false, false, false)) goto open_failed;
+            if (external_vision && !model_try_open(&e->vision_model, opt->vision_path, false, false)) goto open_failed;
             mistral5_vision_weights_bind(&e->mistral5_vision_weights, &e->vision_model);
             config_expect_u32("Mistral 5 vision projection_dim", e->mistral5_vision_weights.proj_dim, DS4_N_EMBD);
             e->vision_kind = DS4_VISION_MISTRAL5;
             e->vision_ready = true;
-            fprintf(stderr, "ds4: Mistral 5 %svision encoder loaded (%u layers, dim=%u->%u, patch=%u, merge=%u)\n",
+            if (!e->check_only)
+                fprintf(stderr, "ds4: Mistral 5 %svision encoder loaded (%u layers, dim=%u->%u, patch=%u, merge=%u)\n",
                     embedded_vision ? "built-in " : "",
                     e->mistral5_vision_weights.n_layers, e->mistral5_vision_weights.dim,
                     e->mistral5_vision_weights.proj_dim, e->mistral5_vision_weights.patch_size,
@@ -79889,7 +79881,7 @@ static int ds4_engine_open_internal(ds4_engine *e,
         *out = NULL;
         return 1;
 #else
-        if (external_vision && !model_try_open(&e->vision_model, opt->vision_path, true, false, false)) goto open_failed;
+        if (external_vision && !model_try_open(&e->vision_model, opt->vision_path, true, false)) goto open_failed;
         if (ds4_model_is_glm53()) {
             vision_weights_bind(&e->vision_weights, &e->vision_model);
             e->vision_image_token = (int)required_u32(
@@ -79907,7 +79899,7 @@ static int ds4_engine_open_internal(ds4_engine *e,
         } else if (ds4_model_is_qwen4()) {
             qwen4_vision_weights_bind(&e->qwen4_vision_weights, &e->vision_model);
             config_expect_u32("vision projection_dim", e->qwen4_vision_weights.n_out, DS4_N_EMBD);
-            if (embedded_vision) {
+            if (embedded_vision && !e->check_only) {
                 fprintf(stderr, "ds4: Qwen4 built-in vision encoder (%.2f GiB)\n",
                         ds4_bytes_to_gib(e->vision_model.size));
                 /* Metal and integrated CUDA can use a no-copy view. Fault
@@ -79972,8 +79964,9 @@ static int ds4_engine_open_internal(ds4_engine *e,
         expert_profile_path = getenv("DS4_EXPERT_PROFILE");
     }
     const char *expert_hotlist_path = getenv("DS4_EXPERT_HOTLIST");
-    if ((expert_profile_path && expert_profile_path[0]) ||
-        (expert_hotlist_path && expert_hotlist_path[0])) {
+    if (!e->check_only &&
+        ((expert_profile_path && expert_profile_path[0]) ||
+         (expert_hotlist_path && expert_hotlist_path[0]))) {
         if (e->backend == DS4_BACKEND_METAL) {
             ds4_expert_profile_init(expert_profile_path, expert_hotlist_path);
         } else {
@@ -80083,7 +80076,7 @@ static int ds4_engine_open_internal(ds4_engine *e,
     }
 #endif
 #ifdef DS4_HAS_DEEPSEEK41_GPU
-    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41 && !opt->inspect_only) {
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41 && !opt->inspect_only && !e->check_only) {
         const uint32_t ctx = opt->context_size > 0 ? (uint32_t)opt->context_size : 4096;
         const uint32_t sessions = e->placement_session_count_hint > 0 ?
             (uint32_t)e->placement_session_count_hint : 1;
@@ -80212,7 +80205,7 @@ static int ds4_engine_open_internal(ds4_engine *e,
             return 1;
         }
 #ifndef DS4_NO_GPU
-        if (opt->context_size > 0) {
+        if (opt->context_size > 0 && !e->check_only) {
             uint32_t guard_ctx = 0;
             if (!glm_graph_context_request(opt->context_size, &guard_ctx) ||
                 !(load_slice ?
@@ -80271,7 +80264,7 @@ static int ds4_engine_open_internal(ds4_engine *e,
 #endif
     /* Qwen admission below fits explicit and automatic cache requests against
      * one complete budget, including static weights and every session graph. */
-    if (!qwen4_ssd && e->ssd_streaming && e->ssd_streaming_cache_bytes != 0) {
+    if (!qwen4_ssd && !e->check_only && e->ssd_streaming && e->ssd_streaming_cache_bytes != 0) {
         const uint64_t requested_cache_bytes = e->ssd_streaming_cache_bytes;
         const uint64_t safe_cache_bytes =
             ds4_streaming_manual_cache_safe_bytes(e->backend,
@@ -80292,7 +80285,7 @@ static int ds4_engine_open_internal(ds4_engine *e,
     if (opt->inspect_only) {
         if (opt->mtp_path && opt->mtp_path[0] &&
             opt->distributed.role == DS4_DISTRIBUTED_NONE) {
-            if (!model_try_open(&e->mtp_model, opt->mtp_path, false, false, false)) goto open_failed;
+            if (!model_try_open(&e->mtp_model, opt->mtp_path, false, false)) goto open_failed;
             ds4_dspark_summary dspark = {0};
             e->support_kind =
                 support_model_detect(&e->mtp_model, &e->support_stages, &dspark);
@@ -80315,7 +80308,7 @@ static int ds4_engine_open_internal(ds4_engine *e,
         *out = NULL;
         return 1;
     }
-    if (engine_classify_multi_tier(e, gpu_cfg) != 0) {
+    if (!e->check_only && engine_classify_multi_tier(e, gpu_cfg) != 0) {
         fprintf(stderr, "ds4: failed to classify multi-tier placement\n");
         ds4_engine_close(e);
         *out = NULL;
@@ -80399,7 +80392,7 @@ static int ds4_engine_open_internal(ds4_engine *e,
             *out = NULL;
             return 1;
         }
-        if (!model_try_open(&e->mtp_model, opt->mtp_path, graph_backend, true, false)) goto open_failed;
+        if (!model_try_open(&e->mtp_model, opt->mtp_path, graph_backend, !e->check_only)) goto open_failed;
         ds4_dspark_summary dspark = {0};
         e->support_kind =
             support_model_detect(&e->mtp_model, &e->support_stages, &dspark);
@@ -80419,7 +80412,8 @@ static int ds4_engine_open_internal(ds4_engine *e,
             } else {
                 mtp_weights_bind(&e->mtp_weights, &e->mtp_model);
                 e->mtp_ready = true;
-                fprintf(stderr, "ds4: MTP support model loaded: %s (draft=%d)\n",
+                if (!e->check_only)
+                    fprintf(stderr, "ds4: MTP support model loaded: %s (draft=%d)\n",
                         opt->mtp_path,
                         e->mtp_draft_tokens);
             }
@@ -80481,6 +80475,10 @@ static int ds4_engine_open_internal(ds4_engine *e,
         *out = NULL;
         return 1;
 #endif
+    }
+    if (e->check_only) {
+        *out = e;
+        return 0;
     }
     /* With a raised wired limit the sharded span views (~97 GiB) fit the
      * GPU budget, so let the residency set pin them — that is what makes
@@ -81111,7 +81109,7 @@ static int ds4_engine_open_internal(ds4_engine *e,
     }
 #endif
 
-    if (!opt->inspect_only) {
+    if (!opt->inspect_only && !e->check_only) {
         ds4_engine_print_startup_memory(e, opt->context_size);
     }
     *out = e;
@@ -82305,7 +82303,8 @@ void ds4_engine_close(ds4_engine *e) {
         metal_graph_free_prefill_workspace(&e->shared_prefill_workspace);
         e->shared_prefill_workspace_ready = false;
     }
-    ds4_gpu_cleanup();
+    /* A check never started the GPU, and on CUDA even cleanup would. */
+    if (!e->check_only) ds4_gpu_cleanup();
 #endif
     ds4_ssd_memory_lock_release(&e->simulated_memory);
     ds4_release_instance_lock();
