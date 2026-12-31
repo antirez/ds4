@@ -63,16 +63,17 @@ kernel void kernel_glm54_attend(
         device const float2 *cs, device const uchar *cache, device const uint *ids, device float4 *out,
         uint group [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
     const uint h = group / a.parts, part = group % a.parts;
-    const float2 qr = glm54_rotate(((device const float2 *)(q + h * 256 + 192))[lane], cs[lane]);
-    const uint first = min(a.pos + 1, 2048u), recent = a.second ? min(a.pos + 1, 128u) : 0;
+    const uint token = h / 64, pos = a.pos + token;
+    const float2 qr = glm54_rotate(((device const float2 *)(q + h * 256 + 192))[lane], cs[token * 32 + lane]);
+    const uint first = min(pos + 1, 2048u), recent = a.second ? min(pos + 1, 128u) : 0;
     float4 acc[4] = {};
     float mx = -INFINITY, total = 0;
     const uint begin = (first + recent) * part / a.parts;
     const uint end = (first + recent) * (part + 1) / a.parts;
     for (uint i = begin; i < end; i++) {
         // Keep both visits when a selected position also appears in the second bank.
-        const uint slot = i < first ? (a.pos < 2048 ? i : ids[i])
-            : a.capacity + ((a.pos + 1 - recent + i - first) % 128);
+        const uint slot = i < first ? (pos < 2048 ? i : ids[token * 2048 + i])
+            : a.capacity + ((pos + 1 - recent + i - first) % 128);
         device const uchar *row = cache + slot * (Q8 ? 648 : 2304);
         const float2 rot = Q8 ? float2(((device const char2 *)(row + 512))[lane]) *
             ((device const float *)(row + 576))[16 + lane / 16] : ((device const float2 *)row)[256 + lane];

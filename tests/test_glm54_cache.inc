@@ -113,6 +113,61 @@ static void lc_rotate(float *v, const float *cs) {
     }
 }
 
+static void check_prompt_attention(void) {
+    const unsigned heads = BATCH * HEADS;
+    const size_t bytes = heads * 512 * sizeof(float);
+    ds4_gpu_tensor *q = lc_tensor(bytes / 2), *low = lc_tensor(bytes);
+    ds4_gpu_tensor *angles = lc_tensor(BATCH * 64 * sizeof(float));
+    const unsigned cap = TOP_K + BATCH;
+    ds4_gpu_tensor *rows = lc_tensor((cap + WINDOW) * 576 * sizeof(float));
+    ds4_gpu_tensor *serial = lc_tensor(bytes), *batch = lc_tensor(bytes);
+    ds4_gpu_tensor *picks = lc_tensor(BATCH * TOP_K * sizeof(uint32_t));
+    uint32_t *ids = ds4_gpu_tensor_contents(picks);
+    for (unsigned t = 0; t < BATCH; t++) {
+        for (unsigned i = 0; i < TOP_K; i++) ids[t * TOP_K + i] = (i * 73 + t) % TOP_K;
+        ids[t * TOP_K] = TOP_K + (t % (BATCH/2));
+    }
+    lc_input(ds4_gpu_tensor_contents(q), heads * 256, 3);
+    lc_input(ds4_gpu_tensor_contents(low), heads * 512, 7);
+    lc_input(ds4_gpu_tensor_contents(angles), BATCH * 64, 11);
+    for (int q8 = 0; q8 < 2; q8++) {
+        uint8_t *data = ds4_gpu_tensor_contents(rows);
+        for (unsigned i = 0; i < cap + WINDOW; i++) {
+            float v[576];
+            lc_input(v, 576, i);
+            if (q8) lc_pack(data + i * LC_KV, v, 576);
+            else memcpy(data + i * sizeof(v), v, sizeof(v));
+        }
+        const unsigned starts[] = {0, WINDOW - BATCH, TOP_K - BATCH/2, TOP_K};
+        for (unsigned k = 0; k < (q8 ? 4u : 2u); k++) {
+            const unsigned start = starts[k];
+            const bool second = k == 1;
+            qwen4_bind query = tensor(q), latent = tensor(low), cs = tensor(angles), out = tensor(serial);
+            qwen4_bind sel = tensor(picks);
+            memset(ds4_gpu_tensor_contents(batch), 0xff, bytes);
+            assert(ds4_gpu_begin_commands());
+            attend(q8, start, cap, second, heads, query, latent, cs, tensor(rows), sel, tensor(batch));
+            for (unsigned t = 0; t < BATCH; t++) {
+                attend(q8, start+t, cap, second, HEADS, query, latent, cs, tensor(rows), sel, out);
+                sel.off += TOP_K * sizeof(uint32_t);
+                query.off += HEADS * 256 * sizeof(float);
+                latent.off += HEADS * 512 * sizeof(float);
+                cs.off += 64 * sizeof(float);
+                out.off += HEADS * 512 * sizeof(float);
+            }
+            assert(ds4_gpu_end_commands());
+            assert(!memcmp(ds4_gpu_tensor_contents(serial), ds4_gpu_tensor_contents(batch), bytes));
+        }
+    }
+    ds4_gpu_tensor_free(picks);
+    ds4_gpu_tensor_free(batch);
+    ds4_gpu_tensor_free(serial);
+    ds4_gpu_tensor_free(rows);
+    ds4_gpu_tensor_free(angles);
+    ds4_gpu_tensor_free(low);
+    ds4_gpu_tensor_free(q);
+}
+
 static void check_long_cache(void) {
     ds4_gpu_tensor *picks = lc_tensor(TOP_K * sizeof(uint32_t));
     lc_index(picks);

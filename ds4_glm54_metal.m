@@ -154,18 +154,25 @@ static bool layer(uint32_t il, bool second, uint32_t start, uint32_t angle, uint
     }
     if (!second && !index_keys(il, start, angle, n, kv_only)) return false;
     project(KV, l->kva, NORM, 576, HIDDEN, 0, n);
-    // Write each ring row just before its query. Later writes can evict a key it needs.
+    // After the first wrap, later writes to the second bank can evict a key
+    // an earlier query still needs. Only Q8 has scratch for multiple split rows.
+    const bool together = start + n <= WINDOW || (compact && !second && start >= WINDOW && n > 2);
     for (uint32_t t = 0; t < n; t++) {
         qwen4_bind kv = row(KV, t, 576), cs = row(ROPE, angle+t, 64);
         norm(kv, kv, l->kv_norm, 512, 1);
         uint32_t p = start + t, slot = second ? capacity + p % WINDOW : p;
         RUN(compact ? STORE_Q8 : STORE, 3, 256, slot, kv, cs, tensor(cache[il]));
-        if (kv_only) continue;
+        if (kv_only || together) continue;
         ds4_gpu_tensor *picks = p < TOP_K ? scratch[IDS] : selected[l->owner][t];
         attend(compact, p, capacity, second, HEADS, row(Q, t, HEADS*256), row(LOW, t, HEADS*512),
                cs, tensor(cache[il]), tensor(picks), row(ATTN, t, HEADS*512));
     }
     if (kv_only) return true;
+    if (together) {
+        ds4_gpu_tensor *picks = start + n <= TOP_K ? scratch[IDS] : selected[l->owner][0];
+        attend(compact, start, capacity, second, HEADS*n, tmp(Q), tmp(LOW), row(ROPE, angle, 64),
+               tensor(cache[il]), tensor(picks), tmp(ATTN));
+    }
     project(HEAD, l->kvb, ATTN, 256, 512, 1, n);
     project(DELTA, l->out, HEAD, HIDDEN, HEADS * 256, 0, n);
     if (!ds4_gpu_add_tensor(scratch[X], scratch[X], scratch[DELTA], HIDDEN*n)) return false;
@@ -451,7 +458,8 @@ static bool allocate_state(void) {
         [X]=HIDDEN, [START]=HIDDEN, [NORM]=HIDDEN, [QA]=2048, [Q]=HEADS*256, [LOW]=HEADS*512,
         [KV]=576, [ATTN]=HEADS*512, [HEAD]=HEADS*256, [DELTA]=HIDDEN, [GATE]=12288, [UP]=12288,
         [MID]=8*2048, [ROUTER]=256, [IDS]=8, [WEIGHTS]=8, [PROBS]=256, [ROPE]=64,
-        [IDX_K]=128, [IDX_Q]=4096, [IDX_W]=32, [SCORES]=MAX(capacity, PARTIAL_FLOATS), [LOGITS]=GLM54_VOCAB,
+        [IDX_K]=128, [IDX_Q]=4096, [IDX_W]=32,
+        [SCORES]=MAX(capacity, PARTIAL_FLOATS * (compact ? BATCH : 1)), [LOGITS]=GLM54_VOCAB,
         [TOKENS]=1, [EMBEDDINGS]=HIDDEN, [FINAL]=HIDDEN, [PREV]=HIDDEN, [EH]=2*HIDDEN, [ZERO]=HIDDEN,
     };
     for (int i = 0; i < SCRATCH_COUNT; i++) {
@@ -469,8 +477,12 @@ static bool allocate_state(void) {
         if (capacity > TOP_K && model.layer[i].owner == i) {
             keys[i] = ds4_gpu_tensor_alloc((uint64_t)capacity * (compact ? 144 : 128 * sizeof(float)));
             if (!keys[i]) return false;
-            for (int t = 0; t < BATCH; t++) {
-                selected[i][t] = ds4_gpu_tensor_alloc(TOP_K * sizeof(uint32_t));
+            // Row zero also supplies the base address for batched sparse attention.
+            const size_t stride = TOP_K * sizeof(uint32_t);
+            selected[i][0] = ds4_gpu_tensor_alloc(BATCH * stride);
+            if (!selected[i][0]) return false;
+            for (int t = 1; t < BATCH; t++) {
+                selected[i][t] = ds4_gpu_tensor_view(selected[i][0], t * stride, stride);
                 if (!selected[i][t]) return false;
             }
         }

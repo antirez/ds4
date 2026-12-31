@@ -234,10 +234,11 @@ int main(void) {
         logits[GLM54_TEXT_TOKENS-1] = 1;
         assert(glm54_greedy(logits) == GLM54_TEXT_TOKENS-1);
         free(logits);
-        scratch[SCORES] = lc_tensor(PARTIAL_FLOATS * sizeof(float));
+        scratch[SCORES] = lc_tensor(BATCH * PARTIAL_FLOATS * sizeof(float));
         check_projections();
         check_expert_pairs();
         check_attention();
+        check_prompt_attention();
         check_indexer();
         check_long_cache();
         check_saved_prompt();
