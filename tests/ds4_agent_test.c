@@ -544,6 +544,73 @@ static void test_shell_terminal_controls(void) {
     }
 }
 
+static void test_bash_publish_observation_markup(void) {
+    struct {
+        const char *obs;
+        const char *expected;
+    } cases[] = {
+        {
+            "bash job=1 pid=10 status=done elapsed_sec=0.1 timed_out=0\n"
+            "exit_status=0\n"
+            "<output>\n"
+            "one\n</output>\ntwo\nthree\n"
+            "</output>\n",
+            "one\n</output>\ntwo\nthree\n\x1b[0m",
+        },
+        {
+            "bash job=2 pid=11 status=done elapsed_sec=0.1 timed_out=0\n"
+            "exit_status=0\n"
+            "<output>\n"
+            "first\n<head lang=\"en\">\nlast\n"
+            "</output>\n",
+            "first\n<head lang=\"en\">\nlast\n\x1b[0m",
+        },
+        {
+            "bash job=3 pid=12 status=done elapsed_sec=0.1 timed_out=0\n"
+            "exit_status=7\n"
+            "<output>\n"
+            "exit_status=0\n"
+            "</output>\n",
+            "\x1b[38;5;208mexit_status=0\n\x1b[0m",
+        },
+        {
+            "bash job=4 pid=13 status=running elapsed_sec=1.0 timeout_sec=10\n"
+            "output_path=/tmp/out (20 bytes, 4 lines)\n"
+            "<head -100 /tmp/out>\n"
+            "one\n</head>\ntwo\n"
+            "</head>\n"
+            "\nUse bash_status job=4 to get info before refresh time; "
+            "use bash_stop job=4 to stop execution\n",
+            "\x1b[90m[showing first output lines]\n\x1b[0m"
+            "one\n</head>\ntwo\n\x1b[0m",
+        },
+        {
+            "bash job=5 pid=14 status=done elapsed_sec=0.1 timed_out=0\n"
+            "exit_status=0\n"
+            "<output>\n</output>\n",
+            "",
+        },
+        {
+            "bash job=6 pid=15 status=done\n"
+            "exit_status=2\n"
+            "<tail -5 /tmp/err>\n"
+            "boom\n"
+            "</tail>\n",
+            "\x1b[90m[showing last output lines]\n\x1b[0m"
+            "\x1b[38;5;208mboom\n\x1b[0m",
+        },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        agent_worker w = {0};
+        pthread_mutex_init(&w.mu, NULL);
+        agent_bash_publish_observation(&w, cases[i].obs);
+        const char *got = w.out ? w.out : "";
+        AGENT_TEST_ASSERT(!strcmp(got, cases[i].expected));
+        free(w.out);
+        pthread_mutex_destroy(&w.mu);
+    }
+}
+
 /* A resumed headless response can continue in the middle of a C declaration. */
 static void test_compaction_output(void) {
     agent_tail_capture capture = {.cap = 128};
@@ -1601,6 +1668,7 @@ int main(int argc, char **argv) {
     test_background_jobs();
     test_fragmented_terminal_input();
     test_shell_terminal_controls();
+    test_bash_publish_observation_markup();
     test_compaction_output();
     test_markdown_literals();
     test_thinking_style();
