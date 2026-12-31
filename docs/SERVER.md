@@ -44,7 +44,9 @@ the countdown. A queued request or an active stream keeps the model resident.
 
 Unloading frees the engine, sessions and image cache and releases the ds4
 instance lock. If another process has acquired the lock, inference returns
-HTTP 503. Retry when that process releases it. With `--kv-disk-dir`, the
+HTTP 503. Retry when that process releases it. A model that cannot be loaded,
+such as a missing or damaged file, also returns 503: the server keeps running,
+logs the reason and tries again on the next request. With `--kv-disk-dir`, the
 server saves eligible prefixes before unloading. Resend the full conversation
 to allow reuse, since live-only state is lost. See [disk KV cache](#disk-kv-cache).
 

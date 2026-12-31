@@ -82,6 +82,20 @@ def run_case(tmp, backend, flags, *, eager=False, immediate=False):
             request("/v1/completions", {"prompt": "hi"}, status=503)
         finally:
             moved.rename(gguf)
+        # A bad file must fail the request, not the server. Each one stops the
+        # load at a different stage: header, tensor table, weights, tokenizer.
+        original = gguf.read_bytes()
+        for broken in (b"\0" * 4096, original[:len(original) // 2],
+                       original.replace(b"token_embd.weight", b"token_embd.weighz"),
+                       original.replace(b"tokenizer.ggml.merges", b"tokenizer.ggml.mergez")):
+            assert broken != original
+            moved = gguf.rename(tmp / "offline.gguf")
+            try:
+                gguf.write_bytes(broken)
+                request("/v1/completions", {"prompt": "hi"}, status=503)
+                assert proc.poll() is None
+            finally:
+                moved.replace(gguf)
         assert request("/v1/models/mistral-5-mini") == model
         before = log.read_text().count("loading model on demand")
         # Exercise concurrent slots on CPU. The native Metal batch path

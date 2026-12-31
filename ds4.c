@@ -25,6 +25,7 @@
 #include <limits.h>
 #include <math.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -1694,9 +1695,34 @@ typedef struct {
     char error[256];
 } ds4_cursor;
 
+/* Loading checks are fatal wherever they fail, but a server that loads on
+ * demand must outlive a bad file. ds4_try() runs one loading step and returns
+ * false if a check failed in it; the caller then releases what the step had
+ * stored in arg. The target is per thread, so everywhere else, workers
+ * included, a failed check still ends the process. */
+static __thread jmp_buf *g_fail_target;
+
+static __attribute__((noreturn)) void ds4_fail(void) {
+    if (g_fail_target) longjmp(*g_fail_target, 1);
+    exit(1);
+}
+
+static bool ds4_try(void (*step)(void *arg), void *arg) {
+    jmp_buf target;
+    jmp_buf *const outer = g_fail_target;
+    if (setjmp(target)) {
+        g_fail_target = outer;
+        return false;
+    }
+    g_fail_target = &target;
+    step(arg);
+    g_fail_target = outer;
+    return true;
+}
+
 static void ds4_die(const char *msg) {
     fprintf(stderr, "ds4: %s\n", msg);
-    exit(1);
+    ds4_fail();
 }
 
 /* Attention compression is read from GGUF metadata after validating that it
@@ -1740,7 +1766,7 @@ static bool ds41_engram_layer(uint32_t il) {
 
 static void ds4_die_errno(const char *what, const char *path) {
     fprintf(stderr, "ds4: %s '%s': %s\n", what, path, strerror(errno));
-    exit(1);
+    ds4_fail();
 }
 
 static bool ds4_streq(ds4_str s, const char *z) {
@@ -1798,7 +1824,7 @@ static void ds4_alloc_guard_check(const char *op, size_t size) {
             g_alloc_guard_phase ? g_alloc_guard_phase : "guarded phase",
             op,
             size);
-    exit(1);
+    ds4_fail();
 }
 
 static void *xcalloc(size_t n, size_t size) {
@@ -3188,6 +3214,9 @@ static void model_unmap_qwen_ngrams(ds4_model *m, const char *path) {
         close(fd);
         ds4_die("Qwen GGUF changed while opening its n-grams");
     }
+    m->ngram_fd = fd;
+    m->ngram_file_offset = table->abs_offset;
+    m->ngram_tensor = table;
 #ifdef __APPLE__
     if (fcntl(fd, F_NOCACHE, 1) || fcntl(fd, F_RDAHEAD, 0))
         ds4_die_errno("cannot configure n-gram disk reads", path);
@@ -3200,9 +3229,6 @@ static void model_unmap_qwen_ngrams(ds4_model *m, const char *path) {
     if (munmap((void *)(m->map + table->abs_offset), (size_t)(m->size - table->abs_offset)))
         ds4_die_errno("cannot unmap disk-only n-grams", path);
     m->size = table->abs_offset;
-    m->ngram_fd = fd;
-    m->ngram_file_offset = table->abs_offset;
-    m->ngram_tensor = table;
 }
 
 /* Allocate independent host storage so GPU weight caching cannot pull the table
@@ -3295,7 +3321,20 @@ static uint16_t gguf_split_field(const ds4_model *m, const char *key) {
     return value;
 }
 
-static void model_open_qwen_split(ds4_model *m, const char *path, int flags) {
+typedef struct {
+    ds4_model *m;
+    const char *path;
+    int flags;
+    /* Not yet owned by m. */
+    char *name;
+    int fd[3];
+    ds4_model part;
+} ds4_qwen_split;
+
+static void model_load_qwen_split(void *arg) {
+    ds4_qwen_split *s = arg;
+    ds4_model *m = s->m;
+    const char *path = s->path;
     const char suffix[] = "-00001-of-00003.gguf";
     size_t plen = strlen(path), slen = sizeof(suffix) - 1;
     ds4_str arch = {0};
@@ -3304,9 +3343,9 @@ static void model_open_qwen_split(ds4_model *m, const char *path, int flags) {
         plen < slen || strcmp(path + plen - slen, suffix))
         ds4_die("open the first shard of the three-part Qwen BF16 GGUF");
 
-    char *name = strdup(path);
+    char *name = s->name = strdup(path);
     if (!name) ds4_die("out of memory for Qwen shard path");
-    int fd[3] = {m->fd, -1, -1};
+    int *fd = s->fd;
     uint64_t sizes[3] = {m->size}, base[3] = {0};
     long page = sysconf(_SC_PAGESIZE);
     if (page <= 0) ds4_die("unknown page size");
@@ -3321,6 +3360,7 @@ static void model_open_qwen_split(ds4_model *m, const char *path, int flags) {
         base[i] = base[i-1] + align_up(sizes[i-1], (uint64_t)page);
     }
     free(name);
+    s->name = NULL;
     if (sizes[2] > SIZE_MAX - base[2]) ds4_die("Qwen model size overflow");
     /* mmap only the last shard header. Its tensor descriptor is checked against
      * the true file length, and its payload is read through the separate fd. */
@@ -3331,18 +3371,23 @@ static void model_open_qwen_split(ds4_model *m, const char *path, int flags) {
     free(m->kv);
     free(m->tensors);
     munmap((void *)m->map, m->size);
+    m->kv = NULL;
+    m->tensors = NULL;
+    m->map = map;
+    m->size = total;
     int expected = 0;
     for (int i = 0; i < 3; i++) {
         uint64_t length = i == 2 ? last_header : sizes[i];
-        if (mmap(map + base[i], length, PROT_READ, flags | MAP_FIXED, fd[i], 0) == MAP_FAILED)
+        if (mmap(map + base[i], length, PROT_READ, s->flags | MAP_FIXED, fd[i], 0) == MAP_FAILED)
             ds4_die_errno("cannot map Qwen shard", path);
-        ds4_model part = {.fd = fd[i], .ngram_fd = -1, .map = map + base[i], .size = length};
+        s->part = (ds4_model){.fd = fd[i], .ngram_fd = -1, .map = map + base[i], .size = length};
         if (i == 2) {
             /* The last directory contains just one 2-D table. Bound all header
              * reads by the mapped page, while validating payloads against EOF. */
-            part.file_size = sizes[i];
+            s->part.file_size = sizes[i];
         }
-        model_parse_directory(&part);
+        model_parse_directory(&s->part);
+        const ds4_model part = s->part;
         int nt = 0;
         if (gguf_split_field(&part, "split.no") != i || gguf_split_field(&part, "split.count") != 3 ||
             !model_get_token_id(&part, "split.tensors.count", &nt) || nt <= 0 ||
@@ -3350,6 +3395,8 @@ static void model_open_qwen_split(ds4_model *m, const char *path, int flags) {
         expected = nt;
         if (!i) {
             *m = part;
+            m->size = total;
+            s->part = (ds4_model){0};
             continue;
         }
         if (m->n_tensors > (uint64_t)expected || part.n_tensors > (uint64_t)expected - m->n_tensors)
@@ -3371,6 +3418,7 @@ static void model_open_qwen_split(ds4_model *m, const char *path, int flags) {
         if (i == 1 && part.max_tensor_bytes > m->max_tensor_bytes) m->max_tensor_bytes = part.max_tensor_bytes;
         free(part.kv);
         free(part.tensors);
+        s->part = (ds4_model){0};
     }
     if (m->n_tensors != (uint64_t)expected) ds4_die("incomplete Qwen shard directory");
     m->ngram_tensor = &m->tensors[m->n_tensors-1];
@@ -3380,6 +3428,16 @@ static void model_open_qwen_split(ds4_model *m, const char *path, int flags) {
     m->fd = -1; /* No single backing fd describes this virtual model. */
     m->size = total;
     m->file_size = base[2] + sizes[2];
+}
+
+static void model_open_qwen_split(ds4_model *m, const char *path, int flags) {
+    ds4_qwen_split s = {.m = m, .path = path, .flags = flags, .fd = {m->fd, -1, -1}};
+    if (ds4_try(model_load_qwen_split, &s)) return;
+    free(s.name);
+    free(s.part.kv);
+    free(s.part.tensors);
+    for (int i = 1; i < 3; i++) if (s.fd[i] >= 0) close(s.fd[i]);
+    ds4_fail();
 }
 
 /* Open and map the GGUF once.  Metal needs a shared mapping for no-copy
@@ -5394,7 +5452,7 @@ static uint32_t required_u32(const ds4_model *m, const char *key) {
     uint32_t v = 0;
     if (!model_get_u32(m, key, &v)) {
         fprintf(stderr, "ds4: required metadata key is missing: %s\n", key);
-        exit(1);
+        ds4_fail();
     }
     return v;
 }
@@ -5403,7 +5461,7 @@ static uint64_t required_u64_compat(const ds4_model *m, const char *key) {
     uint64_t v = 0;
     if (!model_get_u64_compat(m, key, &v)) {
         fprintf(stderr, "ds4: required metadata key is missing: %s\n", key);
-        exit(1);
+        ds4_fail();
     }
     return v;
 }
@@ -5412,7 +5470,7 @@ static float required_f32(const ds4_model *m, const char *key) {
     float v = 0.0f;
     if (!model_get_f32_compat(m, key, &v)) {
         fprintf(stderr, "ds4: required metadata key is missing: %s\n", key);
-        exit(1);
+        ds4_fail();
     }
     return v;
 }
@@ -5421,7 +5479,7 @@ static bool required_bool(const ds4_model *m, const char *key) {
     bool v = false;
     if (!model_get_bool(m, key, &v)) {
         fprintf(stderr, "ds4: required metadata key is missing: %s\n", key);
-        exit(1);
+        ds4_fail();
     }
     return v;
 }
@@ -5430,7 +5488,7 @@ static ds4_tensor *required_tensor(const ds4_model *m, const char *name) {
     ds4_tensor *t = model_find_tensor(m, name);
     if (!t) {
         fprintf(stderr, "ds4: required tensor is missing: %s\n", name);
-        exit(1);
+        ds4_fail();
     }
     return t;
 }
@@ -5474,7 +5532,7 @@ static void tensor_expect_layout(
                 t->name.ptr,
                 tensor_type_name(t->type),
                 tensor_type_name(type));
-        exit(1);
+        ds4_fail();
     }
     if (t->ndim != ndim) {
         fprintf(stderr,
@@ -5483,7 +5541,7 @@ static void tensor_expect_layout(
                 t->name.ptr,
                 t->ndim,
                 ndim);
-        exit(1);
+        ds4_fail();
     }
 
     const uint64_t want[3] = { d0, d1, d2 };
@@ -5496,7 +5554,7 @@ static void tensor_expect_layout(
                 i,
                 t->dim[i],
                 want[i]);
-        exit(1);
+        ds4_fail();
     }
 }
 
@@ -5526,7 +5584,7 @@ static void tensor_expect_glm_dense_quant_layout(
                 (int)t->name.len,
                 t->name.ptr,
                 tensor_type_name(t->type));
-        exit(1);
+        ds4_fail();
     }
     tensor_expect_layout(t, t->type, ndim, d0, d1, d2);
 }
@@ -5544,7 +5602,7 @@ static void tensor_expect_dense_quant_layout(
                 (int)t->name.len,
                 t->name.ptr,
                 tensor_type_name(t->type));
-        exit(1);
+        ds4_fail();
     }
     tensor_expect_layout(t, t->type, ndim, d0, d1, d2);
 }
@@ -5572,7 +5630,7 @@ static void tensor_expect_plain_layout(
                 (int)t->name.len,
                 t->name.ptr,
                 tensor_type_name(t->type));
-        exit(1);
+        ds4_fail();
     }
     tensor_expect_layout(t, t->type, ndim, d0, d1, d2);
 }
@@ -5594,7 +5652,7 @@ static void tensor_expect_f16_or_q8_0_layout(
                 (int)t->name.len,
                 t->name.ptr,
                 tensor_type_name(t->type));
-        exit(1);
+        ds4_fail();
     }
     tensor_expect_layout(t, t->type, ndim, d0, d1, d2);
 }
@@ -5943,7 +6001,7 @@ static void tensor_expect_routed_expert(
                 t->name.ptr,
                 t->type,
                 tensor_type_name(t->type));
-        exit(1);
+        ds4_fail();
     }
     if (t->ndim != ndim) {
         fprintf(stderr,
@@ -5952,7 +6010,7 @@ static void tensor_expect_routed_expert(
                 t->name.ptr,
                 t->ndim,
                 ndim);
-        exit(1);
+        ds4_fail();
     }
 
     const uint64_t want[3] = { d0, d1, d2 };
@@ -5965,7 +6023,7 @@ static void tensor_expect_routed_expert(
                 i,
                 t->dim[i],
                 want[i]);
-        exit(1);
+        ds4_fail();
     }
 }
 
@@ -6122,7 +6180,7 @@ static void tensor_expect_qwen4_dense_layout(
     if (!tensor_type_is_qwen4_dense(t->type)) {
         fprintf(stderr, "ds4: tensor %.*s has type %u, expected Q8_0, Q4_0, F16, BF16 or F32\n",
                 (int)t->name.len, t->name.ptr, t->type);
-        exit(1);
+        ds4_fail();
     }
     tensor_expect_layout(t, t->type, ndim, d0, d1, d2);
 }
@@ -6135,7 +6193,7 @@ static void tensor_expect_qwen4_expert_layout(
         t->type != DS4_TENSOR_Q4_0 && t->type != DS4_TENSOR_BF16) {
         fprintf(stderr, "ds4: routed expert tensor %.*s has unsupported type %u\n",
                 (int)t->name.len, t->name.ptr, t->type);
-        exit(1);
+        ds4_fail();
     }
     tensor_expect_layout(t, t->type, 3, d0, d1, d2);
 }
@@ -6170,7 +6228,7 @@ static void weights_validate_qwen4_layout(
         const uint32_t t = w->ple_embd->type;
         if (t != DS4_TENSOR_BF16) {
             fprintf(stderr, "ds4: n-gram embeddings must use original BF16, got type %u\n", t);
-            exit(1);
+            ds4_fail();
         }
         if (w->ple_embd->ndim != 2 || w->ple_embd->dim[0] != DS4_N_PLE_HEAD_DIM ||
             w->ple_embd->dim[1] < g_ds4_qwen4_ple.n_rows) {
@@ -6178,7 +6236,7 @@ static void weights_validate_qwen4_layout(
                     "cover %u x %" PRIu64 " hash rows\n",
                     w->ple_embd->dim[0], w->ple_embd->dim[1], DS4_N_PLE_HEAD_DIM,
                     g_ds4_qwen4_ple.n_rows);
-            exit(1);
+            ds4_fail();
         }
     }
 
@@ -6196,7 +6254,7 @@ static void weights_validate_qwen4_layout(
         const ds4_layer_weights *l = &w->layer[il];
         if (!weights_qwen4_layer_has_required(l, il)) {
             fprintf(stderr, "ds4: required Qwen tensors for layer %u are missing\n", il);
-            exit(1);
+            ds4_fail();
         }
         tensor_expect_layout(l->hc_attn_norm, DS4_TENSOR_F32, 1, hc_dim, 0, 0);
         tensor_expect_qwen4_dense_layout(l->hc_attn_down, 2, hc_dim, DS4_N_HC_LOWRANK, 0);
@@ -6249,7 +6307,7 @@ static void weights_validate_qwen4_layout(
         tensor_expect_qwen4_expert_layout(l->ffn_down_exps, down_width, DS4_N_EMBD, DS4_N_EXPERT);
         if (l->ffn_gate_exps->type != l->ffn_up_exps->type) {
             fprintf(stderr, "ds4: routed gate/up experts use different quant types in layer %u\n", il);
-            exit(1);
+            ds4_fail();
         }
         /* llama.cpp writes the shared-expert gate as a 1-D [n_embd] tensor */
         if (l->ffn_gate_inp_shexp->ndim == 1) {
@@ -6319,7 +6377,7 @@ static void tensor_expect_m5_matrix(const ds4_tensor *t, uint32_t ndim, uint64_t
         fprintf(stderr, "ds4: Mistral 5 tensor %.*s has unsupported type %s\n",
                 t ? (int)t->name.len : 6, t ? t->name.ptr : "(null)",
                 t ? tensor_type_name(t->type) : "none");
-        exit(1);
+        ds4_fail();
     }
     tensor_expect_layout(t, t->type, ndim, d0, d1, d2);
 }
@@ -6395,7 +6453,7 @@ static void weights_validate_mistral5_layout(
         const ds4_layer_weights *l = &w->layer[il];
         if (!weights_mistral5_layer_has_required(l, il)) {
             fprintf(stderr, "ds4: Mistral 5 block %u is missing required tensors\n", il);
-            exit(1);
+            ds4_fail();
         }
         if (ds4_m5_has_mixer(il)) {
             tensor_expect_layout(l->m5_attn_read, DS4_TENSOR_F32, 1, WR, 0, 0);
@@ -6594,7 +6652,7 @@ static void weights_validate_glm_dsa_layout(
         const ds4_layer_weights *l = &w->layer[il];
         if (!weights_glm_dsa_layer_has_required(l, il)) {
             fprintf(stderr, "ds4: required GLM tensors for layer %u are missing\n", il);
-            exit(1);
+            ds4_fail();
         }
 
         tensor_expect_layout(l->attn_norm, DS4_TENSOR_F32, 1, DS4_N_EMBD, 0, 0);
@@ -6694,7 +6752,7 @@ static void weights_validate_glm_dsa_layout(
             tensor_expect_routed_expert(l->ffn_down_exps, 3, DS4_N_FF_EXP, DS4_N_EMBD, DS4_N_EXPERT);
             if (l->ffn_gate_exps->type != l->ffn_up_exps->type) {
                 fprintf(stderr, "ds4: GLM routed gate/up experts use different quant types in layer %u\n", il);
-                exit(1);
+                ds4_fail();
             }
             tensor_expect_glm_dense_quant_layout(l->ffn_gate_shexp, 2, DS4_N_EMBD, DS4_N_FF_EXP, 0);
             tensor_expect_glm_dense_quant_layout(l->ffn_up_shexp,   2, DS4_N_EMBD, DS4_N_FF_EXP, 0);
@@ -6771,7 +6829,7 @@ static void weights_validate_layout(
         const uint32_t ratio = ds4_layer_compress_ratio(il);
         if (!weights_layer_has_required(l, il)) {
             fprintf(stderr, "ds4: required tensors for layer %u are missing\n", il);
-            exit(1);
+            ds4_fail();
         }
 
         tensor_expect_layout(l->hc_attn_fn,     DS4_TENSOR_F16,  2, hc_dim, hc_mix_dim, 0);
@@ -6855,7 +6913,7 @@ static void weights_validate_layout(
         tensor_check_trellis_pair(l->ffn_gate_exps, l->ffn_down_exps);
         if (l->ffn_gate_exps->type != l->ffn_up_exps->type) {
             fprintf(stderr, "ds4: routed gate/up experts use different quant types in layer %u\n", il);
-            exit(1);
+            ds4_fail();
         }
         tensor_expect_dense_quant_layout(l->ffn_gate_shexp, 2, DS4_N_EMBD, DS4_N_FF_EXP, 0);
         tensor_expect_dense_quant_layout(l->ffn_up_shexp,   2, DS4_N_EMBD, DS4_N_FF_EXP, 0);
@@ -7277,7 +7335,7 @@ static void ds4_select_shape_from_metadata(
             n_expert,
             n_ff_exp,
             n_indexer_top_k);
-    exit(1);
+    ds4_fail();
 }
 
 static void validate_compress_ratio_metadata(const ds4_model *m) {
@@ -7286,7 +7344,7 @@ static void validate_compress_ratio_metadata(const ds4_model *m) {
     if (!model_get_array(m, key, &arr) ||
         (arr.type != GGUF_VALUE_UINT32 && arr.type != GGUF_VALUE_INT32)) {
         fprintf(stderr, "ds4: required int32/uint32 array metadata key is missing: %s\n", key);
-        exit(1);
+        ds4_fail();
     }
     if (arr.len < DS4_N_LAYER) {
         ds4_die("deepseek4.attention.compress_ratios is shorter than the layer count");
@@ -7310,7 +7368,7 @@ static void validate_compress_ratio_metadata(const ds4_model *m) {
             fprintf(stderr,
                     "ds4: unexpected DeepSeek4 compression ratio at layer %u for %s: got %u, expected %u\n",
                     il, DS4_MODEL_SHAPE_NAME, got, expected);
-            exit(1);
+            ds4_fail();
         }
         g_ds4_compress_ratios[il] = got;
     }
@@ -7324,7 +7382,7 @@ static void validate_swiglu_clamp_metadata(const ds4_model *m) {
     if (!model_get_array(m, key, &arr) ||
         (arr.type != GGUF_VALUE_FLOAT32 && arr.type != GGUF_VALUE_FLOAT64)) {
         fprintf(stderr, "ds4: required float array metadata key is missing: %s\n", key);
-        exit(1);
+        ds4_fail();
     }
     if (arr.len < DS4_N_LAYER) {
         ds4_die("deepseek4.swiglu_clamp_exp is shorter than the layer count");
@@ -7348,14 +7406,14 @@ static void config_expect_u32(const char *name, uint32_t got, uint32_t expected)
     if (got == expected) return;
     fprintf(stderr, "ds4: expected %s=%u for %s, got %u\n",
             name, expected, DS4_MODEL_SHAPE_NAME, got);
-    exit(1);
+    ds4_fail();
 }
 
 static void config_expect_u64(const char *name, uint64_t got, uint64_t expected) {
     if (got == expected) return;
     fprintf(stderr, "ds4: expected %s=%" PRIu64 " for %s, got %" PRIu64 "\n",
             name, expected, DS4_MODEL_SHAPE_NAME, got);
-    exit(1);
+    ds4_fail();
 }
 
 static void config_expect_f32(const char *name, float got, float expected) {
@@ -7363,7 +7421,7 @@ static void config_expect_f32(const char *name, float got, float expected) {
     if (fabsf(got - expected) <= scale * 1.0e-6f) return;
     fprintf(stderr, "ds4: expected %s=%.9g for %s, got %.9g\n",
             name, (double)expected, DS4_MODEL_SHAPE_NAME, (double)got);
-    exit(1);
+    ds4_fail();
 }
 
 static void config_expect_epsilon(const char *name, float got, float expected) {
@@ -7371,14 +7429,14 @@ static void config_expect_epsilon(const char *name, float got, float expected) {
     if (fabsf(got - expected) <= tolerance) return;
     fprintf(stderr, "ds4: expected %s=%.9g for %s, got %.9g\n",
             name, (double)expected, DS4_MODEL_SHAPE_NAME, (double)got);
-    exit(1);
+    ds4_fail();
 }
 
 static void config_expect_bool(const char *name, bool got, bool expected) {
     if (got == expected) return;
     fprintf(stderr, "ds4: expected %s=%s for %s, got %s\n",
             name, expected ? "true" : "false", DS4_MODEL_SHAPE_NAME, got ? "true" : "false");
-    exit(1);
+    ds4_fail();
 }
 
 static void config_validate_fixed_shape(uint32_t n_layer) {
@@ -7496,7 +7554,7 @@ static void config_validate_deepseek4_model(const ds4_model *m) {
         fprintf(stderr, "ds4: expected rope.scaling.original_context_length=%" PRIu64
                 " for %s, got %" PRIu64 "\n",
                 (uint64_t)DS4_ROPE_ORIG_CTX, DS4_MODEL_SHAPE_NAME, rope_orig_ctx);
-        exit(1);
+        ds4_fail();
     }
     const float rope_freq_base = required_f32(m, "deepseek4.rope.freq_base");
     config_expect_f32("rope.freq_base", rope_freq_base, DS4_ROPE_FREQ_BASE);
@@ -7614,7 +7672,7 @@ static void config_validate_glm53_layer_types(const ds4_model *m) {
             fprintf(stderr,
                     "ds4: unexpected GLM 5.3 attention type at layer %u: got %u, expected %u\n",
                     il, got, expected);
-            exit(1);
+            ds4_fail();
         }
     }
 }
@@ -7700,7 +7758,7 @@ static void config_expect_u32_array(const ds4_model *m, const char *key,
     if (!model_get_array(m, key, &arr) || arr.type != GGUF_VALUE_UINT32 ||
         arr.len != count) {
         fprintf(stderr, "ds4: %s must be a uint32 array of length %u\n", key, count);
-        exit(1);
+        ds4_fail();
     }
     ds4_cursor c = cursor_at(m, arr.data_pos);
     for (uint32_t i = 0; i < count; i++) {
@@ -7763,7 +7821,7 @@ static void config_validate_deepseek41_model(const ds4_model *m) {
         if (!model_get_string(m, strings[i].key, &got) ||
             !ds4_streq(got, strings[i].value)) {
             fprintf(stderr, "ds4: unsupported %s\n", strings[i].key);
-            exit(1);
+            ds4_fail();
         }
     }
     config_expect_bool("deepseek41.norm_topk_prob",
@@ -7788,12 +7846,12 @@ static void config_read_qwen4_u64_array(
     ds4_array_ref arr;
     if (!model_get_array(m, key, &arr)) {
         fprintf(stderr, "ds4: required array metadata key is missing: %s\n", key);
-        exit(1);
+        ds4_fail();
     }
     if (arr.len > max) {
         fprintf(stderr, "ds4: metadata array %s has %" PRIu64 " entries, at most %u supported\n",
                 key, arr.len, max);
-        exit(1);
+        ds4_fail();
     }
     ds4_cursor c = cursor_at(m, arr.data_pos);
     for (uint64_t i = 0; i < arr.len; i++) {
@@ -7807,7 +7865,7 @@ static void config_read_qwen4_u64_array(
         } else {
             fprintf(stderr, "ds4: metadata array %s has an unsupported element type %u\n",
                     key, arr.type);
-            exit(1);
+            ds4_fail();
         }
         out[i] = v;
     }
@@ -7866,7 +7924,7 @@ static void config_validate_qwen4_model(const ds4_model *m) {
         g_ds4_shape = DS4_SHAPE_QWEN4_MINI;
     } else {
         fprintf(stderr, "ds4: unsupported qwen4exp embedding_length %u\n", n_embd);
-        exit(1);
+        ds4_fail();
     }
     memset(g_ds4_compress_ratios, 0, sizeof(g_ds4_compress_ratios));
     memset(&g_ds4_qwen4_ple, 0, sizeof(g_ds4_qwen4_ple));
@@ -7877,7 +7935,7 @@ static void config_validate_qwen4_model(const ds4_model *m) {
     if (nextn > DS4_N_NEXTN_PREDICT) {
         fprintf(stderr, "ds4: qwen4exp.nextn_predict_layers %u exceeds %u\n",
                 nextn, DS4_N_NEXTN_PREDICT);
-        exit(1);
+        ds4_fail();
     }
     g_ds4_shape.n_layer -= DS4_N_NEXTN_PREDICT - nextn;
     g_ds4_shape.n_nextn_predict = nextn;
@@ -7938,7 +7996,7 @@ static void config_validate_qwen4_model(const ds4_model *m) {
             if (ratios[il] != expected) {
                 fprintf(stderr, "ds4: unexpected qwen4exp compress ratio at layer %u: got %" PRIu64
                         ", expected %u\n", il, ratios[il], expected);
-                exit(1);
+                ds4_fail();
             }
             g_ds4_compress_ratios[il] = (uint32_t)ratios[il];
         }
@@ -7951,7 +8009,7 @@ static void config_validate_qwen4_model(const ds4_model *m) {
         config_read_qwen4_u64_array(m, "qwen4exp.ple.layers", vals, DS4_MAX_PLE_HEADS, &n);
         if (n != 1 || vals[0] != DS4_N_PLE_LAYER) {
             fprintf(stderr, "ds4: qwen4exp.ple.layers must be [%u]\n", DS4_N_PLE_LAYER);
-            exit(1);
+            ds4_fail();
         }
         config_expect_u32("ple.ngram_size", required_u32(m, "qwen4exp.ple.ngram_size"), DS4_N_PLE_NGRAM);
         config_expect_u32("ple.heads_per_ngram", required_u32(m, "qwen4exp.ple.heads_per_ngram"),
@@ -8003,7 +8061,7 @@ static void config_validate_mistral5_model(const ds4_model *m) {
             g_ds4_shape.n_ff_exp = 256;
     } else {
         fprintf(stderr, "ds4: unsupported mistral5 embedding_length %u\n", n_embd);
-        exit(1);
+        ds4_fail();
     }
 
     memset(&g_ds4_m5, 0, sizeof(g_ds4_m5));
@@ -8033,7 +8091,7 @@ static void config_validate_mistral5_model(const ds4_model *m) {
             pos += 1;
         } else {
             fprintf(stderr, "ds4: invalid char '%c' in mistral5.hybrid_layer_pattern\n", ch);
-            exit(1);
+            ds4_fail();
         }
     }
     g_ds4_m5.n_blocks = n_blocks;
@@ -8041,7 +8099,7 @@ static void config_validate_mistral5_model(const ds4_model *m) {
     config_expect_u32("block_count", required_u32(m, "mistral5.block_count"), DS4_N_LAYER);
     if (n_blocks != DS4_N_LAYER) {
         fprintf(stderr, "ds4: mistral5 pattern produced %u blocks, expected %u\n", n_blocks, DS4_N_LAYER);
-        exit(1);
+        ds4_fail();
     }
     config_expect_u32("feed_forward_length", required_u32(m, "mistral5.feed_forward_length"), DS4_N_FF_DENSE);
     config_expect_u32("attention.head_count", required_u32(m, "mistral5.attention.head_count"), DS4_N_HEAD);
@@ -8108,7 +8166,7 @@ static void config_validate_mistral5_model(const ds4_model *m) {
     if (!model_get_array(m, "tokenizer.ggml.tokens", &tokens) || tokens.len != DS4_N_VOCAB) {
         fprintf(stderr, "ds4: mistral5 vocab size %" PRIu64 " != expected %u\n",
                 tokens.len, DS4_N_VOCAB);
-        exit(1);
+        ds4_fail();
     }
 }
 
@@ -8151,7 +8209,7 @@ static ds4_tensor *vision_required_tensor(
         fprintf(stderr,
                 "ds4: vision tensor %s has type %s/rank %u, expected BF16/rank %u\n",
                 name, tensor_type_name(t->type), t->ndim, ndim);
-        exit(1);
+        ds4_fail();
     }
     for (uint32_t d = 0; d < ndim; d++) {
         if (t->dim[d] == dims[d]) continue;
@@ -8159,7 +8217,7 @@ static ds4_tensor *vision_required_tensor(
                 "ds4: vision tensor %s has dim[%u]=%" PRIu64
                 ", expected %" PRIu64 "\n",
                 name, d, t->dim[d], dims[d]);
-        exit(1);
+        ds4_fail();
     }
     return t;
 }
@@ -8184,7 +8242,7 @@ static void vision_weights_bind(
         fprintf(stderr,
                 "ds4: vision GGUF has %" PRIu64 " tensors, expected 347\n",
                 m->n_tensors);
-        exit(1);
+        ds4_fail();
     }
     config_expect_u32("vision block_count",
                       required_u32(m, "glm5-next-vision.block_count"), 24u);
@@ -8283,7 +8341,7 @@ static ds4_tensor *deepseek4_vision_required_tensor(
                 "expected %s/rank %u\n",
                 name, tensor_type_name(t->type), t->ndim,
                 tensor_type_name(type), ndim);
-        exit(1);
+        ds4_fail();
     }
     for (uint32_t d = 0; d < ndim; d++) {
         if (t->dim[d] == dims[d]) continue;
@@ -8291,7 +8349,7 @@ static ds4_tensor *deepseek4_vision_required_tensor(
                 "ds4: DeepSeek vision tensor %s has dim[%u]=%" PRIu64
                 ", expected %" PRIu64 "\n",
                 name, d, t->dim[d], dims[d]);
-        exit(1);
+        ds4_fail();
     }
     return t;
 }
@@ -8330,7 +8388,7 @@ static void deepseek4_vision_weights_bind(
         fprintf(stderr,
                 "ds4: DeepSeek vision GGUF has %" PRIu64
                 " tensors, expected %u\n", m->n_tensors, expected_tensors);
-        exit(1);
+        ds4_fail();
     }
     config_expect_u32("DeepSeek vision block_count",
                       required_u32(m, "deepseek4-vision.block_count"), 32u);
@@ -8473,7 +8531,7 @@ static uint64_t qwen4_vision_dense(const ds4_model *m, const char *name, uint64_
         fprintf(stderr, "ds4: vision tensor %s has type %s/shape [%" PRIu64 " x %" PRIu64 "], expected "
                 "f32|f16|bf16|q8_0 [%" PRIu64 " x %" PRIu64 "]\n", name, tensor_type_name(t->type),
                 in, t->ndim ? t->dim[t->ndim - 1] : 0, in_dim, out_dim);
-        exit(1);
+        ds4_fail();
     }
     *type = (uint32_t)t->type;
     return t->abs_offset;
@@ -47347,7 +47405,7 @@ static int vocab_lookup(const ds4_vocab *vocab, const char *text) {
     int token = -1;
     if (!table_get(&vocab->token_to_id, text, strlen(text), &token)) {
         fprintf(stderr, "ds4: required tokenizer token is missing: %s\n", text);
-        exit(1);
+        ds4_fail();
     }
     return token;
 }
@@ -79287,7 +79345,8 @@ static void tp_dspark_split_meta(const ds4_engine *e, uint8_t meta[DS4_TP_DSPARK
 
 static int engine_install_dspark_support_cache(ds4_engine *e);
 static int engine_install_gpu_placement(ds4_engine *e);
-static int ds4_engine_open_internal(ds4_engine **out,
+static int ds4_engine_open_internal(ds4_engine *e,
+                                    ds4_engine **out,
                                     const ds4_engine_options *opt,
                                     const ds4_gpu_config *gpu_cfg);
 
@@ -79507,20 +79566,44 @@ bool ds4_probe_model_metadata(const ds4_engine_options *opt) {
     return has_vision;
 }
 
+typedef struct {
+    ds4_engine *e;
+    ds4_engine **out;
+    const ds4_engine_options *opt;
+    const ds4_gpu_config *gpu_cfg;
+    int rc;
+} ds4_engine_open_args;
+
+static void ds4_engine_open_step(void *arg) {
+    ds4_engine_open_args *a = arg;
+    a->e = xcalloc(1, sizeof(*a->e));
+    a->rc = ds4_engine_open_internal(a->e, a->out, a->opt, a->gpu_cfg);
+}
+
+static int ds4_engine_open_checked(ds4_engine **out,
+                                   const ds4_engine_options *opt,
+                                   const ds4_gpu_config *gpu_cfg) {
+    ds4_engine_open_args a = {.out = out, .opt = opt, .gpu_cfg = gpu_cfg};
+    if (ds4_try(ds4_engine_open_step, &a)) return a.rc;
+    ds4_engine_close(a.e);
+    *out = NULL;
+    return 1;
+}
+
 int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
-    return ds4_engine_open_internal(out, opt, NULL);
+    return ds4_engine_open_checked(out, opt, NULL);
 }
 
 int ds4_engine_create_with_gpu_config(ds4_engine **out,
                                        const ds4_engine_options *opt,
                                        const struct ds4_gpu_config *gpu_cfg) {
-    return ds4_engine_open_internal(out, opt, gpu_cfg);
+    return ds4_engine_open_checked(out, opt, gpu_cfg);
 }
 
-static int ds4_engine_open_internal(ds4_engine **out,
+static int ds4_engine_open_internal(ds4_engine *e,
+                                     ds4_engine **out,
                                      const ds4_engine_options *opt,
                                      const ds4_gpu_config *gpu_cfg) {
-    ds4_engine *e = xcalloc(1, sizeof(*e));
 #if defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
     g_glm_rocm_guard_available_baseline = 0;
     (void)ds4_linux_nonmovable_memory(&g_glm_rocm_guard_available_baseline);
@@ -82369,7 +82452,18 @@ static int ds4_session_tp_register(ds4_session *s) {
     return 1;
 }
 
-int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
+typedef struct {
+    ds4_session **out;
+    ds4_engine *e;
+    int ctx_size;
+    ds4_session *s;
+    int rc;
+} ds4_session_create_args;
+
+static int ds4_session_create_internal(ds4_session_create_args *a) {
+    ds4_session **out = a->out;
+    ds4_engine *e = a->e;
+    const int ctx_size = a->ctx_size;
     if (!out || !e || ctx_size <= 0) return 1;
     if (e->backend == DS4_BACKEND_CPU) {
         if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA) {
@@ -82384,14 +82478,14 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
             fprintf(stderr, "ds4: distributed coordinator sessions require the graph backend\n");
             return 1;
         }
-        ds4_session *s = xcalloc(1, sizeof(*s));
+        ds4_session *s = a->s = xcalloc(1, sizeof(*s));
         s->engine = e;
         s->ctx_size = ctx_size;
         s->prefill_cap = ds4_prefill_cap_for_prompt(ctx_size,
                                                      e->prefill_chunk);
         if (ds4_model_is_mistral5()) {
-            mistral5_ref_state_init(&s->m5_state, (uint32_t)ctx_size);
             s->m5_state_ready = true;
+            mistral5_ref_state_init(&s->m5_state, (uint32_t)ctx_size);
         } else {
             kv_cache_init(&s->cpu_cache, (uint32_t)ctx_size, 0);
             cpu_decode_scratch_init(&s->cpu_scratch, (uint32_t)ctx_size);
@@ -82410,7 +82504,7 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
 #else
     if (!ds4_backend_uses_graph(e->backend) || !e->metal_ready) return 1;
 
-    ds4_session *s = xcalloc(1, sizeof(*s));
+    ds4_session *s = a->s = xcalloc(1, sizeof(*s));
     s->engine = e;
     s->ctx_size = ctx_size;
 #ifdef DS4_HAS_MISTRAL5_GPU
@@ -82915,6 +83009,25 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
     *out = s;
     return 0;
 #endif
+}
+
+static void ds4_session_create_step(void *arg) {
+    ds4_session_create_args *a = arg;
+    a->rc = ds4_session_create_internal(a);
+}
+
+int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
+    ds4_session_create_args a = {.out = out, .e = e, .ctx_size = ctx_size};
+    if (ds4_try(ds4_session_create_step, &a)) return a.rc;
+    /* These graphs are the session's only once marked ready. */
+#ifdef DS4_HAS_MISTRAL5_GPU
+    if (a.s && ds4_model_is_mistral5() && !a.s->m5_graph_ready) m5_graph_free(&a.s->m5_graph);
+#endif
+#ifdef DS4_HAS_DEEPSEEK41_GPU
+    if (a.s && a.s->ds41_graph.ctx && !a.s->ds41_graph_ready) ds41_graph_free(&a.s->ds41_graph);
+#endif
+    ds4_session_free(a.s);
+    return 1;
 }
 
 void ds4_session_begin_sampling(ds4_session *s, float presence_penalty) {
