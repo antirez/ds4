@@ -79,6 +79,7 @@
 /tests/test_metal_tp_bulk
 /tests/test_glm53_kda
 /tests/test_glm53_vision_engine
+/tests/test_mistral5_vision
 /tests/test_glm_attention
 /tests/test_glm_attention_rocm
 /tests/test_linux_memory
