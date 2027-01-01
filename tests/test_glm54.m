@@ -49,7 +49,9 @@ static void check_expert_pairs(void) {
     id<MTLBuffer> data = [g_device newBufferWithLength:codes + scales + slots*4 options:MTLResourceStorageModeShared];
     expert_addresses = [g_device newBufferWithLength:slots * 6 * sizeof(uint64_t) options:MTLResourceStorageModeShared];
     assert(data && expert_addresses);
-    expert_shards[0] = @[data];
+    shards = @[data];
+    shard_residency = attach_shards();
+    if (!shard_residency) expert_shards[0] = shards;
     uint8_t *bytes = data.contents;
     for (uint32_t j = 0; j < codes + slots*4; j++) bytes[j] = (j * 17 + j / 19) & 255;
     memset(bytes + codes + slots*4, 120, scales);

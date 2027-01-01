@@ -13,10 +13,11 @@ static ds4_gpu_tensor *scratch[SCRATCH_COUNT];
 static ds4_gpu_tensor *cache[DRAFT + 1], *keys[DRAFT + 1], *selected[DRAFT + 1][BATCH];
 static glm54_weights model;
 static NSArray<id<MTLBuffer>> *shards;
+static id shard_residency;
 static NSArray<id<MTLBuffer>> *expert_shards[DRAFT + 1];
 static id<MTLBuffer> expert_addresses;
 static uint32_t capacity, position, rope_pos, layers;
-static bool compact, use_mtp, parallel_experts;
+static bool compact, use_mtp;
 
 enum {
     EMBED, RMS, BF16_MV, PROJECT, PAIR, PANEL, ABSORB, ABSORB_PAIR, ABSORB_PANEL,
@@ -180,7 +181,7 @@ static bool layer(uint32_t il, bool second, uint32_t start, uint32_t angle, uint
     norm(tmp(NORM), tmp(X), l->post_norm, HIDDEN, n);
     const bool routed = il >= 3;
     const uint32_t inner = routed ? 2048 : 12288;
-    const bool parallel = routed && parallel_experts;
+    const bool parallel = routed && shard_residency != nil;
     if (parallel) {
         ds4_gpu_close_batch_encoder();
         g_batch_encoder_concurrent = YES;
@@ -445,13 +446,41 @@ int glm54_verify(int first, int *second, const float **logits) {
     }
 }
 
+// Keep the weight shards resident across the separate expert encoders in a command buffer.
+static id attach_shards(void) {
+#if TARGET_OS_OSX
+    if (@available(macOS 15.0, *)) {
+        if (!ds4_gpu_device_name_contains("M5 Ultra") || g_model_residency_skipped ||
+            getenv("DS4_METAL_NO_RESIDENCY") || getenv("DS4_METAL_DISABLE_QUEUE_RESIDENCY_SET") ||
+            ![g_queue respondsToSelector:@selector(addResidencySet:)]) return nil;
+
+        MTLResidencySetDescriptor *desc = [[MTLResidencySetDescriptor alloc] init];
+        desc.label = @"ds4_glm54_weights";
+        desc.initialCapacity = shards.count;
+        NSError *error = nil;
+        id<MTLResidencySet> set = [g_device newResidencySetWithDescriptor:desc error:&error];
+        if (!set) {
+            fprintf(stderr, "ds4: GLM-5.4 could not create a Metal residency set: %s. Running experts serially.\n",
+                    error.localizedDescription.UTF8String);
+            return nil;
+        }
+        for (id<MTLBuffer> b in shards) [set addAllocation:b];
+        [set commit];
+        [g_queue addResidencySet:set];
+        return set;
+    }
+#endif
+    return nil;
+}
+
 static bool prepare_experts(void) {
     expert_addresses = [g_device newBufferWithLength:layers * GLM54_EXPERTS * 6 * sizeof(uint64_t)
                                               options:MTLResourceStorageModeShared];
     if (!expert_addresses) return false;
+    shard_residency = attach_shards();
     uint64_t *table = expert_addresses.contents;
     for (uint32_t i = 3; i < layers; i++) {
-        NSMutableOrderedSet *resources = [NSMutableOrderedSet orderedSet];
+        NSMutableOrderedSet *resources = shard_residency ? nil : [NSMutableOrderedSet orderedSet];
         for (int e = 0; e < GLM54_EXPERTS; e++) {
             const glm54_ffn *m = &model.layer[i].expert[e];
             glm54_span spans[] = {m->gate.w, m->gate.scale, m->up.w, m->up.scale, m->down.w, m->down.scale};
@@ -460,7 +489,7 @@ static bool prepare_experts(void) {
                 uint64_t addr = ds4_gpu_buffer_address(b, 0);
                 if (!addr) return false;
                 table[(i * GLM54_EXPERTS + e) * 6 + j] = addr + spans[j].offset;
-                [resources addObject:b];
+                if (resources) [resources addObject:b];
             }
         }
         expert_shards[i] = resources.array;
@@ -523,6 +552,12 @@ void glm54_close(void) {
         saved = NULL;
         for (int i = 0; i < KERNELS; i++) pipelines[i] = nil;
         expert_addresses = nil;
+#if TARGET_OS_OSX
+        if (@available(macOS 15.0, *)) {
+            if (shard_residency) [g_queue removeResidencySet:shard_residency];
+        }
+#endif
+        shard_residency = nil;
         shards = nil;
         ds4_gpu_cleanup();
     }
@@ -535,7 +570,6 @@ bool glm54_open(const char *root, uint32_t count, bool mtp) {
         capacity = count;
         compact = count > 262144;
         use_mtp = mtp;
-        parallel_experts = ds4_gpu_device_name_contains("M5 Ultra");
         layers = GLM54_LAYERS + mtp;
         for (int i = 0; i < KERNELS; i++) {
             pipelines[i] = ds4_gpu_get_pipeline(names[i]);
