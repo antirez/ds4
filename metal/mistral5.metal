@@ -2060,7 +2060,7 @@ kernel void kernel_m5_moe_down_accum_mxfp4(
     }
 }
 
-// Nano short prefill. Pack two routes for a given expert in a word.
+// Pack two routes for a given expert in a word.
 // T < 64 and top_k = 10, so each route fits in ten bits. Use the same
 // index twice for a singleton. Group the jobs by expert for cache reuse.
 kernel void kernel_m5_short_jobs(
@@ -2084,7 +2084,7 @@ kernel void kernel_m5_short_jobs(
 // m5_mxfp4_dot2's eight products per lane, block order and reduction.
 // A two-row verifier often has many singletons. Give those the same
 // single-input dot product as ordinary decode.
-kernel void kernel_m5_short_up(
+kernel void kernel_m5_short_mxfp4(
         constant m5_mm_args &a, device const float *x,
         device const int *lists, device const uint *counts,
         device const int *ids, device const char *weights, device float *out,
@@ -2096,19 +2096,21 @@ kernel void kernel_m5_short_up(
     const uint e = job >> 20u, lo = job & 1023u, hi = (job >> 10u) & 1023u;
     const uint row = group.x * 8u + 2u * sg;
     device const uchar *w = (device const uchar *)weights + (uint64_t)(e * a.rows + row) * a.stride;
-    if (a.tokens == 2u && lo == hi) {
+    // Up reads one vector per token. Down reads the corresponding expert slot.
+    const uint src0 = a.up ? lo / 10u : lo, src1 = a.up ? hi / 10u : hi;
+    if (lo == hi && (a.tokens == 2u || a.rows == 7168u || a.cols == 7168u)) {
         device const char *row0 = (device const char *)w;
         const float2 v = m5_mxfp4_dot2(row0, row0 + a.stride, true,
-                                       x + (lo / 10u) * a.cols, a.cols, lane);
+                                       x + src0 * a.cols, a.cols, lane);
         if (!lane) {
-            out[lo * a.rows + row] = m5_sqrelu_val(v.x, a.clamp_scale);
-            out[lo * a.rows + row + 1u] = m5_sqrelu_val(v.y, a.clamp_scale);
+            out[lo * a.rows + row] = a.up ? m5_sqrelu_val(v.x, a.clamp_scale) : v.x;
+            out[lo * a.rows + row + 1u] = a.up ? m5_sqrelu_val(v.y, a.clamp_scale) : v.y;
         }
         return;
     }
     const uint ix = lane >> 2u, off = (lane & 3u) << 2u;
-    device const float *x0 = x + (lo / 10u) * a.cols + off;
-    device const float *x1 = x + (hi / 10u) * a.cols + off;
+    device const float *x0 = x + src0 * a.cols + off;
+    device const float *x1 = x + src1 * a.cols + off;
     float2 ac = 0, bc = 0;
     for (uint ib = ix; ib < (a.cols >> 5u); ib += 8u) {
         const float4 al = *(device const float4 *)(x0 + ib*32u);
@@ -2135,11 +2137,11 @@ kernel void kernel_m5_short_up(
     const float2 va = float2(simd_sum(ac.x), simd_sum(ac.y));
     const float2 vb = float2(simd_sum(bc.x), simd_sum(bc.y));
     if (!lane) {
-        out[lo * a.rows + row] = m5_sqrelu_val(va.x, a.clamp_scale);
-        out[lo * a.rows + row + 1u] = m5_sqrelu_val(va.y, a.clamp_scale);
+        out[lo * a.rows + row] = a.up ? m5_sqrelu_val(va.x, a.clamp_scale) : va.x;
+        out[lo * a.rows + row + 1u] = a.up ? m5_sqrelu_val(va.y, a.clamp_scale) : va.y;
         if (lo != hi) {
-            out[hi * a.rows + row] = m5_sqrelu_val(vb.x, a.clamp_scale);
-            out[hi * a.rows + row + 1u] = m5_sqrelu_val(vb.y, a.clamp_scale);
+            out[hi * a.rows + row] = a.up ? m5_sqrelu_val(vb.x, a.clamp_scale) : vb.x;
+            out[hi * a.rows + row + 1u] = a.up ? m5_sqrelu_val(vb.y, a.clamp_scale) : vb.y;
         }
     }
 }
