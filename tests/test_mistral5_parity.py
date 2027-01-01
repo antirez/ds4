@@ -1114,6 +1114,20 @@ def test_mtp_speculative_parity(tmp: str) -> None:
                 conv += ["--expert-quant", exp_quant]
             run(conv)
 
+        if gpu_flag == "--metal" and label in ("m5_moe_mtp_q8_mxfp4", "m5_moe_mtp_f32_dsa"):
+            batch = os.path.join(REPO_ROOT, "tests", "test_metal_session_batch")
+            if not os.path.isfile(batch):
+                print("[SKIP] Metal session batch (run make test-mistral5 to build the test)")
+            else:
+                run([batch], env={
+                    **lock_env,
+                    "DS4_TEST_MODEL": gguf,
+                    "DS4_TEST_SESSION_COUNT": "6",
+                    "DS4_TEST_DECODE_STEPS": "4",
+                    "DS4_TEST_BATCH_ISOLATION": "1",
+                })
+                print(f"[PASS] Metal sessions match serial logits across mixed prefill and resumed decode ({label})")
+
         base_args = ["-m", gguf, "-p", "Hello world", "--nothink", "-n", "12", "--temp", "0", "--ctx", "64"]
         p_cpu = run([DS4_BIN, "--cpu", *base_args], env=lock_env, binary=True)
         p_cpu_mtp = run([DS4_BIN, "--cpu", "--mtp-timing", *base_args], env=lock_env, binary=True)
