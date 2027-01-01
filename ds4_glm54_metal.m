@@ -16,7 +16,7 @@ static NSArray<id<MTLBuffer>> *shards;
 static NSArray<id<MTLBuffer>> *expert_shards[DRAFT + 1];
 static id<MTLBuffer> expert_addresses;
 static uint32_t capacity, position, rope_pos, layers;
-static bool compact, use_mtp;
+static bool compact, use_mtp, parallel_experts;
 
 enum {
     EMBED, RMS, BF16_MV, PROJECT, PAIR, PANEL, ABSORB, ABSORB_PAIR, ABSORB_PANEL,
@@ -178,20 +178,35 @@ static bool layer(uint32_t il, bool second, uint32_t start, uint32_t angle, uint
     if (!ds4_gpu_add_tensor(scratch[X], scratch[X], scratch[DELTA], HIDDEN*n)) return false;
 
     norm(tmp(NORM), tmp(X), l->post_norm, HIDDEN, n);
-    const uint32_t inner = il < 3 ? 12288 : 2048;
+    const bool routed = il >= 3;
+    const uint32_t inner = routed ? 2048 : 12288;
+    const bool parallel = routed && parallel_experts;
+    if (parallel) {
+        ds4_gpu_close_batch_encoder();
+        g_batch_encoder_concurrent = YES;
+    }
+
+    if (routed) bf16(tmp(ROUTER), l->router, tmp(NORM), GLM54_EXPERTS, HIDDEN, n);
     project(GATE, l->shared.gate, NORM, inner, HIDDEN, 0, n);
     project(UP, l->shared.up, NORM, inner, HIDDEN, 0, n);
-    if (!ds4_gpu_swiglu_tensor(scratch[MID], scratch[GATE], scratch[UP], inner*n, 0, 1)) return false;
-    project(DELTA, l->shared.down, MID, HIDDEN, inner, 0, n);
-    if (il >= 3) {
-        bf16(tmp(ROUTER), l->router, tmp(NORM), GLM54_EXPERTS, HIDDEN, n);
+    if (parallel) [g_batch_enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+    if (routed) {
         ds4_gpu_glm_router_select_one_args router = {GLM54_EXPERTS, 8, 2.5f, 0};
         RUN(ROUTE, n, GLM54_EXPERTS, router, tmp(ROUTER), weight(l->correction), tmp(IDS), tmp(WEIGHTS), tmp(PROBS));
-        qwen4_bind table = {expert_addresses, 0};
-        // Four SIMD groups compute two adjacent outputs each.
-        RUN(n >= 3 ? EXPERT_UP_BATCH : EXPERT_UP, 8 * 2048 * n / 8, 128, il, table, tmp(IDS), tmp(NORM), tmp(MID));
-        expert_down(il, n, table, tmp(MID), tmp(DELTA));
     }
+    if (!ds4_gpu_swiglu_tensor(scratch[MID], scratch[GATE], scratch[UP], inner*n, 0, 1)) return false;
+    if (parallel) [g_batch_enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+    // Attention is finished. Its buffer keeps routed outputs separate from the shared expert's input.
+    const qwen4_bind table = {expert_addresses, 0};
+    if (routed) RUN(n >= 3 ? EXPERT_UP_BATCH : EXPERT_UP, 2048 * n, 128, il, table, tmp(IDS), tmp(NORM), tmp(ATTN));
+    project(DELTA, l->shared.down, MID, HIDDEN, inner, 0, n);
+    if (parallel) {
+        ds4_gpu_close_batch_encoder();
+        g_batch_encoder_concurrent = NO;
+    }
+    if (routed) expert_down(il, n, table, tmp(ATTN), tmp(DELTA));
     return ds4_gpu_add_tensor(scratch[X], scratch[X], scratch[DELTA], HIDDEN*n);
 }
 
@@ -520,6 +535,7 @@ bool glm54_open(const char *root, uint32_t count, bool mtp) {
         capacity = count;
         compact = count > 262144;
         use_mtp = mtp;
+        parallel_experts = ds4_gpu_device_name_contains("M5 Ultra");
         layers = GLM54_LAYERS + mtp;
         for (int i = 0; i < KERNELS; i++) {
             pipelines[i] = ds4_gpu_get_pipeline(names[i]);
