@@ -76168,7 +76168,10 @@ static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, 
             const bool nano = (verify || (T >= 8u && T < 64u) || T == 2048u) && !g->ssd_streaming &&
                 up == DS4_TENSOR_MXFP4 && down == DS4_TENSOR_Q2_K && LD == 768 && FE == 4096 &&
                 K == 10 && NE == 512 && ds4_gpu_m5_nano_tuning();
-            const uint32_t min_group = nano && T < 64u ? T : 64u;
+            const bool flash = T >= 8u && T < 64u && !all_logits && !g->ssd_streaming &&
+                up == DS4_TENSOR_MXFP4 && down == DS4_TENSOR_MXFP4 && LD == 1536 && FE == 7168 &&
+                K == 10 && NE == 512 && ds4_gpu_device_is_m5_apple_silicon() && ds4_gpu_m5_flash_tuning();
+            const uint32_t min_group = (nano || flash) && T < 64u ? T : 64u;
 #else
             const uint32_t min_group = 96;
 #endif

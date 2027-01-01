@@ -55086,7 +55086,7 @@ enum {
     M5_K_ATTN_MERGE,
     M5_K_MOE_ROUTER,
     M5_K_SHORT_JOBS,
-    M5_K_SHORT_UP,
+    M5_K_SHORT_MXFP4,
     M5_K_SHORT_DOWN,
     M5_K_PANEL_JOBS,
     M5_K_PANEL_UP,
@@ -55144,7 +55144,7 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_attn_merge",
     "kernel_m5_moe_router",
     "kernel_m5_short_jobs",
-    "kernel_m5_short_up",
+    "kernel_m5_short_mxfp4",
     "kernel_m5_short_down",
     "kernel_m5_panel_jobs",
     "kernel_m5_panel_up",
@@ -55624,15 +55624,19 @@ static int m5_expert_mm(
         return m5_dispatch(M5_K_PANEL_DOWN, &args, sizeof(args), b, 6,
                            MTLSizeMake(rows / 32u, limit, 1), MTLSizeMake(128, 1, 1));
     }
-    if ((tokens == 2u || (tokens >= 8u && tokens < 64u)) && !pool && top_k == 10u && ne == 512u &&
+    const bool short_nano = (tokens == 2u || (tokens >= 8u && tokens < 64u)) &&
         ((up && type == 39u && cols == 768u && rows == 4096u) ||
-         (!up && type == 10u && cols == 4096u && rows == 768u)) && ds4_gpu_m5_nano_tuning()) {
+         (!up && type == 10u && cols == 4096u && rows == 768u)) && ds4_gpu_m5_nano_tuning();
+    const bool short_flash = tokens >= 8u && tokens < 64u && type == 39u &&
+        (up ? cols == 1536u && rows == 7168u : cols == 7168u && rows == 1536u) &&
+        ds4_gpu_device_is_m5_apple_silicon() && ds4_gpu_m5_flash_tuning();
+    if ((short_nano || short_flash) && !pool && top_k == 10u && ne == 512u) {
         // A job holds at most two routes to the same expert. Reuse the
         // descriptors in the down projection, after the 512 expert counts.
         if (ds4_gpu_tensor_bytes(counts) < (ne + 1u + pairs) * sizeof(int32_t)) return 0;
         if (up && !m5_dispatch(M5_K_SHORT_JOBS, &args, sizeof(args), &b[1], 2,
                                MTLSizeMake(1, 1, 1), MTLSizeMake(32, 1, 1))) return 0;
-        return m5_dispatch(up ? M5_K_SHORT_UP : M5_K_SHORT_DOWN, &args, sizeof(args), b, 6,
+        return m5_dispatch(type == 39u ? M5_K_SHORT_MXFP4 : M5_K_SHORT_DOWN, &args, sizeof(args), b, 6,
                            MTLSizeMake(rows / 8u, pairs, 1), MTLSizeMake(128, 1, 1));
     }
     const int kernel = type == 39u ? M5_K_EXPERT_MM_MXFP4 :
