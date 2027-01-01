@@ -1,4 +1,4 @@
-// GLM-5.3 Flash vision operations not covered by the shared BF16 matmuls.
+// GLM-5.3 and GLM-5.4 vision operations outside the shared BF16 matmuls.
 
 struct glm53_vision_rows_args {
     uint width;
@@ -177,8 +177,14 @@ kernel void kernel_glm53_vision_bias_residual(
     x[off] += glm53_bf16_to_f32(bias[gid.x]) + residual[off];
 }
 
+struct glm_vision_swiglu_args {
+    uint width;
+    uint rows;
+    float limit;
+};
+
 kernel void kernel_glm53_vision_swiglu_bias(
-        constant glm53_vision_rows_args &args,
+        constant glm_vision_swiglu_args &args,
         device const float              *gate,
         device const ushort             *gate_bias,
         device const float              *up,
@@ -187,8 +193,12 @@ kernel void kernel_glm53_vision_swiglu_bias(
         uint2 gid [[thread_position_in_grid]]) {
     if (gid.x >= args.width || gid.y >= args.rows) return;
     const ulong off = (ulong)gid.y * args.width + gid.x;
-    const float g = min(gate[off] + glm53_bf16_to_f32(gate_bias[gid.x]), 10.0f);
-    const float u = clamp(up[off] + glm53_bf16_to_f32(up_bias[gid.x]), -10.0f, 10.0f);
+    float g = gate[off] + glm53_bf16_to_f32(gate_bias[gid.x]);
+    float u = up[off] + glm53_bf16_to_f32(up_bias[gid.x]);
+    if (args.limit > 0.0f) {
+        g = min(g, args.limit);
+        u = clamp(u, -args.limit, args.limit);
+    }
     out[off] = (g / (1.0f + exp(-g))) * u;
 }
 

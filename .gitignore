@@ -1,4 +1,6 @@
 /ds4
+/ds4-glm54
+/ds4-glm54-server
 /ds4-server
 /ds4-bench
 /ds4-eval
@@ -80,6 +82,7 @@
 /tests/test_glm53_kda
 /tests/test_glm53_vision_engine
 /tests/test_glm_attention
+/tests/test_glm54
 /tests/test_glm_attention_rocm
 /tests/test_linux_memory
 /tests/test_rocm_memory

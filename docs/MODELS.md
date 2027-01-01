@@ -158,6 +158,49 @@ Pick one, then run `./ds4`. Both files include the vision encoder, the MTP layer
 38.15 GiB n-gram table. DwarfStar reads the table from disk by default.
 See the [Qwen4 guide](QWEN4_35B.md) for memory use and quality checks.
 
+## GLM 5.4 (experimental Metal CLI and server)
+
+`ds4-glm54` reads the [RadixArk MXFP4/FP8 checkpoint](https://huggingface.co/RadixArk/GLM-5.4-MXFP4-FP8)
+directly. Point `-m` at the directory containing `config.json`, `tokenizer.json`,
+the safetensors index and the shards. The download is about 384 GiB. Use a
+512 GiB Apple silicon Mac and start with a short prompt.
+
+```sh
+make ds4-glm54 ds4-glm54-server
+./ds4-glm54 -m "$GLM54_DIR" -p 'What is 7 + 5? Answer with just the number.' -n 256
+./ds4-glm54 -m "$GLM54_DIR" --image photo.png -p 'Describe the image.' -n 512
+./ds4-glm54-server -m "$GLM54_DIR" --host 127.0.0.1 --port 8000 --ctx 32768
+```
+
+The CLI prints reasoning and answer tokens as it generates them. `--nothink`
+closes the reasoning prefix for a direct answer. `--raw` starts
+a text continuation with `[gMASK]<sop>` instead of a chat turn. `--tokenize`
+prints prompt IDs without loading weights. `--logits FILE` saves the first
+next-token distribution as 154,880 unnormalized float32 scores.
+
+The CLI accepts `--prompt-file PATH` instead of `-p`. It processes up to eight
+prompt tokens per batch. Set `--prefill-chunk 1` for a single-token comparison.
+Both commands accept `--mtp` to verify one draft token during greedy decoding.
+
+For `/v1/chat/completions`, use `glm-5.4` for reasoning or `glm-5.4-chat`
+for a direct answer. Set `temperature: 0` for greedy decoding. The server
+keeps one live session and accepts streaming requests and inline image data
+URLs. The server saves the last text prompt before the final assistant
+marker. When a request repeats or extends that token prefix, the server
+reuses it and evaluates the new suffix. This takes up to 8.5 MiB of extra
+memory. Image requests still need the live session or a full replay.
+The server does not support disk checkpoints or parallel decoding.
+
+The image encoder needs the vision weights in shards 141 and 142. For image
+questions, try `--nothink` or `glm-5.4-chat` first. In a solid-color test,
+maximum reasoning misidentified a red image as black.
+
+`--ctx` includes the prompt and generated tokens. Above 262,144 tokens, the
+cache uses signed 8-bit values instead of FP32. This changes scores and can
+change generated tokens. At `--ctx 1048576` with MTP the cache alone uses
+about 53 GiB. Run `make test-glm54` to check sparse selection and attention
+at the final cache position without loading the checkpoint.
+
 ## GLM 5.3 Flash
 
 | Target | Approximate file size | Use |

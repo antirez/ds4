@@ -4929,6 +4929,10 @@ static NSString *ds4_gpu_full_source(void) {
         @[@"DS4_METAL_QWEN4_SOURCE",      @"metal/qwen4.metal"],
         @[@"DS4_METAL_QWEN4_VISION_SOURCE", @"metal/qwen4_vision.metal"],
         @[@"DS4_METAL_MISTRAL5_SOURCE",   @"metal/mistral5.metal"],
+#ifdef DS4_GLM54
+        @[@"DS4_METAL_GLM54_SOURCE",      @"metal/glm54.metal"],
+        @[@"DS4_METAL_GLM54_CACHE_SOURCE", @"metal/glm54_cache.metal"],
+#endif
     ];
 
     /* ds4-agent can chdir into a project before initializing Metal. Prefer
@@ -49146,10 +49150,16 @@ int ds4_gpu_glm53_matmul_bf16(
         const bool use_mv = n_rows <= 8u;
         const bool bc_inp = (in_dim % 32u) != 0u;
         const bool bc_out = (out_dim % 64u) != 0u || (n_rows % 32u) != 0u;
+#ifdef DS4_GLM54
+        const char *kernel = "kernel_glm54_vision_mm";
+        const NSUInteger tile = 12288u;
+#else
+        const char *kernel = "kernel_glm53_mul_mm_bf16_f32";
+        const NSUInteger tile = bc_out ? 8192u : 6144u;
+#endif
         id<MTLComputePipelineState> pipeline = use_mv
             ? ds4_gpu_get_pipeline("kernel_glm53_mul_mv_bf16_f32")
-            : ds4_gpu_get_mul_mm_pipeline(
-                "kernel_glm53_mul_mm_bf16_f32", bc_inp, bc_out);
+            : ds4_gpu_get_mul_mm_pipeline(kernel, bc_inp, bc_out);
         if (!pipeline) return 0;
         int owned = 0;
         id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
@@ -49182,7 +49192,7 @@ int ds4_gpu_glm53_matmul_bf16(
                     offset:ds4_gpu_tensor_offset(x) atIndex:2];
             [enc setBuffer:ds4_gpu_tensor_buffer(out)
                     offset:ds4_gpu_tensor_offset(out) atIndex:3];
-            [enc setThreadgroupMemoryLength:(bc_out ? 8192u : 6144u) atIndex:0];
+            [enc setThreadgroupMemoryLength:tile atIndex:0];
             [enc dispatchThreadgroups:MTLSizeMake((n_rows + 31u) / 32u,
                                                   (out_dim + 63u) / 64u, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -49452,7 +49462,8 @@ static int glm53_vision_dispatch_swiglu_bias(
         uint64_t              gate_bias_offset,
         uint64_t              up_bias_offset,
         uint32_t              width,
-        uint32_t              rows) {
+        uint32_t              rows,
+        float                 limit) {
     uint64_t gate_inner = 0, up_inner = 0;
     id<MTLBuffer> gate_bias = glm53_gpu_weight_buffer(
             model_map, model_size, gate_bias_offset,
@@ -49465,7 +49476,7 @@ static int glm53_vision_dispatch_swiglu_bias(
     id<MTLComputePipelineState> pipeline =
             ds4_gpu_get_pipeline("kernel_glm53_vision_swiglu_bias");
     if (!gate_bias || !up_bias || !pipeline) return 0;
-    glm53_vision_rows_args args = { width, rows, 0.0f };
+    struct { uint32_t width, rows; float limit; } args = { width, rows, limit };
     int owned = 0;
     id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
     id<MTLComputeCommandEncoder> enc = cb ? ds4_gpu_compute_encoder(cb) : nil;
@@ -49515,18 +49526,19 @@ static int glm53_vision_dispatch_layernorm_gelu(
         uint64_t              model_size,
         uint64_t              weight_offset,
         uint64_t              bias_offset,
+        uint32_t              width,
         uint32_t              rows) {
     uint64_t weight_inner = 0, bias_inner = 0;
     id<MTLBuffer> weight = glm53_gpu_weight_buffer(
-            model_map, model_size, weight_offset, 4096u * sizeof(uint16_t),
+            model_map, model_size, weight_offset, width * sizeof(uint16_t),
             &weight_inner, "vision merger norm");
     id<MTLBuffer> bias = glm53_gpu_weight_buffer(
-            model_map, model_size, bias_offset, 4096u * sizeof(uint16_t),
+            model_map, model_size, bias_offset, width * sizeof(uint16_t),
             &bias_inner, "vision merger norm bias");
     id<MTLComputePipelineState> pipeline =
             ds4_gpu_get_pipeline("kernel_glm53_vision_layernorm_gelu");
     if (!weight || !bias || !pipeline) return 0;
-    glm53_vision_rows_args args = { 4096u, rows, 1.0e-5f };
+    glm53_vision_rows_args args = { width, rows, 1.0e-5f };
     int owned = 0;
     id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
     id<MTLComputeCommandEncoder> enc = cb ? ds4_gpu_compute_encoder(cb) : nil;
@@ -49546,18 +49558,21 @@ static int glm53_vision_dispatch_layernorm_gelu(
     return ds4_gpu_finish_command_buffer(cb, owned, "GLM-5.3 vision merger norm");
 }
 
-int ds4_gpu_glm53_vision_encode(
+static int glm_vision_encode(
         float                          *out,
         const float                    *patches,
         uint32_t                        grid_h,
         uint32_t                        grid_w,
         const void                     *model_map,
         uint64_t                        model_size,
-        const ds4_glm53_vision_weights *weights) {
+        const ds4_glm53_vision_weights *weights,
+        uint32_t                        width,
+        float                           swiglu_limit,
+        bool                            tiled) {
     if (!out || !patches || !model_map || !weights || grid_h == 0 || grid_w == 0 ||
         (grid_h & 1u) != 0 || (grid_w & 1u) != 0 ||
         grid_h > UINT32_MAX / grid_w || ds4_gpu_commands_active()) {
-        fprintf(stderr, "ds4: invalid GLM-5.3 vision encoder input\n");
+        fprintf(stderr, "ds4: invalid GLM vision encoder input\n");
         return 0;
     }
     if (!g_initialized && !ds4_gpu_init()) return 0;
@@ -49613,7 +49628,7 @@ int ds4_gpu_glm53_vision_encode(
                 1024u, 3072u, tmp, rows);
         if (ok) ok = glm53_vision_dispatch_qkv(
                 q, k, v, qkv, model_map, model_size, w, rows, grid_h, grid_w);
-        if (ok) ok = glm53_vision_dispatch_attention(attn, q, k, v, rows, false);
+        if (ok) ok = glm53_vision_dispatch_attention(attn, q, k, v, rows, tiled);
         if (ok) ok = ds4_gpu_glm53_matmul_bf16(
                 tmp, model_map, model_size, w->attn_proj_weight,
                 1024u, 1024u, attn, rows);
@@ -49635,7 +49650,7 @@ int ds4_gpu_glm53_vision_encode(
                 1024u, 4096u, tmp, rows);
         if (ok) ok = glm53_vision_dispatch_swiglu_bias(
                 mid, gate, up, model_map, model_size,
-                w->gate_bias, w->up_bias, 4096u, rows);
+                w->gate_bias, w->up_bias, 4096u, rows, swiglu_limit);
         if (ok) ok = ds4_gpu_glm53_matmul_bf16(
                 tmp, model_map, model_size, w->down_weight,
                 4096u, 1024u, mid, rows);
@@ -49650,34 +49665,35 @@ int ds4_gpu_glm53_vision_encode(
             model_map, model_size, weights->post_norm,
             1024u, rows, 1.0e-5f, "vision post norm");
     if (ok) ok = glm53_vision_dispatch_reorder(cur, tmp, merged_rows);
+    // Each merged row has room for 12288 floats in qkv and 16384 in mid.
     if (ok) ok = ds4_gpu_glm53_matmul_bf16(
-            tmp, model_map, model_size, weights->downsample_weight,
-            4096u, 4096u, cur, merged_rows);
+            qkv, model_map, model_size, weights->downsample_weight,
+            4096u, width, cur, merged_rows);
     if (ok) ok = glm53_vision_dispatch_bias(
-            "kernel_glm53_vision_add_bias", tmp, NULL,
+            "kernel_glm53_vision_add_bias", qkv, NULL,
             model_map, model_size, weights->downsample_bias,
-            4096u, merged_rows, "vision downsample bias");
+            width, merged_rows, "vision downsample bias");
     if (ok) ok = ds4_gpu_glm53_matmul_bf16(
-            cur, model_map, model_size, weights->merger_proj,
-            4096u, 4096u, tmp, merged_rows);
+            mid, model_map, model_size, weights->merger_proj,
+            width, width, qkv, merged_rows);
     if (ok) ok = glm53_vision_dispatch_layernorm_gelu(
-            tmp, cur, model_map, model_size,
-            weights->merger_norm, weights->merger_norm_bias, merged_rows);
+            qkv, mid, model_map, model_size,
+            weights->merger_norm, weights->merger_norm_bias, width, merged_rows);
     if (ok) ok = ds4_gpu_glm53_matmul_bf16(
             gate, model_map, model_size, weights->merger_gate,
-            4096u, 10240u, tmp, merged_rows);
+            width, 10240u, qkv, merged_rows);
     if (ok) ok = ds4_gpu_glm53_matmul_bf16(
             up, model_map, model_size, weights->merger_up,
-            4096u, 10240u, tmp, merged_rows);
+            width, 10240u, qkv, merged_rows);
     if (ok) ok = ds4_gpu_swiglu_tensor(
-            mid, gate, up, merged_rows * 10240u, 10.0f, 1.0f);
+            mid, gate, up, merged_rows * 10240u, swiglu_limit, 1.0f);
     if (ok) ok = ds4_gpu_glm53_matmul_bf16(
-            cur, model_map, model_size, weights->merger_down,
-            10240u, 4096u, mid, merged_rows);
+            qkv, model_map, model_size, weights->merger_down,
+            10240u, width, mid, merged_rows);
     if (ok) ok = ds4_gpu_end_commands();
     else (void)ds4_gpu_end_commands();
     if (ok) ok = ds4_gpu_tensor_read(
-            cur, 0, out, (uint64_t)merged_rows * 4096u * sizeof(float));
+            qkv, 0, out, (uint64_t)merged_rows * width * sizeof(float));
 
 cleanup:
     ds4_gpu_tensor_free(mid);
@@ -49693,6 +49709,52 @@ cleanup:
     ds4_gpu_tensor_free(patch);
     return ok;
 }
+
+int ds4_gpu_glm53_vision_encode(
+        float                          *out,
+        const float                    *patches,
+        uint32_t                        grid_h,
+        uint32_t                        grid_w,
+        const void                     *model_map,
+        uint64_t                        model_size,
+        const ds4_glm53_vision_weights *weights) {
+    return glm_vision_encode(out, patches, grid_h, grid_w, model_map, model_size,
+                             weights, 4096u, 10.0f, false);
+}
+
+#ifdef DS4_GLM54
+bool ds4_gpu_glm54_vision_encode(float *out, const ds4_image_patches *patches,
+                                 const ds4_glm53_vision_weights *weights,
+                                 const int fd[2], const uint64_t bytes[2]) {
+    if (!g_initialized || ds4_gpu_commands_active() ||
+        g_model_view_count > DS4_METAL_MAX_MODEL_VIEWS - 2) return false;
+
+    // The weights table identifies one logical map with two independent file views.
+    const uint64_t size = bytes[0] + bytes[1];
+    bool ok = false;
+    for (unsigned i = 0; i < 2; ++i) {
+        NSUInteger length = NSRoundUpToMultipleOfPageSize(bytes[i]);
+        if (length > g_device.maxBufferLength) goto cleanup;
+        void *map = mmap(NULL, length, PROT_READ, MAP_SHARED, fd[i], 0);
+        if (map == MAP_FAILED) goto cleanup;
+        id<MTLBuffer> buffer = [g_device newBufferWithBytesNoCopy:map length:length
+                options:MTLResourceStorageModeShared
+                deallocator:^(void *ptr, NSUInteger len) { munmap(ptr, len); }];
+        if (!buffer) {
+            munmap(map, length);
+            goto cleanup;
+        }
+        g_model_views[g_model_view_count++] = (ds4_gpu_model_view){
+            buffer, weights, size, i ? bytes[0] : 0, bytes[i]
+        };
+    }
+    ok = glm_vision_encode(out, patches->patches, patches->grid_height, patches->grid_width,
+                           weights, size, weights, 6144u, 0.0f, true);
+cleanup:
+    ds4_gpu_model_views_remove_map(weights);
+    return ok;
+}
+#endif
 
 typedef struct {
     uint32_t width;

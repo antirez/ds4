@@ -47724,6 +47724,18 @@ void ds4_tokenize_text(ds4_engine *e, const char *text, ds4_tokens *out) {
 }
 
 static bool special_token_at(const ds4_vocab *vocab, const char *p, int *token, size_t *len) {
+#ifdef DS4_GLM54_SERVER
+    /* Only recognize controls from the checkpoint's added-token range. */
+    if (*p != '[' && *p != '<') return false;
+    const char close = *p == '[' ? ']' : '>';
+    size_t n = 1;
+    while (n < 32 && p[n] && p[n] != close) n++;
+    if (n == 32 || p[n] != close ||
+        !table_get(&vocab->token_to_id, p, n + 1, token) ||
+        *token < vocab->tiktoken_bpe_max_id) return false;
+    *len = n + 1;
+    return true;
+#endif
     /* Match only this vocabulary's control tokens. In particular a code
      * example containing <think> is ordinary text for Tekken. */
     if (ds4_model_is_mistral5()) {
@@ -48107,6 +48119,9 @@ static bool vocab_token_is_generation_stop(const ds4_vocab *vocab, int token) {
     if (token == vocab->eos_id) return true;
     if (vocab->endoftext_id >= 0 && token == vocab->endoftext_id) return true;
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA) {
+#ifdef DS4_GLM54_SERVER
+        return token == vocab->user_id || token == vocab->observation_id;
+#endif
         return (vocab->system_id >= 0 && token == vocab->system_id) ||
                (vocab->user_id >= 0 && token == vocab->user_id) ||
                (vocab->assistant_id >= 0 && token == vocab->assistant_id) ||
@@ -64817,6 +64832,9 @@ uint32_t ds4_think_max_min_context(void) {
 }
 
 ds4_think_mode ds4_think_mode_for_context(ds4_think_mode mode, int ctx_size) {
+#ifdef DS4_GLM54_SERVER
+    return mode;
+#endif
     if (!ds4_model_is_mistral5() && DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK41 &&
         DS4_MODEL_VARIANT != DS4_VARIANT_QWEN4_35B && mode == DS4_THINK_MAX && (uint32_t)(ctx_size > 0 ? ctx_size : 0) < DS4_THINK_MAX_MIN_CONTEXT) {
         return DS4_THINK_HIGH;
@@ -85029,6 +85047,9 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
         snprintf(err, errlen, "interrupted");
         return DS4_SESSION_SYNC_INTERRUPTED;
     }
+#ifdef DS4_GLM54_SERVER
+    return glm54_server_prefill(s, prompt, err, errlen);
+#endif
     if (s->distributed) {
         const ds4_tokens *checkpoint = s->checkpoint_valid ? &s->checkpoint : NULL;
         return ds4_dist_session_sync(s->distributed,
@@ -95979,6 +96000,9 @@ int ds4_session_eval_speculative(ds4_session *s, int first_token,
 
 void ds4_session_invalidate(ds4_session *s) {
     if (!s) return;
+#ifdef DS4_GLM54_SERVER
+    glm54_forget_prompt();
+#endif
     if (ds4_session_tp_leader(s) &&
         !ds4_tp_failed(s->engine->tp.ctx)) {
         (void)ds4_tp_send_invalidate(s->engine->tp.ctx, s->tp_session_id);
@@ -96165,6 +96189,13 @@ void ds4_session_rewind(ds4_session *s, int pos) {
     if (!s) return;
     if (pos < 0) pos = 0;
     if (pos >= s->checkpoint.len) return;
+#ifdef DS4_GLM54_SERVER
+    s->checkpoint_valid = s->checkpoint_valid && !s->checkpoint_image_count &&
+                          glm54_restore_prompt((uint32_t)pos, s->logits);
+    if (!s->checkpoint_valid) glm54_forget_prompt();
+    s->checkpoint.len = pos;
+    return;
+#endif
     if (ds4_session_rewind_speculative(s, pos)) return;
     if (ds4_session_tp_leader(s) &&
         !ds4_tp_failed(s->engine->tp.ctx)) {

@@ -93,6 +93,7 @@ help:
 	@echo "DS4 build targets:"
 	@echo "  make              Build Metal ./ds4, ./ds4-server, ./ds4-bench, ./ds4-eval, and ./ds4-agent"
 	@echo "  make cpu          Build CPU-only ./ds4, ./ds4-server, ./ds4-bench, ./ds4-eval, and ./ds4-agent"
+	@echo "  make ds4-glm54 ds4-glm54-server  Build the experimental GLM-5.4 Metal CLI and server"
 	@echo "  make test         Build and run tests"
 	@echo "  make metal-decode-schedule-bench  Build the balanced Metal decode schedule benchmark"
 	@echo "  make session-concurrency-bench    Build the concurrency x context serving benchmark"
@@ -112,6 +113,30 @@ help:
 
 ds4: ds4_cli.o ds4_help.o ds4_prompt_prefix.o linenoise.o ds4_gpu_args.o $(CORE_OBJS)
 	$(CC) $(CFLAGS) -o $@ ds4_cli.o ds4_help.o ds4_prompt_prefix.o linenoise.o ds4_gpu_args.o $(CORE_OBJS) $(METAL_LDLIBS)
+
+GLM54_OBJS = ds4_glm54_load.o ds4_glm54_vocab.o ds4_glm54_metal.o $(filter-out ds4.o ds4_metal.o,$(CORE_OBJS))
+GLM54_HEADERS = ds4_glm54.h ds4_glm54_vocab.h ds4.h ds4_gpu.h ds4_image.h ds4_ssd.h ds4_tool_text.h \
+	ds4_gpu_copy.h ds4_gpu_tp.h ds4_deepseek41_gpu.h ds4_deepseek41_dspark.h metal/trellis.h
+
+ds4-glm54: ds4_glm54.o $(GLM54_OBJS)
+	$(CC) -o $@ $^ $(METAL_LDLIBS)
+
+ds4-glm54-server: ds4_glm54_server.o ds4_glm54_http.o ds4_help.o ds4_kvstore.o rax.o ds4_gpu_args.o $(GLM54_OBJS)
+	$(CC) -o $@ $^ $(METAL_LDLIBS)
+
+ds4_glm54_http.o: ds4_server.c ds4_glm54_server.h ds4_glm54.h ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_kvstore.h rax.h ds4_json.h ds4_tool_text.h
+	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -DDS4_GLM54_SERVER -c -o $@ $<
+
+ds4_glm54.o: ds4_glm54.c ds4.c $(GLM54_HEADERS)
+ds4_glm54_server.o: ds4_glm54_server.c ds4_glm54_server.h ds4_glm54.c ds4.c $(GLM54_HEADERS)
+ds4_glm54.o ds4_glm54_server.o:
+	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -fno-fast-math -c -o $@ $<
+
+ds4_glm54_load.o: ds4_glm54_load.m ds4_glm54_vision.m ds4_glm54.h ds4.h ds4_gpu.h ds4_image.h
+ds4_glm54_vocab.o: ds4_glm54_vocab.m ds4_glm54_vocab.h ds4_glm54.h
+ds4_glm54_metal.o: ds4_glm54_metal.m $(GLM54_HEADERS) ds4_metal.m ds4_metal_device.h $(METAL_SRCS)
+ds4_glm54_load.o ds4_glm54_vocab.o ds4_glm54_metal.o:
+	$(CC) $(filter-out -ffast-math,$(OBJCFLAGS)) -c -o $@ $<
 
 ds4-server: ds4_server.o ds4_help.o ds4_kvstore.o rax.o ds4_gpu_args.o $(CORE_OBJS)
 	$(CC) $(CFLAGS) -o $@ ds4_server.o ds4_help.o ds4_kvstore.o rax.o ds4_gpu_args.o $(CORE_OBJS) $(METAL_LDLIBS)
@@ -176,6 +201,13 @@ tests/test_v41_indexer_score: tests/test_v41_indexer_score.o $(CORE_OBJS)
 
 test-v41-indexer-score: tests/test_v41_indexer_score
 	./tests/test_v41_indexer_score
+
+.PHONY: test-glm54
+test-glm54: tests/test_glm54
+	./tests/test_glm54
+
+tests/test_glm54: tests/test_glm54.m tests/test_glm54_cache.inc ds4_glm54_load.o $(filter-out ds4_metal.o,$(CORE_OBJS)) ds4_glm54_metal.m ds4_metal.m ds4_metal_device.h $(GLM54_HEADERS) $(METAL_SRCS)
+	$(CC) $(filter-out -ffast-math,$(OBJCFLAGS)) -I. -o $@ $< $(filter %.o,$^) $(METAL_LDLIBS)
 
 tests/test_metal_tp_spec.o: tests/test_metal_tp_spec.c ds4.h ds4_tp.h
 	$(CC) $(CFLAGS) -I. -c -o $@ $<
@@ -1592,6 +1624,7 @@ ds4_cpu_test_hooks.o ds4_cuda_test_hooks.o tests/test_session_state.o \
 tests/test_session_state_gpu.o: ds4_tool_text.h
 
 clean:
+	rm -f ds4-glm54 ds4-glm54-server tests/test_glm54
 	rm -f tests/test_mmvq_cuda tests/test_mmvq_rocm
 	rm -f tests/test_qwen4_ngrams
 	rm -f tests/test_qwen4_memory tests/test_qwen4_mtp_policy tests/test_qwen4_ssd_experts
