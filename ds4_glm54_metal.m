@@ -133,7 +133,7 @@ static void attend(bool q8, uint32_t p, uint32_t cap, bool second, uint32_t head
 
 static void expert_down(uint32_t il, uint32_t n, qwen4_bind table, qwen4_bind mid, qwen4_bind out) {
     // Attention is done. Short contexts have no partial-sum buffer to reuse.
-    if (n == 8 && scratch[SCORES]) {
+    if (n >= 3 && scratch[SCORES]) {
         _Static_assert(PARTIAL_FLOATS >= 64 * HIDDEN, "expert output slots must fit in attention scratch");
         const uint32_t width = HIDDEN / 4;
         RUN(EXPERT_DOWN_BATCH, HIDDEN * n, 128, il, table, tmp(IDS), mid, tmp(SCORES));
@@ -189,7 +189,7 @@ static bool layer(uint32_t il, bool second, uint32_t start, uint32_t angle, uint
         RUN(ROUTE, n, GLM54_EXPERTS, router, tmp(ROUTER), weight(l->correction), tmp(IDS), tmp(WEIGHTS), tmp(PROBS));
         qwen4_bind table = {expert_addresses, 0};
         // Four SIMD groups compute two adjacent outputs each.
-        RUN(n == 8 ? EXPERT_UP_BATCH : EXPERT_UP, 8 * 2048 * n / 8, 128, il, table, tmp(IDS), tmp(NORM), tmp(MID));
+        RUN(n >= 3 ? EXPERT_UP_BATCH : EXPERT_UP, 8 * 2048 * n / 8, 128, il, table, tmp(IDS), tmp(NORM), tmp(MID));
         expert_down(il, n, table, tmp(MID), tmp(DELTA));
     }
     return ds4_gpu_add_tensor(scratch[X], scratch[X], scratch[DELTA], HIDDEN*n);

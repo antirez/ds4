@@ -73,18 +73,22 @@ static void check_expert_pairs(void) {
     const uint32_t layer = 0;
     const qwen4_bind weights = {expert_addresses, 0};
     // Include singletons, odd counts and pairs across the two halves of the slot array.
-    const uint32_t periods[] = {64, 63, 27, 8};
-    for (int k = 0; k < 4; k++) {
-        for (uint32_t i = 0; i < slots; i++) ids[i] = i % periods[k];
+    const uint32_t cases[][2] = {{3, 8}, {4, 32}, {5, 27}, {6, 47}, {7, 8},
+                                 {8, 64}, {8, 63}, {8, 27}, {8, 8}};
+    for (size_t k = 0; k < sizeof(cases) / sizeof(cases[0]); k++) {
+        const uint32_t n = cases[k][0], live = n * 8;
+        for (uint32_t i = 0; i < live; i++) ids[i] = i % cases[k][1];
+        for (uint32_t i = live; i < slots; i++) ids[i] = ids[i - live];
+        memset(ds4_gpu_tensor_contents(ref), 0xff, size);
         memset(ds4_gpu_tensor_contents(batched), 0xff, size);
         memset(ds4_gpu_tensor_contents(scratch[SCORES]), 0xff, slots * HIDDEN * sizeof(float));
         memcpy(ds4_gpu_tensor_contents(expected), ds4_gpu_tensor_contents(input), output_bytes);
         memcpy(ds4_gpu_tensor_contents(actual), ds4_gpu_tensor_contents(input), output_bytes);
         assert(ds4_gpu_begin_commands());
-        RUN(EXPERT_UP, slots * width / 8, 128, layer, weights, tmp(IDS), tensor(input), tensor(ref));
-        RUN(EXPERT_UP_BATCH, slots * width / 8, 128, layer, weights, tmp(IDS), tensor(input), tensor(batched));
-        RUN(EXPERT_DOWN, HIDDEN, 128, layer, weights, tmp(IDS), tensor(ref), tmp(WEIGHTS), tensor(expected));
-        expert_down(layer, 8, weights, tensor(batched), tensor(actual));
+        RUN(EXPERT_UP, live * width / 8, 128, layer, weights, tmp(IDS), tensor(input), tensor(ref));
+        RUN(EXPERT_UP_BATCH, live * width / 8, 128, layer, weights, tmp(IDS), tensor(input), tensor(batched));
+        RUN(EXPERT_DOWN, HIDDEN * n / 8, 128, layer, weights, tmp(IDS), tensor(ref), tmp(WEIGHTS), tensor(expected));
+        expert_down(layer, n, weights, tensor(batched), tensor(actual));
         assert(ds4_gpu_end_commands());
         assert(!memcmp(ds4_gpu_tensor_contents(ref), ds4_gpu_tensor_contents(batched), size));
         assert(!memcmp(ds4_gpu_tensor_contents(expected), ds4_gpu_tensor_contents(actual), output_bytes));

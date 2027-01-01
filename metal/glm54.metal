@@ -115,11 +115,10 @@ static inline float2 glm54_dot_pair(device const ulong *matrix, device const flo
     return glm54_dot_rows<false>(matrix, x, x, row, width, lane).xy;
 }
 
-// Pair consecutive occurrences of each expert in the 64 slots. Only the first
-// slot computes the pair. A final unpaired slot gets the sentinel 64.
-static inline bool glm54_expert_pair(device const uint *ids, uint slot, uint expert, ushort lane, thread uint &peer) {
-    const uint a = ids[lane] == expert ? uint(lane) : 64u;
-    const uint b = ids[lane + 32] == expert ? uint(lane + 32) : 64u;
+// Pair consecutive occurrences within this dispatch. Unused slots can hold IDs from the previous batch.
+static inline bool glm54_expert_pair(device const uint *ids, uint slot, uint expert, uint count, ushort lane, thread uint &peer) {
+    const uint a = lane < count && ids[lane] == expert ? uint(lane) : 64u;
+    const uint b = lane + 32u < count && ids[lane + 32] == expert ? uint(lane + 32) : 64u;
     if (simd_sum(uint(a < slot) + uint(b < slot)) & 1u) return false;
     peer = simd_min(min(a > slot ? a : 64u, b > slot ? b : 64u));
     return true;
@@ -128,7 +127,7 @@ static inline bool glm54_expert_pair(device const uint *ids, uint slot, uint exp
 template<bool batch>
 kernel void kernel_glm54_expert_up_impl(
         constant uint &layer, device const ulong *table, device const uint *ids,
-        device const float4 *x, device float *mid,
+        device const float4 *x, device float *mid, uint threads [[threads_per_grid]],
         uint index [[thread_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
     const uint i = (index / 32) * 2, slot = i / 2048, row = i % 2048;
     const uint expert = ids[slot];
@@ -136,7 +135,8 @@ kernel void kernel_glm54_expert_up_impl(
     device const float4 *input = x + slot / 8 * (6144 / 4);
     if (batch) {
         uint peer;
-        if (!glm54_expert_pair(ids, slot, expert, lane, peer)) return;
+        const uint slots = (threads / 32) * 2 / 2048;
+        if (!glm54_expert_pair(ids, slot, expert, slots, lane, peer)) return;
         if (peer < 64) {
             device const float4 *other = x + peer / 8 * (6144 / 4);
             const float4 gate = glm54_dot_rows<true>(m, input, other, row, 6144, lane);
@@ -181,12 +181,13 @@ kernel void kernel_glm54_expert_down(
 
 kernel void kernel_glm54_expert_down_batch(
         constant uint &layer, device const ulong *table, device const uint *ids,
-        device const float4 *mid, device float2 *out,
+        device const float4 *mid, device float2 *out, uint threads [[threads_per_grid]],
         uint index [[thread_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
     const uint i = index / 32, slot = i / 3072, row = i % 3072;
     const uint expert = ids[slot];
     uint peer;
-    if (!glm54_expert_pair(ids, slot, expert, lane, peer)) return;
+    const uint slots = (threads / 32) / 3072;
+    if (!glm54_expert_pair(ids, slot, expert, slots, lane, peer)) return;
     device const ulong *m = table + (layer * 256 + expert) * 6 + 4;
     device const float4 *x = mid + slot * 512;
     if (peer < 64) {
