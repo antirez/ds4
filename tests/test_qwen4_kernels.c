@@ -4250,18 +4250,21 @@ static void bench_dispatch(arena_t *a) {
 }
 
 /* four projections of one input, mixed weight types (q8_0, bf16, q4_0, f16) */
-/* Compare the two- and three-token verification projections with single
- * steps on the same backend. Odd row counts also exercise the last wave. */
+/* Compare the projections of several rows with single steps on the same
+ * backend: three for a verification, up to eight for Q8_0. Odd output counts
+ * also exercise the last wave. */
 static void test_verify_gemv(arena_t *a, uint32_t K, uint32_t M, uint32_t type) {
+    const unsigned rows = type == 8 ? 8 : 3;
     double *shadow;
     const uint64_t off = type == 30 ? arena_bf16(a, (uint64_t)K * M, &shadow, 0.05f)
+                       : type == 8 ? arena_q8_0(a, M, K, &shadow, 0.05f)
                                    : arena_f32(a, (uint64_t)K * M, &shadow, -0.05f, 0.05f);
     free(shadow);
-    float *x = rand_vec(3 * K, 1.0f);
-    ds4_gpu_tensor *gx = upload(x, 3 * K), *go = upload(NULL, 3 * M);
-    float *single = malloc(3 * M * sizeof(float));
+    float *x = rand_vec(rows * K, 1.0f);
+    ds4_gpu_tensor *gx = upload(x, rows * K), *go = upload(NULL, rows * M);
+    float *single = malloc(rows * M * sizeof(float));
     require_ok(single != NULL, "verification reference allocation");
-    for (unsigned t = 0; t < 3; t++) {
+    for (unsigned t = 0; t < rows; t++) {
         ds4_gpu_tensor *v = ds4_gpu_tensor_view(gx, t * K * sizeof(float), K * sizeof(float));
         require_ok(v && ds4_gpu_qwen4_multi_gemv_tensor(v, 1, K, 1, &go, a->base, a->size,
                                                        &off, &type, &M), "single-row projection");
@@ -4270,7 +4273,7 @@ static void test_verify_gemv(arena_t *a, uint32_t K, uint32_t M, uint32_t type) 
         free(row);
         ds4_gpu_tensor_free(v);
     }
-    for (unsigned T = 2; T <= 3; T++) {
+    for (unsigned T = 2; T <= rows; T++) {
         require_ok(ds4_gpu_qwen4_multi_gemv_tensor(gx, T, K, 1, &go, a->base, a->size,
                                                   &off, &type, &M), "verification projection");
         float *batch = download(go, T * M);
@@ -4278,7 +4281,7 @@ static void test_verify_gemv(arena_t *a, uint32_t K, uint32_t M, uint32_t type) 
                    "verification and single-row projections must agree");
         free(batch);
     }
-    printf("  verify type=%u K=%u M=%u: byte-exact projections for T=1,2,3\n", type, K, M);
+    printf("  verify type=%u K=%u M=%u: byte-exact projections for T=1..%u\n", type, K, M, rows);
     ds4_gpu_tensor_free(go);
     ds4_gpu_tensor_free(gx);
     free(single);
@@ -4882,6 +4885,11 @@ int main(void) {
     test_verify_gemv(&arena, 4096, 41, 30);
     test_verify_gemv(&arena, 8192, 41, 30);
     test_verify_gemv(&arena, 2048, 256, 0);
+#ifdef DS4_ROCM_BUILD
+    test_verify_gemv(&arena, 96, 9, 8);
+    test_verify_gemv(&arena, 3072, 1026, 8);
+    test_verify_gemv(&arena, 8192, 3072, 8);
+#endif
     printf("all qwen4 kernel tests passed\n");
     return 0;
 }
