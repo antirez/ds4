@@ -1180,14 +1180,18 @@ __global__ void router_logits(float *out, const float *w, const float *x) {
 
 template<unsigned ROWS>
 __global__ void matvec_q8(float *out, const char *__restrict__ w, const float *__restrict__ x,
-        unsigned T, unsigned K, unsigned M, uint64_t stride) {
+        unsigned K, unsigned M, uint64_t stride) {
+    /* Every launch width must add a row in the same order: a token cannot
+     * depend on how many other rows happen to share the weights. */
+    #pragma clang fp reassociate(off)
     const unsigned row = blockIdx.x*4+threadIdx.x/32, lane = threadIdx.x&31;
     if (row >= M) return;
     const char *wr = w+(uint64_t)row*stride;
     float acc[ROWS] = {};
-    /* The one- and two-token launches are exact fits. Keeping a runtime
-     * tail check in their inner loop stalls the next weight loads on RDNA. */
-    constexpr int unroll = ROWS <= 2 ? 4 : 1;
+    /* Launches are exact fits. A runtime tail check in the inner loop
+     * stalls the next weight loads on RDNA: at four rows it costs twice
+     * the time. Unroll less as the rows need more registers. */
+    constexpr int unroll = ROWS <= 2 ? 4 : ROWS <= 4 ? 2 : 1;
     #pragma unroll unroll
     for (unsigned i = lane*4; i < K; i += 128) {
         const char *b = wr+(i/32)*34;
@@ -1195,7 +1199,7 @@ __global__ void matvec_q8(float *out, const char *__restrict__ w, const float *_
         const uint16_t *q = (const uint16_t *)(b+2+i%32);
         const unsigned q01 = q[0], q23 = q[1];
         #pragma unroll
-        for (unsigned t = 0; t < ROWS; t++) if (ROWS <= 2 || t < T) {
+        for (unsigned t = 0; t < ROWS; t++) {
             const float4 v = *(const float4 *)(x+(uint64_t)t*K+i);
             float part = (float)(int8_t)q01*v.x;
             part += (float)(int8_t)(q01>>8)*v.y;
@@ -1205,7 +1209,7 @@ __global__ void matvec_q8(float *out, const char *__restrict__ w, const float *_
         }
     }
     #pragma unroll
-    for (unsigned t = 0; t < ROWS; t++) if (ROWS <= 2 || t < T) {
+    for (unsigned t = 0; t < ROWS; t++) {
         const float v = sum(acc[t]);
         if (!lane) out[(uint64_t)t*M+row] = v;
     }
@@ -1237,11 +1241,11 @@ static int matvec_dispatch(float *out, const char *w, const float *x,
         return launched();
     }
     if (type == 8 && T <= 8 && !((uintptr_t)x&15)) {
-#define QWEN_Q8_ROWS(N) matvec_q8<N><<<(M+3)/4,128,0,0>>>(out,w,x,T,K,M,stride)
-        if (T == 1) { QWEN_Q8_ROWS(1); }
-        else if (T == 2) { QWEN_Q8_ROWS(2); }
-        else if (T <= 4) { QWEN_Q8_ROWS(4); }
-        else { QWEN_Q8_ROWS(8); }
+#define QWEN_Q8_ROWS(N) case N: matvec_q8<N><<<(M+3)/4,128,0,0>>>(out,w,x,K,M,stride); break
+        switch (T) {
+        QWEN_Q8_ROWS(1); QWEN_Q8_ROWS(2); QWEN_Q8_ROWS(3); QWEN_Q8_ROWS(4);
+        QWEN_Q8_ROWS(5); QWEN_Q8_ROWS(6); QWEN_Q8_ROWS(7); QWEN_Q8_ROWS(8);
+        }
 #undef QWEN_Q8_ROWS
         return launched();
     }

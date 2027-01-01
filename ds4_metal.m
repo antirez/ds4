@@ -11923,6 +11923,26 @@ int ds4_gpu_end_commands(void) {
     return ds4_gpu_finish_command_buffer(cb, 1, "command batch");
 }
 
+static uint32_t g_test_m5_oom_batch;
+
+void ds4_gpu_test_m5_batch_oom(uint32_t batch) {
+    g_test_m5_oom_batch = batch;
+}
+
+int ds4_gpu_m5_end_session_batch(bool *out_of_memory) {
+    id<MTLCommandBuffer> cb = g_batch_cb;
+    int ok = ds4_gpu_end_commands();
+    *out_of_memory = !ok && [cb.error.domain isEqualToString:MTLCommandBufferErrorDomain] &&
+                     cb.error.code == MTLCommandBufferErrorOutOfMemory;
+    DS4_TEST_NOTE("m5_session_batch");
+    // Fail after the GPU wrote every output, including the recurrent state.
+    if (ok && g_test_m5_oom_batch && --g_test_m5_oom_batch == 0) {
+        *out_of_memory = true;
+        return 0;
+    }
+    return ok;
+}
+
 static int ds4_gpu_flash_attn_stage_profile_boundary(
         id<MTLCommandBuffer> __strong *cbp,
         const char           *mode,
@@ -23454,6 +23474,14 @@ int ds4_gpu_matmul_f32_tensor(
                                    in_dim, out_dim, x, n_tok, n_tok);
 }
 
+int ds4_gpu_matmul_f32_decode_rows_exact_tensor(
+        ds4_gpu_tensor *out, const void *model_map, uint64_t model_size,
+        uint64_t weight_offset, uint64_t in_dim, uint64_t out_dim,
+        const ds4_gpu_tensor *x, uint32_t n_rows) {
+    return ds4_gpu_matmul_f32_impl(out, model_map, model_size, weight_offset,
+                                   in_dim, out_dim, x, n_rows, 1);
+}
+
 int ds4_gpu_matmul_f32_plan_tensor(
         ds4_gpu_tensor       *out,
         const void             *model_map,
@@ -23518,7 +23546,7 @@ static int ds4_gpu_matmul_f32_impl(
         if (!cb) return 0;
 
         if (plan_tok == 1) {
-            ds4_gpu_q8_0_matvec_args mv_args = ds4_gpu_make_f32_mv_args(in_dim, out_dim, 1);
+            ds4_gpu_q8_0_matvec_args mv_args = ds4_gpu_make_f32_mv_args(in_dim, out_dim, n_tok);
             ds4_gpu_mv_dispatch mv_dispatch = ds4_gpu_make_plain_mv_dispatch(in_dim, 1);
             if (ds4_gpu_plain_mv_single_row(out_dim)) {
                 mv_dispatch.nr0 = 1;
@@ -23539,7 +23567,7 @@ static int ds4_gpu_matmul_f32_impl(
                 [enc setThreadgroupMemoryLength:mv_dispatch.smem atIndex:0];
             }
             [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)out_dim + (NSUInteger)mv_dispatch.nr0 - 1u) / (NSUInteger)mv_dispatch.nr0,
-                                                  1,
+                                                  (NSUInteger)n_tok,
                                                   1)
                  threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)mv_dispatch.nsg, 1)];
             ds4_gpu_end_compute_encoder(cb, enc);
@@ -55328,13 +55356,13 @@ int ds4_gpu_m5_sqrelu_tensor(ds4_gpu_tensor *x, uint32_t count, float clamp_scal
                        MTLSizeMake((count + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
 }
 
-int ds4_gpu_m5_conv1d_silu_tensor(
+static int m5_conv1d_silu(
         ds4_gpu_tensor *out, ds4_gpu_tensor *hist, ds4_gpu_tensor *hist_snap_t0,
         const ds4_gpu_tensor *x,
         const void *model_map, uint64_t model_size, uint64_t cw_offset,
-        uint32_t n_tokens, uint32_t channels, uint32_t conv_k) {
+        uint32_t n_tokens, uint32_t channels, uint32_t conv_k, bool deferred) {
     struct { uint32_t n_tokens, channels, conv_k, save_t0; } args = {
-        n_tokens, channels, conv_k, hist_snap_t0 ? 1u : 0u
+        n_tokens, channels, conv_k, deferred ? 2u : hist_snap_t0 ? 1u : 0u
     };
     qwen4_bind b[5];
     const uint64_t ht = conv_k > 1u ? (uint64_t)(conv_k - 1u) : 1u;
@@ -55351,21 +55379,33 @@ int ds4_gpu_m5_conv1d_silu_tensor(
                        MTLSizeMake((channels + 255u) / 256u, tiles, 1), MTLSizeMake(256, 1, 1));
 }
 
-int ds4_gpu_m5_gdp_scan_tensor(
+int ds4_gpu_m5_conv1d_silu_tensor(
+        ds4_gpu_tensor *out, ds4_gpu_tensor *hist, ds4_gpu_tensor *snap, const ds4_gpu_tensor *x,
+        const void *map, uint64_t size, uint64_t offset, uint32_t n, uint32_t channels, uint32_t conv_k) {
+    return m5_conv1d_silu(out, hist, snap, x, map, size, offset, n, channels, conv_k, false);
+}
+
+int ds4_gpu_m5_conv1d_step_tensor(
+        ds4_gpu_tensor *out, ds4_gpu_tensor *hist, ds4_gpu_tensor *next, const ds4_gpu_tensor *x,
+        const void *map, uint64_t size, uint64_t offset, uint32_t channels, uint32_t conv_k) {
+    return m5_conv1d_silu(out, hist, next, x, map, size, offset, 1, channels, conv_k, true);
+}
+
+static int m5_gdp_scan(
         ds4_gpu_tensor *o_out, ds4_gpu_tensor *S_buf, ds4_gpu_tensor *S_snap_t0,
         const ds4_gpu_tensor *q, const ds4_gpu_tensor *k, const ds4_gpu_tensor *v,
         const ds4_gpu_tensor *dec_raw, const ds4_gpu_tensor *beta_raw,
         const void *model_map, uint64_t model_size, uint64_t a_log_offset, uint64_t dt_bias_offset,
         uint32_t n_tokens, uint32_t qk_heads, uint32_t v_heads,
         uint32_t qk_head_dim, uint32_t v_head_dim, uint32_t num_householder,
-        float decay_lower_bound) {
+        float decay_lower_bound, bool deferred) {
     struct {
         uint32_t n_tokens, qk_heads, v_heads, qk_head_dim, v_head_dim, num_householder;
         float decay_lower_bound;
         uint32_t save_t0;
     } args = {
         n_tokens, qk_heads, v_heads, qk_head_dim, v_head_dim, num_householder,
-        decay_lower_bound, S_snap_t0 ? 1u : 0u
+        decay_lower_bound, deferred ? 2u : S_snap_t0 ? 1u : 0u
     };
     const uint64_t qk_dim = (uint64_t)qk_heads * qk_head_dim;
     const uint64_t v_dim = (uint64_t)v_heads * v_head_dim;
@@ -55390,6 +55430,26 @@ int ds4_gpu_m5_gdp_scan_tensor(
     }
     return m5_dispatch(M5_K_GDP_SCAN, &args, sizeof(args), b, 10,
                        MTLSizeMake(v_heads, 1, 1), MTLSizeMake(v_head_dim, 1, 1));
+}
+
+int ds4_gpu_m5_gdp_scan_tensor(
+        ds4_gpu_tensor *out, ds4_gpu_tensor *state, ds4_gpu_tensor *snap,
+        const ds4_gpu_tensor *q, const ds4_gpu_tensor *k, const ds4_gpu_tensor *v,
+        const ds4_gpu_tensor *dec, const ds4_gpu_tensor *beta,
+        const void *map, uint64_t size, uint64_t a_log, uint64_t dt_bias,
+        uint32_t n, uint32_t qh, uint32_t vh, uint32_t qd, uint32_t vd, uint32_t nh, float decay) {
+    return m5_gdp_scan(out, state, snap, q, k, v, dec, beta, map, size, a_log, dt_bias,
+                       n, qh, vh, qd, vd, nh, decay, false);
+}
+
+int ds4_gpu_m5_gdp_step_tensor(
+        ds4_gpu_tensor *out, ds4_gpu_tensor *state, ds4_gpu_tensor *next,
+        const ds4_gpu_tensor *q, const ds4_gpu_tensor *k, const ds4_gpu_tensor *v,
+        const ds4_gpu_tensor *dec, const ds4_gpu_tensor *beta,
+        const void *map, uint64_t size, uint64_t a_log, uint64_t dt_bias,
+        uint32_t qh, uint32_t vh, uint32_t qd, uint32_t vd, uint32_t nh, float decay) {
+    return m5_gdp_scan(out, state, next, q, k, v, dec, beta, map, size, a_log, dt_bias,
+                       1, qh, vh, qd, vd, nh, decay, true);
 }
 
 int ds4_gpu_m5_gdp_gated_rms_tensor(

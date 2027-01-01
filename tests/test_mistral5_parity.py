@@ -854,6 +854,23 @@ def test_metal_vs_cpu_parity(tmp: str) -> None:
         assert p_cpu.stdout == p_gpu.stdout, f"{label} greedy generation mismatch:\nCPU: {p_cpu.stdout!r}\nGPU: {p_gpu.stdout!r}"
         print(f"[PASS] live_generation_parity ({label}): CPU == {gpu_name} ({len(p_gpu.stdout.strip())} bytes)")
 
+    if gpu_flag == "--metal":
+        batch = os.path.join(REPO_ROOT, "tests", "test_metal_session_batch")
+        if os.path.isfile(batch):
+            check_m5_oom(batch, os.path.join(tmp, "m5_metal_q8_mxfp4_exps.gguf"), lock_env, 9)
+
+
+def check_m5_oom(batch: str, model: str, lock_env: dict[str, str], count: int) -> None:
+    run([batch], env={
+        **lock_env,
+        "DS4_TEST_MODEL": model,
+        "DS4_TEST_SESSION_COUNT": str(count),
+        "DS4_TEST_DECODE_STEPS": "4",
+        "DS4_TEST_M5_BATCH_OOM": "1",
+        "DS4_M5_SESSION_BATCH": "1",
+    })
+    print(f"[PASS] {count} Metal sessions match serial logits after a batch runs out of memory")
+
 
 def test_metal_ssd_streaming_parity(tmp: str) -> None:
     """Verify GPU SSD expert streaming under aggressive LRU eviction (8 slots for 48 total experts)
@@ -1113,6 +1130,22 @@ def test_mtp_speculative_parity(tmp: str) -> None:
             if exp_quant:
                 conv += ["--expert-quant", exp_quant]
             run(conv)
+
+        if gpu_flag == "--metal" and label in ("m5_moe_mtp_q8_mxfp4", "m5_moe_mtp_f32_dsa"):
+            batch = os.path.join(REPO_ROOT, "tests", "test_metal_session_batch")
+            if not os.path.isfile(batch):
+                print("[SKIP] Metal session batch (run make test-mistral5 to build the test)")
+            else:
+                run([batch], env={
+                    **lock_env,
+                    "DS4_TEST_MODEL": gguf,
+                    "DS4_TEST_SESSION_COUNT": "6",
+                    "DS4_TEST_DECODE_STEPS": "4",
+                    "DS4_TEST_BATCH_ISOLATION": "1",
+                })
+                print(f"[PASS] Metal sessions match serial logits across mixed prefill and resumed decode ({label})")
+                if quant == "q8_0":
+                    check_m5_oom(batch, gguf, lock_env, 2)
 
         base_args = ["-m", gguf, "-p", "Hello world", "--nothink", "-n", "12", "--temp", "0", "--ctx", "64"]
         p_cpu = run([DS4_BIN, "--cpu", *base_args], env=lock_env, binary=True)

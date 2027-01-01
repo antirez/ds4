@@ -282,6 +282,9 @@ kernel void kernel_m5_sqrelu(
 
 /* --- 5. Gated DeltaProduct: Causal Depthwise Conv1d + SiLU -------------- */
 
+// Mode 2 stages one token in the snapshot. The host swaps buffers only after success.
+constant uint M5_STAGE_STEP = 2u;
+
 struct ds4_metal_args_m5_conv {
     uint32_t n_tokens;
     uint32_t channels;
@@ -339,6 +342,7 @@ kernel void kernel_m5_conv1d_silu(
         }
     }
 
+    if (args.save_t0 == M5_STAGE_STEP) return;
     for (uint k = 0; k < HT; k++) hist[(uint64_t)k * C + c] = hbuf[k];
 }
 
@@ -401,6 +405,7 @@ kernel void kernel_m5_gdp_scan_simd(
         sum = simd_sum(sum);
         if (lane == 0) out[row * 32u + col] = sum;
     }
+    if (args.save_t0 == M5_STAGE_STEP) return;
     for (uint i = 0; i < 4; i++) base[i * 32u] = s[i];
 }
 
@@ -510,6 +515,7 @@ kernel void kernel_m5_gdp_scan(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
+    if (args.save_t0 == M5_STAGE_STEP) return;
     for (uint i = 0; i < qk_d; i++) Sh[i * v_d + j] = s_col[i];
 }
 

@@ -1275,10 +1275,11 @@ extern "C" int ds4_gpu_matmul_f32_tensor(ds4_gpu_tensor *out, const void *model_
     const char *wptr = cuda_model_range_ptr(model_map, weight_offset, weight_bytes, "f32");
     if (!wptr) return 0;
     const float *w = (const float *)wptr;
-    /* A two-token Nano verification has the same narrow router as
-     * decode. Reuse its reduction for both rows and avoid a tiny SGEMM. */
-    const bool router_pair = n_tok == 2 && out_dim == 512 && in_dim == 3072;
-    if (g_cublas_ready && n_tok > 1 && !router_pair) {
+    /* A two-token Nano verification, or a few sessions decoded together,
+     * have the same narrow router as decode. Reuse its reduction for
+     * every row and avoid a tiny SGEMM. */
+    const bool router_rows = n_tok <= 8 && out_dim == 512 && in_dim == 3072;
+    if (g_cublas_ready && n_tok > 1 && !router_rows) {
         const float alpha = 1.0f;
         const float beta = 0.0f;
         cublasStatus_t st = cublasSgemm(g_cublas,

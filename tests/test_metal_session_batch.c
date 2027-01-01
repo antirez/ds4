@@ -10,6 +10,9 @@
 
 #include "ds4.h"
 #include "ds4_tp.h"
+#ifdef __APPLE__
+#include "ds4_gpu.h"
+#endif
 
 #include <math.h>
 #include <stdio.h>
@@ -18,6 +21,11 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef DS4_ROCM_BUILD
+#define TEST_BACKEND DS4_BACKEND_CUDA /* ROCm shares the CUDA backend id */
+#else
+#define TEST_BACKEND DS4_BACKEND_METAL
+#endif
 #define MAX_SESSION_COUNT 16
 #define MAX_DECODE_STEPS 64
 #define DEFAULT_DECODE_STEPS 6
@@ -439,7 +447,7 @@ int main(void) {
     const int tp_port = tp_port_from_env();
     ds4_engine_options opt = {
         .model_path = model,
-        .backend = DS4_BACKEND_METAL,
+        .backend = TEST_BACKEND,
         .n_threads = 1,
         .context_size = context_size,
         .placement_session_count_hint = session_count,
@@ -623,6 +631,14 @@ int main(void) {
         }
     }
 
+#ifdef __APPLE__
+    const bool inject_oom = getenv("DS4_TEST_M5_BATCH_OOM") != NULL;
+    const uint32_t fail_at = session_count > 8 ? 2u : 1u;
+    if (inject_oom) {
+        ds4_gpu_test_set_flags(DS4_GPU_TEST_COUNT_KERNELS);
+        ds4_gpu_test_m5_batch_oom(fail_at);
+    }
+#endif
     const double batch_t0 = now_seconds();
     for (int step = 0; step < decode_steps; step++) {
         ds4_decode_item items[MAX_SESSION_COUNT];
@@ -664,6 +680,13 @@ int main(void) {
     }
     const double batch_seconds =
         now_seconds() - batch_t0 - live_control_seconds;
+#ifdef __APPLE__
+    if (inject_oom) {
+        if (ds4_gpu_test_kernel_runs("m5_session_batch") != fail_at)
+            fail("expected serial decode after Metal OOM", -1, -1);
+        ds4_gpu_test_set_flags(0);
+    }
+#endif
     for (int i = 0; i < session_count; i++) {
         ds4_session_free(batched[i]);
         if (live_control[i]) ds4_session_free(live_control[i]);

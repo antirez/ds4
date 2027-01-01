@@ -1031,6 +1031,12 @@ a substitute for CUDA or Metal release testing.
 - After MXFP4 or ROCm routed-MoE changes, run `make test-mxfp4-rocm`. Require
   zero `failures` for both `mid` and `out` at 1, 3, 32, 128, and 512 tokens,
   followed by `MXFP4 ROCm routed MoE: PASS`.
+- After Mistral 5 graph or ROCm Q8 kernel changes, run
+  `DS4_METAL_SESSION_BATCH_LOG=1 DS4_TEST_SESSION_COUNT=4 DS4_TEST_MODEL=/path/to/nano.gguf
+  make test-rocm-session-batch`, then repeat with `DS4_TEST_CONTEXT_SIZE=8192`
+  and a `DS4_TEST_PROMPT_FILE` past 2048 tokens to reach the sparse index.
+  Require `max_abs=0` and `Mistral 5 session batch decode_rows=4`: without that
+  line the ordered fallback ran.
 - Use the q2 Flash imatrix GGUF for release smoke tests:
   `DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix-0731.gguf`.
 - Do not use the mixed q2-q4 or Q4 Flash GGUFs for routine Strix Halo QA yet.
