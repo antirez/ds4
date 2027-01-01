@@ -373,6 +373,7 @@ enum {
     DS4_GPU_TEST_COUNT_KERNELS = 1u << 9,
 };
 void ds4_gpu_test_set_flags(uint32_t flags);
+void ds4_gpu_test_m5_batch_oom(uint32_t batch);
 /* With DS4_GPU_TEST_COUNT_KERNELS, each V4.1 fast path counts its dispatches by kernel name. */
 uint64_t ds4_gpu_test_kernel_runs(const char *name);
 /* Replaces the DS4_GPU_V41_* opt-out mask read from the environment. */
@@ -3938,6 +3939,19 @@ int ds4_gpu_m5_layernorm_tensor(
         const void *model_map, uint64_t model_size, uint64_t g_offset, uint64_t b_offset,
         uint32_t n_tokens, uint32_t dim, uint32_t dst_row_offset, float eps);
 int ds4_gpu_m5_sqrelu_tensor(ds4_gpu_tensor *x, uint32_t count, float clamp_scale);
+#ifdef __APPLE__
+int ds4_gpu_m5_end_session_batch(bool *out_of_memory);
+int ds4_gpu_m5_conv1d_step_tensor(
+        ds4_gpu_tensor *out, ds4_gpu_tensor *hist, ds4_gpu_tensor *next,
+        const ds4_gpu_tensor *x, const void *model_map, uint64_t model_size,
+        uint64_t cw_offset, uint32_t channels, uint32_t conv_k);
+int ds4_gpu_m5_gdp_step_tensor(
+        ds4_gpu_tensor *out, ds4_gpu_tensor *state, ds4_gpu_tensor *next,
+        const ds4_gpu_tensor *q, const ds4_gpu_tensor *k, const ds4_gpu_tensor *v,
+        const ds4_gpu_tensor *dec, const ds4_gpu_tensor *beta,
+        const void *map, uint64_t size, uint64_t a_log, uint64_t dt_bias,
+        uint32_t qh, uint32_t vh, uint32_t qd, uint32_t vd, uint32_t nh, float decay);
+#endif
 int ds4_gpu_m5_conv1d_silu_tensor(
         ds4_gpu_tensor *out, ds4_gpu_tensor *hist, ds4_gpu_tensor *hist_snap_t0,
         const ds4_gpu_tensor *x,
