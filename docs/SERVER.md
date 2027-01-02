@@ -15,6 +15,16 @@ deployment, put authentication and TLS in front of the server.
 `--cors` enables browser cross-origin headers. It does not change the listening
 address or provide access control.
 
+`--api-key-file FILE` serves only the requests that carry the key written in the
+first line of `FILE`, as `Authorization: Bearer KEY` or `x-api-key: KEY`. The
+others get `401`. Without it any program of the machine, and any web page open
+in a browser, can reach a server on `127.0.0.1`, also when another program in
+front of it asks for a password: the port stays open behind. A front end that
+starts the server can write a new random key in a file only its user can read,
+and send it with each request. `OPTIONS` requests are answered without the key,
+because browsers send them without headers. The key is not encryption: on other
+interfaces TLS in front of the server is still needed.
+
 The selected build chooses the backend. Pass `-m FILE` for an explicit model.
 Use `--chdir /path/to/ds4` when starting outside the project directory so
 relative runtime files such as Metal kernels can be found.

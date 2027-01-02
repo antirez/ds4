@@ -6982,13 +6982,14 @@ static void append_cors_headers(buf *h) {
     buf_puts(h,
         "Access-Control-Allow-Origin: *\r\n"
         "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-        "Access-Control-Allow-Headers: *\r\n");
+        "Access-Control-Allow-Headers: *, Authorization\r\n");
 }
 
 static bool http_response(int fd, bool enable_cors, int code, const char *type, const char *body) {
     const char *reason = code == 200 ? "OK" :
                          code == 204 ? "No Content" :
                          code == 400 ? "Bad Request" :
+                         code == 401 ? "Unauthorized" :
                          code == 404 ? "Not Found" :
                          code == 408 ? "Request Timeout" :
                          code == 409 ? "Conflict" :
@@ -7016,7 +7017,9 @@ static bool http_error(int fd, bool enable_cors, int code, const char *msg) {
     buf b = {0};
     buf_puts(&b, "{\"error\":{\"message\":");
     json_escape(&b, msg);
-    buf_printf(&b, ",\"type\":\"%s\"}}\n", code == 408 ? "request_timeout" : "invalid_request_error");
+    buf_printf(&b, ",\"type\":\"%s\"}}\n",
+               code == 408 ? "request_timeout" :
+               code == 401 ? "authentication_error" : "invalid_request_error");
     bool ok = http_response(fd, enable_cors, code, "application/json", b.ptr);
     buf_free(&b);
     return ok;
@@ -10377,6 +10380,7 @@ struct server {
     server_image_cache image_cache; /* Protected by inference_mu. */
     bool disable_exact_dsml_tool_replay;
     bool enable_cors;
+    char *api_key; /* NULL: every client that reaches the port is served. */
     pthread_mutex_t tool_mu;
     pthread_mutex_t kv_mu;
     pthread_mutex_t inference_mu;
@@ -15324,11 +15328,14 @@ static void *slot_worker_main(void *arg) {
 typedef struct {
     char method[8];
     char path[256];
+    char *head; /* Request line and headers, for the API key check. */
+    size_t head_len;
     char *body;
     size_t body_len;
 } http_request;
 
 static void http_request_free(http_request *r) {
+    free(r->head);
     free(r->body);
     memset(r, 0, sizeof(*r));
 }
@@ -15358,6 +15365,64 @@ static long content_length(const char *h, size_t n) {
         if (p < end) p++;
     }
     return 0;
+}
+
+/* Compare the whole presented key, so the time taken does not tell how much
+ * of a guessed key is right. */
+static bool api_key_equal(const char *v, size_t len, const char *key) {
+    const size_t klen = strlen(key);
+    unsigned char diff = len != klen;
+    for (size_t i = 0; i < len && klen; i++) {
+        diff |= (unsigned char)v[i] ^ (unsigned char)key[i % klen];
+    }
+    return !diff;
+}
+
+/* True if a header carries the key, as OpenAI clients send it
+ * (Authorization: Bearer KEY) or as Anthropic clients do (x-api-key: KEY).
+ * Some clients send both, so every such header is tried. Only the header
+ * block is passed here: a key written in the body proves nothing. */
+static bool request_has_api_key(const char *h, size_t n, const char *key) {
+    const char *p = h, *end = h + n;
+    while (p < end) {
+        const char *line = p;
+        while (p < end && *p != '\n') p++;
+        size_t len = (size_t)(p - line);
+        if (len && line[len - 1] == '\r') len--;
+        const char *v = NULL, *e = line + len;
+        if (len >= 14 && strncasecmp(line, "Authorization:", 14) == 0) {
+            v = line + 14;
+            while (v < e && isspace((unsigned char)*v)) v++;
+            v = e - v > 7 && strncasecmp(v, "Bearer ", 7) == 0 ? v + 7 : NULL;
+        } else if (len >= 10 && strncasecmp(line, "x-api-key:", 10) == 0) {
+            v = line + 10;
+        }
+        if (v) {
+            while (v < e && isspace((unsigned char)*v)) v++;
+            while (e > v && isspace((unsigned char)e[-1])) e--;
+            if (api_key_equal(v, (size_t)(e - v), key)) return true;
+        }
+        if (p < end) p++;
+    }
+    return false;
+}
+
+/* The key is the first line of the file, without the spaces around it.
+ * NULL if the file cannot be read or holds no key: the caller must not
+ * start a server that was asked to be closed and would be open. */
+static char *read_api_key_file(const char *path) {
+    char line[1024];
+    FILE *fp = fopen(path, "r");
+    if (!fp) return NULL;
+    char *got = fgets(line, sizeof(line), fp);
+    fclose(fp);
+    if (!got) return NULL;
+    size_t len = strlen(line);
+    if (len + 1 == sizeof(line) && line[len - 1] != '\n') return NULL;
+    char *v = line, *e = line + len;
+    while (v < e && isspace((unsigned char)*v)) v++;
+    while (e > v && isspace((unsigned char)e[-1])) e--;
+    return e > v ? xstrndup(v, (size_t)(e - v)) : NULL;
 }
 
 /* Return zero on success or the HTTP error to send before queuing any work. */
@@ -15400,6 +15465,8 @@ static int read_http_request(int fd, http_request *r) {
         buf_append(&b, tmp, (size_t)n);
     }
 
+    r->head_len = (size_t)hend;
+    r->head = xstrndup(b.ptr, r->head_len);
     r->body_len = (size_t)clen;
     r->body = xmalloc(r->body_len + 1);
     memcpy(r->body, b.ptr + hend, r->body_len);
@@ -15633,6 +15700,14 @@ static void *client_main(void *arg) {
         goto done;
     }
 
+    /* A preflight carries no credentials, so it is answered above. Every
+     * other request, also one for an unknown endpoint, needs the key. */
+    if (s->api_key && !request_has_api_key(hr.head, hr.head_len, s->api_key)) {
+        http_error(fd, s->enable_cors, 401, "missing or invalid API key");
+        http_request_free(&hr);
+        goto done;
+    }
+
     if (!strcmp(hr.method, "GET") && !strcmp(hr.path, "/v1/models")) {
         send_models(s, fd);
         http_request_free(&hr);
@@ -15773,6 +15848,7 @@ typedef struct {
     bool disable_exact_dsml_tool_replay;
     int tool_memory_max_ids;
     bool enable_cors;
+    char *api_key;
     int batched_sessions;
     int mixed_prefill_quantum;
 } server_config;
@@ -16012,6 +16088,15 @@ static server_config parse_options(int argc, char **argv) {
             c.port = parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--cors")) {
             c.enable_cors = true;
+        } else if (!strcmp(arg, "--api-key-file")) {
+            const char *path = need_arg(&i, argc, argv, arg);
+            free(c.api_key);
+            c.api_key = read_api_key_file(path);
+            if (!c.api_key) {
+                server_log(DS4_LOG_DEFAULT,
+                           "ds4-server: no API key in %s: it must be the first line, up to 1000 bytes", path);
+                exit(2);
+            }
         } else if (!strcmp(arg, "--trace")) {
             c.trace_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--batched-session")) {
@@ -16297,6 +16382,7 @@ int main(int argc, char **argv) {
     s.disable_exact_dsml_tool_replay = cfg.disable_exact_dsml_tool_replay;
     s.tool_mem.max_entries = cfg.tool_memory_max_ids;
     s.enable_cors = cfg.enable_cors;
+    s.api_key = cfg.api_key;
     s.slots = xmalloc((size_t)slot_count * sizeof(*s.slots));
     memset(s.slots, 0, (size_t)slot_count * sizeof(*s.slots));
     if (s.batched_mode) {
@@ -16413,6 +16499,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     g_listen_fd = lfd;
+    if (cfg.api_key) server_log(DS4_LOG_DEFAULT, "ds4-server: requests need the API key");
     server_log(DS4_LOG_DEFAULT, "ds4-server: listening on http://%s:%d", cfg.host, cfg.port);
 
     while (!g_stop_requested) {
@@ -17497,7 +17584,7 @@ static void test_cors_headers_are_opt_in(void) {
         TEST_ASSERT(strstr(out, "HTTP/1.1 200 OK") != NULL);
         TEST_ASSERT(strstr(out, "Access-Control-Allow-Origin: *") != NULL);
         TEST_ASSERT(strstr(out, "Access-Control-Allow-Methods: GET, POST, OPTIONS") != NULL);
-        TEST_ASSERT(strstr(out, "Access-Control-Allow-Headers: *") != NULL);
+        TEST_ASSERT(strstr(out, "Access-Control-Allow-Headers: *, Authorization") != NULL);
         free(out);
         close(sv[0]);
         close(sv[1]);
@@ -21756,6 +21843,110 @@ static void test_http_request_read_errors(void) {
     pthread_mutex_destroy(&s.mu);
 }
 
+/* Send one request to client_main and return the status it answers. */
+static int test_client_status(server *s, const char *input, char **out) {
+    int sv[2] = {-1, -1};
+    int status = 0;
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    if (sv[0] < 0 || sv[1] < 0) return 0;
+    TEST_ASSERT(send_all(sv[1], input, strlen(input)));
+    client_arg *ca = xmalloc(sizeof(*ca));
+    *ca = (client_arg){.srv = s, .fd = sv[0]};
+    client_main(ca);
+    char *text = read_socket_text(sv[1]);
+    TEST_ASSERT(sscanf(text, "HTTP/1.1 %d", &status) == 1);
+    if (out) *out = text;
+    else free(text);
+    close(sv[1]);
+    return status;
+}
+
+static void test_api_key_is_required_when_set(void) {
+    /* An unknown endpoint answers 404 once the key is accepted, so these
+     * cases tell the two apart without an engine behind the server. */
+    const struct {
+        const char *input;
+        int status;
+    } cases[] = {
+        {"GET /none HTTP/1.1\r\n\r\n", 401},
+        {"GET /v1/models HTTP/1.1\r\n\r\n", 401},
+        {"GET /none HTTP/1.1\r\nAuthorization: Bearer secret\r\n\r\n", 404},
+        {"GET /none HTTP/1.1\r\nauthorization:bearer   secret  \r\n\r\n", 404},
+        {"GET /none HTTP/1.1\nx-api-key: secret\n\n", 404},
+        {"GET /none HTTP/1.1\r\nX-Api-Key:secret\r\n\r\n", 404},
+        {"GET /none HTTP/1.1\r\nAuthorization: Bearer wrong\r\nx-api-key: secret\r\n\r\n", 404},
+        {"GET /none HTTP/1.1\r\nAuthorization: Bearer secre\r\n\r\n", 401},
+        {"GET /none HTTP/1.1\r\nAuthorization: Bearer secrets\r\n\r\n", 401},
+        {"GET /none HTTP/1.1\r\nAuthorization: Bearer secretsecret\r\n\r\n", 401},
+        {"GET /none HTTP/1.1\r\nAuthorization: Bearer \r\n\r\n", 401},
+        {"GET /none HTTP/1.1\r\nAuthorization: Basic secret\r\n\r\n", 401},
+        {"GET /none HTTP/1.1\r\nAuthorization: secret\r\n\r\n", 401},
+        {"GET /none HTTP/1.1\r\nX-Other-Authorization: Bearer secret\r\n\r\n", 401},
+        {"POST /none HTTP/1.1\r\nContent-Length: 19\r\n\r\nx-api-key: secret\r\n", 401},
+        {"OPTIONS /v1/responses HTTP/1.1\r\n\r\n", 204},
+    };
+    server s = {0};
+    pthread_mutex_init(&s.mu, NULL);
+    pthread_cond_init(&s.clients_cv, NULL);
+    s.api_key = "secret";
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char *out = NULL;
+        int status = test_client_status(&s, cases[i].input, &out);
+        TEST_ASSERT(status == cases[i].status);
+        if (out && cases[i].status == 401) {
+            TEST_ASSERT(strstr(out, "401 Unauthorized") != NULL);
+            TEST_ASSERT(strstr(out, "\"type\":\"authentication_error\"") != NULL);
+            TEST_ASSERT(strstr(out, "secret") == NULL);
+        }
+        free(out);
+    }
+
+    /* Without the option nothing is asked. */
+    s.api_key = NULL;
+    TEST_ASSERT(test_client_status(&s, "GET /none HTTP/1.1\r\n\r\n", NULL) == 404);
+    pthread_cond_destroy(&s.clients_cv);
+    pthread_mutex_destroy(&s.mu);
+}
+
+static void test_api_key_file_holds_one_line(void) {
+    char path[] = "/tmp/ds4-api-key-test-XXXXXX";
+    int fd = mkstemp(path);
+    TEST_ASSERT(fd >= 0);
+    if (fd < 0) return;
+    close(fd);
+    const struct {
+        const char *text;
+        const char *key;
+    } cases[] = {
+        {"secret\n", "secret"},
+        {"  secret \r\nsecond line\n", "secret"},
+        {"secret", "secret"},
+        {"", NULL},
+        {"\n", NULL},
+        {"   \nsecret\n", NULL},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        FILE *fp = fopen(path, "w");
+        TEST_ASSERT(fp != NULL);
+        if (!fp) break;
+        fputs(cases[i].text, fp);
+        fclose(fp);
+        char *key = read_api_key_file(path);
+        if (cases[i].key) TEST_ASSERT(key && !strcmp(key, cases[i].key));
+        else TEST_ASSERT(key == NULL);
+        free(key);
+    }
+    /* A line too long to be a key is refused, not cut. */
+    FILE *fp = fopen(path, "w");
+    if (fp) {
+        for (int i = 0; i < 2000; i++) fputc('k', fp);
+        fclose(fp);
+        TEST_ASSERT(read_api_key_file(path) == NULL);
+    }
+    unlink(path);
+    TEST_ASSERT(read_api_key_file(path) == NULL);
+}
+
 static void test_client_socket_nonblocking_flag(void) {
     int sv[2] = {-1, -1};
     TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
@@ -23763,6 +23954,8 @@ static void ds4_server_unit_tests_run(void) {
     test_model_metadata_reports_modalities();
     test_live_prefix_rewind_target();
     test_http_request_read_errors();
+    test_api_key_is_required_when_set();
+    test_api_key_file_holds_one_line();
     test_client_socket_nonblocking_flag();
     test_client_disconnect_probe();
     test_vision_prefill_keepalive();
