@@ -55547,8 +55547,11 @@ int ds4_gpu_m5_dsa_select_tensor(
     }
     if (!long_rows || n_tokens > split_rows) {
         m5_order_after_previous();
+        /* A wider group cuts scan passes before the 16K block histograms take over. */
+        const bool wide_decode = decode && width >= 8192u && width < 16384u &&
+            (ds4_gpu_device_name_contains("M5 Max") || ds4_gpu_device_name_contains("M5 Ultra"));
         bool wide = false;
-        if (long_rows && width >= 131072) {
+        if (wide_decode || (long_rows && width >= 131072)) {
             @autoreleasepool {
                 id<MTLComputePipelineState> __strong *p = &g_m5_pipelines[M5_K_DSA_SELECT1024];
                 if (!*p) *p = ds4_gpu_get_pipeline(m5_kernel_names[M5_K_DSA_SELECT1024]);
