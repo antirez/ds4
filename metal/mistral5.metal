@@ -189,6 +189,71 @@ kernel void kernel_m5_wr_write(
     }
 }
 
+/* The writer above followed by the next reader, in one launch per token. Each
+ * thread writes the elements that it reads afterwards. The new residual goes
+ * through memory, so both halves round as the separate kernels do. */
+struct ds4_metal_args_m5_wr_write_read {
+    uint32_t n_tokens;
+    uint32_t n_embd;
+    uint32_t n_wr;
+    float    max_forget;
+    float    eps;
+};
+
+kernel void kernel_m5_wr_write_read_rms(
+        constant ds4_metal_args_m5_wr_write_read & args,
+        device float       *R,            /* [T][n_wr][E] */
+        device const float *u,            /* [T][E] */
+        device const float *write_logits, /* [n_wr] */
+        device const float *retain_logits,/* [n_wr] */
+        device const float *read_logits,  /* [n_wr] */
+        device const float *norm_w,       /* [E] */
+        device float       *out,          /* [T][E] */
+        uint t     [[threadgroup_position_in_grid]],
+        uint tid   [[thread_index_in_threadgroup]],
+        uint tg_sz [[threads_per_threadgroup]]) {
+    if (t >= args.n_tokens) return;
+    const uint E = args.n_embd;
+    const uint WR = args.n_wr;
+    device float *Rt = R + (uint64_t)t * WR * E;
+    device float *ot = out + (uint64_t)t * E;
+
+    for (uint d = tid; d < E; d += tg_sz) {
+        const float uv = u[(uint64_t)t * E + d];
+        for (uint k = 0; k < WR; k++) {
+            const float gamma = 1.0f - args.max_forget * m5_sigmoid(-retain_logits[k]);
+            const float wr = 2.0f * m5_sigmoid(write_logits[k]);
+            const uint64_t idx = (uint64_t)k * E + d;
+            Rt[idx] = gamma * Rt[idx] + wr * uv;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    float w[8];
+    for (uint k = 0; k < WR; k++) w[k] = m5_sigmoid(read_logits[k]);
+
+    float partial = 0.0f;
+    for (uint d = tid; d < E; d += tg_sz) {
+        float acc = 0.0f;
+        for (uint k = 0; k < WR; k++) acc += w[k] * Rt[(uint64_t)k * E + d];
+        ot[d] = acc;
+        partial += acc * acc;
+    }
+
+    threadgroup float smem[256];
+    smem[tid] = partial;
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    for (uint stride = tg_sz >> 1; stride > 0; stride >>= 1) {
+        if (tid < stride) smem[tid] += smem[tid + stride];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const float inv = rsqrt(smem[0] / (float)E + args.eps);
+    for (uint d = tid; d < E; d += tg_sz) {
+        ot[d] = ot[d] * inv * norm_w[d];
+    }
+}
+
 /* --- 4. RMSNorm & LayerNorm & Clamped Squared ReLU ---------------------- */
 
 struct ds4_metal_args_m5_norm {
@@ -402,6 +467,105 @@ kernel void kernel_m5_gdp_scan_simd(
         if (lane == 0) out[row * 32u + col] = sum;
     }
     for (uint i = 0; i < 4; i++) base[i * 32u] = s[i];
+}
+
+/* One token: the convolutions, the scan above and its gated RMSNorm in one
+ * launch. A threadgroup holds the 32 column pairs of a head, one per SIMD group. The reductions are
+ * those of the separate kernels. */
+struct ds4_metal_args_m5_gdp_scan_norm {
+    struct ds4_metal_args_m5_gdp_scan scan;
+    float eps;
+    uint32_t conv_k;
+};
+
+/* One channel of kernel_m5_conv1d_silu for a single token. */
+static inline float m5_conv_step(float xv, device const float *wc, device float *hist, uint c, uint C, uint CK) {
+    const uint HT = CK > 1u ? CK - 1u : 0u;
+    float hbuf[8];
+    for (uint k = 0; k < HT; k++) hbuf[k] = hist[(uint64_t)k * C + c];
+    float s = 0.0f;
+    for (uint k = 0; k < HT; k++) s += wc[k] * hbuf[k];
+    s += wc[HT] * xv;
+    for (uint k = 0; k + 1u < HT; k++) hbuf[k] = hbuf[k + 1u];
+    if (HT > 0u) hbuf[HT - 1u] = xv;
+    for (uint k = 0; k < HT; k++) hist[(uint64_t)k * C + c] = hbuf[k];
+    return m5_silu(s);
+}
+
+kernel void kernel_m5_gdp_conv_scan_norm(
+        constant ds4_metal_args_m5_gdp_scan_norm & fused,
+        device const float *q_in, device const float *k_in, device const float *v_in,
+        device const float *q_cw, device const float *k_cw, device const float *v_cw,
+        device float *q_hist, device float *k_hist, device float *v_hist,
+        device const float *dec, device const float *beta,
+        device const float *a_log, device const float *dt_bias,
+        device float2 *state, device const float *gate, device const float *norm_w, device float *out,
+        uint h [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    constant ds4_metal_args_m5_gdp_scan & args = fused.scan;
+    /* The head's 128 query, 384 key and 192 value channels, one per thread. */
+    threadgroup float4 mixed[176];
+    threadgroup float *channel = (threadgroup float *)mixed;
+    if (tid < 128) {
+        const uint c = h * 128u + tid;
+        channel[tid] = m5_conv_step(q_in[c], q_cw + c * fused.conv_k, q_hist, c, args.v_heads * 128u, fused.conv_k);
+    } else if (tid < 512) {
+        const uint c = h * 384u + tid - 128u;
+        channel[tid] = m5_conv_step(k_in[c], k_cw + c * fused.conv_k, k_hist, c, args.v_heads * 384u, fused.conv_k);
+    } else if (tid < 704) {
+        const uint c = h * 192u + tid - 512u;
+        channel[tid] = m5_conv_step(v_in[c], v_cw + c * fused.conv_k, v_hist, c, args.v_heads * 192u, fused.conv_k);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup const float4 *q = mixed, *k = mixed + 32;
+    threadgroup const float2 *v = (threadgroup const float2 *)(mixed + 128);
+    const uint col = sg;
+    device float2 *base = state + (h * 128u + 4u * lane) * 32u + col;
+    float2 s[4];
+    for (uint i = 0; i < 4; i++) s[i] = base[i * 32u];
+    const float a = -exp(a_log[h]), b = dt_bias[h];
+    const float lb = args.decay_lower_bound;
+    const float ld = a * m5_softplus(dec[h] + b);
+    const float decay = exp(lb < 0.0f ? max(ld, lb) : ld);
+    for (uint i = 0; i < 4; i++) s[i] *= decay;
+    for (uint u = 0; u < 3; u++) {
+        const uint step = 3u * h + u;
+        float4 key = k[u * 32u + lane];
+        key *= rsqrt(simd_sum(dot(key, key)) + 1e-6f);
+        float2 pred = 0;
+        for (uint i = 0; i < 4; i++) pred += key[i] * s[i];
+        const float2 delta = m5_sigmoid(beta[step]) * (v[u * 32u + col] - simd_sum(pred));
+        for (uint i = 0; i < 4; i++) s[i] += key[i] * delta;
+    }
+    float4 query = q[lane];
+    query *= rsqrt(simd_sum(dot(query, query)) + 1e-6f) * rsqrt(128.0f);
+    float2 sum = 0;
+    for (uint i = 0; i < 4; i++) sum += query[i] * s[i];
+    sum = simd_sum(sum);
+    for (uint i = 0; i < 4; i++) base[i * 32u] = s[i];
+
+    /* The gated value goes through memory, as in the separate kernel: kept in a
+     * register, fast math merges its products and rounds differently. */
+    const uint GS = args.v_head_dim;
+    threadgroup float o[64], gated[64], smem[64];
+    if (lane == 0) { o[2u * col] = sum.x; o[2u * col + 1u] = sum.y; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 64) {
+        const float gv = o[tid] * m5_silu(gate[h * 64u + tid]);
+        gated[tid] = gv;
+        smem[tid] = gv * gv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (ushort r = 32; r > 0; r >>= 1) {
+        if (tid < r) smem[tid] += smem[tid + r];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid < 64) {
+        const float inv = rsqrt(smem[0] / (float)GS + fused.eps);
+        out[h * 64u + tid] = gated[tid] * inv * norm_w[h * 64u + tid];
+    }
 }
 
 /* One threadgroup per V head h; threads_per_threadgroup = v_head_dim (32 or 64).
@@ -2057,6 +2221,105 @@ kernel void kernel_m5_moe_down_accum_mxfp4(
         const uint64_t out_off = (uint64_t)t * args.latent_dim + row0;
         out[out_off] = acc.x;
         if (has1) out[out_off + 1u] = acc.y;
+    }
+}
+
+/* R rows per SIMD group: each activation is loaded once for all of them.
+ * Every row keeps the block order, lane split and reduction of
+ * m5_mxfp4_dot2, so the results are the same bits. */
+constant constexpr uint M5_MXFP4_ROWS = 4u;
+template<uint R>
+static inline void m5_mxfp4_dot_rows(device const char *w, uint64_t stride, device const float *x,
+                                     uint in_dim, ushort lane, thread float *y) {
+    const uint nb = in_dim >> 5, ix = (uint)(lane >> 2), it = (uint)(lane & 3u);
+    float a[R];
+    FOR_UNROLL (uint r = 0; r < R; r++) a[r] = 0.0f;
+    for (uint ib = ix; ib < nb; ib += 8u) {
+        device const float *xb = x + (ib << 5) + (it << 2);
+        const float4 xlo = *(device const float4 *)(xb);
+        const float4 xhi = *(device const float4 *)(xb + 16u);
+        FOR_UNROLL (uint r = 0; r < R; r++) {
+            device const uchar *b = (device const uchar *)(w + r * stride + (uint64_t)ib * 17u);
+            const float d = ds4_metal_e8m0_to_f32(b[0]);
+            device const uchar *qp = b + 1u + (it << 2);
+            const uint q0 = qp[0], q1 = qp[1], q2 = qp[2], q3 = qp[3];
+            const float s =
+                xlo.x * ds4_metal_mxfp4_values[q0 & 0xfu] +
+                xlo.y * ds4_metal_mxfp4_values[q1 & 0xfu] +
+                xlo.z * ds4_metal_mxfp4_values[q2 & 0xfu] +
+                xlo.w * ds4_metal_mxfp4_values[q3 & 0xfu] +
+                xhi.x * ds4_metal_mxfp4_values[q0 >> 4] +
+                xhi.y * ds4_metal_mxfp4_values[q1 >> 4] +
+                xhi.z * ds4_metal_mxfp4_values[q2 >> 4] +
+                xhi.w * ds4_metal_mxfp4_values[q3 >> 4];
+            a[r] = fma(d, s, a[r]);
+        }
+    }
+    FOR_UNROLL (uint r = 0; r < R; r++) y[r] = simd_sum(a[r]);
+}
+
+/* Row counts are multiples of 4.
+ * Grid: (ceil(ff_exp / 16), top_k, n_tokens); threadsPerThreadgroup = (32, 4, 1) */
+kernel void kernel_m5_moe_up_sqrelu_mxfp4_rows4(
+        constant ds4_metal_args_m5_moe_up & args,
+        device const float   *latent,   /* [T][LD] */
+        device const int32_t *top_idx,  /* [T][K] */
+        device const char    *w_up,     /* [NE][FE][LD] */
+        device float         *h_out,    /* [T][K][FE] */
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint row0 = (tgpig.x * 4u + (uint)sgitg) * M5_MXFP4_ROWS;
+    const uint k = tgpig.y;
+    const uint t = tgpig.z;
+    if (row0 >= args.ff_exp || k >= args.top_k || t >= args.n_tokens) return;
+
+    const int32_t ei = top_idx[(uint64_t)t * args.top_k + k];
+    if (ei < 0) return;
+    const uint e = (uint)ei;
+    device const char  *wbase = w_up + (uint64_t)e * args.exp_bytes + (uint64_t)row0 * args.row_bytes;
+    device const float *xt    = latent + (uint64_t)t * args.latent_dim;
+    float v[M5_MXFP4_ROWS];
+    m5_mxfp4_dot_rows<M5_MXFP4_ROWS>(wbase, args.row_bytes, xt, args.latent_dim, tiisg, v);
+    if (tiisg == 0) {
+        device float *h = h_out + ((uint64_t)t * args.top_k + k) * args.ff_exp + row0;
+        FOR_UNROLL (uint r = 0; r < M5_MXFP4_ROWS; r++) h[r] = m5_sqrelu_val(v[r], args.clamp_scale);
+    }
+}
+
+kernel void kernel_m5_moe_down_accum_mxfp4_rows4(
+        constant ds4_metal_args_m5_moe_down & args,
+        device const float   *h_in,    /* [T][K][FE] */
+        device const int32_t *top_idx, /* [T][K] */
+        device const float   *top_w,   /* [T][K] */
+        device const char    *w_dn,    /* [NE][LD][FE] */
+        device float         *out,     /* [T][LD] */
+        uint2  tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint row0 = tgpig.x * M5_MXFP4_ROWS, t = tgpig.y;
+    if (row0 >= args.latent_dim || t >= args.n_tokens) return;
+
+    /* Assign a SIMD group to each selected expert. Keep the final weighted
+     * sum in router order, including for SSD slots and skipped TP experts. */
+    threadgroup float values[16][M5_MXFP4_ROWS];
+    const uint tk = t * args.top_k + sgitg;
+    const int ei = top_idx[tk];
+    float y[M5_MXFP4_ROWS];
+    FOR_UNROLL (uint r = 0; r < M5_MXFP4_ROWS; r++) y[r] = 0.0f;
+    if (ei >= 0) {
+        device const char *w = w_dn + (uint64_t)ei * args.exp_bytes + (uint64_t)row0 * args.row_bytes;
+        device const float *h = h_in + (uint64_t)tk * args.ff_exp;
+        m5_mxfp4_dot_rows<M5_MXFP4_ROWS>(w, args.row_bytes, h, args.ff_exp, tiisg, y);
+    }
+    if (tiisg == 0) FOR_UNROLL (uint r = 0; r < M5_MXFP4_ROWS; r++) values[sgitg][r] = y[r];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgitg == 0 && tiisg < M5_MXFP4_ROWS) {
+        float acc = 0;
+        for (uint k = 0; k < args.top_k; k++) {
+            if (top_idx[tk+k] >= 0) acc = fma(top_w[tk+k], values[k][tiisg], acc);
+        }
+        out[(uint64_t)t * args.latent_dim + row0 + tiisg] = acc;
     }
 }
 
