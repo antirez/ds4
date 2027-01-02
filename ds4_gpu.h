@@ -104,6 +104,13 @@ int ds4_gpu_begin_commands(void);
 int ds4_gpu_flush_encoder(void);
 int ds4_gpu_flush_commands(void);
 int ds4_gpu_commands_active(void);
+#ifdef __APPLE__
+/* Dispatches between two calls to next_level may overlap. The caller keeps
+ * their buffers disjoint. Each level sees all the writes of the earlier ones. */
+int ds4_gpu_levels_begin(void);
+int ds4_gpu_levels_next(void);
+void ds4_gpu_levels_end(void);
+#endif
 #include "ds4_deepseek41_gpu.h"
 #ifdef __APPLE__
 int ds4_gpu_parallel_ffn_finish(void);
@@ -3919,6 +3926,11 @@ int ds4_gpu_m5_wr_read_rms_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *R,
         const void *model_map, uint64_t model_size, uint64_t read_offset, uint64_t norm_offset,
         uint32_t n_tokens, uint32_t n_embd, uint32_t n_wr, float eps);
+int ds4_gpu_m5_wr_write_read_rms_tensor(
+        ds4_gpu_tensor *out, ds4_gpu_tensor *R, const ds4_gpu_tensor *u,
+        const void *model_map, uint64_t model_size, uint64_t write_offset, uint64_t retain_offset,
+        uint64_t read_offset, uint64_t norm_offset,
+        uint32_t n_tokens, uint32_t n_embd, uint32_t n_wr, float max_forget, float eps);
 int ds4_gpu_m5_wr_write_tensor(
         ds4_gpu_tensor *R, const ds4_gpu_tensor *u, const ds4_gpu_tensor *u_add,
         const void *model_map, uint64_t model_size, uint64_t write_offset, uint64_t retain_offset,
@@ -3945,6 +3957,17 @@ int ds4_gpu_m5_gdp_scan_tensor(
         uint32_t n_tokens, uint32_t qk_heads, uint32_t v_heads,
         uint32_t qk_head_dim, uint32_t v_head_dim, uint32_t num_householder,
         float decay_lower_bound);
+bool ds4_gpu_m5_gdp_conv_scan_norm_ready(uint32_t qk_heads, uint32_t v_heads, uint32_t qk_head_dim,
+                                         uint32_t v_head_dim, uint32_t num_householder, uint32_t conv_k);
+int ds4_gpu_m5_gdp_conv_scan_norm_tensor(
+        ds4_gpu_tensor *out, ds4_gpu_tensor *S_buf,
+        const ds4_gpu_tensor *q, const ds4_gpu_tensor *k, const ds4_gpu_tensor *v,
+        ds4_gpu_tensor *q_hist, ds4_gpu_tensor *k_hist, ds4_gpu_tensor *v_hist,
+        const ds4_gpu_tensor *dec_raw, const ds4_gpu_tensor *beta_raw, const ds4_gpu_tensor *gate,
+        const void *model_map, uint64_t model_size, uint64_t q_cw_offset, uint64_t k_cw_offset, uint64_t v_cw_offset,
+        uint64_t a_log_offset, uint64_t dt_bias_offset, uint64_t norm_offset,
+        uint32_t qk_heads, uint32_t v_heads, uint32_t qk_head_dim, uint32_t v_head_dim, uint32_t num_householder,
+        uint32_t conv_k, float decay_lower_bound, float eps);
 int ds4_gpu_m5_gdp_gated_rms_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *o, const ds4_gpu_tensor *gate,
         const void *model_map, uint64_t model_size, uint64_t norm_offset,
